@@ -33,9 +33,10 @@ use rich_md::{
     merge_rich_edits, new_rich_edit, split_rich_edit,
 };
 use rune::{
-    App, AppSpec, ChromeInsets, Color, Cursor, Cx, El, FileDialogOptions, FileDialogResult,
-    GrowthSpec, HelpKey, Icon, Key, KeyEvent, MAX_LIST_LEVEL, Phase, RichStyle, ScrollSpec, Side,
-    TextEdit, TextStyle, Titlebar, Tx, col, el, icon, memo, rich, row, text, text_input,
+    App, AppIcon, AppSpec, ChromeInsets, Color, Cursor, Cx, El, FileDialogOptions,
+    FileDialogResult, GrowthSpec, HelpKey, Icon, Key, KeyEvent, MAX_LIST_LEVEL, Phase, RichStyle,
+    ScrollSpec, Side, TextEdit, TextStyle, Titlebar, Tx, col, el, icon, memo, rich, row,
+    set_app_icon_choice, text, text_input,
 };
 use rune_kit::shell::{
     TabDragState, TabItem, TabItemStatus, TabOrientation, TabOverflow, TabReorder, TabStrip,
@@ -60,12 +61,16 @@ const TITLEBAR_HEIGHT: f32 = 38.0;
 const OUTLINE_PANEL_WIDTH: f32 = 236.0;
 const OUTLINE_TOTAL_WIDTH: f32 = OUTLINE_PANEL_WIDTH + 1.0;
 
+const APP_ICON_LIGHT_PNG: &[u8] = include_bytes!("../assets/icon-light.png");
+const APP_ICON_DARK_PNG: &[u8] = include_bytes!("../assets/icon-dark.png");
+
 static MARKDOWN_MARK: Icon = Icon {
     name: "mdx-mark",
-    view: 24.0,
+    view: 64.0,
     body: concat!(
-        r#"<rect x="4.5" y="3" width="15" height="18" rx="2.5" stroke="currentColor" stroke-width="1.5"/>"#,
-        r#"<path d="M8.5 8.5H15.5M8.5 12H13.5M8.5 15.5H11.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#,
+        r#"<path d="M 11 13 H 20 L 32 25 L 44 13 H 53 V 16 L 32 37 L 11 16 Z" fill="currentColor"/>"#,
+        r#"<path d="M 11 21.5 L 19.5 30 V 50 H 11 Z" fill="currentColor"/>"#,
+        r#"<path d="M 53 21.5 L 44.5 30 V 50 H 53 Z" fill="currentColor"/>"#,
     ),
 };
 
@@ -73,12 +78,13 @@ static EMPTY_WATERMARK_LOGO: Icon = Icon::svg(
     "mdx-empty-watermark",
     concat!(
         r#"<svg viewBox="0 0 288 84">"#,
-        r#"<path d="M 29 36 L 25 64 M 40 36 L 36 64 M 20 45 H 45 M 19 55 H 44" fill="none" stroke="currentColor" stroke-width="5.6" stroke-opacity="0.62" stroke-linecap="round"/>"#,
-        r#"<path d="M 64 68 V 33 M 64 46 A 14 14 0 0 1 92 46 V 68 M 92 46 A 14 14 0 0 1 120 46 V 68" fill="none" stroke="currentColor" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>"#,
-        r#"<circle cx="158" cy="50" r="18" fill="none" stroke="currentColor" stroke-width="12"/>"#,
-        r#"<path d="M 176 16 V 68" fill="none" stroke="currentColor" stroke-width="12" stroke-linecap="round"/>"#,
-        r#"<path d="M 195 34 L 227 66 M 227 34 L 195 66" fill="none" stroke="currentColor" stroke-width="12" stroke-linecap="round"/>"#,
-        r#"<path d="M 256 36 V 63 M 247 54 L 256 64 L 265 54" fill="none" stroke="currentColor" stroke-width="5.6" stroke-opacity="0.62" stroke-linecap="round" stroke-linejoin="round"/>"#,
+        r#"<path d="M 28 19 H 39.25 L 54.25 34 L 69.25 19 H 80.5 V 22.75 L 54.25 49 L 28 22.75 Z" fill="currentColor"/>"#,
+        r#"<path d="M 28 29.625 L 38.625 40.25 V 65.25 H 28 Z" fill="currentColor"/>"#,
+        r#"<path d="M 80.5 29.625 L 69.875 40.25 V 65.25 H 80.5 Z" fill="currentColor"/>"#,
+        r#"<path d="M 104 60 V 33 M 104 46 A 13 13 0 0 1 130 46 V 60 M 130 46 A 13 13 0 0 1 156 46 V 60" fill="none" stroke="currentColor" stroke-width="10.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
+        r#"<circle cx="189" cy="46.5" r="13.5" fill="none" stroke="currentColor" stroke-width="10.5"/>"#,
+        r#"<path d="M 202.5 24.25 V 60" fill="none" stroke="currentColor" stroke-width="10.5" stroke-linecap="round"/>"#,
+        r#"<path d="M 227 33 L 254 60 M 254 33 L 227 60" fill="none" stroke="currentColor" stroke-width="10.5" stroke-linecap="round"/>"#,
         r#"</svg>"#,
     ),
 );
@@ -3842,6 +3848,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 }
 
 fn main() {
+    let _ = set_app_icon_choice(AppIcon::Pair {
+        light: APP_ICON_LIGHT_PNG.to_vec(),
+        dark: APP_ICON_DARK_PNG.to_vec(),
+    });
+
     fn load_scene_doc(s: &mut State) {
         let fixture_path = PathBuf::from("README.md");
         let md = std::fs::read_to_string(&fixture_path).unwrap_or_else(|_| {
@@ -6950,6 +6961,18 @@ mod tests {
             doc.cached_row_heights[3] > 120.0,
             "4-row table estimate should exceed 120 pt, got {}",
             doc.cached_row_heights[3]
+        );
+    }
+
+    #[test]
+    fn brand_icons_and_app_icon_pngs_are_valid() {
+        const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+        assert!(APP_ICON_LIGHT_PNG.starts_with(PNG_MAGIC));
+        assert!(APP_ICON_DARK_PNG.starts_with(PNG_MAGIC));
+        assert_eq!(MARKDOWN_MARK.view_box(), Some([0.0, 0.0, 64.0, 64.0]));
+        assert_eq!(
+            EMPTY_WATERMARK_LOGO.view_box(),
+            Some([0.0, 0.0, 288.0, 84.0])
         );
     }
 }
