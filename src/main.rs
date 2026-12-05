@@ -1,0 +1,6857 @@
+#![forbid(unsafe_code)]
+
+mod blocks;
+mod code_lang;
+mod format;
+mod i18n;
+mod rich_md;
+mod settings;
+mod slash;
+mod table;
+
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use blocks::FenceKind;
+use code_lang::{CodeLangPickerState, code_lang_picker_overlay, code_lang_trigger};
+use format::{
+    LinkPopoverState, SmartPasteOutcome, apply_rich_format, format_shortcut_for_key,
+    format_toolbar_overlay, handle_smart_paste, is_image_path, markdown_image_for_path,
+    rich_target_edit_mut, selection_range,
+};
+use i18n::{
+    Language, error_open_dialog, error_read_file, error_save_dialog, error_save_file, expand_lines,
+    jump_to_heading, strings, tab_words,
+};
+#[cfg(test)]
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use rich_md::{
+    EditorBlock, RichBlockKind, apply_block_input_rule, apply_inline_input_rule,
+    blocks_to_markdown, collapsed_editor_gap, compute_ordered_numbers, markdown_to_blocks,
+    merge_rich_edits, new_rich_edit, split_rich_edit,
+};
+use rune::{
+    App, AppSpec, ChromeInsets, Color, Cursor, Cx, El, FileDialogOptions, FileDialogResult,
+    GrowthSpec, HelpKey, Icon, Key, KeyEvent, MAX_LIST_LEVEL, Phase, RichStyle, ScrollSpec, Side,
+    TextEdit, TextStyle, Titlebar, Tx, col, el, icon, memo, rich, row, text, text_input,
+};
+use rune_kit::shell::{
+    TabDragState, TabItem, TabItemStatus, TabOrientation, TabOverflow, TabReorder, TabStrip,
+    WindowTitlebar,
+};
+use rune_kit::{
+    Button, ButtonVariant, CodeEditor, CodeFrame, CodeView, ControlSize, DialogMetrics, IconButton,
+    IconButtonVariant, Kit, Markdown, MarkdownStyle, Menu, MenuItem, ScrollBar, TextArea,
+    TextAreaMetrics, glyphs,
+};
+use settings::{AppearanceSettings, SETTINGS_ICON, SettingsDialogState, Theme, settings_dialog};
+use slash::{
+    SlashCommand, active_slash_query, block_menu_overlay, filter_commands, slash_menu_overlay,
+};
+use table::{TableEditState, render_table_block, subtle_scrollbar_style, table_toolbar_overlay};
+
+const SAMPLE: &str = r#"# Rune Markdown Preview
+
+一个贴近 Claude Desktop 阅读体验的 Markdown 预览器。拖入 `.md` 文件，或从源码模式继续编辑。
+
+## 环境变量
+
+| 环境变量 | 默认值 | 适用范围 | 说明 |
+|:--|:--|:--|:--|
+| `APP_DATA_DIR` | `/var/lib/app` | Core | 数据根目录 |
+| `APP_GRPC_LISTEN` | `0.0.0:1113` | Core | gRPC 监听地址 |
+| `APP_STREAM_LISTEN` | `0.0.0:1114` | Core | 流式 Exec 监听地址 |
+| `APP_LOG_MAX_SIZE` | `5m` | Core | 单个日志文件轮转大小 |
+| `APP_RPC_PORT` | `1112` | RPC | RPC 监听端口 |
+
+## 格式
+
+段落支持 **强调**、*斜体*、`inline code` 和 [链接](https://github.com/anomalyco/rune)。
+
+- 左侧大纲定位章节
+- 代码块带语言标签、复制和折叠
+- 表格、任务列表和引用直接渲染
+
+## 代码
+
+```rust
+fn main() {
+    let document = markdown::load("README.md");
+    for block in document.blocks() {
+        render(block);
+    }
+}
+
+fn render(block: Block) {
+    match block.kind() {
+        BlockKind::Heading => render_heading(block),
+        BlockKind::Table => render_table(block),
+        BlockKind::Code => render_code(block),
+        _ => render_text(block),
+    }
+}
+```
+
+> 拖放 Markdown 文件到窗口任意位置即可打开。
+"#;
+
+const COLLAPSED_CODE_HEIGHT: f32 = 176.0;
+const COLLAPSE_LINE_COUNT: usize = 12;
+const COLLAPSED_PREVIEW_LINES: usize = 14;
+const MAX_RECENT_FILES: usize = 5;
+const TITLEBAR_HEIGHT: f32 = 38.0;
+const OUTLINE_PANEL_WIDTH: f32 = 236.0;
+const OUTLINE_TOTAL_WIDTH: f32 = OUTLINE_PANEL_WIDTH + 1.0;
+
+static MARKDOWN_MARK: Icon = Icon {
+    name: "mdx-mark",
+    view: 24.0,
+    body: concat!(
+        r#"<rect x="4.5" y="3" width="15" height="18" rx="2.5" stroke="currentColor" stroke-width="1.5"/>"#,
+        r#"<path d="M8.5 8.5H15.5M8.5 12H13.5M8.5 15.5H11.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#,
+    ),
+};
+
+static EMPTY_WATERMARK_LOGO: Icon = Icon::svg(
+    "mdx-empty-watermark",
+    concat!(
+        r#"<svg viewBox="0 0 288 84">"#,
+        r#"<path d="M 29 36 L 25 64 M 40 36 L 36 64 M 20 45 H 45 M 19 55 H 44" fill="none" stroke="currentColor" stroke-width="3.6" stroke-opacity="0.58" stroke-linecap="round"/>"#,
+        r#"<path d="M 64 68 V 33 M 64 46 A 14 14 0 0 1 92 46 V 68 M 92 46 A 14 14 0 0 1 120 46 V 68" fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+        r#"<circle cx="158" cy="50" r="18" fill="none" stroke="currentColor" stroke-width="8"/>"#,
+        r#"<path d="M 176 16 V 68" fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="round"/>"#,
+        r#"<path d="M 195 34 L 227 66 M 227 34 L 195 66" fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="round"/>"#,
+        r#"<path d="M 256 36 V 63 M 247 54 L 256 64 L 265 54" fill="none" stroke="currentColor" stroke-width="3.6" stroke-opacity="0.58" stroke-linecap="round" stroke-linejoin="round"/>"#,
+        r#"</svg>"#,
+    ),
+);
+
+static SOURCE_CODE_ICON: Icon = Icon {
+    name: "mdx-source-code",
+    view: 24.0,
+    body: r#"<path d="M8 8L3.5 12L8 16M16 8L20.5 12L16 16M13.5 5.5L10.5 18.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+static PREVIEW_EYE_ICON: Icon = Icon {
+    name: "mdx-preview-eye",
+    view: 24.0,
+    body: concat!(
+        r#"<path d="M2 12s3.8-6.5 10-6.5S22 12 22 12s-3.8 6.5-10 6.5S2 12 2 12Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#,
+        r#"<circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="1.8"/>"#,
+    ),
+};
+
+static GRIP_ICON: Icon = Icon {
+    name: "mdx-grip-dots",
+    view: 16.0,
+    body: concat!(
+        r#"<circle cx="5.5" cy="3.5" r="1.15" fill="currentColor"/>"#,
+        r#"<circle cx="10.5" cy="3.5" r="1.15" fill="currentColor"/>"#,
+        r#"<circle cx="5.5" cy="8" r="1.15" fill="currentColor"/>"#,
+        r#"<circle cx="10.5" cy="8" r="1.15" fill="currentColor"/>"#,
+        r#"<circle cx="5.5" cy="12.5" r="1.15" fill="currentColor"/>"#,
+        r#"<circle cx="10.5" cy="12.5" r="1.15" fill="currentColor"/>"#,
+    ),
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DocumentMode {
+    Preview,
+    Source,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DocumentOrigin {
+    Sample,
+    Untitled,
+    File(PathBuf),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Heading {
+    level: usize,
+    text: String,
+    #[cfg_attr(not(test), allow(dead_code))]
+    offset: usize,
+    key: String,
+}
+
+#[cfg(test)]
+struct ParsedHeading {
+    level: usize,
+    text: String,
+    offset: usize,
+}
+
+#[derive(Clone, Debug)]
+struct BlockDragState {
+    from: usize,
+    origin_y: f32,
+    target_slot: usize,
+    moved: bool,
+}
+
+pub(crate) struct OpenDocument {
+    pub(crate) edit: TextEdit,
+    saved_text: String,
+    origin: DocumentOrigin,
+    mode: DocumentMode,
+    outline_open: bool,
+    expanded_code: Vec<usize>,
+    pub(crate) copied_block: Option<usize>,
+    pub(crate) doc_blocks: Vec<EditorBlock>,
+    ref_defs: String,
+    next_block_id: u64,
+    pub(crate) focused_block: Option<u64>,
+    pub(crate) active_code_block: Option<u64>,
+    pub(crate) slash_dismissed_block: Option<u64>,
+    pub(crate) slash_selected: usize,
+    pub(crate) link_popover: Option<LinkPopoverState>,
+    pub(crate) format_block_picker: bool,
+    pub(crate) code_lang_picker: Option<CodeLangPickerState>,
+    pub(crate) fallback_edit: TextEdit,
+    block_rects: HashMap<u64, [f32; 4]>,
+    block_drag: Option<BlockDragState>,
+    pub(crate) block_menu: Option<usize>,
+    structure_rev: u64,
+    block_revs: HashMap<u64, u64>,
+    cached_headings: Vec<Heading>,
+    cached_row_keys: Vec<String>,
+    cached_ordered_nums: Vec<Option<usize>>,
+    cached_code_indices: Vec<Option<usize>>,
+    cached_row_heights: Vec<f32>,
+    cached_dirty: bool,
+}
+
+impl OpenDocument {
+    fn new(edit: TextEdit, origin: DocumentOrigin) -> Self {
+        let mode = match origin {
+            DocumentOrigin::Untitled => DocumentMode::Source,
+            DocumentOrigin::Sample | DocumentOrigin::File(_) => DocumentMode::Preview,
+        };
+        let saved_text = edit.text.clone();
+        let mut next_block_id = 1u64;
+        let (doc_blocks, ref_defs) = markdown_to_blocks(&saved_text, &mut next_block_id);
+        let mut doc = Self {
+            edit,
+            saved_text,
+            origin,
+            mode,
+            outline_open: false,
+            expanded_code: Vec::new(),
+            copied_block: None,
+            doc_blocks,
+            ref_defs,
+            next_block_id,
+            focused_block: None,
+            active_code_block: None,
+            slash_dismissed_block: None,
+            slash_selected: 0,
+            link_popover: None,
+            format_block_picker: false,
+            code_lang_picker: None,
+            fallback_edit: TextEdit::new(""),
+            block_rects: HashMap::new(),
+            block_drag: None,
+            block_menu: None,
+            structure_rev: 1,
+            block_revs: HashMap::new(),
+            cached_headings: Vec::new(),
+            cached_row_keys: Vec::new(),
+            cached_ordered_nums: Vec::new(),
+            cached_code_indices: Vec::new(),
+            cached_row_heights: Vec::new(),
+            cached_dirty: false,
+        };
+        doc.refresh_block_metadata();
+        doc
+    }
+
+    fn alloc_block_id(&mut self) -> u64 {
+        let id = self.next_block_id;
+        self.next_block_id += 1;
+        id
+    }
+
+    pub(crate) fn bump_block_rev(&mut self, block_id: u64) {
+        let rev = self.block_revs.entry(block_id).or_insert(0);
+        *rev = rev.wrapping_add(1);
+        if self.doc_blocks.iter().any(|b| {
+            matches!(
+                b,
+                EditorBlock::Rich {
+                    id,
+                    kind: RichBlockKind::Heading(_),
+                    ..
+                } if *id == block_id
+            )
+        }) {
+            self.refresh_block_metadata();
+        }
+    }
+
+    pub(crate) fn refresh_block_metadata(&mut self) {
+        let len = self.doc_blocks.len();
+        let mut occurrences: HashMap<(usize, u64), usize> = HashMap::new();
+        let mut headings = Vec::new();
+        let mut row_keys = Vec::with_capacity(len);
+        let mut code_indices = Vec::with_capacity(len);
+        let mut code_counter = 0usize;
+
+        for block in &self.doc_blocks {
+            match block {
+                EditorBlock::Rich {
+                    kind: RichBlockKind::Heading(lvl),
+                    edit,
+                    ..
+                } if !edit.text.trim().is_empty() => {
+                    let level = *lvl as usize;
+                    let digest = fnv1a(&edit.text);
+                    let occ = occurrences.entry((level, digest)).or_insert(0);
+                    let key = format!("h{level}-{digest:016x}-{occ}");
+                    *occ += 1;
+                    headings.push(Heading {
+                        level,
+                        text: edit.text.clone(),
+                        offset: 0,
+                        key: key.clone(),
+                    });
+                    row_keys.push(key);
+                    code_indices.push(None);
+                }
+                EditorBlock::Code { id, .. } => {
+                    row_keys.push(format!("doc-block-{id}"));
+                    code_indices.push(Some(code_counter));
+                    code_counter += 1;
+                }
+                _ => {
+                    row_keys.push(format!("doc-block-{}", block.id()));
+                    code_indices.push(None);
+                }
+            }
+        }
+
+        let ordered_nums = compute_ordered_numbers(&self.doc_blocks);
+        let row_heights: Vec<f32> = self
+            .doc_blocks
+            .iter()
+            .enumerate()
+            .map(|(i, block)| {
+                let prev = i.checked_sub(1).and_then(|p| self.doc_blocks.get(p));
+                estimate_block_height(prev, block, false)
+            })
+            .collect();
+        let keys_changed = self.cached_row_keys != row_keys;
+        self.cached_headings = headings;
+        self.cached_row_keys = row_keys;
+        self.cached_ordered_nums = ordered_nums;
+        self.cached_code_indices = code_indices;
+        self.cached_row_heights = row_heights;
+        if keys_changed {
+            self.structure_rev = self.structure_rev.wrapping_add(1);
+            let live_ids: HashSet<u64> = self.doc_blocks.iter().map(EditorBlock::id).collect();
+            self.block_revs.retain(|id, _| live_ids.contains(id));
+            self.block_rects.retain(|id, _| live_ids.contains(id));
+        }
+    }
+
+    pub(crate) fn update_dirty_flag(&mut self) {
+        self.cached_dirty = self.edit.text != self.saved_text;
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.cached_dirty
+    }
+
+    pub(crate) fn reload_blocks_from_markdown(&mut self) {
+        self.clear_editor_focus();
+        let (blocks, ref_defs) = markdown_to_blocks(&self.edit.text, &mut self.next_block_id);
+        self.doc_blocks = blocks;
+        self.ref_defs = ref_defs;
+        self.update_dirty_flag();
+        self.refresh_block_metadata();
+    }
+
+    pub(crate) fn sync_blocks_to_markdown(&mut self) {
+        let serialized = blocks_to_markdown(&self.doc_blocks, &self.ref_defs);
+        if self.edit.text != serialized {
+            self.edit.text = serialized;
+            let len = self.edit.text.len();
+            self.edit.anchor = self.edit.anchor.min(len);
+            self.edit.focus = self.edit.focus.min(len);
+            self.copied_block = None;
+            self.update_dirty_flag();
+        }
+    }
+
+    pub(crate) fn clear_editor_focus(&mut self) {
+        for block in &mut self.doc_blocks {
+            match block {
+                EditorBlock::Rich { edit, .. } | EditorBlock::Code { edit, .. } => {
+                    edit.focused = false;
+                }
+                EditorBlock::Table { table, .. } => table.clear_focus(),
+                EditorBlock::Rule { .. } | EditorBlock::Html { .. } => {}
+            }
+        }
+        self.focused_block = None;
+        self.active_code_block = None;
+        self.link_popover = None;
+        self.format_block_picker = false;
+        self.code_lang_picker = None;
+        self.block_menu = None;
+        self.block_drag = None;
+    }
+
+    pub(crate) fn set_code_block_language(&mut self, block_id: u64, lang: &str) -> bool {
+        let trimmed = lang.split_whitespace().next().unwrap_or("").trim();
+        let next_lang = if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("plain")
+            || trimmed.eq_ignore_ascii_case("plaintext")
+            || trimmed.eq_ignore_ascii_case("text")
+            || trimmed.eq_ignore_ascii_case("txt")
+        {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        };
+        let Some(EditorBlock::Code {
+            language, fence, ..
+        }) = self
+            .doc_blocks
+            .iter_mut()
+            .find(|b| matches!(b, EditorBlock::Code { id, .. } if *id == block_id))
+        else {
+            return false;
+        };
+        *language = next_lang.clone();
+        blocks::set_fence_language(fence, next_lang.as_deref());
+        self.bump_block_rev(block_id);
+        self.sync_blocks_to_markdown();
+        true
+    }
+
+    fn focus_rich_block(&mut self, block_id: u64, caret: Option<usize>) {
+        for block in &mut self.doc_blocks {
+            match block {
+                EditorBlock::Rich { id, edit, .. } if *id == block_id => {
+                    edit.focused = true;
+                    if let Some(pos) = caret {
+                        let clamped = pos.min(edit.text.len());
+                        edit.set_caret(clamped);
+                    }
+                }
+                EditorBlock::Rich { edit, .. } | EditorBlock::Code { edit, .. } => {
+                    edit.focused = false;
+                }
+                EditorBlock::Table { table, .. } => table.clear_focus(),
+                EditorBlock::Rule { .. } | EditorBlock::Html { .. } => {}
+            }
+        }
+        self.focused_block = Some(block_id);
+        self.active_code_block = None;
+        self.link_popover = None;
+        self.format_block_picker = false;
+        self.code_lang_picker = None;
+        self.block_menu = None;
+    }
+
+    fn insert_paragraph_at(&mut self, index: usize, tx: &mut Tx) {
+        self.block_menu = None;
+        self.block_drag = None;
+        self.code_lang_picker = None;
+        let id = self.alloc_block_id();
+        let mut edit = new_rich_edit("", Vec::new());
+        edit.focused = true;
+        let pos = index.min(self.doc_blocks.len());
+        self.doc_blocks.insert(
+            pos,
+            EditorBlock::Rich {
+                id,
+                kind: RichBlockKind::Paragraph,
+                edit,
+            },
+        );
+        self.focus_rich_block(id, Some(0));
+        self.refresh_block_metadata();
+        self.sync_blocks_to_markdown();
+        tx.focus(format!("rich-block-{id}"), false);
+    }
+
+    fn append_new_block(&mut self, tx: &mut Tx) {
+        self.block_menu = None;
+        self.block_drag = None;
+        if let Some(EditorBlock::Rich {
+            id,
+            kind: RichBlockKind::Paragraph,
+            edit,
+        }) = self.doc_blocks.last()
+            && edit.text.is_empty()
+        {
+            let target_id = *id;
+            self.focus_rich_block(target_id, Some(0));
+            tx.focus(format!("rich-block-{target_id}"), false);
+            return;
+        }
+        let len = self.doc_blocks.len();
+        self.insert_paragraph_at(len, tx);
+    }
+
+    pub(crate) fn apply_slash_command(
+        &mut self,
+        block_id: u64,
+        cmd: SlashCommand,
+        lang: Language,
+        tx: &mut Tx,
+    ) {
+        let Some(idx) = self.doc_blocks.iter().position(|b| b.id() == block_id) else {
+            return;
+        };
+        self.slash_dismissed_block = None;
+        self.slash_selected = 0;
+
+        match cmd {
+            SlashCommand::CodeBlock => {
+                let code_id = self.alloc_block_id();
+                let mut edit = TextEdit::new("");
+                edit.focused = true;
+                self.doc_blocks[idx] = EditorBlock::Code {
+                    id: code_id,
+                    language: None,
+                    fence: FenceKind::Fenced {
+                        marker: '`',
+                        len: 3,
+                        info: String::new(),
+                        indent: String::new(),
+                    },
+                    edit,
+                };
+                self.focused_block = Some(code_id);
+                self.active_code_block = Some(code_id);
+                self.refresh_block_metadata();
+                self.sync_blocks_to_markdown();
+                tx.focus(format!("code-editor-{code_id}/input"), false);
+            }
+            SlashCommand::Rule => {
+                let rule_id = self.alloc_block_id();
+                self.doc_blocks[idx] = EditorBlock::Rule { id: rule_id };
+                self.insert_paragraph_at(idx + 1, tx);
+            }
+            SlashCommand::Table => {
+                let table_id = self.alloc_block_id();
+                self.doc_blocks[idx] = EditorBlock::Table {
+                    id: table_id,
+                    table: Box::new(TableEditState::default_new(lang)),
+                };
+                self.focused_block = Some(table_id);
+                self.active_code_block = None;
+                self.refresh_block_metadata();
+                self.sync_blocks_to_markdown();
+                tx.focus(table::cell_key(table_id, 0, 0), false);
+            }
+            _ => {
+                let target_kind = match cmd {
+                    SlashCommand::Heading1 => RichBlockKind::Heading(1),
+                    SlashCommand::Heading2 => RichBlockKind::Heading(2),
+                    SlashCommand::Heading3 => RichBlockKind::Heading(3),
+                    SlashCommand::Paragraph => RichBlockKind::Paragraph,
+                    SlashCommand::BulletList => RichBlockKind::Bullet(0),
+                    SlashCommand::OrderedList => RichBlockKind::Numbered(0),
+                    SlashCommand::TaskList => RichBlockKind::Task {
+                        level: 0,
+                        checked: false,
+                    },
+                    SlashCommand::Quote => RichBlockKind::Quote,
+                    SlashCommand::CodeBlock | SlashCommand::Table | SlashCommand::Rule => {
+                        unreachable!()
+                    }
+                };
+                if let EditorBlock::Rich { kind, edit, .. } = &mut self.doc_blocks[idx] {
+                    *kind = target_kind;
+                    *edit = new_rich_edit("", Vec::new());
+                    edit.focused = true;
+                }
+                self.focus_rich_block(block_id, Some(0));
+                self.bump_block_rev(block_id);
+                self.refresh_block_metadata();
+                self.sync_blocks_to_markdown();
+                tx.focus(format!("rich-block-{block_id}"), false);
+            }
+        }
+    }
+
+    pub(crate) fn open_link_popover(
+        &mut self,
+        block_id: u64,
+        table_cell: Option<(usize, usize)>,
+        tx: &mut Tx,
+    ) {
+        let Some(edit) = rich_target_edit_mut(&mut self.doc_blocks, block_id, table_cell) else {
+            return;
+        };
+        let Some(range) = selection_range(edit) else {
+            return;
+        };
+        let existing = edit.active_link().unwrap_or("").to_owned();
+        let mut url_edit = TextEdit::new(existing);
+        url_edit.set_selection(0, url_edit.text.len());
+        url_edit.focused = true;
+        self.format_block_picker = false;
+        self.link_popover = Some(LinkPopoverState {
+            block_id,
+            table_cell,
+            range,
+            url_edit,
+        });
+        tx.focus("link-url-input", true);
+    }
+
+    pub(crate) fn apply_link_popover(&mut self, tx: &mut Tx) {
+        let Some(lp) = self.link_popover.take() else {
+            return;
+        };
+        let url = lp.url_edit.text.trim().to_owned();
+        if let Some(edit) = rich_target_edit_mut(&mut self.doc_blocks, lp.block_id, lp.table_cell) {
+            let lo = lp.range.start.min(edit.text.len());
+            let hi = lp.range.end.min(edit.text.len());
+            edit.set_selection(lo, hi);
+            if url.is_empty() {
+                edit.set_link(None);
+            } else {
+                edit.set_link(Some(&url));
+            }
+            edit.set_caret(hi);
+            edit.focused = true;
+        }
+        self.bump_block_rev(lp.block_id);
+        self.sync_blocks_to_markdown();
+        let key = match lp.table_cell {
+            Some((r, c)) => table::cell_key(lp.block_id, r, c),
+            None => format!("rich-block-{}", lp.block_id),
+        };
+        tx.focus(key, false);
+    }
+
+    pub(crate) fn remove_link_popover(&mut self, tx: &mut Tx) {
+        let Some(lp) = self.link_popover.take() else {
+            return;
+        };
+        if let Some(edit) = rich_target_edit_mut(&mut self.doc_blocks, lp.block_id, lp.table_cell) {
+            let lo = lp.range.start.min(edit.text.len());
+            let hi = lp.range.end.min(edit.text.len());
+            edit.set_selection(lo, hi);
+            edit.set_link(None);
+            edit.set_caret(hi);
+            edit.focused = true;
+        }
+        self.bump_block_rev(lp.block_id);
+        self.sync_blocks_to_markdown();
+        let key = match lp.table_cell {
+            Some((r, c)) => table::cell_key(lp.block_id, r, c),
+            None => format!("rich-block-{}", lp.block_id),
+        };
+        tx.focus(key, false);
+    }
+
+    pub(crate) fn move_block_slot(&mut self, from: usize, target_slot: usize) -> bool {
+        let len = self.doc_blocks.len();
+        if from >= len || target_slot > len || target_slot == from || target_slot == from + 1 {
+            return false;
+        }
+        let item = self.doc_blocks.remove(from);
+        let dest = if target_slot > from {
+            target_slot - 1
+        } else {
+            target_slot
+        };
+        self.doc_blocks.insert(dest, item);
+        self.block_rects.clear();
+        self.refresh_block_metadata();
+        self.sync_blocks_to_markdown();
+        true
+    }
+
+    pub(crate) fn duplicate_editor_block(&mut self, index: usize) -> bool {
+        let Some(src) = self.doc_blocks.get(index).cloned() else {
+            return false;
+        };
+        let new_id = self.alloc_block_id();
+        self.doc_blocks
+            .insert(index + 1, src.clone_with_new_id(new_id));
+        self.block_rects.clear();
+        self.refresh_block_metadata();
+        self.sync_blocks_to_markdown();
+        true
+    }
+
+    pub(crate) fn delete_editor_block(&mut self, index: usize) -> bool {
+        if index >= self.doc_blocks.len() {
+            return false;
+        }
+        let removed_id = self.doc_blocks.remove(index).id();
+        if self.focused_block == Some(removed_id) {
+            self.focused_block = None;
+        }
+        if self.active_code_block == Some(removed_id) {
+            self.active_code_block = None;
+        }
+        self.block_rects.clear();
+        self.refresh_block_metadata();
+        self.sync_blocks_to_markdown();
+        true
+    }
+
+    fn sample() -> Self {
+        Self::new(TextEdit::new(SAMPLE), DocumentOrigin::Sample)
+    }
+
+    fn blank() -> Self {
+        let mut edit = TextEdit::new("");
+        edit.focused = true;
+        Self::new(edit, DocumentOrigin::Untitled)
+    }
+
+    fn file(contents: String, path: PathBuf) -> Self {
+        Self::new(TextEdit::new(contents), DocumentOrigin::File(path))
+    }
+
+    pub(crate) fn path(&self) -> Option<&Path> {
+        match &self.origin {
+            DocumentOrigin::File(path) => Some(path.as_path()),
+            DocumentOrigin::Sample | DocumentOrigin::Untitled => None,
+        }
+    }
+
+    fn title(&self, lang: Language) -> String {
+        match &self.origin {
+            DocumentOrigin::Sample => "README.md".to_owned(),
+            DocumentOrigin::Untitled => strings(lang).untitled_doc.to_owned(),
+            DocumentOrigin::File(path) => file_name(path),
+        }
+    }
+}
+
+enum TabContent {
+    Empty,
+    Document(Box<OpenDocument>),
+}
+
+struct Tab {
+    id: u64,
+    content: TabContent,
+}
+
+impl Tab {
+    fn empty(id: u64) -> Self {
+        Self {
+            id,
+            content: TabContent::Empty,
+        }
+    }
+
+    fn document(id: u64, doc: OpenDocument) -> Self {
+        Self {
+            id,
+            content: TabContent::Document(Box::new(doc)),
+        }
+    }
+
+    fn key_id(&self) -> String {
+        self.id.to_string()
+    }
+
+    fn title(&self, lang: Language) -> String {
+        match &self.content {
+            TabContent::Empty => strings(lang).new_tab.to_owned(),
+            TabContent::Document(doc) => doc.title(lang),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!(self.content, TabContent::Empty)
+    }
+
+    fn as_document(&self) -> Option<&OpenDocument> {
+        match &self.content {
+            TabContent::Empty => None,
+            TabContent::Document(doc) => Some(doc),
+        }
+    }
+
+    fn as_document_mut(&mut self) -> Option<&mut OpenDocument> {
+        match &mut self.content {
+            TabContent::Empty => None,
+            TabContent::Document(doc) => Some(doc),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct TabContextMenuState {
+    tab_id: u64,
+    x: f32,
+    y: f32,
+}
+
+pub(crate) struct State {
+    tabs: Vec<Tab>,
+    active: usize,
+    next_tab_id: u64,
+    tab_drag: TabDragState,
+    tab_context_menu: Option<TabContextMenuState>,
+    recent: Vec<PathBuf>,
+    pub(crate) appearance: AppearanceSettings,
+    pub(crate) settings: Option<SettingsDialogState>,
+    drag_over: bool,
+    error: Option<String>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            tabs: vec![Tab::document(1, OpenDocument::sample())],
+            active: 0,
+            next_tab_id: 2,
+            tab_drag: TabDragState::default(),
+            tab_context_menu: None,
+            recent: Vec::new(),
+            appearance: AppearanceSettings::default(),
+            settings: None,
+            drag_over: false,
+            error: None,
+        }
+    }
+}
+
+impl State {
+    fn alloc_tab_id(&mut self) -> u64 {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        id
+    }
+
+    fn active_tab(&self) -> &Tab {
+        &self.tabs[self.active]
+    }
+
+    pub(crate) fn active_document(&self) -> Option<&OpenDocument> {
+        self.active_tab().as_document()
+    }
+
+    pub(crate) fn active_document_mut(&mut self) -> Option<&mut OpenDocument> {
+        self.tabs[self.active].as_document_mut()
+    }
+
+    fn commit_active_document_block(&mut self) {
+        if let Some(doc) = self.active_document_mut() {
+            doc.clear_editor_focus();
+        }
+    }
+
+    fn reset_to_empty(&mut self) {
+        self.tabs = vec![Tab::empty(1)];
+        self.active = 0;
+        self.next_tab_id = 2;
+        self.tab_context_menu = None;
+        self.error = None;
+    }
+
+    fn new_empty_tab(&mut self) {
+        self.commit_active_document_block();
+        self.tab_context_menu = None;
+        let id = self.alloc_tab_id();
+        self.tabs.push(Tab::empty(id));
+        self.active = self.tabs.len() - 1;
+        self.error = None;
+    }
+
+    fn select_tab_by_id(&mut self, id: &str) {
+        self.tab_context_menu = None;
+        if let Some(idx) = self.tabs.iter().position(|t| t.key_id() == id) {
+            self.commit_active_document_block();
+            self.active = idx;
+            self.error = None;
+        }
+    }
+
+    fn close_tab_by_id(&mut self, id: &str) {
+        self.tab_context_menu = None;
+        let Some(idx) = self.tabs.iter().position(|t| t.key_id() == id) else {
+            return;
+        };
+        if self.tabs.len() > 1 {
+            self.tabs.remove(idx);
+            if idx < self.active {
+                self.active -= 1;
+            } else if self.active >= self.tabs.len() {
+                self.active = self.tabs.len() - 1;
+            }
+            self.error = None;
+        } else if !self.tabs[0].is_empty() {
+            self.tabs[0].content = TabContent::Empty;
+            self.active = 0;
+            self.error = None;
+        }
+    }
+
+    fn close_other_tabs(&mut self, id: &str) {
+        self.tab_context_menu = None;
+        let Some(idx) = self.tabs.iter().position(|t| t.key_id() == id) else {
+            return;
+        };
+        if self.tabs.len() <= 1 {
+            return;
+        }
+        if self.active != idx {
+            self.commit_active_document_block();
+        }
+        let keep = self.tabs.remove(idx);
+        self.tabs.clear();
+        self.tabs.push(keep);
+        self.active = 0;
+        self.error = None;
+    }
+
+    fn close_tabs_to_left(&mut self, id: &str) {
+        self.tab_context_menu = None;
+        let Some(idx) = self.tabs.iter().position(|t| t.key_id() == id) else {
+            return;
+        };
+        if idx == 0 {
+            return;
+        }
+        if self.active < idx {
+            self.commit_active_document_block();
+        }
+        self.tabs.drain(0..idx);
+        self.active = self.active.saturating_sub(idx);
+        self.error = None;
+    }
+
+    fn close_tabs_to_right(&mut self, id: &str) {
+        self.tab_context_menu = None;
+        let Some(idx) = self.tabs.iter().position(|t| t.key_id() == id) else {
+            return;
+        };
+        if idx + 1 >= self.tabs.len() {
+            return;
+        }
+        if self.active > idx {
+            self.commit_active_document_block();
+        }
+        self.tabs.truncate(idx + 1);
+        self.active = self.active.min(idx);
+        self.error = None;
+    }
+
+    fn close_active_tab(&mut self) -> bool {
+        if self.tabs.len() == 1 && self.tabs[0].is_empty() {
+            return false;
+        }
+        let id = self.active_tab().key_id();
+        self.close_tab_by_id(&id);
+        true
+    }
+
+    fn reorder_tab(&mut self, reorder: TabReorder) {
+        self.tab_context_menu = None;
+        let len = self.tabs.len();
+        if reorder.from >= len || reorder.to >= len || reorder.from == reorder.to {
+            return;
+        }
+        let active_id = self.active_tab().id;
+        let tab = self.tabs.remove(reorder.from);
+        self.tabs.insert(reorder.to, tab);
+        if let Some(idx) = self.tabs.iter().position(|t| t.id == active_id) {
+            self.active = idx;
+        }
+    }
+
+    fn cycle_tab(&mut self, delta: isize) {
+        self.tab_context_menu = None;
+        let len = self.tabs.len();
+        if len <= 1 {
+            return;
+        }
+        self.commit_active_document_block();
+        self.active = (self.active as isize + delta).rem_euclid(len as isize) as usize;
+        self.error = None;
+    }
+
+    fn open_document_in_tab(&mut self, doc: OpenDocument) {
+        self.tab_context_menu = None;
+        if let DocumentOrigin::File(ref path) = doc.origin
+            && let Some(idx) = self.tabs.iter().position(|t| {
+                matches!(
+                    &t.content,
+                    TabContent::Document(d) if matches!(&d.origin, DocumentOrigin::File(p) if p == path)
+                )
+            })
+        {
+            self.commit_active_document_block();
+            if let TabContent::Document(existing) = &mut self.tabs[idx].content {
+                existing.edit = doc.edit;
+                existing.saved_text = doc.saved_text;
+                existing.copied_block = None;
+                existing.reload_blocks_from_markdown();
+            }
+            self.active = idx;
+            return;
+        }
+        self.commit_active_document_block();
+        if self.active_tab().is_empty() {
+            self.tabs[self.active].content = TabContent::Document(Box::new(doc));
+        } else {
+            let id = self.alloc_tab_id();
+            self.tabs.push(Tab::document(id, doc));
+            self.active = self.tabs.len() - 1;
+        }
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
+fn parent_name(path: &Path) -> Option<String> {
+    path.parent()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn record_recent(recent: &mut Vec<PathBuf>, path: PathBuf) {
+    recent.retain(|p| p != &path);
+    recent.insert(0, path);
+    recent.truncate(MAX_RECENT_FILES);
+}
+
+fn load_file(s: &mut State, path: &Path) {
+    match std::fs::read_to_string(path) {
+        Ok(contents) => {
+            let path_buf = path.to_path_buf();
+            s.open_document_in_tab(OpenDocument::file(contents, path_buf.clone()));
+            record_recent(&mut s.recent, path_buf);
+            s.error = None;
+        }
+        Err(e) => {
+            s.error = Some(error_read_file(s.appearance.language, &file_name(path), &e));
+        }
+    }
+}
+
+fn fnv1a(text: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for b in text.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+#[cfg(test)]
+fn parse_headings(source: &str) -> Vec<ParsedHeading> {
+    let options =
+        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    let mut found = Vec::new();
+    let mut container_depth = 0usize;
+    let mut current: Option<ParsedHeading> = None;
+
+    for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Heading { level, .. }) if container_depth == 0 => {
+                let offset = source[..range.start].rfind('\n').map_or(0, |i| i + 1);
+                current = Some(ParsedHeading {
+                    level: level as usize,
+                    text: String::new(),
+                    offset,
+                });
+            }
+            Event::Start(Tag::BlockQuote(_) | Tag::List(_) | Tag::Item) => container_depth += 1,
+            Event::End(TagEnd::BlockQuote(_) | TagEnd::List(_) | TagEnd::Item) => {
+                container_depth -= 1;
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                if let Some(heading) = current.take()
+                    && !heading.text.trim().is_empty()
+                {
+                    found.push(heading);
+                }
+            }
+            Event::Text(text) | Event::Code(text) => {
+                if let Some(heading) = &mut current {
+                    heading.text.push_str(&text);
+                }
+            }
+            Event::SoftBreak => {
+                if let Some(heading) = &mut current
+                    && !heading.text.is_empty()
+                {
+                    heading.text.push(' ');
+                }
+            }
+            Event::HardBreak => {
+                if let Some(heading) = &mut current {
+                    heading.text.push('\n');
+                }
+            }
+            _ => {}
+        }
+    }
+
+    found
+}
+
+#[cfg(test)]
+fn headings(source: &str) -> Vec<Heading> {
+    let mut occurrences: HashMap<(usize, u64), usize> = HashMap::new();
+    parse_headings(source)
+        .into_iter()
+        .map(|parsed| {
+            let ParsedHeading {
+                level,
+                text,
+                offset,
+            } = parsed;
+            let digest = fnv1a(&text);
+            let occurrence = occurrences.entry((level, digest)).or_insert(0);
+            let key = format!("h{level}-{digest:016x}-{occurrence}");
+            *occurrence += 1;
+            Heading {
+                level,
+                text,
+                offset,
+                key,
+            }
+        })
+        .collect()
+}
+
+fn open_dialog_result(s: &mut State, result: FileDialogResult) {
+    match result {
+        Ok(Some(path)) => load_file(s, &path),
+        Ok(None) => {}
+        Err(e) => s.error = Some(error_open_dialog(s.appearance.language, &e)),
+    }
+}
+
+fn request_open_file(s: &mut State, tx: &mut Tx) {
+    s.error = None;
+    let t = strings(s.appearance.language);
+    let options = FileDialogOptions {
+        title: t.open_markdown_title.into(),
+        filters: vec![
+            (
+                "Markdown".into(),
+                vec!["md".into(), "markdown".into(), "mdx".into()],
+            ),
+            (t.all_files_filter.into(), vec!["*".into()]),
+        ],
+        ..Default::default()
+    };
+    tx.open_file(options, |s: &mut State, result, _| {
+        open_dialog_result(s, result);
+    });
+}
+
+fn open_blank_document(s: &mut State) {
+    s.open_document_in_tab(OpenDocument::blank());
+    s.error = None;
+}
+
+fn open_sample_document(s: &mut State) {
+    s.open_document_in_tab(OpenDocument::sample());
+    s.error = None;
+}
+
+fn write_document_to_path(s: &mut State, path: PathBuf) {
+    let contents = {
+        let Some(doc) = s.active_document() else {
+            return;
+        };
+        doc.edit.text.clone()
+    };
+    match std::fs::write(&path, &contents) {
+        Ok(()) => {
+            if let Some(doc) = s.active_document_mut() {
+                doc.saved_text = contents;
+                doc.origin = DocumentOrigin::File(path.clone());
+                doc.update_dirty_flag();
+            }
+            record_recent(&mut s.recent, path);
+            s.error = None;
+        }
+        Err(e) => {
+            s.error = Some(error_save_file(
+                s.appearance.language,
+                &file_name(&path),
+                &e,
+            ));
+        }
+    }
+}
+
+fn save_dialog_result(s: &mut State, result: FileDialogResult) {
+    match result {
+        Ok(Some(path)) => write_document_to_path(s, path),
+        Ok(None) => {}
+        Err(e) => s.error = Some(error_save_dialog(s.appearance.language, &e)),
+    }
+}
+
+fn request_save_as(s: &mut State, tx: &mut Tx) {
+    s.error = None;
+    let lang = s.appearance.language;
+    let t = strings(lang);
+    let default_name = s
+        .active_document()
+        .map(|doc| doc.title(lang))
+        .unwrap_or_else(|| t.untitled_doc.to_owned());
+    let options = FileDialogOptions {
+        title: t.save_markdown_title.into(),
+        file_name: Some(default_name),
+        filters: vec![
+            (
+                "Markdown".into(),
+                vec!["md".into(), "markdown".into(), "mdx".into()],
+            ),
+            (t.all_files_filter.into(), vec!["*".into()]),
+        ],
+        ..Default::default()
+    };
+    tx.save_file(options, |s: &mut State, result, _| {
+        save_dialog_result(s, result);
+    });
+}
+
+fn save_active_document(s: &mut State, tx: &mut Tx) {
+    let existing_path = s.active_document().and_then(|doc| match &doc.origin {
+        DocumentOrigin::File(path) => Some(path.clone()),
+        DocumentOrigin::Sample | DocumentOrigin::Untitled => None,
+    });
+    if let Some(path) = existing_path {
+        write_document_to_path(s, path);
+    } else if s.active_document().is_some() {
+        request_save_as(s, tx);
+    }
+}
+
+fn shortcut_label(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("⌘{key}")
+    } else {
+        format!("Ctrl+{key}")
+    }
+}
+
+fn shortcut_help_keys(key: &'static str) -> [HelpKey; 2] {
+    if cfg!(target_os = "macos") {
+        [HelpKey::cmd(), HelpKey::text(key)]
+    } else {
+        [HelpKey::text("Ctrl"), HelpKey::text(key)]
+    }
+}
+
+fn toggle_document_mode(s: &mut State) {
+    if let Some(document) = s.active_document_mut() {
+        document.clear_editor_focus();
+        document.mode = match document.mode {
+            DocumentMode::Preview => {
+                document.outline_open = false;
+                DocumentMode::Source
+            }
+            DocumentMode::Source => {
+                document.reload_blocks_from_markdown();
+                DocumentMode::Preview
+            }
+        };
+    }
+}
+
+fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.mods.cmd && !ev.mods.alt && !ev.mods.shift && ev.key == Key::Text(",".into()) {
+        s.tab_context_menu = None;
+        if s.settings.is_some() {
+            s.settings = None;
+        } else {
+            s.commit_active_document_block();
+            s.settings = Some(SettingsDialogState::default());
+        }
+        return true;
+    }
+    if s.settings.is_some() {
+        return false;
+    }
+    if ev.key == Key::Escape && s.tab_context_menu.is_some() {
+        s.tab_context_menu = None;
+        return true;
+    }
+    if ev.key == Key::Escape
+        && let Some(doc) = s.active_document_mut()
+    {
+        if doc.code_lang_picker.is_some() {
+            doc.code_lang_picker = None;
+            return true;
+        }
+        if doc.block_menu.is_some() {
+            doc.block_menu = None;
+            return true;
+        }
+    }
+    if ev.key == Key::Tab && ev.mods.ctrl && !ev.mods.alt {
+        s.cycle_tab(if ev.mods.shift { -1 } else { 1 });
+        return true;
+    }
+    if ev.mods.cmd
+        && !ev.mods.alt
+        && ev.mods.shift
+        && let Key::Text(ref ch) = ev.key
+        && ch.eq_ignore_ascii_case("s")
+    {
+        if s.active_document().is_some() {
+            request_save_as(s, tx);
+            return true;
+        }
+        return false;
+    }
+    if !ev.mods.cmd || ev.mods.alt || ev.mods.shift {
+        return false;
+    }
+    let Key::Text(ref ch) = ev.key else {
+        return false;
+    };
+    if ch.eq_ignore_ascii_case("t") {
+        s.new_empty_tab();
+        true
+    } else if ch.eq_ignore_ascii_case("o") {
+        request_open_file(s, tx);
+        true
+    } else if ch.eq_ignore_ascii_case("n") {
+        open_blank_document(s);
+        true
+    } else if ch.eq_ignore_ascii_case("w") {
+        s.close_active_tab()
+    } else if ch.eq_ignore_ascii_case("s") {
+        if s.active_document().is_some() {
+            save_active_document(s, tx);
+            true
+        } else {
+            false
+        }
+    } else if ch == "/" {
+        if s.active_document().is_some() {
+            toggle_document_mode(s);
+            true
+        } else {
+            false
+        }
+    } else if let Some(n) = ch
+        .chars()
+        .next()
+        .filter(|_| ch.len() == 1)
+        .and_then(|c| c.to_digit(10))
+        && (1..=9).contains(&n)
+    {
+        if n == 9 {
+            if s.tabs.len() > 1 {
+                s.commit_active_document_block();
+                s.active = s.tabs.len() - 1;
+                s.error = None;
+                true
+            } else {
+                false
+            }
+        } else {
+            let idx = (n - 1) as usize;
+            if idx < s.tabs.len() {
+                s.commit_active_document_block();
+                s.active = idx;
+                s.error = None;
+                true
+            } else {
+                false
+            }
+        }
+    } else {
+        false
+    }
+}
+
+fn tab_bar(s: &State, insets: ChromeInsets, k: &Kit, cx: &Cx<State>) -> El {
+    let lang = s.appearance.language;
+    let t = strings(lang);
+    let c = &k.c;
+    let height = if insets.height > 0.0 {
+        insets.height
+    } else {
+        TITLEBAR_HEIGHT
+    };
+    let active_id = s.active_tab().key_id();
+    let only_empty = s.tabs.len() == 1 && s.tabs[0].is_empty();
+    let ctx_tab_id = s.tab_context_menu.as_ref().map(|m| m.tab_id);
+    let items = s.tabs.iter().map(|tab| {
+        let tab_id = tab.id;
+        let dirty = tab.as_document().is_some_and(OpenDocument::is_dirty);
+        TabItem::new(tab.key_id(), tab.title(lang))
+            .icon(if tab.is_empty() {
+                &MARKDOWN_MARK
+            } else {
+                &glyphs::FILE_TEXT
+            })
+            .status(dirty.then_some(TabItemStatus::Attention))
+            .closable(!(only_empty && tab.is_empty()))
+            .marked(ctx_tab_id == Some(tab_id))
+            .decorate(move |el, _| {
+                el.on_secondary_press(move |s: &mut State, press, _| {
+                    s.tab_context_menu = Some(TabContextMenuState {
+                        tab_id,
+                        x: press.x,
+                        y: press.y,
+                    });
+                })
+            })
+    });
+    let new_tab = IconButton::new(&glyphs::PLUS)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Regular)
+        .label(t.new_tab_action)
+        .help(format!("{} ({})", t.new_tab_action, shortcut_label("T")))
+        .on_press(State::new_empty_tab)
+        .build(k)
+        .key("new-tab-button")
+        .no_window_drag();
+    let strip = TabStrip::new("tab-strip", TabOrientation::Horizontal)
+        .fill(c.page)
+        .viewport_width(cx.layout_size("tab-strip").map(|[w, _]| w))
+        .overflow(TabOverflow::HORIZONTAL_DEFAULT)
+        .active(Some(active_id.as_str()))
+        .drag_state(&s.tab_drag, |s: &mut State| &mut s.tab_drag)
+        .words(tab_words(lang))
+        .close_tab_stop(true)
+        .hover_none(true)
+        .tabs(items)
+        .trailing_action(new_tab)
+        .on_select(|s: &mut State, id, _| s.select_tab_by_id(id))
+        .on_close(|s: &mut State, id, _| s.close_tab_by_id(id))
+        .on_reorder(|s: &mut State, r, _| s.reorder_tab(r))
+        .build(k);
+
+    WindowTitlebar::from_insets(insets)
+        .key("tab-bar")
+        .height(height)
+        .leading_padding(8.0)
+        .trailing_padding(8.0)
+        .fill(c.page)
+        .tabs(strip)
+        .build(k)
+}
+
+fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
+    let Some(menu) = &s.tab_context_menu else {
+        return;
+    };
+    let Some(idx) = s.tabs.iter().position(|t| t.id == menu.tab_id) else {
+        return;
+    };
+    let t = strings(s.appearance.language);
+    let only_empty = s.tabs.len() == 1 && s.tabs[0].is_empty();
+    let can_close = !(only_empty && s.tabs[idx].is_empty());
+    let can_close_others = s.tabs.len() > 1;
+    let can_close_left = idx > 0;
+    let can_close_right = idx + 1 < s.tabs.len();
+
+    let id_close = s.tabs[idx].key_id();
+    let id_others = id_close.clone();
+    let id_left = id_close.clone();
+    let id_right = id_close.clone();
+
+    let _ = Menu::new("tab-context")
+        .label(t.tab_context_menu)
+        .at(menu.x, menu.y)
+        .min_width(176.0)
+        .open(true)
+        .modal_secondary_repost(true)
+        .on_close(|s: &mut State| {
+            s.tab_context_menu = None;
+        })
+        .item(
+            MenuItem::new(t.close_tab)
+                .key("tab-ctx-close")
+                .disabled(!can_close)
+                .on_select(move |s: &mut State| s.close_tab_by_id(&id_close)),
+        )
+        .separator()
+        .item(
+            MenuItem::new(t.close_other_tabs)
+                .key("tab-ctx-close-others")
+                .disabled(!can_close_others)
+                .on_select(move |s: &mut State| s.close_other_tabs(&id_others)),
+        )
+        .item(
+            MenuItem::new(t.close_left_tabs)
+                .key("tab-ctx-close-left")
+                .disabled(!can_close_left)
+                .on_select(move |s: &mut State| s.close_tabs_to_left(&id_left)),
+        )
+        .item(
+            MenuItem::new(t.close_right_tabs)
+                .key("tab-ctx-close-right")
+                .disabled(!can_close_right)
+                .on_select(move |s: &mut State| s.close_tabs_to_right(&id_right)),
+        )
+        .build(k, overlays);
+}
+
+fn settings_button(s: &State, k: &Kit) -> El {
+    let t = strings(s.appearance.language);
+    let c = &k.c;
+    let open = s.settings.is_some();
+    let fill = if open {
+        c.layer_02
+    } else {
+        k.alpha(c.bg_base, 0.92)
+    };
+    let border = k.alpha(c.text_base, if k.dark { 0.14 } else { 0.09 });
+    let button = row()
+        .key("settings-button")
+        .role("button")
+        .label(t.settings)
+        .help(t.settings)
+        .help_keys(shortcut_help_keys(","))
+        .help_side(Side::Right)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .pin(Some(10.0), None, None, Some(10.0))
+        .w(32.0)
+        .h(32.0)
+        .center()
+        .radius(8.0)
+        .fill(fill)
+        .border(1.0, border)
+        .hover(c.hover)
+        .press(c.pressed)
+        .on_press(|s: &mut State| {
+            if s.settings.is_some() {
+                s.settings = None;
+            } else {
+                s.commit_active_document_block();
+                s.settings = Some(SettingsDialogState::default());
+            }
+        })
+        .child(
+            icon(&SETTINGS_ICON, 16.0)
+                .color(if open { c.text_base } else { c.icon_muted })
+                .a11y_hidden(),
+        );
+    k.focus_ring(button, 2.0, 2.0)
+}
+
+fn mode_toggle(document: &OpenDocument, lang: Language, k: &Kit) -> El {
+    let t = strings(lang);
+    let c = &k.c;
+    let source_mode = document.mode == DocumentMode::Source;
+    let (label, glyph) = if source_mode {
+        (t.preview, &PREVIEW_EYE_ICON)
+    } else {
+        (t.source, &SOURCE_CODE_ICON)
+    };
+    let fill = if source_mode {
+        c.layer_02
+    } else {
+        k.alpha(c.bg_base, 0.92)
+    };
+    let border = k.alpha(c.text_base, if k.dark { 0.14 } else { 0.09 });
+    let button = row()
+        .key("mode-toggle")
+        .role("button")
+        .label(label)
+        .help(label)
+        .help_keys(shortcut_help_keys("/"))
+        .help_side(Side::Left)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .pin(None, Some(10.0), Some(14.0), None)
+        .w(32.0)
+        .h(32.0)
+        .center()
+        .radius(8.0)
+        .fill(fill)
+        .border(1.0, border)
+        .hover(c.hover)
+        .press(c.pressed)
+        .on_press(toggle_document_mode)
+        .child(
+            icon(glyph, 16.0)
+                .color(if source_mode {
+                    c.text_base
+                } else {
+                    c.icon_muted
+                })
+                .a11y_hidden(),
+        );
+    k.focus_ring(button, 2.0, 2.0)
+}
+
+fn outline_toggle(document: &OpenDocument, lang: Language, k: &Kit) -> El {
+    let t = strings(lang);
+    let c = &k.c;
+    let fill = if document.outline_open {
+        c.layer_02
+    } else {
+        k.alpha(c.page, 0.88)
+    };
+    let button = row()
+        .key("outline-toggle")
+        .role("button")
+        .label(t.outline)
+        .help(t.outline)
+        .help_side(Side::Right)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .absolute(10.0, 10.0)
+        .w(32.0)
+        .h(32.0)
+        .center()
+        .radius(6.0)
+        .fill(fill)
+        .hover(c.hover)
+        .press(c.pressed)
+        .on_press_tx(|s: &mut State, tx| {
+            if let Some(document) = s.active_document_mut() {
+                if document.mode == DocumentMode::Source {
+                    document.reload_blocks_from_markdown();
+                    document.mode = DocumentMode::Preview;
+                    document.outline_open = true;
+                } else {
+                    document.outline_open = !document.outline_open;
+                }
+                tx.instant();
+            }
+        })
+        .child(text("☰").font(k.ty.ui_medium).color(c.icon_muted));
+    k.focus_ring(button, 2.0, 2.0)
+}
+
+fn outline_panel(
+    headings: &[Heading],
+    tab_id: u64,
+    structure_rev: u64,
+    lang: Language,
+    k: &Kit,
+) -> El {
+    let t = strings(lang);
+    let c = &k.c;
+    let dark = k.dark;
+    let panel_kit = k.clone();
+    let list = memo(
+        format!("outline-list-{tab_id}"),
+        (structure_rev, lang, dark),
+        || {
+            let c = &panel_kit.c;
+            let mut list = col().w_full().gap(2.0).padding(8.0).pb(48.0);
+            for h in headings {
+                let key = h.key.clone();
+                let row_key = format!("outline-row-{}", h.key);
+                let label = jump_to_heading(lang, &h.text);
+                let indent = 10.0 + (h.level.saturating_sub(1) as f32) * 14.0;
+                list = list.child(
+                    row()
+                        .key(row_key)
+                        .role("button")
+                        .label(label)
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .w_full()
+                        .h(30.0)
+                        .pl(indent)
+                        .pr(8.0)
+                        .center_y()
+                        .radius(5.0)
+                        .hover(c.hover)
+                        .press(c.pressed)
+                        .on_press_tx(move |_: &mut State, tx| tx.scroll_key_to(key.clone(), 24.0))
+                        .child(
+                            text(h.text.clone())
+                                .font(if h.level == 1 {
+                                    panel_kit.ty.ui_medium
+                                } else {
+                                    panel_kit.ty.ui_compact
+                                })
+                                .color(if h.level == 1 {
+                                    c.text_base
+                                } else {
+                                    c.text_muted
+                                })
+                                .truncate(),
+                        ),
+                );
+            }
+            list
+        },
+    );
+
+    col()
+        .key("outline-panel")
+        .w(OUTLINE_PANEL_WIDTH)
+        .h_full()
+        .fill(c.bg_base)
+        .child(
+            row()
+                .w_full()
+                .h(52.0)
+                .pl(50.0)
+                .pr(14.0)
+                .center_y()
+                .child(text(t.outline).font(k.ty.small_medium).color(c.text_muted)),
+        )
+        .child(
+            col()
+                .key("outline-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(list)
+                .scroll_bar(k),
+        )
+}
+
+pub(crate) fn vertical_rule(k: &Kit) -> El {
+    el().w(1.0).h_full().fill(k.c.border_muted)
+}
+
+pub(crate) fn horizontal_rule(k: &Kit) -> El {
+    el().h(1.0).w_full().fill(k.c.border_muted)
+}
+
+fn markdown_style(k: &Kit, width: f32) -> MarkdownStyle {
+    let hairline = k.alpha(k.c.text_base, if k.dark { 0.18 } else { 0.09 });
+    let soft_fill = k.alpha(k.c.text_base, if k.dark { 0.075 } else { 0.04 });
+    let code_fill = k.alpha(k.c.text_base, if k.dark { 0.09 } else { 0.032 });
+    let thumb = k.alpha(k.c.text_base, if k.dark { 0.30 } else { 0.28 });
+    let thumb_hover = k.alpha(k.c.text_base, if k.dark { 0.48 } else { 0.46 });
+    MarkdownStyle::from_kit(k)
+        .text_width(width)
+        .prose_width(760.0)
+        .prose_center(true)
+        .table_full_width(true)
+        .table_outline(Some(hairline))
+        .table_rules(hairline)
+        .table_header_rule(hairline)
+        .table_header_fill(soft_fill)
+        .table_cell_padding(12.0, 7.0)
+        .table_row_hover(Some(k.c.hover))
+        .table_scroll_bar(thumb, thumb_hover)
+        .inline_code_bg(k.alpha(k.c.text_base, if k.dark { 0.12 } else { 0.06 }))
+        .inline_code_pad(4.0)
+        .code_block(code_fill, hairline)
+        .code_block_padding(14.0, 12.0)
+        .paragraph_margin(0.0, 14.0)
+        .heading_margin(1, 12.0, 16.0)
+        .heading_margin(2, 30.0, 12.0)
+        .list_margin(4.0, 14.0)
+        .quote_margin(12.0, 18.0)
+        .code_margin(12.0, 22.0)
+}
+
+struct CodeFrameMeta {
+    block_id: u64,
+    index: usize,
+    expanded: bool,
+    copied: bool,
+    picker_open: bool,
+    lang: Language,
+    full_source: String,
+    full_lines: usize,
+}
+
+fn preview_code_slice(body: &str, max_lines: usize) -> &str {
+    if max_lines == 0 {
+        return "";
+    }
+    let mut seen = 0usize;
+    for (idx, b) in body.bytes().enumerate() {
+        if b == b'\n' {
+            seen += 1;
+            if seen == max_lines {
+                return &body[..idx];
+            }
+        }
+    }
+    body
+}
+
+fn wrap_code_frame(card: El, language: Option<&str>, meta: CodeFrameMeta, k: &Kit) -> El {
+    let CodeFrameMeta {
+        block_id,
+        index,
+        expanded,
+        copied,
+        picker_open,
+        lang,
+        full_source,
+        full_lines,
+    } = meta;
+    let t = strings(lang);
+    let c = &k.c;
+    let source = full_source;
+    let lines = full_lines;
+    let collapsible = lines > COLLAPSE_LINE_COUNT;
+
+    let copy_label = if copied { t.copied } else { t.copy };
+    let copy = Button::new(copy_label)
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut State, tx| {
+            tx.copy(&source);
+            if let Some(document) = s.active_document_mut() {
+                document.copied_block = Some(index);
+            }
+        })
+        .build(k)
+        .key(format!("copy-code-{index}"));
+
+    let mut controls = row().center_y().gap(4.0);
+    if collapsible {
+        let toggle_label = if expanded {
+            t.collapse.to_owned()
+        } else {
+            expand_lines(lang, lines)
+        };
+        controls = controls.child(
+            Button::new(toggle_label)
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut State| {
+                    if let Some(document) = s.active_document_mut() {
+                        if let Some(at) = document.expanded_code.iter().position(|i| *i == index) {
+                            document.expanded_code.remove(at);
+                        } else {
+                            document.expanded_code.push(index);
+                        }
+                    }
+                })
+                .build(k)
+                .key(format!("expand-code-{index}")),
+        );
+    }
+    controls = controls.child(copy);
+
+    let hairline = k.alpha(c.text_base, if k.dark { 0.18 } else { 0.09 });
+    let fill = k.alpha(c.text_base, if k.dark { 0.09 } else { 0.032 });
+    let header_fill = k.alpha(c.text_base, if k.dark { 0.12 } else { 0.052 });
+    let header = row()
+        .w_full()
+        .h(32.0)
+        .px(10.0)
+        .center_y()
+        .justify_between()
+        .fill(header_fill)
+        .border_sides([0.0, 0.0, 0.5, 0.0], hairline)
+        .child(code_lang_trigger(block_id, language, picker_open, lang, k))
+        .child(controls);
+    let body = if collapsible && !expanded {
+        card.max_h(COLLAPSED_CODE_HEIGHT).clip_soft(18.0)
+    } else {
+        card
+    };
+
+    col().w_full().child(
+        col()
+            .key(format!("code-frame-{index}"))
+            .w_full()
+            .fill(fill)
+            .border(0.5, hairline)
+            .radius(8.0)
+            .clip_rounded(8.0)
+            .child(header)
+            .child(body),
+    )
+}
+
+fn code_frame(card: El, frame: &CodeFrame<'_>, meta: CodeFrameMeta, k: &Kit) -> El {
+    let card = card
+        .fill(Color::TRANSPARENT)
+        .border(0.0, Color::TRANSPARENT)
+        .radius(0.0);
+    wrap_code_frame(card, frame.language, meta, k)
+}
+
+fn rich_style_for_kit(k: &Kit) -> RichStyle {
+    let c = &k.c;
+    let link_color = if k.dark {
+        rune::oklch(0.72, 0.14, 250.0)
+    } else {
+        rune::oklch(0.52, 0.16, 252.0)
+    };
+    RichStyle {
+        code_fg: Some(c.text_base),
+        code_bg: k.alpha(c.text_base, if k.dark { 0.12 } else { 0.06 }),
+        code_block_bg: k.alpha(c.text_base, if k.dark { 0.09 } else { 0.032 }),
+        link: link_color,
+        quote_bar: k.alpha(c.text_base, if k.dark { 0.28 } else { 0.18 }),
+        marker: Some(c.text_muted),
+    }
+}
+
+fn find_rich_block_mut(
+    blocks: &mut [EditorBlock],
+    block_id: u64,
+) -> Option<(usize, &mut RichBlockKind, &mut TextEdit)> {
+    blocks.iter_mut().enumerate().find_map(|(i, b)| match b {
+        EditorBlock::Rich { id, kind, edit } if *id == block_id => Some((i, kind, edit)),
+        _ => None,
+    })
+}
+
+fn find_code_block_mut(blocks: &mut [EditorBlock], block_id: u64) -> Option<&mut TextEdit> {
+    blocks.iter_mut().find_map(|b| match b {
+        EditorBlock::Code { id, edit, .. } if *id == block_id => Some(edit),
+        _ => None,
+    })
+}
+
+struct CodeCardSpec<'a> {
+    block_id: u64,
+    fence: &'a FenceKind,
+    language: Option<&'a str>,
+    body: &'a str,
+    code_index: usize,
+    expanded: bool,
+    copied: bool,
+    picker_open: bool,
+    lang: Language,
+}
+
+fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) -> El {
+    let CodeCardSpec {
+        block_id,
+        fence,
+        language,
+        body,
+        code_index,
+        expanded,
+        copied,
+        picker_open,
+        lang,
+    } = spec;
+    let full_lines = body.lines().count();
+    let collapsible = full_lines > COLLAPSE_LINE_COUNT;
+    let display_body = if collapsible && !expanded && full_lines > COLLAPSED_PREVIEW_LINES {
+        preview_code_slice(body, COLLAPSED_PREVIEW_LINES)
+    } else {
+        body
+    };
+    let meta = CodeFrameMeta {
+        block_id,
+        index: code_index,
+        expanded,
+        copied,
+        picker_open,
+        lang,
+        full_source: body.to_owned(),
+        full_lines,
+    };
+    let inner = if language.is_some_and(|l| l.eq_ignore_ascii_case("diff")) {
+        let style = markdown_style(k, prose_w).prose_center(false);
+        let raw = blocks::serialize_code_block(fence, display_body);
+        let lang_owned = language.map(str::to_owned);
+        let frame_kit = k.clone();
+        Markdown::new(raw)
+            .selectable(true)
+            .scroll_wide(true)
+            .wrap_anywhere(true)
+            .style(style)
+            .code_frame_key((
+                k.dark,
+                expanded,
+                copied,
+                code_index,
+                lang_owned,
+                picker_open,
+                lang,
+                full_lines,
+            ))
+            .code_frame(move |card, frame| {
+                code_frame(
+                    card,
+                    frame,
+                    CodeFrameMeta {
+                        block_id: meta.block_id,
+                        index: meta.index,
+                        expanded: meta.expanded,
+                        copied: meta.copied,
+                        picker_open: meta.picker_open,
+                        lang: meta.lang,
+                        full_source: meta.full_source.clone(),
+                        full_lines: meta.full_lines,
+                    },
+                    &frame_kit,
+                )
+            })
+            .build(k)
+    } else {
+        let code_view = CodeView::new(display_body)
+            .language_opt(language.map(str::to_owned))
+            .style(TextStyle {
+                size: 13.0,
+                line_height: 20.0,
+                ..k.ty.mono
+            })
+            .line_numbers(false)
+            .plain()
+            .padding(14.0, 12.0)
+            .selectable(true)
+            .scroll_bar_styled(subtle_scrollbar_style(k))
+            .build(k);
+        wrap_code_frame(code_view, language, meta, k)
+    };
+    col()
+        .key(format!("code-block-{block_id}"))
+        .w_full()
+        .cursor(Cursor::Text)
+        .on_press_tx(move |s: &mut State, tx| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.clear_editor_focus();
+                doc.active_code_block = Some(block_id);
+                doc.focused_block = Some(block_id);
+                if let Some(edit) = find_code_block_mut(&mut doc.doc_blocks, block_id) {
+                    edit.focused = true;
+                }
+                tx.focus(format!("code-editor-{block_id}/input"), false);
+            }
+        })
+        .child(inner)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_code_editor_card(
+    block_id: u64,
+    language: Option<&str>,
+    edit: &TextEdit,
+    code_index: usize,
+    k: &Kit,
+    copied: bool,
+    picker_open: bool,
+    lang: Language,
+) -> El {
+    let t = strings(lang);
+    let c = &k.c;
+    let hairline = k.alpha(c.text_base, if k.dark { 0.18 } else { 0.09 });
+    let fill = k.alpha(c.text_base, if k.dark { 0.09 } else { 0.032 });
+    let header_fill = k.alpha(c.text_base, if k.dark { 0.12 } else { 0.052 });
+    let copy_source = edit.text.clone();
+    let copy_label = if copied { t.copied } else { t.copy };
+    let copy_btn = Button::new(copy_label)
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut State, tx| {
+            tx.copy(&copy_source);
+            if let Some(document) = s.active_document_mut() {
+                document.copied_block = Some(code_index);
+            }
+        })
+        .build(k)
+        .key(format!("copy-code-{code_index}"));
+    let finish_btn = Button::new(t.done)
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press(|s: &mut State| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.clear_editor_focus();
+            }
+        })
+        .build(k)
+        .key("finish-code-edit");
+    let header = row()
+        .w_full()
+        .h(32.0)
+        .px(10.0)
+        .center_y()
+        .justify_between()
+        .fill(header_fill)
+        .border_sides([0.0, 0.0, 0.5, 0.0], hairline)
+        .child(code_lang_trigger(block_id, language, picker_open, lang, k))
+        .child(row().center_y().gap(4.0).child(finish_btn).child(copy_btn));
+    let lines = edit.text.split('\n').count().clamp(3, 24);
+    let editor = CodeEditor::new(edit)
+        .language_opt(language.map(str::to_owned))
+        .style(TextStyle {
+            size: 13.0,
+            line_height: 20.0,
+            ..k.ty.mono
+        })
+        .line_numbers(true)
+        .plain()
+        .rows(lines)
+        .max_height(460.0)
+        .scroll_bar_styled(subtle_scrollbar_style(k))
+        .label(t.edit_code_block)
+        .on_edit(move |s: &mut State| {
+            let doc = s
+                .active_document_mut()
+                .expect("code editor requires an open document");
+            find_code_block_mut(&mut doc.doc_blocks, block_id).unwrap_or(&mut doc.fallback_edit)
+        })
+        .on_change(move |s: &mut State, _| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.bump_block_rev(block_id);
+                doc.sync_blocks_to_markdown();
+            }
+        })
+        .on_submit(|s: &mut State, _| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.clear_editor_focus();
+            }
+        })
+        .on_key(|s: &mut State, ev, tx| {
+            if ev.key == Key::Escape {
+                if let Some(doc) = s.active_document_mut() {
+                    if doc.code_lang_picker.is_some() {
+                        doc.code_lang_picker = None;
+                        return true;
+                    }
+                    doc.clear_editor_focus();
+                }
+                tx.blur();
+                true
+            } else {
+                false
+            }
+        })
+        .build(k)
+        .key(format!("code-editor-{block_id}"));
+
+    col()
+        .key(format!("code-block-{block_id}"))
+        .w_full()
+        .max_w(760.0)
+        .self_center()
+        .fill(fill)
+        .border(0.5, hairline)
+        .radius(8.0)
+        .clip_rounded(8.0)
+        .child(header)
+        .child(editor)
+}
+
+fn rich_text_style(kind: RichBlockKind, k: &Kit) -> TextStyle {
+    match kind {
+        RichBlockKind::Heading(lvl) => {
+            let (size, weight, lh) = match lvl.clamp(1, 6) {
+                1 => (26.0, 700.0, 36.0),
+                2 => (20.0, 600.0, 30.0),
+                3 => (16.5, 600.0, 25.0),
+                4 => (15.0, 600.0, 22.5),
+                _ => (14.0, 600.0, 21.0),
+            };
+            TextStyle {
+                size,
+                weight,
+                line_height: lh,
+                ..k.ty.body
+            }
+        }
+        RichBlockKind::Quote => TextStyle {
+            size: 14.5,
+            line_height: 23.0,
+            ..k.ty.body
+        },
+        _ => TextStyle {
+            size: 15.0,
+            line_height: 25.0,
+            ..k.ty.body
+        },
+    }
+}
+
+fn estimate_wrapped_lines(text: &str, font_size: f32, avail_w: f32) -> usize {
+    let eff_w = avail_w.max(font_size);
+    let ascii_w = font_size * 0.56;
+    let wide_w = font_size * 1.02;
+    let mut total = 0usize;
+    for line in text.split('\n') {
+        let mut line_w = 0.0f32;
+        for ch in line.chars() {
+            line_w += if ch.is_ascii() { ascii_w } else { wide_w };
+        }
+        total += ((line_w / eff_w).ceil() as usize).max(1);
+    }
+    total.max(1)
+}
+
+fn estimate_block_height(
+    prev: Option<&EditorBlock>,
+    block: &EditorBlock,
+    expanded_code: bool,
+) -> f32 {
+    const PROSE_W: f32 = 760.0;
+    let top_gap = collapsed_editor_gap(prev, block);
+    match block {
+        EditorBlock::Rich { kind, edit, .. } => {
+            let (font_size, lh) = match kind {
+                RichBlockKind::Heading(lvl) => match (*lvl).clamp(1, 6) {
+                    1 => (26.0, 36.0),
+                    2 => (20.0, 30.0),
+                    3 => (16.5, 25.0),
+                    4 => (15.0, 22.5),
+                    _ => (14.0, 21.0),
+                },
+                RichBlockKind::Quote => (14.5, 23.0),
+                _ => (15.0, 25.0),
+            };
+            let indent = match kind {
+                RichBlockKind::Quote => 17.0,
+                RichBlockKind::Bullet(lvl)
+                | RichBlockKind::Numbered(lvl)
+                | RichBlockKind::Task { level: lvl, .. } => {
+                    ((*lvl as f32) * 20.0 + 24.0).min(240.0)
+                }
+                RichBlockKind::Heading(_) | RichBlockKind::Paragraph => 0.0,
+            };
+            let avail_w = (PROSE_W - indent).max(120.0);
+            let lines = estimate_wrapped_lines(&edit.text, font_size, avail_w);
+            let extra = if matches!(kind, RichBlockKind::Quote) {
+                2.0
+            } else {
+                0.0
+            };
+            top_gap + lines as f32 * lh + extra
+        }
+        EditorBlock::Code { edit, .. } => {
+            let full_lines = edit.text.lines().count().max(1);
+            let collapsible = full_lines > COLLAPSE_LINE_COUNT;
+            if collapsible && !expanded_code {
+                top_gap + 32.0 + COLLAPSED_CODE_HEIGHT + 1.0
+            } else {
+                top_gap + 32.0 + (full_lines as f32 * 20.0 + 24.0) + 1.0
+            }
+        }
+        EditorBlock::Table { table, .. } => {
+            let cols = table.col_count().max(1);
+            let col_w =
+                ((PROSE_W - 2.0 - cols.saturating_sub(1) as f32) / cols as f32 - 24.0).max(48.0);
+            let row_height = |cells: &[TextEdit]| -> f32 {
+                let max_lines = cells
+                    .iter()
+                    .map(|c| estimate_wrapped_lines(&c.text, 13.5, col_w))
+                    .max()
+                    .unwrap_or(1);
+                (max_lines as f32 * 21.0 + 16.0).max(37.0)
+            };
+            let mut total_rows_h = row_height(&table.headers);
+            for row_cells in &table.rows {
+                total_rows_h += 1.0 + row_height(row_cells);
+            }
+            top_gap + total_rows_h + 2.0
+        }
+        EditorBlock::Rule { .. } => top_gap + 21.0,
+        EditorBlock::Html { raw, .. } => top_gap + raw.lines().count().max(1) as f32 * 22.0 + 12.0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rich_block_widget(
+    block_id: u64,
+    kind: RichBlockKind,
+    edit: &TextEdit,
+    ordered_num: Option<usize>,
+    rich_style: RichStyle,
+    focused_here: bool,
+    lang: Language,
+    k: &Kit,
+) -> El {
+    let t = strings(lang);
+    let c = &k.c;
+    let font_style = rich_text_style(kind, k);
+    let text_color = match kind {
+        RichBlockKind::Quote => c.text_muted,
+        RichBlockKind::Task { checked: true, .. } => c.text_muted,
+        _ => c.text_base,
+    };
+
+    let field = if !focused_here {
+        let mut box_el = col()
+            .key(format!("rich-block-{block_id}"))
+            .label(kind.a11y_label(lang))
+            .w_full()
+            .min_h(font_style.line_height)
+            .cursor(Cursor::Text)
+            .on_press_tx(move |s: &mut State, tx| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.focus_rich_block(block_id, Some(usize::MAX));
+                    doc.bump_block_rev(block_id);
+                    tx.focus(format!("rich-block-{block_id}"), false);
+                }
+            });
+        if !edit.text.is_empty() {
+            let display = if edit.is_plain() {
+                text(edit.text.clone())
+                    .font(font_style)
+                    .color(text_color)
+                    .wrap()
+                    .wrap_anywhere()
+                    .w_full()
+            } else {
+                let (spans, strikes, _, _) = edit.rich_display_specs(font_style, rich_style);
+                let mut el = rich(edit.text.clone(), spans)
+                    .font(font_style)
+                    .color(text_color)
+                    .rich_style(rich_style)
+                    .wrap_anywhere()
+                    .w_full();
+                if !strikes.is_empty() {
+                    el = el.strikes(
+                        strikes
+                            .into_iter()
+                            .map(|(s, e, clr)| (s as usize, e as usize, clr)),
+                    );
+                }
+                el
+            };
+            box_el = box_el.child(display);
+        }
+        box_el
+    } else {
+        let mut field = text_input(edit, font_style)
+            .key(format!("rich-block-{block_id}"))
+            .label(kind.a11y_label(lang))
+            .w_full()
+            .wrap_anywhere()
+            .color(text_color)
+            .caret(c.text_base, k.selection())
+            .rich_style(rich_style);
+
+        if kind == RichBlockKind::Paragraph {
+            field = field.placeholder(t.block_placeholder, c.text_faint);
+        }
+
+        field
+            .on_edit(move |s: &mut State| {
+                let doc = s
+                    .active_document_mut()
+                    .expect("rich edit requires an open document");
+                find_rich_block_mut(&mut doc.doc_blocks, block_id)
+                    .map_or(&mut doc.fallback_edit, |(_, _, e)| e)
+            })
+            .on_focus_change(move |s: &mut State, focused, _| {
+                if let Some(doc) = s.active_document_mut() {
+                    if focused {
+                        for b in &mut doc.doc_blocks {
+                            if b.id() != block_id {
+                                if let EditorBlock::Rich { edit, .. }
+                                | EditorBlock::Code { edit, .. } = b
+                                {
+                                    edit.focused = false;
+                                } else if let EditorBlock::Table { table, .. } = b {
+                                    table.clear_focus();
+                                }
+                            }
+                        }
+                        doc.focused_block = Some(block_id);
+                        doc.active_code_block = None;
+                        doc.block_menu = None;
+                    } else if doc.focused_block == Some(block_id) && doc.link_popover.is_none() {
+                        doc.format_block_picker = false;
+                    }
+                }
+            })
+            .on_input_selection(|_: &mut State, _| {})
+            .on_input_change(move |s: &mut State, _| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.slash_dismissed_block = None;
+                    let mut refresh_meta = false;
+                    if let Some((_, kind, edit)) =
+                        find_rich_block_mut(&mut doc.doc_blocks, block_id)
+                    {
+                        let prev_kind = *kind;
+                        if !apply_block_input_rule(kind, edit) {
+                            apply_inline_input_rule(edit);
+                        }
+                        if *kind != prev_kind
+                            || matches!(
+                                *kind,
+                                RichBlockKind::Heading(_) | RichBlockKind::Numbered(_)
+                            )
+                        {
+                            refresh_meta = true;
+                        }
+                        if let Some(rest) = edit.text.strip_prefix('/')
+                            && !rest.contains('\n')
+                        {
+                            let count = filter_commands(rest).len();
+                            if count == 0 {
+                                doc.slash_selected = 0;
+                            } else {
+                                doc.slash_selected = doc.slash_selected.min(count - 1);
+                            }
+                        } else {
+                            doc.slash_selected = 0;
+                        }
+                    }
+                    doc.bump_block_rev(block_id);
+                    if refresh_meta {
+                        doc.refresh_block_metadata();
+                    }
+                    doc.sync_blocks_to_markdown();
+                }
+            })
+            .on_input_paste(move |s: &mut State, content, _| {
+                let lang = s.appearance.language;
+                let doc_path = s
+                    .active_document()
+                    .and_then(|d| d.path().map(ToOwned::to_owned));
+                let Some(doc) = s.active_document_mut() else {
+                    return false;
+                };
+                let outcome = {
+                    let Some((_, _, edit)) = find_rich_block_mut(&mut doc.doc_blocks, block_id)
+                    else {
+                        return false;
+                    };
+                    handle_smart_paste(edit, content, doc_path.as_deref(), lang)
+                };
+                match outcome {
+                    SmartPasteOutcome::NotHandled => false,
+                    SmartPasteOutcome::Applied => {
+                        let mut refresh_meta = false;
+                        if let Some((_, kind, edit)) =
+                            find_rich_block_mut(&mut doc.doc_blocks, block_id)
+                        {
+                            let prev_kind = *kind;
+                            apply_block_input_rule(kind, edit);
+                            refresh_meta = *kind != prev_kind
+                                || matches!(
+                                    *kind,
+                                    RichBlockKind::Heading(_) | RichBlockKind::Numbered(_)
+                                );
+                        }
+                        doc.bump_block_rev(block_id);
+                        if refresh_meta {
+                            doc.refresh_block_metadata();
+                        }
+                        doc.sync_blocks_to_markdown();
+                        s.error = None;
+                        true
+                    }
+                    SmartPasteOutcome::Error(msg) => {
+                        s.error = Some(msg);
+                        true
+                    }
+                }
+            })
+            .on_input_key(move |s: &mut State, ev, tx| {
+                let lang = s.appearance.language;
+                let Some(doc) = s.active_document_mut() else {
+                    return false;
+                };
+                let Some(idx) = doc.doc_blocks.iter().position(|b| b.id() == block_id) else {
+                    return false;
+                };
+
+                if let Some(q) = active_slash_query(&doc.doc_blocks[idx], doc.slash_dismissed_block)
+                {
+                    let cmds = filter_commands(q);
+                    if !cmds.is_empty() {
+                        if ev.key == Key::Down {
+                            doc.slash_selected = (doc.slash_selected + 1) % cmds.len();
+                            return true;
+                        }
+                        if ev.key == Key::Up {
+                            doc.slash_selected = if doc.slash_selected == 0 {
+                                cmds.len() - 1
+                            } else {
+                                doc.slash_selected - 1
+                            };
+                            return true;
+                        }
+                        if ev.key == Key::Tab {
+                            let cmd = cmds[doc.slash_selected.min(cmds.len() - 1)];
+                            doc.apply_slash_command(block_id, cmd, lang, tx);
+                            return true;
+                        }
+                        if ev.key == Key::Escape {
+                            doc.slash_dismissed_block = Some(block_id);
+                            return true;
+                        }
+                    }
+                }
+
+                if let Some(fmt) = format_shortcut_for_key(ev) {
+                    if matches!(fmt, format::InlineFormat::Link) {
+                        doc.open_link_popover(block_id, None, tx);
+                        return true;
+                    }
+                    if let EditorBlock::Rich { edit, .. } = &mut doc.doc_blocks[idx]
+                        && apply_rich_format(edit, fmt)
+                    {
+                        doc.bump_block_rev(block_id);
+                        doc.sync_blocks_to_markdown();
+                        return true;
+                    }
+                }
+
+                if ev.key == Key::Tab
+                    && !ev.mods.ctrl
+                    && !ev.mods.cmd
+                    && !ev.mods.alt
+                    && let EditorBlock::Rich { kind, .. } = &mut doc.doc_blocks[idx]
+                    && kind.is_list()
+                    && let Some(lvl) = kind.list_level()
+                {
+                    let next_lvl = if ev.mods.shift {
+                        lvl.saturating_sub(1)
+                    } else {
+                        (lvl + 1).min(MAX_LIST_LEVEL)
+                    };
+                    *kind = kind.with_list_level(next_lvl);
+                    doc.bump_block_rev(block_id);
+                    doc.sync_blocks_to_markdown();
+                    return true;
+                }
+
+                if ev.key == Key::Backspace && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt {
+                    let at_start = doc.doc_blocks[idx]
+                        .rich_edit()
+                        .is_some_and(|e| e.anchor == 0 && e.focus == 0);
+                    if at_start {
+                        if let EditorBlock::Rich { kind, .. } = &mut doc.doc_blocks[idx]
+                            && *kind != RichBlockKind::Paragraph
+                        {
+                            *kind = match *kind {
+                                RichBlockKind::Bullet(l)
+                                | RichBlockKind::Numbered(l)
+                                | RichBlockKind::Task { level: l, .. }
+                                    if l > 0 =>
+                                {
+                                    kind.with_list_level(l - 1)
+                                }
+                                _ => RichBlockKind::Paragraph,
+                            };
+                            doc.bump_block_rev(block_id);
+                            doc.refresh_block_metadata();
+                            doc.sync_blocks_to_markdown();
+                            return true;
+                        }
+                        if idx > 0 {
+                            if let Some(prev_rich) =
+                                doc.doc_blocks.get(idx - 1).and_then(|b| match b {
+                                    EditorBlock::Rich { id, .. } => Some(*id),
+                                    _ => None,
+                                })
+                            {
+                                let removed = doc.doc_blocks.remove(idx);
+                                if let (
+                                    Some(EditorBlock::Rich {
+                                        edit: left_edit, ..
+                                    }),
+                                    EditorBlock::Rich {
+                                        edit: right_edit, ..
+                                    },
+                                ) = (doc.doc_blocks.get_mut(idx - 1), removed)
+                                {
+                                    merge_rich_edits(left_edit, &right_edit);
+                                    doc.focused_block = Some(prev_rich);
+                                    doc.bump_block_rev(prev_rich);
+                                    doc.refresh_block_metadata();
+                                    doc.sync_blocks_to_markdown();
+                                    tx.focus(format!("rich-block-{prev_rich}"), false);
+                                    return true;
+                                }
+                            } else if matches!(
+                                doc.doc_blocks.get(idx - 1),
+                                Some(EditorBlock::Rule { .. })
+                            ) {
+                                doc.doc_blocks.remove(idx - 1);
+                                doc.refresh_block_metadata();
+                                doc.sync_blocks_to_markdown();
+                                return true;
+                            }
+                        }
+                    }
+                }
+
+                if !ev.mods.shift && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
+                    let caret_info = doc.doc_blocks[idx]
+                        .rich_edit()
+                        .map(|e| (e.anchor, e.focus, e.text.len(), e.text.contains('\n')));
+                    if let Some((a, f, len, multiline)) = caret_info
+                        && a == f
+                    {
+                        if (ev.key == Key::Left || (ev.key == Key::Up && !multiline))
+                            && a == 0
+                            && let Some(prev_id) =
+                                doc.doc_blocks[..idx].iter().rev().find_map(|b| {
+                                    if let EditorBlock::Rich { id, .. } = b {
+                                        Some(*id)
+                                    } else {
+                                        None
+                                    }
+                                })
+                        {
+                            doc.focus_rich_block(prev_id, Some(usize::MAX));
+                            tx.focus(format!("rich-block-{prev_id}"), false);
+                            return true;
+                        }
+                        if (ev.key == Key::Right || (ev.key == Key::Down && !multiline))
+                            && a == len
+                            && let Some(next_id) = doc.doc_blocks[idx + 1..].iter().find_map(|b| {
+                                if let EditorBlock::Rich { id, .. } = b {
+                                    Some(*id)
+                                } else {
+                                    None
+                                }
+                            })
+                        {
+                            doc.focus_rich_block(next_id, Some(0));
+                            tx.focus(format!("rich-block-{next_id}"), false);
+                            return true;
+                        }
+                    }
+                }
+
+                if ev.key == Key::Escape {
+                    doc.clear_editor_focus();
+                    tx.blur();
+                    return true;
+                }
+                false
+            })
+            .on_submit(move |s: &mut State, tx| {
+                let lang = s.appearance.language;
+                let Some(doc) = s.active_document_mut() else {
+                    return;
+                };
+                let Some(idx) = doc.doc_blocks.iter().position(|b| b.id() == block_id) else {
+                    return;
+                };
+
+                if let Some(q) = active_slash_query(&doc.doc_blocks[idx], doc.slash_dismissed_block)
+                {
+                    let cmds = filter_commands(q);
+                    if !cmds.is_empty() {
+                        let cmd = cmds[doc.slash_selected.min(cmds.len() - 1)];
+                        doc.apply_slash_command(block_id, cmd, lang, tx);
+                        return;
+                    }
+                }
+
+                let trimmed = doc.doc_blocks[idx]
+                    .rich_edit()
+                    .map_or("", |e| e.text.trim())
+                    .to_owned();
+
+                if trimmed == "---" || trimmed == "***" {
+                    let rule_id = doc.alloc_block_id();
+                    doc.doc_blocks[idx] = EditorBlock::Rule { id: rule_id };
+                    doc.insert_paragraph_at(idx + 1, tx);
+                    return;
+                }
+
+                if let Some(info) = trimmed.strip_prefix("```") {
+                    let lang = info.trim();
+                    if !lang.contains(char::is_whitespace) && !lang.contains('`') {
+                        let code_id = doc.alloc_block_id();
+                        let language = (!lang.is_empty()).then(|| lang.to_owned());
+                        let mut edit = TextEdit::new("");
+                        edit.focused = true;
+                        doc.doc_blocks[idx] = EditorBlock::Code {
+                            id: code_id,
+                            language,
+                            fence: FenceKind::Fenced {
+                                marker: '`',
+                                len: 3,
+                                info: lang.to_owned(),
+                                indent: String::new(),
+                            },
+                            edit,
+                        };
+                        doc.focused_block = Some(code_id);
+                        doc.active_code_block = Some(code_id);
+                        doc.refresh_block_metadata();
+                        doc.sync_blocks_to_markdown();
+                        tx.focus(format!("code-editor-{code_id}/input"), false);
+                        return;
+                    }
+                }
+
+                if let EditorBlock::Rich { kind, edit, .. } = &mut doc.doc_blocks[idx] {
+                    if edit.text.trim().is_empty()
+                        && (kind.is_list() || *kind == RichBlockKind::Quote)
+                    {
+                        *kind = RichBlockKind::Paragraph;
+                        doc.bump_block_rev(block_id);
+                        doc.refresh_block_metadata();
+                        doc.sync_blocks_to_markdown();
+                        return;
+                    }
+                    let split_at = edit.focus.min(edit.text.len());
+                    let (left_edit, mut right_edit) = split_rich_edit(edit, split_at);
+                    *edit = left_edit;
+                    let cur_kind = *kind;
+                    let next_kind = match cur_kind {
+                        RichBlockKind::Heading(_) | RichBlockKind::Quote => {
+                            RichBlockKind::Paragraph
+                        }
+                        RichBlockKind::Task { level, .. } => RichBlockKind::Task {
+                            level,
+                            checked: false,
+                        },
+                        other => other,
+                    };
+                    let new_id = doc.alloc_block_id();
+                    right_edit.focused = true;
+                    doc.doc_blocks.insert(
+                        idx + 1,
+                        EditorBlock::Rich {
+                            id: new_id,
+                            kind: next_kind,
+                            edit: right_edit,
+                        },
+                    );
+                    doc.focus_rich_block(new_id, Some(0));
+                    doc.bump_block_rev(block_id);
+                    doc.refresh_block_metadata();
+                    doc.sync_blocks_to_markdown();
+                    tx.focus(format!("rich-block-{new_id}"), false);
+                }
+            })
+    };
+
+    match kind {
+        RichBlockKind::Quote => col()
+            .w_full()
+            .border_sides(
+                [3.0, 0.0, 0.0, 0.0],
+                k.alpha(c.text_base, if k.dark { 0.28 } else { 0.18 }),
+            )
+            .pl(14.0)
+            .py(1.0)
+            .child(field),
+        RichBlockKind::Bullet(lvl) => {
+            let marker = match lvl {
+                0 => "•",
+                1 => "◦",
+                _ => "▪",
+            };
+            row()
+                .w_full()
+                .pl((lvl as f32) * 20.0)
+                .gap(4.0)
+                .child(
+                    row()
+                        .w(16.0)
+                        .h(25.0)
+                        .center()
+                        .child(text(marker).font(k.ty.body).color(c.text_muted)),
+                )
+                .child(col().grow(1.0).min_w(0.0).child(field))
+        }
+        RichBlockKind::Numbered(lvl) => {
+            let n = ordered_num.unwrap_or(1);
+            row()
+                .w_full()
+                .pl((lvl as f32) * 20.0)
+                .gap(4.0)
+                .child(
+                    row().min_w(22.0).h(25.0).center_y().child(
+                        text(format!("{n}."))
+                            .font(TextStyle {
+                                size: 14.5,
+                                line_height: 25.0,
+                                ..k.ty.body
+                            })
+                            .color(c.text_muted),
+                    ),
+                )
+                .child(col().grow(1.0).min_w(0.0).child(field))
+        }
+        RichBlockKind::Task { level, checked } => {
+            let box_bg = if checked {
+                c.border_focus
+            } else {
+                Color::TRANSPARENT
+            };
+            let box_border = if checked {
+                c.border_focus
+            } else {
+                k.alpha(c.text_base, if k.dark { 0.36 } else { 0.26 })
+            };
+            let mut checkbox = row()
+                .key(format!("task-check-{block_id}"))
+                .role("button")
+                .label(if checked {
+                    t.mark_incomplete
+                } else {
+                    t.mark_complete
+                })
+                .w(16.0)
+                .h(16.0)
+                .center()
+                .radius(4.0)
+                .fill(box_bg)
+                .border(1.2, box_border)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut State| {
+                    if let Some(doc) = s.active_document_mut() {
+                        if let Some((_, kind, _)) =
+                            find_rich_block_mut(&mut doc.doc_blocks, block_id)
+                            && let RichBlockKind::Task { checked: ch, .. } = kind
+                        {
+                            *ch = !*ch;
+                        }
+                        doc.bump_block_rev(block_id);
+                        doc.sync_blocks_to_markdown();
+                    }
+                });
+            if checked {
+                checkbox = checkbox.child(
+                    icon(&glyphs::CHECK_SMALL, 12.0)
+                        .color(Color::WHITE)
+                        .a11y_hidden(),
+                );
+            }
+            row()
+                .w_full()
+                .pl((level as f32) * 20.0)
+                .gap(8.0)
+                .child(row().h(25.0).center_y().child(checkbox))
+                .child(col().grow(1.0).min_w(0.0).child(field))
+        }
+        _ => field,
+    }
+}
+
+fn compute_target_slot(
+    blocks: &[EditorBlock],
+    block_rects: &HashMap<u64, [f32; 4]>,
+    y: f32,
+) -> usize {
+    let mut slot = 0usize;
+    for (i, block) in blocks.iter().enumerate() {
+        if let Some(rect) = block_rects.get(&block.id()) {
+            if y > rect[1] + rect[3] * 0.5 {
+                slot = i + 1;
+            } else {
+                break;
+            }
+        }
+    }
+    slot
+}
+
+struct GutterBlockSpec {
+    block_id: u64,
+    block_idx: usize,
+    badge: &'static str,
+    top_gap: f32,
+    always_show_handles: bool,
+    menu_open: bool,
+    dragging_this: bool,
+    dragging_moved: bool,
+    drop_here: bool,
+}
+
+fn render_block_with_gutter(spec: GutterBlockSpec, content: El, lang: Language, k: &Kit) -> El {
+    let GutterBlockSpec {
+        block_id,
+        block_idx,
+        badge,
+        top_gap,
+        always_show_handles,
+        menu_open,
+        dragging_this,
+        dragging_moved,
+        drop_here,
+    } = spec;
+    let t = strings(lang);
+    let c = &k.c;
+
+    let add_btn = row()
+        .key(format!("block-add-{block_idx}"))
+        .role("button")
+        .label(t.insert_block_below)
+        .help(t.insert_block_below)
+        .focusable(true)
+        .w(20.0)
+        .h(22.0)
+        .center()
+        .radius(5.0)
+        .hover(c.hover)
+        .press(c.pressed)
+        .cursor(Cursor::Pointer)
+        .on_press_tx(move |s: &mut State, tx| {
+            if let Some(doc) = s.active_document_mut()
+                && let Some(pos) = doc.doc_blocks.iter().position(|b| b.id() == block_id)
+            {
+                doc.insert_paragraph_at(pos + 1, tx);
+            }
+        })
+        .child(icon(&glyphs::PLUS, 12.0).color(c.icon_muted).a11y_hidden());
+
+    let pill_border = k.alpha(c.text_base, if k.dark { 0.14 } else { 0.08 });
+    let pill_bg = if menu_open {
+        c.layer_02
+    } else {
+        k.alpha(c.text_base, if k.dark { 0.06 } else { 0.035 })
+    };
+    let drag_btn = row()
+        .key(format!("block-drag-{block_idx}"))
+        .role("button")
+        .label(t.block_actions_and_drag)
+        .help(t.block_drag_help)
+        .focusable(true)
+        .h(22.0)
+        .px(4.0)
+        .gap(2.0)
+        .center_y()
+        .radius(5.0)
+        .fill(pill_bg)
+        .border(0.5, pill_border)
+        .hover(c.hover)
+        .press(c.pressed)
+        .cursor(Cursor::Grab)
+        .on_drag(move |s: &mut State, d, tx| {
+            let Some(doc) = s.active_document_mut() else {
+                return;
+            };
+            let Some(pos) = doc.doc_blocks.iter().position(|b| b.id() == block_id) else {
+                return;
+            };
+            match d.phase {
+                Phase::Down => {
+                    let win_y = doc
+                        .block_rects
+                        .get(&block_id)
+                        .map_or(d.start_y, |r| r[1] + d.start_y);
+                    doc.block_drag = Some(BlockDragState {
+                        from: pos,
+                        origin_y: win_y,
+                        target_slot: pos,
+                        moved: false,
+                    });
+                    tx.live_only();
+                }
+                Phase::Move => {
+                    let rects = doc.block_rects.clone();
+                    if let Some(drag) = &mut doc.block_drag {
+                        if d.dy.abs() > 4.0 {
+                            drag.moved = true;
+                            doc.block_menu = None;
+                        }
+                        if drag.moved {
+                            let pointer_y = drag.origin_y + d.dy;
+                            drag.target_slot =
+                                compute_target_slot(&doc.doc_blocks, &rects, pointer_y);
+                        }
+                    }
+                }
+                Phase::Up => {
+                    let Some(drag) = doc.block_drag.take() else {
+                        return;
+                    };
+                    if drag.moved {
+                        doc.move_block_slot(drag.from, drag.target_slot);
+                        tx.instant();
+                    } else {
+                        doc.block_menu = if doc.block_menu == Some(pos) {
+                            None
+                        } else {
+                            Some(pos)
+                        };
+                    }
+                }
+            }
+        })
+        .child(
+            text(badge)
+                .font(TextStyle::new(10.0, 600.0).lh(12.0))
+                .color(c.text_muted)
+                .a11y_hidden(),
+        )
+        .child(icon(&GRIP_ICON, 11.0).color(c.icon_muted).a11y_hidden());
+
+    let mut gutter = row()
+        .key("gutter")
+        .w(62.0)
+        .pr(6.0)
+        .pt(2.0)
+        .gap(2.0)
+        .center_y()
+        .child(add_btn)
+        .child(drag_btn);
+    if !always_show_handles && !menu_open && !dragging_this {
+        gutter = gutter.group_opacity(0.0, 1.0);
+    }
+
+    let center = col()
+        .key("center")
+        .grow(1.0)
+        .min_w(0.0)
+        .max_w(760.0)
+        .on_layout_tx(move |s: &mut State, rect, tx| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.block_rects.insert(block_id, rect);
+            }
+            tx.live_only();
+        })
+        .child(content);
+
+    let mut line_row = row()
+        .w_full()
+        .max_w(822.0)
+        .self_center()
+        .child(gutter)
+        .child(center);
+    if dragging_moved {
+        line_row = line_row.opacity(0.45);
+    }
+    let mut wrapped = col().w_full().pt(top_gap).hover_group();
+    if drop_here {
+        wrapped = wrapped.child(drop_indicator_row(k));
+    }
+    wrapped.child(line_row)
+}
+
+fn drop_indicator_row(k: &Kit) -> El {
+    row()
+        .key("block-drop-indicator")
+        .w_full()
+        .max_w(822.0)
+        .self_center()
+        .child(el().w(62.0).h(2.0))
+        .child(
+            el().grow(1.0)
+                .min_w(0.0)
+                .max_w(760.0)
+                .h(2.0)
+                .radius(1.0)
+                .fill(k.c.border_focus),
+        )
+}
+
+#[derive(Hash)]
+struct EditVisualSig {
+    anchor: usize,
+    focus: usize,
+    focused: bool,
+    len: usize,
+    preedit: Option<(u64, Option<(usize, usize)>)>,
+}
+
+fn edit_visual_sig(edit: &TextEdit) -> EditVisualSig {
+    let preedit = edit.preedit().map(|(s, r)| (fnv1a(s), r));
+    EditVisualSig {
+        anchor: edit.anchor,
+        focus: edit.focus,
+        focused: edit.focused,
+        len: edit.text.len(),
+        preedit,
+    }
+}
+
+fn markdown_document(
+    document: &OpenDocument,
+    tab_id: u64,
+    lang: Language,
+    k: &Kit,
+    prose_w: f32,
+) -> El {
+    let t = strings(lang);
+    let total_blocks = document.doc_blocks.len();
+    if total_blocks == 0 {
+        return col()
+            .key("markdown-preview")
+            .w_full()
+            .instant_changes()
+            .child(
+                col()
+                    .key("empty-doc-block")
+                    .role("button")
+                    .label(t.type_content)
+                    .w_full()
+                    .max_w(760.0)
+                    .self_center()
+                    .min_h(44.0)
+                    .py(8.0)
+                    .cursor(Cursor::Text)
+                    .on_press_tx(|s: &mut State, tx| {
+                        if let Some(doc) = s.active_document_mut() {
+                            doc.append_new_block(tx);
+                        }
+                    })
+                    .child(
+                        text(t.block_placeholder)
+                            .font(k.ty.body)
+                            .color(k.c.text_faint),
+                    ),
+            );
+    }
+
+    let prose_key = prose_w as u32;
+    let rich_style = rich_style_for_kit(k);
+    let row_kit = Rc::new(k.clone());
+    let dark = k.dark;
+
+    col()
+        .key("markdown-preview")
+        .w_full()
+        .instant_changes()
+        .growth(GrowthSpec::default())
+        .virtual_overscan(0.60, 0.50)
+        .virtual_rows_version((tab_id, document.structure_rev))
+        .virtual_row_heights(|s: &State, i: usize| -> Option<f32> {
+            let doc = s.active_document()?;
+            if i == doc.doc_blocks.len() {
+                return Some(96.0);
+            }
+            if let Some(c_idx) = doc.cached_code_indices.get(i).copied().flatten()
+                && doc.expanded_code.contains(&c_idx)
+                && let Some(block) = doc.doc_blocks.get(i)
+            {
+                let prev = i.checked_sub(1).and_then(|p| doc.doc_blocks.get(p));
+                return Some(estimate_block_height(prev, block, true));
+            }
+            doc.cached_row_heights.get(i).copied()
+        })
+        .virtual_rows(
+            total_blocks + 1,
+            48.0,
+            |s: &State, i: usize| -> Cow<'_, str> {
+                let Some(doc) = s.active_document() else {
+                    return Cow::Borrowed("empty-row");
+                };
+                if let Some(k) = doc.cached_row_keys.get(i) {
+                    Cow::Borrowed(k.as_str())
+                } else if i == doc.doc_blocks.len() {
+                    Cow::Borrowed("append-block-area")
+                } else {
+                    Cow::Borrowed("empty-row")
+                }
+            },
+            move |s: &State, idx: usize| -> El {
+                let Some(doc) = s.active_document() else {
+                    return el().key("empty-row");
+                };
+                let doc_tab_id = s.active_tab().id;
+                let total = doc.doc_blocks.len();
+                let drop_slot = doc
+                    .block_drag
+                    .as_ref()
+                    .filter(|d| d.moved)
+                    .map(|d| d.target_slot);
+                if idx == total {
+                    let drop_at_end = drop_slot == Some(total);
+                    return memo(
+                        format!("doc-append-{doc_tab_id}"),
+                        (total, drop_at_end, dark),
+                        || {
+                            let append = el()
+                                .w_full()
+                                .min_h(96.0)
+                                .fill(Color::TRANSPARENT)
+                                .cursor(Cursor::Text)
+                                .on_press_tx(|s: &mut State, tx| {
+                                    if let Some(doc) = s.active_document_mut() {
+                                        doc.append_new_block(tx);
+                                    }
+                                });
+                            if drop_at_end {
+                                col()
+                                    .w_full()
+                                    .child(drop_indicator_row(&row_kit))
+                                    .child(append)
+                            } else {
+                                append
+                            }
+                        },
+                    );
+                }
+                let Some(block) = doc.doc_blocks.get(idx) else {
+                    return el().key("empty-row");
+                };
+                let block_id = block.id();
+                let prev_block = idx.checked_sub(1).and_then(|p| doc.doc_blocks.get(p));
+                let top_gap = collapsed_editor_gap(prev_block, block);
+                let block_rev = doc.block_revs.get(&block_id).copied().unwrap_or(0);
+                let ordered_num = doc.cached_ordered_nums.get(idx).copied().flatten();
+                let code_idx = doc.cached_code_indices.get(idx).copied().flatten();
+                let focused_here = doc.focused_block == Some(block_id);
+                let active_code_here = doc.active_code_block == Some(block_id);
+                let expanded_here = code_idx.is_some_and(|c| doc.expanded_code.contains(&c));
+                let copied_here = code_idx.is_some_and(|c| doc.copied_block == Some(c));
+                let lang_picker_here = doc
+                    .code_lang_picker
+                    .as_ref()
+                    .is_some_and(|p| p.block_id == block_id);
+                let menu_open_here = doc.block_menu == Some(idx);
+                let dragging_this = doc.block_drag.as_ref().is_some_and(|d| d.from == idx);
+                let dragging_moved =
+                    dragging_this && doc.block_drag.as_ref().is_some_and(|d| d.moved);
+                let drop_here = drop_slot == Some(idx);
+                let edit_sig = match block {
+                    EditorBlock::Rich { edit, .. } if focused_here => {
+                        (Some(edit_visual_sig(edit)), None)
+                    }
+                    EditorBlock::Rich { .. } => (None, None),
+                    EditorBlock::Code { edit, .. } if active_code_here => {
+                        (Some(edit_visual_sig(edit)), None)
+                    }
+                    EditorBlock::Code { .. } => (None, None),
+                    EditorBlock::Table { table, .. } => {
+                        let active_sig = if focused_here {
+                            table
+                                .cell(table.active_cell.0, table.active_cell.1)
+                                .map(edit_visual_sig)
+                        } else {
+                            None
+                        };
+                        (
+                            active_sig,
+                            Some((table.active_cell, table.headers.len(), table.rows.len())),
+                        )
+                    }
+                    EditorBlock::Rule { .. } | EditorBlock::Html { .. } => (None, None),
+                };
+                #[derive(Hash)]
+                struct RowVersion<E> {
+                    idx: usize,
+                    total: usize,
+                    block_rev: u64,
+                    top_gap_bits: u32,
+                    ordered_num: Option<usize>,
+                    code_idx: Option<usize>,
+                    flags: u16,
+                    edit_sig: E,
+                    prose_key: u32,
+                    lang: Language,
+                }
+                let flags = u16::from(focused_here)
+                    | (u16::from(active_code_here) << 1)
+                    | (u16::from(expanded_here) << 2)
+                    | (u16::from(copied_here) << 3)
+                    | (u16::from(lang_picker_here) << 4)
+                    | (u16::from(menu_open_here) << 5)
+                    | (u16::from(dragging_this) << 6)
+                    | (u16::from(dragging_moved) << 7)
+                    | (u16::from(drop_here) << 8)
+                    | (u16::from(dark) << 9);
+                let version = RowVersion {
+                    idx,
+                    total,
+                    block_rev,
+                    top_gap_bits: top_gap.to_bits(),
+                    ordered_num,
+                    code_idx,
+                    flags,
+                    edit_sig,
+                    prose_key,
+                    lang,
+                };
+                memo(format!("doc-row-{doc_tab_id}-{block_id}"), version, || {
+                    let inner = match block {
+                        EditorBlock::Rich { kind, edit, .. } => rich_block_widget(
+                            block_id,
+                            *kind,
+                            edit,
+                            ordered_num,
+                            rich_style,
+                            focused_here,
+                            lang,
+                            &row_kit,
+                        ),
+                        EditorBlock::Code {
+                            language,
+                            fence,
+                            edit,
+                            ..
+                        } => {
+                            let c_idx = code_idx.unwrap_or(0);
+                            if active_code_here {
+                                render_code_editor_card(
+                                    block_id,
+                                    language.as_deref(),
+                                    edit,
+                                    c_idx,
+                                    &row_kit,
+                                    copied_here,
+                                    lang_picker_here,
+                                    lang,
+                                )
+                            } else {
+                                render_code_card(
+                                    CodeCardSpec {
+                                        block_id,
+                                        fence,
+                                        language: language.as_deref(),
+                                        body: &edit.text,
+                                        code_index: c_idx,
+                                        expanded: expanded_here,
+                                        copied: copied_here,
+                                        picker_open: lang_picker_here,
+                                        lang,
+                                    },
+                                    prose_w,
+                                    &row_kit,
+                                )
+                            }
+                        }
+                        EditorBlock::Table { table, .. } => render_table_block(
+                            block_id,
+                            block_rev,
+                            table,
+                            rich_style,
+                            focused_here,
+                            prose_w,
+                            lang,
+                            &row_kit,
+                        ),
+                        EditorBlock::Rule { .. } => col()
+                            .key(format!("rich-rule-{block_id}"))
+                            .w_full()
+                            .py(10.0)
+                            .child(horizontal_rule(&row_kit)),
+                        EditorBlock::Html { raw, .. } => {
+                            let style = markdown_style(&row_kit, prose_w).prose_center(false);
+                            col().key(format!("rich-html-{block_id}")).w_full().child(
+                                Markdown::new(raw.clone())
+                                    .scroll_wide(true)
+                                    .wrap_anywhere(true)
+                                    .style(style)
+                                    .build(&row_kit),
+                            )
+                        }
+                    };
+
+                    let content = col()
+                        .key(format!("preview-block-{idx}"))
+                        .w_full()
+                        .child(inner);
+
+                    render_block_with_gutter(
+                        GutterBlockSpec {
+                            block_id,
+                            block_idx: idx,
+                            badge: block.badge(),
+                            top_gap,
+                            always_show_handles: focused_here,
+                            menu_open: menu_open_here,
+                            dragging_this,
+                            dragging_moved,
+                            drop_here,
+                        },
+                        content,
+                        lang,
+                        &row_kit,
+                    )
+                })
+            },
+        )
+}
+
+fn preview_content(
+    document: &OpenDocument,
+    tab_id: u64,
+    lang: Language,
+    k: &Kit,
+    pane_w: f32,
+) -> El {
+    let extra_right = (pane_w - 870.0).clamp(0.0, 62.0);
+    let prose_w = (pane_w - 48.0 - extra_right - 62.0)
+        .clamp(200.0, 760.0)
+        .floor();
+    col()
+        .key("content-pane")
+        .instant_changes()
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .fill(k.c.page)
+        .child(
+            col()
+                .key("document-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    col()
+                        .key("document-canvas")
+                        .w_full()
+                        .pl(24.0)
+                        .pr(24.0 + extra_right)
+                        .py(48.0)
+                        .child(markdown_document(document, tab_id, lang, k, prose_w)),
+                )
+                .scroll_bar(k),
+        )
+}
+
+fn source_content(document: &OpenDocument, lang: Language, k: &Kit, height: f32) -> El {
+    let t = strings(lang);
+    col()
+        .key("content-pane")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .fill(k.c.page)
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .pt(48.0)
+                .px(18.0)
+                .pb(18.0)
+                .child(
+                    TextArea::new(&document.edit)
+                        .width(None)
+                        .rows(28)
+                        .max_height(height)
+                        .scroll_bar(true)
+                        .label(t.markdown_source)
+                        .placeholder(t.markdown_placeholder)
+                        .on_edit(|s: &mut State| {
+                            &mut s
+                                .active_document_mut()
+                                .expect("source editor requires an open document")
+                                .edit
+                        })
+                        .on_change(|s: &mut State, _| {
+                            if let Some(document) = s.active_document_mut() {
+                                document.copied_block = None;
+                                document.update_dirty_flag();
+                            }
+                        })
+                        .build(k)
+                        .key("source-editor"),
+                ),
+        )
+}
+
+fn document_area(
+    document: &OpenDocument,
+    tab_id: u64,
+    lang: Language,
+    k: &Kit,
+    cx: &Cx<State>,
+) -> El {
+    let [body_w, body_h] = cx.layout_size("document-body").unwrap_or([1120.0, 682.0]);
+    let pane_w = (body_w
+        - if document.outline_open {
+            OUTLINE_TOTAL_WIDTH
+        } else {
+            0.0
+        })
+    .max(320.0);
+    let height = (body_h - 66.0).max(160.0);
+
+    let mut body = row().key("document-body").w_full().grow(1.0).min_h(0.0);
+    if document.outline_open {
+        body = body
+            .child(outline_panel(
+                &document.cached_headings,
+                tab_id,
+                document.structure_rev,
+                lang,
+                k,
+            ))
+            .child(vertical_rule(k).key("outline-divider"));
+    }
+    body.child(match document.mode {
+        DocumentMode::Preview => preview_content(document, tab_id, lang, k, pane_w),
+        DocumentMode::Source => source_content(document, lang, k, height),
+    })
+    .child(outline_toggle(document, lang, k))
+    .child(mode_toggle(document, lang, k))
+}
+
+fn empty_surface_tokens(k: &Kit) -> (Color, Color, Color) {
+    let text = k.c.text_base;
+    let hairline = k.alpha(text, if k.dark { 0.14 } else { 0.09 });
+    let soft_surface = k.alpha(text, if k.dark { 0.055 } else { 0.028 });
+    let hover_border = k.alpha(text, if k.dark { 0.24 } else { 0.16 });
+    (hairline, soft_surface, hover_border)
+}
+
+struct EmptyPrimaryTokens {
+    fill: Color,
+    hover: Color,
+    pressed: Color,
+    ink: Color,
+    icon: Color,
+    kbd_fill: Color,
+    kbd_border: Color,
+    kbd_ink: Color,
+}
+
+fn empty_primary_tokens(k: &Kit) -> EmptyPrimaryTokens {
+    if k.dark {
+        EmptyPrimaryTokens {
+            fill: rune::oklch(0.875, 0.005, 265.0),
+            hover: k.alpha(k.c.white, 0.35),
+            pressed: k.alpha(k.c.black, 0.10),
+            ink: k.c.page,
+            icon: k.c.page,
+            kbd_fill: k.alpha(k.c.black, 0.08),
+            kbd_border: k.alpha(k.c.black, 0.14),
+            kbd_ink: k.alpha(k.c.page, 0.76),
+        }
+    } else {
+        EmptyPrimaryTokens {
+            fill: k.c.bg_contrast,
+            hover: k.alpha(k.c.white, 0.10),
+            pressed: k.alpha(k.c.black, 0.20),
+            ink: k.c.text_contrast,
+            icon: k.c.text_contrast,
+            kbd_fill: k.alpha(k.c.white, 0.12),
+            kbd_border: k.alpha(k.c.white, 0.16),
+            kbd_ink: k.alpha(k.c.text_contrast, 0.78),
+        }
+    }
+}
+
+fn empty_shortcut_badge(shortcut: String, fill: Color, border: Color, ink: Color) -> El {
+    row()
+        .h(20.0)
+        .px(5.0)
+        .center()
+        .radius(4.0)
+        .fill(fill)
+        .border(0.5, border)
+        .a11y_hidden()
+        .child(
+            text(shortcut)
+                .font(TextStyle::new(11.0, 500.0).lh(12.0))
+                .color(ink),
+        )
+}
+
+fn empty_secondary_button(
+    k: &Kit,
+    key: &str,
+    glyph: &'static Icon,
+    label: &str,
+    shortcut_text: Option<String>,
+    on_press: fn(&mut State),
+) -> El {
+    let c = &k.c;
+    let (hairline, soft_surface, hover_border) = empty_surface_tokens(k);
+    let mut btn = row()
+        .key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .grow(1.0)
+        .min_w(0.0)
+        .h(38.0)
+        .px(14.0)
+        .center_y()
+        .justify_between()
+        .gap(8.0)
+        .radius(8.0)
+        .fill(soft_surface)
+        .border(1.0, hairline)
+        .hover(c.hover)
+        .press(c.pressed)
+        .hover_border(hover_border)
+        .press_border(hover_border)
+        .on_press(on_press)
+        .child(
+            row()
+                .center_y()
+                .gap(8.0)
+                .min_w(0.0)
+                .a11y_hidden()
+                .child(icon(glyph, 14.0).color(c.icon_muted))
+                .child(
+                    text(label.to_owned())
+                        .font(k.ty.ui_compact)
+                        .color(c.text_base)
+                        .truncate(),
+                ),
+        );
+    if let Some(sc) = shortcut_text {
+        let kbd_fill = k.alpha(c.text_base, if k.dark { 0.07 } else { 0.045 });
+        let kbd_border = k.alpha(c.text_base, if k.dark { 0.12 } else { 0.09 });
+        btn = btn.shortcut_hint(sc.clone()).child(empty_shortcut_badge(
+            sc,
+            kbd_fill,
+            kbd_border,
+            c.text_muted,
+        ));
+    }
+    k.focus_ring(btn, 2.0, 2.0)
+}
+
+fn empty_state(s: &State, k: &Kit) -> El {
+    let t = strings(s.appearance.language);
+    let c = &k.c;
+
+    let body = if s.drag_over {
+        col()
+            .key("drop-indicator")
+            .w(384.0)
+            .h(176.0)
+            .center()
+            .gap(10.0)
+            .radius(12.0)
+            .fill(k.alpha(c.border_focus, if k.dark { 0.12 } else { 0.06 }))
+            .border(1.5, c.border_focus)
+            .child(icon(&glyphs::FILE_TEXT, 22.0).color(c.icon_accent))
+            .child(text(t.drop_to_open).font(k.ty.ui_medium).color(c.text_base))
+    } else {
+        let primary = empty_primary_tokens(k);
+        let open_shortcut = shortcut_label("O");
+        let open_btn = row()
+            .key("open-button")
+            .role("button")
+            .label(t.open_file)
+            .shortcut_hint(open_shortcut.clone())
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .w_full()
+            .h(40.0)
+            .px(14.0)
+            .center_y()
+            .justify_between()
+            .gap(8.0)
+            .radius(8.0)
+            .fill(primary.fill)
+            .hover(primary.hover)
+            .press(primary.pressed)
+            .on_press_tx(request_open_file)
+            .child(
+                row()
+                    .center_y()
+                    .gap(8.0)
+                    .min_w(0.0)
+                    .a11y_hidden()
+                    .child(icon(&glyphs::FOLDER_OPEN, 15.0).color(primary.icon))
+                    .child(
+                        text(t.open_file)
+                            .font(k.ty.ui_medium)
+                            .color(primary.ink)
+                            .truncate(),
+                    ),
+            )
+            .child(empty_shortcut_badge(
+                open_shortcut,
+                primary.kbd_fill,
+                primary.kbd_border,
+                primary.kbd_ink,
+            ));
+        let open_btn = k.focus_ring(open_btn, 2.0, 2.0);
+
+        let new_btn = empty_secondary_button(
+            k,
+            "new-document",
+            &glyphs::PLUS,
+            t.new_document,
+            Some(shortcut_label("N")),
+            open_blank_document,
+        );
+        let sample_btn = empty_secondary_button(
+            k,
+            "open-sample",
+            &glyphs::FILE_TEXT,
+            t.sample_document,
+            None,
+            open_sample_document,
+        );
+
+        let watermark_color = k.alpha(c.text_base, if k.dark { 0.14 } else { 0.11 });
+        let watermark = row()
+            .key("empty-watermark")
+            .w_full()
+            .h(76.0)
+            .mb(18.0)
+            .center()
+            .clip_soft(0.0)
+            .a11y_hidden()
+            .child(icon(&EMPTY_WATERMARK_LOGO, 264.0).color(watermark_color));
+
+        let mut stack = col()
+            .w(384.0)
+            .gap(10.0)
+            .child(watermark)
+            .child(open_btn)
+            .child(row().w_full().gap(10.0).child(new_btn).child(sample_btn));
+
+        if !s.recent.is_empty() {
+            let mut recent_list = col()
+                .key("recent-files")
+                .w_full()
+                .pt(12.0)
+                .gap(6.0)
+                .child(horizontal_rule(k))
+                .child(
+                    row().w_full().pt(6.0).px(8.0).child(
+                        text(t.recent_files)
+                            .font(k.ty.small_medium)
+                            .color(c.text_faint),
+                    ),
+                );
+            for (index, path) in s.recent.iter().enumerate() {
+                let name = file_name(path);
+                let parent = parent_name(path);
+                let target = path.clone();
+                let mut item_row = row()
+                    .key(format!("recent-{index}"))
+                    .role("button")
+                    .label(name.clone())
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .h(34.0)
+                    .px(8.0)
+                    .center_y()
+                    .justify_between()
+                    .gap(12.0)
+                    .radius(6.0)
+                    .hover(c.hover)
+                    .press(c.pressed)
+                    .on_press(move |s: &mut State| load_file(s, &target))
+                    .child(
+                        row()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .center_y()
+                            .gap(8.0)
+                            .a11y_hidden()
+                            .child(icon(&glyphs::FILE_TEXT, 14.0).color(c.icon_muted))
+                            .child(
+                                text(name)
+                                    .font(k.ty.ui_compact)
+                                    .color(c.text_base)
+                                    .truncate(),
+                            ),
+                    );
+                if let Some(dir) = parent {
+                    item_row = item_row.child(
+                        text(dir)
+                            .font(k.ty.small)
+                            .color(c.text_faint)
+                            .max_w(140.0)
+                            .truncate()
+                            .a11y_hidden(),
+                    );
+                }
+                recent_list = recent_list.child(k.focus_ring(item_row, 2.0, 2.0));
+            }
+            stack = stack.child(recent_list);
+        }
+
+        stack
+    };
+
+    col()
+        .key("empty-state")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .center()
+        .pb(44.0)
+        .px(24.0)
+        .fill(c.page)
+        .child(body)
+}
+
+fn error_bar(message: &str, k: &Kit) -> El {
+    row()
+        .key("error-bar")
+        .w_full()
+        .h(32.0)
+        .px(14.0)
+        .center_y()
+        .fill(k.c.danger.bg)
+        .child(
+            text(message.to_owned())
+                .font(k.ty.small)
+                .color(k.c.danger.fg)
+                .truncate(),
+        )
+}
+
+pub(crate) fn kit(dark: bool) -> Kit {
+    let mut k = Kit::neutral(dark);
+    if !dark {
+        k.c.page = k.c.bg_base;
+    }
+    k.metrics.dialog = Some(DialogMetrics {
+        radius: 12.0,
+        ..DialogMetrics::kit(&k)
+    });
+    k.metrics.text_area = Some(TextAreaMetrics {
+        style: k.ty.mono,
+        padding: 12.0,
+    });
+    k
+}
+
+fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let dark = s.appearance.theme.is_dark(cx.system_dark());
+    let k = kit(dark);
+    cx.caption_color(k.c.icon_muted);
+    let insets = cx.chrome_insets();
+    let mut root = col()
+        .key("app")
+        .w_full()
+        .h_full()
+        .fill(k.c.page)
+        .child(tab_bar(s, insets, &k, cx))
+        .child(horizontal_rule(&k));
+    if let Some(error) = &s.error {
+        root = root.child(error_bar(error, &k)).child(horizontal_rule(&k));
+    }
+    let content = if let Some(document) = s.active_document() {
+        document_area(document, s.active_tab().id, s.appearance.language, &k, cx)
+    } else {
+        empty_state(s, &k)
+    };
+    let base = root
+        .child(content)
+        .child(settings_button(s, &k))
+        .on_drop_hover(|s: &mut State, over, _| s.drag_over = over)
+        .on_drop_files(|s: &mut State, files, _| {
+            s.drag_over = false;
+            if s.active_document().is_some()
+                && files.iter().all(|p| is_image_path(p))
+                && !files.is_empty()
+            {
+                let doc_path = s
+                    .active_document()
+                    .and_then(|d| d.path().map(ToOwned::to_owned));
+                let md = files
+                    .iter()
+                    .map(|p| markdown_image_for_path(p, doc_path.as_deref()))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if let Some(doc) = s.active_document_mut() {
+                    if let Some(fid) = doc.focused_block
+                        && let Some(block) = doc.doc_blocks.iter_mut().find(|b| b.id() == fid)
+                    {
+                        match block {
+                            EditorBlock::Rich { edit, .. } => {
+                                edit.insert(&md);
+                                doc.bump_block_rev(fid);
+                                doc.sync_blocks_to_markdown();
+                            }
+                            EditorBlock::Table { table, .. } => {
+                                let (ar, ac) = table.active_cell;
+                                if let Some(cell) = table.cell_mut(ar, ac) {
+                                    cell.insert(&md);
+                                    doc.bump_block_rev(fid);
+                                    doc.sync_blocks_to_markdown();
+                                }
+                            }
+                            EditorBlock::Code { .. }
+                            | EditorBlock::Rule { .. }
+                            | EditorBlock::Html { .. } => {}
+                        }
+                    } else if doc.mode == DocumentMode::Source {
+                        doc.edit.insert(&md);
+                        doc.update_dirty_flag();
+                    } else {
+                        let new_id = doc.alloc_block_id();
+                        doc.doc_blocks.push(EditorBlock::Rich {
+                            id: new_id,
+                            kind: RichBlockKind::Paragraph,
+                            edit: new_rich_edit(md, Vec::new()),
+                        });
+                        doc.refresh_block_metadata();
+                        doc.sync_blocks_to_markdown();
+                    }
+                    doc.copied_block = None;
+                }
+                return;
+            }
+            if let Some(path) = files.first() {
+                load_file(s, path);
+            }
+        });
+    let mut overlays = Vec::new();
+    format_toolbar_overlay(s, &k, cx, &mut overlays);
+    table_toolbar_overlay(s, &k, &mut overlays);
+    slash_menu_overlay(s, &k, &mut overlays);
+    block_menu_overlay(s, &k, &mut overlays);
+    code_lang_picker_overlay(s, &k, &mut overlays);
+    tab_context_menu_overlay(s, &k, &mut overlays);
+    settings_dialog(s, &k, cx.system_dark(), &mut overlays);
+    rune_kit::root(base, overlays)
+}
+
+fn main() {
+    App::new(AppSpec::<State> {
+        scenes: &[
+            ("light", |s| s.appearance.theme = Theme::Light),
+            ("dark", |s| s.appearance.theme = Theme::Dark),
+            ("en", |s| s.appearance.language = Language::En),
+            ("settings", |s| {
+                s.settings = Some(SettingsDialogState::default());
+            }),
+            ("settings-en", |s| {
+                s.appearance.language = Language::En;
+                s.settings = Some(SettingsDialogState::default());
+            }),
+            ("settings-dark", |s| {
+                s.appearance.theme = Theme::Dark;
+                s.settings = Some(SettingsDialogState::default());
+            }),
+            ("outline", |s| {
+                if let Some(document) = s.active_document_mut() {
+                    document.outline_open = true;
+                }
+            }),
+            ("source", |s| {
+                if let Some(document) = s.active_document_mut() {
+                    document.mode = DocumentMode::Source;
+                }
+            }),
+            ("blank", State::reset_to_empty),
+            ("blank-dark", |s| {
+                s.reset_to_empty();
+                s.appearance.theme = Theme::Dark;
+            }),
+            ("blank-recent", |s| {
+                s.reset_to_empty();
+                s.recent = vec![
+                    PathBuf::from("README.md"),
+                    PathBuf::from("AGENTS.md"),
+                ];
+            }),
+            ("multi-tab", |s| {
+                let second = OpenDocument::file(
+                    "# Second Document\n\nPreview content.\n".to_owned(),
+                    PathBuf::from("README.md"),
+                );
+                s.tabs = vec![
+                    Tab::document(1, OpenDocument::sample()),
+                    Tab::document(2, second),
+                    Tab::empty(3),
+                ];
+                s.active = 1;
+                s.next_tab_id = 4;
+            }),
+            ("preview-edit", |s| {
+                if let Some(document) = s.active_document_mut()
+                    && let Some(id) = document.doc_blocks.get(1).map(EditorBlock::id)
+                {
+                    document.focus_rich_block(id, Some(12));
+                }
+            }),
+            ("preview-format-bar", |s| {
+                if let Some(document) = s.active_document_mut()
+                    && let Some(EditorBlock::Rich { id, edit, .. }) = document.doc_blocks.get_mut(1)
+                {
+                    let block_id = *id;
+                    let pos = edit.text.find("Claude Desktop").unwrap_or(0);
+                    edit.set_selection(pos, (pos + "Claude Desktop".len()).min(edit.text.len()));
+                    edit.focused = true;
+                    document.focused_block = Some(block_id);
+                }
+            }),
+            ("preview-table-edit", |s| {
+                if let Some(document) = s.active_document_mut()
+                    && let Some(EditorBlock::Table { id, table }) = document
+                        .doc_blocks
+                        .iter_mut()
+                        .find(|b| matches!(b, EditorBlock::Table { .. }))
+                {
+                    let tid = *id;
+                    table.focus_cell(tid, 1, 0);
+                    document.focused_block = Some(tid);
+                }
+            }),
+            ("preview-code-edit", |s| {
+                if let Some(document) = s.active_document_mut()
+                    && let Some(EditorBlock::Code { id, edit, .. }) = document
+                        .doc_blocks
+                        .iter_mut()
+                        .find(|b| matches!(b, EditorBlock::Code { .. }))
+                {
+                    let cid = *id;
+                    edit.focused = true;
+                    document.active_code_block = Some(cid);
+                    document.focused_block = Some(cid);
+                }
+            }),
+            ("preview-slash", |s| {
+                if let Some(document) = s.active_document_mut() {
+                    let new_id = document.alloc_block_id();
+                    let mut edit = new_rich_edit("/", Vec::new());
+                    edit.set_caret(1);
+                    edit.focused = true;
+                    let pos = 2.min(document.doc_blocks.len());
+                    document.doc_blocks.insert(
+                        pos,
+                        EditorBlock::Rich {
+                            id: new_id,
+                            kind: RichBlockKind::Paragraph,
+                            edit,
+                        },
+                    );
+                    document.focused_block = Some(new_id);
+                }
+            }),
+            ("preview-block-menu", |s| {
+                if let Some(document) = s.active_document_mut() {
+                    document.block_menu = Some(1);
+                }
+            }),
+            ("wide-table", |s| {
+                let md = concat!(
+                    "## 附录 B: 源码索引\n\n",
+                    "| 文件 | 关键函数 | 说明 |\n",
+                    "|:--|:--|:--|\n",
+                    "| `crates/runtime/src/storage/page_cache.rs` | `mmap()` | MAP_SHARED -> MAP_PRIVATE 映射检查与权限校验 |\n",
+                    "| `crates/runtime/src/storage/page_cache.rs:369` | `msync()` | MS_INVALIDATE -> 触发页面缓存失效与磁盘回写 |\n",
+                    "| `crates/runtime/src/memory/region_map.rs:190` | `fill_mapped_page()` | 缺页时从文件 pread 读取数据填充物理页面 |\n",
+                    "| `crates/runtime/src/memory/region_map.rs:117` | `sync_mapped_region()` | iInval=1 时调用 InvalidateRegionHook 清理映射 |\n",
+                    "| `crates/runtime/src/memory/allocator.rs:97` | `invalidate_region_hook()` | 释放物理页，下次访问重新触发缺页异常加载 |\n",
+                    "| `crates/runtime/src/io/block_device.rs:191` | `device_pwrite()` | 纯文件驱动写，不经 VMM 映射区域缓存同步 |\n",
+                    "| `crates/runtime/src/memory/fault_handler.rs:774` | `handle_shared_fault()` | SHARED 缺页处理与写时回填逻辑 |\n\n",
+                    "```rust\n",
+                    "let very_long_unbroken_pipeline_call = runtime_manager.prepare_memory_mapped_file_descriptor_with_invalidate_hook(\"crates/runtime/src/memory/region_map.rs\", 190, true, false);\n",
+                    "```\n\n",
+                    "https://example.invalid/crates/runtime/src/storage/page_cache.rs/very/long/unbroken/path/segment/without/spaces/to/verify/wrapping\n"
+                );
+                let mut doc = OpenDocument::file(
+                    md.to_owned(),
+                    PathBuf::from("wide-table.md"),
+                );
+                if let Some(EditorBlock::Table { id, table }) = doc
+                    .doc_blocks
+                    .iter_mut()
+                    .find(|b| matches!(b, EditorBlock::Table { .. }))
+                {
+                    let tid = *id;
+                    table.focus_cell(tid, 1, 0);
+                    doc.focused_block = Some(tid);
+                }
+                s.tabs = vec![Tab::document(1, doc)];
+                s.active = 0;
+            }),
+        ],
+        ..AppSpec::new("mdx", (1120.0, 720.0), State::default, view)
+    })
+    .titlebar(Titlebar::new(TITLEBAR_HEIGHT))
+    .on_key_capture(handle_key)
+    .run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Key, KeyEvent, Mods, Runtime, TitlebarAction};
+
+    fn runtime() -> Runtime<State> {
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(State::default(), view, (1120.0, 720.0), env);
+        rt.frame(0.0);
+        rt
+    }
+
+    fn click(rt: &mut Runtime<State>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    fn open_document(s: &State) -> &OpenDocument {
+        s.active_document().expect("a document is open")
+    }
+
+    fn open_document_mut(s: &mut State) -> &mut OpenDocument {
+        s.active_document_mut().expect("a document is open")
+    }
+
+    fn active_tab_key(s: &State) -> String {
+        format!("t-{}", s.active_tab().key_id())
+    }
+
+    fn close_active_tab_button(rt: &mut Runtime<State>) {
+        let tab_key = active_tab_key(&rt.state);
+        let tab_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(tab_key.as_str()))
+            .unwrap_or_else(|| panic!("missing {tab_key}"))
+            .rect;
+        let close_label = strings(rt.state.appearance.language).close_tab;
+        let btn = rt
+            .elements()
+            .into_iter()
+            .find(|e| {
+                e.role == "button"
+                    && e.label.as_deref() == Some(close_label)
+                    && e.rect[0] >= tab_rect[0]
+                    && e.rect[0] + e.rect[2] <= tab_rect[0] + tab_rect[2] + 0.5
+            })
+            .expect("active tab close button mounted");
+        let x = btn.rect[0] + btn.rect[2] * 0.5;
+        let y = btn.rect[1] + btn.rect[3] * 0.5;
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    fn temp_markdown(name: &str, contents: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("mdx-{name}-{}.md", std::process::id()));
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    #[test]
+    fn the_document_viewer_is_mounted() {
+        let rt = runtime();
+        assert!(rt.find("tab-strip").is_some());
+        assert!(rt.find(&active_tab_key(&rt.state)).is_some());
+        assert!(rt.find("new-tab-button").is_some());
+        assert!(rt.find("settings-button").is_some());
+        assert!(rt.find("outline-toggle").is_some());
+        assert!(rt.find("mode-toggle").is_some());
+        assert!(rt.find("theme-switch").is_none());
+        assert!(rt.find("document-toolbar").is_none());
+        assert!(rt.find("markdown-preview").is_some());
+        assert!(rt.find("open-button").is_none());
+    }
+
+    #[test]
+    fn source_mode_edits_the_same_document_shown_in_preview() {
+        let mut rt = runtime();
+        click(&mut rt, "mode-toggle");
+        assert!(rt.find("source-editor").is_some());
+
+        rt.update(|s, _| open_document_mut(s).edit.focused = true);
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Text("## Added live".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        click(&mut rt, "mode-toggle");
+
+        assert!(
+            open_document(&rt.state)
+                .edit
+                .text
+                .ends_with("## Added live")
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|t| t.contains("Added live"))),
+            "the inserted heading reached the rendered preview"
+        );
+    }
+
+    #[test]
+    fn the_outline_lists_headings_outside_code_fences() {
+        let source = "# One\n\n```md\n# Not a heading\n```\n\n## Two ##\n";
+        let found = headings(source);
+        assert_eq!(
+            found
+                .iter()
+                .map(|h| (h.level, h.text.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(1, "One"), (2, "Two")]
+        );
+
+        let mut rt = runtime();
+        click(&mut rt, "outline-toggle");
+        assert!(rt.find("outline-panel").is_some());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("环境变量")),
+            "the sample heading is visible in the outline"
+        );
+    }
+
+    #[test]
+    fn code_blocks_copy_and_expand() {
+        let mut rt = runtime();
+        assert!(rt.find("copy-code-0").is_some());
+        assert!(rt.find("expand-code-0").is_some());
+
+        rt.update(|_, tx| tx.scroll_key_to("copy-code-0", 120.0));
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "copy-code-0");
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("已复制")),
+            "copying a block gives visible feedback"
+        );
+
+        let collapsed = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("code-frame-0"))
+            .unwrap()
+            .rect[3];
+        click(&mut rt, "expand-code-0");
+        assert!(open_document(&rt.state).expanded_code.contains(&0));
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let expanded = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("code-frame-0"))
+            .unwrap()
+            .rect[3];
+        assert!(
+            expanded > collapsed + 50.0,
+            "expanded height {expanded} should exceed collapsed height {collapsed}"
+        );
+    }
+
+    #[test]
+    fn the_outline_shortcut_returns_from_source_to_preview() {
+        let mut rt = runtime();
+        click(&mut rt, "mode-toggle");
+        assert!(rt.find("source-editor").is_some());
+        click(&mut rt, "outline-toggle");
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Preview);
+        assert!(open_document(&rt.state).outline_open);
+        assert!(rt.find("outline-panel").is_some());
+        assert!(rt.find("markdown-preview").is_some());
+    }
+
+    #[test]
+    fn the_tab_close_control_works_from_the_keyboard() {
+        let mut rt = runtime();
+        let tab_key = active_tab_key(&rt.state);
+        rt.update(move |_, tx| tx.focus(tab_key, true));
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Text(" ".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.find("empty-state").is_some());
+        assert!(rt.state.active_document().is_none());
+    }
+
+    #[test]
+    fn closing_the_tab_shows_the_empty_state_and_opening_restores_the_document() {
+        let path = temp_markdown("reopen", "# Reopened\n");
+        let mut rt = runtime();
+        close_active_tab_button(&mut rt);
+
+        assert!(rt.state.active_document().is_none());
+        assert!(rt.find("mode-toggle").is_none());
+        assert!(rt.find("outline-toggle").is_none());
+        assert!(rt.find("markdown-preview").is_none());
+        assert!(rt.find("empty-toolbar").is_none());
+        assert!(rt.find("empty-state").is_some());
+        assert!(rt.find("open-button").is_some());
+        assert!(rt.find("new-document").is_some());
+        assert!(rt.find("open-sample").is_some());
+        assert!(rt.find("theme-switch").is_none());
+        assert!(rt.find("document-toolbar").is_none());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("打开文件")),
+            "the empty state offers one labelled open action"
+        );
+
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(rt.find("empty-state").is_none());
+        assert!(rt.state.active_document().is_some());
+        assert!(rt.find("markdown-preview").is_some());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|t| t.contains("Reopened"))),
+            "the reopened document is rendered"
+        );
+    }
+
+    #[test]
+    fn the_empty_state_open_target_is_large_and_keyboard_operable() {
+        let path = temp_markdown("empty-open", "# Opened from the empty state\n");
+        let mut rt = runtime();
+        close_active_tab_button(&mut rt);
+
+        let target = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("open-button"))
+            .expect("the empty state open target is mounted");
+        assert_eq!(target.role, "button");
+        assert_eq!(target.label.as_deref(), Some("打开文件"));
+        assert!(target.focusable);
+        assert!(
+            (370.0..=400.0).contains(&target.rect[2]),
+            "open target width {} stays in the intended range",
+            target.rect[2]
+        );
+        assert!(
+            (40.0..=48.0).contains(&target.rect[3]),
+            "open target height {} stays in the intended range",
+            target.rect[3]
+        );
+        assert!(rt.find("new-document").is_some());
+        assert!(rt.find("open-sample").is_some());
+
+        rt.update(|_, tx| tx.focus("open-button", true));
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Text(" ".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.file_dialog().is_some(),
+            "keyboard activation requests the open-file dialog"
+        );
+
+        rt.resolve_file_dialog(Some(path.clone())).unwrap();
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+        assert!(rt.find("empty-state").is_none());
+        assert!(rt.find("markdown-preview").is_some());
+    }
+
+    #[test]
+    fn open_sample_restores_the_sample_document_and_clears_errors() {
+        let mut rt = runtime();
+        close_active_tab_button(&mut rt);
+        rt.update(|s, _| s.error = Some("之前的错误".into()));
+        rt.frame(0.0);
+        assert!(rt.find("error-bar").is_some());
+
+        click(&mut rt, "open-sample");
+
+        assert_eq!(open_document(&rt.state).edit.text, SAMPLE);
+        assert_eq!(open_document(&rt.state).path(), None);
+        assert_eq!(rt.state.error, None);
+        assert!(rt.find("error-bar").is_none());
+        assert!(rt.find("empty-state").is_none());
+        assert!(rt.find("markdown-preview").is_some());
+    }
+
+    #[test]
+    fn file_dialog_errors_are_shown_in_the_error_bar() {
+        let mut rt = runtime();
+        close_active_tab_button(&mut rt);
+
+        rt.update(|s, _| {
+            open_dialog_result(s, Err(rune::FileDialogError("dialog unavailable".into())));
+        });
+        rt.frame(0.0);
+
+        assert!(rt.find("error-bar").is_some());
+        assert!(
+            rt.elements().iter().any(|e| e
+                .text
+                .as_deref()
+                .is_some_and(|t| t.contains("无法打开文件对话框"))),
+            "the dialog failure is visible"
+        );
+        assert!(rt.find("empty-state").is_some());
+        assert!(rt.state.active_document().is_none());
+    }
+
+    #[test]
+    fn a_failed_open_in_the_empty_state_shows_an_error_without_a_document() {
+        let path =
+            std::env::temp_dir().join(format!("mdx-empty-missing-{}.md", std::process::id()));
+        let mut rt = runtime();
+        close_active_tab_button(&mut rt);
+
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+
+        assert!(rt.find("error-bar").is_some());
+        assert!(rt.find("empty-state").is_some());
+        assert!(rt.state.active_document().is_none());
+        assert!(rt.find("markdown-preview").is_none());
+    }
+
+    #[test]
+    fn source_copy_and_expansion_state_do_not_leak_into_the_next_document() {
+        let mut fixture = String::from("# Reopened\n\n```rust\n");
+        for i in 0..15 {
+            fixture.push_str(&format!("println!(\"{i}\");\n"));
+        }
+        fixture.push_str("```\n");
+        let path = temp_markdown("state-reset", &fixture);
+
+        let mut rt = runtime();
+        rt.update(|_, tx| tx.scroll_key_to("copy-code-0", 120.0));
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "copy-code-0");
+        click(&mut rt, "expand-code-0");
+        click(&mut rt, "mode-toggle");
+        assert!(rt.find("source-editor").is_some());
+
+        close_active_tab_button(&mut rt);
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(rt.find("source-editor").is_none());
+        assert!(rt.find("markdown-preview").is_some());
+        assert!(rt.find("expand-code-0").is_some());
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|t| t.starts_with("展开 "))),
+            "the reopened document starts with its code block collapsed"
+        );
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("已复制")),
+            "the reopened document does not keep copy feedback"
+        );
+    }
+
+    #[test]
+    fn outline_state_does_not_leak_into_the_next_document() {
+        let path = temp_markdown("outline-reset", "# Reopened\n");
+        let mut rt = runtime();
+        click(&mut rt, "outline-toggle");
+        assert!(rt.find("outline-panel").is_some());
+
+        close_active_tab_button(&mut rt);
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(rt.find("markdown-preview").is_some());
+        assert!(rt.find("outline-toggle").is_some());
+        assert!(rt.find("outline-panel").is_none());
+    }
+
+    #[test]
+    fn dropping_a_file_on_the_empty_state_opens_it() {
+        let path = temp_markdown("empty-drop", "# Dropped\n");
+        let mut rt = runtime();
+        close_active_tab_button(&mut rt);
+        assert!(rt.find("empty-state").is_some());
+
+        rt.drop_files(vec![path.clone()], Some((500.0, 360.0)));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(rt.find("empty-state").is_none());
+        assert!(rt.state.active_document().is_some());
+        assert!(rt.find("markdown-preview").is_some());
+    }
+
+    #[test]
+    fn clicking_the_empty_state_open_button_requests_the_file_dialog() {
+        let path = temp_markdown("empty-click-open", "# Clicked open\n");
+        let mut rt = runtime();
+        close_active_tab_button(&mut rt);
+        assert!(rt.find("empty-state").is_some());
+
+        click(&mut rt, "open-button");
+        assert!(
+            rt.file_dialog().is_some(),
+            "clicking the empty state open button requests the file dialog"
+        );
+
+        rt.resolve_file_dialog(Some(path.clone())).unwrap();
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+        assert!(rt.find("empty-state").is_none());
+        assert!(rt.find("markdown-preview").is_some());
+    }
+
+    #[test]
+    fn open_button_only_appears_in_empty_tabs() {
+        let mut rt = runtime();
+        assert!(rt.find("open-button").is_none());
+
+        click(&mut rt, "new-tab-button");
+        assert!(rt.find("empty-state").is_some());
+        assert!(
+            rt.find("open-button").is_some(),
+            "new empty tab shows open-button"
+        );
+
+        click(&mut rt, "open-button");
+        assert!(
+            rt.file_dialog().is_some(),
+            "clicking open-button in a new empty tab requests the file dialog"
+        );
+        rt.resolve_file_dialog(None).unwrap();
+        rt.frame(0.0);
+        assert!(rt.find("empty-state").is_some());
+    }
+
+    #[test]
+    fn new_document_opens_an_untitled_source_editor() {
+        let mut rt = runtime();
+        close_active_tab_button(&mut rt);
+        click(&mut rt, "new-document");
+
+        let document = open_document(&rt.state);
+        assert_eq!(document.title(Language::Zh), "未命名.md");
+        assert_eq!(document.mode, DocumentMode::Source);
+        assert_eq!(document.path(), None);
+        assert!(rt.find("source-editor").is_some());
+        assert!(rt.find("empty-state").is_none());
+    }
+
+    #[test]
+    fn recent_files_appear_in_empty_state_and_reopen_on_click() {
+        let path = temp_markdown("recent-open", "# Recent doc\n");
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        close_active_tab_button(&mut rt);
+        close_active_tab_button(&mut rt);
+
+        assert!(rt.find("recent-files").is_some());
+        assert!(rt.find("recent-0").is_some());
+
+        click(&mut rt, "recent-0");
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(rt.find("empty-state").is_none());
+        assert_eq!(open_document(&rt.state).path(), Some(path.as_path()));
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|t| t.contains("Recent doc"))),
+            "clicking a recent row reopens that file"
+        );
+    }
+
+    #[test]
+    fn shortcuts_open_new_and_close_documents() {
+        let mut rt = runtime();
+        let cmd_mods = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+
+        rt.update(|s, tx| {
+            let ev = KeyEvent {
+                key: Key::Text("w".into()),
+                mods: cmd_mods,
+            };
+            assert!(handle_key(s, &ev, tx));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("empty-state").is_some());
+
+        rt.update(|s, tx| {
+            let ev = KeyEvent {
+                key: Key::Text("n".into()),
+                mods: cmd_mods,
+            };
+            assert!(handle_key(s, &ev, tx));
+        });
+        rt.frame(0.0);
+        assert_eq!(open_document(&rt.state).title(Language::Zh), "未命名.md");
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+
+        rt.update(|s, tx| {
+            let ev = KeyEvent {
+                key: Key::Text("o".into()),
+                mods: cmd_mods,
+            };
+            assert!(handle_key(s, &ev, tx));
+        });
+        rt.frame(0.0);
+        assert!(rt.file_dialog().is_some());
+        rt.resolve_file_dialog(None).unwrap();
+    }
+
+    #[test]
+    fn load_file_replaces_the_document_and_records_the_source() {
+        let path = std::env::temp_dir().join(format!("mdx-load-{}.md", std::process::id()));
+        std::fs::write(&path, "# Loaded\n").unwrap();
+        let mut s = State::default();
+        load_file(&mut s, &path);
+        std::fs::remove_file(&path).unwrap();
+
+        let document = open_document(&s);
+        assert_eq!(document.edit.text, "# Loaded\n");
+        assert_eq!(document.path(), Some(path.as_path()));
+        assert_eq!(s.error, None);
+        assert_eq!(document.mode, DocumentMode::Preview);
+    }
+
+    #[test]
+    fn load_file_errors_are_kept_without_losing_the_document() {
+        let path = std::env::temp_dir().join(format!("mdx-missing-{}.md", std::process::id()));
+        let mut s = State::default();
+        let before = open_document(&s).edit.text.clone();
+        load_file(&mut s, &path);
+        let document = open_document(&s);
+        assert_eq!(document.edit.text, before);
+        assert_eq!(document.path(), None);
+        assert!(s.error.as_deref().is_some_and(|e| e.contains("无法读取")));
+    }
+
+    #[test]
+    fn heading_keys_use_rendered_text_and_survive_insertions() {
+        let first = headings("# Intro\n\n## Target **Section** with `code`\n");
+        let second = headings(
+            "# Intro\n\nInserted paragraphs before the target.\n\n## Target **Section** with `code`\n",
+        );
+        assert_eq!(first[1].text, "Target Section with code");
+        assert_eq!(first[1].key, second[1].key);
+        assert_ne!(first[1].offset, second[1].offset);
+
+        let repeated = headings("# Same\n\n# Same\n");
+        assert_ne!(repeated[0].key, repeated[1].key);
+    }
+
+    #[test]
+    fn fenced_code_does_not_create_outline_entries() {
+        let source = "# Real\n\n````md\n# hidden\n```\n# still hidden\n````\n\n~~~~\n## hidden too\n~~~~\n\n## Visible\n";
+        assert_eq!(
+            headings(source)
+                .iter()
+                .map(|h| h.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Real", "Visible"]
+        );
+    }
+
+    #[test]
+    fn setext_headings_use_rendered_inline_text() {
+        let found = headings(concat!(
+            "Title *em*\n=====\n\n",
+            "Multi **bold**\nline `code`\n-----\n\n",
+            "Hard break  \nline\n=====\n"
+        ));
+        assert_eq!(
+            found
+                .iter()
+                .map(|h| (h.level, h.text.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (1, "Title em"),
+                (2, "Multi bold line code"),
+                (1, "Hard break\nline")
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_and_empty_headings_are_not_outline_entries() {
+        let source = "# Root\n\n#\n\n> # Quote\n> Quote setext\n> ============\n\n- # List\n\n  ## Indented list\n\n## After\n";
+        assert_eq!(
+            headings(source)
+                .iter()
+                .map(|h| (h.level, h.text.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(1, "Root"), (2, "After")]
+        );
+    }
+
+    fn assert_outline_row_scrolls(target_block: &str) {
+        let mut document = String::from("# Top\n\n");
+        for i in 0..80 {
+            document.push_str(&format!(
+                "Filler paragraph {i} with enough words to take vertical space.\n\n"
+            ));
+        }
+        document.push_str(target_block);
+        for i in 0..40 {
+            document.push_str(&format!(
+                "Trailing paragraph {i} keeps enough content below the target.\n\n"
+            ));
+        }
+        let heading = headings(&document)
+            .into_iter()
+            .find(|h| h.text == "Target Section")
+            .unwrap();
+
+        let mut rt = runtime();
+        rt.update(move |s, _| {
+            let doc = open_document_mut(s);
+            doc.edit = TextEdit::new(document);
+            doc.reload_blocks_from_markdown();
+        });
+        rt.frame(0.0);
+        click(&mut rt, "outline-toggle");
+        click(&mut rt, &format!("outline-row-{}", heading.key));
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let y = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(heading.key.as_str()))
+            .unwrap_or_else(|| panic!("heading key {} is not mounted", heading.key))
+            .rect[1];
+        assert!(y < 180.0, "target heading should move near the top, y={y}");
+    }
+
+    #[test]
+    fn clicking_an_outline_row_scrolls_to_its_heading() {
+        assert_outline_row_scrolls("  ## Target **Section**\n\n");
+    }
+
+    #[test]
+    fn clicking_a_setext_outline_row_scrolls_to_its_heading() {
+        assert_outline_row_scrolls("Target **Section**\n-----\n\n");
+    }
+
+    #[test]
+    fn settings_dialog_opens_from_button_and_shortcut_and_closes() {
+        let mut rt = runtime();
+        assert!(rt.find("settings-panel").is_none());
+
+        click(&mut rt, "settings-button");
+        assert!(rt.find("settings-panel").is_some());
+        assert!(rt.find("settings-nav-appearance").is_some());
+        assert!(rt.find("theme-card-light").is_some());
+        assert!(rt.find("theme-card-dark").is_some());
+        assert!(rt.find("theme-system").is_some());
+        assert!(rt.find("code-font-picker-trigger").is_some());
+        assert!(rt.find("base-font-picker-trigger").is_some());
+
+        click(&mut rt, "settings-close");
+        assert!(rt.find("settings-panel").is_none());
+
+        let cmd_mods = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        rt.update(|s, tx| {
+            let ev = KeyEvent {
+                key: Key::Text(",".into()),
+                mods: cmd_mods,
+            };
+            assert!(handle_key(s, &ev, tx));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("settings-panel").is_some());
+
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("settings-panel").is_none());
+
+        close_active_tab_button(&mut rt);
+        assert!(rt.find("empty-state").is_some());
+        click(&mut rt, "settings-button");
+        assert!(rt.find("settings-panel").is_some());
+
+        rt.update(|s, tx| {
+            let ev = KeyEvent {
+                key: Key::Text(",".into()),
+                mods: cmd_mods,
+            };
+            assert!(handle_key(s, &ev, tx));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("settings-panel").is_none());
+    }
+
+    #[test]
+    fn settings_switches_light_dark_and_system_themes() {
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(State::default(), view, (1120.0, 720.0), env);
+        rt.frame(0.0);
+
+        click(&mut rt, "settings-button");
+        assert_eq!(rt.state.appearance.theme, Theme::Light);
+
+        click(&mut rt, "theme-card-dark");
+        assert_eq!(rt.state.appearance.theme, Theme::Dark);
+
+        click(&mut rt, "theme-card-light");
+        assert_eq!(rt.state.appearance.theme, Theme::Light);
+
+        click(&mut rt, "theme-system");
+        assert_eq!(rt.state.appearance.theme, Theme::System);
+        assert!(rt.state.appearance.theme.is_dark(true));
+        assert!(!rt.state.appearance.theme.is_dark(false));
+    }
+
+    #[test]
+    fn settings_font_pickers_update_font_families_and_escape_closes_picker_first() {
+        let mut rt = runtime();
+        click(&mut rt, "settings-button");
+
+        click(&mut rt, "code-font-picker-trigger");
+        assert!(
+            rt.state
+                .settings
+                .as_ref()
+                .expect("settings open")
+                .code_font_picker
+                .is_open()
+        );
+
+        let first_code_font = rune::text::installed_families()
+            .iter()
+            .find(|f| f.monospace() && !f.name().trim().is_empty())
+            .or_else(|| {
+                rune::text::installed_families()
+                    .iter()
+                    .find(|f| !f.name().trim().is_empty())
+            })
+            .map(|f| f.name().to_owned());
+
+        if let Some(font_name) = first_code_font {
+            let opt_key = format!("code-font-picker-option-{font_name}");
+            assert!(
+                rt.find(&opt_key).is_some(),
+                "expected option {opt_key} to be mounted in open code font picker"
+            );
+            click(&mut rt, &opt_key);
+            assert_eq!(
+                rt.state.appearance.code_font.as_deref(),
+                Some(font_name.as_str())
+            );
+            assert!(rt.text.families().1.contains(&font_name));
+        }
+
+        let first_base_font = rune::text::installed_families()
+            .iter()
+            .find(|f| !f.monospace() && !f.name().trim().is_empty())
+            .or_else(|| {
+                rune::text::installed_families()
+                    .iter()
+                    .find(|f| !f.name().trim().is_empty())
+            })
+            .map(|f| f.name().to_owned());
+
+        click(&mut rt, "base-font-picker-trigger");
+        assert!(
+            rt.state
+                .settings
+                .as_ref()
+                .expect("settings open")
+                .base_font_picker
+                .is_open()
+        );
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            !rt.state
+                .settings
+                .as_ref()
+                .expect("settings remain open after closing picker")
+                .base_font_picker
+                .is_open()
+        );
+        assert!(rt.find("settings-panel").is_some());
+
+        if let Some(font_name) = first_base_font {
+            click(&mut rt, "base-font-picker-trigger");
+            let opt_key = format!("base-font-picker-option-{font_name}");
+            assert!(
+                rt.find(&opt_key).is_some(),
+                "expected option {opt_key} to be mounted in open base font picker"
+            );
+            click(&mut rt, &opt_key);
+            assert_eq!(
+                rt.state.appearance.base_font.as_deref(),
+                Some(font_name.as_str())
+            );
+            assert!(rt.text.families().0.contains(&font_name));
+
+            click(&mut rt, "base-font-picker-trigger");
+            click(&mut rt, "base-font-picker-option-");
+            assert_eq!(rt.state.appearance.base_font, None);
+        }
+
+        click(&mut rt, "code-font-picker-trigger");
+        click(&mut rt, "code-font-picker-option-");
+        assert_eq!(rt.state.appearance.code_font, None);
+        assert_eq!(
+            rt.text.families(),
+            (settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT)
+        );
+
+        rt.update(|_, tx| {
+            tx.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
+        });
+        rt.frame(0.0);
+    }
+
+    #[test]
+    fn settings_font_picker_closes_on_outside_clicks_without_leaking_or_closing_dialog() {
+        let mut rt = runtime();
+        click(&mut rt, "settings-button");
+        click(&mut rt, "theme-card-dark");
+        assert_eq!(rt.state.appearance.theme, Theme::Dark);
+
+        // 1. Clicking inside the dialog outside the open picker closes only the picker
+        //    and does not activate the underlying control.
+        click(&mut rt, "code-font-picker-trigger");
+        assert!(
+            rt.state
+                .settings
+                .as_ref()
+                .expect("settings open")
+                .code_font_picker
+                .is_open()
+        );
+        click(&mut rt, "theme-card-light");
+        assert!(
+            !rt.state
+                .settings
+                .as_ref()
+                .expect("settings remain open")
+                .code_font_picker
+                .is_open()
+        );
+        assert!(rt.find("settings-panel").is_some());
+        assert_eq!(
+            rt.state.appearance.theme,
+            Theme::Dark,
+            "outside click must not pass through to theme-card-light"
+        );
+
+        // 2. Clicking the other font trigger while one picker is open closes the first
+        //    without opening both simultaneously.
+        click(&mut rt, "code-font-picker-trigger");
+        assert!(
+            rt.state
+                .settings
+                .as_ref()
+                .expect("settings open")
+                .code_font_picker
+                .is_open()
+        );
+        click(&mut rt, "base-font-picker-trigger");
+        let dialog = rt.state.settings.as_ref().expect("settings remain open");
+        assert!(!dialog.code_font_picker.is_open());
+        assert!(!dialog.base_font_picker.is_open());
+
+        // 3. Clicking the outer window backdrop closes only the open picker first,
+        //    then a second outer click closes the settings dialog.
+        click(&mut rt, "code-font-picker-trigger");
+        assert!(
+            rt.state
+                .settings
+                .as_ref()
+                .expect("settings open")
+                .code_font_picker
+                .is_open()
+        );
+        rt.pointer_down(10.0, 10.0);
+        rt.pointer_up(10.0, 10.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            !rt.state
+                .settings
+                .as_ref()
+                .expect("settings remain open after first backdrop click")
+                .code_font_picker
+                .is_open()
+        );
+        assert!(rt.find("settings-panel").is_some());
+
+        rt.pointer_down(10.0, 10.0);
+        rt.pointer_up(10.0, 10.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("settings-panel").is_none());
+    }
+
+    #[test]
+    fn settings_modal_font_picker_supports_typing_filter_and_selection() {
+        let mut rt = runtime();
+        click(&mut rt, "settings-button");
+        click(&mut rt, "code-font-picker-trigger");
+
+        let target_font = rune::text::installed_families()
+            .iter()
+            .find(|f| f.monospace() && !f.name().trim().is_empty())
+            .or_else(|| {
+                rune::text::installed_families()
+                    .iter()
+                    .find(|f| !f.name().trim().is_empty())
+            })
+            .map(|f| f.name().to_owned());
+
+        if let Some(font_name) = target_font {
+            let prefix: String = font_name.chars().take(4).collect();
+            rt.key(KeyEvent {
+                key: Key::Text(prefix),
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+
+            let opt_key = format!("code-font-picker-option-{font_name}");
+            assert!(
+                rt.find(&opt_key).is_some(),
+                "filtered option {opt_key} should be mounted"
+            );
+            click(&mut rt, &opt_key);
+            assert_eq!(
+                rt.state.appearance.code_font.as_deref(),
+                Some(font_name.as_str())
+            );
+            assert!(rt.text.families().1.contains(&font_name));
+        }
+
+        rt.update(|s, tx| {
+            s.appearance.code_font = None;
+            s.appearance.base_font = None;
+            tx.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
+        });
+        rt.frame(0.0);
+    }
+
+    #[test]
+    fn outline_toggle_floats_without_reserving_a_sidebar_column() {
+        let mut rt = runtime();
+        assert!(rt.find("outline-rail").is_none());
+
+        let pane_closed = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("content-pane"))
+            .expect("content-pane mounted")
+            .rect;
+        assert_eq!(pane_closed[0], 0.0);
+        assert_eq!(pane_closed[2], 1120.0);
+
+        let toggle_closed = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("outline-toggle"))
+            .expect("outline-toggle mounted")
+            .rect;
+
+        click(&mut rt, "outline-toggle");
+        assert!(rt.find("outline-panel").is_some());
+
+        let toggle_open = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("outline-toggle"))
+            .expect("outline-toggle remains mounted")
+            .rect;
+        assert_eq!(
+            (toggle_open[0], toggle_open[1]),
+            (toggle_closed[0], toggle_closed[1])
+        );
+    }
+
+    #[test]
+    fn merged_titlebar_and_tab_bar_share_one_row_and_clear_window_controls() {
+        let mut rt = runtime();
+        let caption_width = Titlebar::CAPTION_BUTTON_WIDTH * 3.0;
+        let mut insets = ChromeInsets::default();
+        insets.trailing = caption_width;
+        insets.height = TITLEBAR_HEIGHT;
+        rt.set_chrome_insets(insets);
+        rt.frame(0.0);
+
+        let bar = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("tab-bar"))
+            .expect("tab-bar mounted")
+            .rect;
+        assert_eq!(bar[1], 0.0);
+        assert_eq!(bar[3], TITLEBAR_HEIGHT);
+
+        let tab_key = active_tab_key(&rt.state);
+        let tab = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(tab_key.as_str()))
+            .expect("active tab mounted")
+            .rect;
+        assert!(tab[1] >= 0.0 && tab[1] + tab[3] <= TITLEBAR_HEIGHT);
+
+        let new_tab = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("new-tab-button"))
+            .expect("new-tab-button mounted")
+            .rect;
+        assert!(new_tab[1] >= 0.0 && new_tab[1] + new_tab[3] <= TITLEBAR_HEIGHT);
+        assert!(new_tab[0] + new_tab[2] <= 1120.0 - caption_width);
+
+        let drag_x = (new_tab[0] + new_tab[2] + (1120.0 - caption_width)) * 0.5;
+        let drag_y = TITLEBAR_HEIGHT * 0.5;
+        rt.pointer_down(drag_x, drag_y);
+        rt.pointer_up(drag_x, drag_y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.take_titlebar_action(), Some(TitlebarAction::Drag));
+
+        let tab_text_x = tab[0] + 16.0;
+        let tab_text_y = tab[1] + tab[3] * 0.5;
+        rt.pointer_down(tab_text_x, tab_text_y);
+        rt.pointer_up(tab_text_x, tab_text_y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.take_titlebar_action(), None);
+        assert!(rt.find(&tab_key).is_some());
+
+        close_active_tab_button(&mut rt);
+        assert_eq!(rt.take_titlebar_action(), None);
+        assert!(rt.find("empty-state").is_some());
+        assert!(rt.find("theme-switch").is_none());
+
+        let empty_new_tab = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("new-tab-button"))
+            .expect("missing new-tab-button in empty state")
+            .rect;
+        let empty_drag_x = (empty_new_tab[0] + empty_new_tab[2] + (1120.0 - caption_width)) * 0.5;
+        rt.pointer_down(empty_drag_x, TITLEBAR_HEIGHT * 0.5);
+        rt.pointer_up(empty_drag_x, TITLEBAR_HEIGHT * 0.5);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.take_titlebar_action(), Some(TitlebarAction::Drag));
+    }
+
+    #[test]
+    fn mode_toggle_floats_at_top_right_with_tooltip_and_toggles_source() {
+        let mut rt = runtime();
+        let preview_toggle = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("mode-toggle"))
+            .expect("mode-toggle mounted in preview");
+        assert_eq!(preview_toggle.role, "button");
+        assert_eq!(preview_toggle.label.as_deref(), Some("源码"));
+        assert!(
+            preview_toggle
+                .help
+                .as_deref()
+                .is_some_and(|h| h.contains("源码"))
+        );
+        assert_eq!(preview_toggle.rect, [1074.0, 49.0, 32.0, 32.0]);
+
+        click(&mut rt, "mode-toggle");
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+        assert!(rt.find("source-editor").is_some());
+
+        let source_toggle = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("mode-toggle"))
+            .expect("mode-toggle mounted in source");
+        assert_eq!(source_toggle.label.as_deref(), Some("预览"));
+        assert!(
+            source_toggle
+                .help
+                .as_deref()
+                .is_some_and(|h| h.contains("预览"))
+        );
+        assert_eq!(source_toggle.rect, [1074.0, 49.0, 32.0, 32.0]);
+
+        let cmd_mods = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        rt.update(|s, tx| {
+            let ev = KeyEvent {
+                key: Key::Text("/".into()),
+                mods: cmd_mods,
+            };
+            assert!(handle_key(s, &ev, tx));
+        });
+        rt.frame(0.0);
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Preview);
+        assert!(rt.find("markdown-preview").is_some());
+    }
+
+    #[test]
+    fn settings_gear_floats_at_bottom_left_in_document_and_empty_states() {
+        let mut rt = runtime();
+        let assert_bottom_left = |rt: &Runtime<State>| {
+            let gear = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("settings-button"))
+                .expect("settings-button mounted")
+                .rect;
+            assert_eq!(gear, [10.0, 678.0, 32.0, 32.0]);
+        };
+
+        assert_bottom_left(&rt);
+        click(&mut rt, "outline-toggle");
+        assert!(rt.find("outline-panel").is_some());
+        assert_bottom_left(&rt);
+
+        close_active_tab_button(&mut rt);
+        assert!(rt.find("empty-state").is_some());
+        assert_bottom_left(&rt);
+
+        click(&mut rt, "settings-button");
+        assert!(rt.find("settings-panel").is_some());
+        click(&mut rt, "settings-button");
+        assert!(rt.find("settings-panel").is_none());
+    }
+
+    #[test]
+    fn tabs_support_new_switch_open_dedup_reorder_and_close() {
+        let path_a = temp_markdown("tabs-a", "# Alpha\n");
+        let path_b = temp_markdown("tabs-b", "# Beta\n");
+        let mut rt = runtime();
+
+        assert_eq!(rt.state.tabs.len(), 1);
+        assert!(rt.find("open-button").is_none());
+
+        click(&mut rt, "new-tab-button");
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.state.tabs.len(), 2);
+        assert_eq!(rt.state.active, 1);
+        assert!(rt.find("empty-state").is_some());
+        assert!(rt.find("open-button").is_some());
+        let sample_key = format!("t-{}", rt.state.tabs[0].key_id());
+        assert!(rt.find(&sample_key).is_some());
+
+        rt.update(|s, _| load_file(s, &path_a));
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.state.tabs.len(), 2);
+        assert_eq!(open_document(&rt.state).path(), Some(path_a.as_path()));
+        assert!(rt.find("open-button").is_none());
+
+        click(&mut rt, &sample_key);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.state.active, 0);
+        click(&mut rt, "mode-toggle");
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+
+        let key_a = format!("t-{}", rt.state.tabs[1].key_id());
+        click(&mut rt, &key_a);
+        assert_eq!(rt.state.active, 1);
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Preview);
+
+        rt.update(|s, _| load_file(s, &path_b));
+        rt.frame(0.0);
+        assert_eq!(rt.state.tabs.len(), 3);
+        assert_eq!(rt.state.active, 2);
+        assert_eq!(open_document(&rt.state).path(), Some(path_b.as_path()));
+
+        rt.update(|s, _| load_file(s, &path_a));
+        rt.frame(0.0);
+        assert_eq!(rt.state.tabs.len(), 3);
+        assert_eq!(rt.state.active, 1);
+        assert_eq!(open_document(&rt.state).path(), Some(path_a.as_path()));
+
+        rt.update(|s, _| {
+            s.reorder_tab(TabReorder {
+                id: s.tabs[1].key_id(),
+                from: 1,
+                to: 0,
+            });
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.active, 0);
+        assert_eq!(open_document(&rt.state).path(), Some(path_a.as_path()));
+
+        close_active_tab_button(&mut rt);
+        assert_eq!(rt.state.tabs.len(), 2);
+        assert_eq!(rt.state.active, 0);
+
+        close_active_tab_button(&mut rt);
+        assert_eq!(rt.state.tabs.len(), 1);
+        close_active_tab_button(&mut rt);
+        assert_eq!(rt.state.tabs.len(), 1);
+        assert!(rt.state.tabs[0].is_empty());
+        assert!(rt.find("open-button").is_some());
+
+        let has_close_in_only_empty = rt
+            .elements()
+            .into_iter()
+            .any(|e| e.role == "button" && e.label.as_deref() == Some("关闭标签页"));
+        assert!(!has_close_in_only_empty);
+
+        std::fs::remove_file(&path_a).unwrap();
+        std::fs::remove_file(&path_b).unwrap();
+    }
+
+    #[test]
+    fn tab_shortcuts_create_cycle_jump_and_close_tabs() {
+        let path_b = temp_markdown("shortcut-tabs-b", "# Second\n");
+        let mut rt = runtime();
+        let cmd_mods = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        let ctrl_mods = Mods {
+            ctrl: true,
+            ..Mods::default()
+        };
+        let ctrl_shift_mods = Mods {
+            ctrl: true,
+            shift: true,
+            ..Mods::default()
+        };
+
+        rt.update(|s, tx| {
+            let ev = KeyEvent {
+                key: Key::Text("t".into()),
+                mods: cmd_mods,
+            };
+            assert!(handle_key(s, &ev, tx));
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.tabs.len(), 2);
+        assert_eq!(rt.state.active, 1);
+
+        rt.update(|s, _| load_file(s, &path_b));
+        rt.frame(0.0);
+        std::fs::remove_file(&path_b).unwrap();
+
+        rt.update(|s, tx| {
+            let ev = KeyEvent {
+                key: Key::Text("1".into()),
+                mods: cmd_mods,
+            };
+            assert!(handle_key(s, &ev, tx));
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.active, 0);
+
+        rt.update(|s, tx| {
+            let ev = KeyEvent {
+                key: Key::Text("9".into()),
+                mods: cmd_mods,
+            };
+            assert!(handle_key(s, &ev, tx));
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.active, 1);
+
+        rt.update(|s, tx| {
+            let ev = KeyEvent {
+                key: Key::Tab,
+                mods: ctrl_mods,
+            };
+            assert!(handle_key(s, &ev, tx));
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.active, 0);
+
+        rt.update(|s, tx| {
+            let ev = KeyEvent {
+                key: Key::Tab,
+                mods: ctrl_shift_mods,
+            };
+            assert!(handle_key(s, &ev, tx));
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.active, 1);
+
+        rt.update(|s, tx| {
+            let ev = KeyEvent {
+                key: Key::Text("w".into()),
+                mods: cmd_mods,
+            };
+            assert!(handle_key(s, &ev, tx));
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.tabs.len(), 1);
+    }
+
+    #[test]
+    fn clicking_a_preview_block_edits_directly_without_modal_or_raw_markdown() {
+        let mut rt = runtime();
+        assert!(!open_document(&rt.state).is_dirty());
+        assert!(rt.find("active-block-input").is_none());
+
+        let para_id = open_document(&rt.state).doc_blocks[1].id();
+        let para_key = format!("rich-block-{para_id}");
+        click(&mut rt, &para_key);
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        rt.key(KeyEvent {
+            key: Key::Text("（已就地编辑）".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(open_document(&rt.state).is_dirty());
+        assert!(
+            open_document(&rt.state)
+                .edit
+                .text
+                .contains("继续编辑。（已就地编辑）")
+        );
+
+        let fmt_para = open_document(&rt.state)
+            .doc_blocks
+            .iter()
+            .find(|b| matches!(b, EditorBlock::Rich { edit, .. } if edit.text.contains("段落支持")))
+            .expect("formatted paragraph")
+            .rich_edit()
+            .unwrap()
+            .text
+            .clone();
+        assert!(!fmt_para.contains("**"));
+        assert!(!fmt_para.contains("`inline code`"));
+    }
+
+    #[test]
+    fn clicking_a_code_block_opens_inline_code_editor_and_preserves_fences() {
+        let mut rt = runtime();
+        let (code_idx, code_id) = open_document(&rt.state)
+            .doc_blocks
+            .iter()
+            .enumerate()
+            .find(|(_, b)| b.is_code())
+            .map(|(i, b)| (i, b.id()))
+            .expect("sample has code block");
+        let block_key = format!("preview-block-{code_idx}");
+        rt.update(|_, tx| tx.scroll_key_to(block_key.clone(), 140.0));
+        rt.frame(1.0 / 60.0);
+
+        click(&mut rt, &format!("code-block-{code_id}"));
+        assert!(rt.find(&format!("code-editor-{code_id}")).is_some());
+        assert!(rt.find("finish-code-edit").is_some());
+
+        rt.key(KeyEvent {
+            key: Key::Text("\n// inline edited".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        click(&mut rt, "finish-code-edit");
+
+        assert!(rt.find(&format!("code-editor-{code_id}")).is_none());
+        let text = &open_document(&rt.state).edit.text;
+        assert!(text.contains("```rust\n"));
+        assert!(text.contains("// inline edited\n```"));
+    }
+
+    #[test]
+    fn clicking_a_task_checkbox_toggles_markdown_source_directly() {
+        let path = temp_markdown(
+            "task-toggle",
+            "# Tasks\n\n- [ ] First task\n- [x] Done task\n",
+        );
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(!open_document(&rt.state).is_dirty());
+        let task_id = open_document(&rt.state)
+            .doc_blocks
+            .iter()
+            .find(|b| {
+                matches!(
+                    b,
+                    EditorBlock::Rich {
+                        kind: RichBlockKind::Task { checked: false, .. },
+                        ..
+                    }
+                )
+            })
+            .expect("unchecked task")
+            .id();
+        click(&mut rt, &format!("task-check-{task_id}"));
+
+        assert!(
+            open_document(&rt.state)
+                .edit
+                .text
+                .contains("- [x] First task")
+        );
+        assert!(open_document(&rt.state).is_dirty());
+    }
+
+    #[test]
+    fn ctrl_s_saves_file_and_clears_dirty_indicator_and_prompts_for_untitled() {
+        let path = temp_markdown("save-test", "# Original\n\nBody text.\n");
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+
+        let body_id = open_document(&rt.state).doc_blocks[1].id();
+        click(&mut rt, &format!("rich-block-{body_id}"));
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        rt.key(KeyEvent {
+            key: Key::Text(" Updated".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(open_document(&rt.state).is_dirty());
+        let cmd_mods = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        rt.update(|s, tx| {
+            let ev = KeyEvent {
+                key: Key::Text("s".into()),
+                mods: cmd_mods,
+            };
+            assert!(handle_key(s, &ev, tx));
+        });
+        rt.frame(0.0);
+
+        assert!(!open_document(&rt.state).is_dirty());
+        let disk = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(disk, "# Original\n\nBody text. Updated\n");
+        std::fs::remove_file(&path).unwrap();
+
+        click(&mut rt, "new-tab-button");
+        click(&mut rt, "new-document");
+        rt.update(|s, tx| {
+            let ev = KeyEvent {
+                key: Key::Text("s".into()),
+                mods: cmd_mods,
+            };
+            assert!(handle_key(s, &ev, tx));
+        });
+        rt.frame(0.0);
+        assert!(rt.file_dialog().is_some());
+        rt.resolve_file_dialog(None).unwrap();
+    }
+
+    #[test]
+    fn clicking_append_area_adds_new_paragraph_in_preview() {
+        let path = temp_markdown("append-test", "# Title\n\nExisting.\n");
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        click(&mut rt, "append-block-area");
+        rt.key(KeyEvent {
+            key: Key::Text("Appended line".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+
+        assert!(open_document(&rt.state).edit.text.contains("Appended line"));
+    }
+
+    #[test]
+    fn slash_menu_filters_navigates_and_converts_block_types() {
+        let path = temp_markdown("slash-test", "# Top\n\nBody.\n");
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        click(&mut rt, "block-add-0");
+        rt.key(KeyEvent {
+            key: Key::Text("/".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("slash-menu").is_some());
+        assert!(rt.find("slash-item-h1").is_some());
+
+        rt.key(KeyEvent {
+            key: Key::Text("code".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("slash-item-code").is_some());
+        assert!(rt.find("slash-item-h1").is_none());
+
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("slash-menu").is_none());
+        let code_id = open_document(&rt.state)
+            .doc_blocks
+            .iter()
+            .find(|b| b.is_code())
+            .expect("converted to code")
+            .id();
+        assert!(rt.find(&format!("code-editor-{code_id}")).is_some());
+        assert!(open_document(&rt.state).edit.text.contains("```\n```"));
+
+        click(&mut rt, "block-add-0");
+        rt.key(KeyEvent {
+            key: Key::Text("/h2".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("slash-menu").is_none());
+        let heading = &open_document(&rt.state).doc_blocks[1];
+        assert!(matches!(
+            heading,
+            EditorBlock::Rich {
+                kind: RichBlockKind::Heading(2),
+                edit,
+                ..
+            } if edit.text.is_empty()
+        ));
+    }
+
+    #[test]
+    fn input_rules_and_cross_block_enter_backspace_tab_flow_work_like_feishu() {
+        let path = temp_markdown("feishu-flow", "# Top\n");
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        click(&mut rt, "block-add-0");
+        rt.key(KeyEvent {
+            key: Key::Text("[] Watch".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(matches!(
+            &open_document(&rt.state).doc_blocks[1],
+            EditorBlock::Rich {
+                kind: RichBlockKind::Task { level: 0, checked: false },
+                edit,
+                ..
+            } if edit.text == "Watch"
+        ));
+        assert!(open_document(&rt.state).edit.text.contains("- [ ] Watch"));
+
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(matches!(
+            &open_document(&rt.state).doc_blocks[1],
+            EditorBlock::Rich {
+                kind: RichBlockKind::Task { level: 1, .. },
+                ..
+            }
+        ));
+
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(open_document(&rt.state).doc_blocks.len(), 3);
+        assert!(matches!(
+            &open_document(&rt.state).doc_blocks[2],
+            EditorBlock::Rich {
+                kind: RichBlockKind::Task {
+                    level: 1,
+                    checked: false
+                },
+                ..
+            }
+        ));
+
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(matches!(
+            &open_document(&rt.state).doc_blocks[2],
+            EditorBlock::Rich {
+                kind: RichBlockKind::Paragraph,
+                ..
+            }
+        ));
+
+        rt.key(KeyEvent {
+            key: Key::Text("`fmt`".into()),
+            mods: Mods::default(),
+        });
+        rt.key(KeyEvent {
+            key: Key::Text(" **bold**".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            open_document(&rt.state).doc_blocks[2]
+                .rich_edit()
+                .unwrap()
+                .text,
+            "fmt bold"
+        );
+        assert!(
+            open_document(&rt.state)
+                .edit
+                .text
+                .contains("`fmt` **bold**")
+        );
+
+        click(&mut rt, "block-add-2");
+        rt.key(KeyEvent {
+            key: Key::Text("```rust".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).edit.text.contains("```rust\n```"));
+    }
+
+    #[test]
+    fn block_add_button_inserts_new_paragraph_below_and_focuses_it() {
+        let path = temp_markdown("block-add", "# First\n\nLast.\n");
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        click(&mut rt, "block-add-0");
+        rt.key(KeyEvent {
+            key: Key::Text("Middle".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+
+        assert_eq!(
+            open_document(&rt.state).edit.text,
+            "# First\n\nMiddle\n\nLast.\n"
+        );
+    }
+
+    #[test]
+    fn block_handle_menu_converts_moves_duplicates_and_deletes_blocks() {
+        let path = temp_markdown("block-menu-ops", "# First\n\nSecond.\n");
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        click(&mut rt, "block-drag-1");
+        assert!(rt.find("block-menu").is_some());
+        click(&mut rt, "block-convert-h2");
+        assert_eq!(
+            open_document(&rt.state).edit.text,
+            "# First\n\n## Second.\n"
+        );
+
+        click(&mut rt, "block-drag-1");
+        click(&mut rt, "block-menu-up");
+        assert!(rt.find("block-menu").is_none());
+        assert_eq!(
+            open_document(&rt.state).edit.text,
+            "## Second.\n\n# First\n"
+        );
+
+        click(&mut rt, "block-drag-0");
+        click(&mut rt, "block-menu-duplicate");
+        assert_eq!(
+            open_document(&rt.state).edit.text,
+            "## Second.\n\n## Second.\n\n# First\n"
+        );
+
+        click(&mut rt, "block-drag-0");
+        click(&mut rt, "block-menu-delete");
+        assert_eq!(
+            open_document(&rt.state).edit.text,
+            "## Second.\n\n# First\n"
+        );
+    }
+
+    #[test]
+    fn dragging_block_handle_reorders_blocks_losslessly() {
+        let path = temp_markdown("block-drag-reorder", "# First\n\nSecond.\n\nThird.\n");
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        let (x, y) = rt.find("block-drag-0").expect("block-drag-0 mounted");
+        let b1_y = rt
+            .find("preview-block-1")
+            .expect("preview-block-1 mounted")
+            .1;
+        let b2_y = rt
+            .find("preview-block-2")
+            .expect("preview-block-2 mounted")
+            .1;
+        let drop_y = b2_y + 12.0;
+
+        rt.pointer_down(x, y);
+        rt.pointer_move(x, (y + b1_y) * 0.5);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(x, drop_y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("block-drop-indicator").is_some());
+        rt.pointer_up(x, drop_y);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert!(rt.find("block-drop-indicator").is_none());
+        assert_eq!(
+            open_document(&rt.state).edit.text,
+            "Second.\n\nThird.\n\n# First\n"
+        );
+    }
+
+    #[test]
+    fn format_toolbar_mounts_on_selection_with_block_picker_marks_and_link_popover() {
+        let mut rt = runtime();
+        let para_id = open_document(&rt.state).doc_blocks[1].id();
+        click(&mut rt, &format!("rich-block-{para_id}"));
+        assert!(rt.find("format-toolbar").is_none());
+
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            let EditorBlock::Rich { edit, .. } = &mut doc.doc_blocks[1] else {
+                panic!("expected rich block");
+            };
+            let pos = edit.text.find("Claude Desktop").unwrap();
+            edit.set_selection(pos, pos + "Claude Desktop".len());
+            edit.focused = true;
+            doc.focused_block = Some(para_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("format-toolbar").is_some());
+        assert!(rt.find("format-block-type").is_some());
+
+        click(&mut rt, "format-bold");
+        assert!(
+            open_document(&rt.state)
+                .edit
+                .text
+                .contains("**Claude Desktop**")
+        );
+        assert!(rt.find("format-toolbar").is_some());
+
+        click(&mut rt, "format-bold");
+        assert!(
+            !open_document(&rt.state)
+                .edit
+                .text
+                .contains("**Claude Desktop**")
+        );
+
+        rt.key(KeyEvent {
+            key: Key::Command('i'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            open_document(&rt.state)
+                .edit
+                .text
+                .contains("*Claude Desktop*")
+        );
+
+        rt.key(KeyEvent {
+            key: Key::Command('e'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            open_document(&rt.state)
+                .edit
+                .text
+                .contains("*`Claude Desktop`*")
+        );
+
+        rt.key(KeyEvent {
+            key: Key::Command('x'),
+            mods: Mods {
+                cmd: true,
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            open_document(&rt.state)
+                .edit
+                .text
+                .contains("*~~`Claude Desktop`~~*")
+        );
+
+        click(&mut rt, "format-block-type");
+        assert!(rt.find("format-block-menu").is_some());
+        click(&mut rt, "format-block-h2");
+        assert!(
+            open_document(&rt.state)
+                .edit
+                .text
+                .contains("## 一个贴近 *~~`Claude Desktop`~~*")
+        );
+
+        click(&mut rt, "format-link");
+        assert!(rt.find("link-popover").is_some());
+        rt.key(KeyEvent {
+            key: Key::Text("https://feishu.cn".into()),
+            mods: Mods::default(),
+        });
+        click(&mut rt, "link-apply");
+        assert!(rt.find("link-popover").is_none());
+        assert!(
+            open_document(&rt.state)
+                .edit
+                .text
+                .contains("[*~~`Claude Desktop`~~*](https://feishu.cn)")
+        );
+    }
+
+    #[test]
+    fn smart_paste_converts_url_to_rich_link_and_local_images_in_preview_editor() {
+        let dir = std::env::temp_dir().join("mdx_smart_paste_test");
+        let _ = std::fs::create_dir_all(dir.join("assets"));
+        let doc_path = dir.join("note.md");
+        let img_path = dir.join("assets").join("shot.png");
+        std::fs::write(&doc_path, "Read the guide.\n").unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &doc_path));
+        rt.frame(0.0);
+        let _ = std::fs::remove_file(&doc_path);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let block_id = open_document(&rt.state).doc_blocks[0].id();
+        click(&mut rt, &format!("rich-block-{block_id}"));
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            let EditorBlock::Rich { edit, .. } = &mut doc.doc_blocks[0] else {
+                panic!("expected rich block");
+            };
+            let pos = edit.text.find("guide").unwrap();
+            edit.set_selection(pos, pos + "guide".len());
+            edit.focused = true;
+            doc.focused_block = Some(block_id);
+        });
+        rt.frame(1.0 / 60.0);
+
+        rt.paste("https://example.com/docs");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state).edit.text,
+            "Read the [guide](https://example.com/docs).\n"
+        );
+
+        rt.paste_content(rune::ClipboardContent::new("").with_files([img_path]));
+        rt.frame(1.0 / 60.0);
+        assert!(
+            open_document(&rt.state)
+                .edit
+                .text
+                .contains("![shot](assets/shot.png)")
+        );
+    }
+
+    #[test]
+    fn inline_rich_table_renders_directly_shows_floating_toolbar_on_focus_and_supports_slash_table()
+    {
+        let mut rt = runtime();
+        let table_id = open_document(&rt.state)
+            .doc_blocks
+            .iter()
+            .find(|b| matches!(b, EditorBlock::Table { .. }))
+            .expect("sample has table")
+            .id();
+        assert!(rt.find(&format!("rich-table-{table_id}")).is_some());
+        assert!(rt.find("table-toolbar").is_none());
+
+        click(&mut rt, &table::cell_key(table_id, 1, 1));
+        assert!(rt.find("table-toolbar").is_some());
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        rt.key(KeyEvent {
+            key: Key::Text("-dev".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            open_document(&rt.state)
+                .edit
+                .text
+                .contains("`/var/lib/app-dev`")
+        );
+
+        click(&mut rt, "table-add-row");
+        assert!(rt.find(&table::cell_key(table_id, 6, 0)).is_some());
+
+        click(&mut rt, "table-add-col");
+        assert!(rt.find(&table::cell_key(table_id, 0, 4)).is_some());
+
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("table-toolbar").is_some());
+
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("table-toolbar").is_none());
+
+        click(&mut rt, "block-add-0");
+        for ch in ["/t", "a", "b", "l", "e"] {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: Mods::default(),
+            });
+        }
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("table-toolbar").is_some());
+        assert!(
+            open_document(&rt.state)
+                .edit
+                .text
+                .contains("| 列 1 | 列 2 |")
+        );
+    }
+
+    #[test]
+    fn code_block_language_picker_changes_language_in_preview_and_editor() {
+        let mut rt = runtime();
+        let (code_idx, code_id) = open_document(&rt.state)
+            .doc_blocks
+            .iter()
+            .enumerate()
+            .find(|(_, b)| b.is_code())
+            .map(|(i, b)| (i, b.id()))
+            .expect("sample has code block");
+        rt.update(|_, tx| tx.scroll_key_to(format!("preview-block-{code_idx}"), 140.0));
+        rt.frame(1.0 / 60.0);
+
+        click(&mut rt, &format!("code-lang-{code_id}"));
+        assert!(rt.find("code-lang-picker").is_some());
+        assert!(rt.find(&format!("code-editor-{code_id}")).is_none());
+
+        for ch in ["g", "o"] {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: Mods::default(),
+            });
+        }
+        rt.frame(0.0);
+        click(&mut rt, "code-lang-opt-go");
+        assert!(rt.find("code-lang-picker").is_none());
+        assert!(rt.find(&format!("code-editor-{code_id}")).is_none());
+        assert!(open_document(&rt.state).edit.text.contains("```go\n"));
+        assert!(open_document(&rt.state).is_dirty());
+
+        click(&mut rt, &format!("code-block-{code_id}"));
+        assert!(rt.find(&format!("code-editor-{code_id}")).is_some());
+        click(&mut rt, &format!("code-lang-{code_id}"));
+        assert!(rt.find("code-lang-picker").is_some());
+
+        for ch in ["p", "y", "t", "h", "o", "n"] {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: Mods::default(),
+            });
+        }
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("code-lang-picker").is_none());
+        assert!(rt.find(&format!("code-editor-{code_id}")).is_some());
+        assert!(open_document(&rt.state).edit.text.contains("```python\n"));
+
+        click(&mut rt, &format!("code-lang-{code_id}"));
+        assert!(rt.find("code-lang-picker").is_some());
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("code-lang-picker").is_none());
+        assert!(rt.find(&format!("code-editor-{code_id}")).is_some());
+
+        click(&mut rt, &format!("code-lang-{code_id}"));
+        click(&mut rt, "code-lang-opt-plain");
+        assert!(rt.find("code-lang-picker").is_none());
+        assert!(
+            open_document(&rt.state)
+                .edit
+                .text
+                .contains("```\nfn main()")
+        );
+    }
+
+    #[test]
+    fn code_block_language_picker_supports_custom_language() {
+        let path = temp_markdown("code-lang-custom", "```\nflowchart LR\n  A --> B\n```\n");
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        let code_id = open_document(&rt.state)
+            .doc_blocks
+            .iter()
+            .find(|b| b.is_code())
+            .expect("has code block")
+            .id();
+        click(&mut rt, &format!("code-lang-{code_id}"));
+        assert!(rt.find("code-lang-picker").is_some());
+
+        for ch in ["m", "e", "r", "m", "a", "i", "d"] {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: Mods::default(),
+            });
+        }
+        rt.frame(0.0);
+        assert!(rt.find("code-lang-opt-custom").is_some());
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("code-lang-picker").is_none());
+        assert!(
+            open_document(&rt.state)
+                .edit
+                .text
+                .starts_with("```mermaid\nflowchart LR\n")
+        );
+    }
+
+    #[test]
+    fn tab_context_menu_closes_other_left_and_right_tabs_with_active_index_invariants() {
+        let path_a = temp_markdown("ctx-a", "# Alpha\n");
+        let path_b = temp_markdown("ctx-b", "# Beta\n");
+        let path_c = temp_markdown("ctx-c", "# Gamma\n");
+        let mut rt = runtime();
+
+        rt.update(|s, _| load_file(s, &path_a));
+        rt.update(|s, _| load_file(s, &path_b));
+        rt.update(|s, _| load_file(s, &path_c));
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        std::fs::remove_file(&path_a).unwrap();
+        std::fs::remove_file(&path_b).unwrap();
+        std::fs::remove_file(&path_c).unwrap();
+        assert_eq!(rt.state.tabs.len(), 4);
+        assert_eq!(rt.state.active, 3);
+
+        // Middle tab (index 1) has both left and right enabled.
+        let tab1_key = format!("t-{}", rt.state.tabs[1].key_id());
+        let (x, y) = rt.find(&tab1_key).expect("tab1 mounted");
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find("tab-context-menu").is_some());
+        assert!(rt.find("tab-ctx-close").is_some());
+        assert!(rt.find("tab-ctx-close-others").is_some());
+        assert!(rt.find("tab-ctx-close-left").is_some());
+        assert!(rt.find("tab-ctx-close-right").is_some());
+
+        // Close tabs to the left of index 1 -> removes index 0, active shifts from 3 to 2.
+        click(&mut rt, "tab-ctx-close-left");
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find("tab-context-menu").is_none());
+        assert_eq!(rt.state.tabs.len(), 3);
+        assert_eq!(rt.state.active, 2);
+        assert_eq!(open_document(&rt.state).path(), Some(path_c.as_path()));
+
+        // Close tabs to the right of index 1 -> removes index 2, active clamps to 1.
+        let tab1_key = format!("t-{}", rt.state.tabs[1].key_id());
+        let (x, y) = rt.find(&tab1_key).expect("tab1 mounted");
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        click(&mut rt, "tab-ctx-close-right");
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.state.tabs.len(), 2);
+        assert_eq!(rt.state.active, 1);
+        assert_eq!(open_document(&rt.state).path(), Some(path_b.as_path()));
+
+        // Right-click tab 0 (first tab): left is disabled, clicking disabled item is a no-op.
+        let tab0_key = format!("t-{}", rt.state.tabs[0].key_id());
+        let (x0, y0) = rt.find(&tab0_key).expect("tab0 mounted");
+        rt.secondary_down(x0, y0);
+        rt.secondary_up(x0, y0);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        click(&mut rt, "tab-ctx-close-left");
+        assert_eq!(rt.state.tabs.len(), 2);
+
+        // Close other tabs from tab 0 -> only tab 0 remains and becomes active.
+        let (x0, y0) = rt.find(&tab0_key).expect("tab0 mounted");
+        rt.secondary_down(x0, y0);
+        rt.secondary_up(x0, y0);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        click(&mut rt, "tab-ctx-close-others");
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.state.tabs.len(), 1);
+        assert_eq!(rt.state.active, 0);
+        assert_eq!(open_document(&rt.state).path(), Some(path_a.as_path()));
+
+        // Escape closes context menu.
+        let (x0, y0) = rt.find(&tab0_key).expect("tab0 mounted");
+        rt.secondary_down(x0, y0);
+        rt.secondary_up(x0, y0);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find("tab-context-menu").is_some());
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("tab-context-menu").is_none());
+    }
+
+    #[test]
+    fn switching_language_updates_settings_chrome_empty_state_and_menus() {
+        let mut rt = runtime();
+        click(&mut rt, "settings-button");
+        assert!(rt.find("lang-zh").is_some());
+        assert!(rt.find("lang-en").is_some());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("语言")),
+            "default language is Chinese"
+        );
+
+        click(&mut rt, "lang-en");
+        assert_eq!(rt.state.appearance.language, Language::En);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Language")),
+            "settings switches to English"
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Appearance")),
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Default")),
+        );
+
+        click(&mut rt, "settings-close");
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Copy")),
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|t| t.starts_with("Expand "))),
+        );
+
+        // Right-click tab in English mode
+        let tab_key = active_tab_key(&rt.state);
+        let (tx, ty) = rt.find(&tab_key).expect("tab mounted");
+        rt.secondary_down(tx, ty);
+        rt.secondary_up(tx, ty);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Close Other Tabs")),
+        );
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Empty state in English mode
+        close_active_tab_button(&mut rt);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Open File")),
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("New Document")),
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Sample Document")),
+        );
+
+        // Switch back to Chinese
+        click(&mut rt, "settings-button");
+        click(&mut rt, "lang-zh");
+        assert_eq!(rt.state.appearance.language, Language::Zh);
+        click(&mut rt, "settings-close");
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("打开文件")),
+        );
+    }
+
+    #[test]
+    fn collapsed_code_block_renders_preview_slice_while_preserving_full_copy_and_expand() {
+        let mut md = String::from("# Code Slice Test\n\n```rust\n");
+        for i in 0..60 {
+            md.push_str(&format!("let line_{i:02} = {i};\n"));
+        }
+        md.push_str("```\n");
+        let path = temp_markdown("code-slice", &md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("展开 60 行")),
+            "expand button displays true line count"
+        );
+        let joined_collapsed: String = rt
+            .elements()
+            .iter()
+            .filter_map(|e| e.text.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined_collapsed.contains("line_00"));
+        assert!(
+            !joined_collapsed.contains("line_59"),
+            "collapsed preview only parses leading lines"
+        );
+
+        click(&mut rt, "copy-code-0");
+        assert!(
+            rt.copy_request
+                .as_ref()
+                .is_some_and(|w| w.content().text().contains("line_59")),
+            "copying collapsed code block copies full unclipped source"
+        );
+
+        click(&mut rt, "expand-code-0");
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+        let joined_expanded: String = rt
+            .elements()
+            .iter()
+            .filter_map(|e| e.text.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined_expanded.contains("line_59"),
+            "expanding code block mounts full source"
+        );
+    }
+
+    #[test]
+    fn virtualized_large_document_mounts_bounded_elements_and_supports_outline_jump_and_table_edit()
+    {
+        let mut md = String::from("# Top Heading\n\n");
+        for i in 0..75 {
+            md.push_str(&format!(
+                "Paragraph number {i} with some prose content for height.\n\n"
+            ));
+        }
+        md.push_str(concat!(
+            "## Bottom Section\n\n",
+            "| Col A | Col B |\n",
+            "|:--|:--|\n",
+            "| val1 | val2 |\n",
+        ));
+        let path = temp_markdown("virtual-doc", &md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let total_blocks = open_document(&rt.state).doc_blocks.len();
+        assert!(total_blocks > 75);
+        let mounted_blocks = rt
+            .elements()
+            .iter()
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("preview-block-"))
+            })
+            .count();
+        assert!(
+            mounted_blocks < total_blocks,
+            "virtual_rows mounted {mounted_blocks} of {total_blocks} blocks"
+        );
+
+        let bottom_key = open_document(&rt.state)
+            .cached_headings
+            .iter()
+            .find(|h| h.text == "Bottom Section")
+            .expect("bottom heading cached")
+            .key
+            .clone();
+        assert!(
+            rt.find(&bottom_key).is_none(),
+            "offscreen bottom heading should not be mounted initially"
+        );
+
+        click(&mut rt, "outline-toggle");
+        click(&mut rt, &format!("outline-row-{bottom_key}"));
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.find(&bottom_key).is_some(),
+            "outline jump scrolls to and mounts offscreen virtual heading"
+        );
+
+        let table_id = open_document(&rt.state)
+            .doc_blocks
+            .iter()
+            .find_map(|b| matches!(b, EditorBlock::Table { .. }).then_some(b.id()))
+            .expect("trailing table present");
+        let cell = table::cell_key(table_id, 1, 0);
+        assert!(rt.find(&cell).is_some());
+        click(&mut rt, &cell);
+        assert!(rt.find("table-toolbar").is_some());
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        rt.key(KeyEvent {
+            key: Key::Text("X".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).is_dirty());
+        assert!(open_document(&rt.state).edit.text.contains("val1X"));
+    }
+
+    #[test]
+    fn toggling_outline_preserves_prose_width_and_avoids_reflow() {
+        let mut rt = runtime();
+        let w_closed = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("preview-block-0"))
+            .expect("preview-block-0 mounted")
+            .rect[2];
+        assert!(
+            (w_closed - 760.0).abs() < 0.5,
+            "expected 760px prose width, got {w_closed}"
+        );
+
+        click(&mut rt, "outline-toggle");
+        assert!(rt.find("outline-panel").is_some());
+        assert!(rt.find("outline-divider").is_some());
+        let w_open = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("preview-block-0"))
+            .expect("preview-block-0 mounted with outline open")
+            .rect[2];
+        assert!(
+            (w_open - w_closed).abs() < 0.5,
+            "opening outline must keep prose width steady: closed={w_closed}, open={w_open}"
+        );
+
+        click(&mut rt, "outline-toggle");
+        assert!(rt.find("outline-panel").is_none());
+        let w_after_close = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("preview-block-0"))
+            .expect("preview-block-0 mounted after outline close")
+            .rect[2];
+        assert!(
+            (w_after_close - w_closed).abs() < 0.5,
+            "closing outline must keep prose width steady: closed={w_closed}, after={w_after_close}"
+        );
+    }
+
+    #[test]
+    fn wide_table_columns_align_without_overlap_and_mount_horizontal_scrollbar() {
+        let md = concat!(
+            "## 附录 B: 源码索引\n\n",
+            "| 文件 | 关键函数 | 说明 |\n",
+            "|:--|:--|:--|\n",
+            "| `crates/runtime/src/storage/page_cache.rs` | `mmap()` | MAP_SHARED -> MAP_PRIVATE 映射检查与权限校验 |\n",
+            "| `crates/runtime/src/storage/page_cache.rs:369` | `msync()` | MS_INVALIDATE -> 触发页面缓存失效与磁盘回写 |\n",
+            "| `crates/runtime/src/memory/region_map.rs:190` | `fill_mapped_page()` | 缺页时从文件 pread 读取数据填充物理页面 |\n",
+            "| `crates/runtime/src/memory/region_map.rs:117` | `sync_mapped_region()` | iInval=1 时调用 InvalidateRegionHook 清理映射 |\n",
+            "| `crates/runtime/src/memory/allocator.rs:97` | `invalidate_region_hook()` | 释放物理页，下次访问重新触发缺页异常加载 |\n",
+            "| `crates/runtime/src/io/block_device.rs:191` | `device_pwrite()` | 纯文件驱动写，不经 VMM 映射区域缓存同步 |\n",
+            "| `crates/runtime/src/memory/fault_handler.rs:774` | `handle_shared_fault()` | SHARED 缺页处理与写时回填逻辑 |\n",
+        );
+        let path = temp_markdown("wide-table", md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let tid = open_document(&rt.state)
+            .doc_blocks
+            .iter()
+            .find_map(|b| match b {
+                EditorBlock::Table { id, .. } => Some(*id),
+                _ => None,
+            })
+            .expect("wide table block exists");
+
+        let elements = rt.elements();
+        let rect_of = |key: &str| -> [f32; 4] {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing element {key}"))
+                .rect
+        };
+
+        for r in 1..=7 {
+            for c in 0..3 {
+                let h = rect_of(&format!("table-{tid}-wrap-0-{c}"));
+                let b = rect_of(&format!("table-{tid}-wrap-{r}-{c}"));
+                assert!(
+                    (h[0] - b[0]).abs() < 0.5 && (h[2] - b[2]).abs() < 0.5,
+                    "row {r} col {c} should match header column bounds: header={h:?}, body={b:?}"
+                );
+            }
+            let c0 = rect_of(&format!("table-{tid}-wrap-{r}-0"));
+            let c1 = rect_of(&format!("table-{tid}-wrap-{r}-1"));
+            let c2 = rect_of(&format!("table-{tid}-wrap-{r}-2"));
+            assert!(
+                c0[0] + c0[2] <= c1[0] + 0.5,
+                "row {r} col 0 overlaps col 1: c0={c0:?}, c1={c1:?}"
+            );
+            assert!(
+                c1[0] + c1[2] <= c2[0] + 0.5,
+                "row {r} col 1 overlaps col 2: c1={c1:?}, c2={c2:?}"
+            );
+
+            for c in 0..3 {
+                let wrap = rect_of(&format!("table-{tid}-wrap-{r}-{c}"));
+                let cell = rect_of(&format!("table-{tid}-cell-{r}-{c}"));
+                assert!(
+                    cell[0] + cell[2] <= wrap[0] + wrap[2] + 0.5,
+                    "row {r} col {c} text overflows wrapper: cell={cell:?}, wrap={wrap:?}"
+                );
+            }
+        }
+
+        let grid = rect_of(&format!("table-grid-{tid}"));
+        let scroll = rect_of(&format!("table-scroll-{tid}"));
+        assert!(
+            grid[2] > scroll[2] + 0.5,
+            "wide table grid ({}) should overflow horizontal viewport ({})",
+            grid[2],
+            scroll[2]
+        );
+        assert!(
+            rt.find("scroll-bar").is_some(),
+            "wide table must mount a horizontal scroll bar"
+        );
+
+        let before_c2 = rect_of(&format!("table-{tid}-wrap-1-2"))[0];
+        let scroll_key = format!("table-scroll-{tid}");
+        rt.update(move |_, tx| tx.scroll_to_x(scroll_key, 200.0));
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        let after_c2 = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(&format!("table-{tid}-wrap-1-2")))
+            .expect("cell wrap after scroll")
+            .rect[0];
+        assert!(
+            after_c2 < before_c2 - 50.0,
+            "horizontal scroll should shift col 2 left: before={before_c2}, after={after_c2}"
+        );
+    }
+
+    #[test]
+    fn narrow_table_fills_width_without_horizontal_overflow() {
+        let md = "| A | B |\n|:--|:--|\n| 1 | 2 |\n";
+        let path = temp_markdown("narrow-table", md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let tid = open_document(&rt.state)
+            .doc_blocks
+            .iter()
+            .find_map(|b| match b {
+                EditorBlock::Table { id, .. } => Some(*id),
+                _ => None,
+            })
+            .expect("narrow table block exists");
+
+        let elements = rt.elements();
+        let grid = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(&format!("table-grid-{tid}")))
+            .expect("table-grid")
+            .rect;
+        let scroll = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(&format!("table-scroll-{tid}")))
+            .expect("table-scroll")
+            .rect;
+        assert!(
+            grid[2] <= scroll[2] + 0.5,
+            "narrow table grid ({}) should not overflow scroll viewport ({})",
+            grid[2],
+            scroll[2]
+        );
+    }
+
+    #[test]
+    fn long_unbroken_token_in_paragraph_and_table_wraps_inside_bounds() {
+        let token = "x".repeat(120);
+        let md = format!(
+            "https://example.invalid/{token}\n\n| Key | Value |\n|:--|:--|\n| `{token}` | ok |\n"
+        );
+        let path = temp_markdown("long-tokens", &md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let (para_id, table_id) = {
+            let doc = open_document(&rt.state);
+            let pid = doc.doc_blocks[0].id();
+            let tid = doc.doc_blocks[1].id();
+            (pid, tid)
+        };
+        let elements = rt.elements();
+        let para_rect = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(&format!("rich-block-{para_id}")))
+            .expect("paragraph block")
+            .rect;
+        assert!(
+            para_rect[2] <= 760.5,
+            "unbroken URL paragraph width {} must stay inside 760pt prose column",
+            para_rect[2]
+        );
+
+        let wrap0 = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(&format!("table-{table_id}-wrap-1-0")))
+            .expect("wrap-1-0")
+            .rect;
+        let wrap1 = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(&format!("table-{table_id}-wrap-1-1")))
+            .expect("wrap-1-1")
+            .rect;
+        let cell0 = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(&format!("table-{table_id}-cell-1-0")))
+            .expect("cell-1-0")
+            .rect;
+        assert!(
+            cell0[0] + cell0[2] <= wrap0[0] + wrap0[2] + 0.5
+                && wrap0[0] + wrap0[2] <= wrap1[0] + 0.5,
+            "long unbroken token in col 0 must wrap within col 0: cell0={cell0:?}, wrap0={wrap0:?}, wrap1={wrap1:?}"
+        );
+    }
+
+    #[test]
+    fn wide_preview_code_block_mounts_horizontal_scrollbar_and_clicks_to_edit() {
+        let long_line = format!("let x = \"{}\";", "a".repeat(160));
+        let md = format!("```rust\n{long_line}\n```\n");
+        let path = temp_markdown("wide-code", &md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let code_id = open_document(&rt.state)
+            .doc_blocks
+            .iter()
+            .find(|b| b.is_code())
+            .expect("code block exists")
+            .id();
+        assert!(
+            rt.find("scroll-x").is_some(),
+            "wide preview code block must mount horizontal scroll viewport"
+        );
+        assert!(
+            rt.find("scroll-bar").is_some(),
+            "wide preview code block must mount scroll bar"
+        );
+
+        click(&mut rt, &format!("code-block-{code_id}"));
+        assert!(
+            rt.find(&format!("code-editor-{code_id}")).is_some(),
+            "clicking wide code block still opens code editor"
+        );
+    }
+
+    #[test]
+    fn unfocused_rich_blocks_avoid_textbox_overhead_until_clicked() {
+        let mut rt = runtime();
+        let initial_textboxes = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.role == "textbox")
+            .count();
+        assert_eq!(
+            initial_textboxes, 0,
+            "unfocused rich/table blocks must not mount live text_input widgets"
+        );
+
+        let para_id = open_document(&rt.state).doc_blocks[1].id();
+        click(&mut rt, &format!("rich-block-{para_id}"));
+        let focused_textboxes = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.role == "textbox")
+            .count();
+        assert_eq!(
+            focused_textboxes, 1,
+            "clicking a rich block promotes only that block to a live textbox"
+        );
+        rt.key(KeyEvent {
+            key: Key::Text("!".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).edit.text.contains('!'));
+    }
+
+    #[test]
+    fn cached_row_heights_reflect_block_types() {
+        let mut big_code = String::from("```rust\n");
+        for i in 0..30 {
+            big_code.push_str(&format!("let x_{i} = {i};\n"));
+        }
+        big_code.push_str("```\n\n");
+        let md = format!(
+            concat!(
+                "# Heading\n\n",
+                "Short paragraph.\n\n",
+                "{code}",
+                "| Col A | Col B |\n",
+                "|:--|:--|\n",
+                "| row 1 a | row 1 b |\n",
+                "| row 2 a | row 2 b |\n",
+                "| row 3 a | row 3 b |\n",
+            ),
+            code = big_code
+        );
+        let doc = OpenDocument::file(md, PathBuf::from("heights.md"));
+        assert_eq!(doc.cached_row_heights.len(), doc.doc_blocks.len());
+        assert!(doc.cached_row_heights[0] > 20.0);
+        assert!(doc.cached_row_heights[1] > 20.0);
+        assert!(
+            doc.cached_row_heights[2] > 180.0,
+            "collapsed code block estimate should exceed 180 pt, got {}",
+            doc.cached_row_heights[2]
+        );
+        assert!(
+            doc.cached_row_heights[3] > 120.0,
+            "4-row table estimate should exceed 120 pt, got {}",
+            doc.cached_row_heights[3]
+        );
+    }
+}

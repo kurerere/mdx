@@ -1,0 +1,433 @@
+use std::fmt::Display;
+
+use rune_kit::shell::TabWords;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Language {
+    #[default]
+    Zh,
+    En,
+}
+
+impl Language {
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Zh => 0,
+            Self::En => 1,
+        }
+    }
+}
+
+pub struct Strings {
+    pub untitled_doc: &'static str,
+    pub new_tab: &'static str,
+    pub new_tab_action: &'static str,
+    pub close_tab: &'static str,
+    pub close_other_tabs: &'static str,
+    pub close_left_tabs: &'static str,
+    pub close_right_tabs: &'static str,
+    pub tab_context_menu: &'static str,
+    pub tab_busy: &'static str,
+    pub tab_attention: &'static str,
+    pub tab_unread: &'static str,
+    pub tab_failed: &'static str,
+
+    pub settings: &'static str,
+    pub close_settings: &'static str,
+    pub preview: &'static str,
+    pub source: &'static str,
+    pub outline: &'static str,
+    pub copy: &'static str,
+    pub copied: &'static str,
+    pub collapse: &'static str,
+    pub done: &'static str,
+    pub edit_code_block: &'static str,
+
+    pub type_content: &'static str,
+    pub block_placeholder: &'static str,
+    pub mark_complete: &'static str,
+    pub mark_incomplete: &'static str,
+    pub insert_block_below: &'static str,
+    pub block_actions_and_drag: &'static str,
+    pub block_drag_help: &'static str,
+    pub markdown_source: &'static str,
+    pub markdown_placeholder: &'static str,
+
+    pub drop_to_open: &'static str,
+    pub open_file: &'static str,
+    pub new_document: &'static str,
+    pub sample_document: &'static str,
+    pub recent_files: &'static str,
+    pub open_markdown_title: &'static str,
+    pub save_markdown_title: &'static str,
+    pub all_files_filter: &'static str,
+
+    pub appearance: &'static str,
+    pub language: &'static str,
+    pub lang_zh: &'static str,
+    pub lang_en: &'static str,
+    pub theme: &'static str,
+    pub follow_system: &'static str,
+    pub theme_light: &'static str,
+    pub theme_dark: &'static str,
+    pub markdown_preview_sample: &'static str,
+    pub code_font: &'static str,
+    pub base_font: &'static str,
+    pub font_default: &'static str,
+    pub font_monospace: &'static str,
+    pub search_fonts: &'static str,
+    pub no_fonts_found: &'static str,
+
+    pub no_matching_commands: &'static str,
+    pub move_up: &'static str,
+    pub move_down: &'static str,
+    pub duplicate_block: &'static str,
+    pub delete: &'static str,
+
+    pub slash_heading1: &'static str,
+    pub slash_heading2: &'static str,
+    pub slash_heading3: &'static str,
+    pub slash_paragraph: &'static str,
+    pub slash_bullet_list: &'static str,
+    pub slash_ordered_list: &'static str,
+    pub slash_task_list: &'static str,
+    pub slash_quote: &'static str,
+    pub slash_code_block: &'static str,
+    pub slash_table: &'static str,
+    pub slash_rule: &'static str,
+
+    pub convert_paragraph: &'static str,
+    pub convert_task: &'static str,
+    pub convert_quote: &'static str,
+
+    pub change_block_type: &'static str,
+    pub turn_into: &'static str,
+    pub bold: &'static str,
+    pub italic: &'static str,
+    pub strike: &'static str,
+    pub inline_code: &'static str,
+    pub link: &'static str,
+    pub link_url: &'static str,
+    pub apply: &'static str,
+    pub remove: &'static str,
+    pub paste_image_save_first: &'static str,
+
+    pub align_default: &'static str,
+    pub align_left: &'static str,
+    pub align_center: &'static str,
+    pub align_right: &'static str,
+    pub add_row: &'static str,
+    pub add_col: &'static str,
+    pub del_row: &'static str,
+    pub del_col: &'static str,
+
+    pub change_code_language: &'static str,
+    pub search_language: &'static str,
+    pub search_language_placeholder: &'static str,
+
+    pub heading_generic: &'static str,
+    pub task_item: &'static str,
+}
+
+pub static ZH: Strings = Strings {
+    untitled_doc: "未命名.md",
+    new_tab: "新标签页",
+    new_tab_action: "新建标签页",
+    close_tab: "关闭标签页",
+    close_other_tabs: "关闭其他标签页",
+    close_left_tabs: "关闭左侧标签页",
+    close_right_tabs: "关闭右侧标签页",
+    tab_context_menu: "标签页操作",
+    tab_busy: "处理中",
+    tab_attention: "有未保存修改",
+    tab_unread: "未读",
+    tab_failed: "错误",
+
+    settings: "设置",
+    close_settings: "关闭设置",
+    preview: "预览",
+    source: "源码",
+    outline: "大纲",
+    copy: "复制",
+    copied: "已复制",
+    collapse: "收起",
+    done: "完成",
+    edit_code_block: "编辑代码块",
+
+    type_content: "输入内容",
+    block_placeholder: "输入内容，或输入 / 插入块…",
+    mark_complete: "标记完成",
+    mark_incomplete: "取消完成",
+    insert_block_below: "在下方插入块",
+    block_actions_and_drag: "块操作与排序",
+    block_drag_help: "拖动排序 / 点击操作",
+    markdown_source: "Markdown 源码",
+    markdown_placeholder: "输入 Markdown…",
+
+    drop_to_open: "释放以打开",
+    open_file: "打开文件",
+    new_document: "新建文档",
+    sample_document: "示例文档",
+    recent_files: "最近打开",
+    open_markdown_title: "打开 Markdown",
+    save_markdown_title: "保存 Markdown",
+    all_files_filter: "所有文件",
+
+    appearance: "外观",
+    language: "语言",
+    lang_zh: "简体中文",
+    lang_en: "English",
+    theme: "主题",
+    follow_system: "跟随系统",
+    theme_light: "浅色",
+    theme_dark: "深色",
+    markdown_preview_sample: "Markdown 预览",
+    code_font: "代码字体",
+    base_font: "基础字体",
+    font_default: "默认",
+    font_monospace: "等宽",
+    search_fonts: "搜索字体…",
+    no_fonts_found: "未找到字体",
+
+    no_matching_commands: "无匹配命令",
+    move_up: "上移",
+    move_down: "下移",
+    duplicate_block: "复制块",
+    delete: "删除",
+
+    slash_heading1: "一级标题",
+    slash_heading2: "二级标题",
+    slash_heading3: "三级标题",
+    slash_paragraph: "正文段落",
+    slash_bullet_list: "无序列表",
+    slash_ordered_list: "有序列表",
+    slash_task_list: "待办清单",
+    slash_quote: "引用块",
+    slash_code_block: "代码块",
+    slash_table: "表格",
+    slash_rule: "分割线",
+
+    convert_paragraph: "正文",
+    convert_task: "待办",
+    convert_quote: "引用",
+
+    change_block_type: "切换段落类型",
+    turn_into: "转换块类型",
+    bold: "粗体",
+    italic: "斜体",
+    strike: "删除线",
+    inline_code: "行内代码",
+    link: "链接",
+    link_url: "链接地址",
+    apply: "应用",
+    remove: "移除",
+    paste_image_save_first: "请先保存文档后再粘贴剪贴板图片",
+
+    align_default: "默认",
+    align_left: "左对齐",
+    align_center: "居中",
+    align_right: "右对齐",
+    add_row: "+ 行",
+    add_col: "+ 列",
+    del_row: "删行",
+    del_col: "删列",
+
+    change_code_language: "切换代码语言",
+    search_language: "搜索语言",
+    search_language_placeholder: "搜索语言…",
+
+    heading_generic: "标题",
+    task_item: "待办事项",
+};
+
+pub static EN: Strings = Strings {
+    untitled_doc: "Untitled.md",
+    new_tab: "New Tab",
+    new_tab_action: "New Tab",
+    close_tab: "Close Tab",
+    close_other_tabs: "Close Other Tabs",
+    close_left_tabs: "Close Tabs to the Left",
+    close_right_tabs: "Close Tabs to the Right",
+    tab_context_menu: "Tab Actions",
+    tab_busy: "Working",
+    tab_attention: "Unsaved changes",
+    tab_unread: "Unread",
+    tab_failed: "Failed",
+
+    settings: "Settings",
+    close_settings: "Close Settings",
+    preview: "Preview",
+    source: "Source",
+    outline: "Outline",
+    copy: "Copy",
+    copied: "Copied",
+    collapse: "Collapse",
+    done: "Done",
+    edit_code_block: "Edit code block",
+
+    type_content: "Type content",
+    block_placeholder: "Type something, or / for commands…",
+    mark_complete: "Mark complete",
+    mark_incomplete: "Mark incomplete",
+    insert_block_below: "Insert block below",
+    block_actions_and_drag: "Block actions & reorder",
+    block_drag_help: "Drag to reorder / Click for menu",
+    markdown_source: "Markdown Source",
+    markdown_placeholder: "Type Markdown…",
+
+    drop_to_open: "Drop to open",
+    open_file: "Open File",
+    new_document: "New Document",
+    sample_document: "Sample Document",
+    recent_files: "Recent Files",
+    open_markdown_title: "Open Markdown",
+    save_markdown_title: "Save Markdown",
+    all_files_filter: "All Files",
+
+    appearance: "Appearance",
+    language: "Language",
+    lang_zh: "简体中文",
+    lang_en: "English",
+    theme: "Theme",
+    follow_system: "System",
+    theme_light: "Light",
+    theme_dark: "Dark",
+    markdown_preview_sample: "Markdown Preview",
+    code_font: "Code Font",
+    base_font: "Base Font",
+    font_default: "Default",
+    font_monospace: "Monospace",
+    search_fonts: "Search fonts…",
+    no_fonts_found: "No fonts found",
+
+    no_matching_commands: "No matching commands",
+    move_up: "Move Up",
+    move_down: "Move Down",
+    duplicate_block: "Duplicate",
+    delete: "Delete",
+
+    slash_heading1: "Heading 1",
+    slash_heading2: "Heading 2",
+    slash_heading3: "Heading 3",
+    slash_paragraph: "Paragraph",
+    slash_bullet_list: "Bullet List",
+    slash_ordered_list: "Ordered List",
+    slash_task_list: "To-do List",
+    slash_quote: "Quote",
+    slash_code_block: "Code Block",
+    slash_table: "Table",
+    slash_rule: "Divider",
+
+    convert_paragraph: "Text",
+    convert_task: "To-do",
+    convert_quote: "Quote",
+
+    change_block_type: "Change block type",
+    turn_into: "Turn into",
+    bold: "Bold",
+    italic: "Italic",
+    strike: "Strikethrough",
+    inline_code: "Inline Code",
+    link: "Link",
+    link_url: "Link URL",
+    apply: "Apply",
+    remove: "Remove",
+    paste_image_save_first: "Save the document before pasting clipboard images",
+
+    align_default: "Default",
+    align_left: "Left",
+    align_center: "Center",
+    align_right: "Right",
+    add_row: "+ Row",
+    add_col: "+ Col",
+    del_row: "Del Row",
+    del_col: "Del Col",
+
+    change_code_language: "Change code language",
+    search_language: "Search languages",
+    search_language_placeholder: "Search languages…",
+
+    heading_generic: "Heading",
+    task_item: "Task",
+};
+
+pub const fn strings(lang: Language) -> &'static Strings {
+    match lang {
+        Language::Zh => &ZH,
+        Language::En => &EN,
+    }
+}
+
+pub fn expand_lines(lang: Language, lines: usize) -> String {
+    match lang {
+        Language::Zh => format!("展开 {lines} 行"),
+        Language::En => format!("Expand {lines} lines"),
+    }
+}
+
+pub fn jump_to_heading(lang: Language, heading: &str) -> String {
+    match lang {
+        Language::Zh => format!("跳转到 {heading}"),
+        Language::En => format!("Jump to {heading}"),
+    }
+}
+
+pub fn table_cell_label(lang: Language, row: usize, col: usize) -> String {
+    match lang {
+        Language::Zh => format!("表格第{row}行第{col}列"),
+        Language::En => format!("Table row {row}, column {col}"),
+    }
+}
+
+pub fn table_column_header(lang: Language, col: usize) -> String {
+    match lang {
+        Language::Zh => format!("列 {col}"),
+        Language::En => format!("Column {col}"),
+    }
+}
+
+pub fn error_read_file(lang: Language, name: &str, err: &dyn Display) -> String {
+    match lang {
+        Language::Zh => format!("无法读取 {name}：{err}"),
+        Language::En => format!("Failed to read {name}: {err}"),
+    }
+}
+
+pub fn error_save_file(lang: Language, name: &str, err: &dyn Display) -> String {
+    match lang {
+        Language::Zh => format!("无法保存 {name}：{err}"),
+        Language::En => format!("Failed to save {name}: {err}"),
+    }
+}
+
+pub fn error_open_dialog(lang: Language, err: &dyn Display) -> String {
+    match lang {
+        Language::Zh => format!("无法打开文件对话框：{err}"),
+        Language::En => format!("Failed to open file dialog: {err}"),
+    }
+}
+
+pub fn error_save_dialog(lang: Language, err: &dyn Display) -> String {
+    match lang {
+        Language::Zh => format!("无法打开保存对话框：{err}"),
+        Language::En => format!("Failed to open save dialog: {err}"),
+    }
+}
+
+pub fn error_save_clipboard_image(lang: Language, err: &dyn Display) -> String {
+    match lang {
+        Language::Zh => format!("无法保存剪贴板图片：{err}"),
+        Language::En => format!("Failed to save clipboard image: {err}"),
+    }
+}
+
+pub fn tab_words(lang: Language) -> TabWords {
+    let t = strings(lang);
+    TabWords {
+        close: t.close_tab,
+        busy: t.tab_busy,
+        attention: t.tab_attention,
+        unread: t.tab_unread,
+        failed: t.tab_failed,
+    }
+}

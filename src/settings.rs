@@ -1,0 +1,656 @@
+use std::sync::OnceLock;
+
+use rune::text::{InstalledFamily, installed_families};
+use rune::{Cursor, El, Family, Icon, ScrollSpec, TextStyle, Tx, col, icon, rich, row, text};
+use rune_kit::syntax::{SyntaxTheme, highlight};
+use rune_kit::{
+    Button, ButtonVariant, Combobox, ComboboxOption, ComboboxState, ControlSize, Dialog,
+    IconButton, IconButtonVariant, Kit, Placement, ScrollBar,
+};
+
+use crate::i18n::{Language, strings};
+use crate::{State, horizontal_rule, kit, vertical_rule};
+
+pub const DEFAULT_BASE_FONT: &str = "Inter";
+pub const DEFAULT_CODE_FONT: &str = "ui-monospace";
+
+pub static SETTINGS_ICON: Icon = Icon {
+    name: "mdx-settings-gear",
+    view: 24.0,
+    body: concat!(
+        r#"<circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="1.8"/>"#,
+        r#"<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    ),
+};
+
+static APPEARANCE_ICON: Icon = Icon {
+    name: "mdx-appearance",
+    view: 16.0,
+    body: concat!(
+        r#"<circle cx="8" cy="8" r="5.75" stroke="currentColor" stroke-width="1.35"/>"#,
+        r#"<path d="M8 2.25A5.75 5.75 0 0 1 8 13.75Z" fill="currentColor"/>"#,
+    ),
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Theme {
+    #[default]
+    Light,
+    Dark,
+    System,
+}
+
+impl Theme {
+    pub fn is_dark(self, system_dark: bool) -> bool {
+        match self {
+            Self::Light => false,
+            Self::Dark => true,
+            Self::System => system_dark,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsSection {
+    #[default]
+    Appearance,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AppearanceSettings {
+    pub theme: Theme,
+    pub language: Language,
+    pub base_font: Option<String>,
+    pub code_font: Option<String>,
+}
+
+impl AppearanceSettings {
+    pub fn font_families(&self) -> (String, String) {
+        let sans = match self
+            .base_font
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(name) => format!("{}, {DEFAULT_BASE_FONT}", quote_css_family(name)),
+            None => DEFAULT_BASE_FONT.to_owned(),
+        };
+        let mono = match self
+            .code_font
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(name) => format!("{}, {DEFAULT_CODE_FONT}", quote_css_family(name)),
+            None => DEFAULT_CODE_FONT.to_owned(),
+        };
+        (sans, mono)
+    }
+}
+
+fn quote_css_family(name: &str) -> String {
+    let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+pub fn apply_fonts(appearance: &AppearanceSettings, tx: &mut Tx) {
+    let (sans, mono) = appearance.font_families();
+    tx.set_font_families(sans, mono);
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SettingsDialogState {
+    pub section: SettingsSection,
+    pub code_font_picker: ComboboxState,
+    pub base_font_picker: ComboboxState,
+}
+
+fn build_code_font_options(families: &[InstalledFamily], lang: Language) -> Vec<ComboboxOption> {
+    let t = strings(lang);
+    let mut options = vec![ComboboxOption::new("", t.font_default)];
+    let mut mono = Vec::new();
+    let mut other = Vec::new();
+    for family in families {
+        let name = family.name().trim();
+        if name.is_empty() {
+            continue;
+        }
+        if family.monospace() {
+            mono.push(ComboboxOption::new(name, name).detail(t.font_monospace));
+        } else {
+            other.push(ComboboxOption::new(name, name));
+        }
+    }
+    options.extend(mono);
+    options.extend(other);
+    options
+}
+
+fn build_base_font_options(families: &[InstalledFamily], lang: Language) -> Vec<ComboboxOption> {
+    let t = strings(lang);
+    let mut options = vec![ComboboxOption::new("", t.font_default)];
+    let mut proportional = Vec::new();
+    let mut mono = Vec::new();
+    for family in families {
+        let name = family.name().trim();
+        if name.is_empty() {
+            continue;
+        }
+        if family.monospace() {
+            mono.push(ComboboxOption::new(name, name));
+        } else {
+            proportional.push(ComboboxOption::new(name, name));
+        }
+    }
+    options.extend(proportional);
+    options.extend(mono);
+    options
+}
+
+fn code_font_options(lang: Language) -> &'static [ComboboxOption] {
+    static OPTIONS: [OnceLock<Vec<ComboboxOption>>; 2] = [OnceLock::new(), OnceLock::new()];
+    OPTIONS[lang.index()].get_or_init(|| build_code_font_options(installed_families(), lang))
+}
+
+fn base_font_options(lang: Language) -> &'static [ComboboxOption] {
+    static OPTIONS: [OnceLock<Vec<ComboboxOption>>; 2] = [OnceLock::new(), OnceLock::new()];
+    OPTIONS[lang.index()].get_or_init(|| build_base_font_options(installed_families(), lang))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn theme_card(
+    k: &Kit,
+    key: &'static str,
+    title: &'static str,
+    preview_title: &'static str,
+    card_dark: bool,
+    current: Theme,
+    system_dark: bool,
+    target: Theme,
+) -> El {
+    let explicit = current == target;
+    let system_match = current == Theme::System && system_dark == card_dark;
+    let (border_width, border_color) = if explicit {
+        (2.0, k.c.border_focus)
+    } else if system_match {
+        (1.5, k.alpha(k.c.border_focus, 0.55))
+    } else {
+        (1.0, k.c.border_base)
+    };
+
+    let preview_kit = kit(card_dark);
+    let preview_hairline =
+        preview_kit.alpha(preview_kit.c.text_base, if card_dark { 0.16 } else { 0.09 });
+    let code_bg = preview_kit.alpha(
+        preview_kit.c.text_base,
+        if card_dark { 0.08 } else { 0.035 },
+    );
+
+    let snippet = [
+        "fn greet(name: &str) {",
+        "    println!(\"Hi, {name}\");",
+        "}",
+    ];
+    let syntax = SyntaxTheme::from_kit(&preview_kit);
+    let code_style = TextStyle::new(11.5, 400.0).family(Family::Mono).lh(17.0);
+    let line_num_style = TextStyle::new(11.0, 400.0).family(Family::Mono).lh(17.0);
+
+    let mut code_lines = col().w_full().gap(1.0);
+    for (idx, line) in snippet.iter().enumerate() {
+        let highlights = highlight(Some("rust"), line);
+        let spans = syntax.spans(&highlights, 0);
+        code_lines = code_lines.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text(format!("{}", idx + 1))
+                        .font(line_num_style)
+                        .color(preview_kit.c.text_faint)
+                        .w(10.0),
+                )
+                .child(
+                    rich(*line, spans)
+                        .font(code_style)
+                        .color(preview_kit.c.text_base)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
+        );
+    }
+
+    let preview_surface = col()
+        .w_full()
+        .mx(10.0)
+        .mb(10.0)
+        .padding(10.0)
+        .gap(8.0)
+        .radius(7.0)
+        .fill(preview_kit.c.page)
+        .border(0.5, preview_hairline)
+        .a11y_hidden()
+        .child(
+            text(preview_title)
+                .font(TextStyle::new(12.5, 600.0).lh(17.0))
+                .color(preview_kit.c.text_base),
+        )
+        .child(
+            col()
+                .w_full()
+                .padding(8.0)
+                .radius(6.0)
+                .fill(code_bg)
+                .border(0.5, preview_hairline)
+                .child(code_lines),
+        );
+
+    let mut card_header = row()
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .center_y()
+        .justify_between()
+        .a11y_hidden()
+        .child(text(title).font(k.ty.ui_compact).color(k.c.text_base));
+    if explicit || system_match {
+        let check_color = if explicit {
+            k.c.text_accent
+        } else {
+            k.alpha(k.c.text_accent, 0.7)
+        };
+        card_header = card_header.child(icon(k.glyph.check, 13.0).color(check_color));
+    }
+
+    let card = col()
+        .key(key)
+        .role("button")
+        .label(title)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .grow(1.0)
+        .min_w(0.0)
+        .radius(10.0)
+        .fill(k.c.layer_01)
+        .border(border_width, border_color)
+        .hover(k.c.hover)
+        .press(k.c.pressed)
+        .on_press(move |s: &mut State| {
+            s.appearance.theme = target;
+        })
+        .child(card_header)
+        .child(row().w_full().child(preview_surface.grow(1.0).min_w(0.0)));
+    k.focus_ring(card, 2.0, 2.0)
+}
+
+fn close_code_font_picker(s: &mut State) {
+    if let Some(dialog) = &mut s.settings {
+        dialog.code_font_picker.close();
+    }
+}
+
+fn close_base_font_picker(s: &mut State) {
+    if let Some(dialog) = &mut s.settings {
+        dialog.base_font_picker.close();
+    }
+}
+
+fn promote_picker_modal(
+    mut picker_layer: Vec<El>,
+    on_close: fn(&mut State),
+    overlays: &mut Vec<El>,
+) {
+    if let Some(surface) = picker_layer.pop() {
+        overlays.push(surface.modal(true, on_close));
+    }
+}
+
+pub fn settings_dialog(s: &State, k: &Kit, system_dark: bool, overlays: &mut Vec<El>) {
+    let Some(dialog) = &s.settings else {
+        return;
+    };
+
+    let lang = s.appearance.language;
+    let t = strings(lang);
+    let mut code_picker_overlays = Vec::new();
+    let mut base_picker_overlays = Vec::new();
+    let is_system = s.appearance.theme == Theme::System;
+
+    let system_toggle = Button::new(t.follow_system)
+        .variant(if is_system {
+            ButtonVariant::Contrast
+        } else {
+            ButtonVariant::Outline
+        })
+        .control_size(ControlSize::Small)
+        .on_press(move |s: &mut State| {
+            s.appearance.theme = if s.appearance.theme == Theme::System {
+                if system_dark {
+                    Theme::Dark
+                } else {
+                    Theme::Light
+                }
+            } else {
+                Theme::System
+            };
+        })
+        .build(k)
+        .key("theme-system");
+
+    let theme_cards = row()
+        .w_full()
+        .gap(14.0)
+        .child(theme_card(
+            k,
+            "theme-card-light",
+            t.theme_light,
+            t.markdown_preview_sample,
+            false,
+            s.appearance.theme,
+            system_dark,
+            Theme::Light,
+        ))
+        .child(theme_card(
+            k,
+            "theme-card-dark",
+            t.theme_dark,
+            t.markdown_preview_sample,
+            true,
+            s.appearance.theme,
+            system_dark,
+            Theme::Dark,
+        ));
+
+    let lang_zh = Button::new(t.lang_zh)
+        .variant(if lang == Language::Zh {
+            ButtonVariant::Contrast
+        } else {
+            ButtonVariant::Outline
+        })
+        .control_size(ControlSize::Small)
+        .on_press(|s: &mut State| {
+            s.appearance.language = Language::Zh;
+        })
+        .build(k)
+        .key("lang-zh");
+
+    let lang_en = Button::new(t.lang_en)
+        .variant(if lang == Language::En {
+            ButtonVariant::Contrast
+        } else {
+            ButtonVariant::Outline
+        })
+        .control_size(ControlSize::Small)
+        .on_press(|s: &mut State| {
+            s.appearance.language = Language::En;
+        })
+        .build(k)
+        .key("lang-en");
+
+    let code_font_picker = Combobox::new(
+        "code-font-picker",
+        &dialog.code_font_picker,
+        code_font_options(lang),
+        |s: &mut State| {
+            &mut s
+                .settings
+                .as_mut()
+                .expect("settings dialog is open")
+                .code_font_picker
+        },
+    )
+    .label(t.code_font)
+    .current(Some(s.appearance.code_font.as_deref().unwrap_or("")))
+    .current_label(Some(
+        s.appearance.code_font.as_deref().unwrap_or(t.font_default),
+    ))
+    .search_placeholder(t.search_fonts)
+    .empty_message(t.no_fonts_found)
+    .width(240.0)
+    .max_height(220.0)
+    .placement(Placement::BottomEnd)
+    .on_choose(|s, id, tx| {
+        s.appearance.code_font = (!id.is_empty()).then(|| id.to_owned());
+        apply_fonts(&s.appearance, tx);
+    })
+    .build(k, &mut code_picker_overlays);
+
+    let base_font_picker = Combobox::new(
+        "base-font-picker",
+        &dialog.base_font_picker,
+        base_font_options(lang),
+        |s: &mut State| {
+            &mut s
+                .settings
+                .as_mut()
+                .expect("settings dialog is open")
+                .base_font_picker
+        },
+    )
+    .label(t.base_font)
+    .current(Some(s.appearance.base_font.as_deref().unwrap_or("")))
+    .current_label(Some(
+        s.appearance.base_font.as_deref().unwrap_or(t.font_default),
+    ))
+    .search_placeholder(t.search_fonts)
+    .empty_message(t.no_fonts_found)
+    .width(240.0)
+    .max_height(220.0)
+    .placement(Placement::BottomEnd)
+    .on_choose(|s, id, tx| {
+        s.appearance.base_font = (!id.is_empty()).then(|| id.to_owned());
+        apply_fonts(&s.appearance, tx);
+    })
+    .build(k, &mut base_picker_overlays);
+
+    let header = row()
+        .w_full()
+        .h(52.0)
+        .px(20.0)
+        .center_y()
+        .justify_between()
+        .child(
+            text(t.settings)
+                .font(TextStyle {
+                    size: 15.0,
+                    weight: 600.0,
+                    ..k.ty.ui_medium
+                })
+                .color(k.c.text_base),
+        )
+        .child(
+            IconButton::new(k.glyph.close)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .label(t.close_settings)
+                .on_press(|s: &mut State| s.settings = None)
+                .build(k)
+                .key("settings-close"),
+        );
+
+    let sidebar = col()
+        .key("settings-sidebar")
+        .w(196.0)
+        .h_full()
+        .px(10.0)
+        .py(12.0)
+        .gap(4.0)
+        .child(
+            row()
+                .key("settings-nav-appearance")
+                .role("button")
+                .label(t.appearance)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .h(32.0)
+                .px(10.0)
+                .center_y()
+                .gap(8.0)
+                .radius(8.0)
+                .fill(match dialog.section {
+                    SettingsSection::Appearance => k.c.layer_02,
+                })
+                .hover(k.c.hover)
+                .press(k.c.pressed)
+                .on_press(|s: &mut State| {
+                    if let Some(dialog) = &mut s.settings {
+                        dialog.section = SettingsSection::Appearance;
+                    }
+                })
+                .child(icon(&APPEARANCE_ICON, 15.0).color(k.c.text_base))
+                .child(text(t.appearance).font(k.ty.ui_medium).color(k.c.text_base)),
+        );
+
+    let content = col()
+        .key("settings-content")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(
+            col()
+                .w_full()
+                .px(28.0)
+                .py(22.0)
+                .gap(20.0)
+                .child(
+                    text(t.appearance)
+                        .font(TextStyle {
+                            size: 15.0,
+                            weight: 600.0,
+                            ..k.ty.ui_medium
+                        })
+                        .color(k.c.text_base),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .gap(12.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .center_y()
+                                .justify_between()
+                                .child(text(t.theme).font(k.ty.ui_medium).color(k.c.text_base))
+                                .child(system_toggle),
+                        )
+                        .child(theme_cards),
+                )
+                .child(horizontal_rule(k))
+                .child(
+                    row()
+                        .key("setting-language")
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .gap(16.0)
+                        .child(text(t.language).font(k.ty.ui_medium).color(k.c.text_base))
+                        .child(row().center_y().gap(8.0).child(lang_zh).child(lang_en)),
+                )
+                .child(horizontal_rule(k))
+                .child(
+                    row()
+                        .key("setting-code-font")
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .gap(16.0)
+                        .child(text(t.code_font).font(k.ty.ui_medium).color(k.c.text_base))
+                        .child(code_font_picker),
+                )
+                .child(
+                    row()
+                        .key("setting-base-font")
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .gap(16.0)
+                        .child(text(t.base_font).font(k.ty.ui_medium).color(k.c.text_base))
+                        .child(base_font_picker),
+                ),
+        );
+
+    let panel = col()
+        .key("settings-panel")
+        .w_full()
+        .h_full()
+        .fill(k.c.bg_base)
+        .radius(12.0)
+        .clip_rounded(12.0)
+        .child(header)
+        .child(horizontal_rule(k))
+        .child(
+            row()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(sidebar)
+                .child(vertical_rule(k))
+                .child(content.scroll_bar(k)),
+        );
+
+    Dialog::new("settings", t.settings)
+        .open(true)
+        .header(false)
+        .width(780.0)
+        .height(540.0)
+        .on_close(|s: &mut State| s.settings = None)
+        .child(panel.grow(1.0).min_h(0.0))
+        .build(k, overlays);
+
+    promote_picker_modal(code_picker_overlays, close_code_font_picker, overlays);
+    promote_picker_modal(base_picker_overlays, close_base_font_picker, overlays);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_resolves_dark_flag_across_explicit_and_system_modes() {
+        assert!(!Theme::Light.is_dark(false));
+        assert!(!Theme::Light.is_dark(true));
+        assert!(Theme::Dark.is_dark(false));
+        assert!(Theme::Dark.is_dark(true));
+        assert!(!Theme::System.is_dark(false));
+        assert!(Theme::System.is_dark(true));
+    }
+
+    #[test]
+    fn appearance_formats_default_and_quoted_font_stacks() {
+        let defaults = AppearanceSettings::default();
+        assert_eq!(
+            defaults.font_families(),
+            ("Inter".to_owned(), "ui-monospace".to_owned())
+        );
+
+        let blank = AppearanceSettings {
+            theme: Theme::Light,
+            language: Language::Zh,
+            base_font: Some("   ".to_owned()),
+            code_font: Some("".to_owned()),
+        };
+        assert_eq!(
+            blank.font_families(),
+            ("Inter".to_owned(), "ui-monospace".to_owned())
+        );
+
+        let custom = AppearanceSettings {
+            theme: Theme::Dark,
+            language: Language::En,
+            base_font: Some("Microsoft YaHei".to_owned()),
+            code_font: Some(r#"Cascadia "Mono"\Dev"#.to_owned()),
+        };
+        assert_eq!(
+            custom.font_families(),
+            (
+                "\"Microsoft YaHei\", Inter".to_owned(),
+                "\"Cascadia \\\"Mono\\\"\\\\Dev\", ui-monospace".to_owned()
+            )
+        );
+    }
+}

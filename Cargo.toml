@@ -1,0 +1,24 @@
+[package]
+name = "mdx"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+pulldown-cmark = { version = "=0.13.6", default-features = false }
+rune = { git = "https://github.com/anomalyco/rune", rev = "9fb8729f2b65d1b8375c52b281f0e90bbe7263f4", features = ["native-file-dialog", "segmenter-dictionaries"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "9fb8729f2b65d1b8375c52b281f0e90bbe7263f4", features = ["markdown"] }
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "9fb8729f2b65d1b8375c52b281f0e90bbe7263f4" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "9fb8729f2b65d1b8375c52b281f0e90bbe7263f4" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "9fb8729f2b65d1b8375c52b281f0e90bbe7263f4" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "9fb8729f2b65d1b8375c52b281f0e90bbe7263f4" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "9fb8729f2b65d1b8375c52b281f0e90bbe7263f4" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "9fb8729f2b65d1b8375c52b281f0e90bbe7263f4" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "9fb8729f2b65d1b8375c52b281f0e90bbe7263f4" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "9fb8729f2b65d1b8375c52b281f0e90bbe7263f4" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "9fb8729f2b65d1b8375c52b281f0e90bbe7263f4" }

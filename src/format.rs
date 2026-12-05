@@ -1,0 +1,941 @@
+use std::ops::Range;
+use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rune::{
+    Align, ClipboardContent, Cursor, Cx, El, Icon, Key, KeyEvent, Mark, Side, TextEdit, TextStyle,
+    col, el, icon, row, text, text_input,
+};
+use rune_kit::Kit;
+
+use crate::i18n::{Language, error_save_clipboard_image, strings};
+use crate::rich_md::{EditorBlock, RichBlockKind};
+use crate::table::cell_key;
+use crate::{DocumentMode, State};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InlineFormat {
+    Bold,
+    Italic,
+    Strike,
+    Code,
+    Link,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LinkPopoverState {
+    pub(crate) block_id: u64,
+    pub(crate) table_cell: Option<(usize, usize)>,
+    pub(crate) range: Range<usize>,
+    pub(crate) url_edit: TextEdit,
+}
+
+static BOLD_ICON: Icon = Icon {
+    name: "mdx-fmt-bold",
+    view: 16.0,
+    body: concat!(
+        r#"<path d="M4.5 3.5H8.8C10.5 3.5 11.7 4.5 11.7 6C11.7 7.1 11 7.9 10 8.2C11.3 8.5 12.2 9.4 12.2 10.8C12.2 12.4 10.9 13.5 9 13.5H4.5V3.5Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>"#,
+        r#"<path d="M4.5 8.2H9.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#,
+    ),
+};
+
+static ITALIC_ICON: Icon = Icon {
+    name: "mdx-fmt-italic",
+    view: 16.0,
+    body: r#"<path d="M9.8 3.5L6.2 13.5M7 3.5H12M4 13.5H9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#,
+};
+
+static STRIKE_ICON: Icon = Icon {
+    name: "mdx-fmt-strike",
+    view: 16.0,
+    body: concat!(
+        r#"<path d="M2.8 8.2H13.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#,
+        r#"<path d="M11.2 4.8C10.5 3.9 9.4 3.4 8 3.4C6.2 3.4 5 4.3 5 5.6C5 6.4 5.5 7 6.3 7.3M4.8 11.4C5.5 12.4 6.6 12.9 8.1 12.9C10 12.9 11.2 12 11.2 10.6C11.2 10.1 11 9.6 10.6 9.3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#,
+    ),
+};
+
+static INLINE_CODE_ICON: Icon = Icon {
+    name: "mdx-fmt-code",
+    view: 16.0,
+    body: r#"<path d="M5.5 5L2.5 8L5.5 11M10.5 5L13.5 8L10.5 11M9 3.8L7 12.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+static LINK_ICON: Icon = Icon {
+    name: "mdx-fmt-link",
+    view: 16.0,
+    body: concat!(
+        r#"<path d="M6.8 9.2L9.2 6.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#,
+        r#"<path d="M9.5 10.2L8.3 11.4C7.2 12.5 5.4 12.5 4.3 11.4C3.2 10.3 3.2 8.5 4.3 7.4L5.5 6.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#,
+        r#"<path d="M6.5 5.8L7.7 4.6C8.8 3.5 10.6 3.5 11.7 4.6C12.8 5.7 12.8 7.5 11.7 8.6L10.5 9.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#,
+    ),
+};
+
+pub(crate) fn selection_range(edit: &TextEdit) -> Option<Range<usize>> {
+    let lo = edit.anchor.min(edit.focus).min(edit.text.len());
+    let hi = edit.anchor.max(edit.focus).min(edit.text.len());
+    (lo < hi && edit.text.is_char_boundary(lo) && edit.text.is_char_boundary(hi)).then_some(lo..hi)
+}
+
+pub(crate) fn apply_rich_format(edit: &mut TextEdit, fmt: InlineFormat) -> bool {
+    match fmt {
+        InlineFormat::Bold => {
+            edit.toggle_mark(Mark::Bold);
+            true
+        }
+        InlineFormat::Italic => {
+            edit.toggle_mark(Mark::Italic);
+            true
+        }
+        InlineFormat::Strike => {
+            edit.toggle_mark(Mark::Strike);
+            true
+        }
+        InlineFormat::Code => {
+            edit.toggle_mark(Mark::Code);
+            true
+        }
+        InlineFormat::Link => false,
+    }
+}
+
+fn command_char(key: &Key) -> Option<char> {
+    match key {
+        Key::Command(c) => Some(c.to_ascii_lowercase()),
+        Key::Text(s) if s.chars().count() == 1 => s.chars().next().map(|c| c.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+pub(crate) fn format_shortcut_for_key(ev: &KeyEvent) -> Option<InlineFormat> {
+    if !ev.mods.cmd || ev.mods.alt {
+        return None;
+    }
+    let ch = command_char(&ev.key)?;
+    if ev.mods.shift {
+        return match ch {
+            'x' => Some(InlineFormat::Strike),
+            _ => None,
+        };
+    }
+    match ch {
+        'b' => Some(InlineFormat::Bold),
+        'i' => Some(InlineFormat::Italic),
+        'e' | '`' => Some(InlineFormat::Code),
+        'k' => Some(InlineFormat::Link),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_http_url(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let rest = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    !rest.is_empty() && !rest.starts_with('/')
+}
+
+pub(crate) fn is_image_path(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "avif"
+    )
+}
+
+fn normalize_components(path: &Path) -> Vec<Component<'_>> {
+    let mut stack = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(stack.last(), Some(Component::Normal(_))) {
+                    stack.pop();
+                } else if !matches!(
+                    stack.last(),
+                    Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    stack.push(comp);
+                }
+            }
+            _ => stack.push(comp),
+        }
+    }
+    stack
+}
+
+fn relative_path_from_dir(target: &Path, base_dir: &Path) -> Option<PathBuf> {
+    let t = normalize_components(target);
+    let b = normalize_components(base_dir);
+    if t.is_empty() || b.is_empty() {
+        return None;
+    }
+    let mut common = 0usize;
+    while common < t.len() && common < b.len() && t[common] == b[common] {
+        common += 1;
+    }
+    if target.is_absolute() && base_dir.is_absolute() && common == 0 {
+        return None;
+    }
+    let mut rel = PathBuf::new();
+    for _ in common..b.len() {
+        rel.push("..");
+    }
+    for comp in &t[common..] {
+        rel.push(comp.as_os_str());
+    }
+    if rel.as_os_str().is_empty() {
+        rel.push(".");
+    }
+    Some(rel)
+}
+
+pub(crate) fn markdown_image_for_path(path: &Path, doc_path: Option<&Path>) -> String {
+    let alt = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("image");
+
+    let resolved = doc_path
+        .and_then(|p| p.parent())
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .and_then(|dir| {
+            let abs_dir = if dir.is_absolute() {
+                dir.to_path_buf()
+            } else {
+                std::env::current_dir().ok()?.join(dir)
+            };
+            let abs_target = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                abs_dir.join(path)
+            };
+            relative_path_from_dir(&abs_target, &abs_dir)
+        })
+        .unwrap_or_else(|| path.to_path_buf());
+
+    let mut dest = resolved.to_string_lossy().replace('\\', "/");
+    if dest.chars().any(char::is_whitespace) || dest.contains('(') || dest.contains(')') {
+        dest = format!("<{dest}>");
+    }
+    format!("![{alt}]({dest})")
+}
+
+fn decode_percent_spaces(s: &str) -> String {
+    s.replace("%20", " ")
+}
+
+pub(crate) fn parse_local_image_text(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+        return None;
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return None;
+    }
+    let unquoted = if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+        || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+    let candidate = if let Some(rest) = unquoted.strip_prefix("file:///") {
+        if rest.as_bytes().get(1) == Some(&b':') {
+            decode_percent_spaces(rest)
+        } else {
+            format!("/{}", decode_percent_spaces(rest))
+        }
+    } else if let Some(rest) = unquoted.strip_prefix("file://") {
+        decode_percent_spaces(rest)
+    } else {
+        unquoted.to_owned()
+    };
+    let path = PathBuf::from(candidate);
+    is_image_path(&path).then_some(path)
+}
+
+pub(crate) fn save_pasted_png(png: &[u8], doc_path: &Path) -> std::io::Result<PathBuf> {
+    let dir = doc_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("assets");
+    std::fs::create_dir_all(&dir)?;
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let mut seq = 0usize;
+    loop {
+        let name = if seq == 0 {
+            format!("paste-{millis}.png")
+        } else {
+            format!("paste-{millis}-{seq}.png")
+        };
+        let target = dir.join(name);
+        if !target.exists() {
+            std::fs::write(&target, png)?;
+            return Ok(target);
+        }
+        seq += 1;
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SmartPasteOutcome {
+    NotHandled,
+    Applied,
+    Error(String),
+}
+
+pub(crate) fn handle_smart_paste(
+    edit: &mut TextEdit,
+    content: &ClipboardContent,
+    doc_path: Option<&Path>,
+    lang: Language,
+) -> SmartPasteOutcome {
+    if !content.files().is_empty() {
+        let imgs: Vec<String> = content
+            .files()
+            .iter()
+            .filter(|p| is_image_path(p))
+            .map(|p| markdown_image_for_path(p, doc_path))
+            .collect();
+        if !imgs.is_empty() {
+            edit.insert(&imgs.join("\n"));
+            return SmartPasteOutcome::Applied;
+        }
+    }
+
+    if let Some(image) = content.image()
+        && content.text().trim().is_empty()
+    {
+        let Some(doc_path) = doc_path else {
+            return SmartPasteOutcome::Error(strings(lang).paste_image_save_first.into());
+        };
+        return match save_pasted_png(image.png(), doc_path) {
+            Ok(saved) => {
+                let md = markdown_image_for_path(&saved, Some(doc_path));
+                edit.insert(&md);
+                SmartPasteOutcome::Applied
+            }
+            Err(e) => SmartPasteOutcome::Error(error_save_clipboard_image(lang, &e)),
+        };
+    }
+
+    let raw = content.text();
+    if !raw.is_empty() {
+        if selection_range(edit).is_some() && is_http_url(raw) {
+            let trimmed = raw.trim();
+            edit.set_link(Some(trimmed));
+            let end = edit.anchor.max(edit.focus);
+            edit.set_caret(end);
+            return SmartPasteOutcome::Applied;
+        }
+        if let Some(img_path) = parse_local_image_text(raw) {
+            let md = markdown_image_for_path(&img_path, doc_path);
+            edit.insert(&md);
+            return SmartPasteOutcome::Applied;
+        }
+    }
+
+    if let Some(html) = content.html()
+        && !html.trim().is_empty()
+        && edit.is_rich()
+    {
+        edit.paste_html(html, raw);
+        return SmartPasteOutcome::Applied;
+    }
+
+    SmartPasteOutcome::NotHandled
+}
+
+fn format_shortcut_hint(fmt: InlineFormat, lang: Language) -> String {
+    let t = strings(lang);
+    let name = match fmt {
+        InlineFormat::Bold => t.bold,
+        InlineFormat::Italic => t.italic,
+        InlineFormat::Strike => t.strike,
+        InlineFormat::Code => t.inline_code,
+        InlineFormat::Link => t.link,
+    };
+    let shortcut = if cfg!(target_os = "macos") {
+        match fmt {
+            InlineFormat::Bold => "⌘B",
+            InlineFormat::Italic => "⌘I",
+            InlineFormat::Strike => "⌘⇧X",
+            InlineFormat::Code => "⌘E",
+            InlineFormat::Link => "⌘K",
+        }
+    } else {
+        match fmt {
+            InlineFormat::Bold => "Ctrl+B",
+            InlineFormat::Italic => "Ctrl+I",
+            InlineFormat::Strike => "Ctrl+Shift+X",
+            InlineFormat::Code => "Ctrl+E",
+            InlineFormat::Link => "Ctrl+K",
+        }
+    };
+    format!("{name} ({shortcut})")
+}
+
+fn rich_target_edit(
+    blocks: &[EditorBlock],
+    block_id: u64,
+    table_cell: Option<(usize, usize)>,
+) -> Option<&TextEdit> {
+    let block = blocks.iter().find(|b| b.id() == block_id)?;
+    match (block, table_cell) {
+        (EditorBlock::Rich { edit, .. }, None) => Some(edit),
+        (EditorBlock::Table { table, .. }, Some((r, c))) => table.cell(r, c),
+        _ => None,
+    }
+}
+
+pub(crate) fn rich_target_edit_mut(
+    blocks: &mut [EditorBlock],
+    block_id: u64,
+    table_cell: Option<(usize, usize)>,
+) -> Option<&mut TextEdit> {
+    let block = blocks.iter_mut().find(|b| b.id() == block_id)?;
+    match (block, table_cell) {
+        (EditorBlock::Rich { edit, .. }, None) => Some(edit),
+        (EditorBlock::Table { table, .. }, Some((r, c))) => table.cell_mut(r, c),
+        _ => None,
+    }
+}
+
+fn target_widget_key(block_id: u64, table_cell: Option<(usize, usize)>) -> String {
+    match table_cell {
+        Some((r, c)) => cell_key(block_id, r, c),
+        None => format!("rich-block-{block_id}"),
+    }
+}
+
+fn block_type_choice_label(id_suffix: &str, lang: Language) -> &'static str {
+    let t = strings(lang);
+    match id_suffix {
+        "para" => t.convert_paragraph,
+        "h1" => t.slash_heading1,
+        "h2" => t.slash_heading2,
+        "h3" => t.slash_heading3,
+        "bullet" => t.slash_bullet_list,
+        "numbered" => t.slash_ordered_list,
+        "task" => t.task_item,
+        "quote" => t.convert_quote,
+        _ => t.convert_paragraph,
+    }
+}
+
+const BLOCK_TYPE_CHOICES: &[(&str, &str, RichBlockKind)] = &[
+    ("para", "T", RichBlockKind::Paragraph),
+    ("h1", "H1", RichBlockKind::Heading(1)),
+    ("h2", "H2", RichBlockKind::Heading(2)),
+    ("h3", "H3", RichBlockKind::Heading(3)),
+    ("bullet", "•", RichBlockKind::Bullet(0)),
+    ("numbered", "1.", RichBlockKind::Numbered(0)),
+    (
+        "task",
+        "☑",
+        RichBlockKind::Task {
+            level: 0,
+            checked: false,
+        },
+    ),
+    ("quote", "❝", RichBlockKind::Quote),
+];
+
+pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlays: &mut Vec<El>) {
+    let Some(doc) = s.active_document() else {
+        return;
+    };
+    if doc.mode != DocumentMode::Preview {
+        return;
+    }
+    let lang = s.appearance.language;
+    let t = strings(lang);
+
+    let (block_id, table_cell, rich_kind) = if let Some(lp) = &doc.link_popover {
+        let kind = doc
+            .doc_blocks
+            .iter()
+            .find(|b| b.id() == lp.block_id)
+            .and_then(|b| match b {
+                EditorBlock::Rich { kind, .. } => Some(*kind),
+                _ => None,
+            });
+        (lp.block_id, lp.table_cell, kind)
+    } else if let Some(fid) = doc.focused_block {
+        let Some(block) = doc.doc_blocks.iter().find(|b| b.id() == fid) else {
+            return;
+        };
+        match block {
+            EditorBlock::Rich { kind, edit, .. } => {
+                if edit.text.starts_with('/') && doc.slash_dismissed_block != Some(fid) {
+                    return;
+                }
+                if selection_range(edit).is_none() {
+                    return;
+                }
+                (fid, None, Some(*kind))
+            }
+            EditorBlock::Table { table, .. } => {
+                let tc = table.active_cell;
+                if table.cell(tc.0, tc.1).and_then(selection_range).is_none() {
+                    return;
+                }
+                (fid, Some(tc), None)
+            }
+            _ => return,
+        }
+    } else {
+        return;
+    };
+
+    let Some(target_edit) = rich_target_edit(&doc.doc_blocks, block_id, table_cell) else {
+        return;
+    };
+    let anchor_key = target_widget_key(block_id, table_cell);
+    let c = &k.c;
+    let hairline = k.alpha(c.text_base, if k.dark { 0.16 } else { 0.10 });
+    let divider_color = k.alpha(c.text_base, if k.dark { 0.14 } else { 0.10 });
+
+    let mut bar = row().key("format-toolbar").padding(4.0).gap(2.0).center_y();
+
+    if let Some(kind) = rich_kind {
+        let badge = kind.badge();
+        let type_btn = row()
+            .key("format-block-type")
+            .role("button")
+            .label(t.change_block_type)
+            .help(t.turn_into)
+            .h(26.0)
+            .px(7.0)
+            .gap(3.0)
+            .center_y()
+            .radius(6.0)
+            .fill(if doc.format_block_picker {
+                c.layer_02
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .hover(c.hover)
+            .press(c.pressed)
+            .cursor(Cursor::Pointer)
+            .on_press_tx(move |s: &mut State, tx| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.format_block_picker = !doc.format_block_picker;
+                    doc.link_popover = None;
+                    tx.focus(target_widget_key(block_id, None), false);
+                }
+            })
+            .child(
+                text(badge)
+                    .font(TextStyle::new(12.0, 600.0).lh(14.0))
+                    .color(c.text_base)
+                    .a11y_hidden(),
+            )
+            .child(
+                text("▾")
+                    .font(TextStyle::new(10.0, 500.0).lh(12.0))
+                    .color(c.text_faint)
+                    .a11y_hidden(),
+            );
+        bar = bar
+            .child(type_btn)
+            .child(el().w(1.0).h(16.0).mx(2.0).fill(divider_color));
+    }
+
+    let items = [
+        (
+            "format-bold",
+            t.bold,
+            &BOLD_ICON,
+            InlineFormat::Bold,
+            target_edit.has_mark(&Mark::Bold),
+        ),
+        (
+            "format-italic",
+            t.italic,
+            &ITALIC_ICON,
+            InlineFormat::Italic,
+            target_edit.has_mark(&Mark::Italic),
+        ),
+        (
+            "format-strike",
+            t.strike,
+            &STRIKE_ICON,
+            InlineFormat::Strike,
+            target_edit.has_mark(&Mark::Strike),
+        ),
+        (
+            "format-code",
+            t.inline_code,
+            &INLINE_CODE_ICON,
+            InlineFormat::Code,
+            target_edit.has_mark(&Mark::Code),
+        ),
+        (
+            "format-link",
+            t.link,
+            &LINK_ICON,
+            InlineFormat::Link,
+            doc.link_popover.is_some() || target_edit.active_link().is_some(),
+        ),
+    ];
+
+    for (key, label, glyph, fmt, active_mark) in items {
+        let bg = if active_mark {
+            c.layer_02
+        } else {
+            rune::Color::TRANSPARENT
+        };
+        let fg = if active_mark {
+            c.text_base
+        } else {
+            c.icon_muted
+        };
+        let btn = row()
+            .key(key)
+            .role("button")
+            .label(label)
+            .help(format_shortcut_hint(fmt, lang))
+            .w(28.0)
+            .h(26.0)
+            .center()
+            .radius(6.0)
+            .fill(bg)
+            .hover(c.hover)
+            .press(c.pressed)
+            .cursor(Cursor::Pointer)
+            .on_press_tx(move |s: &mut State, tx| {
+                let Some(doc) = s.active_document_mut() else {
+                    return;
+                };
+                if matches!(fmt, InlineFormat::Link) {
+                    if doc.link_popover.is_some() {
+                        doc.link_popover = None;
+                        tx.focus(target_widget_key(block_id, table_cell), false);
+                    } else {
+                        doc.open_link_popover(block_id, table_cell, tx);
+                    }
+                    return;
+                }
+                doc.format_block_picker = false;
+                if let Some(edit) = rich_target_edit_mut(&mut doc.doc_blocks, block_id, table_cell)
+                    && apply_rich_format(edit, fmt)
+                {
+                    edit.focused = true;
+                    doc.bump_block_rev(block_id);
+                    doc.sync_blocks_to_markdown();
+                    tx.focus(target_widget_key(block_id, table_cell), false);
+                }
+            })
+            .child(icon(glyph, 14.0).color(fg).a11y_hidden());
+        bar = bar.child(btn);
+    }
+
+    let toolbar_card = row()
+        .radius(9.0)
+        .fill(c.bg_base)
+        .border(1.0, hairline)
+        .child(bar);
+
+    let mut stack = col()
+        .gap(6.0)
+        .child(k.elevate(toolbar_card, &k.elevation.overlay));
+
+    if doc.format_block_picker && rich_kind.is_some() {
+        let mut picker = col()
+            .key("format-block-menu")
+            .w(152.0)
+            .padding(4.0)
+            .gap(2.0)
+            .radius(9.0)
+            .fill(c.bg_base)
+            .border(1.0, hairline);
+        for &(id_suffix, badge, target_kind) in BLOCK_TYPE_CHOICES {
+            let label = block_type_choice_label(id_suffix, lang);
+            let is_cur = rich_kind == Some(target_kind);
+            picker = picker.child(
+                row()
+                    .key(format!("format-block-{id_suffix}"))
+                    .role("button")
+                    .label(label)
+                    .w_full()
+                    .h(28.0)
+                    .px(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(if is_cur {
+                        c.layer_02
+                    } else {
+                        rune::Color::TRANSPARENT
+                    })
+                    .hover(c.hover)
+                    .press(c.pressed)
+                    .cursor(Cursor::Pointer)
+                    .on_press_tx(move |s: &mut State, tx| {
+                        if let Some(doc) = s.active_document_mut() {
+                            if let Some(EditorBlock::Rich { kind, edit, .. }) =
+                                doc.doc_blocks.iter_mut().find(|b| b.id() == block_id)
+                            {
+                                *kind = target_kind;
+                                edit.focused = true;
+                            }
+                            doc.format_block_picker = false;
+                            doc.bump_block_rev(block_id);
+                            doc.refresh_block_metadata();
+                            doc.sync_blocks_to_markdown();
+                            tx.focus(target_widget_key(block_id, None), false);
+                        }
+                    })
+                    .child(
+                        text(badge)
+                            .font(TextStyle::new(11.0, 600.0).lh(14.0))
+                            .color(c.text_muted)
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        text(label)
+                            .font(k.ty.ui_compact)
+                            .color(c.text_base)
+                            .a11y_hidden(),
+                    ),
+            );
+        }
+        stack = stack.child(k.elevate(picker, &k.elevation.overlay));
+    }
+
+    if let Some(lp) = &doc.link_popover {
+        let input_bg = k.alpha(c.text_base, if k.dark { 0.08 } else { 0.04 });
+        let url_field = text_input(&lp.url_edit, k.ty.ui_compact)
+            .single_line()
+            .key("link-url-input")
+            .label(t.link_url)
+            .w(210.0)
+            .h(26.0)
+            .px(8.0)
+            .radius(6.0)
+            .fill(input_bg)
+            .border(1.0, hairline)
+            .color(c.text_base)
+            .caret(c.text_base, k.selection())
+            .placeholder("https://", c.text_faint)
+            .on_edit(|s: &mut State| {
+                &mut s
+                    .active_document_mut()
+                    .expect("link popover requires active document")
+                    .link_popover
+                    .as_mut()
+                    .expect("link popover missing")
+                    .url_edit
+            })
+            .on_input_key(|s: &mut State, ev, tx| {
+                if ev.key == Key::Escape {
+                    if let Some(doc) = s.active_document_mut()
+                        && let Some(lp) = doc.link_popover.take()
+                    {
+                        tx.focus(target_widget_key(lp.block_id, lp.table_cell), false);
+                    }
+                    return true;
+                }
+                false
+            })
+            .on_submit(|s: &mut State, tx| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.apply_link_popover(tx);
+                }
+            });
+
+        let apply_btn = row()
+            .key("link-apply")
+            .role("button")
+            .label(t.apply)
+            .h(26.0)
+            .px(9.0)
+            .center()
+            .radius(6.0)
+            .fill(k.alpha(c.border_focus, if k.dark { 0.22 } else { 0.14 }))
+            .hover(c.hover)
+            .press(c.pressed)
+            .cursor(Cursor::Pointer)
+            .on_press_tx(|s: &mut State, tx| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.apply_link_popover(tx);
+                }
+            })
+            .child(
+                text(t.apply)
+                    .font(TextStyle::new(12.0, 600.0).lh(14.0))
+                    .color(c.text_base)
+                    .a11y_hidden(),
+            );
+
+        let remove_btn = row()
+            .key("link-remove")
+            .role("button")
+            .label(t.remove)
+            .h(26.0)
+            .px(8.0)
+            .center()
+            .radius(6.0)
+            .hover(c.hover)
+            .press(c.pressed)
+            .cursor(Cursor::Pointer)
+            .on_press_tx(|s: &mut State, tx| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.remove_link_popover(tx);
+                }
+            })
+            .child(
+                text(t.remove)
+                    .font(k.ty.ui_compact)
+                    .color(c.text_muted)
+                    .a11y_hidden(),
+            );
+
+        let pop_card = row()
+            .key("link-popover")
+            .padding(6.0)
+            .gap(6.0)
+            .center_y()
+            .radius(9.0)
+            .fill(c.bg_base)
+            .border(1.0, hairline)
+            .child(url_field)
+            .child(apply_btn)
+            .child(remove_btn);
+        stack = stack.child(k.elevate(pop_card, &k.elevation.overlay));
+    }
+
+    if let Some(caret) = cx.caret(&anchor_key)
+        && caret[2] >= 0.0
+        && caret[3] > 0.0
+    {
+        let win_w = cx.layout_size("app").map_or(1120.0, |[w, _]| w);
+        let est_w = if rich_kind.is_some() { 230.0 } else { 180.0 };
+        let left = (caret[0] - est_w * 0.4).clamp(16.0, (win_w - est_w - 20.0).max(16.0));
+        let top = if caret[1] >= 88.0 {
+            caret[1] - 42.0
+        } else {
+            caret[1] + caret[3] + 6.0
+        };
+        overlays.push(stack.pin(Some(left), Some(top), None, None));
+    } else {
+        let anchored = stack.anchored_fit(anchor_key, Side::Top, Align::Start, 6.0);
+        overlays.push(anchored);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rich_md::{new_rich_edit, serialize_inline_markdown};
+
+    fn edit_with_selection(text: &str, range: Range<usize>) -> TextEdit {
+        let mut edit = new_rich_edit(text, Vec::new());
+        edit.set_selection(range.start, range.end);
+        edit.focused = true;
+        edit
+    }
+
+    #[test]
+    fn apply_rich_format_toggles_marks_without_raw_markdown_syntax() {
+        let mut edit = edit_with_selection("hello world", 6..11);
+        assert!(apply_rich_format(&mut edit, InlineFormat::Bold));
+        assert_eq!(edit.text, "hello world");
+        assert!(edit.has_mark(&Mark::Bold));
+        assert_eq!(serialize_inline_markdown(&edit), "hello **world**");
+
+        assert!(apply_rich_format(&mut edit, InlineFormat::Italic));
+        assert!(edit.has_mark(&Mark::Italic));
+        assert_eq!(serialize_inline_markdown(&edit), "hello ***world***");
+
+        assert!(apply_rich_format(&mut edit, InlineFormat::Bold));
+        assert!(!edit.has_mark(&Mark::Bold));
+        assert_eq!(serialize_inline_markdown(&edit), "hello *world*");
+
+        assert!(apply_rich_format(&mut edit, InlineFormat::Code));
+        assert_eq!(serialize_inline_markdown(&edit), "hello *`world`*");
+    }
+
+    #[test]
+    fn smart_paste_converts_url_to_rich_link_and_formats_local_image_paths() {
+        let mut link_edit = edit_with_selection("read docs here", 5..9);
+        let outcome = handle_smart_paste(
+            &mut link_edit,
+            &ClipboardContent::new("https://docs.rs/mdx"),
+            None,
+            Language::Zh,
+        );
+        assert_eq!(outcome, SmartPasteOutcome::Applied);
+        assert_eq!(link_edit.text, "read docs here");
+        assert_eq!(
+            serialize_inline_markdown(&link_edit),
+            "read [docs](https://docs.rs/mdx) here"
+        );
+
+        let mut img_edit = edit_with_selection("see ", 4..4);
+        let doc_path = std::env::temp_dir().join("mdx_notes/sub/guide.md");
+        let img_path = std::env::temp_dir().join("mdx_notes/assets/arch diagram.png");
+        let pasted_text = format!("\"{}\"", img_path.display());
+        let outcome = handle_smart_paste(
+            &mut img_edit,
+            &ClipboardContent::new(pasted_text),
+            Some(&doc_path),
+            Language::Zh,
+        );
+        assert_eq!(outcome, SmartPasteOutcome::Applied);
+        assert_eq!(
+            img_edit.text,
+            "see ![arch diagram](<../assets/arch diagram.png>)"
+        );
+
+        let mut html_edit = edit_with_selection("", 0..0);
+        let html_clip = ClipboardContent::new("hi bold").with_html("<p>hi <b>bold</b></p>");
+        let outcome = handle_smart_paste(&mut html_edit, &html_clip, None, Language::Zh);
+        assert_eq!(outcome, SmartPasteOutcome::Applied);
+        assert_eq!(serialize_inline_markdown(&html_edit), "hi **bold**");
+    }
+
+    #[test]
+    fn smart_paste_requires_saved_path_for_raw_clipboard_image_or_accepts_files() {
+        let png = [
+            &b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..],
+            &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0],
+            &[0x1f, 0x15, 0xc4, 0x89],
+        ]
+        .concat();
+        let clip_img = rune::clipboard::ClipboardImage::from_png(png).unwrap();
+        let mut edit = edit_with_selection("", 0..0);
+        let err = handle_smart_paste(
+            &mut edit,
+            &ClipboardContent::new("").with_image(clip_img),
+            None,
+            Language::Zh,
+        );
+        assert!(matches!(err, SmartPasteOutcome::Error(_)));
+
+        let doc_path = std::env::temp_dir().join("mdx_notes/readme.md");
+        let file_img = std::env::temp_dir().join("mdx_notes/img/logo.svg");
+        let outcome = handle_smart_paste(
+            &mut edit,
+            &ClipboardContent::new("").with_files([file_img]),
+            Some(&doc_path),
+            Language::Zh,
+        );
+        assert_eq!(outcome, SmartPasteOutcome::Applied);
+        assert_eq!(edit.text, "![logo](img/logo.svg)");
+    }
+}
