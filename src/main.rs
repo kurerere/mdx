@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod blocks;
 mod code_lang;
@@ -10,6 +11,7 @@ mod rich_md;
 mod settings;
 mod slash;
 mod table;
+mod updater;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -861,6 +863,7 @@ pub(crate) struct State {
     recent: Vec<PathBuf>,
     pub(crate) appearance: AppearanceSettings,
     pub(crate) settings: Option<SettingsDialogState>,
+    pub(crate) updater: updater::UpdaterState,
     drag_over: bool,
     error: Option<String>,
 }
@@ -879,6 +882,7 @@ impl Default for State {
             recent: Vec::new(),
             appearance: AppearanceSettings::default(),
             settings: None,
+            updater: updater::UpdaterState::default(),
             drag_over: false,
             error: None,
         }
@@ -902,6 +906,12 @@ impl State {
 
     pub(crate) fn active_document_mut(&mut self) -> Option<&mut OpenDocument> {
         self.tabs[self.active].as_document_mut()
+    }
+
+    pub(crate) fn has_unsaved_documents(&self) -> bool {
+        self.tabs
+            .iter()
+            .any(|tab| tab.as_document().is_some_and(OpenDocument::is_dirty))
     }
 
     fn commit_active_document_block(&mut self) {
@@ -1518,14 +1528,17 @@ fn tab_bar(s: &State, insets: ChromeInsets, k: &Kit, cx: &Cx<State>) -> El {
         .on_reorder(|s: &mut State, r, _| s.reorder_tab(r))
         .build(k);
 
-    WindowTitlebar::from_insets(insets)
+    let mut titlebar = WindowTitlebar::from_insets(insets)
         .key("tab-bar")
         .height(height)
         .leading_padding(8.0)
         .trailing_padding(8.0)
         .fill(c.page)
-        .tabs(strip)
-        .build(k)
+        .tabs(strip);
+    if let Some(indicator) = updater::update_indicator(s, k) {
+        titlebar = titlebar.trailing(indicator);
+    }
+    titlebar.build(k)
 }
 
 fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
@@ -4329,10 +4342,68 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     code_lang_picker_overlay(s, &k, &mut overlays);
     tab_context_menu_overlay(s, &k, &mut overlays);
     settings_dialog(s, &k, cx.system_dark(), &mut overlays);
+    updater::update_dialog(s, &k, &mut overlays);
     rune_kit::root(base, overlays)
 }
 
+fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    s.updater.poll(now, tx)
+}
+
+fn is_headless_cli() -> bool {
+    std::env::args().skip(1).any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--snap" | "--tree" | "--tree-at" | "--scene" | "--script" | "--headless" | "--check"
+        )
+    })
+}
+
+fn scene_release_info() -> updater::ReleaseInfo {
+    updater::ReleaseInfo {
+        version: "0.2.0".to_owned(),
+        tag: "v0.2.0".to_owned(),
+        notes: concat!(
+            "- Lazy block store with content-fingerprint dirty tracking\n",
+            "- Native Mermaid diagram rendering and live preview\n",
+            "- Smooth incremental updates in the titlebar"
+        )
+        .to_owned(),
+        html_url: "https://github.com/kurerere/mdx/releases/tag/v0.2.0".to_owned(),
+        asset_name: "mdx-v0.2.0-windows-x86_64.zip".to_owned(),
+        download_url:
+            "https://github.com/kurerere/mdx/releases/download/v0.2.0/mdx-v0.2.0-windows-x86_64.zip"
+                .to_owned(),
+        asset_size: Some(12_480_000),
+        checksum_url: None,
+    }
+}
+
+fn set_scene_downloading(s: &mut State, progress: f32) {
+    let rel = scene_release_info();
+    let total = rel.asset_size.unwrap_or(12_480_000);
+    let downloaded = ((total as f64) * f64::from(progress)).round() as u64;
+    s.updater.phase = updater::UpdatePhase::Downloading {
+        release: rel,
+        downloaded,
+        total: Some(total),
+    };
+    s.updater.display_progress = progress;
+    s.updater.target_progress = progress;
+}
+
+fn set_scene_ready(s: &mut State) {
+    s.updater.phase = updater::UpdatePhase::ReadyToRestart {
+        release: scene_release_info(),
+        staged_binary: PathBuf::from("staged-mdx"),
+        staging_dir: PathBuf::from("mdx-staging"),
+    };
+    s.updater.display_progress = 1.0;
+    s.updater.target_progress = 1.0;
+}
+
 fn main() {
+    updater::cleanup_old_binaries();
     settings::register_bundled_fonts();
     let _ = set_app_icon_choice(AppIcon::Pair {
         light: APP_ICON_LIGHT_PNG.to_vec(),
@@ -4359,7 +4430,7 @@ fn main() {
         s.next_tab_id = 2;
     }
 
-    App::new(AppSpec::<State> {
+    let app = App::new(AppSpec::<State> {
         scenes: &[
             ("light", |s| {
                 load_scene_doc(s);
@@ -4525,13 +4596,62 @@ fn main() {
                 s.tabs = vec![Tab::document(1, doc)];
                 s.active = 0;
             }),
+            ("update-available", |s| {
+                s.reset_to_empty();
+                s.updater.set_available(scene_release_info());
+            }),
+            ("update-available-dark", |s| {
+                s.reset_to_empty();
+                s.appearance.theme = Theme::Dark;
+                s.updater.set_available(scene_release_info());
+            }),
+            ("update-confirm", |s| {
+                load_scene_doc(s);
+                s.updater.set_available(scene_release_info());
+                s.updater.dialog = Some(updater::UpdateDialogKind::ConfirmUpdate);
+            }),
+            ("update-downloading", |s| {
+                s.reset_to_empty();
+                set_scene_downloading(s, 0.44);
+            }),
+            ("update-downloading-dark", |s| {
+                s.reset_to_empty();
+                s.appearance.theme = Theme::Dark;
+                set_scene_downloading(s, 0.44);
+            }),
+            ("update-ready", |s| {
+                s.reset_to_empty();
+                set_scene_ready(s);
+            }),
+            ("update-ready-dark", |s| {
+                s.reset_to_empty();
+                s.appearance.theme = Theme::Dark;
+                set_scene_ready(s);
+            }),
+            ("update-restart", |s| {
+                load_scene_doc(s);
+                set_scene_ready(s);
+                s.updater.dialog = Some(updater::UpdateDialogKind::ConfirmRestart);
+            }),
         ],
         families: (settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT),
+        poll: Some(poll_app),
         ..AppSpec::new("mdx", (1120.0, 720.0), State::default, view)
     })
     .titlebar(Titlebar::new(TITLEBAR_HEIGHT))
-    .on_key_capture(handle_key)
-    .run();
+    .on_key_capture(handle_key);
+
+    if !is_headless_cli() {
+        let handle = app.handle();
+        let bind_handle = handle.clone();
+        let current_exe = std::env::current_exe().ok();
+        handle.update(move |s, _| {
+            s.updater.bind_runtime(bind_handle, current_exe);
+        });
+        updater::spawn_startup_check(handle);
+    }
+
+    app.run();
 }
 
 #[cfg(test)]
@@ -8065,5 +8185,79 @@ mod tests {
                 .markdown_text()
                 .contains("```mermaid\nflowchart LR")
         );
+    }
+
+    #[test]
+    fn updater_indicator_and_dialogs_transition_across_all_phases() {
+        let mut rt = runtime();
+        assert!(rt.find("update-indicator").is_none());
+
+        let release = scene_release_info();
+        rt.update(|s, tx| {
+            tx.animated();
+            s.updater.set_available(release.clone());
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.find("update-indicator").is_some());
+        assert!(rt.find("update-glyph-available").is_some());
+
+        click(&mut rt, "update-indicator");
+        assert!(rt.find("update-dialog").is_some());
+        assert!(rt.find("update-confirm-start").is_some());
+
+        click(&mut rt, "update-confirm-start");
+        assert!(rt.find("update-dialog").is_none());
+        assert!(matches!(
+            rt.state.updater.phase,
+            updater::UpdatePhase::Downloading { .. }
+        ));
+        assert!(rt.find("update-glyph-progress").is_some());
+
+        rt.update(|s, tx| {
+            tx.animated();
+            s.updater.set_downloading_for_test(release.clone(), 0.44);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("update-glyph-progress").is_some());
+
+        click(&mut rt, "update-indicator");
+        assert!(rt.find("update-dialog").is_some());
+        assert!(rt.find("update-dialog-progress-bar").is_some());
+        click(&mut rt, "update-download-hide");
+        assert!(rt.find("update-dialog").is_none());
+
+        rt.update(|s, tx| {
+            tx.animated();
+            s.updater.set_ready_for_test(release.clone());
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("update-glyph-ready").is_some());
+        assert!(rt.find("update-indicator").is_some());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|el| el.key.as_deref() == Some("update-indicator"))
+        );
+
+        // Edit active doc so content fingerprint diverges and restart prompt shows unsaved warning.
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(1) {
+                    edit.insert(" dirty");
+                }
+                doc.mark_blocks_modified();
+            }
+        });
+        rt.frame(0.0);
+
+        click(&mut rt, "update-indicator");
+        assert!(rt.find("update-dialog").is_some());
+        assert!(rt.find("update-confirm-restart").is_some());
+        assert!(rt.find("update-unsaved-warning").is_some());
+
+        click(&mut rt, "update-restart-later");
+        assert!(rt.find("update-dialog").is_none());
+        assert!(rt.find("update-glyph-ready").is_some());
     }
 }

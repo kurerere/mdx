@@ -1,0 +1,1701 @@
+use std::fs::{self, File};
+use std::io::{BufWriter, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use rune::{
+    AppHandle, Color, Cursor, Curve, Easing, El, LineCap, MotionIntent, ScrollSpec, Shape, Spring,
+    SpringPair, TextStyle, Transition, Tx, col, el, icon, row, text,
+};
+use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use crate::State;
+use crate::i18n::{
+    strings, update_available_tooltip, update_downloading_tooltip, update_ready_tooltip,
+    update_restart_prompt,
+};
+
+pub const GITHUB_OWNER: &str = "kurerere";
+pub const GITHUB_REPO: &str = "mdx";
+pub const DEFAULT_LATEST_RELEASE_URL: &str =
+    "https://api.github.com/repos/kurerere/mdx/releases/latest";
+
+const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(33);
+const CHECKSUM_ASSET_NAME: &str = "SHA256SUMS.txt";
+
+static UPDATE_ARROW_ICON: rune::Icon = rune::Icon {
+    name: "mdx-update-arrow",
+    view: 16.0,
+    body: r#"<path d="M8 12.2V3.8M4.3 7.4L8 3.7L11.7 7.4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+static UPDATE_CHECK_ICON: rune::Icon = rune::Icon {
+    name: "mdx-update-check",
+    view: 16.0,
+    body: r#"<path d="M4.2 8.3L6.8 10.9L11.9 5.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseInfo {
+    pub version: String,
+    pub tag: String,
+    pub notes: String,
+    pub html_url: String,
+    pub asset_name: String,
+    pub download_url: String,
+    pub asset_size: Option<u64>,
+    pub checksum_url: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateDialogKind {
+    ConfirmUpdate,
+    Downloading,
+    ConfirmRestart,
+    Error,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum UpdatePhase {
+    #[default]
+    Idle,
+    Available(ReleaseInfo),
+    Downloading {
+        release: ReleaseInfo,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Installing {
+        release: ReleaseInfo,
+    },
+    ReadyToRestart {
+        release: ReleaseInfo,
+        staged_binary: PathBuf,
+        staging_dir: PathBuf,
+    },
+    Failed {
+        release: ReleaseInfo,
+        message: String,
+    },
+}
+
+impl UpdatePhase {
+    pub fn release(&self) -> Option<&ReleaseInfo> {
+        match self {
+            Self::Idle => None,
+            Self::Available(r)
+            | Self::Downloading { release: r, .. }
+            | Self::Installing { release: r }
+            | Self::ReadyToRestart { release: r, .. }
+            | Self::Failed { release: r, .. } => Some(r),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct UpdaterState {
+    pub phase: UpdatePhase,
+    pub dialog: Option<UpdateDialogKind>,
+    pub display_progress: f32,
+    pub target_progress: f32,
+    pub indeterminate_phase: f32,
+    last_clock: Option<f64>,
+    cancel_flag: Option<Arc<AtomicBool>>,
+    app_handle: Option<AppHandle<State>>,
+    current_exe: Option<PathBuf>,
+}
+
+impl UpdaterState {
+    pub fn bind_runtime(&mut self, handle: AppHandle<State>, current_exe: Option<PathBuf>) {
+        self.app_handle = Some(handle);
+        self.current_exe = current_exe;
+    }
+
+    pub fn set_available(&mut self, release: ReleaseInfo) {
+        self.phase = UpdatePhase::Available(release);
+        self.display_progress = 0.0;
+        self.target_progress = 0.0;
+        self.indeterminate_phase = 0.0;
+        self.last_clock = None;
+    }
+
+    pub fn on_check_result(&mut self, result: Result<Option<ReleaseInfo>, String>, tx: &mut Tx) {
+        let Ok(Some(release)) = result else {
+            return;
+        };
+        if !matches!(self.phase, UpdatePhase::Idle) {
+            return;
+        }
+        tx.animated();
+        self.set_available(release);
+    }
+
+    pub fn open_indicator_dialog(&mut self, tx: &mut Tx) {
+        let kind = match &self.phase {
+            UpdatePhase::Idle => return,
+            UpdatePhase::Available(_) => UpdateDialogKind::ConfirmUpdate,
+            UpdatePhase::Downloading { .. } | UpdatePhase::Installing { .. } => {
+                UpdateDialogKind::Downloading
+            }
+            UpdatePhase::ReadyToRestart { .. } => UpdateDialogKind::ConfirmRestart,
+            UpdatePhase::Failed { .. } => UpdateDialogKind::Error,
+        };
+        tx.animated();
+        self.dialog = Some(kind);
+    }
+
+    pub fn close_dialog(&mut self, tx: &mut Tx) {
+        tx.animated();
+        self.dialog = None;
+    }
+
+    pub fn start_download(&mut self, tx: &mut Tx) {
+        let Some(release) = self.phase.release().cloned() else {
+            return;
+        };
+        if let Some(flag) = &self.cancel_flag {
+            flag.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_flag = Some(Arc::clone(&cancel));
+        self.display_progress = 0.0;
+        self.target_progress = 0.0;
+        self.indeterminate_phase = 0.0;
+        self.last_clock = Some(tx.clock());
+        let total = release.asset_size;
+        self.phase = UpdatePhase::Downloading {
+            release: release.clone(),
+            downloaded: 0,
+            total,
+        };
+        self.dialog = None;
+        tx.animated();
+        tx.wake_after(Duration::ZERO);
+
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+
+        std::thread::Builder::new()
+            .name("mdx-updater".to_owned())
+            .spawn(move || {
+                let progress_handle = handle.clone();
+                let installing_handle = handle.clone();
+                let installing_release = release.clone();
+                let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
+                let mut last_pct: Option<u32> = None;
+
+                let res = download_and_stage_update(
+                    &release,
+                    &cancel,
+                    |downloaded, total_opt| {
+                        let now = Instant::now();
+                        let pct = total_opt
+                            .filter(|&t| t > 0)
+                            .map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u32);
+                        let pct_changed = pct.is_some() && pct != last_pct;
+                        let due = now.duration_since(last_emit) >= PROGRESS_EMIT_INTERVAL;
+                        if !due && !pct_changed {
+                            return;
+                        }
+                        last_emit = now;
+                        if let Some(p) = pct {
+                            last_pct = Some(p);
+                        }
+                        let rel_tag = release.tag.clone();
+                        progress_handle.update_if(move |s, tx| {
+                            let UpdatePhase::Downloading {
+                                release: cur_rel,
+                                downloaded: cur_dl,
+                                total: cur_total,
+                            } = &mut s.updater.phase
+                            else {
+                                return false;
+                            };
+                            if cur_rel.tag != rel_tag {
+                                return false;
+                            }
+                            *cur_dl = downloaded;
+                            if total_opt.is_some() {
+                                *cur_total = total_opt;
+                            }
+                            if let Some(t) = *cur_total
+                                && t > 0
+                            {
+                                let ratio = (downloaded as f64 / t as f64).clamp(0.0, 1.0) as f32;
+                                s.updater.target_progress = ratio;
+                                tx.wake_after(Duration::ZERO);
+                            }
+                            true
+                        });
+                    },
+                    move || {
+                        installing_handle.update(move |s, tx| {
+                            if s.updater
+                                .phase
+                                .release()
+                                .is_some_and(|r| r.tag == installing_release.tag)
+                            {
+                                tx.animated();
+                                s.updater.phase = UpdatePhase::Installing {
+                                    release: installing_release,
+                                };
+                                tx.wake_after(Duration::ZERO);
+                            }
+                        });
+                    },
+                );
+
+                if cancel.load(Ordering::Relaxed) {
+                    let rel_tag = release.tag.clone();
+                    handle.update(move |s, tx| {
+                        if s.updater.phase.release().is_some_and(|r| r.tag == rel_tag) {
+                            tx.animated();
+                            s.updater.cancel_flag = None;
+                            s.updater.last_clock = None;
+                            s.updater.display_progress = 0.0;
+                            s.updater.target_progress = 0.0;
+                            s.updater.phase = UpdatePhase::Available(release);
+                            if s.updater.dialog == Some(UpdateDialogKind::Downloading) {
+                                s.updater.dialog = None;
+                            }
+                        }
+                    });
+                    return;
+                }
+
+                match res {
+                    Ok((staged_binary, staging_dir)) => {
+                        handle.update(move |s, tx| {
+                            tx.animated();
+                            s.updater.cancel_flag = None;
+                            s.updater.last_clock = None;
+                            s.updater.display_progress = 1.0;
+                            s.updater.target_progress = 1.0;
+                            s.updater.phase = UpdatePhase::ReadyToRestart {
+                                release,
+                                staged_binary,
+                                staging_dir,
+                            };
+                            if s.updater.dialog == Some(UpdateDialogKind::Downloading) {
+                                s.updater.dialog = Some(UpdateDialogKind::ConfirmRestart);
+                            }
+                        });
+                    }
+                    Err(message) => {
+                        handle.update(move |s, tx| {
+                            tx.animated();
+                            s.updater.cancel_flag = None;
+                            s.updater.last_clock = None;
+                            s.updater.display_progress = 0.0;
+                            s.updater.target_progress = 0.0;
+                            s.updater.phase = UpdatePhase::Failed { release, message };
+                            if s.updater.dialog == Some(UpdateDialogKind::Downloading) {
+                                s.updater.dialog = Some(UpdateDialogKind::Error);
+                            }
+                        });
+                    }
+                }
+            })
+            .ok();
+    }
+
+    pub fn cancel_download(&mut self, tx: &mut Tx) {
+        if let Some(flag) = &self.cancel_flag {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.cancel_flag = None;
+        self.last_clock = None;
+        self.display_progress = 0.0;
+        self.target_progress = 0.0;
+        if let Some(release) = self.phase.release().cloned() {
+            self.phase = UpdatePhase::Available(release);
+        }
+        self.dialog = None;
+        tx.animated();
+    }
+
+    pub fn confirm_restart(&mut self, tx: &mut Tx) {
+        let UpdatePhase::ReadyToRestart {
+            release,
+            staged_binary,
+            staging_dir,
+        } = &self.phase
+        else {
+            return;
+        };
+        let target_exe = match self
+            .current_exe
+            .clone()
+            .or_else(|| std::env::current_exe().ok())
+        {
+            Some(path) => path,
+            None => {
+                self.phase = UpdatePhase::Failed {
+                    release: release.clone(),
+                    message: "Unable to resolve current executable path".to_owned(),
+                };
+                self.dialog = Some(UpdateDialogKind::Error);
+                tx.animated();
+                return;
+            }
+        };
+
+        match apply_update_and_relaunch(&target_exe, staged_binary, staging_dir) {
+            Ok(()) => {
+                self.dialog = None;
+                tx.quit();
+            }
+            Err(message) => {
+                self.phase = UpdatePhase::Failed {
+                    release: release.clone(),
+                    message,
+                };
+                self.dialog = Some(UpdateDialogKind::Error);
+                tx.animated();
+            }
+        }
+    }
+
+    pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let active = matches!(
+            self.phase,
+            UpdatePhase::Downloading { .. } | UpdatePhase::Installing { .. }
+        );
+        if !active {
+            self.last_clock = None;
+            return false;
+        }
+        let dt = self
+            .last_clock
+            .map_or(1.0 / 60.0, |prev| (now - prev).clamp(0.0, 0.05)) as f32;
+        self.last_clock = Some(now);
+
+        match &self.phase {
+            UpdatePhase::Downloading { total: Some(_), .. } => {
+                let diff = self.target_progress - self.display_progress;
+                if diff.abs() < 0.0008 {
+                    if self.display_progress != self.target_progress {
+                        self.display_progress = self.target_progress;
+                        return true;
+                    }
+                    return false;
+                }
+                let alpha = 1.0 - (-dt * 14.0).exp();
+                self.display_progress = (self.display_progress + diff * alpha).clamp(0.0, 1.0);
+                tx.wake_after(Duration::ZERO);
+                true
+            }
+            UpdatePhase::Downloading { total: None, .. } | UpdatePhase::Installing { .. } => {
+                self.indeterminate_phase =
+                    (self.indeterminate_phase + dt * 4.2) % std::f32::consts::TAU;
+                if matches!(self.phase, UpdatePhase::Installing { .. }) {
+                    let diff = 0.98 - self.display_progress;
+                    if diff.abs() > 0.001 {
+                        let alpha = 1.0 - (-dt * 10.0).exp();
+                        self.display_progress =
+                            (self.display_progress + diff * alpha).clamp(0.0, 0.99);
+                    }
+                }
+                tx.wake_after(Duration::ZERO);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_downloading_for_test(&mut self, release: ReleaseInfo, progress: f32) {
+        let p = progress.clamp(0.0, 1.0);
+        let total = release.asset_size.unwrap_or(10_000_000);
+        let downloaded = ((total as f64) * f64::from(p)).round() as u64;
+        self.phase = UpdatePhase::Downloading {
+            release,
+            downloaded,
+            total: Some(total),
+        };
+        self.display_progress = p;
+        self.target_progress = p;
+    }
+
+    #[cfg(test)]
+    pub fn set_ready_for_test(&mut self, release: ReleaseInfo) {
+        self.phase = UpdatePhase::ReadyToRestart {
+            release,
+            staged_binary: PathBuf::from("staged-mdx"),
+            staging_dir: PathBuf::from("mdx-staging"),
+        };
+        self.display_progress = 1.0;
+        self.target_progress = 1.0;
+    }
+}
+
+pub fn current_app_version() -> String {
+    std::env::var("MDX_UPDATE_CURRENT_VERSION")
+        .ok()
+        .map(|s| s.trim().trim_start_matches(['v', 'V']).to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned())
+}
+
+pub fn spawn_startup_check(handle: AppHandle<State>) {
+    if matches!(
+        std::env::var("MDX_DISABLE_UPDATE_CHECK")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE")
+    ) {
+        return;
+    }
+
+    std::thread::Builder::new()
+        .name("mdx-update-check".to_owned())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_millis(1200));
+            let result = check_for_update();
+            handle.update(move |s, tx| {
+                s.updater.on_check_result(result, tx);
+            });
+        })
+        .ok();
+}
+
+pub fn expected_asset_suffix_for(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("windows", "x86_64") => Some("-windows-x86_64.zip"),
+        ("windows", "aarch64") => Some("-windows-aarch64.zip"),
+        ("macos", "aarch64") => Some("-macos-aarch64.tar.gz"),
+        ("macos", "x86_64") => Some("-macos-x86_64.tar.gz"),
+        ("linux", "x86_64") => Some("-linux-x86_64.tar.gz"),
+        ("linux", "aarch64") => Some("-linux-aarch64.tar.gz"),
+        _ => None,
+    }
+}
+
+#[derive(Deserialize)]
+struct GithubAsset {
+    name: String,
+    browser_download_url: String,
+    size: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct GithubRelease {
+    tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    assets: Vec<GithubAsset>,
+}
+
+pub fn parse_github_release(
+    json: &str,
+    current_version: &str,
+    os: &str,
+    arch: &str,
+) -> Result<Option<ReleaseInfo>, String> {
+    let release: GithubRelease =
+        serde_json::from_str(json).map_err(|e| format!("Invalid release JSON: {e}"))?;
+    if release.draft || release.prerelease {
+        return Ok(None);
+    }
+
+    let remote_raw = release.tag_name.trim().trim_start_matches(['v', 'V']);
+    let current_raw = current_version.trim().trim_start_matches(['v', 'V']);
+    let remote_ver = semver::Version::parse(remote_raw)
+        .map_err(|e| format!("Invalid remote version `{}`: {e}", release.tag_name))?;
+    let current_ver = semver::Version::parse(current_raw)
+        .map_err(|e| format!("Invalid local version `{current_version}`: {e}"))?;
+    if remote_ver <= current_ver {
+        return Ok(None);
+    }
+
+    let Some(suffix) = expected_asset_suffix_for(os, arch) else {
+        return Ok(None);
+    };
+    let Some(asset) = release.assets.iter().find(|a| a.name.ends_with(suffix)) else {
+        return Ok(None);
+    };
+    let checksum_url = release
+        .assets
+        .iter()
+        .find(|a| a.name == CHECKSUM_ASSET_NAME)
+        .map(|a| a.browser_download_url.clone());
+
+    let html_url = if release.html_url.trim().is_empty() {
+        format!(
+            "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/tag/{}",
+            release.tag_name
+        )
+    } else {
+        release.html_url
+    };
+
+    Ok(Some(ReleaseInfo {
+        version: remote_ver.to_string(),
+        tag: release.tag_name,
+        notes: release.body.unwrap_or_default().trim().to_owned(),
+        html_url,
+        asset_name: asset.name.clone(),
+        download_url: asset.browser_download_url.clone(),
+        asset_size: asset.size,
+        checksum_url,
+    }))
+}
+
+pub fn parse_sha256sums(contents: &str, asset_name: &str) -> Option<String> {
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let hash = parts.next()?.trim();
+        let file = parts
+            .next()?
+            .trim()
+            .trim_start_matches('*')
+            .trim_start_matches("./");
+        if file == asset_name && hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn http_agent(timeout: Duration) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .build();
+    config.into()
+}
+
+pub fn check_for_update() -> Result<Option<ReleaseInfo>, String> {
+    let url = std::env::var("MDX_UPDATE_ENDPOINT")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_LATEST_RELEASE_URL.to_owned());
+
+    let version = current_app_version();
+    let user_agent = format!("mdx/{version}");
+    let agent = http_agent(CHECK_TIMEOUT);
+    let body = agent
+        .get(&url)
+        .header("User-Agent", &user_agent)
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|e| format!("Update check failed: {e}"))?
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("Failed reading update response: {e}"))?;
+
+    parse_github_release(
+        &body,
+        &version,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+}
+
+fn download_and_stage_update(
+    release: &ReleaseInfo,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(u64, Option<u64>),
+    on_installing: impl FnOnce(),
+) -> Result<(PathBuf, PathBuf), String> {
+    let staging_dir = std::env::temp_dir().join(format!(
+        "mdx-update-{}-{}",
+        release.version,
+        std::process::id()
+    ));
+    if staging_dir.exists() {
+        let _ = fs::remove_dir_all(&staging_dir);
+    }
+    fs::create_dir_all(&staging_dir)
+        .map_err(|e| format!("Failed creating staging directory: {e}"))?;
+
+    let archive_path = staging_dir.join(&release.asset_name);
+    let result = (|| -> Result<PathBuf, String> {
+        let download_agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(DOWNLOAD_CONNECT_TIMEOUT))
+            .timeout_global(Some(Duration::from_secs(600)))
+            .build()
+            .into();
+        let user_agent = format!("mdx/{}", current_app_version());
+
+        let mut response = download_agent
+            .get(&release.download_url)
+            .header("User-Agent", &user_agent)
+            .call()
+            .map_err(|e| format!("Download failed: {e}"))?;
+
+        let header_total = response
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok());
+        let total = header_total.or(release.asset_size);
+
+        let file = File::create(&archive_path)
+            .map_err(|e| format!("Failed creating archive file: {e}"))?;
+        let mut writer = BufWriter::new(file);
+        let mut hasher = Sha256::new();
+        let mut reader = response.body_mut().as_reader();
+        let mut buf = [0u8; 32 * 1024];
+        let mut downloaded = 0u64;
+
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Update cancelled".to_owned());
+            }
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("Download read error: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            writer
+                .write_all(&buf[..n])
+                .map_err(|e| format!("Failed writing archive: {e}"))?;
+            hasher.update(&buf[..n]);
+            downloaded += n as u64;
+            on_progress(downloaded, total);
+        }
+        writer
+            .flush()
+            .map_err(|e| format!("Failed flushing archive: {e}"))?;
+        drop(writer);
+
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Update cancelled".to_owned());
+        }
+
+        on_installing();
+
+        if let Some(checksum_url) = &release.checksum_url {
+            let sums_agent = http_agent(CHECK_TIMEOUT);
+            let sums_body = sums_agent
+                .get(checksum_url)
+                .header("User-Agent", &user_agent)
+                .call()
+                .map_err(|e| format!("Failed downloading checksums: {e}"))?
+                .body_mut()
+                .read_to_string()
+                .map_err(|e| format!("Failed reading checksums: {e}"))?;
+
+            let expected = parse_sha256sums(&sums_body, &release.asset_name)
+                .ok_or_else(|| format!("Checksum entry missing for {}", release.asset_name))?;
+            let actual = format!("{:x}", hasher.finalize());
+            if actual != expected {
+                return Err(format!(
+                    "Checksum mismatch for {}: expected {expected}, got {actual}",
+                    release.asset_name
+                ));
+            }
+        }
+
+        let staged_name = if cfg!(windows) {
+            "staged-mdx.exe"
+        } else {
+            "staged-mdx"
+        };
+        let staged_path = staging_dir.join(staged_name);
+        extract_binary_from_archive(&archive_path, &staged_path, cfg!(windows))?;
+        let _ = fs::remove_file(&archive_path);
+        Ok(staged_path)
+    })();
+
+    match result {
+        Ok(staged) => Ok((staged, staging_dir)),
+        Err(err) => {
+            let _ = fs::remove_dir_all(&staging_dir);
+            Err(err)
+        }
+    }
+}
+
+pub fn extract_binary_from_archive(
+    archive_path: &Path,
+    dest_path: &Path,
+    windows_binary: bool,
+) -> Result<(), String> {
+    let target_name = if windows_binary { "mdx.exe" } else { "mdx" };
+    let file_name = archive_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    if file_name.ends_with(".zip") {
+        let file = File::open(archive_path).map_err(|e| format!("Open zip failed: {e}"))?;
+        let mut archive =
+            zip::ZipArchive::new(file).map_err(|e| format!("Read zip failed: {e}"))?;
+        for idx in 0..archive.len() {
+            let mut entry = archive
+                .by_index(idx)
+                .map_err(|e| format!("Read zip entry failed: {e}"))?;
+            if entry.is_dir() {
+                continue;
+            }
+            let Some(enclosed) = entry.enclosed_name() else {
+                continue;
+            };
+            if is_safe_single_binary(&enclosed, target_name) {
+                let mut out = File::create(dest_path)
+                    .map_err(|e| format!("Create staged binary failed: {e}"))?;
+                std::io::copy(&mut entry, &mut out)
+                    .map_err(|e| format!("Extract binary failed: {e}"))?;
+                out.flush()
+                    .map_err(|e| format!("Flush staged binary failed: {e}"))?;
+                ensure_executable_metadata(dest_path)?;
+                return Ok(());
+            }
+        }
+        Err(format!("Binary `{target_name}` not found in zip archive"))
+    } else if file_name.ends_with(".tar.gz") || file_name.ends_with(".tgz") {
+        let file = File::open(archive_path).map_err(|e| format!("Open tar.gz failed: {e}"))?;
+        let gz = flate2::read::GzDecoder::new(file);
+        let mut archive = tar::Archive::new(gz);
+        let entries = archive
+            .entries()
+            .map_err(|e| format!("Read tar.gz entries failed: {e}"))?;
+        for entry_res in entries {
+            let mut entry = entry_res.map_err(|e| format!("Read tar entry failed: {e}"))?;
+            if !entry.header().entry_type().is_file() {
+                continue;
+            }
+            let path = entry
+                .path()
+                .map_err(|e| format!("Read tar entry path failed: {e}"))?;
+            if is_safe_single_binary(&path, target_name) {
+                let mut out = File::create(dest_path)
+                    .map_err(|e| format!("Create staged binary failed: {e}"))?;
+                std::io::copy(&mut entry, &mut out)
+                    .map_err(|e| format!("Extract binary failed: {e}"))?;
+                out.flush()
+                    .map_err(|e| format!("Flush staged binary failed: {e}"))?;
+                ensure_executable_metadata(dest_path)?;
+                return Ok(());
+            }
+        }
+        Err(format!(
+            "Binary `{target_name}` not found in tar.gz archive"
+        ))
+    } else {
+        Err(format!(
+            "Unsupported archive format: {}",
+            archive_path.display()
+        ))
+    }
+}
+
+fn is_safe_single_binary(path: &Path, target_name: &str) -> bool {
+    if path.components().any(|c| {
+        matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    }) {
+        return false;
+    }
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name == target_name)
+}
+
+fn ensure_executable_metadata(path: &Path) -> Result<(), String> {
+    let meta = fs::metadata(path).map_err(|e| format!("Stat staged binary failed: {e}"))?;
+    if meta.len() == 0 {
+        return Err("Extracted binary is empty".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = meta.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms)
+            .map_err(|e| format!("Set executable permissions failed: {e}"))?;
+    }
+    Ok(())
+}
+
+pub fn backup_path_for(target_exe: &Path) -> PathBuf {
+    let stem = target_exe
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mdx");
+    match target_exe.extension().and_then(|e| e.to_str()) {
+        Some(ext) if !ext.is_empty() => target_exe.with_file_name(format!("{stem}.old.{ext}")),
+        _ => target_exe.with_file_name(format!("{stem}.old")),
+    }
+}
+
+pub fn swap_binary_files(target_exe: &Path, staged_binary: &Path) -> Result<(), String> {
+    let parent = target_exe
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "Target executable has no parent directory".to_owned())?;
+    if !staged_binary.is_file() {
+        return Err(format!(
+            "Staged binary missing at {}",
+            staged_binary.display()
+        ));
+    }
+
+    let tmp_name = match target_exe.extension().and_then(|e| e.to_str()) {
+        Some(ext) if !ext.is_empty() => format!(".mdx-update-new.{ext}"),
+        _ => ".mdx-update-new".to_owned(),
+    };
+    let sibling_tmp = parent.join(tmp_name);
+    let _ = fs::remove_file(&sibling_tmp);
+    fs::copy(staged_binary, &sibling_tmp)
+        .map_err(|e| format!("Failed copying update binary next to executable: {e}"))?;
+    ensure_executable_metadata(&sibling_tmp)?;
+
+    let backup = backup_path_for(target_exe);
+    if backup.exists() {
+        let _ = fs::remove_file(&backup);
+    }
+
+    if target_exe.exists() {
+        fs::rename(target_exe, &backup).map_err(|e| {
+            let _ = fs::remove_file(&sibling_tmp);
+            format!("Failed moving active executable aside: {e}")
+        })?;
+    }
+
+    if let Err(err) = fs::rename(&sibling_tmp, target_exe) {
+        if backup.exists() {
+            let _ = fs::rename(&backup, target_exe);
+        }
+        let _ = fs::remove_file(&sibling_tmp);
+        return Err(format!("Failed installing updated executable: {err}"));
+    }
+
+    Ok(())
+}
+
+fn apply_update_and_relaunch(
+    target_exe: &Path,
+    staged_binary: &Path,
+    staging_dir: &Path,
+) -> Result<(), String> {
+    swap_binary_files(target_exe, staged_binary)?;
+    let _ = fs::remove_dir_all(staging_dir);
+    spawn_updated_executable(target_exe)
+}
+
+fn spawn_updated_executable(target_exe: &Path) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let pid = std::process::id().to_string();
+    let mut cmd = Command::new(target_exe);
+    cmd.args(&args)
+        .env("RUNE_RELAUNCH_AFTER", &pid)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+        if cmd
+            .creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB)
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+        let mut fallback = Command::new(target_exe);
+        fallback
+            .args(&args)
+            .env("RUNE_RELAUNCH_AFTER", &pid)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(flags);
+        fallback
+            .spawn()
+            .map(drop)
+            .map_err(|e| format!("Failed launching updated app: {e}"))
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        cmd.spawn()
+            .map(drop)
+            .map_err(|e| format!("Failed launching updated app: {e}"))
+    }
+}
+
+pub fn cleanup_old_binaries() {
+    if let Ok(exe) = std::env::current_exe() {
+        let backup = backup_path_for(&exe);
+        if backup.exists() {
+            let _ = fs::remove_file(&backup);
+        }
+        if let Some(parent) = exe.parent() {
+            let tmp_name = match exe.extension().and_then(|e| e.to_str()) {
+                Some(ext) if !ext.is_empty() => format!(".mdx-update-new.{ext}"),
+                _ => ".mdx-update-new".to_owned(),
+            };
+            let sibling_tmp = parent.join(tmp_name);
+            if sibling_tmp.exists() {
+                let _ = fs::remove_file(&sibling_tmp);
+            }
+        }
+    }
+
+    if let Ok(entries) = fs::read_dir(std::env::temp_dir()) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir()
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("mdx-update-"))
+            {
+                let _ = fs::remove_dir_all(path);
+            }
+        }
+    }
+}
+
+fn hex_color(code: &str) -> Color {
+    rune::color::hex(code).expect("valid hex color")
+}
+
+fn indicator_colors(phase: &UpdatePhase, k: &Kit) -> (Color, Color, Color, Color) {
+    match phase {
+        UpdatePhase::ReadyToRestart { .. } => {
+            if k.dark {
+                (
+                    hex_color("#FACC15"),
+                    hex_color("#FDE047"),
+                    hex_color("#EAB308"),
+                    hex_color("#141414"),
+                )
+            } else {
+                (
+                    hex_color("#F5B800"),
+                    hex_color("#E6AA00"),
+                    hex_color("#D49A00"),
+                    hex_color("#18181B"),
+                )
+            }
+        }
+        _ => {
+            let base = k.alpha(k.c.text_base, if k.dark { 0.13 } else { 0.09 });
+            let hover = k.alpha(k.c.text_base, if k.dark { 0.21 } else { 0.15 });
+            let press = k.alpha(k.c.text_base, if k.dark { 0.28 } else { 0.22 });
+            (base, hover, press, k.c.text_base)
+        }
+    }
+}
+
+fn progress_ring_shape(
+    progress: Option<f32>,
+    indeterminate_phase: f32,
+    size: f32,
+    track_color: Color,
+    arc_color: Color,
+) -> Shape {
+    let center = size * 0.5;
+    let radius = center - 2.25;
+    let track_steps = 48usize;
+    let mut track_pts = Vec::with_capacity(track_steps);
+    for i in 0..track_steps {
+        let angle = (i as f32 / track_steps as f32) * std::f32::consts::TAU;
+        track_pts.push([center + radius * angle.cos(), center + radius * angle.sin()]);
+    }
+    let mut shape = Shape::new().stroke_with(track_pts, true, 1.8, LineCap::Round, track_color);
+
+    let (start, sweep) = match progress {
+        Some(p) => (
+            -std::f32::consts::FRAC_PI_2,
+            p.clamp(0.0, 1.0) * std::f32::consts::TAU,
+        ),
+        None => (
+            -std::f32::consts::FRAC_PI_2 + indeterminate_phase,
+            std::f32::consts::FRAC_PI_2 * 1.15,
+        ),
+    };
+
+    if sweep > 0.03 {
+        let steps = ((sweep / std::f32::consts::TAU) * 48.0).ceil().max(4.0) as usize;
+        let mut arc_pts = Vec::with_capacity(steps + 1);
+        for i in 0..=steps {
+            let angle = start + sweep * (i as f32 / steps as f32);
+            arc_pts.push([center + radius * angle.cos(), center + radius * angle.sin()]);
+        }
+        shape = shape.stroke_with(arc_pts, false, 2.0, LineCap::Round, arc_color);
+    }
+    shape
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+    if bytes as f64 >= MIB {
+        format!("{:.1} MB", bytes as f64 / MIB)
+    } else if bytes as f64 >= KIB {
+        format!("{:.0} KB", bytes as f64 / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub fn update_indicator(s: &State, k: &Kit) -> Option<El> {
+    let release = s.updater.phase.release()?;
+    let lang = s.appearance.language;
+    let t = strings(lang);
+    let pct = (s.updater.display_progress * 100.0)
+        .round()
+        .clamp(0.0, 99.0) as u32;
+
+    let tooltip = match &s.updater.phase {
+        UpdatePhase::Idle => return None,
+        UpdatePhase::Available(_) => update_available_tooltip(lang, &release.version),
+        UpdatePhase::Downloading { .. } | UpdatePhase::Installing { .. } => {
+            update_downloading_tooltip(lang, pct)
+        }
+        UpdatePhase::ReadyToRestart { .. } => update_ready_tooltip(lang, &release.version),
+        UpdatePhase::Failed { .. } => t.update_failed_title.to_owned(),
+    };
+
+    let (fill, hover, press, fg) = indicator_colors(&s.updater.phase, k);
+
+    let inner = match &s.updater.phase {
+        UpdatePhase::Idle => return None,
+        UpdatePhase::Available(_) | UpdatePhase::Failed { .. } => row()
+            .key("update-glyph-available")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .center()
+            .transition(
+                Transition::scale(0.76)
+                    .combined(Transition::opacity())
+                    .springs(SpringPair {
+                        enter: Spring::new(0.22, 0.05),
+                        exit: Spring::new(0.14, 0.0),
+                    }),
+            )
+            .child(icon(&UPDATE_ARROW_ICON, 14.0).color(fg).a11y_hidden()),
+        UpdatePhase::Downloading { total, .. } => {
+            let ring_progress = total.map(|_| s.updater.display_progress);
+            let track = k.alpha(fg, if k.dark { 0.24 } else { 0.18 });
+            let shape = progress_ring_shape(
+                ring_progress,
+                s.updater.indeterminate_phase,
+                26.0,
+                track,
+                fg,
+            );
+            let mut ring_el = row()
+                .key("update-glyph-progress")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .center()
+                .shape(shape)
+                .transition(
+                    Transition::scale(0.84)
+                        .combined(Transition::opacity())
+                        .springs(SpringPair {
+                            enter: Spring::new(0.22, 0.04),
+                            exit: Spring::new(0.14, 0.0),
+                        }),
+                );
+            if ring_progress.is_some() {
+                ring_el = ring_el.child(
+                    text(format!("{pct}"))
+                        .font(TextStyle::new(9.5, 650.0).lh(10.0))
+                        .color(fg),
+                );
+            }
+            ring_el
+        }
+        UpdatePhase::Installing { .. } => {
+            let track = k.alpha(fg, if k.dark { 0.24 } else { 0.18 });
+            let shape = progress_ring_shape(
+                Some(s.updater.display_progress.max(0.95)),
+                s.updater.indeterminate_phase,
+                26.0,
+                track,
+                fg,
+            );
+            row()
+                .key("update-glyph-progress")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .center()
+                .shape(shape)
+                .transition(
+                    Transition::scale(0.84)
+                        .combined(Transition::opacity())
+                        .springs(SpringPair {
+                            enter: Spring::new(0.22, 0.04),
+                            exit: Spring::new(0.14, 0.0),
+                        }),
+                )
+                .child(
+                    text("99")
+                        .font(TextStyle::new(9.5, 650.0).lh(10.0))
+                        .color(fg),
+                )
+        }
+        UpdatePhase::ReadyToRestart { .. } => row()
+            .key("update-glyph-ready")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .center()
+            .motion_intent(MotionIntent::OVERSHOOT)
+            .transition(
+                Transition::scale(0.55)
+                    .combined(Transition::opacity())
+                    .springs(SpringPair {
+                        enter: Spring::new(0.32, 0.14),
+                        exit: Spring::new(0.14, 0.0),
+                    }),
+            )
+            .child(icon(&UPDATE_CHECK_ICON, 14.0).color(fg).a11y_hidden()),
+    };
+
+    let button = row()
+        .key("update-indicator")
+        .role("button")
+        .label(tooltip.clone())
+        .help(tooltip)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .no_window_drag()
+        .size(26.0, 26.0)
+        .center()
+        .radius(13.0)
+        .fill(fill)
+        .hover(hover)
+        .press(press)
+        .dissolve()
+        .motion(Spring::new(0.30, 0.0))
+        .press_scale(0.92)
+        .press_motion(Curve::tween(0.10, Easing::EASE_OUT), Spring::new(0.22, 0.0))
+        .transition(
+            Transition::scale(0.72)
+                .combined(Transition::opacity())
+                .springs(SpringPair {
+                    enter: Spring::new(0.28, 0.08),
+                    exit: Spring::new(0.18, 0.0),
+                }),
+        )
+        .on_press_tx(|s: &mut State, tx| s.updater.open_indicator_dialog(tx))
+        .child(inner);
+
+    Some(k.focus_ring(button, 2.0, 2.0))
+}
+
+pub fn update_dialog(s: &State, k: &Kit, overlays: &mut Vec<El>) {
+    let Some(dialog_kind) = s.updater.dialog else {
+        return;
+    };
+    let Some(release) = s.updater.phase.release() else {
+        return;
+    };
+
+    let lang = s.appearance.language;
+    let t = strings(lang);
+    let current = current_app_version();
+
+    match dialog_kind {
+        UpdateDialogKind::ConfirmUpdate => {
+            let mut dialog = Dialog::new("update", t.update_available_title)
+                .open(true)
+                .width(420.0)
+                .fit()
+                .description(format!("v{current} → v{}", release.version))
+                .close_label(t.update_later)
+                .on_close(|s: &mut State| {
+                    s.updater.dialog = None;
+                });
+
+            if !release.notes.is_empty() {
+                dialog = dialog.child(
+                    col()
+                        .key("update-notes")
+                        .w_full()
+                        .max_h(180.0)
+                        .px(16.0)
+                        .pb(12.0)
+                        .child(
+                            col()
+                                .w_full()
+                                .max_h(168.0)
+                                .padding(12.0)
+                                .radius(8.0)
+                                .fill(k.c.layer_02)
+                                .border(0.5, k.c.border_muted)
+                                .scroll(ScrollSpec {
+                                    stick_bottom: false,
+                                })
+                                .child(
+                                    text(release.notes.clone())
+                                        .font(k.ty.ui.lh(19.0))
+                                        .color(k.c.text_muted)
+                                        .wrap()
+                                        .w_full(),
+                                ),
+                        ),
+                );
+            }
+
+            let footer = row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    Button::new(t.update_later)
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Regular)
+                        .on_press_tx(|s: &mut State, tx| s.updater.close_dialog(tx))
+                        .build(k)
+                        .key("update-confirm-later"),
+                )
+                .child(
+                    Button::new(t.update_now)
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Regular)
+                        .on_press_tx(|s: &mut State, tx| s.updater.start_download(tx))
+                        .build(k)
+                        .key("update-confirm-start"),
+                );
+
+            dialog.footer(footer).build(k, overlays);
+        }
+        UpdateDialogKind::Downloading => {
+            let (downloaded, total) = match &s.updater.phase {
+                UpdatePhase::Downloading {
+                    downloaded, total, ..
+                } => (*downloaded, *total),
+                _ => (0, release.asset_size),
+            };
+            let pct = (s.updater.display_progress * 100.0)
+                .round()
+                .clamp(0.0, 100.0) as u32;
+            let track_width = 380.0;
+            let fill_width = (track_width * s.updater.display_progress.clamp(0.0, 1.0)).max(6.0);
+            let size_label = match total {
+                Some(total_bytes) => {
+                    format!(
+                        "{} / {}",
+                        format_bytes(downloaded),
+                        format_bytes(total_bytes)
+                    )
+                }
+                None => format_bytes(downloaded),
+            };
+
+            let progress_body = col()
+                .w_full()
+                .px(16.0)
+                .pb(16.0)
+                .gap(10.0)
+                .child(
+                    row()
+                        .w(track_width)
+                        .h(6.0)
+                        .radius(3.0)
+                        .fill(k.c.layer_03)
+                        .clip_rounded(3.0)
+                        .child(
+                            el().key("update-dialog-progress-bar")
+                                .h_full()
+                                .w(fill_width)
+                                .radius(3.0)
+                                .fill(k.c.text_base),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .child(text(size_label).font(k.ty.ui_compact).color(k.c.text_muted))
+                        .child(
+                            text(format!("{pct}%"))
+                                .font(k.ty.ui_compact)
+                                .color(k.c.text_base),
+                        ),
+                );
+
+            let footer = row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    Button::new(t.update_cancel)
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Regular)
+                        .on_press_tx(|s: &mut State, tx| s.updater.cancel_download(tx))
+                        .build(k)
+                        .key("update-download-cancel"),
+                )
+                .child(
+                    Button::new(t.update_hide)
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Regular)
+                        .on_press_tx(|s: &mut State, tx| s.updater.close_dialog(tx))
+                        .build(k)
+                        .key("update-download-hide"),
+                );
+
+            Dialog::new("update", t.update_downloading_title)
+                .open(true)
+                .width(412.0)
+                .fit()
+                .description(format!("v{}", release.version))
+                .close_label(t.update_hide)
+                .on_close(|s: &mut State| {
+                    s.updater.dialog = None;
+                })
+                .child(progress_body)
+                .footer(footer)
+                .build(k, overlays);
+        }
+        UpdateDialogKind::ConfirmRestart => {
+            let mut dialog = Dialog::new("update", t.update_ready_title)
+                .open(true)
+                .width(412.0)
+                .fit()
+                .description(update_restart_prompt(lang, &release.version))
+                .close_label(t.update_later)
+                .on_close(|s: &mut State| {
+                    s.updater.dialog = None;
+                });
+
+            if s.has_unsaved_documents() {
+                dialog = dialog.child(
+                    col().w_full().px(16.0).pb(14.0).child(
+                        row()
+                            .key("update-unsaved-warning")
+                            .w_full()
+                            .px(12.0)
+                            .py(10.0)
+                            .radius(8.0)
+                            .fill(k.c.warning.bg)
+                            .border(0.5, k.c.warning.border)
+                            .child(
+                                text(t.update_unsaved_warning)
+                                    .font(k.ty.ui_compact.lh(18.0))
+                                    .color(k.c.warning.fg)
+                                    .wrap()
+                                    .w_full(),
+                            ),
+                    ),
+                );
+            }
+
+            let footer = row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    Button::new(t.update_later)
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Regular)
+                        .on_press_tx(|s: &mut State, tx| s.updater.close_dialog(tx))
+                        .build(k)
+                        .key("update-restart-later"),
+                )
+                .child(
+                    Button::new(t.update_restart_now)
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Regular)
+                        .on_press_tx(|s: &mut State, tx| s.updater.confirm_restart(tx))
+                        .build(k)
+                        .key("update-confirm-restart"),
+                );
+
+            dialog.footer(footer).build(k, overlays);
+        }
+        UpdateDialogKind::Error => {
+            let err_msg = match &s.updater.phase {
+                UpdatePhase::Failed { message, .. } => message.clone(),
+                _ => String::new(),
+            };
+            let release_url = release.html_url.clone();
+
+            let body = col().w_full().px(16.0).pb(14.0).child(
+                col()
+                    .w_full()
+                    .padding(12.0)
+                    .radius(8.0)
+                    .fill(k.c.danger.bg)
+                    .border(0.5, k.c.danger.border)
+                    .child(
+                        text(err_msg)
+                            .font(k.ty.ui_compact.lh(18.0))
+                            .color(k.c.danger.fg)
+                            .wrap()
+                            .w_full(),
+                    ),
+            );
+
+            let footer = row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    Button::new(t.update_open_release)
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Regular)
+                        .on_press_tx(move |_: &mut State, tx| {
+                            let _ = tx.open_url(&release_url);
+                        })
+                        .build(k)
+                        .key("update-error-open"),
+                )
+                .child(
+                    Button::new(t.update_later)
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Regular)
+                        .on_press_tx(|s: &mut State, tx| s.updater.close_dialog(tx))
+                        .build(k)
+                        .key("update-error-close"),
+                )
+                .child(
+                    Button::new(t.update_retry)
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Regular)
+                        .on_press_tx(|s: &mut State, tx| s.updater.start_download(tx))
+                        .build(k)
+                        .key("update-error-retry"),
+                );
+
+            Dialog::new("update", t.update_failed_title)
+                .open(true)
+                .width(440.0)
+                .fit()
+                .description(format!("v{}", release.version))
+                .close_label(t.update_later)
+                .on_close(|s: &mut State| {
+                    s.updater.dialog = None;
+                })
+                .child(body)
+                .footer(footer)
+                .build(k, overlays);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_release_json(tag: &str, draft: bool, prerelease: bool) -> String {
+        format!(
+            r#"{{
+  "tag_name": "{tag}",
+  "draft": {draft},
+  "prerelease": {prerelease},
+  "body": "Faster block loading and Mermaid support.",
+  "html_url": "https://github.com/kurerere/mdx/releases/tag/{tag}",
+  "assets": [
+    {{
+      "name": "mdx-{tag}-windows-x86_64.zip",
+      "browser_download_url": "https://example.test/mdx-{tag}-windows-x86_64.zip",
+      "size": 12345678
+    }},
+    {{
+      "name": "mdx-{tag}-macos-aarch64.tar.gz",
+      "browser_download_url": "https://example.test/mdx-{tag}-macos-aarch64.tar.gz",
+      "size": 9876543
+    }},
+    {{
+      "name": "SHA256SUMS.txt",
+      "browser_download_url": "https://example.test/SHA256SUMS.txt",
+      "size": 256
+    }}
+  ]
+}}"#
+        )
+    }
+
+    #[test]
+    fn parse_github_release_matches_newer_platform_asset() {
+        let json = sample_release_json("v0.2.0", false, false);
+        let parsed = parse_github_release(&json, "0.1.0", "windows", "x86_64")
+            .expect("valid json")
+            .expect("newer release should match");
+        assert_eq!(parsed.version, "0.2.0");
+        assert_eq!(parsed.tag, "v0.2.0");
+        assert_eq!(parsed.asset_name, "mdx-v0.2.0-windows-x86_64.zip");
+        assert_eq!(parsed.asset_size, Some(12345678));
+        assert_eq!(
+            parsed.checksum_url.as_deref(),
+            Some("https://example.test/SHA256SUMS.txt")
+        );
+
+        let same = parse_github_release(&json, "0.2.0", "windows", "x86_64").unwrap();
+        assert!(same.is_none());
+
+        let older = parse_github_release(&json, "0.3.0", "windows", "x86_64").unwrap();
+        assert!(older.is_none());
+
+        let draft = parse_github_release(
+            &sample_release_json("v0.2.0", true, false),
+            "0.1.0",
+            "windows",
+            "x86_64",
+        )
+        .unwrap();
+        assert!(draft.is_none());
+
+        let pre = parse_github_release(
+            &sample_release_json("v0.2.0", false, true),
+            "0.1.0",
+            "windows",
+            "x86_64",
+        )
+        .unwrap();
+        assert!(pre.is_none());
+
+        let missing_arch = parse_github_release(&json, "0.1.0", "linux", "x86_64").unwrap();
+        assert!(missing_arch.is_none());
+    }
+
+    #[test]
+    fn parse_sha256sums_handles_standard_and_binary_markers() {
+        let digest = "a".repeat(64);
+        let text = format!(
+            "# comment\n\
+             {digest}  mdx-v0.2.0-windows-x86_64.zip\n\
+             {digest} *mdx-v0.2.0-macos-aarch64.tar.gz\n"
+        );
+        assert_eq!(
+            parse_sha256sums(&text, "mdx-v0.2.0-windows-x86_64.zip").as_deref(),
+            Some(digest.as_str())
+        );
+        assert_eq!(
+            parse_sha256sums(&text, "mdx-v0.2.0-macos-aarch64.tar.gz").as_deref(),
+            Some(digest.as_str())
+        );
+        assert!(parse_sha256sums(&text, "missing.zip").is_none());
+    }
+
+    #[test]
+    fn extract_binary_from_zip_and_tar_gz_and_reject_traversal() {
+        let temp = std::env::temp_dir().join(format!("mdx-extract-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir_all(&temp).unwrap();
+
+        // Test .zip extraction
+        let zip_path = temp.join("test.zip");
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("mdx.exe", opts).unwrap();
+            zip.write_all(b"windows-exe-payload").unwrap();
+            zip.finish().unwrap();
+        }
+        let zip_out = temp.join("out-mdx.exe");
+        extract_binary_from_archive(&zip_path, &zip_out, true).unwrap();
+        assert_eq!(fs::read(&zip_out).unwrap(), b"windows-exe-payload");
+
+        // Test .tar.gz extraction
+        let tar_path = temp.join("test.tar.gz");
+        {
+            let file = File::create(&tar_path).unwrap();
+            let gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut tar = tar::Builder::new(gz);
+            let payload = b"unix-elf-payload";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            tar.append_data(&mut header, "mdx", &payload[..]).unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        let tar_out = temp.join("out-mdx");
+        extract_binary_from_archive(&tar_path, &tar_out, false).unwrap();
+        assert_eq!(fs::read(&tar_out).unwrap(), b"unix-elf-payload");
+
+        // Reject path traversal
+        assert!(!is_safe_single_binary(Path::new("../mdx.exe"), "mdx.exe"));
+        assert!(is_safe_single_binary(Path::new("bin/mdx.exe"), "mdx.exe"));
+
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn swap_binary_files_replaces_target_and_creates_backup() {
+        let temp = std::env::temp_dir().join(format!("mdx-swap-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir_all(&temp).unwrap();
+
+        let target = temp.join("mdx.exe");
+        let staged = temp.join("staged-mdx.exe");
+        fs::write(&target, b"old-version").unwrap();
+        fs::write(&staged, b"new-version").unwrap();
+
+        swap_binary_files(&target, &staged).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new-version");
+        assert_eq!(fs::read(backup_path_for(&target)).unwrap(), b"old-version");
+
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn poll_smoothly_converges_display_progress_and_stops_waking() {
+        let mut updater = UpdaterState::default();
+        let release = ReleaseInfo {
+            version: "0.2.0".to_owned(),
+            tag: "v0.2.0".to_owned(),
+            notes: String::new(),
+            html_url: String::new(),
+            asset_name: "mdx.zip".to_owned(),
+            download_url: String::new(),
+            asset_size: Some(1000),
+            checksum_url: None,
+        };
+        updater.phase = UpdatePhase::Downloading {
+            release,
+            downloaded: 500,
+            total: Some(1000),
+        };
+        updater.target_progress = 0.5;
+        updater.display_progress = 0.0;
+
+        let mut tx = Tx::default();
+        assert!(updater.poll(1.0, &mut tx));
+        assert!(updater.display_progress > 0.0 && updater.display_progress < 0.5);
+
+        let mut t = 1.0;
+        for _ in 0..80 {
+            t += 1.0 / 60.0;
+            let mut step_tx = Tx::default();
+            updater.poll(t, &mut step_tx);
+        }
+        assert!((updater.display_progress - 0.5).abs() < 0.001);
+
+        let mut settled_tx = Tx::default();
+        assert!(!updater.poll(t + 1.0 / 60.0, &mut settled_tx));
+    }
+}
