@@ -73,12 +73,12 @@ static EMPTY_WATERMARK_LOGO: Icon = Icon::svg(
     "mdx-empty-watermark",
     concat!(
         r#"<svg viewBox="0 0 288 84">"#,
-        r#"<path d="M 29 36 L 25 64 M 40 36 L 36 64 M 20 45 H 45 M 19 55 H 44" fill="none" stroke="currentColor" stroke-width="3.6" stroke-opacity="0.58" stroke-linecap="round"/>"#,
-        r#"<path d="M 64 68 V 33 M 64 46 A 14 14 0 0 1 92 46 V 68 M 92 46 A 14 14 0 0 1 120 46 V 68" fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>"#,
-        r#"<circle cx="158" cy="50" r="18" fill="none" stroke="currentColor" stroke-width="8"/>"#,
-        r#"<path d="M 176 16 V 68" fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="round"/>"#,
-        r#"<path d="M 195 34 L 227 66 M 227 34 L 195 66" fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="round"/>"#,
-        r#"<path d="M 256 36 V 63 M 247 54 L 256 64 L 265 54" fill="none" stroke="currentColor" stroke-width="3.6" stroke-opacity="0.58" stroke-linecap="round" stroke-linejoin="round"/>"#,
+        r#"<path d="M 29 36 L 25 64 M 40 36 L 36 64 M 20 45 H 45 M 19 55 H 44" fill="none" stroke="currentColor" stroke-width="5.6" stroke-opacity="0.62" stroke-linecap="round"/>"#,
+        r#"<path d="M 64 68 V 33 M 64 46 A 14 14 0 0 1 92 46 V 68 M 92 46 A 14 14 0 0 1 120 46 V 68" fill="none" stroke="currentColor" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>"#,
+        r#"<circle cx="158" cy="50" r="18" fill="none" stroke="currentColor" stroke-width="12"/>"#,
+        r#"<path d="M 176 16 V 68" fill="none" stroke="currentColor" stroke-width="12" stroke-linecap="round"/>"#,
+        r#"<path d="M 195 34 L 227 66 M 227 34 L 195 66" fill="none" stroke="currentColor" stroke-width="12" stroke-linecap="round"/>"#,
+        r#"<path d="M 256 36 V 63 M 247 54 L 256 64 L 265 54" fill="none" stroke="currentColor" stroke-width="5.6" stroke-opacity="0.62" stroke-linecap="round" stroke-linejoin="round"/>"#,
         r#"</svg>"#,
     ),
 );
@@ -3422,9 +3422,9 @@ fn document_area(
 fn empty_surface_tokens(k: &Kit) -> (Color, Color, Color) {
     let text = k.c.text_base;
     let hairline = k.alpha(text, if k.dark { 0.14 } else { 0.09 });
-    let soft_surface = k.alpha(text, if k.dark { 0.055 } else { 0.028 });
+    let btn_bg = if k.dark { k.c.layer_01 } else { k.c.bg_base };
     let hover_border = k.alpha(text, if k.dark { 0.24 } else { 0.16 });
-    (hairline, soft_surface, hover_border)
+    (hairline, btn_bg, hover_border)
 }
 
 struct EmptyPrimaryTokens {
@@ -3541,18 +3541,29 @@ fn empty_state(s: &State, k: &Kit) -> El {
     let t = strings(s.appearance.language);
     let c = &k.c;
 
-    let body = if s.drag_over {
-        col()
-            .key("drop-indicator")
-            .w(384.0)
-            .h(176.0)
-            .center()
-            .gap(10.0)
-            .radius(12.0)
-            .fill(k.alpha(c.border_focus, if k.dark { 0.12 } else { 0.06 }))
-            .border(1.5, c.border_focus)
-            .child(icon(&glyphs::FILE_TEXT, 22.0).color(c.icon_accent))
-            .child(text(t.drop_to_open).font(k.ty.ui_medium).color(c.text_base))
+    let watermark_color = k.alpha(c.text_base, if k.dark { 0.068 } else { 0.055 });
+    let watermark = row()
+        .key("empty-watermark")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .clip_soft(0.0)
+        .a11y_hidden()
+        .child(icon(&EMPTY_WATERMARK_LOGO, 560.0).color(watermark_color));
+
+    let foreground = if s.drag_over {
+        col().w_full().grow(1.0).min_h(0.0).center().px(24.0).child(
+            col()
+                .key("drop-indicator")
+                .w(320.0)
+                .h(156.0)
+                .center()
+                .gap(10.0)
+                .radius(12.0)
+                .fill(k.alpha(c.border_focus, if k.dark { 0.12 } else { 0.06 }))
+                .border(1.5, c.border_focus)
+                .child(icon(&glyphs::FILE_TEXT, 22.0).color(c.icon_accent))
+                .child(text(t.drop_to_open).font(k.ty.ui_medium).color(c.text_base)),
+        )
     } else {
         let primary = empty_primary_tokens(k);
         let open_shortcut = shortcut_label("O");
@@ -3605,29 +3616,27 @@ fn empty_state(s: &State, k: &Kit) -> El {
             open_blank_document,
         );
 
-        let watermark_color = k.alpha(c.text_base, if k.dark { 0.14 } else { 0.11 });
-        let watermark = row()
-            .key("empty-watermark")
-            .w_full()
-            .h(76.0)
-            .mb(18.0)
-            .center()
-            .clip_soft(0.0)
-            .a11y_hidden()
-            .child(icon(&EMPTY_WATERMARK_LOGO, 264.0).color(watermark_color));
-
-        let mut stack = col()
-            .w(384.0)
-            .gap(10.0)
-            .child(watermark)
+        let action_group = col()
+            .key("empty-actions")
+            .w(260.0)
+            .gap(8.0)
             .child(open_btn)
             .child(new_btn);
+
+        let top_spacer = el().w_full().h(0.0).grow(1.0).min_h(0.0);
+        let mut bottom_slot = col()
+            .w_full()
+            .h(0.0)
+            .grow(1.0)
+            .min_h(0.0)
+            .items_center()
+            .px(24.0);
 
         if !s.recent.is_empty() {
             let mut recent_list = col()
                 .key("recent-files")
-                .w_full()
-                .pt(12.0)
+                .w(320.0)
+                .pt(24.0)
                 .gap(6.0)
                 .child(horizontal_rule(k))
                 .child(
@@ -3684,10 +3693,17 @@ fn empty_state(s: &State, k: &Kit) -> El {
                 }
                 recent_list = recent_list.child(k.focus_ring(item_row, 2.0, 2.0));
             }
-            stack = stack.child(recent_list);
+            bottom_slot = bottom_slot.child(recent_list);
         }
 
-        stack
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .items_center()
+            .child(top_spacer)
+            .child(action_group)
+            .child(bottom_slot)
     };
 
     col()
@@ -3695,11 +3711,10 @@ fn empty_state(s: &State, k: &Kit) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .center()
-        .pb(44.0)
-        .px(24.0)
         .fill(c.page)
-        .child(body)
+        .clip_soft(0.0)
+        .child(watermark)
+        .child(foreground)
 }
 
 fn error_bar(message: &str, k: &Kit) -> El {
@@ -4106,6 +4121,48 @@ mod tests {
         assert!(rt.find("open-button").is_some());
         assert!(rt.find("new-document").is_some());
         assert!(rt.find("open-sample").is_none());
+
+        let elements = rt.elements();
+        let rect_of = |key: &str| {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .rect
+        };
+        let state_rect = rect_of("empty-state");
+        let actions_rect = rect_of("empty-actions");
+        let watermark_rect = rect_of("empty-watermark");
+        let open_rect = rect_of("open-button");
+        let new_rect = rect_of("new-document");
+
+        let cx = |r: [f32; 4]| r[0] + r[2] * 0.5;
+        let cy = |r: [f32; 4]| r[1] + r[3] * 0.5;
+        assert!(
+            (cx(actions_rect) - cx(state_rect)).abs() <= 1.0,
+            "actions center x {} must match empty-state center x {}",
+            cx(actions_rect),
+            cx(state_rect)
+        );
+        assert!(
+            (cy(actions_rect) - cy(state_rect)).abs() <= 1.0,
+            "actions center y {} must match empty-state center y {}",
+            cy(actions_rect),
+            cy(state_rect)
+        );
+        assert!(
+            (cx(watermark_rect) - cx(state_rect)).abs() <= 1.0
+                && (cy(watermark_rect) - cy(state_rect)).abs() <= 1.0,
+            "watermark {:?} must be centered over empty-state {:?}",
+            watermark_rect,
+            state_rect
+        );
+        assert!(
+            (258.0..=262.0).contains(&open_rect[2]) && (258.0..=262.0).contains(&new_rect[2]),
+            "empty buttons must be 260 pt wide: open={}, new={}",
+            open_rect[2],
+            new_rect[2]
+        );
     }
 
     fn click(rt: &mut Runtime<State>, key: &str) {
@@ -4356,12 +4413,12 @@ mod tests {
         assert_eq!(target.label.as_deref(), Some("打开文件"));
         assert!(target.focusable);
         assert!(
-            (370.0..=400.0).contains(&target.rect[2]),
+            (250.0..=270.0).contains(&target.rect[2]),
             "open target width {} stays in the intended range",
             target.rect[2]
         );
         assert!(
-            (40.0..=48.0).contains(&target.rect[3]),
+            (38.0..=44.0).contains(&target.rect[3]),
             "open target height {} stays in the intended range",
             target.rect[3]
         );
