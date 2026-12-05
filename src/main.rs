@@ -13,6 +13,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Duration;
 
 use blocks::FenceKind;
 use code_lang::{CodeLangPickerState, code_lang_picker_overlay, code_lang_trigger};
@@ -36,7 +37,7 @@ use rune::{
     App, AppIcon, AppSpec, ChromeInsets, Color, Cursor, Curve, Cx, Easing, Edge, El,
     FileDialogOptions, FileDialogResult, GrowthSpec, HelpKey, Icon, Key, KeyEvent, MAX_LIST_LEVEL,
     Orientation, Phase, RichStyle, ScrollSpec, Side, Spring, SpringPair, TextEdit, TextStyle,
-    Titlebar, Transition, Tx, col, el, icon, memo, rich, row, set_app_icon_choice, text,
+    Titlebar, Transition, Tx, Vec2, col, el, icon, memo, rich, row, set_app_icon_choice, text,
     text_input,
 };
 use rune_kit::shell::{
@@ -67,6 +68,10 @@ const OUTLINE_DIVIDER_WIDTH: f32 = 1.0;
 const OUTLINE_HANDLE_WIDTH: f32 = 8.0;
 const OUTLINE_DIVIDER_ACTIVE_WIDTH: f32 = 2.0;
 const OUTLINE_DRAWER_SPRING: Spring = Spring::new(0.28, 0.0);
+const OUTLINE_MINIMAP_LEFT: f32 = 12.0;
+const OUTLINE_MINIMAP_TOP: f32 = 62.0;
+const OUTLINE_MINIMAP_CARD_WIDTH: f32 = 248.0;
+const OUTLINE_SCROLL_SPY_OFFSET: f32 = 96.0;
 
 const APP_ICON_LIGHT_PNG: &[u8] = include_bytes!("../assets/icon-light.png");
 const APP_ICON_DARK_PNG: &[u8] = include_bytes!("../assets/icon-dark.png");
@@ -128,6 +133,8 @@ struct Heading {
     #[cfg_attr(not(test), allow(dead_code))]
     offset: usize,
     key: String,
+    block_id: u64,
+    block_index: usize,
 }
 
 #[cfg(test)]
@@ -165,6 +172,9 @@ pub(crate) struct OpenDocument {
     pub(crate) code_lang_picker: Option<CodeLangPickerState>,
     pub(crate) fallback_edit: TextEdit,
     block_rects: HashMap<u64, [f32; 4]>,
+    canvas_y: f32,
+    block_doc_y: HashMap<u64, f32>,
+    active_heading: Option<String>,
     block_drag: Option<BlockDragState>,
     pub(crate) block_menu: Option<usize>,
     structure_rev: u64,
@@ -206,6 +216,9 @@ impl OpenDocument {
             code_lang_picker: None,
             fallback_edit: TextEdit::new(""),
             block_rects: HashMap::new(),
+            canvas_y: TITLEBAR_HEIGHT + 1.0,
+            block_doc_y: HashMap::new(),
+            active_heading: None,
             block_drag: None,
             block_menu: None,
             structure_rev: 1,
@@ -252,12 +265,12 @@ impl OpenDocument {
         let mut code_indices = Vec::with_capacity(len);
         let mut code_counter = 0usize;
 
-        for block in &self.doc_blocks {
+        for (idx, block) in self.doc_blocks.iter().enumerate() {
             match block {
                 EditorBlock::Rich {
+                    id,
                     kind: RichBlockKind::Heading(lvl),
                     edit,
-                    ..
                 } if !edit.text.trim().is_empty() => {
                     let level = *lvl as usize;
                     let digest = fnv1a(&edit.text);
@@ -269,6 +282,8 @@ impl OpenDocument {
                         text: edit.text.clone(),
                         offset: 0,
                         key: key.clone(),
+                        block_id: *id,
+                        block_index: idx,
                     });
                     row_keys.push(key);
                     code_indices.push(None);
@@ -306,6 +321,50 @@ impl OpenDocument {
             let live_ids: HashSet<u64> = self.doc_blocks.iter().map(EditorBlock::id).collect();
             self.block_revs.retain(|id, _| live_ids.contains(id));
             self.block_rects.retain(|id, _| live_ids.contains(id));
+            self.block_doc_y.retain(|id, _| live_ids.contains(id));
+        }
+    }
+
+    fn active_heading_key(&self) -> Option<&str> {
+        if let Some(active) = self.active_heading.as_deref()
+            && self.cached_headings.iter().any(|h| h.key == active)
+        {
+            return Some(active);
+        }
+        self.cached_headings.first().map(|h| h.key.as_str())
+    }
+
+    fn update_active_heading_from_scroll(&mut self) -> bool {
+        if self.cached_headings.is_empty() {
+            let changed = self.active_heading.is_some();
+            self.active_heading = None;
+            return changed;
+        }
+        let reading_doc_y = (TITLEBAR_HEIGHT + OUTLINE_SCROLL_SPY_OFFSET) - self.canvas_y;
+        let mut chosen = &self.cached_headings[0];
+        for h in &self.cached_headings {
+            let y = self
+                .block_doc_y
+                .get(&h.block_id)
+                .copied()
+                .unwrap_or_else(|| {
+                    48.0 + self
+                        .cached_row_heights
+                        .get(..h.block_index)
+                        .map_or(0.0, |slice| slice.iter().sum())
+                });
+            if y <= reading_doc_y {
+                chosen = h;
+            } else {
+                break;
+            }
+        }
+        let next = Some(chosen.key.clone());
+        if self.active_heading != next {
+            self.active_heading = next;
+            true
+        } else {
+            false
         }
     }
 
@@ -620,6 +679,7 @@ impl OpenDocument {
         };
         self.doc_blocks.insert(dest, item);
         self.block_rects.clear();
+        self.block_doc_y.clear();
         self.refresh_block_metadata();
         self.sync_blocks_to_markdown();
         true
@@ -633,6 +693,7 @@ impl OpenDocument {
         self.doc_blocks
             .insert(index + 1, src.clone_with_new_id(new_id));
         self.block_rects.clear();
+        self.block_doc_y.clear();
         self.refresh_block_metadata();
         self.sync_blocks_to_markdown();
         true
@@ -650,6 +711,7 @@ impl OpenDocument {
             self.active_code_block = None;
         }
         self.block_rects.clear();
+        self.block_doc_y.clear();
         self.refresh_block_metadata();
         self.sync_blocks_to_markdown();
         true
@@ -769,6 +831,7 @@ pub(crate) struct State {
     tab_context_menu: Option<TabContextMenuState>,
     outline_width: f32,
     outline_drag: Option<OutlineDragState>,
+    outline_minimap_open: bool,
     recent: Vec<PathBuf>,
     pub(crate) appearance: AppearanceSettings,
     pub(crate) settings: Option<SettingsDialogState>,
@@ -786,6 +849,7 @@ impl Default for State {
             tab_context_menu: None,
             outline_width: OUTLINE_PANEL_WIDTH,
             outline_drag: None,
+            outline_minimap_open: false,
             recent: Vec::new(),
             appearance: AppearanceSettings::default(),
             settings: None,
@@ -826,6 +890,7 @@ impl State {
         self.next_tab_id = 2;
         self.tab_context_menu = None;
         self.outline_drag = None;
+        self.outline_minimap_open = false;
         self.error = None;
     }
 
@@ -833,6 +898,7 @@ impl State {
         self.commit_active_document_block();
         self.tab_context_menu = None;
         self.outline_drag = None;
+        self.outline_minimap_open = false;
         let id = self.alloc_tab_id();
         self.tabs.push(Tab::empty(id));
         self.active = self.tabs.len() - 1;
@@ -842,6 +908,7 @@ impl State {
     fn select_tab_by_id(&mut self, id: &str) {
         self.tab_context_menu = None;
         self.outline_drag = None;
+        self.outline_minimap_open = false;
         if let Some(idx) = self.tabs.iter().position(|t| t.key_id() == id) {
             self.commit_active_document_block();
             self.active = idx;
@@ -852,6 +919,7 @@ impl State {
     fn close_tab_by_id(&mut self, id: &str) {
         self.tab_context_menu = None;
         self.outline_drag = None;
+        self.outline_minimap_open = false;
         let Some(idx) = self.tabs.iter().position(|t| t.key_id() == id) else {
             return;
         };
@@ -946,6 +1014,7 @@ impl State {
     fn cycle_tab(&mut self, delta: isize) {
         self.tab_context_menu = None;
         self.outline_drag = None;
+        self.outline_minimap_open = false;
         let len = self.tabs.len();
         if len <= 1 {
             return;
@@ -958,6 +1027,7 @@ impl State {
     fn open_document_in_tab(&mut self, doc: OpenDocument) {
         self.tab_context_menu = None;
         self.outline_drag = None;
+        self.outline_minimap_open = false;
         if let DocumentOrigin::File(ref path) = doc.origin
             && let Some(idx) = self.tabs.iter().position(|t| {
                 matches!(
@@ -1009,6 +1079,7 @@ fn record_recent(recent: &mut Vec<PathBuf>, path: PathBuf) {
 
 fn load_file(s: &mut State, path: &Path) {
     s.outline_drag = None;
+    s.outline_minimap_open = false;
     match std::fs::read_to_string(path) {
         Ok(contents) => {
             let path_buf = path.to_path_buf();
@@ -1104,6 +1175,8 @@ fn headings(source: &str) -> Vec<Heading> {
                 text,
                 offset,
                 key,
+                block_id: 0,
+                block_index: 0,
             }
         })
         .collect()
@@ -1231,6 +1304,7 @@ fn shortcut_help_keys(key: &'static str) -> [HelpKey; 2] {
 
 fn toggle_document_mode(s: &mut State) {
     s.outline_drag = None;
+    s.outline_minimap_open = false;
     if let Some(document) = s.active_document_mut() {
         document.clear_editor_focus();
         document.mode = match document.mode {
@@ -1596,6 +1670,7 @@ fn outline_toggle(document: &OpenDocument, lang: Language, k: &Kit) -> El {
         .press(c.pressed)
         .on_press_tx(|s: &mut State, tx| {
             s.outline_drag = None;
+            s.outline_minimap_open = false;
             if let Some(document) = s.active_document_mut() {
                 if document.mode == DocumentMode::Source {
                     document.reload_blocks_from_markdown();
@@ -1630,6 +1705,7 @@ fn outline_panel(
             let c = &panel_kit.c;
             let mut list = col().w_full().gap(2.0).padding(8.0).pb(48.0);
             for h in headings {
+                let key_for_state = h.key.clone();
                 let key = h.key.clone();
                 let row_key = format!("outline-row-{}", h.key);
                 let label = jump_to_heading(lang, &h.text);
@@ -1649,7 +1725,12 @@ fn outline_panel(
                         .radius(5.0)
                         .hover(c.hover)
                         .press(c.pressed)
-                        .on_press_tx(move |_: &mut State, tx| tx.scroll_key_to(key.clone(), 24.0))
+                        .on_press_tx(move |s: &mut State, tx| {
+                            if let Some(doc) = s.active_document_mut() {
+                                doc.active_heading = Some(key_for_state.clone());
+                            }
+                            tx.scroll_key_to(key.clone(), 24.0);
+                        })
                         .child(
                             text(h.text.clone())
                                 .font(if h.level == 1 {
@@ -1767,6 +1848,181 @@ fn outline_resize_handle(
             s.outline_width = OUTLINE_PANEL_WIDTH;
         })
         .child(indicator)
+}
+
+fn outline_minimap(
+    headings: &[Heading],
+    active_key: Option<&str>,
+    expanded: bool,
+    body_h: f32,
+    reduced_motion: bool,
+    lang: Language,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    let h1_dash = k.alpha(c.text_base, if k.dark { 0.36 } else { 0.30 });
+    let sub_dash = k.alpha(c.text_base, if k.dark { 0.22 } else { 0.18 });
+    let row_sub_dash = k.alpha(c.text_base, if k.dark { 0.24 } else { 0.20 });
+
+    let child = if expanded {
+        let mut rows = col().w_full().gap(1.0).padding(6.0);
+        for h in headings {
+            let is_active = active_key == Some(h.key.as_str());
+            let key_for_state = h.key.clone();
+            let key_for_scroll = h.key.clone();
+            let row_key = format!("minimap-row-{}", h.key);
+            let label = jump_to_heading(lang, &h.text);
+            let dash_slot = if is_active {
+                let w = if h.level <= 2 { 12.0 } else { 8.0 };
+                row()
+                    .w(14.0)
+                    .center_y()
+                    .child(el().w(w).h(2.0).radius(1.0).fill(k.c.border_focus))
+            } else if h.level == 1 {
+                row()
+                    .w(14.0)
+                    .center_y()
+                    .child(el().w(12.0).h(1.5).radius(0.75).fill(h1_dash))
+            } else if h.level == 2 {
+                row()
+                    .w(14.0)
+                    .center_y()
+                    .child(el().w(10.0).h(1.5).radius(0.75).fill(row_sub_dash))
+            } else {
+                row().w(14.0 + ((h.level - 2).min(3) as f32) * 10.0)
+            };
+
+            rows = rows.child(
+                row()
+                    .key(row_key)
+                    .role("button")
+                    .label(label)
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .h(28.0)
+                    .px(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(6.0)
+                    .hover(c.hover)
+                    .press(c.pressed)
+                    .on_press_tx(move |s: &mut State, tx| {
+                        if let Some(doc) = s.active_document_mut() {
+                            doc.active_heading = Some(key_for_state.clone());
+                        }
+                        tx.scroll_key_to(key_for_scroll.clone(), 24.0);
+                    })
+                    .child(dash_slot)
+                    .child(
+                        text(h.text.clone())
+                            .font(if h.level == 1 || is_active {
+                                k.ty.ui_medium
+                            } else {
+                                k.ty.ui_compact
+                            })
+                            .color(if is_active { c.text_base } else { c.text_muted })
+                            .truncate()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    ),
+            );
+        }
+
+        let card_transition = if reduced_motion {
+            Transition::none()
+        } else {
+            Transition::scale_anchor(0.96, Vec2::new(0.0, 0.0)).springs(SpringPair {
+                enter: Spring::new(0.20, 0.0),
+                exit: Spring::new(0.15, 0.0),
+            })
+        };
+        let border_color = k.alpha(c.text_base, if k.dark { 0.14 } else { 0.09 });
+        let scroll_list = col()
+            .w_full()
+            .max_h((body_h - 130.0).clamp(180.0, 440.0))
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(rows)
+            .scroll_bar(k);
+        let card_inner = col()
+            .w_full()
+            .radius(10.0)
+            .clip_rounded(10.0)
+            .child(scroll_list);
+        k.elevate(
+            col()
+                .key("outline-minimap-card")
+                .w(OUTLINE_MINIMAP_CARD_WIDTH)
+                .radius(10.0)
+                .fill(c.bg_base)
+                .border(1.0, border_color)
+                .transition(card_transition)
+                .child(card_inner),
+            &k.elevation.floating,
+        )
+    } else {
+        let mut dashes = col()
+            .key("outline-minimap")
+            .px(6.0)
+            .py(8.0)
+            .gap(if headings.len() > 24 { 4.0 } else { 6.0 })
+            .max_h((body_h - 140.0).max(160.0))
+            .clip_soft(0.0)
+            .cursor(Cursor::Pointer);
+        let dash_transition = if reduced_motion {
+            Transition::none()
+        } else {
+            Transition::opacity().springs(SpringPair {
+                enter: Spring::new(0.16, 0.0),
+                exit: Spring::new(0.10, 0.0),
+            })
+        };
+        dashes = dashes.transition(dash_transition);
+        for h in headings {
+            let is_active = active_key == Some(h.key.as_str());
+            let (w, height, radius) = match h.level {
+                1 => (16.0, 2.5, 1.25),
+                2 => (11.0, 2.0, 1.0),
+                _ => (7.0, 1.5, 0.75),
+            };
+            let color = if is_active {
+                k.c.border_focus
+            } else if h.level == 1 {
+                h1_dash
+            } else {
+                sub_dash
+            };
+            dashes = dashes.child(
+                el().key(format!("minimap-dash-{}", h.key))
+                    .w(w)
+                    .h(height)
+                    .radius(radius)
+                    .fill(color),
+            );
+        }
+        dashes
+    };
+
+    col()
+        .key("outline-minimap-anchor")
+        .pin(
+            Some(OUTLINE_MINIMAP_LEFT),
+            Some(OUTLINE_MINIMAP_TOP),
+            None,
+            None,
+        )
+        .hover_delays(Duration::from_millis(40), Duration::from_millis(120))
+        .on_hover_change(|s: &mut State, inside, tx| {
+            if s.outline_minimap_open != inside {
+                s.outline_minimap_open = inside;
+            } else {
+                tx.live_only();
+            }
+        })
+        .transition(Transition::none())
+        .child(child)
 }
 
 pub(crate) fn vertical_rule(k: &Kit) -> El {
@@ -3043,10 +3299,14 @@ fn render_block_with_gutter(spec: GutterBlockSpec, content: El, lang: Language, 
         .min_w(0.0)
         .max_w(760.0)
         .on_layout_tx(move |s: &mut State, rect, tx| {
-            if let Some(doc) = s.active_document_mut() {
+            let changed = s.active_document_mut().is_some_and(|doc| {
                 doc.block_rects.insert(block_id, rect);
+                doc.block_doc_y.insert(block_id, rect[1] - doc.canvas_y);
+                doc.update_active_heading_from_scroll()
+            });
+            if !changed {
+                tx.live_only();
             }
-            tx.live_only();
         })
         .child(content);
 
@@ -3437,6 +3697,18 @@ fn preview_content(
                         .pl(24.0)
                         .pr(24.0 + extra_right)
                         .py(48.0)
+                        .on_layout_tx(|s: &mut State, rect, tx| {
+                            let changed = s.active_document_mut().is_some_and(|doc| {
+                                if (doc.canvas_y - rect[1]).abs() <= 0.5 {
+                                    return false;
+                                }
+                                doc.canvas_y = rect[1];
+                                doc.update_active_heading_from_scroll()
+                            });
+                            if !changed {
+                                tx.live_only();
+                            }
+                        })
                         .child(
                             col()
                                 .key("markdown-column")
@@ -3579,6 +3851,16 @@ fn document_area(
             body_w,
             dragging_outline,
             drawer_spring,
+            lang,
+            k,
+        ));
+    } else if document.mode == DocumentMode::Preview && !document.cached_headings.is_empty() {
+        body = body.child(outline_minimap(
+            &document.cached_headings,
+            document.active_heading_key(),
+            s.outline_minimap_open,
+            body_h,
+            cx.is_reduced_motion(),
             lang,
             k,
         ));
@@ -7471,5 +7753,90 @@ mod tests {
             "expected double-click to reset outline width to {OUTLINE_PANEL_WIDTH}, got {}",
             reset_panel[2]
         );
+    }
+
+    #[test]
+    fn outline_minimap_expands_on_hover_jumps_to_heading_and_hides_when_sidebar_opens() {
+        let mut md = String::from("# Top Heading\n\nIntro paragraph.\n\n## Section One\n\n");
+        for i in 0..15 {
+            md.push_str(&format!(
+                "Paragraph one-{i} with enough text for scrolling.\n\n"
+            ));
+        }
+        md.push_str("## Target Section\n\n");
+        for i in 0..20 {
+            md.push_str(&format!("Trailing paragraph two-{i} below target.\n\n"));
+        }
+        md.push_str("### Subsection Detail\n\nFinal detail paragraph.\n");
+
+        let path = temp_markdown("outline-minimap", &md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let headings = open_document(&rt.state).cached_headings.clone();
+        assert_eq!(headings.len(), 4);
+
+        assert!(rt.find("outline-minimap").is_some());
+        assert!(rt.find("outline-minimap-card").is_none());
+        for h in &headings {
+            assert!(
+                rt.find(&format!("minimap-dash-{}", h.key)).is_some(),
+                "missing minimap dash for {}",
+                h.text
+            );
+        }
+        assert_eq!(
+            open_document(&rt.state).active_heading_key(),
+            Some(headings[0].key.as_str())
+        );
+
+        let (mx, my) = rt.find("outline-minimap").expect("outline-minimap center");
+        rt.pointer_move(mx, my);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.find("outline-minimap-card").is_some(),
+            "hovering outline-minimap should expand floating card"
+        );
+        for h in &headings {
+            assert!(
+                rt.find(&format!("minimap-row-{}", h.key)).is_some(),
+                "missing minimap row for {}",
+                h.text
+            );
+        }
+
+        let target_key = headings[2].key.clone();
+        click(&mut rt, &format!("minimap-row-{target_key}"));
+        assert_eq!(
+            open_document(&rt.state).active_heading_key(),
+            Some(target_key.as_str())
+        );
+
+        rt.pointer_move(900.0, 400.0);
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.find("outline-minimap-card").is_none(),
+            "moving pointer away should collapse minimap card"
+        );
+        assert!(rt.find("outline-minimap").is_some());
+
+        click(&mut rt, "outline-toggle");
+        assert!(rt.find("outline-panel").is_some());
+        assert!(
+            rt.find("outline-minimap-anchor").is_none(),
+            "minimap should hide while sidebar drawer is open"
+        );
+
+        click(&mut rt, "outline-toggle");
+        assert!(rt.find("outline-minimap-anchor").is_some());
+        assert!(rt.find("outline-minimap").is_some());
     }
 }
