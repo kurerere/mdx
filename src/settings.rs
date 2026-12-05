@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::sync::{Once, OnceLock};
 
 use rune::text::{InstalledFamily, installed_families};
 use rune::{Cursor, El, Family, Icon, ScrollSpec, TextStyle, Tx, col, icon, rich, row, text};
@@ -11,8 +11,34 @@ use rune_kit::{
 use crate::i18n::{Language, strings};
 use crate::{State, horizontal_rule, kit, vertical_rule};
 
-pub const DEFAULT_BASE_FONT: &str = "Inter";
-pub const DEFAULT_CODE_FONT: &str = "ui-monospace";
+pub const BUNDLED_BASE_LATIN_FONT: &str = "Inter";
+pub const BUNDLED_CJK_FONT: &str = "HarmonyOS Sans SC";
+pub const BUNDLED_CODE_FONT: &str = "Geist Mono";
+
+pub const DEFAULT_BASE_FONT: &str = "Inter, \"HarmonyOS Sans SC\"";
+pub const DEFAULT_CODE_FONT: &str = "\"Geist Mono\", \"HarmonyOS Sans SC\", ui-monospace";
+
+const BUNDLED_FONT_BYTES: &[&[u8]] = &[
+    include_bytes!("../assets/fonts/HarmonyOS_Sans_SC_Regular.ttf"),
+    include_bytes!("../assets/fonts/HarmonyOS_Sans_SC_Medium.ttf"),
+    include_bytes!("../assets/fonts/HarmonyOS_Sans_SC_Bold.ttf"),
+    include_bytes!("../assets/fonts/GeistMono[wght].ttf"),
+];
+
+static BUNDLED_FONTS_REGISTERED: Once = Once::new();
+
+/// Registers the bundled fonts (`HarmonyOS Sans SC` and `Geist Mono`) once per process.
+///
+/// `Inter` stays supplied by `rune`'s built-in font collection so `AppSpec::fonts` can remain
+/// empty and multi-window runtimes keep using `SharedDefaultFonts`.
+pub fn register_bundled_fonts() {
+    BUNDLED_FONTS_REGISTERED.call_once(|| {
+        for bytes in BUNDLED_FONT_BYTES {
+            let families = rune::text::add_font(*bytes);
+            debug_assert!(!families.is_empty(), "bundled font failed to register");
+        }
+    });
+}
 
 pub static SETTINGS_ICON: Icon = Icon {
     name: "mdx-settings-gear",
@@ -105,46 +131,82 @@ pub struct SettingsDialogState {
     pub base_font_picker: ComboboxState,
 }
 
-fn build_code_font_options(families: &[InstalledFamily], lang: Language) -> Vec<ComboboxOption> {
+struct BundledFamilyEntry {
+    name: &'static str,
+    monospace: bool,
+}
+
+const BUNDLED_FAMILY_ENTRIES: &[BundledFamilyEntry] = &[
+    BundledFamilyEntry {
+        name: BUNDLED_BASE_LATIN_FONT,
+        monospace: false,
+    },
+    BundledFamilyEntry {
+        name: BUNDLED_CJK_FONT,
+        monospace: false,
+    },
+    BundledFamilyEntry {
+        name: BUNDLED_CODE_FONT,
+        monospace: true,
+    },
+];
+
+fn build_font_options(
+    families: &[InstalledFamily],
+    lang: Language,
+    mono_first: bool,
+) -> Vec<ComboboxOption> {
     let t = strings(lang);
     let mut options = vec![ComboboxOption::new("", t.font_default)];
+    let mut seen: Vec<String> = Vec::new();
     let mut mono = Vec::new();
-    let mut other = Vec::new();
-    for family in families {
-        let name = family.name().trim();
-        if name.is_empty() {
-            continue;
+    let mut proportional = Vec::new();
+
+    let mut push_family = |name: &str, is_mono: bool| {
+        let name = name.trim();
+        if name.is_empty()
+            || seen
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(name))
+        {
+            return;
         }
-        if family.monospace() {
-            mono.push(ComboboxOption::new(name, name).detail(t.font_monospace));
+        seen.push(name.to_owned());
+        let opt = if mono_first && is_mono {
+            ComboboxOption::new(name, name).detail(t.font_monospace)
         } else {
-            other.push(ComboboxOption::new(name, name));
+            ComboboxOption::new(name, name)
+        };
+        if is_mono {
+            mono.push(opt);
+        } else {
+            proportional.push(opt);
         }
+    };
+
+    for entry in BUNDLED_FAMILY_ENTRIES {
+        push_family(entry.name, entry.monospace);
     }
-    options.extend(mono);
-    options.extend(other);
+    for family in families {
+        push_family(family.name(), family.monospace());
+    }
+
+    if mono_first {
+        options.extend(mono);
+        options.extend(proportional);
+    } else {
+        options.extend(proportional);
+        options.extend(mono);
+    }
     options
 }
 
+fn build_code_font_options(families: &[InstalledFamily], lang: Language) -> Vec<ComboboxOption> {
+    build_font_options(families, lang, true)
+}
+
 fn build_base_font_options(families: &[InstalledFamily], lang: Language) -> Vec<ComboboxOption> {
-    let t = strings(lang);
-    let mut options = vec![ComboboxOption::new("", t.font_default)];
-    let mut proportional = Vec::new();
-    let mut mono = Vec::new();
-    for family in families {
-        let name = family.name().trim();
-        if name.is_empty() {
-            continue;
-        }
-        if family.monospace() {
-            mono.push(ComboboxOption::new(name, name));
-        } else {
-            proportional.push(ComboboxOption::new(name, name));
-        }
-    }
-    options.extend(proportional);
-    options.extend(mono);
-    options
+    build_font_options(families, lang, false)
 }
 
 fn code_font_options(lang: Language) -> &'static [ComboboxOption] {
@@ -625,7 +687,7 @@ mod tests {
         let defaults = AppearanceSettings::default();
         assert_eq!(
             defaults.font_families(),
-            ("Inter".to_owned(), "ui-monospace".to_owned())
+            (DEFAULT_BASE_FONT.to_owned(), DEFAULT_CODE_FONT.to_owned())
         );
 
         let blank = AppearanceSettings {
@@ -636,7 +698,7 @@ mod tests {
         };
         assert_eq!(
             blank.font_families(),
-            ("Inter".to_owned(), "ui-monospace".to_owned())
+            (DEFAULT_BASE_FONT.to_owned(), DEFAULT_CODE_FONT.to_owned())
         );
 
         let custom = AppearanceSettings {
@@ -648,9 +710,63 @@ mod tests {
         assert_eq!(
             custom.font_families(),
             (
-                "\"Microsoft YaHei\", Inter".to_owned(),
-                "\"Cascadia \\\"Mono\\\"\\\\Dev\", ui-monospace".to_owned()
+                format!("\"Microsoft YaHei\", {DEFAULT_BASE_FONT}"),
+                format!("\"Cascadia \\\"Mono\\\"\\\\Dev\", {DEFAULT_CODE_FONT}"),
             )
         );
+    }
+
+    #[test]
+    fn bundled_fonts_register_idempotently_with_expected_families() {
+        register_bundled_fonts();
+        register_bundled_fonts();
+
+        let mut registered = Vec::new();
+        for bytes in BUNDLED_FONT_BYTES {
+            let families = rune::text::add_font(*bytes);
+            assert!(
+                !families.is_empty(),
+                "expected bundled font bytes to register at least one family"
+            );
+            registered.extend(families);
+        }
+        assert!(registered.iter().any(|name| name == BUNDLED_CJK_FONT));
+        assert!(registered.iter().any(|name| name == BUNDLED_CODE_FONT));
+    }
+
+    #[test]
+    fn font_picker_options_include_bundled_fonts_and_deduplicate() {
+        let base_zh = build_base_font_options(&[], Language::Zh);
+        assert_eq!(base_zh[0].id, "");
+        assert_eq!(base_zh[1].id, BUNDLED_BASE_LATIN_FONT);
+        assert_eq!(base_zh[2].id, BUNDLED_CJK_FONT);
+        assert_eq!(base_zh[3].id, BUNDLED_CODE_FONT);
+
+        let code_en = build_code_font_options(&[], Language::En);
+        assert_eq!(code_en[0].id, "");
+        assert_eq!(code_en[1].id, BUNDLED_CODE_FONT);
+        assert_eq!(code_en[1].detail, "Monospace");
+        assert_eq!(code_en[2].id, BUNDLED_BASE_LATIN_FONT);
+        assert_eq!(code_en[3].id, BUNDLED_CJK_FONT);
+
+        let duplicated: Vec<InstalledFamily> = installed_families()
+            .iter()
+            .filter(|f| {
+                f.name().eq_ignore_ascii_case(BUNDLED_CJK_FONT)
+                    || f.name().eq_ignore_ascii_case(BUNDLED_CODE_FONT)
+            })
+            .cloned()
+            .collect();
+        let deduped = build_code_font_options(&duplicated, Language::Zh);
+        let cjk_count = deduped
+            .iter()
+            .filter(|opt| opt.id.eq_ignore_ascii_case(BUNDLED_CJK_FONT))
+            .count();
+        let code_count = deduped
+            .iter()
+            .filter(|opt| opt.id.eq_ignore_ascii_case(BUNDLED_CODE_FONT))
+            .count();
+        assert_eq!(cjk_count, 1);
+        assert_eq!(code_count, 1);
     }
 }

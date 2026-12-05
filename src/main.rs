@@ -33,10 +33,11 @@ use rich_md::{
     merge_rich_edits, new_rich_edit, split_rich_edit,
 };
 use rune::{
-    App, AppIcon, AppSpec, ChromeInsets, Color, Cursor, Cx, El, FileDialogOptions,
-    FileDialogResult, GrowthSpec, HelpKey, Icon, Key, KeyEvent, MAX_LIST_LEVEL, Phase, RichStyle,
-    ScrollSpec, Side, TextEdit, TextStyle, Titlebar, Tx, col, el, icon, memo, rich, row,
-    set_app_icon_choice, text, text_input,
+    App, AppIcon, AppSpec, ChromeInsets, Color, Cursor, Curve, Cx, Easing, Edge, El,
+    FileDialogOptions, FileDialogResult, GrowthSpec, HelpKey, Icon, Key, KeyEvent, MAX_LIST_LEVEL,
+    Orientation, Phase, RichStyle, ScrollSpec, Side, Spring, SpringPair, TextEdit, TextStyle,
+    Titlebar, Transition, Tx, col, el, icon, memo, rich, row, set_app_icon_choice, text,
+    text_input,
 };
 use rune_kit::shell::{
     TabDragState, TabItem, TabItemStatus, TabOrientation, TabOverflow, TabReorder, TabStrip,
@@ -59,7 +60,13 @@ const COLLAPSED_PREVIEW_LINES: usize = 14;
 const MAX_RECENT_FILES: usize = 5;
 const TITLEBAR_HEIGHT: f32 = 38.0;
 const OUTLINE_PANEL_WIDTH: f32 = 236.0;
-const OUTLINE_TOTAL_WIDTH: f32 = OUTLINE_PANEL_WIDTH + 1.0;
+const OUTLINE_MIN_WIDTH: f32 = 160.0;
+const OUTLINE_MAX_WIDTH: f32 = 480.0;
+const OUTLINE_MIN_CONTENT_WIDTH: f32 = 320.0;
+const OUTLINE_DIVIDER_WIDTH: f32 = 1.0;
+const OUTLINE_HANDLE_WIDTH: f32 = 8.0;
+const OUTLINE_DIVIDER_ACTIVE_WIDTH: f32 = 2.0;
+const OUTLINE_DRAWER_SPRING: Spring = Spring::new(0.28, 0.0);
 
 const APP_ICON_LIGHT_PNG: &[u8] = include_bytes!("../assets/icon-light.png");
 const APP_ICON_DARK_PNG: &[u8] = include_bytes!("../assets/icon-dark.png");
@@ -68,26 +75,11 @@ static MARKDOWN_MARK: Icon = Icon {
     name: "mdx-mark",
     view: 64.0,
     body: concat!(
-        r#"<path d="M 11 13 H 20 L 32 25 L 44 13 H 53 V 16 L 32 37 L 11 16 Z" fill="currentColor"/>"#,
-        r#"<path d="M 11 21.5 L 19.5 30 V 50 H 11 Z" fill="currentColor"/>"#,
-        r#"<path d="M 53 21.5 L 44.5 30 V 50 H 53 Z" fill="currentColor"/>"#,
+        r#"<path d="M 19.8 3.0 H 54.4 C 57.5 3.0 58.0 4.9 55.7 7.2 L 18.2 44.7 C 15.8 47.1 12.8 47.1 10.0 45.2 L 5.0 41.8 C 3.4 40.7 3.0 39.0 3.0 36.8 V 22.8 C 3.0 16.0 10.5 6.8 19.8 3.0 Z" fill="currentColor"/>"#,
+        r#"<path d="M 39.1 29.8 V 54.5 C 39.1 58.6 36.2 61.0 32.0 61.0 H 9.5 C 6.6 61.0 6.1 59.2 8.2 57.1 L 36.6 28.7 C 37.9 27.4 39.1 28.0 39.1 29.8 Z" fill="currentColor"/>"#,
+        r#"<path d="M 42.1 25.0 C 42.1 22.2 44.0 19.4 46.8 17.8 C 48.6 16.8 50.8 17.2 52.8 18.6 L 58.8 22.8 C 60.2 23.8 61.0 25.4 61.0 27.6 V 38.5 C 61.0 47.8 52.6 57.0 44.8 60.3 C 43.1 61.0 42.1 60.1 42.1 58.3 Z" fill="currentColor"/>"#,
     ),
 };
-
-static EMPTY_WATERMARK_LOGO: Icon = Icon::svg(
-    "mdx-empty-watermark",
-    concat!(
-        r#"<svg viewBox="0 0 288 84">"#,
-        r#"<path d="M 28 19 H 39.25 L 54.25 34 L 69.25 19 H 80.5 V 22.75 L 54.25 49 L 28 22.75 Z" fill="currentColor"/>"#,
-        r#"<path d="M 28 29.625 L 38.625 40.25 V 65.25 H 28 Z" fill="currentColor"/>"#,
-        r#"<path d="M 80.5 29.625 L 69.875 40.25 V 65.25 H 80.5 Z" fill="currentColor"/>"#,
-        r#"<path d="M 104 60 V 33 M 104 46 A 13 13 0 0 1 130 46 V 60 M 130 46 A 13 13 0 0 1 156 46 V 60" fill="none" stroke="currentColor" stroke-width="10.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
-        r#"<circle cx="189" cy="46.5" r="13.5" fill="none" stroke="currentColor" stroke-width="10.5"/>"#,
-        r#"<path d="M 202.5 24.25 V 60" fill="none" stroke="currentColor" stroke-width="10.5" stroke-linecap="round"/>"#,
-        r#"<path d="M 227 33 L 254 60 M 254 33 L 227 60" fill="none" stroke="currentColor" stroke-width="10.5" stroke-linecap="round"/>"#,
-        r#"</svg>"#,
-    ),
-);
 
 static SOURCE_CODE_ICON: Icon = Icon {
     name: "mdx-source-code",
@@ -750,12 +742,33 @@ struct TabContextMenuState {
     y: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct OutlineDragState {
+    start_width: f32,
+}
+
+fn clamp_outline_width(width: f32, body_w: f32) -> f32 {
+    let max_w = (body_w - OUTLINE_DIVIDER_WIDTH - OUTLINE_MIN_CONTENT_WIDTH)
+        .clamp(OUTLINE_MIN_WIDTH, OUTLINE_MAX_WIDTH);
+    width.round().clamp(OUTLINE_MIN_WIDTH, max_w)
+}
+
+fn outline_surface_bg(k: &Kit) -> Color {
+    if k.dark {
+        rune::oklch(0.215, 0.004, 265.0)
+    } else {
+        rune::oklch(0.985, 0.0, 0.0)
+    }
+}
+
 pub(crate) struct State {
     tabs: Vec<Tab>,
     active: usize,
     next_tab_id: u64,
     tab_drag: TabDragState,
     tab_context_menu: Option<TabContextMenuState>,
+    outline_width: f32,
+    outline_drag: Option<OutlineDragState>,
     recent: Vec<PathBuf>,
     pub(crate) appearance: AppearanceSettings,
     pub(crate) settings: Option<SettingsDialogState>,
@@ -771,6 +784,8 @@ impl Default for State {
             next_tab_id: 2,
             tab_drag: TabDragState::default(),
             tab_context_menu: None,
+            outline_width: OUTLINE_PANEL_WIDTH,
+            outline_drag: None,
             recent: Vec::new(),
             appearance: AppearanceSettings::default(),
             settings: None,
@@ -810,12 +825,14 @@ impl State {
         self.active = 0;
         self.next_tab_id = 2;
         self.tab_context_menu = None;
+        self.outline_drag = None;
         self.error = None;
     }
 
     fn new_empty_tab(&mut self) {
         self.commit_active_document_block();
         self.tab_context_menu = None;
+        self.outline_drag = None;
         let id = self.alloc_tab_id();
         self.tabs.push(Tab::empty(id));
         self.active = self.tabs.len() - 1;
@@ -824,6 +841,7 @@ impl State {
 
     fn select_tab_by_id(&mut self, id: &str) {
         self.tab_context_menu = None;
+        self.outline_drag = None;
         if let Some(idx) = self.tabs.iter().position(|t| t.key_id() == id) {
             self.commit_active_document_block();
             self.active = idx;
@@ -833,6 +851,7 @@ impl State {
 
     fn close_tab_by_id(&mut self, id: &str) {
         self.tab_context_menu = None;
+        self.outline_drag = None;
         let Some(idx) = self.tabs.iter().position(|t| t.key_id() == id) else {
             return;
         };
@@ -926,6 +945,7 @@ impl State {
 
     fn cycle_tab(&mut self, delta: isize) {
         self.tab_context_menu = None;
+        self.outline_drag = None;
         let len = self.tabs.len();
         if len <= 1 {
             return;
@@ -937,6 +957,7 @@ impl State {
 
     fn open_document_in_tab(&mut self, doc: OpenDocument) {
         self.tab_context_menu = None;
+        self.outline_drag = None;
         if let DocumentOrigin::File(ref path) = doc.origin
             && let Some(idx) = self.tabs.iter().position(|t| {
                 matches!(
@@ -987,6 +1008,7 @@ fn record_recent(recent: &mut Vec<PathBuf>, path: PathBuf) {
 }
 
 fn load_file(s: &mut State, path: &Path) {
+    s.outline_drag = None;
     match std::fs::read_to_string(path) {
         Ok(contents) => {
             let path_buf = path.to_path_buf();
@@ -1208,6 +1230,7 @@ fn shortcut_help_keys(key: &'static str) -> [HelpKey; 2] {
 }
 
 fn toggle_document_mode(s: &mut State) {
+    s.outline_drag = None;
     if let Some(document) = s.active_document_mut() {
         document.clear_editor_focus();
         document.mode = match document.mode {
@@ -1572,15 +1595,16 @@ fn outline_toggle(document: &OpenDocument, lang: Language, k: &Kit) -> El {
         .hover(c.hover)
         .press(c.pressed)
         .on_press_tx(|s: &mut State, tx| {
+            s.outline_drag = None;
             if let Some(document) = s.active_document_mut() {
                 if document.mode == DocumentMode::Source {
                     document.reload_blocks_from_markdown();
                     document.mode = DocumentMode::Preview;
                     document.outline_open = true;
+                    tx.instant();
                 } else {
                     document.outline_open = !document.outline_open;
                 }
-                tx.instant();
             }
         })
         .child(text("☰").font(k.ty.ui_medium).color(c.icon_muted));
@@ -1591,6 +1615,7 @@ fn outline_panel(
     headings: &[Heading],
     tab_id: u64,
     structure_rev: u64,
+    width: f32,
     lang: Language,
     k: &Kit,
 ) -> El {
@@ -1647,9 +1672,9 @@ fn outline_panel(
 
     col()
         .key("outline-panel")
-        .w(OUTLINE_PANEL_WIDTH)
+        .w(width)
         .h_full()
-        .fill(c.bg_base)
+        .fill(outline_surface_bg(k))
         .child(
             row()
                 .w_full()
@@ -1671,6 +1696,77 @@ fn outline_panel(
                 .child(list)
                 .scroll_bar(k),
         )
+}
+
+fn outline_resize_handle(
+    outline_w: f32,
+    body_w: f32,
+    dragging: bool,
+    drawer_spring: Spring,
+    lang: Language,
+    k: &Kit,
+) -> El {
+    let overhang = (OUTLINE_HANDLE_WIDTH - OUTLINE_DIVIDER_WIDTH) * 0.5;
+    let inset = (OUTLINE_HANDLE_WIDTH - OUTLINE_DIVIDER_ACTIVE_WIDTH) * 0.5;
+    let mut indicator = el()
+        .key("outline-resize-indicator")
+        .pin(Some(inset), Some(0.0), None, Some(0.0))
+        .w(OUTLINE_DIVIDER_ACTIVE_WIDTH)
+        .fill(k.c.border_focus)
+        .a11y_hidden()
+        .transition(Transition::none());
+    if !dragging {
+        indicator = indicator.group_opacity(0.0, 1.0).group_motion(
+            Curve::tween(0.10, Easing::EASE_OUT),
+            Curve::tween(0.14, Easing::EASE_IN_OUT),
+        );
+    }
+
+    el().key("outline-resize-handle")
+        .role("separator")
+        .orientation(Orientation::Vertical)
+        .label(strings(lang).resize_outline)
+        .cursor(Cursor::ResizeColumn)
+        .pin(Some(outline_w - overhang), Some(0.0), None, Some(0.0))
+        .w(OUTLINE_HANDLE_WIDTH)
+        .fill(Color::TRANSPARENT)
+        .hover_group_pointer()
+        .motion(drawer_spring)
+        .transition(Transition::none())
+        .on_drag(move |s: &mut State, d, tx| match d.phase {
+            Phase::Down => {
+                let start_width = clamp_outline_width(s.outline_width, body_w);
+                s.outline_width = start_width;
+                s.outline_drag = Some(OutlineDragState { start_width });
+            }
+            Phase::Move => {
+                let Some(drag) = s.outline_drag else {
+                    tx.live_only();
+                    return;
+                };
+                let next = clamp_outline_width(drag.start_width + d.dx, body_w);
+                if (next - s.outline_width).abs() > 0.01 {
+                    s.outline_width = next;
+                    tx.instant();
+                } else {
+                    tx.live_only();
+                }
+            }
+            Phase::Up => {
+                let Some(drag) = s.outline_drag.take() else {
+                    return;
+                };
+                if d.cancelled() {
+                    s.outline_width = drag.start_width;
+                    tx.instant();
+                }
+            }
+        })
+        .on_double_press(|s: &mut State| {
+            s.outline_drag = None;
+            s.outline_width = OUTLINE_PANEL_WIDTH;
+        })
+        .child(indicator)
 }
 
 pub(crate) fn vertical_rule(k: &Kit) -> El {
@@ -3312,6 +3408,7 @@ fn preview_content(
     lang: Language,
     k: &Kit,
     pane_w: f32,
+    drawer_spring: Spring,
 ) -> El {
     let extra_right = (pane_w - 870.0).clamp(0.0, 62.0);
     let prose_w = (pane_w - 48.0 - extra_right - 62.0)
@@ -3319,7 +3416,7 @@ fn preview_content(
         .floor();
     col()
         .key("content-pane")
-        .instant_changes()
+        .motion(drawer_spring)
         .grow(1.0)
         .min_w(0.0)
         .h_full()
@@ -3340,16 +3437,31 @@ fn preview_content(
                         .pl(24.0)
                         .pr(24.0 + extra_right)
                         .py(48.0)
-                        .child(markdown_document(document, tab_id, lang, k, prose_w)),
+                        .child(
+                            col()
+                                .key("markdown-column")
+                                .w_full()
+                                .max_w(822.0)
+                                .self_center()
+                                .motion(drawer_spring)
+                                .child(markdown_document(document, tab_id, lang, k, prose_w)),
+                        ),
                 )
                 .scroll_bar(k),
         )
 }
 
-fn source_content(document: &OpenDocument, lang: Language, k: &Kit, height: f32) -> El {
+fn source_content(
+    document: &OpenDocument,
+    lang: Language,
+    k: &Kit,
+    height: f32,
+    drawer_spring: Spring,
+) -> El {
     let t = strings(lang);
     col()
         .key("content-pane")
+        .motion(drawer_spring)
         .grow(1.0)
         .min_w(0.0)
         .h_full()
@@ -3389,6 +3501,7 @@ fn source_content(document: &OpenDocument, lang: Language, k: &Kit, height: f32)
 }
 
 fn document_area(
+    s: &State,
     document: &OpenDocument,
     tab_id: u64,
     lang: Language,
@@ -3396,33 +3509,95 @@ fn document_area(
     cx: &Cx<State>,
 ) -> El {
     let [body_w, body_h] = cx.layout_size("document-body").unwrap_or([1120.0, 682.0]);
-    let pane_w = (body_w
-        - if document.outline_open {
-            OUTLINE_TOTAL_WIDTH
-        } else {
-            0.0
-        })
-    .max(320.0);
+    let outline_w = clamp_outline_width(s.outline_width, body_w);
+    let dragging_outline = s.outline_drag.is_some();
+    let drawer_spring = if dragging_outline || cx.is_reduced_motion() {
+        Spring::NONE
+    } else {
+        OUTLINE_DRAWER_SPRING
+    };
+    let slot_w = if document.outline_open {
+        outline_w + OUTLINE_DIVIDER_WIDTH
+    } else {
+        0.0
+    };
+    let pane_w = (body_w - slot_w).max(OUTLINE_MIN_CONTENT_WIDTH);
     let height = (body_h - 66.0).max(160.0);
 
-    let mut body = row().key("document-body").w_full().grow(1.0).min_h(0.0);
+    let mut outline_slot = el()
+        .key("outline-slot")
+        .w(slot_w)
+        .h_full()
+        .clip_soft(0.0)
+        .motion(drawer_spring);
     if document.outline_open {
-        body = body
-            .child(outline_panel(
-                &document.cached_headings,
-                tab_id,
-                document.structure_rev,
-                lang,
-                k,
-            ))
-            .child(vertical_rule(k).key("outline-divider"));
+        let drawer_transition = if dragging_outline || cx.is_reduced_motion() {
+            Transition::none()
+        } else {
+            Transition::move_edge(Edge::Leading)
+                .fade_last(0.15)
+                .springs(SpringPair {
+                    enter: drawer_spring,
+                    exit: drawer_spring,
+                })
+        };
+        outline_slot = outline_slot.child(
+            row()
+                .key("outline-drawer")
+                .pin(Some(0.0), Some(0.0), None, Some(0.0))
+                .w(outline_w + OUTLINE_DIVIDER_WIDTH)
+                .h_full()
+                .motion(drawer_spring)
+                .transition(drawer_transition)
+                .child(outline_panel(
+                    &document.cached_headings,
+                    tab_id,
+                    document.structure_rev,
+                    outline_w,
+                    lang,
+                    k,
+                ))
+                .child(vertical_rule(k).key("outline-divider")),
+        );
     }
-    body.child(match document.mode {
-        DocumentMode::Preview => preview_content(document, tab_id, lang, k, pane_w),
-        DocumentMode::Source => source_content(document, lang, k, height),
-    })
-    .child(outline_toggle(document, lang, k))
-    .child(mode_toggle(document, lang, k))
+
+    let mut body = row()
+        .key("document-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(outline_slot)
+        .child(match document.mode {
+            DocumentMode::Preview => {
+                preview_content(document, tab_id, lang, k, pane_w, drawer_spring)
+            }
+            DocumentMode::Source => source_content(document, lang, k, height, drawer_spring),
+        });
+    if document.outline_open {
+        body = body.child(outline_resize_handle(
+            outline_w,
+            body_w,
+            dragging_outline,
+            drawer_spring,
+            lang,
+            k,
+        ));
+    }
+    body = body
+        .child(outline_toggle(document, lang, k))
+        .child(mode_toggle(document, lang, k));
+    if dragging_outline {
+        body = body.child(
+            el().key("outline-drag-shield")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .hit()
+                .cursor(Cursor::ResizeColumn)
+                .fill(Color::TRANSPARENT)
+                .a11y_hidden()
+                .transition(Transition::none()),
+        );
+    }
+    body
 }
 
 fn empty_surface_tokens(k: &Kit) -> (Color, Color, Color) {
@@ -3547,15 +3722,6 @@ fn empty_state(s: &State, k: &Kit) -> El {
     let t = strings(s.appearance.language);
     let c = &k.c;
 
-    let watermark_color = k.alpha(c.text_base, if k.dark { 0.068 } else { 0.055 });
-    let watermark = row()
-        .key("empty-watermark")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .center()
-        .clip_soft(0.0)
-        .a11y_hidden()
-        .child(icon(&EMPTY_WATERMARK_LOGO, 560.0).color(watermark_color));
-
     let foreground = if s.drag_over {
         col().w_full().grow(1.0).min_h(0.0).center().px(24.0).child(
             col()
@@ -3629,11 +3795,26 @@ fn empty_state(s: &State, k: &Kit) -> El {
             .child(open_btn)
             .child(new_btn);
 
+        let hero_logo = row()
+            .key("empty-logo")
+            .w(96.0)
+            .h(96.0)
+            .center()
+            .a11y_hidden()
+            .child(icon(&MARKDOWN_MARK, 96.0).color(c.text_base));
+
+        let hero_group = col()
+            .key("empty-hero")
+            .items_center()
+            .gap(28.0)
+            .child(hero_logo)
+            .child(action_group);
+
         let top_spacer = el().w_full().h(0.0).grow(1.0).min_h(0.0);
         let mut bottom_slot = col()
             .w_full()
             .h(0.0)
-            .grow(1.0)
+            .grow(1.18)
             .min_h(0.0)
             .items_center()
             .px(24.0);
@@ -3708,7 +3889,7 @@ fn empty_state(s: &State, k: &Kit) -> El {
             .min_h(0.0)
             .items_center()
             .child(top_spacer)
-            .child(action_group)
+            .child(hero_group)
             .child(bottom_slot)
     };
 
@@ -3719,7 +3900,6 @@ fn empty_state(s: &State, k: &Kit) -> El {
         .min_h(0.0)
         .fill(c.page)
         .clip_soft(0.0)
-        .child(watermark)
         .child(foreground)
 }
 
@@ -3771,7 +3951,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(error_bar(error, &k)).child(horizontal_rule(&k));
     }
     let content = if let Some(document) = s.active_document() {
-        document_area(document, s.active_tab().id, s.appearance.language, &k, cx)
+        document_area(
+            s,
+            document,
+            s.active_tab().id,
+            s.appearance.language,
+            &k,
+            cx,
+        )
     } else {
         empty_state(s, &k)
     };
@@ -3848,6 +4035,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 }
 
 fn main() {
+    settings::register_bundled_fonts();
     let _ = set_app_icon_choice(AppIcon::Pair {
         light: APP_ICON_LIGHT_PNG.to_vec(),
         dark: APP_ICON_DARK_PNG.to_vec(),
@@ -4045,6 +4233,7 @@ fn main() {
                 s.active = 0;
             }),
         ],
+        families: (settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT),
         ..AppSpec::new("mdx", (1120.0, 720.0), State::default, view)
     })
     .titlebar(Titlebar::new(TITLEBAR_HEIGHT))
@@ -4104,6 +4293,7 @@ mod tests {
     use rune::{Env, Key, KeyEvent, Mods, Runtime, TitlebarAction};
 
     fn runtime() -> Runtime<State> {
+        settings::register_bundled_fonts();
         let env = Env {
             system_dark: false,
             scale: 2.0,
@@ -4114,6 +4304,7 @@ mod tests {
             PathBuf::from("README.md"),
         ));
         let mut rt = Runtime::new(state, view, (1120.0, 720.0), env);
+        rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
         rt.frame(0.0);
         rt
     }
@@ -4134,6 +4325,12 @@ mod tests {
         assert!(rt.find("open-sample").is_none());
 
         let elements = rt.elements();
+        assert!(
+            !elements
+                .iter()
+                .any(|e| e.key.as_deref() == Some("empty-watermark")),
+            "empty-watermark must be removed"
+        );
         let rect_of = |key: &str| {
             elements
                 .iter()
@@ -4142,13 +4339,24 @@ mod tests {
                 .rect
         };
         let state_rect = rect_of("empty-state");
+        let _hero_rect = rect_of("empty-hero");
+        let logo_rect = rect_of("empty-logo");
         let actions_rect = rect_of("empty-actions");
-        let watermark_rect = rect_of("empty-watermark");
         let open_rect = rect_of("open-button");
         let new_rect = rect_of("new-document");
 
         let cx = |r: [f32; 4]| r[0] + r[2] * 0.5;
-        let cy = |r: [f32; 4]| r[1] + r[3] * 0.5;
+        assert!(
+            (95.0..=97.0).contains(&logo_rect[2]) && (95.0..=97.0).contains(&logo_rect[3]),
+            "empty-logo must be 96x96 pt, got {:?}",
+            logo_rect
+        );
+        assert!(
+            (cx(logo_rect) - cx(state_rect)).abs() <= 1.0,
+            "logo center x {} must match empty-state center x {}",
+            cx(logo_rect),
+            cx(state_rect)
+        );
         assert!(
             (cx(actions_rect) - cx(state_rect)).abs() <= 1.0,
             "actions center x {} must match empty-state center x {}",
@@ -4156,17 +4364,10 @@ mod tests {
             cx(state_rect)
         );
         assert!(
-            (cy(actions_rect) - cy(state_rect)).abs() <= 1.0,
-            "actions center y {} must match empty-state center y {}",
-            cy(actions_rect),
-            cy(state_rect)
-        );
-        assert!(
-            (cx(watermark_rect) - cx(state_rect)).abs() <= 1.0
-                && (cy(watermark_rect) - cy(state_rect)).abs() <= 1.0,
-            "watermark {:?} must be centered over empty-state {:?}",
-            watermark_rect,
-            state_rect
+            logo_rect[1] + logo_rect[3] + 20.0 <= actions_rect[1],
+            "logo {:?} must sit cleanly above actions {:?}",
+            logo_rect,
+            actions_rect
         );
         assert!(
             (258.0..=262.0).contains(&open_rect[2]) && (258.0..=262.0).contains(&new_rect[2]),
@@ -4964,6 +5165,19 @@ mod tests {
             assert!(rt.text.families().1.contains(&font_name));
         }
 
+        click(&mut rt, "code-font-picker-trigger");
+        let bundled_code_key = format!("code-font-picker-option-{}", settings::BUNDLED_CODE_FONT);
+        assert!(
+            rt.find(&bundled_code_key).is_some(),
+            "expected bundled code font option {bundled_code_key} to be mounted"
+        );
+        click(&mut rt, &bundled_code_key);
+        assert_eq!(
+            rt.state.appearance.code_font.as_deref(),
+            Some(settings::BUNDLED_CODE_FONT)
+        );
+        assert!(rt.text.families().1.contains(settings::BUNDLED_CODE_FONT));
+
         let first_base_font = rune::text::installed_families()
             .iter()
             .find(|f| !f.monospace() && !f.name().trim().is_empty())
@@ -4998,6 +5212,19 @@ mod tests {
         );
         assert!(rt.find("settings-panel").is_some());
 
+        click(&mut rt, "base-font-picker-trigger");
+        let bundled_base_key = format!("base-font-picker-option-{}", settings::BUNDLED_CJK_FONT);
+        assert!(
+            rt.find(&bundled_base_key).is_some(),
+            "expected bundled base font option {bundled_base_key} to be mounted"
+        );
+        click(&mut rt, &bundled_base_key);
+        assert_eq!(
+            rt.state.appearance.base_font.as_deref(),
+            Some(settings::BUNDLED_CJK_FONT)
+        );
+        assert!(rt.text.families().0.contains(settings::BUNDLED_CJK_FONT));
+
         if let Some(font_name) = first_base_font {
             click(&mut rt, "base-font-picker-trigger");
             let opt_key = format!("base-font-picker-option-{font_name}");
@@ -5011,11 +5238,11 @@ mod tests {
                 Some(font_name.as_str())
             );
             assert!(rt.text.families().0.contains(&font_name));
-
-            click(&mut rt, "base-font-picker-trigger");
-            click(&mut rt, "base-font-picker-option-");
-            assert_eq!(rt.state.appearance.base_font, None);
         }
+
+        click(&mut rt, "base-font-picker-trigger");
+        click(&mut rt, "base-font-picker-option-");
+        assert_eq!(rt.state.appearance.base_font, None);
 
         click(&mut rt, "code-font-picker-trigger");
         click(&mut rt, "code-font-picker-option-");
@@ -5029,6 +5256,55 @@ mod tests {
             tx.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
         });
         rt.frame(0.0);
+    }
+
+    #[test]
+    fn bundled_default_font_stack_shapes_and_measures_latin_cjk_and_code() {
+        settings::register_bundled_fonts();
+        let mut text = rune::text::TextSystem::new(
+            &[],
+            (settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT),
+        );
+
+        assert_eq!(
+            text.resolved_family(rune::Family::Sans).as_deref(),
+            Some(settings::BUNDLED_BASE_LATIN_FONT)
+        );
+        assert_eq!(
+            text.resolved_family(rune::Family::Mono).as_deref(),
+            Some(settings::BUNDLED_CODE_FONT)
+        );
+
+        let sans_style = TextStyle::new(14.0, 400.0);
+        let mono_style = TextStyle::new(12.5, 400.0).family(rune::Family::Mono);
+
+        let latin_layout = text.layout_live("Hello macOS", sans_style, 2.0);
+        let cjk_layout = text.layout_live("你好鸿蒙字体", sans_style, 2.0);
+        let code_layout = text.layout_live("let x = 42;", mono_style, 2.0);
+
+        assert_eq!(
+            rune::text::resolved_family_of(&rune::text::TextLayout::Single(latin_layout))
+                .as_deref(),
+            Some(settings::BUNDLED_BASE_LATIN_FONT)
+        );
+        assert_eq!(
+            rune::text::resolved_family_of(&rune::text::TextLayout::Single(cjk_layout)).as_deref(),
+            Some(settings::BUNDLED_CJK_FONT)
+        );
+        assert_eq!(
+            rune::text::resolved_family_of(&rune::text::TextLayout::Single(code_layout)).as_deref(),
+            Some(settings::BUNDLED_CODE_FONT)
+        );
+
+        let (latin_w, latin_h, cjk_w, cjk_h, code_w, code_h) = rune::text::lend(&mut text, || {
+            let (lw, lh) = rune::text::measure("Hello macOS", &[], sans_style, None);
+            let (cw, ch) = rune::text::measure("你好鸿蒙字体", &[], sans_style, None);
+            let (mw, mh) = rune::text::measure("let x = 42;", &[], mono_style, None);
+            (lw, lh, cw, ch, mw, mh)
+        });
+        assert!(latin_w > 0.0 && latin_h > 0.0);
+        assert!(cjk_w > 0.0 && cjk_h > 0.0);
+        assert!(code_w > 0.0 && code_h > 0.0);
     }
 
     #[test]
@@ -6970,9 +7246,230 @@ mod tests {
         assert!(APP_ICON_LIGHT_PNG.starts_with(PNG_MAGIC));
         assert!(APP_ICON_DARK_PNG.starts_with(PNG_MAGIC));
         assert_eq!(MARKDOWN_MARK.view_box(), Some([0.0, 0.0, 64.0, 64.0]));
-        assert_eq!(
-            EMPTY_WATERMARK_LOGO.view_box(),
-            Some([0.0, 0.0, 288.0, 84.0])
+    }
+
+    #[test]
+    fn outline_sidebar_drawer_animates_smoothly_on_open_and_close() {
+        let mut rt = runtime();
+        let (tx, ty) = rt.find("outline-toggle").expect("outline-toggle mounted");
+
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let target_w = OUTLINE_PANEL_WIDTH + OUTLINE_DIVIDER_WIDTH;
+        let (slot_mid, _) = rt
+            .presented("outline-slot")
+            .expect("outline-slot presented mid-open");
+        let (pane_mid, _) = rt
+            .presented("content-pane")
+            .expect("content-pane presented mid-open");
+        assert!(
+            slot_mid[2] > 1.0 && slot_mid[2] < target_w - 1.0,
+            "expected outline-slot mid-open width between 1 and {target_w}, got {}",
+            slot_mid[2]
+        );
+        assert!(
+            (pane_mid[0] - slot_mid[2]).abs() < 1.0,
+            "content-pane x {} must track outline-slot width {} without gaps",
+            pane_mid[0],
+            slot_mid[2]
+        );
+
+        for _ in 0..40 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (slot_open, _) = rt
+            .presented("outline-slot")
+            .expect("outline-slot settled open");
+        let (panel_open, _) = rt
+            .presented("outline-panel")
+            .expect("outline-panel settled open");
+        assert!(
+            (slot_open[2] - target_w).abs() < 0.5,
+            "expected settled outline-slot width {target_w}, got {}",
+            slot_open[2]
+        );
+        assert!(
+            (panel_open[2] - OUTLINE_PANEL_WIDTH).abs() < 0.5,
+            "expected settled outline-panel width {OUTLINE_PANEL_WIDTH}, got {}",
+            panel_open[2]
+        );
+
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.find("outline-panel").is_none(),
+            "outline-panel should exit immediately after close toggle"
+        );
+
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (slot_close_mid, _) = rt
+            .presented("outline-slot")
+            .expect("outline-slot presented mid-close");
+        assert!(
+            slot_close_mid[2] > 1.0 && slot_close_mid[2] < target_w - 1.0,
+            "expected outline-slot mid-close width between 1 and {target_w}, got {}",
+            slot_close_mid[2]
+        );
+
+        for _ in 0..40 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (slot_closed, _) = rt
+            .presented("outline-slot")
+            .expect("outline-slot settled closed");
+        assert!(
+            slot_closed[2] < 0.5,
+            "expected settled outline-slot width 0, got {}",
+            slot_closed[2]
+        );
+    }
+
+    #[test]
+    fn outline_divider_hover_highlights_blue_and_drag_resizes_sidebar() {
+        let mut rt = runtime();
+        click(&mut rt, "outline-toggle");
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let (hx, hy) = rt
+            .find("outline-resize-handle")
+            .expect("outline-resize-handle mounted");
+        rt.pointer_move(hx, hy);
+        for _ in 0..12 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.cursor(), Cursor::ResizeColumn);
+        let (_, hovered_opacity) = rt
+            .presented("outline-resize-indicator")
+            .expect("outline-resize-indicator presented on hover");
+        assert!(
+            hovered_opacity > 0.9,
+            "expected hovered indicator opacity > 0.9, got {hovered_opacity}"
+        );
+
+        rt.pointer_move(hx + 120.0, hy);
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (_, idle_opacity) = rt
+            .presented("outline-resize-indicator")
+            .expect("outline-resize-indicator presented after unhover");
+        assert!(
+            idle_opacity < 0.1,
+            "expected unhovered indicator opacity < 0.1, got {idle_opacity}"
+        );
+
+        let (hx, hy) = rt
+            .find("outline-resize-handle")
+            .expect("outline-resize-handle mounted");
+        rt.pointer_move(hx, hy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_down(hx, hy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(hx + 80.0, hy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(hx + 80.0, hy);
+        rt.frame(1.0 / 60.0);
+
+        let (panel_rect, _) = rt
+            .presented("outline-panel")
+            .expect("outline-panel resized");
+        let (pane_rect, _) = rt.presented("content-pane").expect("content-pane shifted");
+        assert!(
+            (panel_rect[2] - 316.0).abs() < 0.5,
+            "expected resized outline width 316.0, got {}",
+            panel_rect[2]
+        );
+        assert!(
+            (pane_rect[0] - 317.0).abs() < 0.5,
+            "expected content-pane x 317.0, got {}",
+            pane_rect[0]
+        );
+
+        let (hx, hy) = rt.find("outline-resize-handle").unwrap();
+        rt.pointer_move(hx, hy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_down(hx, hy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(hx - 300.0, hy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(hx - 300.0, hy);
+        rt.frame(1.0 / 60.0);
+        let (min_panel, _) = rt.presented("outline-panel").unwrap();
+        assert!(
+            (min_panel[2] - OUTLINE_MIN_WIDTH).abs() < 0.5,
+            "expected clamped min outline width {OUTLINE_MIN_WIDTH}, got {}",
+            min_panel[2]
+        );
+
+        let (hx, hy) = rt.find("outline-resize-handle").unwrap();
+        rt.pointer_move(hx, hy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_down(hx, hy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(hx + 500.0, hy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(hx + 500.0, hy);
+        rt.frame(1.0 / 60.0);
+        let (max_panel, _) = rt.presented("outline-panel").unwrap();
+        let (max_pane, _) = rt.presented("content-pane").unwrap();
+        assert!(
+            (max_panel[2] - OUTLINE_MAX_WIDTH).abs() < 0.5,
+            "expected clamped max outline width {OUTLINE_MAX_WIDTH}, got {}",
+            max_panel[2]
+        );
+        assert!(
+            max_pane[2] >= OUTLINE_MIN_CONTENT_WIDTH - 0.5,
+            "expected content-pane width >= {OUTLINE_MIN_CONTENT_WIDTH}, got {}",
+            max_pane[2]
+        );
+
+        let before_escape_w = max_panel[2];
+        let (hx, hy) = rt.find("outline-resize-handle").unwrap();
+        rt.pointer_move(hx, hy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_down(hx, hy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(hx - 100.0, hy);
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(hx - 100.0, hy);
+        rt.frame(1.0 / 60.0);
+        let (after_escape, _) = rt.presented("outline-panel").unwrap();
+        assert!(
+            (after_escape[2] - before_escape_w).abs() < 0.5,
+            "expected Escape to cancel drag and restore {before_escape_w}, got {}",
+            after_escape[2]
+        );
+
+        let (hx, hy) = rt.find("outline-resize-handle").unwrap();
+        rt.pointer_move(hx, hy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        for _ in 0..45 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (reset_panel, _) = rt.presented("outline-panel").unwrap();
+        assert!(
+            (reset_panel[2] - OUTLINE_PANEL_WIDTH).abs() < 0.5,
+            "expected double-click to reset outline width to {OUTLINE_PANEL_WIDTH}, got {}",
+            reset_panel[2]
         );
     }
 }
