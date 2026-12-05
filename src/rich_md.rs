@@ -1263,7 +1263,7 @@ pub(crate) fn apply_inline_input_rule(edit: &mut TextEdit) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SAMPLE;
+    use crate::TEST_SAMPLE;
 
     #[test]
     fn inline_markdown_round_trips_bold_italic_code_strike_and_links() {
@@ -1305,7 +1305,7 @@ mod tests {
     #[test]
     fn sample_document_round_trips_through_rich_blocks_cleanly() {
         let mut next_id = 1u64;
-        let (blocks, ref_defs) = markdown_to_blocks(SAMPLE, &mut next_id);
+        let (blocks, ref_defs) = markdown_to_blocks(TEST_SAMPLE, &mut next_id);
         assert!(
             blocks
                 .iter()

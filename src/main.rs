@@ -52,51 +52,6 @@ use slash::{
 };
 use table::{TableEditState, render_table_block, subtle_scrollbar_style, table_toolbar_overlay};
 
-const SAMPLE: &str = r#"# Rune Markdown Preview
-
-一个贴近 Claude Desktop 阅读体验的 Markdown 预览器。拖入 `.md` 文件，或从源码模式继续编辑。
-
-## 环境变量
-
-| 环境变量 | 默认值 | 适用范围 | 说明 |
-|:--|:--|:--|:--|
-| `APP_DATA_DIR` | `/var/lib/app` | Core | 数据根目录 |
-| `APP_GRPC_LISTEN` | `0.0.0:1113` | Core | gRPC 监听地址 |
-| `APP_STREAM_LISTEN` | `0.0.0:1114` | Core | 流式 Exec 监听地址 |
-| `APP_LOG_MAX_SIZE` | `5m` | Core | 单个日志文件轮转大小 |
-| `APP_RPC_PORT` | `1112` | RPC | RPC 监听端口 |
-
-## 格式
-
-段落支持 **强调**、*斜体*、`inline code` 和 [链接](https://github.com/anomalyco/rune)。
-
-- 左侧大纲定位章节
-- 代码块带语言标签、复制和折叠
-- 表格、任务列表和引用直接渲染
-
-## 代码
-
-```rust
-fn main() {
-    let document = markdown::load("README.md");
-    for block in document.blocks() {
-        render(block);
-    }
-}
-
-fn render(block: Block) {
-    match block.kind() {
-        BlockKind::Heading => render_heading(block),
-        BlockKind::Table => render_table(block),
-        BlockKind::Code => render_code(block),
-        _ => render_text(block),
-    }
-}
-```
-
-> 拖放 Markdown 文件到窗口任意位置即可打开。
-"#;
-
 const COLLAPSED_CODE_HEIGHT: f32 = 176.0;
 const COLLAPSE_LINE_COUNT: usize = 12;
 const COLLAPSED_PREVIEW_LINES: usize = 14;
@@ -164,7 +119,6 @@ enum DocumentMode {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum DocumentOrigin {
-    Sample,
     Untitled,
     File(PathBuf),
 }
@@ -229,7 +183,7 @@ impl OpenDocument {
     fn new(edit: TextEdit, origin: DocumentOrigin) -> Self {
         let mode = match origin {
             DocumentOrigin::Untitled => DocumentMode::Source,
-            DocumentOrigin::Sample | DocumentOrigin::File(_) => DocumentMode::Preview,
+            DocumentOrigin::File(_) => DocumentMode::Preview,
         };
         let saved_text = edit.text.clone();
         let mut next_block_id = 1u64;
@@ -703,10 +657,6 @@ impl OpenDocument {
         true
     }
 
-    fn sample() -> Self {
-        Self::new(TextEdit::new(SAMPLE), DocumentOrigin::Sample)
-    }
-
     fn blank() -> Self {
         let mut edit = TextEdit::new("");
         edit.focused = true;
@@ -720,13 +670,12 @@ impl OpenDocument {
     pub(crate) fn path(&self) -> Option<&Path> {
         match &self.origin {
             DocumentOrigin::File(path) => Some(path.as_path()),
-            DocumentOrigin::Sample | DocumentOrigin::Untitled => None,
+            DocumentOrigin::Untitled => None,
         }
     }
 
     fn title(&self, lang: Language) -> String {
         match &self.origin {
-            DocumentOrigin::Sample => "README.md".to_owned(),
             DocumentOrigin::Untitled => strings(lang).untitled_doc.to_owned(),
             DocumentOrigin::File(path) => file_name(path),
         }
@@ -811,7 +760,7 @@ pub(crate) struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
-            tabs: vec![Tab::document(1, OpenDocument::sample())],
+            tabs: vec![Tab::empty(1)],
             active: 0,
             next_tab_id: 2,
             tab_drag: TabDragState::default(),
@@ -1164,11 +1113,6 @@ fn open_blank_document(s: &mut State) {
     s.error = None;
 }
 
-fn open_sample_document(s: &mut State) {
-    s.open_document_in_tab(OpenDocument::sample());
-    s.error = None;
-}
-
 fn write_document_to_path(s: &mut State, path: PathBuf) {
     let contents = {
         let Some(doc) = s.active_document() else {
@@ -1232,7 +1176,7 @@ fn request_save_as(s: &mut State, tx: &mut Tx) {
 fn save_active_document(s: &mut State, tx: &mut Tx) {
     let existing_path = s.active_document().and_then(|doc| match &doc.origin {
         DocumentOrigin::File(path) => Some(path.clone()),
-        DocumentOrigin::Sample | DocumentOrigin::Untitled => None,
+        DocumentOrigin::Untitled => None,
     });
     if let Some(path) = existing_path {
         write_document_to_path(s, path);
@@ -3552,8 +3496,7 @@ fn empty_secondary_button(
         .label(label.to_owned())
         .focusable(true)
         .cursor(Cursor::Pointer)
-        .grow(1.0)
-        .min_w(0.0)
+        .w_full()
         .h(38.0)
         .px(14.0)
         .center_y()
@@ -3661,14 +3604,6 @@ fn empty_state(s: &State, k: &Kit) -> El {
             Some(shortcut_label("N")),
             open_blank_document,
         );
-        let sample_btn = empty_secondary_button(
-            k,
-            "open-sample",
-            &glyphs::FILE_TEXT,
-            t.sample_document,
-            None,
-            open_sample_document,
-        );
 
         let watermark_color = k.alpha(c.text_base, if k.dark { 0.14 } else { 0.11 });
         let watermark = row()
@@ -3686,7 +3621,7 @@ fn empty_state(s: &State, k: &Kit) -> El {
             .gap(10.0)
             .child(watermark)
             .child(open_btn)
-            .child(row().w_full().gap(10.0).child(new_btn).child(sample_btn));
+            .child(new_btn);
 
         if !s.recent.is_empty() {
             let mut recent_list = col()
@@ -3892,11 +3827,40 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 }
 
 fn main() {
+    fn load_scene_doc(s: &mut State) {
+        let fixture_path = PathBuf::from("README.md");
+        let md = std::fs::read_to_string(&fixture_path).unwrap_or_else(|_| {
+            concat!(
+                "# Document Title\n\n",
+                "Sample scene body paragraph for layout inspection.\n\n",
+                "| Key | Value |\n",
+                "|:--|:--|\n",
+                "| `alpha` | `1` |\n\n",
+                "```rust\n",
+                "fn main() {}\n",
+                "```\n",
+            )
+            .to_owned()
+        });
+        s.tabs = vec![Tab::document(1, OpenDocument::file(md, fixture_path))];
+        s.active = 0;
+        s.next_tab_id = 2;
+    }
+
     App::new(AppSpec::<State> {
         scenes: &[
-            ("light", |s| s.appearance.theme = Theme::Light),
-            ("dark", |s| s.appearance.theme = Theme::Dark),
-            ("en", |s| s.appearance.language = Language::En),
+            ("light", |s| {
+                load_scene_doc(s);
+                s.appearance.theme = Theme::Light;
+            }),
+            ("dark", |s| {
+                load_scene_doc(s);
+                s.appearance.theme = Theme::Dark;
+            }),
+            ("en", |s| {
+                load_scene_doc(s);
+                s.appearance.language = Language::En;
+            }),
             ("settings", |s| {
                 s.settings = Some(SettingsDialogState::default());
             }),
@@ -3909,11 +3873,13 @@ fn main() {
                 s.settings = Some(SettingsDialogState::default());
             }),
             ("outline", |s| {
+                load_scene_doc(s);
                 if let Some(document) = s.active_document_mut() {
                     document.outline_open = true;
                 }
             }),
             ("source", |s| {
+                load_scene_doc(s);
                 if let Some(document) = s.active_document_mut() {
                     document.mode = DocumentMode::Source;
                 }
@@ -3931,12 +3897,16 @@ fn main() {
                 ];
             }),
             ("multi-tab", |s| {
+                let first = OpenDocument::file(
+                    "# First Document\n\nPreview content.\n".to_owned(),
+                    PathBuf::from("AGENTS.md"),
+                );
                 let second = OpenDocument::file(
                     "# Second Document\n\nPreview content.\n".to_owned(),
                     PathBuf::from("README.md"),
                 );
                 s.tabs = vec![
-                    Tab::document(1, OpenDocument::sample()),
+                    Tab::document(1, first),
                     Tab::document(2, second),
                     Tab::empty(3),
                 ];
@@ -3944,6 +3914,7 @@ fn main() {
                 s.next_tab_id = 4;
             }),
             ("preview-edit", |s| {
+                load_scene_doc(s);
                 if let Some(document) = s.active_document_mut()
                     && let Some(id) = document.doc_blocks.get(1).map(EditorBlock::id)
                 {
@@ -3951,17 +3922,19 @@ fn main() {
                 }
             }),
             ("preview-format-bar", |s| {
+                load_scene_doc(s);
                 if let Some(document) = s.active_document_mut()
                     && let Some(EditorBlock::Rich { id, edit, .. }) = document.doc_blocks.get_mut(1)
                 {
                     let block_id = *id;
-                    let pos = edit.text.find("Claude Desktop").unwrap_or(0);
-                    edit.set_selection(pos, (pos + "Claude Desktop".len()).min(edit.text.len()));
+                    let end = 12.min(edit.text.len());
+                    edit.set_selection(0, end);
                     edit.focused = true;
                     document.focused_block = Some(block_id);
                 }
             }),
             ("preview-table-edit", |s| {
+                load_scene_doc(s);
                 if let Some(document) = s.active_document_mut()
                     && let Some(EditorBlock::Table { id, table }) = document
                         .doc_blocks
@@ -3974,6 +3947,7 @@ fn main() {
                 }
             }),
             ("preview-code-edit", |s| {
+                load_scene_doc(s);
                 if let Some(document) = s.active_document_mut()
                     && let Some(EditorBlock::Code { id, edit, .. }) = document
                         .doc_blocks
@@ -3987,6 +3961,7 @@ fn main() {
                 }
             }),
             ("preview-slash", |s| {
+                load_scene_doc(s);
                 if let Some(document) = s.active_document_mut() {
                     let new_id = document.alloc_block_id();
                     let mut edit = new_rich_edit("/", Vec::new());
@@ -4005,6 +3980,7 @@ fn main() {
                 }
             }),
             ("preview-block-menu", |s| {
+                load_scene_doc(s);
                 if let Some(document) = s.active_document_mut() {
                     document.block_menu = Some(1);
                 }
@@ -4051,6 +4027,52 @@ fn main() {
 }
 
 #[cfg(test)]
+pub(crate) const TEST_SAMPLE: &str = r#"# Rune Markdown Preview
+
+一个贴近 Claude Desktop 阅读体验的 Markdown 预览器。拖入 `.md` 文件，或从源码模式继续编辑。
+
+## 环境变量
+
+| 环境变量 | 默认值 | 适用范围 | 说明 |
+|:--|:--|:--|:--|
+| `APP_DATA_DIR` | `/var/lib/app` | Core | 数据根目录 |
+| `APP_GRPC_LISTEN` | `0.0.0:1113` | Core | gRPC 监听地址 |
+| `APP_STREAM_LISTEN` | `0.0.0:1114` | Core | 流式 Exec 监听地址 |
+| `APP_LOG_MAX_SIZE` | `5m` | Core | 单个日志文件轮转大小 |
+| `APP_RPC_PORT` | `1112` | RPC | RPC 监听端口 |
+
+## 格式
+
+段落支持 **强调**、*斜体*、`inline code` 和 [链接](https://github.com/anomalyco/rune)。
+
+- 左侧大纲定位章节
+- 代码块带语言标签、复制和折叠
+- 表格、任务列表和引用直接渲染
+
+## 代码
+
+```rust
+fn main() {
+    let document = markdown::load("README.md");
+    for block in document.blocks() {
+        render(block);
+    }
+}
+
+fn render(block: Block) {
+    match block.kind() {
+        BlockKind::Heading => render_heading(block),
+        BlockKind::Table => render_table(block),
+        BlockKind::Code => render_code(block),
+        _ => render_text(block),
+    }
+}
+```
+
+> 拖放 Markdown 文件到窗口任意位置即可打开。
+"#;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use rune::{Env, Key, KeyEvent, Mods, Runtime, TitlebarAction};
@@ -4060,9 +4082,30 @@ mod tests {
             system_dark: false,
             scale: 2.0,
         };
-        let mut rt = Runtime::new(State::default(), view, (1120.0, 720.0), env);
+        let mut state = State::default();
+        state.open_document_in_tab(OpenDocument::file(
+            TEST_SAMPLE.to_owned(),
+            PathBuf::from("README.md"),
+        ));
+        let mut rt = Runtime::new(state, view, (1120.0, 720.0), env);
         rt.frame(0.0);
         rt
+    }
+
+    #[test]
+    fn default_startup_opens_empty_state_without_sample_document() {
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(State::default(), view, (1120.0, 720.0), env);
+        rt.frame(0.0);
+
+        assert!(rt.state.active_document().is_none());
+        assert!(rt.find("empty-state").is_some());
+        assert!(rt.find("open-button").is_some());
+        assert!(rt.find("new-document").is_some());
+        assert!(rt.find("open-sample").is_none());
     }
 
     fn click(rt: &mut Runtime<State>, key: &str) {
@@ -4273,7 +4316,7 @@ mod tests {
         assert!(rt.find("empty-state").is_some());
         assert!(rt.find("open-button").is_some());
         assert!(rt.find("new-document").is_some());
-        assert!(rt.find("open-sample").is_some());
+        assert!(rt.find("open-sample").is_none());
         assert!(rt.find("theme-switch").is_none());
         assert!(rt.find("document-toolbar").is_none());
         assert!(
@@ -4323,7 +4366,7 @@ mod tests {
             target.rect[3]
         );
         assert!(rt.find("new-document").is_some());
-        assert!(rt.find("open-sample").is_some());
+        assert!(rt.find("open-sample").is_none());
 
         rt.update(|_, tx| tx.focus("open-button", true));
         rt.frame(0.0);
@@ -4345,21 +4388,22 @@ mod tests {
     }
 
     #[test]
-    fn open_sample_restores_the_sample_document_and_clears_errors() {
+    fn new_document_from_empty_state_clears_errors() {
         let mut rt = runtime();
         close_active_tab_button(&mut rt);
         rt.update(|s, _| s.error = Some("之前的错误".into()));
         rt.frame(0.0);
         assert!(rt.find("error-bar").is_some());
 
-        click(&mut rt, "open-sample");
+        click(&mut rt, "new-document");
 
-        assert_eq!(open_document(&rt.state).edit.text, SAMPLE);
+        assert_eq!(open_document(&rt.state).edit.text, "");
         assert_eq!(open_document(&rt.state).path(), None);
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
         assert_eq!(rt.state.error, None);
         assert!(rt.find("error-bar").is_none());
         assert!(rt.find("empty-state").is_none());
-        assert!(rt.find("markdown-preview").is_some());
+        assert!(rt.find("source-editor").is_some());
     }
 
     #[test]
@@ -4618,6 +4662,7 @@ mod tests {
     fn load_file_errors_are_kept_without_losing_the_document() {
         let path = std::env::temp_dir().join(format!("mdx-missing-{}.md", std::process::id()));
         let mut s = State::default();
+        open_blank_document(&mut s);
         let before = open_document(&s).edit.text.clone();
         load_file(&mut s, &path);
         let document = open_document(&s);
@@ -6358,11 +6403,7 @@ mod tests {
                 .iter()
                 .any(|e| e.text.as_deref() == Some("New Document")),
         );
-        assert!(
-            rt.elements()
-                .iter()
-                .any(|e| e.text.as_deref() == Some("Sample Document")),
-        );
+        assert!(rt.find("open-sample").is_none());
 
         // Switch back to Chinese
         click(&mut rt, "settings-button");
