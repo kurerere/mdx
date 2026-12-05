@@ -4,6 +4,7 @@ use rune::{
 };
 use rune_kit::{Kit, ScrollBar, ScrollBarStyle};
 
+use crate::doc_store::BlockStore;
 use crate::format::{
     SmartPasteOutcome, apply_rich_format, format_shortcut_for_key, handle_smart_paste,
     selection_range,
@@ -207,7 +208,7 @@ fn new_cell_edit(raw: &str, focused: bool) -> TextEdit {
     edit
 }
 
-fn split_table_row(line: &str) -> Vec<String> {
+fn strip_outer_pipes(line: &str) -> &str {
     let trimmed = line.trim();
     let mut inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
     if inner.ends_with('|') {
@@ -220,8 +221,12 @@ fn split_table_row(line: &str) -> Vec<String> {
             inner = &inner[..inner.len() - 1];
         }
     }
+    inner
+}
 
-    let mut cells = Vec::new();
+fn for_each_table_cell(line: &str, mut on_cell: impl FnMut(&str) -> bool) -> usize {
+    let inner = strip_outer_pipes(line);
+    let mut count = 0usize;
     let mut cur = String::new();
     let mut chars = inner.chars().peekable();
     let mut in_code = false;
@@ -247,14 +252,72 @@ fn split_table_row(line: &str) -> Vec<String> {
             continue;
         }
         if ch == '|' && !in_code {
-            cells.push(cur.trim().to_owned());
+            count += 1;
+            if !on_cell(cur.trim()) {
+                return count;
+            }
             cur.clear();
             continue;
         }
         cur.push(ch);
     }
-    cells.push(cur.trim().to_owned());
+    count += 1;
+    on_cell(cur.trim());
+    count
+}
+
+fn split_table_row(line: &str) -> Vec<String> {
+    let mut cells = Vec::new();
+    for_each_table_cell(line, |cell| {
+        cells.push(cell.to_owned());
+        true
+    });
     cells
+}
+
+pub(crate) fn scan_gfm_table_metrics(
+    raw: &str,
+    est_lines: impl Fn(&str, f32, f32) -> usize,
+) -> Option<(usize, usize, f32)> {
+    let mut lines = raw
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty());
+    let header_line = lines.next()?;
+    let delim_line = lines.next()?;
+
+    let header_cols = for_each_table_cell(header_line, |_| true);
+    let mut delim_valid = true;
+    let delim_cols = for_each_table_cell(delim_line, |cell| {
+        if parse_alignment_cell(cell).is_none() {
+            delim_valid = false;
+            false
+        } else {
+            true
+        }
+    });
+    if !delim_valid || header_cols == 0 || delim_cols == 0 {
+        return None;
+    }
+
+    let cols = header_cols.max(delim_cols).max(1);
+    let col_w = ((760.0 - 2.0 - cols.saturating_sub(1) as f32) / cols as f32 - 24.0).max(48.0);
+    let row_height_for_line = |line: &str| -> f32 {
+        let mut max_lines = 1usize;
+        for_each_table_cell(line, |cell| {
+            max_lines = max_lines.max(est_lines(cell, 13.5, col_w));
+            true
+        });
+        (max_lines as f32 * 21.0 + 16.0).max(37.0)
+    };
+
+    let mut total_rows_h = row_height_for_line(header_line);
+    let mut data_rows = 0usize;
+    for line in lines {
+        data_rows += 1;
+        total_rows_h += 1.0 + row_height_for_line(line);
+    }
+    Some((cols, data_rows, total_rows_h + 2.0))
 }
 
 fn parse_alignment_cell(cell: &str) -> Option<TableAlign> {
@@ -542,11 +605,11 @@ impl TableEditState {
     }
 }
 
-fn find_table_mut(blocks: &mut [EditorBlock], block_id: u64) -> Option<&mut TableEditState> {
-    blocks.iter_mut().find_map(|b| match b {
-        EditorBlock::Table { id, table } if *id == block_id => Some(table.as_mut()),
+fn find_table_mut(blocks: &mut BlockStore, block_id: u64) -> Option<&mut TableEditState> {
+    match blocks.materialize_by_id_mut(block_id)? {
+        EditorBlock::Table { table, .. } => Some(table.as_mut()),
         _ => None,
-    })
+    }
 }
 
 fn table_toolbar_button(
@@ -637,7 +700,7 @@ fn table_cell_widget(
                 if let Some(doc) = s.active_document_mut() {
                     doc.clear_editor_focus();
                     doc.focused_block = Some(block_id);
-                    if let Some(table) = find_table_mut(&mut doc.doc_blocks, block_id) {
+                    if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
                         table.focus_cell(block_id, r, c_idx);
                     }
                     doc.bump_block_rev(block_id);
@@ -659,7 +722,7 @@ fn table_cell_widget(
             let doc = s
                 .active_document_mut()
                 .expect("table edit requires an open document");
-            if let Some(table) = find_table_mut(&mut doc.doc_blocks, block_id)
+            if let Some(table) = find_table_mut(&mut doc.blocks, block_id)
                 && ((r == 0 && c_idx < table.headers.len())
                     || (r > 0 && r - 1 < table.rows.len() && c_idx < table.rows[r - 1].len()))
             {
@@ -677,7 +740,7 @@ fn table_cell_widget(
                     doc.focused_block = Some(block_id);
                     doc.active_code_block = None;
                     doc.block_menu = None;
-                    if let Some(table) = find_table_mut(&mut doc.doc_blocks, block_id) {
+                    if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
                         table.active_cell = (r, c_idx);
                     }
                     doc.bump_block_rev(block_id);
@@ -690,7 +753,7 @@ fn table_cell_widget(
         .on_input_change(move |s: &mut State, _| {
             if let Some(doc) = s.active_document_mut() {
                 doc.bump_block_rev(block_id);
-                doc.sync_blocks_to_markdown();
+                doc.mark_blocks_modified();
             }
         })
         .on_input_paste(move |s: &mut State, content, _| {
@@ -702,7 +765,7 @@ fn table_cell_widget(
                 return false;
             };
             let outcome = {
-                let Some(table) = find_table_mut(&mut doc.doc_blocks, block_id) else {
+                let Some(table) = find_table_mut(&mut doc.blocks, block_id) else {
                     return false;
                 };
                 let Some(edit) = table.cell_mut(r, c_idx) else {
@@ -714,7 +777,7 @@ fn table_cell_widget(
                 SmartPasteOutcome::NotHandled => false,
                 SmartPasteOutcome::Applied => {
                     doc.bump_block_rev(block_id);
-                    doc.sync_blocks_to_markdown();
+                    doc.mark_blocks_modified();
                     s.error = None;
                     true
                 }
@@ -730,7 +793,7 @@ fn table_cell_widget(
             };
 
             if ev.key == Key::Tab && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt {
-                let next_key = find_table_mut(&mut doc.doc_blocks, block_id).map(|table| {
+                let next_key = find_table_mut(&mut doc.blocks, block_id).map(|table| {
                     if ev.mods.shift {
                         table.move_prev_cell(block_id)
                     } else {
@@ -739,13 +802,13 @@ fn table_cell_widget(
                 });
                 if let Some(key) = next_key {
                     doc.bump_block_rev(block_id);
-                    doc.sync_blocks_to_markdown();
+                    doc.mark_blocks_modified();
                     tx.focus(key, false);
                     return true;
                 }
             }
             if ev.key == Key::Escape {
-                if let Some(table) = find_table_mut(&mut doc.doc_blocks, block_id) {
+                if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
                     table.clear_focus();
                 }
                 doc.focused_block = None;
@@ -759,12 +822,12 @@ fn table_cell_widget(
                     doc.open_link_popover(block_id, Some((r, c_idx)), tx);
                     return true;
                 }
-                let applied = find_table_mut(&mut doc.doc_blocks, block_id)
+                let applied = find_table_mut(&mut doc.blocks, block_id)
                     .and_then(|t| t.cell_mut(r, c_idx))
                     .is_some_and(|cell| apply_rich_format(cell, fmt));
                 if applied {
                     doc.bump_block_rev(block_id);
-                    doc.sync_blocks_to_markdown();
+                    doc.mark_blocks_modified();
                     return true;
                 }
             }
@@ -774,11 +837,11 @@ fn table_cell_widget(
             let Some(doc) = s.active_document_mut() else {
                 return;
             };
-            let next_key = find_table_mut(&mut doc.doc_blocks, block_id)
+            let next_key = find_table_mut(&mut doc.blocks, block_id)
                 .map(|table| table.move_down_cell(block_id));
             if let Some(key) = next_key {
                 doc.bump_block_rev(block_id);
-                doc.sync_blocks_to_markdown();
+                doc.mark_blocks_modified();
                 tx.focus(key, false);
             }
         })
@@ -918,30 +981,34 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
     let Some(focused_id) = doc.focused_block else {
         return;
     };
-    let Some(EditorBlock::Table { id, table }) =
-        doc.doc_blocks.iter().find(|b| b.id() == focused_id)
+    let lang = s.appearance.language;
+    let Some(Some((block_id, can_del_row, can_del_col, align_label))) = doc
+        .blocks
+        .with_block_by_id(focused_id, doc.focused_block, |b| {
+            let EditorBlock::Table { id, table } = b else {
+                return None;
+            };
+            let (ar, ac) = table.active_cell;
+            if table.cell(ar, ac).and_then(selection_range).is_some() {
+                return None;
+            }
+            let can_del_row = table.active_cell.0 > 0;
+            let can_del_col = table.col_count() > 1;
+            let align_label = table
+                .alignments
+                .get(table.active_cell.1)
+                .copied()
+                .unwrap_or(TableAlign::None)
+                .label(lang);
+            Some((*id, can_del_row, can_del_col, align_label))
+        })
     else {
         return;
     };
 
-    let (ar, ac) = table.active_cell;
-    if table.cell(ar, ac).and_then(selection_range).is_some() {
-        return;
-    }
-
-    let lang = s.appearance.language;
     let t = strings(lang);
-    let block_id = *id;
     let c = &k.c;
     let hairline = k.alpha(c.text_base, if k.dark { 0.16 } else { 0.10 });
-    let can_del_row = table.active_cell.0 > 0;
-    let can_del_col = table.col_count() > 1;
-    let align_label = table
-        .alignments
-        .get(table.active_cell.1)
-        .copied()
-        .unwrap_or(TableAlign::None)
-        .label(lang);
 
     let bar = row()
         .key("table-toolbar")
@@ -955,11 +1022,11 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
             k,
             move |s, tx| {
                 if let Some(doc) = s.active_document_mut() {
-                    let next = find_table_mut(&mut doc.doc_blocks, block_id)
+                    let next = find_table_mut(&mut doc.blocks, block_id)
                         .map(|t| t.insert_row_below(block_id));
                     if let Some(key) = next {
                         doc.bump_block_rev(block_id);
-                        doc.sync_blocks_to_markdown();
+                        doc.mark_blocks_modified();
                         tx.focus(key, false);
                     }
                 }
@@ -973,11 +1040,11 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
             move |s, tx| {
                 let lang = s.appearance.language;
                 if let Some(doc) = s.active_document_mut() {
-                    let next = find_table_mut(&mut doc.doc_blocks, block_id)
+                    let next = find_table_mut(&mut doc.blocks, block_id)
                         .map(|t| t.insert_col_right(block_id, lang));
                     if let Some(key) = next {
                         doc.bump_block_rev(block_id);
-                        doc.sync_blocks_to_markdown();
+                        doc.mark_blocks_modified();
                         tx.focus(key, false);
                     }
                 }
@@ -990,11 +1057,11 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
             k,
             move |s, tx| {
                 if let Some(doc) = s.active_document_mut() {
-                    let next = find_table_mut(&mut doc.doc_blocks, block_id)
+                    let next = find_table_mut(&mut doc.blocks, block_id)
                         .and_then(|t| t.delete_active_row(block_id));
                     if let Some(key) = next {
                         doc.bump_block_rev(block_id);
-                        doc.sync_blocks_to_markdown();
+                        doc.mark_blocks_modified();
                         tx.focus(key, false);
                     }
                 }
@@ -1007,11 +1074,11 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
             k,
             move |s, tx| {
                 if let Some(doc) = s.active_document_mut() {
-                    let next = find_table_mut(&mut doc.doc_blocks, block_id)
+                    let next = find_table_mut(&mut doc.blocks, block_id)
                         .and_then(|t| t.delete_active_col(block_id));
                     if let Some(key) = next {
                         doc.bump_block_rev(block_id);
-                        doc.sync_blocks_to_markdown();
+                        doc.mark_blocks_modified();
                         tx.focus(key, false);
                     }
                 }
@@ -1024,13 +1091,13 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
             k,
             move |s, tx| {
                 if let Some(doc) = s.active_document_mut() {
-                    let refocus = find_table_mut(&mut doc.doc_blocks, block_id).map(|t| {
+                    let refocus = find_table_mut(&mut doc.blocks, block_id).map(|t| {
                         t.cycle_active_col_align();
                         t.focus_cell(block_id, t.active_cell.0, t.active_cell.1)
                     });
                     if let Some(key) = refocus {
                         doc.bump_block_rev(block_id);
-                        doc.sync_blocks_to_markdown();
+                        doc.mark_blocks_modified();
                         tx.focus(key, false);
                     }
                 }

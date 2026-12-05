@@ -2,21 +2,26 @@
 
 mod blocks;
 mod code_lang;
+mod doc_store;
 mod format;
 mod i18n;
+mod mermaid;
 mod rich_md;
 mod settings;
 mod slash;
 mod table;
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
 use blocks::FenceKind;
 use code_lang::{CodeLangPickerState, code_lang_picker_overlay, code_lang_trigger};
+use doc_store::{BlockStore, ContentFingerprint, HashingIoWriter};
 use format::{
     LinkPopoverState, SmartPasteOutcome, apply_rich_format, format_shortcut_for_key,
     format_toolbar_overlay, handle_smart_paste, is_image_path, markdown_image_for_path,
@@ -29,9 +34,8 @@ use i18n::{
 #[cfg(test)]
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use rich_md::{
-    EditorBlock, RichBlockKind, apply_block_input_rule, apply_inline_input_rule,
-    blocks_to_markdown, collapsed_editor_gap, compute_ordered_numbers, markdown_to_blocks,
-    merge_rich_edits, new_rich_edit, split_rich_edit,
+    EditorBlock, RichBlockKind, apply_block_input_rule, apply_inline_input_rule, merge_rich_edits,
+    new_rich_edit, split_rich_edit,
 };
 use rune::{
     App, AppIcon, AppSpec, ChromeInsets, Color, Cursor, Curve, Cx, Easing, Edge, El,
@@ -154,14 +158,13 @@ struct BlockDragState {
 
 pub(crate) struct OpenDocument {
     pub(crate) edit: TextEdit,
-    saved_text: String,
+    saved_fingerprint: ContentFingerprint,
     origin: DocumentOrigin,
     mode: DocumentMode,
     outline_open: bool,
     expanded_code: Vec<usize>,
     pub(crate) copied_block: Option<usize>,
-    pub(crate) doc_blocks: Vec<EditorBlock>,
-    ref_defs: String,
+    pub(crate) blocks: BlockStore,
     next_block_id: u64,
     pub(crate) focused_block: Option<u64>,
     pub(crate) active_code_block: Option<u64>,
@@ -188,24 +191,35 @@ pub(crate) struct OpenDocument {
 }
 
 impl OpenDocument {
-    fn new(edit: TextEdit, origin: DocumentOrigin) -> Self {
+    fn new(contents: String, origin: DocumentOrigin) -> Self {
         let mode = match origin {
             DocumentOrigin::Untitled => DocumentMode::Source,
             DocumentOrigin::File(_) => DocumentMode::Preview,
         };
-        let saved_text = edit.text.clone();
+        let saved_fingerprint = ContentFingerprint::of_str(&contents);
         let mut next_block_id = 1u64;
-        let (doc_blocks, ref_defs) = markdown_to_blocks(&saved_text, &mut next_block_id);
+        let (edit, blocks) = match mode {
+            DocumentMode::Source => {
+                let mut e = TextEdit::new(contents);
+                if matches!(origin, DocumentOrigin::Untitled) {
+                    e.focused = true;
+                }
+                (e, BlockStore::empty())
+            }
+            DocumentMode::Preview => (
+                TextEdit::new(""),
+                BlockStore::from_markdown(contents, &mut next_block_id),
+            ),
+        };
         let mut doc = Self {
             edit,
-            saved_text,
+            saved_fingerprint,
             origin,
             mode,
             outline_open: false,
             expanded_code: Vec::new(),
             copied_block: None,
-            doc_blocks,
-            ref_defs,
+            blocks,
             next_block_id,
             focused_block: None,
             active_code_block: None,
@@ -230,7 +244,9 @@ impl OpenDocument {
             cached_row_heights: Vec::new(),
             cached_dirty: false,
         };
-        doc.refresh_block_metadata();
+        if doc.mode == DocumentMode::Preview {
+            doc.refresh_block_metadata();
+        }
         doc
     }
 
@@ -243,73 +259,49 @@ impl OpenDocument {
     pub(crate) fn bump_block_rev(&mut self, block_id: u64) {
         let rev = self.block_revs.entry(block_id).or_insert(0);
         *rev = rev.wrapping_add(1);
-        if self.doc_blocks.iter().any(|b| {
-            matches!(
-                b,
-                EditorBlock::Rich {
-                    id,
-                    kind: RichBlockKind::Heading(_),
-                    ..
-                } if *id == block_id
-            )
-        }) {
+        if self.blocks.is_heading_by_id(block_id) {
             self.refresh_block_metadata();
         }
     }
 
     pub(crate) fn refresh_block_metadata(&mut self) {
-        let len = self.doc_blocks.len();
+        let len = self.blocks.len();
         let mut occurrences: HashMap<(usize, u64), usize> = HashMap::new();
         let mut headings = Vec::new();
         let mut row_keys = Vec::with_capacity(len);
         let mut code_indices = Vec::with_capacity(len);
         let mut code_counter = 0usize;
 
-        for (idx, block) in self.doc_blocks.iter().enumerate() {
-            match block {
-                EditorBlock::Rich {
-                    id,
-                    kind: RichBlockKind::Heading(lvl),
-                    edit,
-                } if !edit.text.trim().is_empty() => {
-                    let level = *lvl as usize;
-                    let digest = fnv1a(&edit.text);
-                    let occ = occurrences.entry((level, digest)).or_insert(0);
-                    let key = format!("h{level}-{digest:016x}-{occ}");
-                    *occ += 1;
-                    headings.push(Heading {
-                        level,
-                        text: edit.text.clone(),
-                        offset: 0,
-                        key: key.clone(),
-                        block_id: *id,
-                        block_index: idx,
-                    });
-                    row_keys.push(key);
-                    code_indices.push(None);
-                }
-                EditorBlock::Code { id, .. } => {
-                    row_keys.push(format!("doc-block-{id}"));
-                    code_indices.push(Some(code_counter));
-                    code_counter += 1;
-                }
-                _ => {
-                    row_keys.push(format!("doc-block-{}", block.id()));
-                    code_indices.push(None);
-                }
+        for idx in 0..len {
+            if let Some((id, level, heading_text)) = self.blocks.heading_info_at(idx) {
+                let digest = fnv1a(heading_text);
+                let occ = occurrences.entry((level, digest)).or_insert(0);
+                let key = format!("h{level}-{digest:016x}-{occ}");
+                *occ += 1;
+                headings.push(Heading {
+                    level,
+                    text: heading_text.to_owned(),
+                    offset: 0,
+                    key: key.clone(),
+                    block_id: id,
+                    block_index: idx,
+                });
+                row_keys.push(key);
+                code_indices.push(None);
+            } else if self.blocks.is_code_at(idx) {
+                let id = self.blocks.id_at(idx).unwrap_or(0);
+                row_keys.push(format!("doc-block-{id}"));
+                code_indices.push(Some(code_counter));
+                code_counter += 1;
+            } else {
+                let id = self.blocks.id_at(idx).unwrap_or(0);
+                row_keys.push(format!("doc-block-{id}"));
+                code_indices.push(None);
             }
         }
 
-        let ordered_nums = compute_ordered_numbers(&self.doc_blocks);
-        let row_heights: Vec<f32> = self
-            .doc_blocks
-            .iter()
-            .enumerate()
-            .map(|(i, block)| {
-                let prev = i.checked_sub(1).and_then(|p| self.doc_blocks.get(p));
-                estimate_block_height(prev, block, false)
-            })
-            .collect();
+        let ordered_nums = self.blocks.compute_ordered_numbers();
+        let row_heights = self.blocks.all_row_heights();
         let keys_changed = self.cached_row_keys != row_keys;
         self.cached_headings = headings;
         self.cached_row_keys = row_keys;
@@ -318,7 +310,7 @@ impl OpenDocument {
         self.cached_row_heights = row_heights;
         if keys_changed {
             self.structure_rev = self.structure_rev.wrapping_add(1);
-            let live_ids: HashSet<u64> = self.doc_blocks.iter().map(EditorBlock::id).collect();
+            let live_ids = self.blocks.live_ids();
             self.block_revs.retain(|id, _| live_ids.contains(id));
             self.block_rects.retain(|id, _| live_ids.contains(id));
             self.block_doc_y.retain(|id, _| live_ids.contains(id));
@@ -369,44 +361,59 @@ impl OpenDocument {
     }
 
     pub(crate) fn update_dirty_flag(&mut self) {
-        self.cached_dirty = self.edit.text != self.saved_text;
+        let cur_fp = match self.mode {
+            DocumentMode::Source => ContentFingerprint::of_str(&self.edit.text),
+            DocumentMode::Preview => self.blocks.content_fingerprint(),
+        };
+        self.cached_dirty = cur_fp != self.saved_fingerprint;
     }
 
     fn is_dirty(&self) -> bool {
         self.cached_dirty
     }
 
-    pub(crate) fn reload_blocks_from_markdown(&mut self) {
-        self.clear_editor_focus();
-        let (blocks, ref_defs) = markdown_to_blocks(&self.edit.text, &mut self.next_block_id);
-        self.doc_blocks = blocks;
-        self.ref_defs = ref_defs;
-        self.update_dirty_flag();
-        self.refresh_block_metadata();
+    #[cfg(test)]
+    pub(crate) fn markdown_text(&self) -> String {
+        match self.mode {
+            DocumentMode::Source => self.edit.text.clone(),
+            DocumentMode::Preview => self.blocks.to_markdown(),
+        }
     }
 
-    pub(crate) fn sync_blocks_to_markdown(&mut self) {
-        let serialized = blocks_to_markdown(&self.doc_blocks, &self.ref_defs);
-        if self.edit.text != serialized {
-            self.edit.text = serialized;
-            let len = self.edit.text.len();
-            self.edit.anchor = self.edit.anchor.min(len);
-            self.edit.focus = self.edit.focus.min(len);
-            self.copied_block = None;
-            self.update_dirty_flag();
+    pub(crate) fn switch_to_source(&mut self) {
+        if self.mode == DocumentMode::Source {
+            return;
         }
+        self.clear_editor_focus();
+        let text = self.blocks.to_markdown();
+        self.edit = TextEdit::new(text);
+        self.blocks.clear();
+        self.outline_open = false;
+        self.mode = DocumentMode::Source;
+        self.update_dirty_flag();
+    }
+
+    pub(crate) fn switch_to_preview(&mut self) {
+        if self.mode == DocumentMode::Preview {
+            return;
+        }
+        self.clear_editor_focus();
+        let text = std::mem::take(&mut self.edit.text);
+        self.edit = TextEdit::new("");
+        self.blocks = BlockStore::from_markdown(text, &mut self.next_block_id);
+        self.mode = DocumentMode::Preview;
+        self.refresh_block_metadata();
+        self.update_dirty_flag();
+    }
+
+    pub(crate) fn mark_blocks_modified(&mut self) {
+        self.blocks.mark_touched();
+        self.copied_block = None;
+        self.update_dirty_flag();
     }
 
     pub(crate) fn clear_editor_focus(&mut self) {
-        for block in &mut self.doc_blocks {
-            match block {
-                EditorBlock::Rich { edit, .. } | EditorBlock::Code { edit, .. } => {
-                    edit.focused = false;
-                }
-                EditorBlock::Table { table, .. } => table.clear_focus(),
-                EditorBlock::Rule { .. } | EditorBlock::Html { .. } => {}
-            }
-        }
+        self.blocks.clear_focus();
         self.focused_block = None;
         self.active_code_block = None;
         self.link_popover = None;
@@ -430,35 +437,29 @@ impl OpenDocument {
         };
         let Some(EditorBlock::Code {
             language, fence, ..
-        }) = self
-            .doc_blocks
-            .iter_mut()
-            .find(|b| matches!(b, EditorBlock::Code { id, .. } if *id == block_id))
+        }) = self.blocks.materialize_by_id_mut(block_id)
         else {
             return false;
         };
+        let was_mermaid = mermaid::is_mermaid_language(language.as_deref());
+        let now_mermaid = mermaid::is_mermaid_language(next_lang.as_deref());
         *language = next_lang.clone();
         blocks::set_fence_language(fence, next_lang.as_deref());
         self.bump_block_rev(block_id);
-        self.sync_blocks_to_markdown();
+        if was_mermaid != now_mermaid {
+            self.refresh_block_metadata();
+        }
+        self.mark_blocks_modified();
         true
     }
 
     fn focus_rich_block(&mut self, block_id: u64, caret: Option<usize>) {
-        for block in &mut self.doc_blocks {
-            match block {
-                EditorBlock::Rich { id, edit, .. } if *id == block_id => {
-                    edit.focused = true;
-                    if let Some(pos) = caret {
-                        let clamped = pos.min(edit.text.len());
-                        edit.set_caret(clamped);
-                    }
-                }
-                EditorBlock::Rich { edit, .. } | EditorBlock::Code { edit, .. } => {
-                    edit.focused = false;
-                }
-                EditorBlock::Table { table, .. } => table.clear_focus(),
-                EditorBlock::Rule { .. } | EditorBlock::Html { .. } => {}
+        self.blocks.clear_focus_except(Some(block_id));
+        if let Some(EditorBlock::Rich { edit, .. }) = self.blocks.materialize_by_id_mut(block_id) {
+            edit.focused = true;
+            if let Some(pos) = caret {
+                let clamped = pos.min(edit.text.len());
+                edit.set_caret(clamped);
             }
         }
         self.focused_block = Some(block_id);
@@ -476,8 +477,8 @@ impl OpenDocument {
         let id = self.alloc_block_id();
         let mut edit = new_rich_edit("", Vec::new());
         edit.focused = true;
-        let pos = index.min(self.doc_blocks.len());
-        self.doc_blocks.insert(
+        let pos = index.min(self.blocks.len());
+        self.blocks.insert_block(
             pos,
             EditorBlock::Rich {
                 id,
@@ -487,26 +488,19 @@ impl OpenDocument {
         );
         self.focus_rich_block(id, Some(0));
         self.refresh_block_metadata();
-        self.sync_blocks_to_markdown();
+        self.mark_blocks_modified();
         tx.focus(format!("rich-block-{id}"), false);
     }
 
     fn append_new_block(&mut self, tx: &mut Tx) {
         self.block_menu = None;
         self.block_drag = None;
-        if let Some(EditorBlock::Rich {
-            id,
-            kind: RichBlockKind::Paragraph,
-            edit,
-        }) = self.doc_blocks.last()
-            && edit.text.is_empty()
-        {
-            let target_id = *id;
+        if let Some(target_id) = self.blocks.last_empty_paragraph_id() {
             self.focus_rich_block(target_id, Some(0));
             tx.focus(format!("rich-block-{target_id}"), false);
             return;
         }
-        let len = self.doc_blocks.len();
+        let len = self.blocks.len();
         self.insert_paragraph_at(len, tx);
     }
 
@@ -517,7 +511,7 @@ impl OpenDocument {
         lang: Language,
         tx: &mut Tx,
     ) {
-        let Some(idx) = self.doc_blocks.iter().position(|b| b.id() == block_id) else {
+        let Some(idx) = self.blocks.position_by_id(block_id) else {
             return;
         };
         self.slash_dismissed_block = None;
@@ -528,38 +522,71 @@ impl OpenDocument {
                 let code_id = self.alloc_block_id();
                 let mut edit = TextEdit::new("");
                 edit.focused = true;
-                self.doc_blocks[idx] = EditorBlock::Code {
-                    id: code_id,
-                    language: None,
-                    fence: FenceKind::Fenced {
-                        marker: '`',
-                        len: 3,
-                        info: String::new(),
-                        indent: String::new(),
+                self.blocks.replace_block(
+                    idx,
+                    EditorBlock::Code {
+                        id: code_id,
+                        language: None,
+                        fence: FenceKind::Fenced {
+                            marker: '`',
+                            len: 3,
+                            info: String::new(),
+                            indent: String::new(),
+                        },
+                        edit,
                     },
-                    edit,
-                };
+                );
                 self.focused_block = Some(code_id);
                 self.active_code_block = Some(code_id);
                 self.refresh_block_metadata();
-                self.sync_blocks_to_markdown();
+                self.mark_blocks_modified();
+                tx.focus(format!("code-editor-{code_id}/input"), false);
+            }
+            SlashCommand::Mermaid => {
+                let code_id = self.alloc_block_id();
+                let mut edit = TextEdit::new(mermaid::DEFAULT_MERMAID_TEMPLATE);
+                let len = edit.text.len();
+                edit.set_caret(len);
+                edit.focused = true;
+                self.blocks.replace_block(
+                    idx,
+                    EditorBlock::Code {
+                        id: code_id,
+                        language: Some("mermaid".to_owned()),
+                        fence: FenceKind::Fenced {
+                            marker: '`',
+                            len: 3,
+                            info: "mermaid".to_owned(),
+                            indent: String::new(),
+                        },
+                        edit,
+                    },
+                );
+                self.focused_block = Some(code_id);
+                self.active_code_block = Some(code_id);
+                self.refresh_block_metadata();
+                self.mark_blocks_modified();
                 tx.focus(format!("code-editor-{code_id}/input"), false);
             }
             SlashCommand::Rule => {
                 let rule_id = self.alloc_block_id();
-                self.doc_blocks[idx] = EditorBlock::Rule { id: rule_id };
+                self.blocks
+                    .replace_block(idx, EditorBlock::Rule { id: rule_id });
                 self.insert_paragraph_at(idx + 1, tx);
             }
             SlashCommand::Table => {
                 let table_id = self.alloc_block_id();
-                self.doc_blocks[idx] = EditorBlock::Table {
-                    id: table_id,
-                    table: Box::new(TableEditState::default_new(lang)),
-                };
+                self.blocks.replace_block(
+                    idx,
+                    EditorBlock::Table {
+                        id: table_id,
+                        table: Box::new(TableEditState::default_new(lang)),
+                    },
+                );
                 self.focused_block = Some(table_id);
                 self.active_code_block = None;
                 self.refresh_block_metadata();
-                self.sync_blocks_to_markdown();
+                self.mark_blocks_modified();
                 tx.focus(table::cell_key(table_id, 0, 0), false);
             }
             _ => {
@@ -575,11 +602,13 @@ impl OpenDocument {
                         checked: false,
                     },
                     SlashCommand::Quote => RichBlockKind::Quote,
-                    SlashCommand::CodeBlock | SlashCommand::Table | SlashCommand::Rule => {
-                        unreachable!()
-                    }
+                    SlashCommand::CodeBlock
+                    | SlashCommand::Mermaid
+                    | SlashCommand::Table
+                    | SlashCommand::Rule => unreachable!(),
                 };
-                if let EditorBlock::Rich { kind, edit, .. } = &mut self.doc_blocks[idx] {
+                if let Some(EditorBlock::Rich { kind, edit, .. }) = self.blocks.materialize_mut(idx)
+                {
                     *kind = target_kind;
                     *edit = new_rich_edit("", Vec::new());
                     edit.focused = true;
@@ -587,7 +616,7 @@ impl OpenDocument {
                 self.focus_rich_block(block_id, Some(0));
                 self.bump_block_rev(block_id);
                 self.refresh_block_metadata();
-                self.sync_blocks_to_markdown();
+                self.mark_blocks_modified();
                 tx.focus(format!("rich-block-{block_id}"), false);
             }
         }
@@ -599,7 +628,7 @@ impl OpenDocument {
         table_cell: Option<(usize, usize)>,
         tx: &mut Tx,
     ) {
-        let Some(edit) = rich_target_edit_mut(&mut self.doc_blocks, block_id, table_cell) else {
+        let Some(edit) = rich_target_edit_mut(&mut self.blocks, block_id, table_cell) else {
             return;
         };
         let Some(range) = selection_range(edit) else {
@@ -624,7 +653,7 @@ impl OpenDocument {
             return;
         };
         let url = lp.url_edit.text.trim().to_owned();
-        if let Some(edit) = rich_target_edit_mut(&mut self.doc_blocks, lp.block_id, lp.table_cell) {
+        if let Some(edit) = rich_target_edit_mut(&mut self.blocks, lp.block_id, lp.table_cell) {
             let lo = lp.range.start.min(edit.text.len());
             let hi = lp.range.end.min(edit.text.len());
             edit.set_selection(lo, hi);
@@ -637,7 +666,7 @@ impl OpenDocument {
             edit.focused = true;
         }
         self.bump_block_rev(lp.block_id);
-        self.sync_blocks_to_markdown();
+        self.mark_blocks_modified();
         let key = match lp.table_cell {
             Some((r, c)) => table::cell_key(lp.block_id, r, c),
             None => format!("rich-block-{}", lp.block_id),
@@ -649,7 +678,7 @@ impl OpenDocument {
         let Some(lp) = self.link_popover.take() else {
             return;
         };
-        if let Some(edit) = rich_target_edit_mut(&mut self.doc_blocks, lp.block_id, lp.table_cell) {
+        if let Some(edit) = rich_target_edit_mut(&mut self.blocks, lp.block_id, lp.table_cell) {
             let lo = lp.range.start.min(edit.text.len());
             let hi = lp.range.end.min(edit.text.len());
             edit.set_selection(lo, hi);
@@ -658,7 +687,7 @@ impl OpenDocument {
             edit.focused = true;
         }
         self.bump_block_rev(lp.block_id);
-        self.sync_blocks_to_markdown();
+        self.mark_blocks_modified();
         let key = match lp.table_cell {
             Some((r, c)) => table::cell_key(lp.block_id, r, c),
             None => format!("rich-block-{}", lp.block_id),
@@ -667,43 +696,42 @@ impl OpenDocument {
     }
 
     pub(crate) fn move_block_slot(&mut self, from: usize, target_slot: usize) -> bool {
-        let len = self.doc_blocks.len();
+        let len = self.blocks.len();
         if from >= len || target_slot > len || target_slot == from || target_slot == from + 1 {
             return false;
         }
-        let item = self.doc_blocks.remove(from);
         let dest = if target_slot > from {
             target_slot - 1
         } else {
             target_slot
         };
-        self.doc_blocks.insert(dest, item);
+        self.blocks.move_block(from, dest);
         self.block_rects.clear();
         self.block_doc_y.clear();
         self.refresh_block_metadata();
-        self.sync_blocks_to_markdown();
+        self.mark_blocks_modified();
         true
     }
 
     pub(crate) fn duplicate_editor_block(&mut self, index: usize) -> bool {
-        let Some(src) = self.doc_blocks.get(index).cloned() else {
+        if index >= self.blocks.len() {
             return false;
-        };
+        }
         let new_id = self.alloc_block_id();
-        self.doc_blocks
-            .insert(index + 1, src.clone_with_new_id(new_id));
+        if !self.blocks.duplicate_block(index, new_id) {
+            return false;
+        }
         self.block_rects.clear();
         self.block_doc_y.clear();
         self.refresh_block_metadata();
-        self.sync_blocks_to_markdown();
+        self.mark_blocks_modified();
         true
     }
 
     pub(crate) fn delete_editor_block(&mut self, index: usize) -> bool {
-        if index >= self.doc_blocks.len() {
+        let Some(removed_id) = self.blocks.remove_block(index) else {
             return false;
-        }
-        let removed_id = self.doc_blocks.remove(index).id();
+        };
         if self.focused_block == Some(removed_id) {
             self.focused_block = None;
         }
@@ -713,18 +741,16 @@ impl OpenDocument {
         self.block_rects.clear();
         self.block_doc_y.clear();
         self.refresh_block_metadata();
-        self.sync_blocks_to_markdown();
+        self.mark_blocks_modified();
         true
     }
 
     fn blank() -> Self {
-        let mut edit = TextEdit::new("");
-        edit.focused = true;
-        Self::new(edit, DocumentOrigin::Untitled)
+        Self::new(String::new(), DocumentOrigin::Untitled)
     }
 
     fn file(contents: String, path: PathBuf) -> Self {
-        Self::new(TextEdit::new(contents), DocumentOrigin::File(path))
+        Self::new(contents, DocumentOrigin::File(path))
     }
 
     pub(crate) fn path(&self) -> Option<&Path> {
@@ -1038,10 +1064,7 @@ impl State {
         {
             self.commit_active_document_block();
             if let TabContent::Document(existing) = &mut self.tabs[idx].content {
-                existing.edit = doc.edit;
-                existing.saved_text = doc.saved_text;
-                existing.copied_block = None;
-                existing.reload_blocks_from_markdown();
+                **existing = doc;
             }
             self.active = idx;
             return;
@@ -1215,18 +1238,32 @@ fn open_blank_document(s: &mut State) {
 }
 
 fn write_document_to_path(s: &mut State, path: PathBuf) {
-    let contents = {
+    let write_res: std::io::Result<ContentFingerprint> = (|| {
         let Some(doc) = s.active_document() else {
-            return;
+            return Err(std::io::Error::other("no active document"));
         };
-        doc.edit.text.clone()
-    };
-    match std::fs::write(&path, &contents) {
-        Ok(()) => {
+        let file = File::create(&path)?;
+        let mut writer = HashingIoWriter::new(BufWriter::new(file));
+        match doc.mode {
+            DocumentMode::Source => {
+                writer.write_all(doc.edit.text.as_bytes())?;
+            }
+            DocumentMode::Preview => {
+                writer = doc.blocks.write_markdown_io(writer)?;
+            }
+        }
+        writer.flush()?;
+        Ok(writer.finish())
+    })();
+    if s.active_document().is_none() {
+        return;
+    }
+    match write_res {
+        Ok(fp) => {
             if let Some(doc) = s.active_document_mut() {
-                doc.saved_text = contents;
+                doc.saved_fingerprint = fp;
                 doc.origin = DocumentOrigin::File(path.clone());
-                doc.update_dirty_flag();
+                doc.cached_dirty = false;
             }
             record_recent(&mut s.recent, path);
             s.error = None;
@@ -1306,17 +1343,10 @@ fn toggle_document_mode(s: &mut State) {
     s.outline_drag = None;
     s.outline_minimap_open = false;
     if let Some(document) = s.active_document_mut() {
-        document.clear_editor_focus();
-        document.mode = match document.mode {
-            DocumentMode::Preview => {
-                document.outline_open = false;
-                DocumentMode::Source
-            }
-            DocumentMode::Source => {
-                document.reload_blocks_from_markdown();
-                DocumentMode::Preview
-            }
-        };
+        match document.mode {
+            DocumentMode::Preview => document.switch_to_source(),
+            DocumentMode::Source => document.switch_to_preview(),
+        }
     }
 }
 
@@ -1673,8 +1703,7 @@ fn outline_toggle(document: &OpenDocument, lang: Language, k: &Kit) -> El {
             s.outline_minimap_open = false;
             if let Some(document) = s.active_document_mut() {
                 if document.mode == DocumentMode::Source {
-                    document.reload_blocks_from_markdown();
-                    document.mode = DocumentMode::Preview;
+                    document.switch_to_preview();
                     document.outline_open = true;
                     tx.instant();
                 } else {
@@ -2069,6 +2098,7 @@ struct CodeFrameMeta {
     expanded: bool,
     copied: bool,
     picker_open: bool,
+    is_mermaid: bool,
     lang: Language,
     full_source: String,
     full_lines: usize,
@@ -2097,6 +2127,7 @@ fn wrap_code_frame(card: El, language: Option<&str>, meta: CodeFrameMeta, k: &Ki
         expanded,
         copied,
         picker_open,
+        is_mermaid,
         lang,
         full_source,
         full_lines,
@@ -2105,7 +2136,7 @@ fn wrap_code_frame(card: El, language: Option<&str>, meta: CodeFrameMeta, k: &Ki
     let c = &k.c;
     let source = full_source;
     let lines = full_lines;
-    let collapsible = lines > COLLAPSE_LINE_COUNT;
+    let collapsible = !is_mermaid && lines > COLLAPSE_LINE_COUNT;
 
     let copy_label = if copied { t.copied } else { t.copy };
     let copy = Button::new(copy_label)
@@ -2121,7 +2152,25 @@ fn wrap_code_frame(card: El, language: Option<&str>, meta: CodeFrameMeta, k: &Ki
         .key(format!("copy-code-{index}"));
 
     let mut controls = row().center_y().gap(4.0);
-    if collapsible {
+    if is_mermaid {
+        let edit_btn = Button::new(t.edit)
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut State, tx| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.clear_editor_focus();
+                    doc.active_code_block = Some(block_id);
+                    doc.focused_block = Some(block_id);
+                    if let Some(edit) = find_code_block_mut(&mut doc.blocks, block_id) {
+                        edit.focused = true;
+                    }
+                    tx.focus(format!("code-editor-{block_id}/input"), false);
+                }
+            })
+            .build(k)
+            .key(format!("edit-code-{index}"));
+        controls = controls.child(edit_btn);
+    } else if collapsible {
         let toggle_label = if expanded {
             t.collapse.to_owned()
         } else {
@@ -2204,20 +2253,21 @@ fn rich_style_for_kit(k: &Kit) -> RichStyle {
 }
 
 fn find_rich_block_mut(
-    blocks: &mut [EditorBlock],
+    blocks: &mut BlockStore,
     block_id: u64,
 ) -> Option<(usize, &mut RichBlockKind, &mut TextEdit)> {
-    blocks.iter_mut().enumerate().find_map(|(i, b)| match b {
-        EditorBlock::Rich { id, kind, edit } if *id == block_id => Some((i, kind, edit)),
+    let idx = blocks.position_by_id(block_id)?;
+    match blocks.materialize_mut(idx)? {
+        EditorBlock::Rich { kind, edit, .. } => Some((idx, kind, edit)),
         _ => None,
-    })
+    }
 }
 
-fn find_code_block_mut(blocks: &mut [EditorBlock], block_id: u64) -> Option<&mut TextEdit> {
-    blocks.iter_mut().find_map(|b| match b {
-        EditorBlock::Code { id, edit, .. } if *id == block_id => Some(edit),
+fn find_code_block_mut(blocks: &mut BlockStore, block_id: u64) -> Option<&mut TextEdit> {
+    match blocks.materialize_by_id_mut(block_id)? {
+        EditorBlock::Code { edit, .. } => Some(edit),
         _ => None,
-    })
+    }
 }
 
 struct CodeCardSpec<'a> {
@@ -2232,6 +2282,22 @@ struct CodeCardSpec<'a> {
     lang: Language,
 }
 
+fn render_code_source_view(body: &str, language: Option<&str>, k: &Kit) -> El {
+    CodeView::new(body)
+        .language_opt(language.map(str::to_owned))
+        .style(TextStyle {
+            size: 13.0,
+            line_height: 20.0,
+            ..k.ty.mono
+        })
+        .line_numbers(false)
+        .plain()
+        .padding(14.0, 12.0)
+        .selectable(true)
+        .scroll_bar_styled(subtle_scrollbar_style(k))
+        .build(k)
+}
+
 fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) -> El {
     let CodeCardSpec {
         block_id,
@@ -2244,8 +2310,9 @@ fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) -> El {
         picker_open,
         lang,
     } = spec;
+    let is_mermaid = mermaid::is_mermaid_language(language);
     let full_lines = body.lines().count();
-    let collapsible = full_lines > COLLAPSE_LINE_COUNT;
+    let collapsible = !is_mermaid && full_lines > COLLAPSE_LINE_COUNT;
     let display_body = if collapsible && !expanded && full_lines > COLLAPSED_PREVIEW_LINES {
         preview_code_slice(body, COLLAPSED_PREVIEW_LINES)
     } else {
@@ -2257,11 +2324,26 @@ fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) -> El {
         expanded,
         copied,
         picker_open,
+        is_mermaid,
         lang,
         full_source: body.to_owned(),
         full_lines,
     };
-    let inner = if language.is_some_and(|l| l.eq_ignore_ascii_case("diff")) {
+    let inner = if is_mermaid {
+        let card_content = if body.trim().is_empty() {
+            render_code_source_view(body, language, k)
+        } else {
+            let max_diagram_w = (prose_w.min(760.0) - 2.0).max(240.0);
+            match mermaid::render_mermaid_drawing(block_id, body, max_diagram_w, k) {
+                Ok(diagram) => diagram,
+                Err(err_msg) => col()
+                    .w_full()
+                    .child(mermaid::render_mermaid_error_banner(block_id, &err_msg, k))
+                    .child(render_code_source_view(body, language, k)),
+            }
+        };
+        wrap_code_frame(card_content, language, meta, k)
+    } else if language.is_some_and(|l| l.eq_ignore_ascii_case("diff")) {
         let style = markdown_style(k, prose_w).prose_center(false);
         let raw = blocks::serialize_code_block(fence, display_body);
         let lang_owned = language.map(str::to_owned);
@@ -2291,6 +2373,7 @@ fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) -> El {
                         expanded: meta.expanded,
                         copied: meta.copied,
                         picker_open: meta.picker_open,
+                        is_mermaid: meta.is_mermaid,
                         lang: meta.lang,
                         full_source: meta.full_source.clone(),
                         full_lines: meta.full_lines,
@@ -2300,31 +2383,23 @@ fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) -> El {
             })
             .build(k)
     } else {
-        let code_view = CodeView::new(display_body)
-            .language_opt(language.map(str::to_owned))
-            .style(TextStyle {
-                size: 13.0,
-                line_height: 20.0,
-                ..k.ty.mono
-            })
-            .line_numbers(false)
-            .plain()
-            .padding(14.0, 12.0)
-            .selectable(true)
-            .scroll_bar_styled(subtle_scrollbar_style(k))
-            .build(k);
+        let code_view = render_code_source_view(display_body, language, k);
         wrap_code_frame(code_view, language, meta, k)
     };
     col()
         .key(format!("code-block-{block_id}"))
         .w_full()
-        .cursor(Cursor::Text)
+        .cursor(if is_mermaid {
+            Cursor::Pointer
+        } else {
+            Cursor::Text
+        })
         .on_press_tx(move |s: &mut State, tx| {
             if let Some(doc) = s.active_document_mut() {
                 doc.clear_editor_focus();
                 doc.active_code_block = Some(block_id);
                 doc.focused_block = Some(block_id);
-                if let Some(edit) = find_code_block_mut(&mut doc.doc_blocks, block_id) {
+                if let Some(edit) = find_code_block_mut(&mut doc.blocks, block_id) {
                     edit.focused = true;
                 }
                 tx.focus(format!("code-editor-{block_id}/input"), false);
@@ -2339,6 +2414,7 @@ fn render_code_editor_card(
     language: Option<&str>,
     edit: &TextEdit,
     code_index: usize,
+    prose_w: f32,
     k: &Kit,
     copied: bool,
     picker_open: bool,
@@ -2346,6 +2422,7 @@ fn render_code_editor_card(
 ) -> El {
     let t = strings(lang);
     let c = &k.c;
+    let is_mermaid = mermaid::is_mermaid_language(language);
     let hairline = k.alpha(c.text_base, if k.dark { 0.18 } else { 0.09 });
     let fill = k.alpha(c.text_base, if k.dark { 0.09 } else { 0.032 });
     let header_fill = k.alpha(c.text_base, if k.dark { 0.12 } else { 0.052 });
@@ -2400,12 +2477,12 @@ fn render_code_editor_card(
             let doc = s
                 .active_document_mut()
                 .expect("code editor requires an open document");
-            find_code_block_mut(&mut doc.doc_blocks, block_id).unwrap_or(&mut doc.fallback_edit)
+            find_code_block_mut(&mut doc.blocks, block_id).unwrap_or(&mut doc.fallback_edit)
         })
         .on_change(move |s: &mut State, _| {
             if let Some(doc) = s.active_document_mut() {
                 doc.bump_block_rev(block_id);
-                doc.sync_blocks_to_markdown();
+                doc.mark_blocks_modified();
             }
         })
         .on_submit(|s: &mut State, _| {
@@ -2431,7 +2508,7 @@ fn render_code_editor_card(
         .build(k)
         .key(format!("code-editor-{block_id}"));
 
-    col()
+    let mut card = col()
         .key(format!("code-block-{block_id}"))
         .w_full()
         .max_w(760.0)
@@ -2441,7 +2518,24 @@ fn render_code_editor_card(
         .radius(8.0)
         .clip_rounded(8.0)
         .child(header)
-        .child(editor)
+        .child(editor);
+
+    if is_mermaid && !edit.text.trim().is_empty() {
+        let max_diagram_w = (prose_w.min(760.0) - 2.0).max(240.0);
+        let live_content =
+            match mermaid::render_mermaid_drawing(block_id, &edit.text, max_diagram_w, k) {
+                Ok(diagram) => diagram,
+                Err(err_msg) => mermaid::render_mermaid_error_banner(block_id, &err_msg, k),
+            };
+        card = card.child(el().w_full().h(0.5).fill(hairline)).child(
+            col()
+                .key(format!("mermaid-live-preview-{block_id}"))
+                .w_full()
+                .child(live_content),
+        );
+    }
+
+    card
 }
 
 fn rich_text_style(kind: RichBlockKind, k: &Kit) -> TextStyle {
@@ -2471,91 +2565,6 @@ fn rich_text_style(kind: RichBlockKind, k: &Kit) -> TextStyle {
             line_height: 25.0,
             ..k.ty.body
         },
-    }
-}
-
-fn estimate_wrapped_lines(text: &str, font_size: f32, avail_w: f32) -> usize {
-    let eff_w = avail_w.max(font_size);
-    let ascii_w = font_size * 0.56;
-    let wide_w = font_size * 1.02;
-    let mut total = 0usize;
-    for line in text.split('\n') {
-        let mut line_w = 0.0f32;
-        for ch in line.chars() {
-            line_w += if ch.is_ascii() { ascii_w } else { wide_w };
-        }
-        total += ((line_w / eff_w).ceil() as usize).max(1);
-    }
-    total.max(1)
-}
-
-fn estimate_block_height(
-    prev: Option<&EditorBlock>,
-    block: &EditorBlock,
-    expanded_code: bool,
-) -> f32 {
-    const PROSE_W: f32 = 760.0;
-    let top_gap = collapsed_editor_gap(prev, block);
-    match block {
-        EditorBlock::Rich { kind, edit, .. } => {
-            let (font_size, lh) = match kind {
-                RichBlockKind::Heading(lvl) => match (*lvl).clamp(1, 6) {
-                    1 => (26.0, 36.0),
-                    2 => (20.0, 30.0),
-                    3 => (16.5, 25.0),
-                    4 => (15.0, 22.5),
-                    _ => (14.0, 21.0),
-                },
-                RichBlockKind::Quote => (14.5, 23.0),
-                _ => (15.0, 25.0),
-            };
-            let indent = match kind {
-                RichBlockKind::Quote => 17.0,
-                RichBlockKind::Bullet(lvl)
-                | RichBlockKind::Numbered(lvl)
-                | RichBlockKind::Task { level: lvl, .. } => {
-                    ((*lvl as f32) * 20.0 + 24.0).min(240.0)
-                }
-                RichBlockKind::Heading(_) | RichBlockKind::Paragraph => 0.0,
-            };
-            let avail_w = (PROSE_W - indent).max(120.0);
-            let lines = estimate_wrapped_lines(&edit.text, font_size, avail_w);
-            let extra = if matches!(kind, RichBlockKind::Quote) {
-                2.0
-            } else {
-                0.0
-            };
-            top_gap + lines as f32 * lh + extra
-        }
-        EditorBlock::Code { edit, .. } => {
-            let full_lines = edit.text.lines().count().max(1);
-            let collapsible = full_lines > COLLAPSE_LINE_COUNT;
-            if collapsible && !expanded_code {
-                top_gap + 32.0 + COLLAPSED_CODE_HEIGHT + 1.0
-            } else {
-                top_gap + 32.0 + (full_lines as f32 * 20.0 + 24.0) + 1.0
-            }
-        }
-        EditorBlock::Table { table, .. } => {
-            let cols = table.col_count().max(1);
-            let col_w =
-                ((PROSE_W - 2.0 - cols.saturating_sub(1) as f32) / cols as f32 - 24.0).max(48.0);
-            let row_height = |cells: &[TextEdit]| -> f32 {
-                let max_lines = cells
-                    .iter()
-                    .map(|c| estimate_wrapped_lines(&c.text, 13.5, col_w))
-                    .max()
-                    .unwrap_or(1);
-                (max_lines as f32 * 21.0 + 16.0).max(37.0)
-            };
-            let mut total_rows_h = row_height(&table.headers);
-            for row_cells in &table.rows {
-                total_rows_h += 1.0 + row_height(row_cells);
-            }
-            top_gap + total_rows_h + 2.0
-        }
-        EditorBlock::Rule { .. } => top_gap + 21.0,
-        EditorBlock::Html { raw, .. } => top_gap + raw.lines().count().max(1) as f32 * 22.0 + 12.0,
     }
 }
 
@@ -2640,23 +2649,13 @@ fn rich_block_widget(
                 let doc = s
                     .active_document_mut()
                     .expect("rich edit requires an open document");
-                find_rich_block_mut(&mut doc.doc_blocks, block_id)
+                find_rich_block_mut(&mut doc.blocks, block_id)
                     .map_or(&mut doc.fallback_edit, |(_, _, e)| e)
             })
             .on_focus_change(move |s: &mut State, focused, _| {
                 if let Some(doc) = s.active_document_mut() {
                     if focused {
-                        for b in &mut doc.doc_blocks {
-                            if b.id() != block_id {
-                                if let EditorBlock::Rich { edit, .. }
-                                | EditorBlock::Code { edit, .. } = b
-                                {
-                                    edit.focused = false;
-                                } else if let EditorBlock::Table { table, .. } = b {
-                                    table.clear_focus();
-                                }
-                            }
-                        }
+                        doc.blocks.clear_focus_except(Some(block_id));
                         doc.focused_block = Some(block_id);
                         doc.active_code_block = None;
                         doc.block_menu = None;
@@ -2670,9 +2669,7 @@ fn rich_block_widget(
                 if let Some(doc) = s.active_document_mut() {
                     doc.slash_dismissed_block = None;
                     let mut refresh_meta = false;
-                    if let Some((_, kind, edit)) =
-                        find_rich_block_mut(&mut doc.doc_blocks, block_id)
-                    {
+                    if let Some((_, kind, edit)) = find_rich_block_mut(&mut doc.blocks, block_id) {
                         let prev_kind = *kind;
                         if !apply_block_input_rule(kind, edit) {
                             apply_inline_input_rule(edit);
@@ -2702,7 +2699,7 @@ fn rich_block_widget(
                     if refresh_meta {
                         doc.refresh_block_metadata();
                     }
-                    doc.sync_blocks_to_markdown();
+                    doc.mark_blocks_modified();
                 }
             })
             .on_input_paste(move |s: &mut State, content, _| {
@@ -2714,8 +2711,7 @@ fn rich_block_widget(
                     return false;
                 };
                 let outcome = {
-                    let Some((_, _, edit)) = find_rich_block_mut(&mut doc.doc_blocks, block_id)
-                    else {
+                    let Some((_, _, edit)) = find_rich_block_mut(&mut doc.blocks, block_id) else {
                         return false;
                     };
                     handle_smart_paste(edit, content, doc_path.as_deref(), lang)
@@ -2725,7 +2721,7 @@ fn rich_block_widget(
                     SmartPasteOutcome::Applied => {
                         let mut refresh_meta = false;
                         if let Some((_, kind, edit)) =
-                            find_rich_block_mut(&mut doc.doc_blocks, block_id)
+                            find_rich_block_mut(&mut doc.blocks, block_id)
                         {
                             let prev_kind = *kind;
                             apply_block_input_rule(kind, edit);
@@ -2739,7 +2735,7 @@ fn rich_block_widget(
                         if refresh_meta {
                             doc.refresh_block_metadata();
                         }
-                        doc.sync_blocks_to_markdown();
+                        doc.mark_blocks_modified();
                         s.error = None;
                         true
                     }
@@ -2754,12 +2750,17 @@ fn rich_block_widget(
                 let Some(doc) = s.active_document_mut() else {
                     return false;
                 };
-                let Some(idx) = doc.doc_blocks.iter().position(|b| b.id() == block_id) else {
+                let Some(idx) = doc.blocks.position_by_id(block_id) else {
                     return false;
                 };
 
-                if let Some(q) = active_slash_query(&doc.doc_blocks[idx], doc.slash_dismissed_block)
-                {
+                let slash_q = doc
+                    .blocks
+                    .with_block(idx, doc.focused_block, |b| {
+                        active_slash_query(b, doc.slash_dismissed_block).map(str::to_owned)
+                    })
+                    .flatten();
+                if let Some(q) = slash_q.as_deref() {
                     let cmds = filter_commands(q);
                     if !cmds.is_empty() {
                         if ev.key == Key::Down {
@@ -2791,11 +2792,11 @@ fn rich_block_widget(
                         doc.open_link_popover(block_id, None, tx);
                         return true;
                     }
-                    if let EditorBlock::Rich { edit, .. } = &mut doc.doc_blocks[idx]
+                    if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(idx)
                         && apply_rich_format(edit, fmt)
                     {
                         doc.bump_block_rev(block_id);
-                        doc.sync_blocks_to_markdown();
+                        doc.mark_blocks_modified();
                         return true;
                     }
                 }
@@ -2804,8 +2805,8 @@ fn rich_block_widget(
                     && !ev.mods.ctrl
                     && !ev.mods.cmd
                     && !ev.mods.alt
-                    && let EditorBlock::Rich { kind, .. } = &mut doc.doc_blocks[idx]
-                    && kind.is_list()
+                    && doc.blocks.list_level_at(idx).is_some()
+                    && let Some(EditorBlock::Rich { kind, .. }) = doc.blocks.materialize_mut(idx)
                     && let Some(lvl) = kind.list_level()
                 {
                     let next_lvl = if ev.mods.shift {
@@ -2815,16 +2816,20 @@ fn rich_block_widget(
                     };
                     *kind = kind.with_list_level(next_lvl);
                     doc.bump_block_rev(block_id);
-                    doc.sync_blocks_to_markdown();
+                    doc.mark_blocks_modified();
                     return true;
                 }
 
                 if ev.key == Key::Backspace && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt {
-                    let at_start = doc.doc_blocks[idx]
-                        .rich_edit()
-                        .is_some_and(|e| e.anchor == 0 && e.focus == 0);
+                    let at_start = doc
+                        .blocks
+                        .with_block(idx, doc.focused_block, |b| {
+                            b.rich_edit().is_some_and(|e| e.anchor == 0 && e.focus == 0)
+                        })
+                        .unwrap_or(false);
                     if at_start {
-                        if let EditorBlock::Rich { kind, .. } = &mut doc.doc_blocks[idx]
+                        if let Some(EditorBlock::Rich { kind, .. }) =
+                            doc.blocks.materialize_mut(idx)
                             && *kind != RichBlockKind::Paragraph
                         {
                             *kind = match *kind {
@@ -2839,41 +2844,34 @@ fn rich_block_widget(
                             };
                             doc.bump_block_rev(block_id);
                             doc.refresh_block_metadata();
-                            doc.sync_blocks_to_markdown();
+                            doc.mark_blocks_modified();
                             return true;
                         }
                         if idx > 0 {
-                            if let Some(prev_rich) =
-                                doc.doc_blocks.get(idx - 1).and_then(|b| match b {
-                                    EditorBlock::Rich { id, .. } => Some(*id),
-                                    _ => None,
-                                })
-                            {
-                                let removed = doc.doc_blocks.remove(idx);
+                            if doc.blocks.is_rich_at(idx - 1) {
+                                let prev_rich = doc.blocks.id_at(idx - 1).unwrap_or(0);
+                                let removed = doc.blocks.remove_block_taking(idx);
                                 if let (
                                     Some(EditorBlock::Rich {
                                         edit: left_edit, ..
                                     }),
-                                    EditorBlock::Rich {
+                                    Some(EditorBlock::Rich {
                                         edit: right_edit, ..
-                                    },
-                                ) = (doc.doc_blocks.get_mut(idx - 1), removed)
+                                    }),
+                                ) = (doc.blocks.materialize_mut(idx - 1), removed)
                                 {
                                     merge_rich_edits(left_edit, &right_edit);
                                     doc.focused_block = Some(prev_rich);
                                     doc.bump_block_rev(prev_rich);
                                     doc.refresh_block_metadata();
-                                    doc.sync_blocks_to_markdown();
+                                    doc.mark_blocks_modified();
                                     tx.focus(format!("rich-block-{prev_rich}"), false);
                                     return true;
                                 }
-                            } else if matches!(
-                                doc.doc_blocks.get(idx - 1),
-                                Some(EditorBlock::Rule { .. })
-                            ) {
-                                doc.doc_blocks.remove(idx - 1);
+                            } else if doc.blocks.is_rule_at(idx - 1) {
+                                doc.blocks.remove_block(idx - 1);
                                 doc.refresh_block_metadata();
-                                doc.sync_blocks_to_markdown();
+                                doc.mark_blocks_modified();
                                 return true;
                             }
                         }
@@ -2881,22 +2879,19 @@ fn rich_block_widget(
                 }
 
                 if !ev.mods.shift && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
-                    let caret_info = doc.doc_blocks[idx]
-                        .rich_edit()
-                        .map(|e| (e.anchor, e.focus, e.text.len(), e.text.contains('\n')));
+                    let caret_info = doc
+                        .blocks
+                        .with_block(idx, doc.focused_block, |b| {
+                            b.rich_edit()
+                                .map(|e| (e.anchor, e.focus, e.text.len(), e.text.contains('\n')))
+                        })
+                        .flatten();
                     if let Some((a, f, len, multiline)) = caret_info
                         && a == f
                     {
                         if (ev.key == Key::Left || (ev.key == Key::Up && !multiline))
                             && a == 0
-                            && let Some(prev_id) =
-                                doc.doc_blocks[..idx].iter().rev().find_map(|b| {
-                                    if let EditorBlock::Rich { id, .. } = b {
-                                        Some(*id)
-                                    } else {
-                                        None
-                                    }
-                                })
+                            && let Some(prev_id) = doc.blocks.prev_rich_id_before(idx)
                         {
                             doc.focus_rich_block(prev_id, Some(usize::MAX));
                             tx.focus(format!("rich-block-{prev_id}"), false);
@@ -2904,13 +2899,7 @@ fn rich_block_widget(
                         }
                         if (ev.key == Key::Right || (ev.key == Key::Down && !multiline))
                             && a == len
-                            && let Some(next_id) = doc.doc_blocks[idx + 1..].iter().find_map(|b| {
-                                if let EditorBlock::Rich { id, .. } = b {
-                                    Some(*id)
-                                } else {
-                                    None
-                                }
-                            })
+                            && let Some(next_id) = doc.blocks.next_rich_id_after(idx)
                         {
                             doc.focus_rich_block(next_id, Some(0));
                             tx.focus(format!("rich-block-{next_id}"), false);
@@ -2931,12 +2920,17 @@ fn rich_block_widget(
                 let Some(doc) = s.active_document_mut() else {
                     return;
                 };
-                let Some(idx) = doc.doc_blocks.iter().position(|b| b.id() == block_id) else {
+                let Some(idx) = doc.blocks.position_by_id(block_id) else {
                     return;
                 };
 
-                if let Some(q) = active_slash_query(&doc.doc_blocks[idx], doc.slash_dismissed_block)
-                {
+                let slash_q = doc
+                    .blocks
+                    .with_block(idx, doc.focused_block, |b| {
+                        active_slash_query(b, doc.slash_dismissed_block).map(str::to_owned)
+                    })
+                    .flatten();
+                if let Some(q) = slash_q.as_deref() {
                     let cmds = filter_commands(q);
                     if !cmds.is_empty() {
                         let cmd = cmds[doc.slash_selected.min(cmds.len() - 1)];
@@ -2945,84 +2939,103 @@ fn rich_block_widget(
                     }
                 }
 
-                let trimmed = doc.doc_blocks[idx]
-                    .rich_edit()
-                    .map_or("", |e| e.text.trim())
-                    .to_owned();
+                let trimmed = doc
+                    .blocks
+                    .with_block(idx, doc.focused_block, |b| {
+                        b.rich_edit().map_or("", |e| e.text.trim()).to_owned()
+                    })
+                    .unwrap_or_default();
 
                 if trimmed == "---" || trimmed == "***" {
                     let rule_id = doc.alloc_block_id();
-                    doc.doc_blocks[idx] = EditorBlock::Rule { id: rule_id };
+                    doc.blocks
+                        .replace_block(idx, EditorBlock::Rule { id: rule_id });
                     doc.insert_paragraph_at(idx + 1, tx);
                     return;
                 }
 
                 if let Some(info) = trimmed.strip_prefix("```") {
-                    let lang = info.trim();
-                    if !lang.contains(char::is_whitespace) && !lang.contains('`') {
+                    let lang_tok = info.trim();
+                    if !lang_tok.contains(char::is_whitespace) && !lang_tok.contains('`') {
                         let code_id = doc.alloc_block_id();
-                        let language = (!lang.is_empty()).then(|| lang.to_owned());
+                        let language = (!lang_tok.is_empty()).then(|| lang_tok.to_owned());
                         let mut edit = TextEdit::new("");
                         edit.focused = true;
-                        doc.doc_blocks[idx] = EditorBlock::Code {
-                            id: code_id,
-                            language,
-                            fence: FenceKind::Fenced {
-                                marker: '`',
-                                len: 3,
-                                info: lang.to_owned(),
-                                indent: String::new(),
+                        doc.blocks.replace_block(
+                            idx,
+                            EditorBlock::Code {
+                                id: code_id,
+                                language,
+                                fence: FenceKind::Fenced {
+                                    marker: '`',
+                                    len: 3,
+                                    info: lang_tok.to_owned(),
+                                    indent: String::new(),
+                                },
+                                edit,
                             },
-                            edit,
-                        };
+                        );
                         doc.focused_block = Some(code_id);
                         doc.active_code_block = Some(code_id);
                         doc.refresh_block_metadata();
-                        doc.sync_blocks_to_markdown();
+                        doc.mark_blocks_modified();
                         tx.focus(format!("code-editor-{code_id}/input"), false);
                         return;
                     }
                 }
 
-                if let EditorBlock::Rich { kind, edit, .. } = &mut doc.doc_blocks[idx] {
+                let split_res = if let Some(EditorBlock::Rich { kind, edit, .. }) =
+                    doc.blocks.materialize_mut(idx)
+                {
                     if edit.text.trim().is_empty()
                         && (kind.is_list() || *kind == RichBlockKind::Quote)
                     {
                         *kind = RichBlockKind::Paragraph;
+                        None
+                    } else {
+                        let split_at = edit.focus.min(edit.text.len());
+                        let (left_edit, mut right_edit) = split_rich_edit(edit, split_at);
+                        *edit = left_edit;
+                        let cur_kind = *kind;
+                        let next_kind = match cur_kind {
+                            RichBlockKind::Heading(_) | RichBlockKind::Quote => {
+                                RichBlockKind::Paragraph
+                            }
+                            RichBlockKind::Task { level, .. } => RichBlockKind::Task {
+                                level,
+                                checked: false,
+                            },
+                            other => other,
+                        };
+                        right_edit.focused = true;
+                        Some((next_kind, right_edit))
+                    }
+                } else {
+                    return;
+                };
+
+                match split_res {
+                    None => {
                         doc.bump_block_rev(block_id);
                         doc.refresh_block_metadata();
-                        doc.sync_blocks_to_markdown();
-                        return;
+                        doc.mark_blocks_modified();
                     }
-                    let split_at = edit.focus.min(edit.text.len());
-                    let (left_edit, mut right_edit) = split_rich_edit(edit, split_at);
-                    *edit = left_edit;
-                    let cur_kind = *kind;
-                    let next_kind = match cur_kind {
-                        RichBlockKind::Heading(_) | RichBlockKind::Quote => {
-                            RichBlockKind::Paragraph
-                        }
-                        RichBlockKind::Task { level, .. } => RichBlockKind::Task {
-                            level,
-                            checked: false,
-                        },
-                        other => other,
-                    };
-                    let new_id = doc.alloc_block_id();
-                    right_edit.focused = true;
-                    doc.doc_blocks.insert(
-                        idx + 1,
-                        EditorBlock::Rich {
-                            id: new_id,
-                            kind: next_kind,
-                            edit: right_edit,
-                        },
-                    );
-                    doc.focus_rich_block(new_id, Some(0));
-                    doc.bump_block_rev(block_id);
-                    doc.refresh_block_metadata();
-                    doc.sync_blocks_to_markdown();
-                    tx.focus(format!("rich-block-{new_id}"), false);
+                    Some((next_kind, right_edit)) => {
+                        let new_id = doc.alloc_block_id();
+                        doc.blocks.insert_block(
+                            idx + 1,
+                            EditorBlock::Rich {
+                                id: new_id,
+                                kind: next_kind,
+                                edit: right_edit,
+                            },
+                        );
+                        doc.focus_rich_block(new_id, Some(0));
+                        doc.bump_block_rev(block_id);
+                        doc.refresh_block_metadata();
+                        doc.mark_blocks_modified();
+                        tx.focus(format!("rich-block-{new_id}"), false);
+                    }
                 }
             })
     };
@@ -3103,14 +3116,13 @@ fn rich_block_widget(
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut State| {
                     if let Some(doc) = s.active_document_mut() {
-                        if let Some((_, kind, _)) =
-                            find_rich_block_mut(&mut doc.doc_blocks, block_id)
+                        if let Some((_, kind, _)) = find_rich_block_mut(&mut doc.blocks, block_id)
                             && let RichBlockKind::Task { checked: ch, .. } = kind
                         {
                             *ch = !*ch;
                         }
                         doc.bump_block_rev(block_id);
-                        doc.sync_blocks_to_markdown();
+                        doc.mark_blocks_modified();
                     }
                 });
             if checked {
@@ -3131,14 +3143,12 @@ fn rich_block_widget(
     }
 }
 
-fn compute_target_slot(
-    blocks: &[EditorBlock],
-    block_rects: &HashMap<u64, [f32; 4]>,
-    y: f32,
-) -> usize {
+fn compute_target_slot(blocks: &BlockStore, block_rects: &HashMap<u64, [f32; 4]>, y: f32) -> usize {
     let mut slot = 0usize;
-    for (i, block) in blocks.iter().enumerate() {
-        if let Some(rect) = block_rects.get(&block.id()) {
+    for i in 0..blocks.len() {
+        if let Some(id) = blocks.id_at(i)
+            && let Some(rect) = block_rects.get(&id)
+        {
             if y > rect[1] + rect[3] * 0.5 {
                 slot = i + 1;
             } else {
@@ -3191,7 +3201,7 @@ fn render_block_with_gutter(spec: GutterBlockSpec, content: El, lang: Language, 
         .cursor(Cursor::Pointer)
         .on_press_tx(move |s: &mut State, tx| {
             if let Some(doc) = s.active_document_mut()
-                && let Some(pos) = doc.doc_blocks.iter().position(|b| b.id() == block_id)
+                && let Some(pos) = doc.blocks.position_by_id(block_id)
             {
                 doc.insert_paragraph_at(pos + 1, tx);
             }
@@ -3224,7 +3234,7 @@ fn render_block_with_gutter(spec: GutterBlockSpec, content: El, lang: Language, 
             let Some(doc) = s.active_document_mut() else {
                 return;
             };
-            let Some(pos) = doc.doc_blocks.iter().position(|b| b.id() == block_id) else {
+            let Some(pos) = doc.blocks.position_by_id(block_id) else {
                 return;
             };
             match d.phase {
@@ -3250,8 +3260,7 @@ fn render_block_with_gutter(spec: GutterBlockSpec, content: El, lang: Language, 
                         }
                         if drag.moved {
                             let pointer_y = drag.origin_y + d.dy;
-                            drag.target_slot =
-                                compute_target_slot(&doc.doc_blocks, &rects, pointer_y);
+                            drag.target_slot = compute_target_slot(&doc.blocks, &rects, pointer_y);
                         }
                     }
                 }
@@ -3371,7 +3380,7 @@ fn markdown_document(
     prose_w: f32,
 ) -> El {
     let t = strings(lang);
-    let total_blocks = document.doc_blocks.len();
+    let total_blocks = document.blocks.len();
     if total_blocks == 0 {
         return col()
             .key("markdown-preview")
@@ -3415,15 +3424,13 @@ fn markdown_document(
         .virtual_rows_version((tab_id, document.structure_rev))
         .virtual_row_heights(|s: &State, i: usize| -> Option<f32> {
             let doc = s.active_document()?;
-            if i == doc.doc_blocks.len() {
+            if i == doc.blocks.len() {
                 return Some(96.0);
             }
             if let Some(c_idx) = doc.cached_code_indices.get(i).copied().flatten()
                 && doc.expanded_code.contains(&c_idx)
-                && let Some(block) = doc.doc_blocks.get(i)
             {
-                let prev = i.checked_sub(1).and_then(|p| doc.doc_blocks.get(p));
-                return Some(estimate_block_height(prev, block, true));
+                return Some(doc.blocks.estimate_slot_height(i, true));
             }
             doc.cached_row_heights.get(i).copied()
         })
@@ -3436,7 +3443,7 @@ fn markdown_document(
                 };
                 if let Some(k) = doc.cached_row_keys.get(i) {
                     Cow::Borrowed(k.as_str())
-                } else if i == doc.doc_blocks.len() {
+                } else if i == doc.blocks.len() {
                     Cow::Borrowed("append-block-area")
                 } else {
                     Cow::Borrowed("empty-row")
@@ -3447,7 +3454,7 @@ fn markdown_document(
                     return el().key("empty-row");
                 };
                 let doc_tab_id = s.active_tab().id;
-                let total = doc.doc_blocks.len();
+                let total = doc.blocks.len();
                 let drop_slot = doc
                     .block_drag
                     .as_ref()
@@ -3480,12 +3487,10 @@ fn markdown_document(
                         },
                     );
                 }
-                let Some(block) = doc.doc_blocks.get(idx) else {
+                let Some(block_id) = doc.blocks.id_at(idx) else {
                     return el().key("empty-row");
                 };
-                let block_id = block.id();
-                let prev_block = idx.checked_sub(1).and_then(|p| doc.doc_blocks.get(p));
-                let top_gap = collapsed_editor_gap(prev_block, block);
+                let top_gap = doc.blocks.collapsed_gap_at(idx);
                 let block_rev = doc.block_revs.get(&block_id).copied().unwrap_or(0);
                 let ordered_num = doc.cached_ordered_nums.get(idx).copied().flatten();
                 let code_idx = doc.cached_code_indices.get(idx).copied().flatten();
@@ -3502,162 +3507,173 @@ fn markdown_document(
                 let dragging_moved =
                     dragging_this && doc.block_drag.as_ref().is_some_and(|d| d.moved);
                 let drop_here = drop_slot == Some(idx);
-                let edit_sig = match block {
-                    EditorBlock::Rich { edit, .. } if focused_here => {
-                        (Some(edit_visual_sig(edit)), None)
-                    }
-                    EditorBlock::Rich { .. } => (None, None),
-                    EditorBlock::Code { edit, .. } if active_code_here => {
-                        (Some(edit_visual_sig(edit)), None)
-                    }
-                    EditorBlock::Code { .. } => (None, None),
-                    EditorBlock::Table { table, .. } => {
-                        let active_sig = if focused_here {
-                            table
-                                .cell(table.active_cell.0, table.active_cell.1)
-                                .map(edit_visual_sig)
-                        } else {
-                            None
-                        };
-                        (
-                            active_sig,
-                            Some((table.active_cell, table.headers.len(), table.rows.len())),
-                        )
-                    }
-                    EditorBlock::Rule { .. } | EditorBlock::Html { .. } => (None, None),
-                };
-                #[derive(Hash)]
-                struct RowVersion<E> {
-                    idx: usize,
-                    total: usize,
-                    block_rev: u64,
-                    top_gap_bits: u32,
-                    ordered_num: Option<usize>,
-                    code_idx: Option<usize>,
-                    flags: u16,
-                    edit_sig: E,
-                    prose_key: u32,
-                    lang: Language,
-                }
-                let flags = u16::from(focused_here)
-                    | (u16::from(active_code_here) << 1)
-                    | (u16::from(expanded_here) << 2)
-                    | (u16::from(copied_here) << 3)
-                    | (u16::from(lang_picker_here) << 4)
-                    | (u16::from(menu_open_here) << 5)
-                    | (u16::from(dragging_this) << 6)
-                    | (u16::from(dragging_moved) << 7)
-                    | (u16::from(drop_here) << 8)
-                    | (u16::from(dark) << 9);
-                let version = RowVersion {
-                    idx,
-                    total,
-                    block_rev,
-                    top_gap_bits: top_gap.to_bits(),
-                    ordered_num,
-                    code_idx,
-                    flags,
-                    edit_sig,
-                    prose_key,
-                    lang,
-                };
-                memo(format!("doc-row-{doc_tab_id}-{block_id}"), version, || {
-                    let inner = match block {
-                        EditorBlock::Rich { kind, edit, .. } => rich_block_widget(
-                            block_id,
-                            *kind,
-                            edit,
-                            ordered_num,
-                            rich_style,
-                            focused_here,
-                            lang,
-                            &row_kit,
-                        ),
-                        EditorBlock::Code {
-                            language,
-                            fence,
-                            edit,
-                            ..
-                        } => {
-                            let c_idx = code_idx.unwrap_or(0);
-                            if active_code_here {
-                                render_code_editor_card(
-                                    block_id,
-                                    language.as_deref(),
-                                    edit,
-                                    c_idx,
-                                    &row_kit,
-                                    copied_here,
-                                    lang_picker_here,
-                                    lang,
-                                )
-                            } else {
-                                render_code_card(
-                                    CodeCardSpec {
-                                        block_id,
-                                        fence,
-                                        language: language.as_deref(),
-                                        body: &edit.text,
-                                        code_index: c_idx,
-                                        expanded: expanded_here,
-                                        copied: copied_here,
-                                        picker_open: lang_picker_here,
-                                        lang,
-                                    },
-                                    prose_w,
-                                    &row_kit,
+
+                doc.blocks
+                    .with_block(idx, doc.focused_block, |block| {
+                        let edit_sig = match block {
+                            EditorBlock::Rich { edit, .. } if focused_here => {
+                                (Some(edit_visual_sig(edit)), None)
+                            }
+                            EditorBlock::Rich { .. } => (None, None),
+                            EditorBlock::Code { edit, .. } if active_code_here => {
+                                (Some(edit_visual_sig(edit)), None)
+                            }
+                            EditorBlock::Code { .. } => (None, None),
+                            EditorBlock::Table { table, .. } => {
+                                let active_sig = if focused_here {
+                                    table
+                                        .cell(table.active_cell.0, table.active_cell.1)
+                                        .map(edit_visual_sig)
+                                } else {
+                                    None
+                                };
+                                (
+                                    active_sig,
+                                    Some((
+                                        table.active_cell,
+                                        table.headers.len(),
+                                        table.rows.len(),
+                                    )),
                                 )
                             }
+                            EditorBlock::Rule { .. } | EditorBlock::Html { .. } => (None, None),
+                        };
+                        #[derive(Hash)]
+                        struct RowVersion<E> {
+                            idx: usize,
+                            total: usize,
+                            block_rev: u64,
+                            top_gap_bits: u32,
+                            ordered_num: Option<usize>,
+                            code_idx: Option<usize>,
+                            flags: u16,
+                            edit_sig: E,
+                            prose_key: u32,
+                            lang: Language,
                         }
-                        EditorBlock::Table { table, .. } => render_table_block(
-                            block_id,
+                        let flags = u16::from(focused_here)
+                            | (u16::from(active_code_here) << 1)
+                            | (u16::from(expanded_here) << 2)
+                            | (u16::from(copied_here) << 3)
+                            | (u16::from(lang_picker_here) << 4)
+                            | (u16::from(menu_open_here) << 5)
+                            | (u16::from(dragging_this) << 6)
+                            | (u16::from(dragging_moved) << 7)
+                            | (u16::from(drop_here) << 8)
+                            | (u16::from(dark) << 9);
+                        let version = RowVersion {
+                            idx,
+                            total,
                             block_rev,
-                            table,
-                            rich_style,
-                            focused_here,
-                            prose_w,
+                            top_gap_bits: top_gap.to_bits(),
+                            ordered_num,
+                            code_idx,
+                            flags,
+                            edit_sig,
+                            prose_key,
                             lang,
-                            &row_kit,
-                        ),
-                        EditorBlock::Rule { .. } => col()
-                            .key(format!("rich-rule-{block_id}"))
-                            .w_full()
-                            .py(10.0)
-                            .child(horizontal_rule(&row_kit)),
-                        EditorBlock::Html { raw, .. } => {
-                            let style = markdown_style(&row_kit, prose_w).prose_center(false);
-                            col().key(format!("rich-html-{block_id}")).w_full().child(
-                                Markdown::new(raw.clone())
-                                    .scroll_wide(true)
-                                    .wrap_anywhere(true)
-                                    .style(style)
-                                    .build(&row_kit),
+                        };
+                        memo(format!("doc-row-{doc_tab_id}-{block_id}"), version, || {
+                            let inner = match block {
+                                EditorBlock::Rich { kind, edit, .. } => rich_block_widget(
+                                    block_id,
+                                    *kind,
+                                    edit,
+                                    ordered_num,
+                                    rich_style,
+                                    focused_here,
+                                    lang,
+                                    &row_kit,
+                                ),
+                                EditorBlock::Code {
+                                    language,
+                                    fence,
+                                    edit,
+                                    ..
+                                } => {
+                                    let c_idx = code_idx.unwrap_or(0);
+                                    if active_code_here {
+                                        render_code_editor_card(
+                                            block_id,
+                                            language.as_deref(),
+                                            edit,
+                                            c_idx,
+                                            prose_w,
+                                            &row_kit,
+                                            copied_here,
+                                            lang_picker_here,
+                                            lang,
+                                        )
+                                    } else {
+                                        render_code_card(
+                                            CodeCardSpec {
+                                                block_id,
+                                                fence,
+                                                language: language.as_deref(),
+                                                body: &edit.text,
+                                                code_index: c_idx,
+                                                expanded: expanded_here,
+                                                copied: copied_here,
+                                                picker_open: lang_picker_here,
+                                                lang,
+                                            },
+                                            prose_w,
+                                            &row_kit,
+                                        )
+                                    }
+                                }
+                                EditorBlock::Table { table, .. } => render_table_block(
+                                    block_id,
+                                    block_rev,
+                                    table,
+                                    rich_style,
+                                    focused_here,
+                                    prose_w,
+                                    lang,
+                                    &row_kit,
+                                ),
+                                EditorBlock::Rule { .. } => col()
+                                    .key(format!("rich-rule-{block_id}"))
+                                    .w_full()
+                                    .py(10.0)
+                                    .child(horizontal_rule(&row_kit)),
+                                EditorBlock::Html { raw, .. } => {
+                                    let style =
+                                        markdown_style(&row_kit, prose_w).prose_center(false);
+                                    col().key(format!("rich-html-{block_id}")).w_full().child(
+                                        Markdown::new(raw.clone())
+                                            .scroll_wide(true)
+                                            .wrap_anywhere(true)
+                                            .style(style)
+                                            .build(&row_kit),
+                                    )
+                                }
+                            };
+
+                            let content = col()
+                                .key(format!("preview-block-{idx}"))
+                                .w_full()
+                                .child(inner);
+
+                            render_block_with_gutter(
+                                GutterBlockSpec {
+                                    block_id,
+                                    block_idx: idx,
+                                    badge: block.badge(),
+                                    top_gap,
+                                    always_show_handles: focused_here,
+                                    menu_open: menu_open_here,
+                                    dragging_this,
+                                    dragging_moved,
+                                    drop_here,
+                                },
+                                content,
+                                lang,
+                                &row_kit,
                             )
-                        }
-                    };
-
-                    let content = col()
-                        .key(format!("preview-block-{idx}"))
-                        .w_full()
-                        .child(inner);
-
-                    render_block_with_gutter(
-                        GutterBlockSpec {
-                            block_id,
-                            block_idx: idx,
-                            badge: block.badge(),
-                            top_gap,
-                            always_show_handles: focused_here,
-                            menu_open: menu_open_here,
-                            dragging_this,
-                            dragging_moved,
-                            drop_here,
-                        },
-                        content,
-                        lang,
-                        &row_kit,
-                    )
-                })
+                        })
+                    })
+                    .unwrap_or_else(|| el().key("empty-row"))
             },
         )
 }
@@ -4264,20 +4280,20 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .join("\n");
                 if let Some(doc) = s.active_document_mut() {
                     if let Some(fid) = doc.focused_block
-                        && let Some(block) = doc.doc_blocks.iter_mut().find(|b| b.id() == fid)
+                        && let Some(block) = doc.blocks.materialize_by_id_mut(fid)
                     {
                         match block {
                             EditorBlock::Rich { edit, .. } => {
                                 edit.insert(&md);
                                 doc.bump_block_rev(fid);
-                                doc.sync_blocks_to_markdown();
+                                doc.mark_blocks_modified();
                             }
                             EditorBlock::Table { table, .. } => {
                                 let (ar, ac) = table.active_cell;
                                 if let Some(cell) = table.cell_mut(ar, ac) {
                                     cell.insert(&md);
                                     doc.bump_block_rev(fid);
-                                    doc.sync_blocks_to_markdown();
+                                    doc.mark_blocks_modified();
                                 }
                             }
                             EditorBlock::Code { .. }
@@ -4289,13 +4305,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         doc.update_dirty_flag();
                     } else {
                         let new_id = doc.alloc_block_id();
-                        doc.doc_blocks.push(EditorBlock::Rich {
+                        doc.blocks.push_block(EditorBlock::Rich {
                             id: new_id,
                             kind: RichBlockKind::Paragraph,
                             edit: new_rich_edit(md, Vec::new()),
                         });
                         doc.refresh_block_metadata();
-                        doc.sync_blocks_to_markdown();
+                        doc.mark_blocks_modified();
                     }
                     doc.copied_block = None;
                 }
@@ -4377,7 +4393,7 @@ fn main() {
             ("source", |s| {
                 load_scene_doc(s);
                 if let Some(document) = s.active_document_mut() {
-                    document.mode = DocumentMode::Source;
+                    document.switch_to_source();
                 }
             }),
             ("blank", State::reset_to_empty),
@@ -4412,7 +4428,7 @@ fn main() {
             ("preview-edit", |s| {
                 load_scene_doc(s);
                 if let Some(document) = s.active_document_mut()
-                    && let Some(id) = document.doc_blocks.get(1).map(EditorBlock::id)
+                    && let Some(id) = document.blocks.id_at(1)
                 {
                     document.focus_rich_block(id, Some(12));
                 }
@@ -4420,7 +4436,8 @@ fn main() {
             ("preview-format-bar", |s| {
                 load_scene_doc(s);
                 if let Some(document) = s.active_document_mut()
-                    && let Some(EditorBlock::Rich { id, edit, .. }) = document.doc_blocks.get_mut(1)
+                    && let Some(EditorBlock::Rich { id, edit, .. }) =
+                        document.blocks.materialize_mut(1)
                 {
                     let block_id = *id;
                     let end = 12.min(edit.text.len());
@@ -4432,12 +4449,10 @@ fn main() {
             ("preview-table-edit", |s| {
                 load_scene_doc(s);
                 if let Some(document) = s.active_document_mut()
-                    && let Some(EditorBlock::Table { id, table }) = document
-                        .doc_blocks
-                        .iter_mut()
-                        .find(|b| matches!(b, EditorBlock::Table { .. }))
+                    && let Some(tid) = document.blocks.first_table_id()
+                    && let Some(EditorBlock::Table { table, .. }) =
+                        document.blocks.materialize_by_id_mut(tid)
                 {
-                    let tid = *id;
                     table.focus_cell(tid, 1, 0);
                     document.focused_block = Some(tid);
                 }
@@ -4445,12 +4460,10 @@ fn main() {
             ("preview-code-edit", |s| {
                 load_scene_doc(s);
                 if let Some(document) = s.active_document_mut()
-                    && let Some(EditorBlock::Code { id, edit, .. }) = document
-                        .doc_blocks
-                        .iter_mut()
-                        .find(|b| matches!(b, EditorBlock::Code { .. }))
+                    && let Some(cid) = document.blocks.first_code_id()
+                    && let Some(EditorBlock::Code { edit, .. }) =
+                        document.blocks.materialize_by_id_mut(cid)
                 {
-                    let cid = *id;
                     edit.focused = true;
                     document.active_code_block = Some(cid);
                     document.focused_block = Some(cid);
@@ -4463,8 +4476,8 @@ fn main() {
                     let mut edit = new_rich_edit("/", Vec::new());
                     edit.set_caret(1);
                     edit.focused = true;
-                    let pos = 2.min(document.doc_blocks.len());
-                    document.doc_blocks.insert(
+                    let pos = 2.min(document.blocks.len());
+                    document.blocks.insert_block(
                         pos,
                         EditorBlock::Rich {
                             id: new_id,
@@ -4502,12 +4515,10 @@ fn main() {
                     md.to_owned(),
                     PathBuf::from("wide-table.md"),
                 );
-                if let Some(EditorBlock::Table { id, table }) = doc
-                    .doc_blocks
-                    .iter_mut()
-                    .find(|b| matches!(b, EditorBlock::Table { .. }))
+                if let Some(tid) = doc.blocks.first_table_id()
+                    && let Some(EditorBlock::Table { table, .. }) =
+                        doc.blocks.materialize_by_id_mut(tid)
                 {
-                    let tid = *id;
                     table.focus_cell(tid, 1, 0);
                     doc.focused_block = Some(tid);
                 }
@@ -4744,10 +4755,10 @@ mod tests {
         rt.frame(0.0);
         click(&mut rt, "mode-toggle");
 
+        assert!(open_document(&rt.state).edit.text.is_empty());
         assert!(
             open_document(&rt.state)
-                .edit
-                .text
+                .markdown_text()
                 .ends_with("## Added live")
         );
         assert!(
@@ -5203,7 +5214,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
 
         let document = open_document(&s);
-        assert_eq!(document.edit.text, "# Loaded\n");
+        assert_eq!(document.markdown_text(), "# Loaded\n");
         assert_eq!(document.path(), Some(path.as_path()));
         assert_eq!(s.error, None);
         assert_eq!(document.mode, DocumentMode::Preview);
@@ -5214,10 +5225,10 @@ mod tests {
         let path = std::env::temp_dir().join(format!("mdx-missing-{}.md", std::process::id()));
         let mut s = State::default();
         open_blank_document(&mut s);
-        let before = open_document(&s).edit.text.clone();
+        let before = open_document(&s).markdown_text();
         load_file(&mut s, &path);
         let document = open_document(&s);
-        assert_eq!(document.edit.text, before);
+        assert_eq!(document.markdown_text(), before);
         assert_eq!(document.path(), None);
         assert!(s.error.as_deref().is_some_and(|e| e.contains("无法读取")));
     }
@@ -5301,8 +5312,8 @@ mod tests {
         let mut rt = runtime();
         rt.update(move |s, _| {
             let doc = open_document_mut(s);
-            doc.edit = TextEdit::new(document);
-            doc.reload_blocks_from_markdown();
+            doc.blocks = BlockStore::from_markdown(document, &mut doc.next_block_id);
+            doc.refresh_block_metadata();
         });
         rt.frame(0.0);
         click(&mut rt, "outline-toggle");
@@ -6075,7 +6086,7 @@ mod tests {
         assert!(!open_document(&rt.state).is_dirty());
         assert!(rt.find("active-block-input").is_none());
 
-        let para_id = open_document(&rt.state).doc_blocks[1].id();
+        let para_id = open_document(&rt.state).blocks.id_at(1).unwrap();
         let para_key = format!("rich-block-{para_id}");
         click(&mut rt, &para_key);
         rt.key(KeyEvent {
@@ -6090,20 +6101,20 @@ mod tests {
         assert!(open_document(&rt.state).is_dirty());
         assert!(
             open_document(&rt.state)
-                .edit
-                .text
+                .markdown_text()
                 .contains("继续编辑。（已就地编辑）")
         );
 
-        let fmt_para = open_document(&rt.state)
-            .doc_blocks
-            .iter()
-            .find(|b| matches!(b, EditorBlock::Rich { edit, .. } if edit.text.contains("段落支持")))
-            .expect("formatted paragraph")
-            .rich_edit()
-            .unwrap()
-            .text
-            .clone();
+        let doc = open_document(&rt.state);
+        let fmt_para = (0..doc.blocks.len())
+            .find_map(|i| {
+                doc.blocks.with_block(i, None, |b| {
+                    b.rich_edit()
+                        .filter(|e| e.text.contains("段落支持"))
+                        .map(|e| e.text.clone())
+                })?
+            })
+            .expect("formatted paragraph");
         assert!(!fmt_para.contains("**"));
         assert!(!fmt_para.contains("`inline code`"));
     }
@@ -6111,13 +6122,13 @@ mod tests {
     #[test]
     fn clicking_a_code_block_opens_inline_code_editor_and_preserves_fences() {
         let mut rt = runtime();
-        let (code_idx, code_id) = open_document(&rt.state)
-            .doc_blocks
-            .iter()
-            .enumerate()
-            .find(|(_, b)| b.is_code())
-            .map(|(i, b)| (i, b.id()))
-            .expect("sample has code block");
+        let (code_idx, code_id) = {
+            let doc = open_document(&rt.state);
+            (0..doc.blocks.len())
+                .find(|&i| doc.blocks.is_code_at(i))
+                .map(|i| (i, doc.blocks.id_at(i).unwrap()))
+                .expect("sample has code block")
+        };
         let block_key = format!("preview-block-{code_idx}");
         rt.update(|_, tx| tx.scroll_key_to(block_key.clone(), 140.0));
         rt.frame(1.0 / 60.0);
@@ -6134,7 +6145,7 @@ mod tests {
         click(&mut rt, "finish-code-edit");
 
         assert!(rt.find(&format!("code-editor-{code_id}")).is_none());
-        let text = &open_document(&rt.state).edit.text;
+        let text = open_document(&rt.state).markdown_text();
         assert!(text.contains("```rust\n"));
         assert!(text.contains("// inline edited\n```"));
     }
@@ -6151,26 +6162,26 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
 
         assert!(!open_document(&rt.state).is_dirty());
-        let task_id = open_document(&rt.state)
-            .doc_blocks
-            .iter()
-            .find(|b| {
-                matches!(
-                    b,
-                    EditorBlock::Rich {
-                        kind: RichBlockKind::Task { checked: false, .. },
-                        ..
-                    }
-                )
-            })
-            .expect("unchecked task")
-            .id();
+        let task_id = {
+            let doc = open_document(&rt.state);
+            (0..doc.blocks.len())
+                .find_map(|i| {
+                    doc.blocks.with_block(i, None, |b| match b {
+                        EditorBlock::Rich {
+                            id,
+                            kind: RichBlockKind::Task { checked: false, .. },
+                            ..
+                        } => Some(*id),
+                        _ => None,
+                    })?
+                })
+                .expect("unchecked task")
+        };
         click(&mut rt, &format!("task-check-{task_id}"));
 
         assert!(
             open_document(&rt.state)
-                .edit
-                .text
+                .markdown_text()
                 .contains("- [x] First task")
         );
         assert!(open_document(&rt.state).is_dirty());
@@ -6183,7 +6194,7 @@ mod tests {
         rt.update(|s, _| load_file(s, &path));
         rt.frame(0.0);
 
-        let body_id = open_document(&rt.state).doc_blocks[1].id();
+        let body_id = open_document(&rt.state).blocks.id_at(1).unwrap();
         click(&mut rt, &format!("rich-block-{body_id}"));
         rt.key(KeyEvent {
             key: Key::End,
@@ -6242,7 +6253,11 @@ mod tests {
         });
         rt.frame(0.0);
 
-        assert!(open_document(&rt.state).edit.text.contains("Appended line"));
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("Appended line")
+        );
     }
 
     #[test]
@@ -6277,13 +6292,15 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(rt.find("slash-menu").is_none());
         let code_id = open_document(&rt.state)
-            .doc_blocks
-            .iter()
-            .find(|b| b.is_code())
-            .expect("converted to code")
-            .id();
+            .blocks
+            .first_code_id()
+            .expect("converted to code");
         assert!(rt.find(&format!("code-editor-{code_id}")).is_some());
-        assert!(open_document(&rt.state).edit.text.contains("```\n```"));
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("```\n```")
+        );
 
         click(&mut rt, "block-add-0");
         rt.key(KeyEvent {
@@ -6297,15 +6314,20 @@ mod tests {
         });
         rt.frame(0.0);
         assert!(rt.find("slash-menu").is_none());
-        let heading = &open_document(&rt.state).doc_blocks[1];
-        assert!(matches!(
-            heading,
-            EditorBlock::Rich {
-                kind: RichBlockKind::Heading(2),
-                edit,
-                ..
-            } if edit.text.is_empty()
-        ));
+        let ok = open_document(&rt.state)
+            .blocks
+            .with_block(1, None, |heading| {
+                matches!(
+                    heading,
+                    EditorBlock::Rich {
+                        kind: RichBlockKind::Heading(2),
+                        edit,
+                        ..
+                    } if edit.text.is_empty()
+                )
+            })
+            .unwrap_or(false);
+        assert!(ok);
     }
 
     #[test]
@@ -6322,58 +6344,82 @@ mod tests {
             mods: Mods::default(),
         });
         rt.frame(0.0);
-        assert!(matches!(
-            &open_document(&rt.state).doc_blocks[1],
-            EditorBlock::Rich {
-                kind: RichBlockKind::Task { level: 0, checked: false },
-                edit,
-                ..
-            } if edit.text == "Watch"
-        ));
-        assert!(open_document(&rt.state).edit.text.contains("- [ ] Watch"));
+        assert!(
+            open_document(&rt.state)
+                .blocks
+                .with_block(1, None, |b| matches!(
+                    b,
+                    EditorBlock::Rich {
+                        kind: RichBlockKind::Task { level: 0, checked: false },
+                        edit,
+                        ..
+                    } if edit.text == "Watch"
+                ))
+                .unwrap_or(false)
+        );
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("- [ ] Watch")
+        );
 
         rt.key(KeyEvent {
             key: Key::Tab,
             mods: Mods::default(),
         });
         rt.frame(0.0);
-        assert!(matches!(
-            &open_document(&rt.state).doc_blocks[1],
-            EditorBlock::Rich {
-                kind: RichBlockKind::Task { level: 1, .. },
-                ..
-            }
-        ));
+        assert!(
+            open_document(&rt.state)
+                .blocks
+                .with_block(1, None, |b| matches!(
+                    b,
+                    EditorBlock::Rich {
+                        kind: RichBlockKind::Task { level: 1, .. },
+                        ..
+                    }
+                ))
+                .unwrap_or(false)
+        );
 
         rt.key(KeyEvent {
             key: Key::Enter,
             mods: Mods::default(),
         });
         rt.frame(0.0);
-        assert_eq!(open_document(&rt.state).doc_blocks.len(), 3);
-        assert!(matches!(
-            &open_document(&rt.state).doc_blocks[2],
-            EditorBlock::Rich {
-                kind: RichBlockKind::Task {
-                    level: 1,
-                    checked: false
-                },
-                ..
-            }
-        ));
+        assert_eq!(open_document(&rt.state).blocks.len(), 3);
+        assert!(
+            open_document(&rt.state)
+                .blocks
+                .with_block(2, None, |b| matches!(
+                    b,
+                    EditorBlock::Rich {
+                        kind: RichBlockKind::Task {
+                            level: 1,
+                            checked: false
+                        },
+                        ..
+                    }
+                ))
+                .unwrap_or(false)
+        );
 
         rt.key(KeyEvent {
             key: Key::Enter,
             mods: Mods::default(),
         });
         rt.frame(0.0);
-        assert!(matches!(
-            &open_document(&rt.state).doc_blocks[2],
-            EditorBlock::Rich {
-                kind: RichBlockKind::Paragraph,
-                ..
-            }
-        ));
+        assert!(
+            open_document(&rt.state)
+                .blocks
+                .with_block(2, None, |b| matches!(
+                    b,
+                    EditorBlock::Rich {
+                        kind: RichBlockKind::Paragraph,
+                        ..
+                    }
+                ))
+                .unwrap_or(false)
+        );
 
         rt.key(KeyEvent {
             key: Key::Text("`fmt`".into()),
@@ -6385,16 +6431,15 @@ mod tests {
         });
         rt.frame(0.0);
         assert_eq!(
-            open_document(&rt.state).doc_blocks[2]
-                .rich_edit()
-                .unwrap()
-                .text,
+            open_document(&rt.state)
+                .blocks
+                .with_block(2, None, |b| b.rich_edit().unwrap().text.clone())
+                .unwrap(),
             "fmt bold"
         );
         assert!(
             open_document(&rt.state)
-                .edit
-                .text
+                .markdown_text()
                 .contains("`fmt` **bold**")
         );
 
@@ -6409,7 +6454,11 @@ mod tests {
             mods: Mods::default(),
         });
         rt.frame(1.0 / 60.0);
-        assert!(open_document(&rt.state).edit.text.contains("```rust\n```"));
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("```rust\n```")
+        );
     }
 
     #[test]
@@ -6428,7 +6477,7 @@ mod tests {
         rt.frame(0.0);
 
         assert_eq!(
-            open_document(&rt.state).edit.text,
+            open_document(&rt.state).markdown_text(),
             "# First\n\nMiddle\n\nLast.\n"
         );
     }
@@ -6445,7 +6494,7 @@ mod tests {
         assert!(rt.find("block-menu").is_some());
         click(&mut rt, "block-convert-h2");
         assert_eq!(
-            open_document(&rt.state).edit.text,
+            open_document(&rt.state).markdown_text(),
             "# First\n\n## Second.\n"
         );
 
@@ -6453,21 +6502,21 @@ mod tests {
         click(&mut rt, "block-menu-up");
         assert!(rt.find("block-menu").is_none());
         assert_eq!(
-            open_document(&rt.state).edit.text,
+            open_document(&rt.state).markdown_text(),
             "## Second.\n\n# First\n"
         );
 
         click(&mut rt, "block-drag-0");
         click(&mut rt, "block-menu-duplicate");
         assert_eq!(
-            open_document(&rt.state).edit.text,
+            open_document(&rt.state).markdown_text(),
             "## Second.\n\n## Second.\n\n# First\n"
         );
 
         click(&mut rt, "block-drag-0");
         click(&mut rt, "block-menu-delete");
         assert_eq!(
-            open_document(&rt.state).edit.text,
+            open_document(&rt.state).markdown_text(),
             "## Second.\n\n# First\n"
         );
     }
@@ -6504,7 +6553,7 @@ mod tests {
 
         assert!(rt.find("block-drop-indicator").is_none());
         assert_eq!(
-            open_document(&rt.state).edit.text,
+            open_document(&rt.state).markdown_text(),
             "Second.\n\nThird.\n\n# First\n"
         );
     }
@@ -6512,13 +6561,13 @@ mod tests {
     #[test]
     fn format_toolbar_mounts_on_selection_with_block_picker_marks_and_link_popover() {
         let mut rt = runtime();
-        let para_id = open_document(&rt.state).doc_blocks[1].id();
+        let para_id = open_document(&rt.state).blocks.id_at(1).unwrap();
         click(&mut rt, &format!("rich-block-{para_id}"));
         assert!(rt.find("format-toolbar").is_none());
 
         rt.update(|s, _| {
             let doc = s.active_document_mut().unwrap();
-            let EditorBlock::Rich { edit, .. } = &mut doc.doc_blocks[1] else {
+            let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(1) else {
                 panic!("expected rich block");
             };
             let pos = edit.text.find("Claude Desktop").unwrap();
@@ -6533,8 +6582,7 @@ mod tests {
         click(&mut rt, "format-bold");
         assert!(
             open_document(&rt.state)
-                .edit
-                .text
+                .markdown_text()
                 .contains("**Claude Desktop**")
         );
         assert!(rt.find("format-toolbar").is_some());
@@ -6542,8 +6590,7 @@ mod tests {
         click(&mut rt, "format-bold");
         assert!(
             !open_document(&rt.state)
-                .edit
-                .text
+                .markdown_text()
                 .contains("**Claude Desktop**")
         );
 
@@ -6557,8 +6604,7 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(
             open_document(&rt.state)
-                .edit
-                .text
+                .markdown_text()
                 .contains("*Claude Desktop*")
         );
 
@@ -6572,8 +6618,7 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(
             open_document(&rt.state)
-                .edit
-                .text
+                .markdown_text()
                 .contains("*`Claude Desktop`*")
         );
 
@@ -6588,8 +6633,7 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(
             open_document(&rt.state)
-                .edit
-                .text
+                .markdown_text()
                 .contains("*~~`Claude Desktop`~~*")
         );
 
@@ -6598,8 +6642,7 @@ mod tests {
         click(&mut rt, "format-block-h2");
         assert!(
             open_document(&rt.state)
-                .edit
-                .text
+                .markdown_text()
                 .contains("## 一个贴近 *~~`Claude Desktop`~~*")
         );
 
@@ -6613,8 +6656,7 @@ mod tests {
         assert!(rt.find("link-popover").is_none());
         assert!(
             open_document(&rt.state)
-                .edit
-                .text
+                .markdown_text()
                 .contains("[*~~`Claude Desktop`~~*](https://feishu.cn)")
         );
     }
@@ -6633,11 +6675,11 @@ mod tests {
         let _ = std::fs::remove_file(&doc_path);
         let _ = std::fs::remove_dir_all(&dir);
 
-        let block_id = open_document(&rt.state).doc_blocks[0].id();
+        let block_id = open_document(&rt.state).blocks.id_at(0).unwrap();
         click(&mut rt, &format!("rich-block-{block_id}"));
         rt.update(|s, _| {
             let doc = s.active_document_mut().unwrap();
-            let EditorBlock::Rich { edit, .. } = &mut doc.doc_blocks[0] else {
+            let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(0) else {
                 panic!("expected rich block");
             };
             let pos = edit.text.find("guide").unwrap();
@@ -6650,7 +6692,7 @@ mod tests {
         rt.paste("https://example.com/docs");
         rt.frame(1.0 / 60.0);
         assert_eq!(
-            open_document(&rt.state).edit.text,
+            open_document(&rt.state).markdown_text(),
             "Read the [guide](https://example.com/docs).\n"
         );
 
@@ -6658,8 +6700,7 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(
             open_document(&rt.state)
-                .edit
-                .text
+                .markdown_text()
                 .contains("![shot](assets/shot.png)")
         );
     }
@@ -6669,11 +6710,9 @@ mod tests {
     {
         let mut rt = runtime();
         let table_id = open_document(&rt.state)
-            .doc_blocks
-            .iter()
-            .find(|b| matches!(b, EditorBlock::Table { .. }))
-            .expect("sample has table")
-            .id();
+            .blocks
+            .first_table_id()
+            .expect("sample has table");
         assert!(rt.find(&format!("rich-table-{table_id}")).is_some());
         assert!(rt.find("table-toolbar").is_none());
 
@@ -6690,8 +6729,7 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(
             open_document(&rt.state)
-                .edit
-                .text
+                .markdown_text()
                 .contains("`/var/lib/app-dev`")
         );
 
@@ -6736,8 +6774,7 @@ mod tests {
         assert!(rt.find("table-toolbar").is_some());
         assert!(
             open_document(&rt.state)
-                .edit
-                .text
+                .markdown_text()
                 .contains("| 列 1 | 列 2 |")
         );
     }
@@ -6745,13 +6782,13 @@ mod tests {
     #[test]
     fn code_block_language_picker_changes_language_in_preview_and_editor() {
         let mut rt = runtime();
-        let (code_idx, code_id) = open_document(&rt.state)
-            .doc_blocks
-            .iter()
-            .enumerate()
-            .find(|(_, b)| b.is_code())
-            .map(|(i, b)| (i, b.id()))
-            .expect("sample has code block");
+        let (code_idx, code_id) = {
+            let doc = open_document(&rt.state);
+            (0..doc.blocks.len())
+                .find(|&i| doc.blocks.is_code_at(i))
+                .map(|i| (i, doc.blocks.id_at(i).unwrap()))
+                .expect("sample has code block")
+        };
         rt.update(|_, tx| tx.scroll_key_to(format!("preview-block-{code_idx}"), 140.0));
         rt.frame(1.0 / 60.0);
 
@@ -6769,7 +6806,7 @@ mod tests {
         click(&mut rt, "code-lang-opt-go");
         assert!(rt.find("code-lang-picker").is_none());
         assert!(rt.find(&format!("code-editor-{code_id}")).is_none());
-        assert!(open_document(&rt.state).edit.text.contains("```go\n"));
+        assert!(open_document(&rt.state).markdown_text().contains("```go\n"));
         assert!(open_document(&rt.state).is_dirty());
 
         click(&mut rt, &format!("code-block-{code_id}"));
@@ -6791,7 +6828,11 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(rt.find("code-lang-picker").is_none());
         assert!(rt.find(&format!("code-editor-{code_id}")).is_some());
-        assert!(open_document(&rt.state).edit.text.contains("```python\n"));
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("```python\n")
+        );
 
         click(&mut rt, &format!("code-lang-{code_id}"));
         assert!(rt.find("code-lang-picker").is_some());
@@ -6808,30 +6849,27 @@ mod tests {
         assert!(rt.find("code-lang-picker").is_none());
         assert!(
             open_document(&rt.state)
-                .edit
-                .text
+                .markdown_text()
                 .contains("```\nfn main()")
         );
     }
 
     #[test]
     fn code_block_language_picker_supports_custom_language() {
-        let path = temp_markdown("code-lang-custom", "```\nflowchart LR\n  A --> B\n```\n");
+        let path = temp_markdown("code-lang-custom", "```\nDISPLAY 'HI'.\n```\n");
         let mut rt = runtime();
         rt.update(|s, _| load_file(s, &path));
         rt.frame(0.0);
         std::fs::remove_file(&path).unwrap();
 
         let code_id = open_document(&rt.state)
-            .doc_blocks
-            .iter()
-            .find(|b| b.is_code())
-            .expect("has code block")
-            .id();
+            .blocks
+            .first_code_id()
+            .expect("has code block");
         click(&mut rt, &format!("code-lang-{code_id}"));
         assert!(rt.find("code-lang-picker").is_some());
 
-        for ch in ["m", "e", "r", "m", "a", "i", "d"] {
+        for ch in ["c", "o", "b", "o", "l"] {
             rt.key(KeyEvent {
                 key: Key::Text(ch.into()),
                 mods: Mods::default(),
@@ -6847,9 +6885,8 @@ mod tests {
         assert!(rt.find("code-lang-picker").is_none());
         assert!(
             open_document(&rt.state)
-                .edit
-                .text
-                .starts_with("```mermaid\nflowchart LR\n")
+                .markdown_text()
+                .starts_with("```cobol\nDISPLAY 'HI'.\n")
         );
     }
 
@@ -7123,7 +7160,7 @@ mod tests {
             rt.frame(1.0 / 60.0);
         }
 
-        let total_blocks = open_document(&rt.state).doc_blocks.len();
+        let total_blocks = open_document(&rt.state).blocks.len();
         assert!(total_blocks > 75);
         let mounted_blocks = rt
             .elements()
@@ -7162,9 +7199,8 @@ mod tests {
         );
 
         let table_id = open_document(&rt.state)
-            .doc_blocks
-            .iter()
-            .find_map(|b| matches!(b, EditorBlock::Table { .. }).then_some(b.id()))
+            .blocks
+            .first_table_id()
             .expect("trailing table present");
         let cell = table::cell_key(table_id, 1, 0);
         assert!(rt.find(&cell).is_some());
@@ -7180,7 +7216,7 @@ mod tests {
         });
         rt.frame(1.0 / 60.0);
         assert!(open_document(&rt.state).is_dirty());
-        assert!(open_document(&rt.state).edit.text.contains("val1X"));
+        assert!(open_document(&rt.state).markdown_text().contains("val1X"));
     }
 
     #[test]
@@ -7248,12 +7284,8 @@ mod tests {
         }
 
         let tid = open_document(&rt.state)
-            .doc_blocks
-            .iter()
-            .find_map(|b| match b {
-                EditorBlock::Table { id, .. } => Some(*id),
-                _ => None,
-            })
+            .blocks
+            .first_table_id()
             .expect("wide table block exists");
 
         let elements = rt.elements();
@@ -7339,12 +7371,8 @@ mod tests {
         }
 
         let tid = open_document(&rt.state)
-            .doc_blocks
-            .iter()
-            .find_map(|b| match b {
-                EditorBlock::Table { id, .. } => Some(*id),
-                _ => None,
-            })
+            .blocks
+            .first_table_id()
             .expect("narrow table block exists");
 
         let elements = rt.elements();
@@ -7382,8 +7410,8 @@ mod tests {
 
         let (para_id, table_id) = {
             let doc = open_document(&rt.state);
-            let pid = doc.doc_blocks[0].id();
-            let tid = doc.doc_blocks[1].id();
+            let pid = doc.blocks.id_at(0).unwrap();
+            let tid = doc.blocks.id_at(1).unwrap();
             (pid, tid)
         };
         let elements = rt.elements();
@@ -7433,11 +7461,9 @@ mod tests {
         }
 
         let code_id = open_document(&rt.state)
-            .doc_blocks
-            .iter()
-            .find(|b| b.is_code())
-            .expect("code block exists")
-            .id();
+            .blocks
+            .first_code_id()
+            .expect("code block exists");
         assert!(
             rt.find("scroll-x").is_some(),
             "wide preview code block must mount horizontal scroll viewport"
@@ -7467,7 +7493,7 @@ mod tests {
             "unfocused rich/table blocks must not mount live text_input widgets"
         );
 
-        let para_id = open_document(&rt.state).doc_blocks[1].id();
+        let para_id = open_document(&rt.state).blocks.id_at(1).unwrap();
         click(&mut rt, &format!("rich-block-{para_id}"));
         let focused_textboxes = rt
             .elements()
@@ -7483,7 +7509,7 @@ mod tests {
             mods: Mods::default(),
         });
         rt.frame(1.0 / 60.0);
-        assert!(open_document(&rt.state).edit.text.contains('!'));
+        assert!(open_document(&rt.state).markdown_text().contains('!'));
     }
 
     #[test]
@@ -7507,7 +7533,7 @@ mod tests {
             code = big_code
         );
         let doc = OpenDocument::file(md, PathBuf::from("heights.md"));
-        assert_eq!(doc.cached_row_heights.len(), doc.doc_blocks.len());
+        assert_eq!(doc.cached_row_heights.len(), doc.blocks.len());
         assert!(doc.cached_row_heights[0] > 20.0);
         assert!(doc.cached_row_heights[1] > 20.0);
         assert!(
@@ -7838,5 +7864,206 @@ mod tests {
         click(&mut rt, "outline-toggle");
         assert!(rt.find("outline-minimap-anchor").is_some());
         assert!(rt.find("outline-minimap").is_some());
+    }
+
+    #[test]
+    fn dual_mode_single_source_of_truth_and_fingerprint_dirty_tracking() {
+        let initial = "# Heading\n\nInitial paragraph.\n";
+        let path = temp_markdown("single-source", initial);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+
+        {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.mode, DocumentMode::Preview);
+            assert!(doc.edit.text.is_empty());
+            assert!(!doc.blocks.is_empty());
+            assert!(!doc.is_dirty());
+        }
+
+        click(&mut rt, "mode-toggle");
+        {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.mode, DocumentMode::Source);
+            assert_eq!(doc.edit.text, initial);
+            assert!(doc.blocks.is_empty());
+            assert!(!doc.is_dirty());
+        }
+
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.edit.text.push_str("\nExtra line\n");
+            doc.update_dirty_flag();
+        });
+        assert!(open_document(&rt.state).is_dirty());
+
+        click(&mut rt, "mode-toggle");
+        {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.mode, DocumentMode::Preview);
+            assert!(doc.edit.text.is_empty());
+            assert!(doc.is_dirty());
+            assert!(doc.markdown_text().contains("Extra line"));
+        }
+
+        let last_idx = open_document(&rt.state).blocks.len() - 1;
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.delete_editor_block(last_idx);
+        });
+        assert!(!open_document(&rt.state).is_dirty());
+
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(1) {
+                edit.text.push_str(" Saved.");
+            }
+            doc.mark_blocks_modified();
+        });
+        assert!(open_document(&rt.state).is_dirty());
+
+        rt.update(|s, _| write_document_to_path(s, path.clone()));
+        assert!(!open_document(&rt.state).is_dirty());
+        let saved_disk = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(saved_disk.contains("Initial paragraph. Saved."));
+    }
+
+    #[test]
+    fn large_document_initial_mount_keeps_materialized_blocks_bounded() {
+        let mut md = String::from("# Big Doc\n\n");
+        for i in 0..420 {
+            md.push_str(&format!("Paragraph item {i} in a very long document.\n\n"));
+        }
+        let path = temp_markdown("lazy-large-doc", &md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let doc = open_document(&rt.state);
+        assert!(doc.blocks.len() > 400);
+        assert!(
+            doc.blocks.materialized_count() < 80,
+            "initial viewport should materialize far fewer than 80 blocks, got {}",
+            doc.blocks.materialized_count()
+        );
+    }
+
+    #[test]
+    fn mermaid_diagrams_render_edit_live_preview_handle_errors_and_switch_via_slash_and_picker() {
+        let md = concat!(
+            "# Diagrams\n\n",
+            "```mermaid\n",
+            "flowchart LR\n",
+            "    A[Client] --> B[Server]\n",
+            "```\n\n",
+            "```mermaid\n",
+            "kanban\n",
+            "    col[Invalid]\n",
+            "```\n",
+        );
+        let path = temp_markdown("mermaid-suite", md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let (valid_id, invalid_id) = {
+            let doc = open_document(&rt.state);
+            (
+                doc.blocks.id_at(1).expect("valid mermaid block"),
+                doc.blocks.id_at(2).expect("invalid mermaid block"),
+            )
+        };
+        assert!(rt.find(&format!("mermaid-diagram-{valid_id}")).is_some());
+        assert!(rt.find(&format!("mermaid-error-{invalid_id}")).is_some());
+        assert!(rt.find("edit-code-0").is_some());
+        assert!(rt.find("expand-code-0").is_none());
+
+        rt.update(|s, _| s.appearance.theme = Theme::Dark);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find(&format!("mermaid-diagram-{valid_id}")).is_some());
+        rt.update(|s, _| s.appearance.theme = Theme::Light);
+        rt.frame(1.0 / 60.0);
+
+        click(&mut rt, "edit-code-0");
+        assert!(rt.find(&format!("code-editor-{valid_id}")).is_some());
+        assert!(
+            rt.find(&format!("mermaid-live-preview-{valid_id}"))
+                .is_some()
+        );
+        assert!(rt.find(&format!("mermaid-diagram-{valid_id}")).is_some());
+
+        rt.key(KeyEvent {
+            key: Key::Text("\n    B --> C[DB]".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find(&format!("mermaid-diagram-{valid_id}")).is_some());
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("B --> C[DB]")
+        );
+
+        click(&mut rt, "finish-code-edit");
+        assert!(rt.find(&format!("code-editor-{valid_id}")).is_none());
+        assert!(rt.find(&format!("mermaid-diagram-{valid_id}")).is_some());
+
+        click(&mut rt, &format!("code-lang-{valid_id}"));
+        for ch in ["r", "u", "s", "t"] {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: Mods::default(),
+            });
+        }
+        rt.frame(0.0);
+        click(&mut rt, "code-lang-opt-rust");
+        assert!(rt.find(&format!("mermaid-diagram-{valid_id}")).is_none());
+
+        click(&mut rt, &format!("code-lang-{valid_id}"));
+        for ch in ["m", "m", "d"] {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: Mods::default(),
+            });
+        }
+        rt.frame(0.0);
+        click(&mut rt, "code-lang-opt-mermaid");
+        assert!(rt.find(&format!("mermaid-diagram-{valid_id}")).is_some());
+
+        click(&mut rt, "block-add-0");
+        for ch in ["/", "m", "e", "r", "m", "a", "i", "d"] {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: Mods::default(),
+            });
+        }
+        rt.frame(0.0);
+        assert!(rt.find("slash-item-mermaid").is_some());
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+
+        let inserted_id = open_document(&rt.state).blocks.id_at(1).unwrap();
+        assert!(rt.find(&format!("code-editor-{inserted_id}")).is_some());
+        assert!(
+            rt.find(&format!("mermaid-live-preview-{inserted_id}"))
+                .is_some()
+        );
+        assert!(rt.find(&format!("mermaid-diagram-{inserted_id}")).is_some());
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("```mermaid\nflowchart LR")
+        );
     }
 }

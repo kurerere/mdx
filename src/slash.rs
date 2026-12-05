@@ -16,6 +16,7 @@ pub(crate) enum SlashCommand {
     TaskList,
     Quote,
     CodeBlock,
+    Mermaid,
     Table,
     Rule,
 }
@@ -30,6 +31,7 @@ const ALL_COMMANDS: &[SlashCommand] = &[
     SlashCommand::TaskList,
     SlashCommand::Quote,
     SlashCommand::CodeBlock,
+    SlashCommand::Mermaid,
     SlashCommand::Table,
     SlashCommand::Rule,
 ];
@@ -46,6 +48,7 @@ impl SlashCommand {
             Self::TaskList => "todo",
             Self::Quote => "quote",
             Self::CodeBlock => "code",
+            Self::Mermaid => "mermaid",
             Self::Table => "table",
             Self::Rule => "rule",
         }
@@ -63,6 +66,7 @@ impl SlashCommand {
             Self::TaskList => t.slash_task_list,
             Self::Quote => t.slash_quote,
             Self::CodeBlock => t.slash_code_block,
+            Self::Mermaid => t.slash_mermaid,
             Self::Table => t.slash_table,
             Self::Rule => t.slash_rule,
         }
@@ -79,6 +83,7 @@ impl SlashCommand {
             Self::TaskList => "☑",
             Self::Quote => "❝",
             Self::CodeBlock => "</>",
+            Self::Mermaid => "◇",
             Self::Table => "⊞",
             Self::Rule => "—",
         }
@@ -95,6 +100,7 @@ impl SlashCommand {
             Self::TaskList => "- [ ]",
             Self::Quote => ">",
             Self::CodeBlock => "```",
+            Self::Mermaid => "```mermaid",
             Self::Table => "| |",
             Self::Rule => "---",
         }
@@ -111,6 +117,15 @@ impl SlashCommand {
             Self::TaskList => &["todo", "task", "check", "checkbox", "daiban"],
             Self::Quote => &["quote", "blockquote", "yinyong"],
             Self::CodeBlock => &["code", "fence", "daima"],
+            Self::Mermaid => &[
+                "mermaid",
+                "mmd",
+                "diagram",
+                "flowchart",
+                "chart",
+                "tubiao",
+                "liuchengtu",
+            ],
             Self::Table => &["table", "biaoge"],
             Self::Rule => &["hr", "rule", "divider", "line", "fengexian"],
         }
@@ -154,10 +169,13 @@ pub(crate) fn slash_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
     let Some(focused_id) = doc.focused_block else {
         return;
     };
-    let Some(block) = doc.doc_blocks.iter().find(|b| b.id() == focused_id) else {
-        return;
-    };
-    let Some(query) = active_slash_query(block, doc.slash_dismissed_block) else {
+    let Some(query) = doc
+        .blocks
+        .with_block_by_id(focused_id, doc.focused_block, |block| {
+            active_slash_query(block, doc.slash_dismissed_block).map(str::to_owned)
+        })
+        .flatten()
+    else {
         return;
     };
 
@@ -165,7 +183,7 @@ pub(crate) fn slash_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
     let t = strings(lang);
     let c = &k.c;
     let hairline = k.alpha(c.text_base, if k.dark { 0.16 } else { 0.10 });
-    let commands = filter_commands(query);
+    let commands = filter_commands(&query);
     let selected = if commands.is_empty() {
         0
     } else {
@@ -309,14 +327,15 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
     let Some(idx) = doc.block_menu else {
         return;
     };
-    let count = doc.doc_blocks.len();
-    let Some(block) = doc.doc_blocks.get(idx) else {
+    let count = doc.blocks.len();
+    let Some((block_id, rich_kind)) = doc.blocks.with_block(idx, doc.focused_block, |block| {
+        let rich_kind = match block {
+            EditorBlock::Rich { kind, .. } => Some(*kind),
+            _ => None,
+        };
+        (block.id(), rich_kind)
+    }) else {
         return;
-    };
-    let block_id = block.id();
-    let rich_kind = match block {
-        EditorBlock::Rich { kind, .. } => Some(*kind),
-        _ => None,
     };
 
     let lang = s.appearance.language;
@@ -387,7 +406,7 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                     .on_press_tx(move |s: &mut State, tx| {
                         if let Some(doc) = s.active_document_mut() {
                             if let Some(EditorBlock::Rich { kind, edit, .. }) =
-                                doc.doc_blocks.get_mut(idx)
+                                doc.blocks.materialize_mut(idx)
                             {
                                 *kind = target_kind;
                                 edit.focused = true;
@@ -396,7 +415,7 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                             doc.block_menu = None;
                             doc.bump_block_rev(block_id);
                             doc.refresh_block_metadata();
-                            doc.sync_blocks_to_markdown();
+                            doc.mark_blocks_modified();
                             tx.focus(format!("rich-block-{block_id}"), false);
                         }
                     })

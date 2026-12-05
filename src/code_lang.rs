@@ -97,6 +97,11 @@ pub(crate) const CODE_LANGUAGES: &[CodeLangOption] = &[
         aliases: &["md"],
     },
     CodeLangOption {
+        id: "mermaid",
+        label: "Mermaid",
+        aliases: &["mmd", "diagram"],
+    },
+    CodeLangOption {
         id: "dockerfile",
         label: "Dockerfile",
         aliases: &["docker", "containerfile"],
@@ -605,12 +610,8 @@ fn restore_code_editor_focus_if_active(s: &mut State, block_id: u64, tx: &mut Tx
         return;
     };
     if doc.active_code_block == Some(block_id) {
-        for block in &mut doc.doc_blocks {
-            if let EditorBlock::Code { id, edit, .. } = block
-                && *id == block_id
-            {
-                edit.focused = true;
-            }
+        if let Some(EditorBlock::Code { edit, .. }) = doc.blocks.materialize_by_id_mut(block_id) {
+            edit.focused = true;
         }
         tx.focus(format!("code-editor-{block_id}/input"), false);
     }
@@ -713,14 +714,17 @@ pub(crate) fn code_lang_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
         return;
     };
     let block_id = picker.block_id;
-    let Some(current_lang) = doc.doc_blocks.iter().find_map(|b| match b {
-        EditorBlock::Code { id, language, .. } if *id == block_id => Some(language.as_deref()),
-        _ => None,
-    }) else {
+    let Some(Some(current_lang)) = doc
+        .blocks
+        .with_block_by_id(block_id, doc.focused_block, |b| match b {
+            EditorBlock::Code { language, .. } => Some(language.clone()),
+            _ => None,
+        })
+    else {
         return;
     };
 
-    let current_id = canonical_language_id(current_lang);
+    let current_id = canonical_language_id(current_lang.as_deref());
     let choices = filter_code_languages(&picker.query.text);
     let selected = if choices.is_empty() {
         0
@@ -913,7 +917,9 @@ mod tests {
         assert_eq!(code_language_display(Some("rs")), "Rust");
         assert_eq!(code_language_display(Some("c++")), "C++");
         assert_eq!(code_language_display(Some("bash")), "Bash");
-        assert_eq!(code_language_display(Some("mermaid")), "mermaid");
+        assert_eq!(code_language_display(Some("mermaid")), "Mermaid");
+        assert_eq!(code_language_display(Some("mmd")), "Mermaid");
+        assert_eq!(code_language_display(Some("cobol")), "cobol");
     }
 
     #[test]
@@ -926,12 +932,16 @@ mod tests {
         assert!(rs_matches.iter().any(|c| c.id == "rust" && !c.custom));
         assert!(!rs_matches.iter().any(|c| c.custom));
 
-        let custom_matches = filter_code_languages("mermaid");
+        let mermaid_matches = filter_code_languages("mmd");
+        assert_eq!(mermaid_matches[0].id, "mermaid");
+        assert!(!mermaid_matches[0].custom);
+
+        let custom_matches = filter_code_languages("cobol");
         assert_eq!(
             custom_matches,
             vec![CodeLangChoice {
-                id: "mermaid".to_owned(),
-                label: "mermaid".to_owned(),
+                id: "cobol".to_owned(),
+                label: "cobol".to_owned(),
                 custom: true,
             }]
         );

@@ -3,11 +3,13 @@ use std::ops::Range;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use rune::{Block, MAX_LIST_LEVEL, Mark, MarkRange, TextEdit};
 
-use crate::blocks::{
-    FenceKind, code_block_body, detect_fence, extract_link_ref_defs, serialize_code_block,
-};
+use crate::blocks::{FenceKind, serialize_code_block};
+#[cfg(test)]
+use crate::blocks::{code_block_body, detect_fence, extract_link_ref_defs};
 use crate::i18n::{Language, strings};
-use crate::table::{TableEditState, parse_gfm_table, serialize_gfm_table};
+#[cfg(test)]
+use crate::table::parse_gfm_table;
+use crate::table::{TableEditState, serialize_gfm_table};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RichBlockKind {
@@ -137,11 +139,6 @@ impl EditorBlock {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_code(&self) -> bool {
-        matches!(self, Self::Code { .. })
-    }
-
     pub(crate) fn rich_edit(&self) -> Option<&TextEdit> {
         match self {
             Self::Rich { edit, .. } => Some(edit),
@@ -187,47 +184,56 @@ impl EditorBlock {
         }
     }
 
-    pub(crate) fn block_margins(&self) -> (f32, f32) {
+    pub(crate) fn kind_tag(&self) -> BlockKindTag {
         match self {
-            Self::Rich { kind, .. } => kind.margin_pair(),
-            Self::Code { .. } => (10.0, 16.0),
-            Self::Table { .. } => (10.0, 14.0),
-            Self::Rule { .. } => (20.0, 20.0),
-            Self::Html { .. } => (4.0, 10.0),
+            Self::Rich { kind, .. } => BlockKindTag::Rich(*kind),
+            Self::Code { .. } => BlockKindTag::Code,
+            Self::Table { .. } => BlockKindTag::Table,
+            Self::Rule { .. } => BlockKindTag::Rule,
+            Self::Html { .. } => BlockKindTag::Html,
         }
     }
 }
 
-pub(crate) fn collapsed_editor_gap(prev: Option<&EditorBlock>, cur: &EditorBlock) -> f32 {
-    let Some(prev_block) = prev else {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockKindTag {
+    Rich(RichBlockKind),
+    Code,
+    Table,
+    Rule,
+    Html,
+}
+
+impl BlockKindTag {
+    pub(crate) fn margins(self) -> (f32, f32) {
+        match self {
+            Self::Rich(kind) => kind.margin_pair(),
+            Self::Code => (10.0, 16.0),
+            Self::Table => (10.0, 14.0),
+            Self::Rule => (20.0, 20.0),
+            Self::Html => (4.0, 10.0),
+        }
+    }
+}
+
+pub(crate) fn collapsed_gap_for_tags(prev: Option<BlockKindTag>, cur: BlockKindTag) -> f32 {
+    let Some(prev_tag) = prev else {
         return 0.0;
     };
-    let (_, prev_mb) = prev_block.block_margins();
-    let (cur_mt, _) = cur.block_margins();
-    if matches!(
-        (prev_block, cur),
-        (
-            EditorBlock::Rich { kind: pk, .. },
-            EditorBlock::Rich { kind: ck, .. }
-        ) if pk.is_list() && ck.is_list()
-    ) {
+    let (_, prev_mb) = prev_tag.margins();
+    let (cur_mt, _) = cur.margins();
+    if let (BlockKindTag::Rich(pk), BlockKindTag::Rich(ck)) = (prev_tag, cur)
+        && pk.is_list()
+        && ck.is_list()
+    {
         return 3.0;
     }
     if matches!(
         cur,
-        EditorBlock::Rich {
-            kind: RichBlockKind::Heading(_),
-            ..
-        } | EditorBlock::Rule { .. }
+        BlockKindTag::Rich(RichBlockKind::Heading(_)) | BlockKindTag::Rule
     ) {
         cur_mt.max(prev_mb)
-    } else if matches!(
-        prev_block,
-        EditorBlock::Rich {
-            kind: RichBlockKind::Heading(_),
-            ..
-        }
-    ) {
+    } else if matches!(prev_tag, BlockKindTag::Rich(RichBlockKind::Heading(_))) {
         prev_mb
     } else {
         cur_mt.max(prev_mb)
@@ -258,17 +264,24 @@ enum InlineOpen {
     Image(usize, String),
 }
 
-fn markdown_options() -> Options {
+pub(crate) fn markdown_options() -> Options {
     Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS
 }
 
-pub(crate) fn parse_inline_markdown(raw: &str) -> TextEdit {
+pub(crate) fn parse_inline_markdown_with_refs(raw: &str, ref_defs: &str) -> TextEdit {
+    let owned_with_refs;
+    let input = if raw.contains('[') && !ref_defs.trim().is_empty() {
+        owned_with_refs = format!("{raw}\n\n{}", ref_defs.trim());
+        owned_with_refs.as_str()
+    } else {
+        raw
+    };
     let mut text = String::new();
     let mut marks = Vec::new();
     let mut stack: Vec<InlineOpen> = Vec::new();
     let mut img_depth = 0usize;
 
-    for event in Parser::new_ext(raw, markdown_options()) {
+    for event in Parser::new_ext(input, markdown_options()) {
         match event {
             Event::Start(Tag::Strong) => stack.push(InlineOpen::Bold(text.len())),
             Event::End(TagEnd::Strong) => {
@@ -336,6 +349,10 @@ pub(crate) fn parse_inline_markdown(raw: &str) -> TextEdit {
     }
 
     new_rich_edit(text, marks)
+}
+
+pub(crate) fn parse_inline_markdown(raw: &str) -> TextEdit {
+    parse_inline_markdown_with_refs(raw, "")
 }
 
 fn max_backtick_run(s: &str) -> usize {
@@ -496,17 +513,18 @@ pub(crate) fn serialize_inline_markdown(edit: &TextEdit) -> String {
     out.join("\n")
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy)]
 struct ListLevelCtx {
     ordered: bool,
     level: u8,
 }
 
-fn line_start_at(s: &str, offset: usize) -> usize {
+pub(crate) fn line_start_at(s: &str, offset: usize) -> usize {
     s[..offset].rfind('\n').map_or(0, |i| i + 1)
 }
 
-fn trim_trailing_line_breaks(s: &str, min_start: usize, mut end: usize) -> usize {
+pub(crate) fn trim_trailing_line_breaks(s: &str, min_start: usize, mut end: usize) -> usize {
     let bytes = s.as_bytes();
     while end > min_start && matches!(bytes[end - 1], b'\n' | b'\r') {
         end -= 1;
@@ -514,6 +532,7 @@ fn trim_trailing_line_breaks(s: &str, min_start: usize, mut end: usize) -> usize
     end
 }
 
+#[cfg(test)]
 pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<EditorBlock>, String) {
     let mut alloc_id = || {
         let id = *next_id;
@@ -913,6 +932,78 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
     (blocks, ref_defs)
 }
 
+pub(crate) fn write_editor_block_markdown<W: std::fmt::Write>(
+    out: &mut W,
+    block: &EditorBlock,
+    ordered_counters: &mut [usize; 4],
+) -> std::fmt::Result {
+    let cur_list = matches!(block, EditorBlock::Rich { kind, .. } if kind.is_list());
+    if !cur_list {
+        *ordered_counters = [0; 4];
+    }
+
+    match block {
+        EditorBlock::Rich { kind, edit, .. } => {
+            let inline = serialize_inline_markdown(edit);
+            match *kind {
+                RichBlockKind::Paragraph => out.write_str(&inline)?,
+                RichBlockKind::Heading(lvl) => {
+                    for _ in 0..lvl.clamp(1, 6) {
+                        out.write_char('#')?;
+                    }
+                    out.write_char(' ')?;
+                    out.write_str(&inline)?;
+                }
+                RichBlockKind::Quote => {
+                    for (line_idx, line) in inline.split('\n').enumerate() {
+                        if line_idx > 0 {
+                            out.write_char('\n')?;
+                        }
+                        out.write_str("> ")?;
+                        out.write_str(line)?;
+                    }
+                }
+                RichBlockKind::Bullet(lvl) => {
+                    let indent = "  ".repeat(lvl.min(MAX_LIST_LEVEL) as usize);
+                    ordered_counters[(lvl as usize).min(3)] = 0;
+                    out.write_str(&indent)?;
+                    out.write_str("- ")?;
+                    out.write_str(&inline)?;
+                }
+                RichBlockKind::Numbered(lvl) => {
+                    let slot = (lvl as usize).min(3);
+                    for counter in ordered_counters.iter_mut().skip(slot + 1) {
+                        *counter = 0;
+                    }
+                    ordered_counters[slot] += 1;
+                    let n = ordered_counters[slot];
+                    let indent = "  ".repeat(lvl.min(MAX_LIST_LEVEL) as usize);
+                    write!(out, "{indent}{n}. {inline}")?;
+                }
+                RichBlockKind::Task { level, checked } => {
+                    let indent = "  ".repeat(level.min(MAX_LIST_LEVEL) as usize);
+                    let box_mark = if checked { "[x]" } else { "[ ]" };
+                    write!(out, "{indent}- {box_mark} {inline}")?;
+                }
+            }
+        }
+        EditorBlock::Code { fence, edit, .. } => {
+            out.write_str(&serialize_code_block(fence, &edit.text))?;
+        }
+        EditorBlock::Table { table, .. } => {
+            out.write_str(&serialize_gfm_table(table))?;
+        }
+        EditorBlock::Rule { .. } => {
+            out.write_str("---")?;
+        }
+        EditorBlock::Html { raw, .. } => {
+            out.write_str(raw)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub(crate) fn blocks_to_markdown(blocks: &[EditorBlock], ref_defs: &str) -> String {
     if blocks.is_empty() && ref_defs.trim().is_empty() {
         return String::new();
@@ -944,75 +1035,7 @@ pub(crate) fn blocks_to_markdown(blocks: &[EditorBlock], ref_defs: &str) -> Stri
             }
         }
 
-        if !cur_list {
-            ordered_counters = [0; 4];
-        }
-
-        match block {
-            EditorBlock::Rich { kind, edit, .. } => {
-                let inline = serialize_inline_markdown(edit);
-                match *kind {
-                    RichBlockKind::Paragraph => out.push_str(&inline),
-                    RichBlockKind::Heading(lvl) => {
-                        for _ in 0..lvl.clamp(1, 6) {
-                            out.push('#');
-                        }
-                        out.push(' ');
-                        out.push_str(&inline);
-                    }
-                    RichBlockKind::Quote => {
-                        for (line_idx, line) in inline.split('\n').enumerate() {
-                            if line_idx > 0 {
-                                out.push('\n');
-                            }
-                            out.push_str("> ");
-                            out.push_str(line);
-                        }
-                    }
-                    RichBlockKind::Bullet(lvl) => {
-                        let indent = "  ".repeat(lvl.min(MAX_LIST_LEVEL) as usize);
-                        ordered_counters[(lvl as usize).min(3)] = 0;
-                        out.push_str(&indent);
-                        out.push_str("- ");
-                        out.push_str(&inline);
-                    }
-                    RichBlockKind::Numbered(lvl) => {
-                        let slot = (lvl as usize).min(3);
-                        for counter in ordered_counters.iter_mut().skip(slot + 1) {
-                            *counter = 0;
-                        }
-                        ordered_counters[slot] += 1;
-                        let n = ordered_counters[slot];
-                        let indent = "  ".repeat(lvl.min(MAX_LIST_LEVEL) as usize);
-                        out.push_str(&indent);
-                        out.push_str(&format!("{n}. "));
-                        out.push_str(&inline);
-                    }
-                    RichBlockKind::Task { level, checked } => {
-                        let indent = "  ".repeat(level.min(MAX_LIST_LEVEL) as usize);
-                        let box_mark = if checked { "[x]" } else { "[ ]" };
-                        out.push_str(&indent);
-                        out.push_str("- ");
-                        out.push_str(box_mark);
-                        out.push(' ');
-                        out.push_str(&inline);
-                    }
-                }
-            }
-            EditorBlock::Code { fence, edit, .. } => {
-                out.push_str(&serialize_code_block(fence, &edit.text));
-            }
-            EditorBlock::Table { table, .. } => {
-                out.push_str(&serialize_gfm_table(table));
-            }
-            EditorBlock::Rule { .. } => {
-                out.push_str("---");
-            }
-            EditorBlock::Html { raw, .. } => {
-                out.push_str(raw);
-            }
-        }
-
+        let _ = write_editor_block_markdown(&mut out, block, &mut ordered_counters);
         prev_list = cur_list;
     }
 
@@ -1026,40 +1049,6 @@ pub(crate) fn blocks_to_markdown(blocks: &[EditorBlock], ref_defs: &str) -> Stri
         out.push('\n');
     }
     out
-}
-
-pub(crate) fn compute_ordered_numbers(blocks: &[EditorBlock]) -> Vec<Option<usize>> {
-    let mut nums = Vec::with_capacity(blocks.len());
-    let mut counters = [0usize; 4];
-    for block in blocks {
-        match block {
-            EditorBlock::Rich {
-                kind: RichBlockKind::Numbered(lvl),
-                ..
-            } => {
-                let slot = (*lvl as usize).min(3);
-                for counter in counters.iter_mut().skip(slot + 1) {
-                    *counter = 0;
-                }
-                counters[slot] += 1;
-                nums.push(Some(counters[slot]));
-            }
-            EditorBlock::Rich { kind, .. } if kind.is_list() => {
-                if let Some(lvl) = kind.list_level() {
-                    let slot = (lvl as usize).min(3);
-                    for counter in counters.iter_mut().skip(slot) {
-                        *counter = 0;
-                    }
-                }
-                nums.push(None);
-            }
-            _ => {
-                counters = [0; 4];
-                nums.push(None);
-            }
-        }
-    }
-    nums
 }
 
 pub(crate) fn split_rich_edit(edit: &TextEdit, at: usize) -> (TextEdit, TextEdit) {

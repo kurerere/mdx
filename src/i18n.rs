@@ -41,6 +41,7 @@ pub struct Strings {
     pub copy: &'static str,
     pub copied: &'static str,
     pub collapse: &'static str,
+    pub edit: &'static str,
     pub done: &'static str,
     pub edit_code_block: &'static str,
 
@@ -93,6 +94,7 @@ pub struct Strings {
     pub slash_task_list: &'static str,
     pub slash_quote: &'static str,
     pub slash_code_block: &'static str,
+    pub slash_mermaid: &'static str,
     pub slash_table: &'static str,
     pub slash_rule: &'static str,
 
@@ -152,6 +154,7 @@ pub static ZH: Strings = Strings {
     copy: "复制",
     copied: "已复制",
     collapse: "收起",
+    edit: "编辑",
     done: "完成",
     edit_code_block: "编辑代码块",
 
@@ -204,6 +207,7 @@ pub static ZH: Strings = Strings {
     slash_task_list: "待办清单",
     slash_quote: "引用块",
     slash_code_block: "代码块",
+    slash_mermaid: "Mermaid 图表",
     slash_table: "表格",
     slash_rule: "分割线",
 
@@ -263,6 +267,7 @@ pub static EN: Strings = Strings {
     copy: "Copy",
     copied: "Copied",
     collapse: "Collapse",
+    edit: "Edit",
     done: "Done",
     edit_code_block: "Edit code block",
 
@@ -315,6 +320,7 @@ pub static EN: Strings = Strings {
     slash_task_list: "To-do List",
     slash_quote: "Quote",
     slash_code_block: "Code Block",
+    slash_mermaid: "Mermaid Diagram",
     slash_table: "Table",
     slash_rule: "Divider",
 

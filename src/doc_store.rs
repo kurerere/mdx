@@ -1,0 +1,1710 @@
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fmt::{self, Write as _};
+use std::io;
+use std::ops::Range;
+use std::sync::Arc;
+
+use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use rune::{MAX_LIST_LEVEL, TextEdit};
+
+use crate::blocks::{code_block_body, detect_fence, extract_link_ref_defs};
+use crate::mermaid::{estimate_mermaid_height_lines, is_mermaid_language};
+use crate::rich_md::{
+    BlockKindTag, EditorBlock, RichBlockKind, collapsed_gap_for_tags, line_start_at,
+    markdown_options, new_rich_edit, parse_inline_markdown_with_refs, trim_trailing_line_breaks,
+    write_editor_block_markdown,
+};
+use crate::table::{parse_gfm_table, scan_gfm_table_metrics};
+use crate::{COLLAPSE_LINE_COUNT, COLLAPSED_CODE_HEIGHT};
+
+pub(crate) const MAX_CACHED_LIVE_BLOCKS: usize = 192;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ContentFingerprint {
+    len: usize,
+    h1: u64,
+    h2: u64,
+}
+
+impl Default for ContentFingerprint {
+    fn default() -> Self {
+        Self::of_str("")
+    }
+}
+
+impl ContentFingerprint {
+    pub(crate) fn of_str(s: &str) -> Self {
+        let mut hasher = FingerprintHasher::new();
+        hasher.update(s.as_bytes());
+        hasher.finish()
+    }
+}
+
+pub(crate) struct FingerprintHasher {
+    len: usize,
+    h1: u64,
+    h2: u64,
+}
+
+impl FingerprintHasher {
+    pub(crate) fn new() -> Self {
+        Self {
+            len: 0,
+            h1: 0xcbf2_9ce4_8422_2325,
+            h2: 0x9e37_79b9_7f4a_7c15,
+        }
+    }
+
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        self.len += bytes.len();
+        for &b in bytes {
+            self.h1 ^= u64::from(b);
+            self.h1 = self.h1.wrapping_mul(0x0000_0100_0000_01b3);
+
+            self.h2 ^= u64::from(b).wrapping_add(0x517c_c1b7_2722_0a95);
+            self.h2 = self.h2.rotate_left(13).wrapping_mul(0x94d0_49bb_1331_11eb);
+        }
+    }
+
+    pub(crate) fn finish(self) -> ContentFingerprint {
+        ContentFingerprint {
+            len: self.len,
+            h1: self.h1,
+            h2: self.h2,
+        }
+    }
+}
+
+impl fmt::Write for FingerprintHasher {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.update(s.as_bytes());
+        Ok(())
+    }
+}
+
+impl io::Write for FingerprintHasher {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) struct HashingIoWriter<W: io::Write> {
+    inner: W,
+    hasher: FingerprintHasher,
+}
+
+impl<W: io::Write> HashingIoWriter<W> {
+    pub(crate) fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: FingerprintHasher::new(),
+        }
+    }
+
+    pub(crate) fn finish(self) -> ContentFingerprint {
+        self.hasher.finish()
+    }
+}
+
+impl<W: io::Write> io::Write for HashingIoWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+struct IoFmtAdapter<W: io::Write> {
+    writer: W,
+    err: Option<io::Error>,
+}
+
+impl<W: io::Write> IoFmtAdapter<W> {
+    fn new(writer: W) -> Self {
+        Self { writer, err: None }
+    }
+
+    fn into_result(mut self) -> io::Result<W> {
+        if let Some(err) = self.err.take() {
+            Err(err)
+        } else {
+            Ok(self.writer)
+        }
+    }
+}
+
+impl<W: io::Write> fmt::Write for IoFmtAdapter<W> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        if let Err(err) = self.writer.write_all(s.as_bytes()) {
+            self.err = Some(err);
+            return Err(fmt::Error);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn estimate_wrapped_lines(text: &str, font_size: f32, avail_w: f32) -> usize {
+    let eff_w = avail_w.max(font_size);
+    let ascii_w = font_size * 0.56;
+    let wide_w = font_size * 1.02;
+    let mut total = 0usize;
+    for line in text.split('\n') {
+        let mut line_w = 0.0f32;
+        for ch in line.chars() {
+            line_w += if ch.is_ascii() { ascii_w } else { wide_w };
+        }
+        total += ((line_w / eff_w).ceil() as usize).max(1);
+    }
+    total.max(1)
+}
+
+pub(crate) fn estimate_block_content_height(block: &EditorBlock, expanded_code: bool) -> f32 {
+    const PROSE_W: f32 = 760.0;
+    match block {
+        EditorBlock::Rich { kind, edit, .. } => {
+            estimate_rich_content_height(*kind, &edit.text, PROSE_W)
+        }
+        EditorBlock::Code { language, edit, .. } => {
+            let full_lines = edit.text.lines().count().max(1);
+            estimate_code_content_height(
+                is_mermaid_language(language.as_deref()),
+                full_lines,
+                expanded_code,
+            )
+        }
+        EditorBlock::Table { table, .. } => {
+            let cols = table.col_count().max(1);
+            let col_w =
+                ((PROSE_W - 2.0 - cols.saturating_sub(1) as f32) / cols as f32 - 24.0).max(48.0);
+            let row_height = |cells: &[TextEdit]| -> f32 {
+                let max_lines = cells
+                    .iter()
+                    .map(|c| estimate_wrapped_lines(&c.text, 13.5, col_w))
+                    .max()
+                    .unwrap_or(1);
+                (max_lines as f32 * 21.0 + 16.0).max(37.0)
+            };
+            let mut total_rows_h = row_height(&table.headers);
+            for row_cells in &table.rows {
+                total_rows_h += 1.0 + row_height(row_cells);
+            }
+            total_rows_h + 2.0
+        }
+        EditorBlock::Rule { .. } => 21.0,
+        EditorBlock::Html { raw, .. } => raw.lines().count().max(1) as f32 * 22.0 + 12.0,
+    }
+}
+
+fn estimate_rich_content_height(kind: RichBlockKind, text: &str, prose_w: f32) -> f32 {
+    let (font_size, lh) = match kind {
+        RichBlockKind::Heading(lvl) => match lvl.clamp(1, 6) {
+            1 => (26.0, 36.0),
+            2 => (20.0, 30.0),
+            3 => (16.5, 25.0),
+            4 => (15.0, 22.5),
+            _ => (14.0, 21.0),
+        },
+        RichBlockKind::Quote => (14.5, 23.0),
+        _ => (15.0, 25.0),
+    };
+    let indent = match kind {
+        RichBlockKind::Quote => 17.0,
+        RichBlockKind::Bullet(lvl)
+        | RichBlockKind::Numbered(lvl)
+        | RichBlockKind::Task { level: lvl, .. } => ((lvl as f32) * 20.0 + 24.0).min(240.0),
+        RichBlockKind::Heading(_) | RichBlockKind::Paragraph => 0.0,
+    };
+    let avail_w = (prose_w - indent).max(120.0);
+    let lines = estimate_wrapped_lines(text, font_size, avail_w);
+    let extra = if matches!(kind, RichBlockKind::Quote) {
+        2.0
+    } else {
+        0.0
+    };
+    lines as f32 * lh + extra
+}
+
+fn estimate_code_content_height(is_mermaid: bool, full_lines: usize, expanded_code: bool) -> f32 {
+    if is_mermaid {
+        return 32.0 + estimate_mermaid_height_lines(full_lines) + 1.0;
+    }
+    let full_lines = full_lines.max(1);
+    let collapsible = full_lines > COLLAPSE_LINE_COUNT;
+    if collapsible && !expanded_code {
+        32.0 + COLLAPSED_CODE_HEIGHT + 1.0
+    } else {
+        32.0 + (full_lines as f32 * 20.0 + 24.0) + 1.0
+    }
+}
+
+#[derive(Clone, Debug)]
+enum RawBlockSummary {
+    Rich {
+        kind: RichBlockKind,
+        heading_text: Option<String>,
+    },
+    Code {
+        is_mermaid: bool,
+        line_count: usize,
+    },
+    Table,
+    Rule,
+    Html,
+}
+
+#[derive(Clone, Debug)]
+struct RawBlockMeta {
+    id: u64,
+    summary: RawBlockSummary,
+    source_range: Range<usize>,
+    block_range: Range<usize>,
+    content_height: f32,
+}
+
+impl RawBlockMeta {
+    fn kind_tag(&self) -> BlockKindTag {
+        match &self.summary {
+            RawBlockSummary::Rich { kind, .. } => BlockKindTag::Rich(*kind),
+            RawBlockSummary::Code { .. } => BlockKindTag::Code,
+            RawBlockSummary::Table => BlockKindTag::Table,
+            RawBlockSummary::Rule => BlockKindTag::Rule,
+            RawBlockSummary::Html => BlockKindTag::Html,
+        }
+    }
+}
+
+enum BlockSlot {
+    Raw(RawBlockMeta),
+    Edited(Box<EditorBlock>),
+}
+
+impl BlockSlot {
+    fn id(&self) -> u64 {
+        match self {
+            Self::Raw(meta) => meta.id,
+            Self::Edited(block) => block.id(),
+        }
+    }
+
+    fn kind_tag(&self) -> BlockKindTag {
+        match self {
+            Self::Raw(meta) => meta.kind_tag(),
+            Self::Edited(block) => block.kind_tag(),
+        }
+    }
+
+    fn is_list(&self) -> bool {
+        matches!(self.kind_tag(), BlockKindTag::Rich(kind) if kind.is_list())
+    }
+
+    fn is_code(&self) -> bool {
+        matches!(self.kind_tag(), BlockKindTag::Code)
+    }
+
+    fn is_rich(&self) -> bool {
+        matches!(self.kind_tag(), BlockKindTag::Rich(_))
+    }
+
+    fn is_rule(&self) -> bool {
+        matches!(self.kind_tag(), BlockKindTag::Rule)
+    }
+
+    fn is_heading(&self) -> bool {
+        matches!(
+            self.kind_tag(),
+            BlockKindTag::Rich(RichBlockKind::Heading(_))
+        )
+    }
+
+    fn heading_info<'a>(&'a self, raw_source: &'a str) -> Option<(u64, usize, &'a str)> {
+        let _ = raw_source;
+        match self {
+            Self::Raw(RawBlockMeta {
+                id,
+                summary:
+                    RawBlockSummary::Rich {
+                        kind: RichBlockKind::Heading(lvl),
+                        heading_text: Some(text),
+                    },
+                ..
+            }) if !text.trim().is_empty() => Some((*id, *lvl as usize, text.as_str())),
+            Self::Edited(block) => match block.as_ref() {
+                EditorBlock::Rich {
+                    id,
+                    kind: RichBlockKind::Heading(lvl),
+                    edit,
+                } if !edit.text.trim().is_empty() => Some((*id, *lvl as usize, edit.text.as_str())),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn numbered_level(&self) -> Option<u8> {
+        match self.kind_tag() {
+            BlockKindTag::Rich(RichBlockKind::Numbered(lvl)) => Some(lvl),
+            _ => None,
+        }
+    }
+
+    fn list_level(&self) -> Option<u8> {
+        match self.kind_tag() {
+            BlockKindTag::Rich(kind) => kind.list_level(),
+            _ => None,
+        }
+    }
+
+    fn content_height(&self, expanded_code: bool) -> f32 {
+        match self {
+            Self::Raw(meta) => match &meta.summary {
+                RawBlockSummary::Code {
+                    is_mermaid,
+                    line_count,
+                    ..
+                } if expanded_code => estimate_code_content_height(*is_mermaid, *line_count, true),
+                _ => meta.content_height,
+            },
+            Self::Edited(block) => estimate_block_content_height(block, expanded_code),
+        }
+    }
+}
+
+struct CachedLiveBlock {
+    block: EditorBlock,
+    last_tick: u64,
+}
+
+#[derive(Default)]
+struct LazyBlockCache {
+    entries: HashMap<u64, CachedLiveBlock>,
+    tick: u64,
+}
+
+impl LazyBlockCache {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.tick = 0;
+    }
+}
+
+pub(crate) struct BlockStore {
+    raw_source: Arc<str>,
+    ref_defs: String,
+    slots: Vec<BlockSlot>,
+    live_cache: RefCell<LazyBlockCache>,
+    touched: bool,
+}
+
+impl BlockStore {
+    pub(crate) fn empty() -> Self {
+        Self {
+            raw_source: Arc::from(""),
+            ref_defs: String::new(),
+            slots: Vec::new(),
+            live_cache: RefCell::new(LazyBlockCache::default()),
+            touched: false,
+        }
+    }
+
+    pub(crate) fn from_markdown(source: String, next_id: &mut u64) -> Self {
+        let raw_source: Arc<str> = Arc::from(source);
+        let src: &str = &raw_source;
+        let mut alloc_id = || {
+            let id = *next_id;
+            *next_id += 1;
+            id
+        };
+
+        let mut slots: Vec<BlockSlot> = Vec::new();
+        let mut covered_ranges: Vec<Range<usize>> = Vec::new();
+
+        let mut depth = 0usize;
+        let mut top_start: Option<usize> = None;
+        let mut quote_depth = 0usize;
+        let mut list_stack: Vec<(bool, u8)> = Vec::new();
+
+        let mut in_text_container: Option<RichBlockKind> = None;
+        let mut container_block_start: Option<usize> = None;
+        let mut heading_range: Option<Range<usize>> = None;
+        let mut heading_buf = String::new();
+        let mut heading_img_stack: Vec<(usize, String)> = Vec::new();
+        let mut item_line_start: Option<usize> = None;
+        let mut inline_span: Option<(usize, usize)> = None;
+        let mut task_for_item: Option<bool> = None;
+        let mut skip_code_depth = 0usize;
+        let mut skip_table_depth = 0usize;
+
+        let record_inline = |span: &mut Option<(usize, usize)>, r: &Range<usize>| match span {
+            Some((s, e)) => {
+                *s = (*s).min(r.start);
+                *e = (*e).max(r.end);
+            }
+            None => {
+                *span = Some((r.start, r.end));
+            }
+        };
+
+        let flush_rich_slot = |slots: &mut Vec<BlockSlot>,
+                               kind: RichBlockKind,
+                               block_start: usize,
+                               end_hint: usize,
+                               heading_range: &mut Option<Range<usize>>,
+                               heading_buf: &mut String,
+                               inline_span: &mut Option<(usize, usize)>,
+                               alloc: &mut dyn FnMut() -> u64| {
+            let h_range = heading_range.take();
+            let span = inline_span.take();
+            let block_end = trim_trailing_line_breaks(src, block_start, end_hint);
+            let block_range = block_start..block_end;
+
+            let (source_range, heading_text) = if matches!(kind, RichBlockKind::Heading(_)) {
+                let hr = h_range.unwrap_or_else(|| block_range.clone());
+                let h_end = trim_trailing_line_breaks(src, hr.start, hr.end);
+                let h_text = std::mem::take(heading_buf);
+                (hr.start..h_end, Some(h_text))
+            } else {
+                heading_buf.clear();
+                let sr = span
+                    .map(|(s, e)| {
+                        let e = trim_trailing_line_breaks(src, s, e);
+                        s..e.max(s)
+                    })
+                    .unwrap_or(block_end..block_end);
+                (sr, None)
+            };
+
+            let measure_str = heading_text
+                .as_deref()
+                .unwrap_or_else(|| src.get(source_range.clone()).unwrap_or(""));
+            let content_height = estimate_rich_content_height(kind, measure_str, 760.0);
+
+            slots.push(BlockSlot::Raw(RawBlockMeta {
+                id: alloc(),
+                summary: RawBlockSummary::Rich { kind, heading_text },
+                source_range,
+                block_range,
+                content_height,
+            }));
+        };
+
+        for (event, range) in Parser::new_ext(src, markdown_options()).into_offset_iter() {
+            if skip_code_depth > 0 {
+                match event {
+                    Event::Start(_) => skip_code_depth += 1,
+                    Event::End(_) => {
+                        skip_code_depth -= 1;
+                        if skip_code_depth == 0 {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0
+                                && let Some(start) = top_start.take()
+                            {
+                                covered_ranges
+                                    .push(start..trim_trailing_line_breaks(src, start, range.end));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if skip_table_depth > 0 {
+                match event {
+                    Event::Start(_) => skip_table_depth += 1,
+                    Event::End(_) => {
+                        skip_table_depth -= 1;
+                        if skip_table_depth == 0 {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0
+                                && let Some(start) = top_start.take()
+                            {
+                                covered_ranges
+                                    .push(start..trim_trailing_line_breaks(src, start, range.end));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            match event {
+                Event::Start(tag) => {
+                    if depth == 0 {
+                        let ls = line_start_at(src, range.start);
+                        let start = if src[ls..range.start].chars().all(|c| c == ' ' || c == '\t') {
+                            ls
+                        } else {
+                            range.start
+                        };
+                        top_start = Some(start);
+                    }
+                    depth += 1;
+
+                    match tag {
+                        Tag::BlockQuote(_) => quote_depth += 1,
+                        Tag::List(first_num) => {
+                            let lvl = (list_stack.len() as u8).min(MAX_LIST_LEVEL);
+                            list_stack.push((first_num.is_some(), lvl));
+                        }
+                        Tag::Item => {
+                            task_for_item = None;
+                            item_line_start = Some(line_start_at(src, range.start));
+                        }
+                        Tag::Heading { level, .. } => {
+                            heading_buf.clear();
+                            heading_img_stack.clear();
+                            inline_span = None;
+                            heading_range = Some(range.clone());
+                            container_block_start = Some(line_start_at(src, range.start));
+                            in_text_container =
+                                Some(RichBlockKind::Heading((level as u8).clamp(1, 6)));
+                        }
+                        Tag::Paragraph => {
+                            heading_buf.clear();
+                            inline_span = None;
+                            heading_range = None;
+                            let kind = if let Some(&(ordered, lvl)) = list_stack.last() {
+                                if let Some(checked) = task_for_item.take() {
+                                    RichBlockKind::Task {
+                                        level: lvl,
+                                        checked,
+                                    }
+                                } else if ordered {
+                                    RichBlockKind::Numbered(lvl)
+                                } else {
+                                    RichBlockKind::Bullet(lvl)
+                                }
+                            } else if quote_depth > 0 {
+                                RichBlockKind::Quote
+                            } else {
+                                RichBlockKind::Paragraph
+                            };
+                            let bs = if list_stack.is_empty() {
+                                line_start_at(src, range.start)
+                            } else {
+                                item_line_start
+                                    .take()
+                                    .unwrap_or_else(|| line_start_at(src, range.start))
+                            };
+                            container_block_start = Some(bs);
+                            in_text_container = Some(kind);
+                        }
+                        Tag::CodeBlock(_) => {
+                            if let Some(pending_kind) = in_text_container.take()
+                                && inline_span.is_some()
+                            {
+                                let bs = container_block_start
+                                    .take()
+                                    .unwrap_or_else(|| line_start_at(src, range.start));
+                                flush_rich_slot(
+                                    &mut slots,
+                                    pending_kind,
+                                    bs,
+                                    range.start,
+                                    &mut heading_range,
+                                    &mut heading_buf,
+                                    &mut inline_span,
+                                    &mut alloc_id,
+                                );
+                            }
+                            let ls = line_start_at(src, range.start);
+                            let end = trim_trailing_line_breaks(src, ls, range.end);
+                            let raw = src.get(ls..end).unwrap_or("");
+                            let (fence, language) = detect_fence(src, ls);
+                            let is_mermaid = is_mermaid_language(language.as_deref());
+                            let body_lines = code_block_line_count(raw, &fence);
+                            let content_height =
+                                estimate_code_content_height(is_mermaid, body_lines, false);
+                            slots.push(BlockSlot::Raw(RawBlockMeta {
+                                id: alloc_id(),
+                                summary: RawBlockSummary::Code {
+                                    is_mermaid,
+                                    line_count: body_lines,
+                                },
+                                source_range: ls..end,
+                                block_range: ls..end,
+                                content_height,
+                            }));
+                            skip_code_depth = 1;
+                        }
+                        Tag::Table(_) => {
+                            let ls = line_start_at(src, range.start);
+                            let end = trim_trailing_line_breaks(src, ls, range.end);
+                            let raw = src.get(ls..end).unwrap_or("");
+                            if let Some((_cols, _rows, content_height)) =
+                                scan_gfm_table_metrics(raw, estimate_wrapped_lines)
+                            {
+                                slots.push(BlockSlot::Raw(RawBlockMeta {
+                                    id: alloc_id(),
+                                    summary: RawBlockSummary::Table,
+                                    source_range: ls..end,
+                                    block_range: ls..end,
+                                    content_height,
+                                }));
+                            } else {
+                                let content_height = estimate_rich_content_height(
+                                    RichBlockKind::Paragraph,
+                                    raw,
+                                    760.0,
+                                );
+                                slots.push(BlockSlot::Raw(RawBlockMeta {
+                                    id: alloc_id(),
+                                    summary: RawBlockSummary::Rich {
+                                        kind: RichBlockKind::Paragraph,
+                                        heading_text: None,
+                                    },
+                                    source_range: ls..end,
+                                    block_range: ls..end,
+                                    content_height,
+                                }));
+                            }
+                            skip_table_depth = 1;
+                        }
+                        Tag::Strong => {
+                            if in_text_container.is_none()
+                                && let Some(&(ordered, lvl)) = list_stack.last()
+                            {
+                                let kind = if let Some(checked) = task_for_item.take() {
+                                    RichBlockKind::Task {
+                                        level: lvl,
+                                        checked,
+                                    }
+                                } else if ordered {
+                                    RichBlockKind::Numbered(lvl)
+                                } else {
+                                    RichBlockKind::Bullet(lvl)
+                                };
+                                container_block_start = Some(
+                                    item_line_start
+                                        .take()
+                                        .unwrap_or_else(|| line_start_at(src, range.start)),
+                                );
+                                in_text_container = Some(kind);
+                            }
+                            record_inline(&mut inline_span, &range);
+                        }
+                        Tag::Emphasis | Tag::Strikethrough | Tag::Link { .. } => {
+                            record_inline(&mut inline_span, &range);
+                        }
+                        Tag::Image { dest_url, .. } => {
+                            if heading_range.is_some() {
+                                heading_img_stack.push((heading_buf.len(), dest_url.into_string()));
+                            }
+                            record_inline(&mut inline_span, &range);
+                        }
+                        _ => {}
+                    }
+                }
+                Event::End(tag_end) => {
+                    match tag_end {
+                        TagEnd::Strong
+                        | TagEnd::Emphasis
+                        | TagEnd::Strikethrough
+                        | TagEnd::Link => {
+                            record_inline(&mut inline_span, &range);
+                        }
+                        TagEnd::Image => {
+                            if heading_range.is_some()
+                                && let Some((s, url)) = heading_img_stack.pop()
+                            {
+                                let alt = heading_buf[s..].to_owned();
+                                heading_buf.truncate(s);
+                                heading_buf.push_str(&format!("![{alt}]({url})"));
+                            }
+                            record_inline(&mut inline_span, &range);
+                        }
+                        TagEnd::Heading(_) | TagEnd::Paragraph => {
+                            if let Some(kind) = in_text_container.take() {
+                                let bs = container_block_start
+                                    .take()
+                                    .unwrap_or_else(|| line_start_at(src, range.start));
+                                flush_rich_slot(
+                                    &mut slots,
+                                    kind,
+                                    bs,
+                                    range.end,
+                                    &mut heading_range,
+                                    &mut heading_buf,
+                                    &mut inline_span,
+                                    &mut alloc_id,
+                                );
+                            }
+                        }
+                        TagEnd::Item => {
+                            if let Some(kind) = in_text_container.take() {
+                                let bs = container_block_start
+                                    .take()
+                                    .or_else(|| item_line_start.take())
+                                    .unwrap_or_else(|| line_start_at(src, range.start));
+                                flush_rich_slot(
+                                    &mut slots,
+                                    kind,
+                                    bs,
+                                    range.end,
+                                    &mut heading_range,
+                                    &mut heading_buf,
+                                    &mut inline_span,
+                                    &mut alloc_id,
+                                );
+                            } else if inline_span.is_some()
+                                && let Some(&(ordered, lvl)) = list_stack.last()
+                            {
+                                let kind = if let Some(checked) = task_for_item.take() {
+                                    RichBlockKind::Task {
+                                        level: lvl,
+                                        checked,
+                                    }
+                                } else if ordered {
+                                    RichBlockKind::Numbered(lvl)
+                                } else {
+                                    RichBlockKind::Bullet(lvl)
+                                };
+                                let bs = item_line_start
+                                    .take()
+                                    .unwrap_or_else(|| line_start_at(src, range.start));
+                                flush_rich_slot(
+                                    &mut slots,
+                                    kind,
+                                    bs,
+                                    range.end,
+                                    &mut heading_range,
+                                    &mut heading_buf,
+                                    &mut inline_span,
+                                    &mut alloc_id,
+                                );
+                            }
+                            item_line_start = None;
+                            task_for_item = None;
+                        }
+                        TagEnd::List(_) => {
+                            list_stack.pop();
+                        }
+                        TagEnd::BlockQuote(_) => {
+                            quote_depth = quote_depth.saturating_sub(1);
+                        }
+                        _ => {}
+                    }
+
+                    depth = depth.saturating_sub(1);
+                    if depth == 0
+                        && let Some(start) = top_start.take()
+                    {
+                        let end = trim_trailing_line_breaks(src, start, range.end);
+                        covered_ranges.push(start..end);
+                    }
+                }
+                Event::TaskListMarker(checked) => {
+                    task_for_item = Some(checked);
+                }
+                Event::Text(t) => {
+                    if in_text_container.is_none()
+                        && let Some(&(ordered, lvl)) = list_stack.last()
+                    {
+                        let kind = if let Some(checked) = task_for_item.take() {
+                            RichBlockKind::Task {
+                                level: lvl,
+                                checked,
+                            }
+                        } else if ordered {
+                            RichBlockKind::Numbered(lvl)
+                        } else {
+                            RichBlockKind::Bullet(lvl)
+                        };
+                        container_block_start = Some(
+                            item_line_start
+                                .take()
+                                .unwrap_or_else(|| line_start_at(src, range.start)),
+                        );
+                        in_text_container = Some(kind);
+                    }
+                    if heading_range.is_some() {
+                        heading_buf.push_str(&t);
+                    }
+                    record_inline(&mut inline_span, &range);
+                }
+                Event::Code(code) => {
+                    if in_text_container.is_none()
+                        && let Some(&(ordered, lvl)) = list_stack.last()
+                    {
+                        let kind = if let Some(checked) = task_for_item.take() {
+                            RichBlockKind::Task {
+                                level: lvl,
+                                checked,
+                            }
+                        } else if ordered {
+                            RichBlockKind::Numbered(lvl)
+                        } else {
+                            RichBlockKind::Bullet(lvl)
+                        };
+                        container_block_start = Some(
+                            item_line_start
+                                .take()
+                                .unwrap_or_else(|| line_start_at(src, range.start)),
+                        );
+                        in_text_container = Some(kind);
+                    }
+                    if heading_range.is_some() {
+                        heading_buf.push_str(&code);
+                    }
+                    record_inline(&mut inline_span, &range);
+                }
+                Event::SoftBreak | Event::HardBreak => {
+                    if heading_range.is_some() && !heading_buf.is_empty() {
+                        heading_buf.push('\n');
+                    }
+                    if inline_span.is_some() {
+                        record_inline(&mut inline_span, &range);
+                    }
+                }
+                Event::Rule if depth == 0 => {
+                    let start = line_start_at(src, range.start);
+                    let end = trim_trailing_line_breaks(src, start, range.end);
+                    covered_ranges.push(start..end);
+                    slots.push(BlockSlot::Raw(RawBlockMeta {
+                        id: alloc_id(),
+                        summary: RawBlockSummary::Rule,
+                        source_range: start..end,
+                        block_range: start..end,
+                        content_height: 21.0,
+                    }));
+                }
+                Event::Html(_) if depth == 0 => {
+                    let start = line_start_at(src, range.start);
+                    let end = trim_trailing_line_breaks(src, start, range.end);
+                    if let Some(prev_range) = covered_ranges.last_mut()
+                        && let Some(BlockSlot::Raw(RawBlockMeta {
+                            summary: RawBlockSummary::Html,
+                            source_range,
+                            block_range,
+                            content_height,
+                            ..
+                        })) = slots.last_mut()
+                    {
+                        let gap = src.get(prev_range.end..start).unwrap_or("");
+                        if gap.lines().filter(|l| l.trim().is_empty()).count() == 0 {
+                            prev_range.end = end;
+                            *source_range = prev_range.clone();
+                            *block_range = prev_range.clone();
+                            let raw_chunk = src.get(prev_range.clone()).unwrap_or("");
+                            *content_height = raw_chunk.lines().count().max(1) as f32 * 22.0 + 12.0;
+                            continue;
+                        }
+                    }
+                    covered_ranges.push(start..end);
+                    let raw_chunk = src.get(start..end).unwrap_or("");
+                    let content_height = raw_chunk.lines().count().max(1) as f32 * 22.0 + 12.0;
+                    slots.push(BlockSlot::Raw(RawBlockMeta {
+                        id: alloc_id(),
+                        summary: RawBlockSummary::Html,
+                        source_range: start..end,
+                        block_range: start..end,
+                        content_height,
+                    }));
+                }
+                _ => {}
+            }
+        }
+
+        let ref_defs = extract_link_ref_defs(src, &covered_ranges);
+        Self {
+            raw_source,
+            ref_defs,
+            slots,
+            live_cache: RefCell::new(LazyBlockCache::default()),
+            touched: false,
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.raw_source = Arc::from("");
+        self.ref_defs.clear();
+        self.slots.clear();
+        self.live_cache.borrow_mut().clear();
+        self.touched = false;
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    pub(crate) fn id_at(&self, idx: usize) -> Option<u64> {
+        self.slots.get(idx).map(BlockSlot::id)
+    }
+
+    pub(crate) fn position_by_id(&self, block_id: u64) -> Option<usize> {
+        self.slots.iter().position(|s| s.id() == block_id)
+    }
+
+    pub(crate) fn live_ids(&self) -> std::collections::HashSet<u64> {
+        self.slots.iter().map(BlockSlot::id).collect()
+    }
+
+    pub(crate) fn is_heading_by_id(&self, block_id: u64) -> bool {
+        self.slots
+            .iter()
+            .any(|s| s.id() == block_id && s.is_heading())
+    }
+
+    pub(crate) fn is_code_at(&self, idx: usize) -> bool {
+        self.slots.get(idx).is_some_and(BlockSlot::is_code)
+    }
+
+    pub(crate) fn is_rule_at(&self, idx: usize) -> bool {
+        self.slots.get(idx).is_some_and(BlockSlot::is_rule)
+    }
+
+    pub(crate) fn is_rich_at(&self, idx: usize) -> bool {
+        self.slots.get(idx).is_some_and(BlockSlot::is_rich)
+    }
+
+    pub(crate) fn list_level_at(&self, idx: usize) -> Option<u8> {
+        self.slots.get(idx).and_then(BlockSlot::list_level)
+    }
+
+    pub(crate) fn heading_info_at(&self, idx: usize) -> Option<(u64, usize, &str)> {
+        self.slots
+            .get(idx)
+            .and_then(|s| s.heading_info(&self.raw_source))
+    }
+
+    pub(crate) fn last_empty_paragraph_id(&self) -> Option<u64> {
+        match self.slots.last()? {
+            BlockSlot::Edited(block) => match block.as_ref() {
+                EditorBlock::Rich {
+                    id,
+                    kind: RichBlockKind::Paragraph,
+                    edit,
+                } if edit.text.is_empty() => Some(*id),
+                _ => None,
+            },
+            BlockSlot::Raw(RawBlockMeta {
+                id,
+                summary:
+                    RawBlockSummary::Rich {
+                        kind: RichBlockKind::Paragraph,
+                        ..
+                    },
+                source_range,
+                ..
+            }) if source_range.is_empty() => Some(*id),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn first_code_id(&self) -> Option<u64> {
+        self.slots.iter().find(|s| s.is_code()).map(BlockSlot::id)
+    }
+
+    pub(crate) fn first_table_id(&self) -> Option<u64> {
+        self.slots
+            .iter()
+            .find(|s| matches!(s.kind_tag(), BlockKindTag::Table))
+            .map(BlockSlot::id)
+    }
+
+    pub(crate) fn prev_rich_id_before(&self, idx: usize) -> Option<u64> {
+        self.slots
+            .get(..idx)?
+            .iter()
+            .rev()
+            .find_map(|s| s.is_rich().then_some(s.id()))
+    }
+
+    pub(crate) fn next_rich_id_after(&self, idx: usize) -> Option<u64> {
+        self.slots
+            .get(idx + 1..)?
+            .iter()
+            .find_map(|s| s.is_rich().then_some(s.id()))
+    }
+
+    pub(crate) fn compute_ordered_numbers(&self) -> Vec<Option<usize>> {
+        let mut nums = Vec::with_capacity(self.slots.len());
+        let mut counters = [0usize; 4];
+        for slot in &self.slots {
+            if let Some(lvl) = slot.numbered_level() {
+                let s = (lvl as usize).min(3);
+                for counter in counters.iter_mut().skip(s + 1) {
+                    *counter = 0;
+                }
+                counters[s] += 1;
+                nums.push(Some(counters[s]));
+            } else if slot.is_list() {
+                if let Some(lvl) = slot.list_level() {
+                    let s = (lvl as usize).min(3);
+                    for counter in counters.iter_mut().skip(s) {
+                        *counter = 0;
+                    }
+                }
+                nums.push(None);
+            } else {
+                counters = [0; 4];
+                nums.push(None);
+            }
+        }
+        nums
+    }
+
+    pub(crate) fn collapsed_gap_at(&self, idx: usize) -> f32 {
+        let Some(cur) = self.slots.get(idx) else {
+            return 0.0;
+        };
+        let prev_tag = idx
+            .checked_sub(1)
+            .and_then(|p| self.slots.get(p))
+            .map(BlockSlot::kind_tag);
+        collapsed_gap_for_tags(prev_tag, cur.kind_tag())
+    }
+
+    pub(crate) fn estimate_slot_height(&self, idx: usize, expanded_code: bool) -> f32 {
+        let Some(slot) = self.slots.get(idx) else {
+            return 0.0;
+        };
+        self.collapsed_gap_at(idx) + slot.content_height(expanded_code)
+    }
+
+    pub(crate) fn all_row_heights(&self) -> Vec<f32> {
+        (0..self.slots.len())
+            .map(|i| self.estimate_slot_height(i, false))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn materialized_count(&self) -> usize {
+        let edited = self
+            .slots
+            .iter()
+            .filter(|s| matches!(s, BlockSlot::Edited(_)))
+            .count();
+        edited + self.live_cache.borrow().entries.len()
+    }
+
+    pub(crate) fn with_block<R>(
+        &self,
+        idx: usize,
+        protected_id: Option<u64>,
+        f: impl FnOnce(&EditorBlock) -> R,
+    ) -> Option<R> {
+        let slot = self.slots.get(idx)?;
+        match slot {
+            BlockSlot::Edited(block) => Some(f(block)),
+            BlockSlot::Raw(meta) => {
+                let id = meta.id;
+                {
+                    let mut cache = self.live_cache.borrow_mut();
+                    cache.tick = cache.tick.wrapping_add(1);
+                    let tick = cache.tick;
+                    if let Some(entry) = cache.entries.get_mut(&id) {
+                        entry.last_tick = tick;
+                    } else {
+                        let block = materialize_raw_block(meta, &self.raw_source, &self.ref_defs);
+                        cache.entries.insert(
+                            id,
+                            CachedLiveBlock {
+                                block,
+                                last_tick: tick,
+                            },
+                        );
+                        if cache.entries.len() > MAX_CACHED_LIVE_BLOCKS {
+                            let evict_id = cache
+                                .entries
+                                .iter()
+                                .filter(|&(&cid, _)| cid != id && Some(cid) != protected_id)
+                                .min_by_key(|(_, entry)| entry.last_tick)
+                                .map(|(&cid, _)| cid);
+                            if let Some(eid) = evict_id {
+                                cache.entries.remove(&eid);
+                            }
+                        }
+                    }
+                }
+                let cache = self.live_cache.borrow();
+                cache.entries.get(&id).map(|entry| f(&entry.block))
+            }
+        }
+    }
+
+    pub(crate) fn with_block_by_id<R>(
+        &self,
+        block_id: u64,
+        protected_id: Option<u64>,
+        f: impl FnOnce(&EditorBlock) -> R,
+    ) -> Option<R> {
+        let idx = self.position_by_id(block_id)?;
+        self.with_block(idx, protected_id, f)
+    }
+
+    pub(crate) fn materialize_mut(&mut self, idx: usize) -> Option<&mut EditorBlock> {
+        let slot = self.slots.get_mut(idx)?;
+        if let BlockSlot::Raw(meta) = slot {
+            let block = self
+                .live_cache
+                .borrow_mut()
+                .entries
+                .remove(&meta.id)
+                .map(|entry| entry.block)
+                .unwrap_or_else(|| materialize_raw_block(meta, &self.raw_source, &self.ref_defs));
+            *slot = BlockSlot::Edited(Box::new(block));
+        }
+        match slot {
+            BlockSlot::Edited(block) => Some(block),
+            BlockSlot::Raw(_) => unreachable!(),
+        }
+    }
+
+    pub(crate) fn materialize_by_id_mut(&mut self, block_id: u64) -> Option<&mut EditorBlock> {
+        let idx = self.position_by_id(block_id)?;
+        self.materialize_mut(idx)
+    }
+
+    pub(crate) fn insert_block(&mut self, idx: usize, block: EditorBlock) {
+        let pos = idx.min(self.slots.len());
+        self.slots.insert(pos, BlockSlot::Edited(Box::new(block)));
+        self.touched = true;
+    }
+
+    pub(crate) fn push_block(&mut self, block: EditorBlock) {
+        self.slots.push(BlockSlot::Edited(Box::new(block)));
+        self.touched = true;
+    }
+
+    pub(crate) fn replace_block(&mut self, idx: usize, block: EditorBlock) -> Option<u64> {
+        let old_id = self.slots.get(idx)?.id();
+        self.live_cache.borrow_mut().entries.remove(&old_id);
+        self.slots[idx] = BlockSlot::Edited(Box::new(block));
+        self.touched = true;
+        Some(old_id)
+    }
+
+    pub(crate) fn remove_block(&mut self, idx: usize) -> Option<u64> {
+        if idx >= self.slots.len() {
+            return None;
+        }
+        let id = self.slots.remove(idx).id();
+        self.live_cache.borrow_mut().entries.remove(&id);
+        self.touched = true;
+        Some(id)
+    }
+
+    pub(crate) fn remove_block_taking(&mut self, idx: usize) -> Option<EditorBlock> {
+        if idx >= self.slots.len() {
+            return None;
+        }
+        let slot = self.slots.remove(idx);
+        self.touched = true;
+        match slot {
+            BlockSlot::Edited(block) => Some(*block),
+            BlockSlot::Raw(meta) => Some(
+                self.live_cache
+                    .borrow_mut()
+                    .entries
+                    .remove(&meta.id)
+                    .map(|entry| entry.block)
+                    .unwrap_or_else(|| {
+                        materialize_raw_block(&meta, &self.raw_source, &self.ref_defs)
+                    }),
+            ),
+        }
+    }
+
+    pub(crate) fn move_block(&mut self, from: usize, dest: usize) {
+        let item = self.slots.remove(from);
+        self.slots.insert(dest, item);
+        self.touched = true;
+    }
+
+    pub(crate) fn duplicate_block(&mut self, idx: usize, new_id: u64) -> bool {
+        let Some(slot) = self.slots.get(idx) else {
+            return false;
+        };
+        let copy = match slot {
+            BlockSlot::Edited(block) => {
+                BlockSlot::Edited(Box::new(block.clone_with_new_id(new_id)))
+            }
+            BlockSlot::Raw(meta) => BlockSlot::Raw(RawBlockMeta {
+                id: new_id,
+                summary: meta.summary.clone(),
+                source_range: meta.source_range.clone(),
+                block_range: meta.block_range.clone(),
+                content_height: meta.content_height,
+            }),
+        };
+        self.slots.insert(idx + 1, copy);
+        self.touched = true;
+        true
+    }
+
+    pub(crate) fn clear_focus(&mut self) {
+        self.clear_focus_except(None);
+    }
+
+    pub(crate) fn clear_focus_except(&mut self, keep_id: Option<u64>) {
+        for slot in &mut self.slots {
+            if let BlockSlot::Edited(block) = slot
+                && Some(block.id()) != keep_id
+            {
+                clear_editor_block_focus(block);
+            }
+        }
+        let mut cache = self.live_cache.borrow_mut();
+        for (&id, entry) in &mut cache.entries {
+            if Some(id) != keep_id {
+                clear_editor_block_focus(&mut entry.block);
+            }
+        }
+    }
+
+    pub(crate) fn mark_touched(&mut self) {
+        self.touched = true;
+    }
+
+    pub(crate) fn write_markdown<W: fmt::Write>(&self, out: &mut W) -> fmt::Result {
+        if !self.touched {
+            return out.write_str(&self.raw_source);
+        }
+        if self.slots.is_empty() && self.ref_defs.trim().is_empty() {
+            return Ok(());
+        }
+        if self.slots.len() == 1 && self.ref_defs.trim().is_empty() {
+            let empty_para = match &self.slots[0] {
+                BlockSlot::Edited(block) => matches!(
+                    block.as_ref(),
+                    EditorBlock::Rich {
+                        kind: RichBlockKind::Paragraph,
+                        edit,
+                        ..
+                    } if edit.text.is_empty()
+                ),
+                BlockSlot::Raw(RawBlockMeta {
+                    summary:
+                        RawBlockSummary::Rich {
+                            kind: RichBlockKind::Paragraph,
+                            ..
+                        },
+                    source_range,
+                    ..
+                }) => source_range.is_empty(),
+                _ => false,
+            };
+            if empty_para {
+                return Ok(());
+            }
+        }
+
+        let mut ordered_counters = [0usize; 4];
+        let mut prev_list = false;
+        let mut tail_tracker = TailNewlineWriter::new(out);
+
+        for (idx, slot) in self.slots.iter().enumerate() {
+            let cur_list = slot.is_list();
+            if idx > 0 {
+                if cur_list && prev_list {
+                    tail_tracker.write_char('\n')?;
+                } else {
+                    tail_tracker.write_str("\n\n")?;
+                }
+            }
+
+            match slot {
+                BlockSlot::Edited(block) => {
+                    write_editor_block_markdown(&mut tail_tracker, block, &mut ordered_counters)?;
+                }
+                BlockSlot::Raw(meta) => {
+                    if !cur_list {
+                        ordered_counters = [0; 4];
+                    }
+                    match &meta.summary {
+                        RawBlockSummary::Rich {
+                            kind: RichBlockKind::Bullet(lvl),
+                            ..
+                        } => {
+                            ordered_counters[(*lvl as usize).min(3)] = 0;
+                            let slice = self.raw_source.get(meta.block_range.clone()).unwrap_or("");
+                            tail_tracker.write_str(slice)?;
+                        }
+                        RawBlockSummary::Rich {
+                            kind: RichBlockKind::Numbered(lvl),
+                            ..
+                        } => {
+                            let s = (*lvl as usize).min(3);
+                            for counter in ordered_counters.iter_mut().skip(s + 1) {
+                                *counter = 0;
+                            }
+                            ordered_counters[s] += 1;
+                            let n = ordered_counters[s];
+                            let indent = "  ".repeat((*lvl).min(MAX_LIST_LEVEL) as usize);
+                            let body = self.raw_source.get(meta.source_range.clone()).unwrap_or("");
+                            write!(tail_tracker, "{indent}{n}. {body}")?;
+                        }
+                        _ => {
+                            let slice = self.raw_source.get(meta.block_range.clone()).unwrap_or("");
+                            tail_tracker.write_str(slice)?;
+                        }
+                    }
+                }
+            }
+
+            prev_list = cur_list;
+        }
+
+        if !self.ref_defs.trim().is_empty() {
+            if tail_tracker.wrote_any {
+                tail_tracker.write_str("\n\n")?;
+            }
+            tail_tracker.write_str(self.ref_defs.trim())?;
+        }
+        if tail_tracker.wrote_any && !tail_tracker.ends_with_newline {
+            tail_tracker.write_char('\n')?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write_markdown_io<W: io::Write>(&self, writer: W) -> io::Result<W> {
+        let mut adapter = IoFmtAdapter::new(writer);
+        let _ = self.write_markdown(&mut adapter);
+        adapter.into_result()
+    }
+
+    pub(crate) fn to_markdown(&self) -> String {
+        if !self.touched {
+            return self.raw_source.as_ref().to_owned();
+        }
+        let mut out = String::new();
+        let _ = self.write_markdown(&mut out);
+        out
+    }
+
+    pub(crate) fn content_fingerprint(&self) -> ContentFingerprint {
+        if !self.touched {
+            return ContentFingerprint::of_str(&self.raw_source);
+        }
+        let mut hasher = FingerprintHasher::new();
+        let _ = self.write_markdown(&mut hasher);
+        hasher.finish()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_raw_at(&self, idx: usize) -> bool {
+        matches!(self.slots.get(idx), Some(BlockSlot::Raw(_)))
+    }
+}
+
+struct TailNewlineWriter<'a, W: fmt::Write> {
+    inner: &'a mut W,
+    wrote_any: bool,
+    ends_with_newline: bool,
+}
+
+impl<'a, W: fmt::Write> TailNewlineWriter<'a, W> {
+    fn new(inner: &'a mut W) -> Self {
+        Self {
+            inner,
+            wrote_any: false,
+            ends_with_newline: false,
+        }
+    }
+}
+
+impl<W: fmt::Write> fmt::Write for TailNewlineWriter<'_, W> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        if !s.is_empty() {
+            self.wrote_any = true;
+            self.ends_with_newline = s.ends_with('\n');
+        }
+        self.inner.write_str(s)
+    }
+}
+
+fn clear_editor_block_focus(block: &mut EditorBlock) {
+    match block {
+        EditorBlock::Rich { edit, .. } | EditorBlock::Code { edit, .. } => {
+            edit.focused = false;
+        }
+        EditorBlock::Table { table, .. } => table.clear_focus(),
+        EditorBlock::Rule { .. } | EditorBlock::Html { .. } => {}
+    }
+}
+
+fn code_block_line_count(raw: &str, fence: &crate::blocks::FenceKind) -> usize {
+    match fence {
+        crate::blocks::FenceKind::Fenced { marker, len, .. } => {
+            let mut count = raw.split('\n').count();
+            count = count.saturating_sub(1);
+            if count > 0
+                && let Some(last) = raw.rsplit('\n').next()
+            {
+                let trimmed = last.trim_end_matches('\r').trim();
+                if trimmed.len() >= *len && trimmed.chars().all(|c| c == *marker) {
+                    count -= 1;
+                }
+            }
+            count
+        }
+        crate::blocks::FenceKind::Indented => raw.split('\n').count(),
+    }
+}
+
+fn strip_quote_continuation_markers(raw: &str) -> Cow<'_, str> {
+    if !raw.contains('\n') {
+        return Cow::Borrowed(raw);
+    }
+    let mut out = String::with_capacity(raw.len());
+    for (idx, line) in raw.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+            let line = line.trim_end_matches('\r');
+            let trimmed = line.trim_start_matches(' ');
+            if let Some(after_gt) = trimmed.strip_prefix('>') {
+                out.push_str(after_gt.strip_prefix(' ').unwrap_or(after_gt));
+            } else {
+                out.push_str(line);
+            }
+        } else {
+            out.push_str(line.trim_end_matches('\r'));
+        }
+    }
+    Cow::Owned(out)
+}
+
+fn materialize_raw_block(meta: &RawBlockMeta, raw_source: &str, ref_defs: &str) -> EditorBlock {
+    match &meta.summary {
+        RawBlockSummary::Rich { kind, .. } => {
+            let raw_slice = raw_source.get(meta.source_range.clone()).unwrap_or("");
+            let edit = if raw_slice.is_empty() {
+                new_rich_edit("", Vec::new())
+            } else if *kind == RichBlockKind::Quote {
+                let cleaned = strip_quote_continuation_markers(raw_slice);
+                parse_inline_markdown_with_refs(&cleaned, ref_defs)
+            } else {
+                parse_inline_markdown_with_refs(raw_slice, ref_defs)
+            };
+            EditorBlock::Rich {
+                id: meta.id,
+                kind: *kind,
+                edit,
+            }
+        }
+        RawBlockSummary::Code { .. } => {
+            let raw = raw_source.get(meta.source_range.clone()).unwrap_or("");
+            let (fence, language) = detect_fence(raw_source, meta.source_range.start);
+            let body = code_block_body(raw, &fence);
+            let mut edit = TextEdit::new(body);
+            let len = edit.text.len();
+            edit.anchor = len;
+            edit.focus = len;
+            EditorBlock::Code {
+                id: meta.id,
+                language,
+                fence,
+                edit,
+            }
+        }
+        RawBlockSummary::Table => {
+            let raw = raw_source.get(meta.source_range.clone()).unwrap_or("");
+            if let Some(tbl) = parse_gfm_table(raw) {
+                EditorBlock::Table {
+                    id: meta.id,
+                    table: Box::new(tbl),
+                }
+            } else {
+                EditorBlock::Rich {
+                    id: meta.id,
+                    kind: RichBlockKind::Paragraph,
+                    edit: new_rich_edit(raw.to_owned(), Vec::new()),
+                }
+            }
+        }
+        RawBlockSummary::Rule => EditorBlock::Rule { id: meta.id },
+        RawBlockSummary::Html => EditorBlock::Html {
+            id: meta.id,
+            raw: raw_source
+                .get(meta.source_range.clone())
+                .unwrap_or("")
+                .to_owned(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rich_md::{blocks_to_markdown, markdown_to_blocks, serialize_inline_markdown};
+    use crate::table::serialize_gfm_table;
+
+    #[test]
+    fn content_fingerprint_matches_between_of_str_and_streaming_writes() {
+        let sample = "# Heading\n\nSome **bold** text and `code`.\n\n- item 1\n- item 2\n";
+        let expected = ContentFingerprint::of_str(sample);
+
+        let mut hasher = FingerprintHasher::new();
+        for chunk in sample.as_bytes().chunks(7) {
+            hasher.update(chunk);
+        }
+        assert_eq!(hasher.finish(), expected);
+
+        let mut sink = Vec::new();
+        let mut io_writer = HashingIoWriter::new(&mut sink);
+        for chunk in sample.as_bytes().chunks(5) {
+            io::Write::write_all(&mut io_writer, chunk).unwrap();
+        }
+        assert_eq!(io_writer.finish(), expected);
+        assert_eq!(sink, sample.as_bytes());
+    }
+
+    #[test]
+    fn lazy_block_materialization_matches_full_markdown_to_blocks() {
+        let md = concat!(
+            "# Title with **bold** and `code`\n\n",
+            "Paragraph with [ref link][docs] and ~~strike~~.\n\n",
+            "> Quote line one\n",
+            "> Quote line two with *italic*\n\n",
+            "- Bullet one\n",
+            "- Bullet two\n",
+            "  - Nested bullet\n",
+            "1. Ordered one\n",
+            "2. Ordered two\n",
+            "- [ ] Todo open\n",
+            "- [x] Todo done\n\n",
+            "```mermaid\nflowchart LR\n  A --> B\n```\n\n",
+            "| Col A | Col B |\n",
+            "|:--|:--|\n",
+            "| `x` | **y** |\n\n",
+            "---\n\n",
+            "<div>raw html</div>\n\n",
+            "[docs]: https://example.com/docs\n",
+        );
+
+        let mut full_id = 1u64;
+        let (expected_blocks, expected_refs) = markdown_to_blocks(md, &mut full_id);
+
+        let mut store_id = 1u64;
+        let store = BlockStore::from_markdown(md.to_owned(), &mut store_id);
+        assert_eq!(store.materialized_count(), 0);
+        assert_eq!(store.len(), expected_blocks.len());
+        assert_eq!(store.ref_defs, expected_refs);
+        assert_eq!(store.to_markdown(), md);
+        assert_eq!(store.content_fingerprint(), ContentFingerprint::of_str(md));
+
+        for (idx, exp) in expected_blocks.iter().enumerate() {
+            store
+                .with_block(idx, None, |got| {
+                    assert_eq!(got.id(), exp.id());
+                    match (got, exp) {
+                        (
+                            EditorBlock::Rich {
+                                kind: gk, edit: ge, ..
+                            },
+                            EditorBlock::Rich {
+                                kind: ek, edit: ee, ..
+                            },
+                        ) => {
+                            assert_eq!(gk, ek);
+                            assert_eq!(ge.text, ee.text);
+                            assert_eq!(
+                                serialize_inline_markdown(ge),
+                                serialize_inline_markdown(ee)
+                            );
+                        }
+                        (
+                            EditorBlock::Code {
+                                language: gl,
+                                fence: gf,
+                                edit: ge,
+                                ..
+                            },
+                            EditorBlock::Code {
+                                language: el,
+                                fence: ef,
+                                edit: ee,
+                                ..
+                            },
+                        ) => {
+                            assert_eq!(gl, el);
+                            assert_eq!(gf, ef);
+                            assert_eq!(ge.text, ee.text);
+                        }
+                        (
+                            EditorBlock::Table { table: gt, .. },
+                            EditorBlock::Table { table: et, .. },
+                        ) => {
+                            assert_eq!(serialize_gfm_table(gt), serialize_gfm_table(et));
+                        }
+                        (EditorBlock::Rule { .. }, EditorBlock::Rule { .. }) => {}
+                        (EditorBlock::Html { raw: gr, .. }, EditorBlock::Html { raw: er, .. }) => {
+                            assert_eq!(gr, er);
+                        }
+                        _ => panic!("mismatched block variant at index {idx}"),
+                    }
+                })
+                .expect("slot exists");
+        }
+
+        let mut re_id = 1u64;
+        let round_trip = blocks_to_markdown(&expected_blocks, &expected_refs);
+        let (re_expected, _) = markdown_to_blocks(&round_trip, &mut re_id);
+        assert_eq!(re_expected.len(), store.len());
+    }
+
+    #[test]
+    fn large_document_evicts_lru_blocks_and_streams_partial_edits_without_full_materialization() {
+        let mut md = String::new();
+        for i in 0..520 {
+            md.push_str(&format!("Paragraph block #{i} with steady content.\n\n"));
+        }
+
+        let mut next_id = 1u64;
+        let mut store = BlockStore::from_markdown(md.clone(), &mut next_id);
+        assert_eq!(store.len(), 520);
+        assert_eq!(store.materialized_count(), 0);
+        assert_eq!(store.to_markdown(), md);
+
+        for i in 0..store.len() {
+            let text = store
+                .with_block(i, None, |b| b.rich_edit().unwrap().text.clone())
+                .unwrap();
+            assert_eq!(text, format!("Paragraph block #{i} with steady content."));
+        }
+        assert!(
+            store.materialized_count() <= MAX_CACHED_LIVE_BLOCKS,
+            "LRU cache exceeded cap: {}",
+            store.materialized_count()
+        );
+
+        let edit_idx = 10usize;
+        if let Some(EditorBlock::Rich { edit, .. }) = store.materialize_mut(edit_idx) {
+            edit.text = "Edited paragraph #10!".to_owned();
+        }
+        store.mark_touched();
+
+        assert!(!store.is_raw_at(edit_idx));
+        assert!(store.is_raw_at(0));
+        assert!(store.is_raw_at(519));
+
+        let mut streamed = Vec::new();
+        let mut io_writer = HashingIoWriter::new(&mut streamed);
+        io_writer = store.write_markdown_io(io_writer).unwrap();
+        let fp = io_writer.finish();
+        let streamed_str = String::from_utf8(streamed).unwrap();
+
+        assert_eq!(fp, store.content_fingerprint());
+        assert!(streamed_str.contains("Edited paragraph #10!"));
+        assert!(streamed_str.contains("Paragraph block #0 with steady content."));
+        assert!(streamed_str.contains("Paragraph block #519 with steady content."));
+        assert!(store.is_raw_at(519));
+    }
+}

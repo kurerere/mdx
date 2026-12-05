@@ -8,6 +8,7 @@ use rune::{
 };
 use rune_kit::Kit;
 
+use crate::doc_store::BlockStore;
 use crate::i18n::{Language, error_save_clipboard_image, strings};
 use crate::rich_md::{EditorBlock, RichBlockKind};
 use crate::table::cell_key;
@@ -388,12 +389,16 @@ fn format_shortcut_hint(fmt: InlineFormat, lang: Language) -> String {
     format!("{name} ({shortcut})")
 }
 
-fn rich_target_edit(
-    blocks: &[EditorBlock],
-    block_id: u64,
-    table_cell: Option<(usize, usize)>,
-) -> Option<&TextEdit> {
-    let block = blocks.iter().find(|b| b.id() == block_id)?;
+struct FormatToolbarSnapshot {
+    rich_kind: Option<RichBlockKind>,
+    has_bold: bool,
+    has_italic: bool,
+    has_strike: bool,
+    has_code: bool,
+    has_link: bool,
+}
+
+fn rich_target_edit(block: &EditorBlock, table_cell: Option<(usize, usize)>) -> Option<&TextEdit> {
     match (block, table_cell) {
         (EditorBlock::Rich { edit, .. }, None) => Some(edit),
         (EditorBlock::Table { table, .. }, Some((r, c))) => table.cell(r, c),
@@ -402,11 +407,11 @@ fn rich_target_edit(
 }
 
 pub(crate) fn rich_target_edit_mut(
-    blocks: &mut [EditorBlock],
+    blocks: &mut BlockStore,
     block_id: u64,
     table_cell: Option<(usize, usize)>,
 ) -> Option<&mut TextEdit> {
-    let block = blocks.iter_mut().find(|b| b.id() == block_id)?;
+    let block = blocks.materialize_by_id_mut(block_id)?;
     match (block, table_cell) {
         (EditorBlock::Rich { edit, .. }, None) => Some(edit),
         (EditorBlock::Table { table, .. }, Some((r, c))) => table.cell_mut(r, c),
@@ -464,46 +469,77 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
     let lang = s.appearance.language;
     let t = strings(lang);
 
-    let (block_id, table_cell, rich_kind) = if let Some(lp) = &doc.link_popover {
-        let kind = doc
-            .doc_blocks
-            .iter()
-            .find(|b| b.id() == lp.block_id)
-            .and_then(|b| match b {
-                EditorBlock::Rich { kind, .. } => Some(*kind),
-                _ => None,
-            });
-        (lp.block_id, lp.table_cell, kind)
-    } else if let Some(fid) = doc.focused_block {
-        let Some(block) = doc.doc_blocks.iter().find(|b| b.id() == fid) else {
+    let (block_id, table_cell, snapshot) = if let Some(lp) = &doc.link_popover {
+        let snap = doc
+            .blocks
+            .with_block_by_id(lp.block_id, doc.focused_block, |b| {
+                let edit = rich_target_edit(b, lp.table_cell)?;
+                let rich_kind = match b {
+                    EditorBlock::Rich { kind, .. } => Some(*kind),
+                    _ => None,
+                };
+                Some(FormatToolbarSnapshot {
+                    rich_kind,
+                    has_bold: edit.has_mark(&Mark::Bold),
+                    has_italic: edit.has_mark(&Mark::Italic),
+                    has_strike: edit.has_mark(&Mark::Strike),
+                    has_code: edit.has_mark(&Mark::Code),
+                    has_link: edit.active_link().is_some(),
+                })
+            })
+            .flatten();
+        let Some(snap) = snap else {
             return;
         };
-        match block {
-            EditorBlock::Rich { kind, edit, .. } => {
-                if edit.text.starts_with('/') && doc.slash_dismissed_block != Some(fid) {
-                    return;
-                }
-                if selection_range(edit).is_none() {
-                    return;
-                }
-                (fid, None, Some(*kind))
-            }
-            EditorBlock::Table { table, .. } => {
-                let tc = table.active_cell;
-                if table.cell(tc.0, tc.1).and_then(selection_range).is_none() {
-                    return;
-                }
-                (fid, Some(tc), None)
-            }
-            _ => return,
-        }
+        (lp.block_id, lp.table_cell, snap)
+    } else if let Some(fid) = doc.focused_block {
+        let Some(Some((tc, snap))) =
+            doc.blocks
+                .with_block_by_id(fid, doc.focused_block, |b| match b {
+                    EditorBlock::Rich { kind, edit, .. } => {
+                        if edit.text.starts_with('/') && doc.slash_dismissed_block != Some(fid) {
+                            return None;
+                        }
+                        selection_range(edit)?;
+                        Some((
+                            None,
+                            FormatToolbarSnapshot {
+                                rich_kind: Some(*kind),
+                                has_bold: edit.has_mark(&Mark::Bold),
+                                has_italic: edit.has_mark(&Mark::Italic),
+                                has_strike: edit.has_mark(&Mark::Strike),
+                                has_code: edit.has_mark(&Mark::Code),
+                                has_link: edit.active_link().is_some(),
+                            },
+                        ))
+                    }
+                    EditorBlock::Table { table, .. } => {
+                        let tc = table.active_cell;
+                        let edit = table.cell(tc.0, tc.1)?;
+                        selection_range(edit)?;
+                        Some((
+                            Some(tc),
+                            FormatToolbarSnapshot {
+                                rich_kind: None,
+                                has_bold: edit.has_mark(&Mark::Bold),
+                                has_italic: edit.has_mark(&Mark::Italic),
+                                has_strike: edit.has_mark(&Mark::Strike),
+                                has_code: edit.has_mark(&Mark::Code),
+                                has_link: edit.active_link().is_some(),
+                            },
+                        ))
+                    }
+                    _ => None,
+                })
+        else {
+            return;
+        };
+        (fid, tc, snap)
     } else {
         return;
     };
 
-    let Some(target_edit) = rich_target_edit(&doc.doc_blocks, block_id, table_cell) else {
-        return;
-    };
+    let rich_kind = snapshot.rich_kind;
     let anchor_key = target_widget_key(block_id, table_cell);
     let c = &k.c;
     let hairline = k.alpha(c.text_base, if k.dark { 0.16 } else { 0.10 });
@@ -561,35 +597,35 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             t.bold,
             &BOLD_ICON,
             InlineFormat::Bold,
-            target_edit.has_mark(&Mark::Bold),
+            snapshot.has_bold,
         ),
         (
             "format-italic",
             t.italic,
             &ITALIC_ICON,
             InlineFormat::Italic,
-            target_edit.has_mark(&Mark::Italic),
+            snapshot.has_italic,
         ),
         (
             "format-strike",
             t.strike,
             &STRIKE_ICON,
             InlineFormat::Strike,
-            target_edit.has_mark(&Mark::Strike),
+            snapshot.has_strike,
         ),
         (
             "format-code",
             t.inline_code,
             &INLINE_CODE_ICON,
             InlineFormat::Code,
-            target_edit.has_mark(&Mark::Code),
+            snapshot.has_code,
         ),
         (
             "format-link",
             t.link,
             &LINK_ICON,
             InlineFormat::Link,
-            doc.link_popover.is_some() || target_edit.active_link().is_some(),
+            doc.link_popover.is_some() || snapshot.has_link,
         ),
     ];
 
@@ -631,12 +667,12 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                     return;
                 }
                 doc.format_block_picker = false;
-                if let Some(edit) = rich_target_edit_mut(&mut doc.doc_blocks, block_id, table_cell)
+                if let Some(edit) = rich_target_edit_mut(&mut doc.blocks, block_id, table_cell)
                     && apply_rich_format(edit, fmt)
                 {
                     edit.focused = true;
                     doc.bump_block_rev(block_id);
-                    doc.sync_blocks_to_markdown();
+                    doc.mark_blocks_modified();
                     tx.focus(target_widget_key(block_id, table_cell), false);
                 }
             })
@@ -688,7 +724,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                     .on_press_tx(move |s: &mut State, tx| {
                         if let Some(doc) = s.active_document_mut() {
                             if let Some(EditorBlock::Rich { kind, edit, .. }) =
-                                doc.doc_blocks.iter_mut().find(|b| b.id() == block_id)
+                                doc.blocks.materialize_by_id_mut(block_id)
                             {
                                 *kind = target_kind;
                                 edit.focused = true;
@@ -696,7 +732,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                             doc.format_block_picker = false;
                             doc.bump_block_rev(block_id);
                             doc.refresh_block_metadata();
-                            doc.sync_blocks_to_markdown();
+                            doc.mark_blocks_modified();
                             tx.focus(target_widget_key(block_id, None), false);
                         }
                     })
