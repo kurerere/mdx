@@ -11,6 +11,7 @@ pub enum DefaultEditorStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SetDefaultOutcome {
     SetImmediately,
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
     OpenedSystemSettings,
     Unsupported,
 }
