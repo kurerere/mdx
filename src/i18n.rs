@@ -83,6 +83,7 @@ pub struct Strings {
     pub no_matching_commands: &'static str,
     pub move_up: &'static str,
     pub move_down: &'static str,
+    pub copy_markdown: &'static str,
     pub duplicate_block: &'static str,
     pub delete: &'static str,
 
@@ -210,6 +211,7 @@ pub static ZH: Strings = Strings {
     no_matching_commands: "无匹配命令",
     move_up: "上移",
     move_down: "下移",
+    copy_markdown: "复制 Markdown",
     duplicate_block: "复制块",
     delete: "删除",
 
@@ -337,6 +339,7 @@ pub static EN: Strings = Strings {
     no_matching_commands: "No matching commands",
     move_up: "Move Up",
     move_down: "Move Down",
+    copy_markdown: "Copy Markdown",
     duplicate_block: "Duplicate",
     delete: "Delete",
 

@@ -314,6 +314,12 @@ static ICON_MOVE_DOWN: Icon = Icon {
     body: r#"<path d="M8 3.5V12.5M4.5 9L8 12.5L11.5 9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+static ICON_COPY: Icon = Icon {
+    name: "mdx-menu-copy",
+    view: 16.0,
+    body: r#"<rect x="6" y="6" width="7.5" height="7.5" rx="1.5" stroke="currentColor" stroke-width="1.4"/><path d="M10 4H4.5C3.67 4 3 4.67 3 5.5V11" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#,
+};
+
 static ICON_DUPLICATE: Icon = Icon {
     name: "mdx-menu-duplicate",
     view: 16.0,
@@ -508,6 +514,23 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
             }),
         ));
     }
+    items = items.child(action_row(
+        "block-menu-copy",
+        t.copy_markdown,
+        &ICON_COPY,
+        false,
+        Box::new(move |s: &mut State, tx| {
+            if let Some(doc) = s.active_document_mut() {
+                if let Some(content) = doc.blocks.with_block(idx, doc.focused_block, |block| {
+                    crate::selection::extract_block_clipboard(block)
+                }) {
+                    tx.copy_rich(content);
+                    doc.copied_block = Some(block_id);
+                }
+                doc.block_menu = None;
+            }
+        }),
+    ));
     items = items.child(action_row(
         "block-menu-duplicate",
         t.duplicate_block,

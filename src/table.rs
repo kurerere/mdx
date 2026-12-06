@@ -13,8 +13,8 @@ use crate::i18n::{Language, strings, table_cell_label, table_column_header};
 use crate::rich_md::{EditorBlock, parse_inline_markdown, serialize_inline_markdown};
 use crate::{DocumentMode, State};
 
-const CELL_PAD_X: f32 = 12.0;
-const CELL_PAD_Y: f32 = 8.0;
+pub(crate) const CELL_PAD_X: f32 = 12.0;
+pub(crate) const CELL_PAD_Y: f32 = 8.0;
 const CELL_TEXT_SLACK: f32 = 6.0;
 const DIVIDER_W: f32 = 1.0;
 const TABLE_BORDER: f32 = 1.0;
@@ -60,7 +60,7 @@ impl TableAlign {
         }
     }
 
-    fn to_rune_align(self) -> Align {
+    pub(crate) fn to_rune_align(self) -> Align {
         match self {
             Self::None | Self::Left => Align::Start,
             Self::Center => Align::Center,
@@ -81,7 +81,7 @@ pub(crate) fn subtle_scrollbar_style(k: &Kit) -> ScrollBarStyle {
         .always_visible()
 }
 
-fn cell_text_style(is_header: bool, k: &Kit) -> TextStyle {
+pub(crate) fn cell_text_style(is_header: bool, k: &Kit) -> TextStyle {
     TextStyle {
         size: 13.5,
         weight: if is_header { 600.0 } else { 400.0 },
@@ -222,7 +222,7 @@ pub(crate) fn cell_key(block_id: u64, r: usize, c: usize) -> String {
     format!("table-{block_id}-cell-{r}-{c}")
 }
 
-fn new_cell_edit(raw: &str, focused: bool) -> TextEdit {
+pub(crate) fn new_cell_edit(raw: &str, focused: bool) -> TextEdit {
     let mut edit = parse_inline_markdown(raw);
     edit.focused = focused;
     edit
@@ -448,6 +448,43 @@ fn format_table_row(cells: &[TextEdit]) -> String {
         }
     }
     line
+}
+
+pub(crate) fn serialize_table_slice(
+    table: &TableEditState,
+    min_r: usize,
+    max_r: usize,
+    min_c: usize,
+    max_c: usize,
+) -> String {
+    let cols = table.col_count();
+    let total = table.total_rows();
+    if cols == 0 || total == 0 || min_c > max_c || min_r > max_r {
+        return String::new();
+    }
+    let c0 = min_c.min(cols - 1);
+    let c1 = max_c.min(cols - 1);
+    let r0 = min_r.min(total - 1);
+    let r1 = max_r.min(total - 1);
+
+    let mut lines = Vec::with_capacity((r1 - r0 + 1) + 1);
+    let row_cells = |r: usize| -> Vec<TextEdit> {
+        (c0..=c1)
+            .filter_map(|c| table.cell(r, c).cloned())
+            .collect()
+    };
+    lines.push(format_table_row(&row_cells(r0)));
+    let mut sep = String::from("|");
+    for c in c0..=c1 {
+        let align = table.alignments.get(c).copied().unwrap_or(TableAlign::None);
+        sep.push_str(align.separator());
+        sep.push('|');
+    }
+    lines.push(sep);
+    for r in (r0 + 1)..=r1 {
+        lines.push(format_table_row(&row_cells(r)));
+    }
+    lines.join("\n")
 }
 
 pub(crate) fn serialize_gfm_table(table: &TableEditState) -> String {
@@ -731,30 +768,110 @@ fn table_cell_widget(
             .justify_center()
             .cursor(Cursor::Text)
             .on_drag(move |s: &mut State, d: &mut Drag, tx| {
-                if d.phase != Phase::Down {
+                if d.phase != Phase::Down || d.touch() {
                     return;
                 }
                 let (sans, mono) = s.appearance.font_families();
-                if let Some(doc) = s.active_document_mut() {
-                    doc.multi_selection = None;
-                    doc.selection_drag = None;
-                    doc.clear_editor_focus();
-                    doc.focused_block = Some(block_id);
-                    if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
-                        let caret = table
-                            .cell(r, c_idx)
-                            .map(|cell| {
-                                crate::hit_test_rich_edit(
-                                    cell, style, rich_style, col_align, true, &sans, &mono, d.w,
-                                    d.h, d.start_x, d.start_y,
-                                )
-                            })
-                            .unwrap_or(usize::MAX);
-                        table.focus_cell_at(block_id, r, c_idx, caret);
+                let shift = tx.mods().shift;
+                let Some(doc) = s.active_document_mut() else {
+                    return;
+                };
+                let caret = doc
+                    .blocks
+                    .with_block_by_id(block_id, doc.focused_block, |b| match b {
+                        EditorBlock::Table { table, .. } => table.cell(r, c_idx).map(|cell| {
+                            crate::hit_test_rich_edit(
+                                cell, style, rich_style, col_align, true, &sans, &mono, d.w, d.h,
+                                d.start_x, d.start_y,
+                            )
+                        }),
+                        _ => None,
+                    })
+                    .flatten()
+                    .unwrap_or(0);
+
+                if shift {
+                    if let Some(crate::selection::PreviewSelection::TableCells(cell_sel)) =
+                        doc.selection
+                        && cell_sel.block_id == block_id
+                    {
+                        doc.selection = Some(crate::selection::PreviewSelection::TableCells(
+                            crate::selection::TableCellSelection {
+                                block_id,
+                                anchor: cell_sel.anchor,
+                                focus: (r, c_idx),
+                            },
+                        ));
+                        doc.selection_drag = None;
+                        doc.clear_editor_focus();
+                        tx.blur();
+                        return;
                     }
-                    doc.bump_block_rev(block_id);
-                    tx.focus(cell_key(block_id, r, c_idx), false);
+                    if doc.focused_block == Some(block_id)
+                        && let Some(anchor_cell) = doc
+                            .blocks
+                            .with_block_by_id(block_id, doc.focused_block, |b| match b {
+                                EditorBlock::Table { table, .. } => Some(table.active_cell),
+                                _ => None,
+                            })
+                            .flatten()
+                        && anchor_cell != (r, c_idx)
+                    {
+                        doc.selection = Some(crate::selection::PreviewSelection::TableCells(
+                            crate::selection::TableCellSelection {
+                                block_id,
+                                anchor: anchor_cell,
+                                focus: (r, c_idx),
+                            },
+                        ));
+                        doc.selection_drag = None;
+                        doc.clear_editor_focus();
+                        tx.blur();
+                        return;
+                    }
+                    if let Some(anchor) = doc.shift_anchor()
+                        && anchor.block_id != block_id
+                    {
+                        doc.selection = Some(crate::selection::PreviewSelection::Blocks(
+                            crate::selection::MultiBlockSelection {
+                                anchor,
+                                focus: crate::selection::DocPoint {
+                                    block_id,
+                                    offset: 1,
+                                },
+                            },
+                        ));
+                        doc.selection_drag = None;
+                        doc.clear_editor_focus();
+                        tx.blur();
+                        return;
+                    }
                 }
+
+                let start_window = doc.table_cell_window_rect(block_id, r, c_idx).map_or(
+                    [d.start_x, d.start_y],
+                    |rect| {
+                        [
+                            rect[0] + CELL_PAD_X + d.start_x,
+                            rect[1] + CELL_PAD_Y + d.start_y,
+                        ]
+                    },
+                );
+                doc.selection = None;
+                doc.clear_editor_focus();
+                doc.focused_block = Some(block_id);
+                if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
+                    table.focus_cell_at(block_id, r, c_idx, caret);
+                }
+                doc.selection_drag = Some(crate::selection::SelectionDrag::TableCell {
+                    block_id,
+                    anchor_cell: (r, c_idx),
+                    anchor_offset: caret,
+                    start_window,
+                    crossed_cell: false,
+                });
+                doc.bump_block_rev(block_id);
+                tx.focus(cell_key(block_id, r, c_idx), false);
             })
             .child(display);
     }
@@ -800,6 +917,18 @@ fn table_cell_widget(
             }
         })
         .on_input_selection(|_: &mut State, _| {})
+        .on_input_copy(move |s: &mut State, _, _| {
+            let doc = s.active_document()?;
+            doc.blocks
+                .with_block_by_id(block_id, doc.focused_block, |b| match b {
+                    EditorBlock::Table { table, .. } => {
+                        let cell = table.cell(r, c_idx)?;
+                        crate::selection::rich_selection_clipboard(cell, cell.anchor, cell.focus)
+                    }
+                    _ => None,
+                })
+                .flatten()
+        })
         .on_input_change(move |s: &mut State, _| {
             if let Some(doc) = s.active_document_mut() {
                 doc.bump_block_rev(block_id);
@@ -841,6 +970,115 @@ fn table_cell_widget(
             let Some(doc) = s.active_document_mut() else {
                 return false;
             };
+            let Some(idx) = doc.blocks.position_by_id(block_id) else {
+                return false;
+            };
+
+            if ev.mods.cmd
+                && !ev.mods.alt
+                && !ev.mods.shift
+                && crate::format::command_char(&ev.key) == Some('a')
+            {
+                let info = doc
+                    .blocks
+                    .with_block(idx, doc.focused_block, |b| match b {
+                        EditorBlock::Table { table, .. } => table.cell(r, c_idx).map(|cell| {
+                            (
+                                cell.range() == (0, cell.text.len()),
+                                table.total_rows().saturating_sub(1),
+                                table.col_count().saturating_sub(1),
+                            )
+                        }),
+                        _ => None,
+                    })
+                    .flatten();
+                if let Some((all_in_cell, last_r, last_c)) = info
+                    && all_in_cell
+                {
+                    doc.clear_editor_focus();
+                    doc.selection_drag = None;
+                    doc.selection = Some(crate::selection::PreviewSelection::TableCells(
+                        crate::selection::TableCellSelection {
+                            block_id,
+                            anchor: (0, 0),
+                            focus: (last_r, last_c),
+                        },
+                    ));
+                    tx.blur();
+                    return true;
+                }
+            }
+
+            if ev.mods.shift
+                && !ev.mods.cmd
+                && !ev.mods.ctrl
+                && !ev.mods.alt
+                && matches!(ev.key, Key::Down | Key::Up)
+            {
+                let info = doc
+                    .blocks
+                    .with_block(idx, doc.focused_block, |b| match b {
+                        EditorBlock::Table { table, .. } => table
+                            .cell(r, c_idx)
+                            .map(|cell| (cell.focus, cell.text.len(), table.total_rows())),
+                        _ => None,
+                    })
+                    .flatten();
+                if let Some((focus_off, len, total_rows)) = info {
+                    if ev.key == Key::Up
+                        && r == 0
+                        && focus_off == 0
+                        && idx > 0
+                        && let Some(prev_id) = doc.blocks.id_at(idx - 1)
+                    {
+                        doc.clear_editor_focus();
+                        doc.selection_drag = None;
+                        doc.selection = Some(crate::selection::PreviewSelection::Blocks(
+                            crate::selection::MultiBlockSelection {
+                                anchor: crate::selection::DocPoint {
+                                    block_id,
+                                    offset: 1,
+                                },
+                                focus: crate::selection::DocPoint {
+                                    block_id: prev_id,
+                                    offset: 0,
+                                },
+                            },
+                        ));
+                        tx.blur();
+                        return true;
+                    }
+                    if ev.key == Key::Down
+                        && r + 1 == total_rows
+                        && focus_off == len
+                        && idx + 1 < doc.blocks.len()
+                        && let Some(next_id) = doc.blocks.id_at(idx + 1)
+                    {
+                        let next_len = doc
+                            .blocks
+                            .with_block(idx + 1, doc.focused_block, |b| {
+                                b.rich_edit().map_or(1, |e| e.text.len())
+                            })
+                            .unwrap_or(1);
+                        doc.clear_editor_focus();
+                        doc.selection_drag = None;
+                        doc.selection = Some(crate::selection::PreviewSelection::Blocks(
+                            crate::selection::MultiBlockSelection {
+                                anchor: crate::selection::DocPoint {
+                                    block_id,
+                                    offset: 1,
+                                },
+                                focus: crate::selection::DocPoint {
+                                    block_id: next_id,
+                                    offset: next_len,
+                                },
+                            },
+                        ));
+                        tx.blur();
+                        return true;
+                    }
+                }
+            }
 
             if ev.key == Key::Tab && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt {
                 let res = find_table_mut(&mut doc.blocks, block_id).map(|table| {
@@ -910,11 +1148,13 @@ fn table_cell_widget(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_table_block(
+    doc_tab_id: u64,
     block_id: u64,
     block_rev: u64,
     table: &TableEditState,
     rich_style: RichStyle,
     focused_in_table: bool,
+    table_sel: crate::selection::TableVisualSelection,
     prose_w: f32,
     lang: Language,
     k: &Kit,
@@ -923,6 +1163,18 @@ pub(crate) fn render_table_block(
     let hairline = k.alpha(c.text_base, if k.dark { 0.14 } else { 0.085 });
     let header_bg = k.alpha(c.text_base, if k.dark { 0.06 } else { 0.035 });
     let active_bg = k.alpha(c.border_focus, if k.dark { 0.12 } else { 0.065 });
+    let sel_bg = k.alpha(c.border_focus, if k.dark { 0.26 } else { 0.17 });
+    let whole_selected = table_sel == crate::selection::TableVisualSelection::WholeBlock;
+    let outer_border = if whole_selected {
+        k.alpha(c.border_focus, if k.dark { 0.65 } else { 0.55 })
+    } else {
+        hairline
+    };
+    let outer_fill = if whole_selected {
+        k.alpha(c.border_focus, if k.dark { 0.10 } else { 0.05 })
+    } else {
+        c.bg_base
+    };
 
     let cols = table.col_count();
     let avail_w = (prose_w.min(760.0) - 2.0 * TABLE_BORDER).max(160.0);
@@ -939,33 +1191,65 @@ pub(crate) fn render_table_block(
     let grid_w = (col_widths.iter().sum::<f32>() + dividers_w).max(avail_w);
     let overflows_x = grid_w > avail_w + 0.5;
 
-    let mut grid = col().key(format!("table-grid-{block_id}")).w(grid_w);
+    let cell_is_selected = |r: usize, c_idx: usize| -> bool {
+        match table_sel {
+            crate::selection::TableVisualSelection::None => false,
+            crate::selection::TableVisualSelection::WholeBlock => true,
+            crate::selection::TableVisualSelection::CellRange {
+                min_r,
+                max_r,
+                min_c,
+                max_c,
+            } => r >= min_r && r <= max_r && c_idx >= min_c && c_idx <= max_c,
+        }
+    };
 
-    let mut header_row = row().w(grid_w).items_stretch().fill(header_bg);
-    for (c_idx, cell) in table.headers.iter().enumerate() {
-        let is_active = focused_in_table && table.active_cell == (0, c_idx);
+    let render_cell_wrap = |r: usize, c_idx: usize, cell: &TextEdit, is_header: bool| -> El {
+        let is_active = focused_in_table && table.active_cell == (r, c_idx);
         let col_align = table
             .alignments
             .get(c_idx)
             .copied()
             .unwrap_or(TableAlign::None)
             .to_rune_align();
-        let cell_wrap = col()
-            .key(format!("table-{block_id}-wrap-0-{c_idx}"))
+        let fill = if cell_is_selected(r, c_idx) {
+            sel_bg
+        } else if is_active {
+            active_bg
+        } else {
+            rune::Color::TRANSPARENT
+        };
+        col()
+            .key(format!("table-{block_id}-wrap-{r}-{c_idx}"))
             .w(col_widths[c_idx])
             .px(CELL_PAD_X)
             .py(CELL_PAD_Y)
             .justify_center()
             .clip_soft(0.0)
-            .fill(if is_active {
-                active_bg
-            } else {
-                rune::Color::TRANSPARENT
+            .fill(fill)
+            .on_layout_tx(move |s: &mut State, rect, tx| {
+                if s.active_tab().id != doc_tab_id {
+                    tx.live_only();
+                    return;
+                }
+                if let Some(doc) = s.active_document_mut() {
+                    doc.table_cell_doc_rects.insert(
+                        (block_id, r, c_idx),
+                        [rect[0], rect[1] - doc.canvas_y, rect[2], rect[3]],
+                    );
+                }
+                tx.live_only();
             })
             .child(table_cell_widget(
-                block_id, 0, c_idx, cell, true, is_active, col_align, rich_style, lang, k,
-            ));
-        header_row = header_row.child(cell_wrap);
+                block_id, r, c_idx, cell, is_header, is_active, col_align, rich_style, lang, k,
+            ))
+    };
+
+    let mut grid = col().key(format!("table-grid-{block_id}")).w(grid_w);
+
+    let mut header_row = row().w(grid_w).items_stretch().fill(header_bg);
+    for (c_idx, cell) in table.headers.iter().enumerate() {
+        header_row = header_row.child(render_cell_wrap(0, c_idx, cell, true));
         if c_idx + 1 < cols {
             header_row = header_row.child(el().w(DIVIDER_W).fill(hairline));
         }
@@ -977,29 +1261,7 @@ pub(crate) fn render_table_block(
         grid = grid.child(el().w(grid_w).h(1.0).fill(hairline));
         let mut data_row = row().w(grid_w).items_stretch();
         for (c_idx, cell) in row_cells.iter().enumerate() {
-            let is_active = focused_in_table && table.active_cell == (r, c_idx);
-            let col_align = table
-                .alignments
-                .get(c_idx)
-                .copied()
-                .unwrap_or(TableAlign::None)
-                .to_rune_align();
-            let cell_wrap = col()
-                .key(format!("table-{block_id}-wrap-{r}-{c_idx}"))
-                .w(col_widths[c_idx])
-                .px(CELL_PAD_X)
-                .py(CELL_PAD_Y)
-                .justify_center()
-                .clip_soft(0.0)
-                .fill(if is_active {
-                    active_bg
-                } else {
-                    rune::Color::TRANSPARENT
-                })
-                .child(table_cell_widget(
-                    block_id, r, c_idx, cell, false, is_active, col_align, rich_style, lang, k,
-                ));
-            data_row = data_row.child(cell_wrap);
+            data_row = data_row.child(render_cell_wrap(r, c_idx, cell, false));
             if c_idx + 1 < cols {
                 data_row = data_row.child(el().w(DIVIDER_W).fill(hairline));
             }
@@ -1033,8 +1295,8 @@ pub(crate) fn render_table_block(
         .max_w(760.0)
         .self_center()
         .radius(8.0)
-        .fill(c.bg_base)
-        .border(TABLE_BORDER, hairline)
+        .fill(outer_fill)
+        .border(TABLE_BORDER, outer_border)
         .clip_rounded(8.0)
         .child(scroll_area)
 }
@@ -1050,7 +1312,7 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
         return;
     };
     let lang = s.appearance.language;
-    let Some(Some((block_id, can_del_row, can_del_col, align_label))) = doc
+    let Some(Some((block_id, can_del_row, can_del_col, align_label, copied))) = doc
         .blocks
         .with_block_by_id(focused_id, doc.focused_block, |b| {
             let EditorBlock::Table { id, table } = b else {
@@ -1068,7 +1330,8 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
                 .copied()
                 .unwrap_or(TableAlign::None)
                 .label(lang);
-            Some((*id, can_del_row, can_del_col, align_label))
+            let copied = doc.copied_block == Some(*id);
+            Some((*id, can_del_row, can_del_col, align_label, copied))
         })
     else {
         return;
@@ -1171,6 +1434,35 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
                         doc.bump_block_rev(block_id);
                         doc.mark_blocks_modified();
                         tx.focus(key, false);
+                    }
+                }
+            },
+        ))
+        .child(table_toolbar_button(
+            "table-copy",
+            if copied { t.copied } else { t.copy },
+            true,
+            k,
+            move |s, tx| {
+                if let Some(doc) = s.active_document_mut() {
+                    let clip = doc
+                        .blocks
+                        .with_block_by_id(block_id, doc.focused_block, |b| match b {
+                            EditorBlock::Table { table, .. } => {
+                                Some(crate::selection::table_slice_clipboard(
+                                    table,
+                                    0,
+                                    table.total_rows() - 1,
+                                    0,
+                                    table.col_count() - 1,
+                                ))
+                            }
+                            _ => None,
+                        })
+                        .flatten();
+                    if let Some(clip) = clip {
+                        tx.copy_rich(clip);
+                        doc.copied_block = Some(block_id);
                     }
                 }
             },

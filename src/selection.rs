@@ -1,10 +1,18 @@
-use rune::{MarkRange, TextEdit};
+use std::fmt::Write as _;
+
+use rune::{ClipboardContent, Mark, MarkRange, TextEdit};
 
 use crate::doc_store::BlockStore;
 use crate::rich_md::{
-    EditorBlock, new_rich_edit, serialize_inline_markdown, write_editor_block_markdown,
+    EditorBlock, RichBlockKind, new_rich_edit, serialize_inline_markdown,
+    write_editor_block_markdown,
 };
+use crate::table::{TableEditState, serialize_table_slice};
 
+/// Offset conventions on non-rich blocks (`Code`, `Table`, `Rule`, `Html`):
+/// - `0`: gap above / start boundary (before the block)
+/// - `1`: anywhere inside the block bounds (covers the block)
+/// - `usize::MAX`: gap below / end boundary (after the block)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DocPoint {
     pub(crate) block_id: u64,
@@ -17,11 +25,115 @@ pub(crate) struct MultiBlockSelection {
     pub(crate) focus: DocPoint,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TableCellSelection {
+    pub(crate) block_id: u64,
+    pub(crate) anchor: (usize, usize),
+    pub(crate) focus: (usize, usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum TableVisualSelection {
+    None,
+    WholeBlock,
+    CellRange {
+        min_r: usize,
+        max_r: usize,
+        min_c: usize,
+        max_c: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreviewSelection {
+    Blocks(MultiBlockSelection),
+    TableCells(TableCellSelection),
+}
+
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct SelectionDrag {
-    pub(crate) anchor: DocPoint,
-    pub(crate) start_window: [f32; 2],
-    pub(crate) active_multi: bool,
+pub(crate) enum SelectionDrag {
+    Rich {
+        anchor: DocPoint,
+        start_window: [f32; 2],
+        active_multi: bool,
+    },
+    TableCell {
+        block_id: u64,
+        anchor_cell: (usize, usize),
+        anchor_offset: usize,
+        start_window: [f32; 2],
+        crossed_cell: bool,
+    },
+    AtomicBlock {
+        block_id: u64,
+        start_window: [f32; 2],
+        active_multi: bool,
+    },
+}
+
+impl TableCellSelection {
+    pub(crate) fn bounds(&self) -> ((usize, usize), (usize, usize)) {
+        (
+            (
+                self.anchor.0.min(self.focus.0),
+                self.anchor.1.min(self.focus.1),
+            ),
+            (
+                self.anchor.0.max(self.focus.0),
+                self.anchor.1.max(self.focus.1),
+            ),
+        )
+    }
+
+    pub(crate) fn is_single_cell(&self) -> bool {
+        self.anchor == self.focus
+    }
+
+    pub(crate) fn is_whole_table(&self, table: &TableEditState) -> bool {
+        let ((min_r, min_c), (max_r, max_c)) = self.bounds();
+        min_r == 0
+            && min_c == 0
+            && max_r + 1 >= table.total_rows()
+            && max_c + 1 >= table.col_count()
+    }
+
+    pub(crate) fn visual(&self) -> TableVisualSelection {
+        let ((min_r, min_c), (max_r, max_c)) = self.bounds();
+        TableVisualSelection::CellRange {
+            min_r,
+            max_r,
+            min_c,
+            max_c,
+        }
+    }
+}
+
+impl PreviewSelection {
+    pub(crate) fn blocks_sel(&self) -> Option<MultiBlockSelection> {
+        match self {
+            Self::Blocks(sel) => Some(*sel),
+            Self::TableCells(_) => None,
+        }
+    }
+
+    pub(crate) fn table_visual_for(
+        &self,
+        blocks: &BlockStore,
+        idx: usize,
+        block_id: u64,
+    ) -> TableVisualSelection {
+        match self {
+            Self::Blocks(sel) => {
+                if sel.covers_non_rich(blocks, idx) {
+                    TableVisualSelection::WholeBlock
+                } else {
+                    TableVisualSelection::None
+                }
+            }
+            Self::TableCells(sel) if sel.block_id == block_id => sel.visual(),
+            Self::TableCells(_) => TableVisualSelection::None,
+        }
+    }
 }
 
 impl MultiBlockSelection {
@@ -69,13 +181,22 @@ impl MultiBlockSelection {
     }
 
     pub(crate) fn covers_non_rich(&self, blocks: &BlockStore, idx: usize) -> bool {
-        let Some(((start_idx, _), (end_idx, end))) = self.ordered(blocks) else {
+        let Some(((start_idx, start), (end_idx, end))) = self.ordered(blocks) else {
             return false;
         };
         if idx < start_idx || idx > end_idx {
             return false;
         }
-        !(idx == end_idx && start_idx < end_idx && end.offset == 0)
+        if start_idx == end_idx {
+            return start.offset != end.offset || start.offset == 1;
+        }
+        if idx == start_idx && start.offset == usize::MAX {
+            return false;
+        }
+        if idx == end_idx && end.offset == 0 {
+            return false;
+        }
+        true
     }
 }
 
@@ -96,6 +217,304 @@ pub(crate) fn slice_rich_edit(edit: &TextEdit, start: usize, end: usize) -> Text
         }
     }
     new_rich_edit(sliced, marks)
+}
+
+fn push_escaped_html(out: &mut String, raw: &str) {
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\n' => out.push_str("<br>"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn push_escaped_attr(out: &mut String, raw: &str) {
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct HtmlSpanFlags<'a> {
+    link: Option<&'a str>,
+    bold: bool,
+    italic: bool,
+    strike: bool,
+    code: bool,
+}
+
+pub(crate) fn inline_edit_to_html(edit: &TextEdit) -> String {
+    if edit.text.is_empty() {
+        return String::new();
+    }
+    if edit.marks().is_empty() {
+        let mut out = String::with_capacity(edit.text.len());
+        push_escaped_html(&mut out, &edit.text);
+        return out;
+    }
+
+    let len = edit.text.len();
+    let marks = edit.marks();
+    let mut boundaries = Vec::with_capacity(marks.len() * 2 + 2);
+    boundaries.push(0);
+    boundaries.push(len);
+    for m in marks {
+        let s = edit.text.floor_char_boundary(m.start.min(len));
+        let e = edit.text.floor_char_boundary(m.end.min(len));
+        if s < e {
+            boundaries.push(s);
+            boundaries.push(e);
+        }
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+
+    let mut out = String::with_capacity(len + 32);
+    let mut prev = HtmlSpanFlags::default();
+
+    let close_flags = |cur: &HtmlSpanFlags<'_>, target: &HtmlSpanFlags<'_>, buf: &mut String| {
+        if cur.code {
+            buf.push_str("</code>");
+        }
+        let close_link = cur.link != target.link;
+        let close_bold = cur.bold && (!target.bold || close_link);
+        let close_italic = cur.italic && (!target.italic || close_bold);
+        let close_strike = cur.strike && (!target.strike || close_italic);
+        if close_strike {
+            buf.push_str("</del>");
+        }
+        if close_italic {
+            buf.push_str("</em>");
+        }
+        if close_bold {
+            buf.push_str("</strong>");
+        }
+        if cur.link.is_some() && close_link {
+            buf.push_str("</a>");
+        }
+    };
+
+    for pair in boundaries.windows(2) {
+        let s = pair[0];
+        let e = pair[1];
+        if s >= e {
+            continue;
+        }
+        let mut next = HtmlSpanFlags::default();
+        for m in marks {
+            if m.start <= s && m.end >= e {
+                match &m.mark {
+                    Mark::Link(url) => next.link = Some(url.as_str()),
+                    Mark::Bold => next.bold = true,
+                    Mark::Italic => next.italic = true,
+                    Mark::Strike => next.strike = true,
+                    Mark::Code => next.code = true,
+                    _ => {}
+                }
+            }
+        }
+
+        close_flags(&prev, &next, &mut out);
+
+        let same_link = prev.link == next.link;
+        let still_bold = prev.bold && same_link;
+        let still_italic = prev.italic && still_bold;
+        let still_strike = prev.strike && still_italic;
+
+        if let Some(url) = next.link
+            && !same_link
+        {
+            out.push_str("<a href=\"");
+            push_escaped_attr(&mut out, url);
+            out.push_str("\">");
+        }
+        if next.bold && !still_bold {
+            out.push_str("<strong>");
+        }
+        if next.italic && !still_italic {
+            out.push_str("<em>");
+        }
+        if next.strike && !still_strike {
+            out.push_str("<del>");
+        }
+        if next.code {
+            out.push_str("<code>");
+        }
+
+        push_escaped_html(&mut out, &edit.text[s..e]);
+        prev = HtmlSpanFlags {
+            code: false,
+            ..next
+        };
+        if next.code {
+            out.push_str("</code>");
+        }
+    }
+
+    close_flags(&prev, &HtmlSpanFlags::default(), &mut out);
+    out
+}
+
+pub(crate) fn rich_selection_clipboard(
+    edit: &TextEdit,
+    start: usize,
+    end: usize,
+) -> Option<ClipboardContent> {
+    let len = edit.text.len();
+    let sa = edit.text.floor_char_boundary(start.min(len));
+    let sb = edit.text.floor_char_boundary(end.min(len));
+    let (a, b) = if sa <= sb { (sa, sb) } else { (sb, sa) };
+    if a >= b {
+        return None;
+    }
+    let slice = slice_rich_edit(edit, a, b);
+    let md = serialize_inline_markdown(&slice);
+    let html = inline_edit_to_html(&slice);
+    Some(ClipboardContent::new(md).with_html(html))
+}
+
+fn table_slice_html(
+    table: &TableEditState,
+    min_r: usize,
+    max_r: usize,
+    min_c: usize,
+    max_c: usize,
+) -> String {
+    let cols = table.col_count();
+    let total = table.total_rows();
+    if cols == 0 || total == 0 || min_c > max_c || min_r > max_r {
+        return String::new();
+    }
+    let c0 = min_c.min(cols - 1);
+    let c1 = max_c.min(cols - 1);
+    let r0 = min_r.min(total - 1);
+    let r1 = max_r.min(total - 1);
+
+    let mut out = String::from("<table>");
+    if r0 == 0 {
+        out.push_str("<thead><tr>");
+        for c in c0..=c1 {
+            out.push_str("<th>");
+            if let Some(cell) = table.cell(0, c) {
+                out.push_str(&inline_edit_to_html(cell));
+            }
+            out.push_str("</th>");
+        }
+        out.push_str("</tr></thead>");
+    }
+    let body_start = if r0 == 0 { 1 } else { r0 };
+    if body_start <= r1 {
+        out.push_str("<tbody>");
+        for r in body_start..=r1 {
+            out.push_str("<tr>");
+            for c in c0..=c1 {
+                out.push_str("<td>");
+                if let Some(cell) = table.cell(r, c) {
+                    out.push_str(&inline_edit_to_html(cell));
+                }
+                out.push_str("</td>");
+            }
+            out.push_str("</tr>");
+        }
+        out.push_str("</tbody>");
+    }
+    out.push_str("</table>");
+    out
+}
+
+pub(crate) fn table_slice_clipboard(
+    table: &TableEditState,
+    min_r: usize,
+    max_r: usize,
+    min_c: usize,
+    max_c: usize,
+) -> ClipboardContent {
+    let md = serialize_table_slice(table, min_r, max_r, min_c, max_c);
+    let html = table_slice_html(table, min_r, max_r, min_c, max_c);
+    ClipboardContent::new(md).with_html(html)
+}
+
+fn editor_block_to_html(block: &EditorBlock) -> String {
+    match block {
+        EditorBlock::Rich { kind, edit, .. } => {
+            let inner = inline_edit_to_html(edit);
+            match *kind {
+                RichBlockKind::Paragraph => format!("<p>{inner}</p>"),
+                RichBlockKind::Heading(lvl) => {
+                    let h = lvl.clamp(1, 6);
+                    format!("<h{h}>{inner}</h{h}>")
+                }
+                RichBlockKind::Quote { heading } => match heading {
+                    Some(lvl) => {
+                        let h = lvl.clamp(1, 6);
+                        format!("<blockquote><h{h}>{inner}</h{h}></blockquote>")
+                    }
+                    None => format!("<blockquote><p>{inner}</p></blockquote>"),
+                },
+                RichBlockKind::Bullet { heading, .. } => match heading {
+                    Some(lvl) => {
+                        let h = lvl.clamp(1, 6);
+                        format!("<li><h{h}>{inner}</h{h}></li>")
+                    }
+                    None => format!("<li>{inner}</li>"),
+                },
+                RichBlockKind::Numbered { heading, .. } => match heading {
+                    Some(lvl) => {
+                        let h = lvl.clamp(1, 6);
+                        format!("<li><h{h}>{inner}</h{h}></li>")
+                    }
+                    None => format!("<li>{inner}</li>"),
+                },
+                RichBlockKind::Task { checked, .. } => {
+                    let attr = if checked { " checked" } else { "" };
+                    format!("<li><input type=\"checkbox\" disabled{attr}> {inner}</li>")
+                }
+            }
+        }
+        EditorBlock::Code { language, edit, .. } => {
+            let mut out = String::from("<pre><code");
+            if let Some(lang) = language.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
+                out.push_str(" class=\"language-");
+                push_escaped_attr(&mut out, lang);
+                out.push('"');
+            }
+            out.push('>');
+            for ch in edit.text.chars() {
+                match ch {
+                    '&' => out.push_str("&amp;"),
+                    '<' => out.push_str("&lt;"),
+                    '>' => out.push_str("&gt;"),
+                    '"' => out.push_str("&quot;"),
+                    _ => out.push(ch),
+                }
+            }
+            out.push_str("</code></pre>");
+            out
+        }
+        EditorBlock::Table { table, .. } => {
+            table_slice_html(table, 0, table.total_rows() - 1, 0, table.col_count() - 1)
+        }
+        EditorBlock::Rule { .. } => "<hr>".to_owned(),
+        EditorBlock::Html { raw, .. } => raw.clone(),
+    }
+}
+
+pub(crate) fn extract_block_clipboard(block: &EditorBlock) -> ClipboardContent {
+    let mut md = String::new();
+    let mut counters = [0usize; 4];
+    let _ = write_editor_block_markdown(&mut md, block, &mut counters);
+    let html = editor_block_to_html(block);
+    ClipboardContent::new(md).with_html(html)
 }
 
 pub(crate) fn extract_selected_markdown(
@@ -171,6 +590,112 @@ pub(crate) fn extract_selected_markdown(
     }
 
     wrote_any.then_some(out)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HtmlListKind {
+    Ordered,
+    Unordered,
+}
+
+fn list_kind_for_rich(kind: RichBlockKind) -> Option<HtmlListKind> {
+    match kind {
+        RichBlockKind::Numbered { .. } => Some(HtmlListKind::Ordered),
+        RichBlockKind::Bullet { .. } | RichBlockKind::Task { .. } => Some(HtmlListKind::Unordered),
+        _ => None,
+    }
+}
+
+pub(crate) fn extract_preview_selection_clipboard(
+    blocks: &BlockStore,
+    sel: PreviewSelection,
+) -> Option<ClipboardContent> {
+    match sel {
+        PreviewSelection::TableCells(cell_sel) => {
+            let idx = blocks.position_by_id(cell_sel.block_id)?;
+            let ((min_r, min_c), (max_r, max_c)) = cell_sel.bounds();
+            blocks
+                .with_block(idx, None, |b| match b {
+                    EditorBlock::Table { table, .. } => {
+                        Some(table_slice_clipboard(table, min_r, max_r, min_c, max_c))
+                    }
+                    _ => None,
+                })
+                .flatten()
+        }
+        PreviewSelection::Blocks(block_sel) => {
+            let md = extract_selected_markdown(blocks, block_sel)?;
+            let ((start_idx, start_pt), (end_idx, end_pt)) = block_sel.ordered(blocks)?;
+            let mut html = String::new();
+            let mut open_list: Option<HtmlListKind> = None;
+
+            let close_list = |open: &mut Option<HtmlListKind>, out: &mut String| match open.take() {
+                Some(HtmlListKind::Ordered) => out.push_str("</ol>"),
+                Some(HtmlListKind::Unordered) => out.push_str("</ul>"),
+                None => {}
+            };
+
+            for idx in start_idx..=end_idx {
+                let covered_non_rich = block_sel.covers_non_rich(blocks, idx);
+                let chunk = blocks.with_block(idx, None, |block| match block {
+                    EditorBlock::Rich { kind, edit, .. } => {
+                        let len = edit.text.len();
+                        let sa = if idx == start_idx {
+                            edit.text.floor_char_boundary(start_pt.offset.min(len))
+                        } else {
+                            0
+                        };
+                        let sb = if idx == end_idx {
+                            edit.text.floor_char_boundary(end_pt.offset.min(len))
+                        } else {
+                            len
+                        };
+                        if start_idx == end_idx && sa >= sb {
+                            return None;
+                        }
+                        let slice = slice_rich_edit(edit, sa, sb);
+                        if (idx == start_idx && sa > 0) || (start_idx == end_idx && sb < len) {
+                            let inline = inline_edit_to_html(&slice);
+                            let fragment = if start_idx == end_idx {
+                                inline
+                            } else {
+                                format!("<p>{inline}</p>")
+                            };
+                            Some((None, fragment))
+                        } else {
+                            let tmp = EditorBlock::Rich {
+                                id: 0,
+                                kind: *kind,
+                                edit: slice,
+                            };
+                            Some((list_kind_for_rich(*kind), editor_block_to_html(&tmp)))
+                        }
+                    }
+                    _ => covered_non_rich.then(|| (None, editor_block_to_html(block))),
+                });
+
+                if let Some(Some((list_kind, piece))) = chunk {
+                    if open_list != list_kind {
+                        close_list(&mut open_list, &mut html);
+                        match list_kind {
+                            Some(HtmlListKind::Ordered) => {
+                                html.push_str("<ol>");
+                                open_list = list_kind;
+                            }
+                            Some(HtmlListKind::Unordered) => {
+                                html.push_str("<ul>");
+                                open_list = list_kind;
+                            }
+                            None => {}
+                        }
+                    }
+                    let _ = write!(html, "{piece}");
+                }
+            }
+            close_list(&mut open_list, &mut html);
+            Some(ClipboardContent::new(md).with_html(html))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -266,5 +791,99 @@ mod tests {
             extracted,
             "`code` **加粗** 后面\n\n1. 列表一\n2. 列表二\n\n```rust\nfn main() {}\n```\n\n末尾段落"
         );
+    }
+
+    #[test]
+    fn covers_non_rich_handles_before_inside_and_after_offsets_symmetrically() {
+        let mut next_id = 1;
+        let md = "Before\n\n| A | B |\n|:--|:--|\n| 1 | 2 |\n\nAfter\n";
+        let blocks = BlockStore::from_markdown(md.to_owned(), &mut next_id);
+        let id0 = blocks.id_at(0).unwrap();
+        let id_tbl = blocks.id_at(1).unwrap();
+        let id2 = blocks.id_at(2).unwrap();
+
+        // Ending anywhere *inside* the table (offset = 1) covers the table.
+        let into_table = MultiBlockSelection {
+            anchor: DocPoint {
+                block_id: id0,
+                offset: 0,
+            },
+            focus: DocPoint {
+                block_id: id_tbl,
+                offset: 1,
+            },
+        };
+        assert!(into_table.covers_non_rich(&blocks, 1));
+
+        // Ending strictly in the gap before the table (offset = 0) does not cover it.
+        let before_table = MultiBlockSelection {
+            anchor: DocPoint {
+                block_id: id0,
+                offset: 0,
+            },
+            focus: DocPoint {
+                block_id: id_tbl,
+                offset: 0,
+            },
+        };
+        assert!(!before_table.covers_non_rich(&blocks, 1));
+
+        // Starting from bottom gap after table (usize::MAX) downward does not cover table.
+        let after_table_down = MultiBlockSelection {
+            anchor: DocPoint {
+                block_id: id_tbl,
+                offset: usize::MAX,
+            },
+            focus: DocPoint {
+                block_id: id2,
+                offset: 5,
+            },
+        };
+        assert!(!after_table_down.covers_non_rich(&blocks, 1));
+
+        // Same-block hit (offset = 1..1) on the table itself covers it; backward drag (1..usize::MAX) covers it.
+        let self_table = MultiBlockSelection {
+            anchor: DocPoint {
+                block_id: id_tbl,
+                offset: 1,
+            },
+            focus: DocPoint {
+                block_id: id_tbl,
+                offset: 1,
+            },
+        };
+        assert!(self_table.covers_non_rich(&blocks, 1));
+    }
+
+    #[test]
+    fn rich_and_table_clipboard_include_both_markdown_and_semantic_html() {
+        let edit = new_rich_edit(
+            "bold link code",
+            vec![
+                MarkRange::new(0..4, Mark::Bold),
+                MarkRange::new(5..9, Mark::Link("https://example.com".to_owned())),
+                MarkRange::new(10..14, Mark::Code),
+            ],
+        );
+        let clip = rich_selection_clipboard(&edit, 0, edit.text.len()).unwrap();
+        assert_eq!(clip.text(), "**bold** [link](https://example.com) `code`");
+        let html = clip.html().expect("rich html");
+        assert!(html.contains("<strong>bold</strong>"));
+        assert!(html.contains("<a href=\"https://example.com\">link</a>"));
+        assert!(html.contains("<code>code</code>"));
+
+        let mut next_id = 1;
+        let md = "Intro\n\n| H1 | H2 |\n|:--|:--|\n| **a** | `b` |\n| c | d |\n\nOutro\n";
+        let blocks = BlockStore::from_markdown(md.to_owned(), &mut next_id);
+        let id_tbl = blocks.id_at(1).unwrap();
+        let sub_sel = PreviewSelection::TableCells(TableCellSelection {
+            block_id: id_tbl,
+            anchor: (1, 0),
+            focus: (2, 1),
+        });
+        let sub_clip = extract_preview_selection_clipboard(&blocks, sub_sel).unwrap();
+        assert_eq!(sub_clip.text(), "| **a** | `b` |\n|:--|:--|\n| c | d |");
+        let sub_html = sub_clip.html().unwrap();
+        assert!(sub_html.contains("<table><tbody><tr><td><strong>a</strong></td><td><code>b</code></td></tr><tr><td>c</td><td>d</td></tr></tbody></table>"));
     }
 }

@@ -154,6 +154,26 @@ impl<W: io::Write> fmt::Write for IoFmtAdapter<W> {
     }
 }
 
+const CODE_VIEW_AVAIL_W: f32 = 760.0 - 29.0;
+
+fn estimate_wrapped_code_line(line: &str, eff_w: f32) -> usize {
+    let ascii_w = 13.0 * 0.60;
+    let wide_w = 13.0 * 1.02;
+    let mut line_w = 0.0f32;
+    for ch in line.chars() {
+        line_w += if ch.is_ascii() { ascii_w } else { wide_w };
+    }
+    ((line_w / eff_w).ceil() as usize).max(1)
+}
+
+fn estimate_wrapped_code_lines(text: &str, avail_w: f32) -> usize {
+    let eff_w = avail_w.max(13.0);
+    text.split('\n')
+        .map(|line| estimate_wrapped_code_line(line, eff_w))
+        .sum::<usize>()
+        .max(1)
+}
+
 pub(crate) fn estimate_wrapped_lines(text: &str, font_size: f32, avail_w: f32) -> usize {
     let eff_w = avail_w.max(font_size);
     let ascii_w = font_size * 0.56;
@@ -177,9 +197,11 @@ pub(crate) fn estimate_block_content_height(block: &EditorBlock, expanded_code: 
         }
         EditorBlock::Code { language, edit, .. } => {
             let full_lines = edit.text.lines().count().max(1);
+            let wrapped_lines = estimate_wrapped_code_lines(&edit.text, CODE_VIEW_AVAIL_W);
             estimate_code_content_height(
                 is_mermaid_language(language.as_deref()),
                 full_lines,
+                wrapped_lines,
                 expanded_code,
             )
         }
@@ -240,7 +262,12 @@ fn estimate_rich_content_height(kind: RichBlockKind, text: &str, prose_w: f32) -
     lines as f32 * lh + extra
 }
 
-fn estimate_code_content_height(is_mermaid: bool, full_lines: usize, expanded_code: bool) -> f32 {
+fn estimate_code_content_height(
+    is_mermaid: bool,
+    full_lines: usize,
+    wrapped_lines: usize,
+    expanded_code: bool,
+) -> f32 {
     if is_mermaid {
         return 32.0 + estimate_mermaid_height_lines(full_lines) + 1.0;
     }
@@ -249,7 +276,7 @@ fn estimate_code_content_height(is_mermaid: bool, full_lines: usize, expanded_co
     if collapsible && !expanded_code {
         32.0 + COLLAPSED_CODE_HEIGHT + 1.0
     } else {
-        32.0 + (full_lines as f32 * 20.0 + 24.0) + 1.0
+        32.0 + (wrapped_lines.max(1) as f32 * 20.0 + 24.0) + 1.0
     }
 }
 
@@ -262,6 +289,7 @@ enum RawBlockSummary {
     Code {
         is_mermaid: bool,
         line_count: usize,
+        wrapped_lines: usize,
     },
     Table,
     Rule,
@@ -379,8 +407,10 @@ impl BlockSlot {
                 RawBlockSummary::Code {
                     is_mermaid,
                     line_count,
-                    ..
-                } if expanded_code => estimate_code_content_height(*is_mermaid, *line_count, true),
+                    wrapped_lines,
+                } if expanded_code => {
+                    estimate_code_content_height(*is_mermaid, *line_count, *wrapped_lines, true)
+                }
                 _ => meta.content_height,
             },
             Self::Edited(block) => estimate_block_content_height(block, expanded_code),
@@ -661,14 +691,20 @@ impl BlockStore {
                             let raw = src.get(ls..end).unwrap_or("");
                             let (fence, language) = detect_fence(src, ls);
                             let is_mermaid = is_mermaid_language(language.as_deref());
-                            let body_lines = code_block_line_count(raw, &fence);
-                            let content_height =
-                                estimate_code_content_height(is_mermaid, body_lines, false);
+                            let (body_lines, wrapped_lines) =
+                                code_block_line_metrics(raw, &fence, CODE_VIEW_AVAIL_W);
+                            let content_height = estimate_code_content_height(
+                                is_mermaid,
+                                body_lines,
+                                wrapped_lines,
+                                false,
+                            );
                             slots.push(BlockSlot::Raw(RawBlockMeta {
                                 id: alloc_id(),
                                 summary: RawBlockSummary::Code {
                                     is_mermaid,
                                     line_count: body_lines,
+                                    wrapped_lines,
                                 },
                                 source_range: ls..end,
                                 block_range: ls..end,
@@ -1515,22 +1551,51 @@ fn clear_editor_block_focus(block: &mut EditorBlock) {
     }
 }
 
-fn code_block_line_count(raw: &str, fence: &crate::blocks::FenceKind) -> usize {
+fn code_block_line_metrics(
+    raw: &str,
+    fence: &crate::blocks::FenceKind,
+    avail_w: f32,
+) -> (usize, usize) {
+    let eff_w = avail_w.max(13.0);
     match fence {
         crate::blocks::FenceKind::Fenced { marker, len, .. } => {
-            let mut count = raw.split('\n').count();
-            count = count.saturating_sub(1);
-            if count > 0
-                && let Some(last) = raw.rsplit('\n').next()
-            {
-                let trimmed = last.trim_end_matches('\r').trim();
-                if trimmed.len() >= *len && trimmed.chars().all(|c| c == *marker) {
-                    count -= 1;
-                }
+            let mut total_lines = 0usize;
+            let mut wrapped = 0usize;
+            let mut has_closing = false;
+            let mut last_wrapped = 0usize;
+            for raw_line in raw.split('\n').skip(1) {
+                let line = raw_line.trim_end_matches('\r');
+                let trimmed = line.trim();
+                let line_rows = estimate_wrapped_code_line(line, eff_w);
+                has_closing = trimmed.len() >= *len && trimmed.chars().all(|c| c == *marker);
+                last_wrapped = line_rows;
+                total_lines += 1;
+                wrapped += line_rows;
             }
-            count
+            if total_lines > 0 && has_closing {
+                total_lines -= 1;
+                wrapped = wrapped.saturating_sub(last_wrapped);
+            }
+            (total_lines, wrapped.max(1))
         }
-        crate::blocks::FenceKind::Indented => raw.split('\n').count(),
+        crate::blocks::FenceKind::Indented => {
+            let mut total_lines = 0usize;
+            let mut wrapped = 0usize;
+            for raw_line in raw.split('\n') {
+                let line = raw_line.trim_end_matches('\r');
+                let body_line = if let Some(stripped) = line.strip_prefix("    ") {
+                    stripped
+                } else if let Some(stripped) = line.strip_prefix('\t') {
+                    stripped
+                } else {
+                    let spaces = line.bytes().take_while(|&b| b == b' ').count().min(4);
+                    &line[spaces..]
+                };
+                total_lines += 1;
+                wrapped += estimate_wrapped_code_line(body_line, eff_w);
+            }
+            (total_lines, wrapped.max(1))
+        }
     }
 }
 
