@@ -40,8 +40,8 @@ jobs:
           rustup component add rustfmt clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: ci-linux
-          cache-on-failure: true
+          shared-key: ci-linux-v2
+          cache-on-failure: false
       - name: Format check
         run: cargo fmt --check
       - name: Clippy
@@ -61,8 +61,8 @@ jobs:
           rustup component add clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: ci-windows
-          cache-on-failure: true
+          shared-key: ci-windows-v2
+          cache-on-failure: false
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: Test
@@ -80,8 +80,8 @@ jobs:
           rustup component add clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: ci-macos
-          cache-on-failure: true
+          shared-key: ci-macos-v2
+          cache-on-failure: false
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: Test

@@ -87,7 +87,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release-${{ matrix.id }}
-          cache-on-failure: true
+          cache-on-failure: false
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Package release archive (Windows zip)
