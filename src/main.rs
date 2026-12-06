@@ -8,6 +8,7 @@ mod format;
 mod i18n;
 mod mermaid;
 mod rich_md;
+mod selection;
 mod settings;
 mod slash;
 mod table;
@@ -42,9 +43,9 @@ use rich_md::{
 use rune::{
     Align, App, AppIcon, AppSpec, ChromeInsets, Color, Cursor, Curve, Cx, Drag, Easing, Edge, El,
     FileDialogOptions, FileDialogResult, GrowthSpec, HelpKey, Icon, Key, KeyEvent, MAX_LIST_LEVEL,
-    Orientation, Phase, RichStyle, ScrollSpec, Side, Spring, SpringPair, TextEdit, TextStyle,
-    Titlebar, Transition, Tx, Vec2, col, el, icon, memo, rich, row, set_app_icon_choice, text,
-    text_input,
+    Orientation, Phase, PointerButton, RichStyle, ScrollSpec, Side, Spring, SpringPair, TextEdit,
+    TextHighlight, TextStyle, Titlebar, Transition, Tx, Vec2, col, el, icon, memo, rich, row,
+    set_app_icon_choice, text, text_input,
 };
 use rune_kit::shell::{
     TabDragState, TabItem, TabItemStatus, TabOrientation, TabOverflow, TabReorder, TabStrip,
@@ -184,10 +185,13 @@ pub(crate) struct OpenDocument {
     pub(crate) code_lang_picker: Option<CodeLangPickerState>,
     pub(crate) fallback_edit: TextEdit,
     block_rects: HashMap<u64, [f32; 4]>,
+    rich_field_doc_rects: HashMap<u64, [f32; 4]>,
     canvas_y: f32,
     block_doc_y: HashMap<u64, f32>,
     active_heading: Option<String>,
     block_drag: Option<BlockDragState>,
+    pub(crate) multi_selection: Option<selection::MultiBlockSelection>,
+    pub(crate) selection_drag: Option<selection::SelectionDrag>,
     pub(crate) block_menu: Option<usize>,
     structure_rev: u64,
     block_revs: HashMap<u64, u64>,
@@ -239,10 +243,13 @@ impl OpenDocument {
             code_lang_picker: None,
             fallback_edit: TextEdit::new(""),
             block_rects: HashMap::new(),
+            rich_field_doc_rects: HashMap::new(),
             canvas_y: TITLEBAR_HEIGHT + 1.0,
             block_doc_y: HashMap::new(),
             active_heading: None,
             block_drag: None,
+            multi_selection: None,
+            selection_drag: None,
             block_menu: None,
             structure_rev: 1,
             block_revs: HashMap::new(),
@@ -322,6 +329,8 @@ impl OpenDocument {
             let live_ids = self.blocks.live_ids();
             self.block_revs.retain(|id, _| live_ids.contains(id));
             self.block_rects.retain(|id, _| live_ids.contains(id));
+            self.rich_field_doc_rects
+                .retain(|id, _| live_ids.contains(id));
             self.block_doc_y.retain(|id, _| live_ids.contains(id));
         }
     }
@@ -393,6 +402,8 @@ impl OpenDocument {
         if self.mode == DocumentMode::Source {
             return;
         }
+        self.multi_selection = None;
+        self.selection_drag = None;
         self.clear_editor_focus();
         let text = self.blocks.to_markdown();
         self.edit = TextEdit::new(text);
@@ -406,6 +417,8 @@ impl OpenDocument {
         if self.mode == DocumentMode::Preview {
             return;
         }
+        self.multi_selection = None;
+        self.selection_drag = None;
         self.clear_editor_focus();
         let text = std::mem::take(&mut self.edit.text);
         self.edit = TextEdit::new("");
@@ -463,6 +476,8 @@ impl OpenDocument {
     }
 
     fn focus_rich_block(&mut self, block_id: u64, caret: Option<usize>) {
+        self.multi_selection = None;
+        self.selection_drag = None;
         self.blocks.clear_focus_except(Some(block_id));
         if let Some(EditorBlock::Rich { edit, .. }) = self.blocks.materialize_by_id_mut(block_id) {
             edit.focused = true;
@@ -477,6 +492,475 @@ impl OpenDocument {
         self.format_block_picker = false;
         self.code_lang_picker = None;
         self.block_menu = None;
+    }
+
+    fn cleanup_removed_block(&mut self, removed_id: u64) {
+        if self.focused_block == Some(removed_id) {
+            self.focused_block = None;
+        }
+        if self.active_code_block == Some(removed_id) {
+            self.active_code_block = None;
+        }
+        self.expanded_code.retain(|id| *id != removed_id);
+        if self.copied_block == Some(removed_id) {
+            self.copied_block = None;
+        }
+    }
+
+    fn rich_field_window_rect(&self, block_id: u64) -> Option<[f32; 4]> {
+        self.rich_field_doc_rects
+            .get(&block_id)
+            .map(|r| [r[0], r[1] + self.canvas_y, r[2], r[3]])
+    }
+
+    fn block_window_rect(&self, block_id: u64) -> Option<[f32; 4]> {
+        self.rich_field_window_rect(block_id).or_else(|| {
+            let r = self.block_rects.get(&block_id)?;
+            let y = self
+                .block_doc_y
+                .get(&block_id)
+                .map_or(r[1], |doc_y| *doc_y + self.canvas_y);
+            Some([r[0], y, r[2], r[3]])
+        })
+    }
+
+    fn hit_test_doc_point(
+        &self,
+        wx: f32,
+        wy: f32,
+        sans: &str,
+        mono: &str,
+        rich_style: RichStyle,
+        k: &Kit,
+    ) -> Option<selection::DocPoint> {
+        let mut mounted: Vec<(usize, u64, [f32; 4])> = Vec::new();
+        for &block_id in self.block_rects.keys() {
+            if let Some(idx) = self.blocks.position_by_id(block_id)
+                && let Some(rect) = self.block_window_rect(block_id)
+            {
+                mounted.push((idx, block_id, rect));
+            }
+        }
+        if mounted.is_empty() {
+            for &block_id in self.rich_field_doc_rects.keys() {
+                if let Some(idx) = self.blocks.position_by_id(block_id)
+                    && let Some(rect) = self.rich_field_window_rect(block_id)
+                {
+                    mounted.push((idx, block_id, rect));
+                }
+            }
+        }
+        if mounted.is_empty() {
+            return None;
+        }
+        mounted.sort_unstable_by_key(|(idx, _, _)| *idx);
+
+        let first = mounted[0];
+        let last = *mounted.last()?;
+        let (target_idx, target_id, target_rect, edge_hint) = if wy <= first.2[1] {
+            (first.0, first.1, first.2, Some(false))
+        } else if wy >= last.2[1] + last.2[3] {
+            (last.0, last.1, last.2, Some(true))
+        } else {
+            let mut chosen = None;
+            for i in 0..mounted.len() {
+                let cur = mounted[i];
+                let r = cur.2;
+                if wy >= r[1] && wy <= r[1] + r[3] {
+                    chosen = Some((cur.0, cur.1, r, None));
+                    break;
+                }
+                if i + 1 < mounted.len() {
+                    let next = mounted[i + 1];
+                    let prev_bottom = r[1] + r[3];
+                    let next_top = next.2[1];
+                    if wy > prev_bottom && wy < next_top {
+                        if wy < (prev_bottom + next_top) * 0.5 {
+                            chosen = Some((cur.0, cur.1, r, Some(true)));
+                        } else {
+                            chosen = Some((next.0, next.1, next.2, Some(false)));
+                        }
+                        break;
+                    }
+                }
+            }
+            chosen.unwrap_or((last.0, last.1, last.2, Some(true)))
+        };
+
+        self.blocks
+            .with_block(target_idx, self.focused_block, |block| match block {
+                EditorBlock::Rich { kind, edit, .. } => {
+                    let r = self
+                        .rich_field_window_rect(target_id)
+                        .unwrap_or(target_rect);
+                    let offset = match edge_hint {
+                        Some(false) => 0,
+                        Some(true) => edit.text.len(),
+                        None if wy <= r[1] => 0,
+                        None if wy >= r[1] + r[3] => edit.text.len(),
+                        None => hit_test_rich_edit(
+                            edit,
+                            rich_text_style(*kind, k),
+                            rich_style,
+                            Align::Start,
+                            false,
+                            sans,
+                            mono,
+                            r[2],
+                            r[3],
+                            wx - r[0],
+                            wy - r[1],
+                        ),
+                    };
+                    selection::DocPoint {
+                        block_id: target_id,
+                        offset,
+                    }
+                }
+                _ => {
+                    let offset = match edge_hint {
+                        Some(false) => 0,
+                        Some(true) => usize::MAX,
+                        None if wy < target_rect[1] + target_rect[3] * 0.5 => 0,
+                        None => usize::MAX,
+                    };
+                    selection::DocPoint {
+                        block_id: target_id,
+                        offset,
+                    }
+                }
+            })
+    }
+
+    fn select_all_blocks(&mut self, tx: &mut Tx) -> bool {
+        let len = self.blocks.len();
+        if len == 0 {
+            return false;
+        }
+        let Some(first_id) = self.blocks.id_at(0) else {
+            return false;
+        };
+        let last_idx = len - 1;
+        let Some(last_id) = self.blocks.id_at(last_idx) else {
+            return false;
+        };
+        let last_len = self
+            .blocks
+            .with_block(last_idx, self.focused_block, |b| {
+                b.rich_edit().map_or(usize::MAX, |e| e.text.len())
+            })
+            .unwrap_or(usize::MAX);
+        if len == 1 && self.blocks.is_rich_at(0) {
+            self.focus_rich_block(first_id, None);
+            if let Some(EditorBlock::Rich { edit, .. }) =
+                self.blocks.materialize_by_id_mut(first_id)
+            {
+                edit.set_selection(0, last_len);
+                edit.focused = true;
+            }
+            self.bump_block_rev(first_id);
+            tx.focus(format!("rich-block-{first_id}"), false);
+            return true;
+        }
+        self.clear_editor_focus();
+        self.selection_drag = None;
+        self.multi_selection = Some(selection::MultiBlockSelection {
+            anchor: selection::DocPoint {
+                block_id: first_id,
+                offset: 0,
+            },
+            focus: selection::DocPoint {
+                block_id: last_id,
+                offset: last_len,
+            },
+        });
+        tx.blur();
+        true
+    }
+
+    fn delete_multi_selection(&mut self, tx: &mut Tx) -> Option<(u64, usize)> {
+        let sel = self.multi_selection.take()?;
+        self.selection_drag = None;
+        let ((start_idx, start_pt), (end_idx, end_pt)) = sel.ordered(&self.blocks)?;
+        let mut focus_target: Option<(u64, usize)> = None;
+
+        if start_idx == end_idx {
+            if let Some(EditorBlock::Rich { edit, .. }) = self.blocks.materialize_mut(start_idx) {
+                let len = edit.text.len();
+                let sa = edit.text.floor_char_boundary(start_pt.offset.min(len));
+                let sb = edit.text.floor_char_boundary(end_pt.offset.min(len));
+                if sa < sb {
+                    let mut merged = selection::slice_rich_edit(edit, 0, sa);
+                    let suffix = selection::slice_rich_edit(edit, sb, len);
+                    let join_pos = merge_rich_edits(&mut merged, &suffix);
+                    *edit = merged;
+                    self.focus_rich_block(start_pt.block_id, Some(join_pos));
+                    self.bump_block_rev(start_pt.block_id);
+                    self.mark_blocks_modified();
+                    tx.focus(format!("rich-block-{}", start_pt.block_id), false);
+                    return Some((start_pt.block_id, join_pos));
+                }
+                self.focus_rich_block(start_pt.block_id, Some(sa));
+                tx.focus(format!("rich-block-{}", start_pt.block_id), false);
+                return Some((start_pt.block_id, sa));
+            }
+            if let Some(removed_id) = self.blocks.remove_block(start_idx) {
+                self.cleanup_removed_block(removed_id);
+            }
+            if self.blocks.is_empty() {
+                let id = self.alloc_block_id();
+                self.blocks.insert_block(
+                    0,
+                    EditorBlock::Rich {
+                        id,
+                        kind: RichBlockKind::Paragraph,
+                        edit: new_rich_edit("", Vec::new()),
+                    },
+                );
+                self.focus_rich_block(id, Some(0));
+                tx.focus(format!("rich-block-{id}"), false);
+                focus_target = Some((id, 0));
+            } else {
+                self.clear_editor_focus();
+                tx.blur();
+            }
+            self.block_rects.clear();
+            self.rich_field_doc_rects.clear();
+            self.block_doc_y.clear();
+            self.refresh_block_metadata();
+            self.mark_blocks_modified();
+            return focus_target;
+        }
+
+        let start_prefix = self
+            .blocks
+            .with_block(start_idx, self.focused_block, |b| {
+                b.rich_edit().map(|edit| {
+                    let sa = edit
+                        .text
+                        .floor_char_boundary(start_pt.offset.min(edit.text.len()));
+                    (start_pt.block_id, selection::slice_rich_edit(edit, 0, sa))
+                })
+            })
+            .flatten();
+        let end_suffix = self
+            .blocks
+            .with_block(end_idx, self.focused_block, |b| {
+                b.rich_edit().map(|edit| {
+                    let sb = edit
+                        .text
+                        .floor_char_boundary(end_pt.offset.min(edit.text.len()));
+                    (
+                        end_pt.block_id,
+                        selection::slice_rich_edit(edit, sb, edit.text.len()),
+                    )
+                })
+            })
+            .flatten();
+        let remove_end = (start_prefix.is_some() && end_suffix.is_some())
+            || (!self.blocks.is_rich_at(end_idx) && sel.covers_non_rich(&self.blocks, end_idx));
+        let lo = if start_prefix.is_some() {
+            start_idx + 1
+        } else {
+            start_idx
+        };
+        let hi = if remove_end { end_idx } else { end_idx - 1 };
+        if lo <= hi {
+            for i in (lo..=hi).rev() {
+                if let Some(removed_id) = self.blocks.remove_block(i) {
+                    self.cleanup_removed_block(removed_id);
+                }
+            }
+        }
+
+        if let Some((start_id, mut merged)) = start_prefix {
+            let join_pos = if let Some((_, suffix)) = end_suffix {
+                merge_rich_edits(&mut merged, &suffix)
+            } else {
+                merged.text.len()
+            };
+            if let Some(EditorBlock::Rich { edit, .. }) = self.blocks.materialize_mut(start_idx) {
+                *edit = merged;
+            }
+            self.focus_rich_block(start_id, Some(join_pos));
+            self.bump_block_rev(start_id);
+            tx.focus(format!("rich-block-{start_id}"), false);
+            focus_target = Some((start_id, join_pos));
+        } else if let Some((end_id, suffix)) = end_suffix {
+            if let Some(EditorBlock::Rich { edit, .. }) = self.blocks.materialize_by_id_mut(end_id)
+            {
+                *edit = suffix;
+            }
+            self.focus_rich_block(end_id, Some(0));
+            self.bump_block_rev(end_id);
+            tx.focus(format!("rich-block-{end_id}"), false);
+            focus_target = Some((end_id, 0));
+        } else if self.blocks.is_empty() {
+            let id = self.alloc_block_id();
+            self.blocks.insert_block(
+                0,
+                EditorBlock::Rich {
+                    id,
+                    kind: RichBlockKind::Paragraph,
+                    edit: new_rich_edit("", Vec::new()),
+                },
+            );
+            self.focus_rich_block(id, Some(0));
+            tx.focus(format!("rich-block-{id}"), false);
+            focus_target = Some((id, 0));
+        } else {
+            self.clear_editor_focus();
+            tx.blur();
+        }
+
+        self.block_rects.clear();
+        self.rich_field_doc_rects.clear();
+        self.block_doc_y.clear();
+        self.refresh_block_metadata();
+        self.mark_blocks_modified();
+        focus_target
+    }
+
+    fn replace_multi_selection_with_text(&mut self, inserted: &str, tx: &mut Tx) -> bool {
+        if self.multi_selection.is_none() {
+            return false;
+        }
+        let target = self.delete_multi_selection(tx);
+        let normalized = inserted.replace("\r\n", "\n").replace('\r', "\n");
+        if normalized.is_empty() {
+            return true;
+        }
+        let Some((target_id, at)) = target else {
+            return true;
+        };
+        if !normalized.contains('\n') {
+            if let Some(EditorBlock::Rich { edit, .. }) =
+                self.blocks.materialize_by_id_mut(target_id)
+            {
+                let caret = edit.text.floor_char_boundary(at.min(edit.text.len()));
+                edit.set_caret(caret);
+                edit.insert(&normalized);
+                edit.focused = true;
+            }
+            self.bump_block_rev(target_id);
+            self.mark_blocks_modified();
+            tx.focus(format!("rich-block-{target_id}"), false);
+            return true;
+        }
+        let Some(idx) = self.blocks.position_by_id(target_id) else {
+            return true;
+        };
+        let Some((left, right)) = self
+            .blocks
+            .with_block(idx, self.focused_block, |b| {
+                b.rich_edit().map(|e| split_rich_edit(e, at))
+            })
+            .flatten()
+        else {
+            return true;
+        };
+        let mut lines = normalized.split('\n').collect::<Vec<_>>();
+        let first_line = lines.remove(0);
+        let last_line = lines.pop().unwrap_or("");
+        if let Some(EditorBlock::Rich { edit, .. }) = self.blocks.materialize_mut(idx) {
+            let mut first = left;
+            let first_len = first.text.len();
+            first.set_caret(first_len);
+            first.insert(first_line);
+            *edit = first;
+        }
+        self.bump_block_rev(target_id);
+        let mut insert_at = idx + 1;
+        for mid_line in lines {
+            let new_id = self.alloc_block_id();
+            self.blocks.insert_block(
+                insert_at,
+                EditorBlock::Rich {
+                    id: new_id,
+                    kind: RichBlockKind::Paragraph,
+                    edit: new_rich_edit(mid_line, Vec::new()),
+                },
+            );
+            insert_at += 1;
+        }
+        let end_id = self.alloc_block_id();
+        let mut end_edit = new_rich_edit(last_line, Vec::new());
+        merge_rich_edits(&mut end_edit, &right);
+        let end_pos = last_line.len();
+        end_edit.set_caret(end_pos);
+        self.blocks.insert_block(
+            insert_at,
+            EditorBlock::Rich {
+                id: end_id,
+                kind: RichBlockKind::Paragraph,
+                edit: end_edit,
+            },
+        );
+        self.focus_rich_block(end_id, Some(end_pos));
+        self.block_rects.clear();
+        self.rich_field_doc_rects.clear();
+        self.block_doc_y.clear();
+        self.refresh_block_metadata();
+        self.mark_blocks_modified();
+        tx.focus(format!("rich-block-{end_id}"), false);
+        true
+    }
+
+    fn extend_multi_selection_vertical(&mut self, down: bool) -> bool {
+        let Some(mut sel) = self.multi_selection else {
+            return false;
+        };
+        let Some(cur_idx) = self.blocks.position_by_id(sel.focus.block_id) else {
+            return false;
+        };
+        let next_idx = if down {
+            if cur_idx + 1 >= self.blocks.len() {
+                return true;
+            }
+            cur_idx + 1
+        } else {
+            if cur_idx == 0 {
+                return true;
+            }
+            cur_idx - 1
+        };
+        let Some(next_id) = self.blocks.id_at(next_idx) else {
+            return false;
+        };
+        let next_off = if down {
+            self.blocks
+                .with_block(next_idx, self.focused_block, |b| {
+                    b.rich_edit().map_or(usize::MAX, |e| e.text.len())
+                })
+                .unwrap_or(usize::MAX)
+        } else {
+            0
+        };
+        sel.focus = selection::DocPoint {
+            block_id: next_id,
+            offset: next_off,
+        };
+        self.multi_selection = Some(sel);
+        true
+    }
+
+    fn collapse_multi_selection(&mut self, to_end: bool, tx: &mut Tx) -> bool {
+        let Some(sel) = self.multi_selection.take() else {
+            return false;
+        };
+        self.selection_drag = None;
+        if let Some(((start_idx, start_pt), (end_idx, end_pt))) = sel.ordered(&self.blocks) {
+            let (idx, pt) = if to_end {
+                (end_idx, end_pt)
+            } else {
+                (start_idx, start_pt)
+            };
+            if self.blocks.is_rich_at(idx) {
+                self.focus_rich_block(pt.block_id, Some(pt.offset));
+                tx.focus(format!("rich-block-{}", pt.block_id), false);
+            }
+        }
+        true
     }
 
     fn insert_paragraph_at(&mut self, index: usize, tx: &mut Tx) {
@@ -525,6 +1009,8 @@ impl OpenDocument {
         };
         self.slash_dismissed_block = None;
         self.slash_selected = 0;
+        self.multi_selection = None;
+        self.selection_drag = None;
 
         match cmd {
             SlashCommand::CodeBlock => {
@@ -721,7 +1207,10 @@ impl OpenDocument {
             target_slot
         };
         self.blocks.move_block(from, dest);
+        self.multi_selection = None;
+        self.selection_drag = None;
         self.block_rects.clear();
+        self.rich_field_doc_rects.clear();
         self.block_doc_y.clear();
         self.refresh_block_metadata();
         self.mark_blocks_modified();
@@ -736,7 +1225,10 @@ impl OpenDocument {
         if !self.blocks.duplicate_block(index, new_id) {
             return false;
         }
+        self.multi_selection = None;
+        self.selection_drag = None;
         self.block_rects.clear();
+        self.rich_field_doc_rects.clear();
         self.block_doc_y.clear();
         self.refresh_block_metadata();
         self.mark_blocks_modified();
@@ -747,17 +1239,11 @@ impl OpenDocument {
         let Some(removed_id) = self.blocks.remove_block(index) else {
             return false;
         };
-        if self.focused_block == Some(removed_id) {
-            self.focused_block = None;
-        }
-        if self.active_code_block == Some(removed_id) {
-            self.active_code_block = None;
-        }
-        self.expanded_code.retain(|id| *id != removed_id);
-        if self.copied_block == Some(removed_id) {
-            self.copied_block = None;
-        }
+        self.multi_selection = None;
+        self.selection_drag = None;
+        self.cleanup_removed_block(removed_id);
         self.block_rects.clear();
+        self.rich_field_doc_rects.clear();
         self.block_doc_y.clear();
         self.refresh_block_metadata();
         self.mark_blocks_modified();
@@ -1428,6 +1914,109 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     {
         s.error = None;
         return true;
+    }
+    if let Some(doc) = s.active_document_mut()
+        && doc.mode == DocumentMode::Preview
+    {
+        if let Some(sel) = doc.multi_selection {
+            if ev.key == Key::Escape {
+                doc.multi_selection = None;
+                doc.selection_drag = None;
+                return true;
+            }
+            if ev.mods.cmd && !ev.mods.alt && !ev.mods.shift && cmd_ch == Some('c') {
+                doc.selection_drag = None;
+                if let Some(md) = selection::extract_selected_markdown(&doc.blocks, sel) {
+                    tx.copy(&md);
+                }
+                return true;
+            }
+            if ev.mods.cmd && !ev.mods.alt && !ev.mods.shift && cmd_ch == Some('x') {
+                doc.selection_drag = None;
+                if let Some(md) = selection::extract_selected_markdown(&doc.blocks, sel) {
+                    tx.copy(&md);
+                }
+                doc.delete_multi_selection(tx);
+                return true;
+            }
+            if ev.mods.cmd && !ev.mods.alt && !ev.mods.shift && cmd_ch == Some('a') {
+                return doc.select_all_blocks(tx);
+            }
+            if matches!(ev.key, Key::Backspace | Key::Delete)
+                && !ev.mods.cmd
+                && !ev.mods.ctrl
+                && !ev.mods.alt
+            {
+                doc.delete_multi_selection(tx);
+                return true;
+            }
+            if ev.key == Key::Enter && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
+                if let Some((target_id, at)) = doc.delete_multi_selection(tx)
+                    && let Some(idx) = doc.blocks.position_by_id(target_id)
+                {
+                    let split = doc
+                        .blocks
+                        .with_block(idx, doc.focused_block, |b| {
+                            b.rich_edit().map(|e| split_rich_edit(e, at))
+                        })
+                        .flatten();
+                    if let Some((left, right)) = split {
+                        if let Some(EditorBlock::Rich { edit, .. }) =
+                            doc.blocks.materialize_mut(idx)
+                        {
+                            *edit = left;
+                        }
+                        let next_id = doc.alloc_block_id();
+                        doc.blocks.insert_block(
+                            idx + 1,
+                            EditorBlock::Rich {
+                                id: next_id,
+                                kind: RichBlockKind::Paragraph,
+                                edit: right,
+                            },
+                        );
+                        doc.focus_rich_block(next_id, Some(0));
+                        doc.bump_block_rev(target_id);
+                        doc.refresh_block_metadata();
+                        doc.mark_blocks_modified();
+                        tx.focus(format!("rich-block-{next_id}"), false);
+                    }
+                }
+                return true;
+            }
+            if ev.mods.shift
+                && !ev.mods.cmd
+                && !ev.mods.ctrl
+                && !ev.mods.alt
+                && matches!(ev.key, Key::Down | Key::Up)
+            {
+                return doc.extend_multi_selection_vertical(ev.key == Key::Down);
+            }
+            if !ev.mods.shift
+                && !ev.mods.cmd
+                && !ev.mods.ctrl
+                && !ev.mods.alt
+                && matches!(ev.key, Key::Left | Key::Up | Key::Right | Key::Down)
+            {
+                return doc.collapse_multi_selection(matches!(ev.key, Key::Right | Key::Down), tx);
+            }
+            if let Key::Text(txt) = &ev.key
+                && !ev.mods.cmd
+                && !ev.mods.ctrl
+                && !ev.mods.alt
+                && !txt.is_empty()
+            {
+                return doc.replace_multi_selection_with_text(txt, tx);
+            }
+        } else if doc.focused_block.is_none()
+            && doc.active_code_block.is_none()
+            && ev.mods.cmd
+            && !ev.mods.alt
+            && !ev.mods.shift
+            && cmd_ch == Some('a')
+        {
+            return doc.select_all_blocks(tx);
+        }
     }
     if ev.key == Key::Tab && ev.mods.ctrl && !ev.mods.alt {
         s.cycle_tab(if ev.mods.shift { -1 } else { 1 });
@@ -2226,6 +2815,8 @@ fn wrap_code_frame(card: El, language: Option<&str>, meta: CodeFrameMeta, k: &Ki
             .control_size(ControlSize::Small)
             .on_press_tx(move |s: &mut State, tx| {
                 if let Some(doc) = s.active_document_mut() {
+                    doc.multi_selection = None;
+                    doc.selection_drag = None;
                     doc.clear_editor_focus();
                     doc.active_code_block = Some(block_id);
                     doc.focused_block = Some(block_id);
@@ -2466,6 +3057,8 @@ fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) -> El {
         })
         .on_press_tx(move |s: &mut State, tx| {
             if let Some(doc) = s.active_document_mut() {
+                doc.multi_selection = None;
+                doc.selection_drag = None;
                 doc.clear_editor_focus();
                 doc.active_code_block = Some(block_id);
                 doc.focused_block = Some(block_id);
@@ -2745,6 +3338,7 @@ fn rich_block_widget(
     ordered_num: Option<usize>,
     rich_style: RichStyle,
     focused_here: bool,
+    selection: Option<(usize, usize)>,
     lang: Language,
     k: &Kit,
 ) -> El {
@@ -2764,6 +3358,13 @@ fn rich_block_widget(
             .w_full()
             .min_h(font_style.line_height)
             .cursor(Cursor::Text)
+            .on_layout_tx(move |s: &mut State, rect, tx| {
+                if let Some(doc) = s.active_document_mut() {
+                    let doc_rect = [rect[0], rect[1] - doc.canvas_y, rect[2], rect[3]];
+                    doc.rich_field_doc_rects.insert(block_id, doc_rect);
+                }
+                tx.live_only();
+            })
             .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
                 if d.phase != Phase::Down {
                     return;
@@ -2791,19 +3392,82 @@ fn rich_block_widget(
                         })
                         .flatten()
                         .unwrap_or(usize::MAX);
+                    if d.press_mods().shift {
+                        let existing_anchor = doc.multi_selection.map(|m| m.anchor).or_else(|| {
+                            doc.focused_block.and_then(|fid| {
+                                doc.blocks
+                                    .with_block_by_id(fid, doc.focused_block, |b| {
+                                        b.rich_edit().map(|e| selection::DocPoint {
+                                            block_id: fid,
+                                            offset: e.anchor,
+                                        })
+                                    })
+                                    .flatten()
+                            })
+                        });
+                        if let Some(anchor) = existing_anchor {
+                            if anchor.block_id != block_id {
+                                doc.multi_selection = Some(selection::MultiBlockSelection {
+                                    anchor,
+                                    focus: selection::DocPoint {
+                                        block_id,
+                                        offset: caret,
+                                    },
+                                });
+                                doc.selection_drag = None;
+                                doc.clear_editor_focus();
+                                tx.blur();
+                                return;
+                            }
+                            doc.focus_rich_block(block_id, None);
+                            if let Some(EditorBlock::Rich { edit, .. }) =
+                                doc.blocks.materialize_by_id_mut(block_id)
+                            {
+                                let a = edit
+                                    .text
+                                    .floor_char_boundary(anchor.offset.min(edit.text.len()));
+                                let f = edit.text.floor_char_boundary(caret.min(edit.text.len()));
+                                edit.set_selection(a, f);
+                                edit.focused = true;
+                            }
+                            doc.bump_block_rev(block_id);
+                            tx.focus(format!("rich-block-{block_id}"), false);
+                            return;
+                        }
+                    }
+                    let start_window = doc
+                        .rich_field_window_rect(block_id)
+                        .map_or([d.start_x, d.start_y], |r| {
+                            [r[0] + d.start_x, r[1] + d.start_y]
+                        });
                     doc.focus_rich_block(block_id, Some(caret));
+                    doc.selection_drag = Some(selection::SelectionDrag {
+                        anchor: selection::DocPoint {
+                            block_id,
+                            offset: caret,
+                        },
+                        start_window,
+                        active_multi: false,
+                    });
                     doc.bump_block_rev(block_id);
                     tx.focus(format!("rich-block-{block_id}"), false);
                 }
             });
+        let valid_highlight = selection.and_then(|(sa, sb)| {
+            let len = edit.text.len();
+            let a = edit.text.floor_char_boundary(sa.min(len));
+            let b = edit.text.floor_char_boundary(sb.min(len));
+            (a < b).then_some(TextHighlight::new(a..b, k.selection()))
+        });
         if !edit.text.is_empty() {
-            let display = if edit.is_plain() {
+            let mut display = if edit.is_plain() {
                 text(edit.text.clone())
                     .font(font_style)
                     .color(text_color)
                     .wrap()
                     .wrap_anywhere()
                     .w_full()
+                    .pixel_snap(false)
             } else {
                 let (spans, strikes, _, _) = edit.rich_display_specs(font_style, rich_style);
                 let mut el = rich(edit.text.clone(), spans)
@@ -2811,7 +3475,8 @@ fn rich_block_widget(
                     .color(text_color)
                     .rich_style(rich_style)
                     .wrap_anywhere()
-                    .w_full();
+                    .w_full()
+                    .pixel_snap(false);
                 if !strikes.is_empty() {
                     el = el.strikes(
                         strikes
@@ -2821,7 +3486,17 @@ fn rich_block_widget(
                 }
                 el
             };
+            if let Some(hl) = valid_highlight {
+                display = display.text_highlight(hl);
+            }
             box_el = box_el.child(display);
+        } else if selection.is_some() {
+            box_el = box_el.child(
+                el().w(6.0)
+                    .h(font_style.line_height)
+                    .radius(2.0)
+                    .fill(k.selection()),
+            );
         }
         box_el
     } else {
@@ -2832,7 +3507,15 @@ fn rich_block_widget(
             .wrap_anywhere()
             .color(text_color)
             .caret(c.text_base, k.selection())
-            .rich_style(rich_style);
+            .rich_style(rich_style)
+            .pixel_snap(false)
+            .on_layout_tx(move |s: &mut State, rect, tx| {
+                if let Some(doc) = s.active_document_mut() {
+                    let doc_rect = [rect[0], rect[1] - doc.canvas_y, rect[2], rect[3]];
+                    doc.rich_field_doc_rects.insert(block_id, doc_rect);
+                }
+                tx.live_only();
+            });
 
         if kind == RichBlockKind::Paragraph {
             field = field.placeholder(t.block_placeholder, c.text_faint);
@@ -2959,6 +3642,85 @@ fn rich_block_widget(
                 let Some(idx) = doc.blocks.position_by_id(block_id) else {
                     return false;
                 };
+
+                if ev.mods.cmd
+                    && !ev.mods.alt
+                    && !ev.mods.shift
+                    && format::command_char(&ev.key) == Some('a')
+                {
+                    let all_selected = doc
+                        .blocks
+                        .with_block(idx, doc.focused_block, |b| {
+                            b.rich_edit()
+                                .is_some_and(|e| e.range() == (0, e.text.len()))
+                        })
+                        .unwrap_or(false);
+                    if all_selected {
+                        return doc.select_all_blocks(tx);
+                    }
+                }
+
+                if ev.mods.shift
+                    && !ev.mods.cmd
+                    && !ev.mods.ctrl
+                    && !ev.mods.alt
+                    && matches!(ev.key, Key::Down | Key::Up)
+                {
+                    let info = doc
+                        .blocks
+                        .with_block(idx, doc.focused_block, |b| {
+                            b.rich_edit().map(|e| (e.anchor, e.focus, e.text.len()))
+                        })
+                        .flatten();
+                    if let Some((anchor_off, focus_off, len)) = info {
+                        if ev.key == Key::Down
+                            && focus_off == len
+                            && idx + 1 < doc.blocks.len()
+                            && let Some(next_id) = doc.blocks.id_at(idx + 1)
+                        {
+                            let next_len = doc
+                                .blocks
+                                .with_block(idx + 1, doc.focused_block, |b| {
+                                    b.rich_edit().map_or(usize::MAX, |e| e.text.len())
+                                })
+                                .unwrap_or(usize::MAX);
+                            doc.clear_editor_focus();
+                            doc.selection_drag = None;
+                            doc.multi_selection = Some(selection::MultiBlockSelection {
+                                anchor: selection::DocPoint {
+                                    block_id,
+                                    offset: anchor_off,
+                                },
+                                focus: selection::DocPoint {
+                                    block_id: next_id,
+                                    offset: next_len,
+                                },
+                            });
+                            tx.blur();
+                            return true;
+                        }
+                        if ev.key == Key::Up
+                            && focus_off == 0
+                            && idx > 0
+                            && let Some(prev_id) = doc.blocks.id_at(idx - 1)
+                        {
+                            doc.clear_editor_focus();
+                            doc.selection_drag = None;
+                            doc.multi_selection = Some(selection::MultiBlockSelection {
+                                anchor: selection::DocPoint {
+                                    block_id,
+                                    offset: anchor_off,
+                                },
+                                focus: selection::DocPoint {
+                                    block_id: prev_id,
+                                    offset: 0,
+                                },
+                            });
+                            tx.blur();
+                            return true;
+                        }
+                    }
+                }
 
                 let slash_q = doc
                     .blocks
@@ -3112,6 +3874,85 @@ fn rich_block_widget(
                         {
                             doc.focus_rich_block(next_id, Some(0));
                             tx.focus(format!("rich-block-{next_id}"), false);
+                            return true;
+                        }
+                    }
+                }
+
+                if ev.mods.cmd
+                    && !ev.mods.alt
+                    && !ev.mods.shift
+                    && format::command_char(&ev.key) == Some('a')
+                {
+                    let all_selected = doc
+                        .blocks
+                        .with_block(idx, doc.focused_block, |b| {
+                            b.rich_edit()
+                                .is_some_and(|e| e.range() == (0, e.text.len()))
+                        })
+                        .unwrap_or(false);
+                    if all_selected {
+                        return doc.select_all_blocks(tx);
+                    }
+                }
+
+                if ev.mods.shift
+                    && !ev.mods.cmd
+                    && !ev.mods.ctrl
+                    && !ev.mods.alt
+                    && matches!(ev.key, Key::Down | Key::Up)
+                {
+                    let info = doc
+                        .blocks
+                        .with_block(idx, doc.focused_block, |b| {
+                            b.rich_edit().map(|e| (e.anchor, e.focus, e.text.len()))
+                        })
+                        .flatten();
+                    if let Some((anchor_off, focus_off, len)) = info {
+                        if ev.key == Key::Down
+                            && focus_off == len
+                            && idx + 1 < doc.blocks.len()
+                            && let Some(next_id) = doc.blocks.id_at(idx + 1)
+                        {
+                            let next_len = doc
+                                .blocks
+                                .with_block(idx + 1, doc.focused_block, |b| {
+                                    b.rich_edit().map_or(usize::MAX, |e| e.text.len())
+                                })
+                                .unwrap_or(usize::MAX);
+                            doc.clear_editor_focus();
+                            doc.selection_drag = None;
+                            doc.multi_selection = Some(selection::MultiBlockSelection {
+                                anchor: selection::DocPoint {
+                                    block_id,
+                                    offset: anchor_off,
+                                },
+                                focus: selection::DocPoint {
+                                    block_id: next_id,
+                                    offset: next_len,
+                                },
+                            });
+                            tx.blur();
+                            return true;
+                        }
+                        if ev.key == Key::Up
+                            && focus_off == 0
+                            && idx > 0
+                            && let Some(prev_id) = doc.blocks.id_at(idx - 1)
+                        {
+                            doc.clear_editor_focus();
+                            doc.selection_drag = None;
+                            doc.multi_selection = Some(selection::MultiBlockSelection {
+                                anchor: selection::DocPoint {
+                                    block_id,
+                                    offset: anchor_off,
+                                },
+                                focus: selection::DocPoint {
+                                    block_id: prev_id,
+                                    offset: 0,
+                                },
+                            });
+                            tx.blur();
                             return true;
                         }
                     }
@@ -3275,7 +4116,7 @@ fn rich_block_widget(
             } else {
                 k.ty.body
             };
-            let marker_w = (marker_style.size * 1.1).max(16.0);
+            let marker_w = (marker_style.size * 1.1).max(16.0).round();
             row()
                 .w_full()
                 .pl((level as f32) * 20.0)
@@ -3300,7 +4141,7 @@ fn rich_block_widget(
                     ..k.ty.body
                 }
             };
-            let marker_w = (marker_style.size * 1.45).max(22.0);
+            let marker_w = (marker_style.size * 1.45).max(22.0).round();
             row()
                 .w_full()
                 .pl((level as f32) * 20.0)
@@ -3838,6 +4679,16 @@ fn markdown_document(
                             }
                             EditorBlock::Rule { .. } | EditorBlock::Html { .. } => (None, None),
                         };
+                        let sel_range = match block {
+                            EditorBlock::Rich { edit, .. } => doc.multi_selection.and_then(|sel| {
+                                sel.rich_range_for(&doc.blocks, idx, edit.text.len())
+                            }),
+                            _ => None,
+                        };
+                        let block_selected = !matches!(block, EditorBlock::Rich { .. })
+                            && doc
+                                .multi_selection
+                                .is_some_and(|sel| sel.covers_non_rich(&doc.blocks, idx));
                         #[derive(Hash)]
                         struct RowVersion<E> {
                             idx: usize,
@@ -3848,6 +4699,8 @@ fn markdown_document(
                             code_idx: Option<usize>,
                             flags: u16,
                             edit_sig: E,
+                            sel_range: Option<(usize, usize)>,
+                            block_selected: bool,
                             prose_key: u32,
                             lang: Language,
                         }
@@ -3870,6 +4723,8 @@ fn markdown_document(
                             code_idx,
                             flags,
                             edit_sig,
+                            sel_range,
+                            block_selected,
                             prose_key,
                             lang,
                         };
@@ -3882,6 +4737,7 @@ fn markdown_document(
                                     ordered_num,
                                     rich_style,
                                     focused_here,
+                                    sel_range,
                                     lang,
                                     &row_kit,
                                 ),
@@ -3950,10 +4806,18 @@ fn markdown_document(
                                 }
                             };
 
-                            let content = col()
+                            let mut content = col()
                                 .key(format!("preview-block-{idx}"))
                                 .w_full()
                                 .child(inner);
+                            if block_selected {
+                                content = content
+                                    .fill(row_kit.alpha(
+                                        row_kit.c.border_focus,
+                                        if row_kit.dark { 0.22 } else { 0.14 },
+                                    ))
+                                    .radius(6.0);
+                            }
 
                             render_block_with_gutter(
                                 GutterBlockSpec {
@@ -3987,10 +4851,14 @@ fn preview_content(
     pane_w: f32,
     drawer_spring: Spring,
 ) -> El {
-    let extra_right = (pane_w - (PROSE_MAX_WIDTH + 48.0 + GUTTER_WIDTH)).clamp(0.0, GUTTER_WIDTH);
+    let extra_right = (pane_w - (PROSE_MAX_WIDTH + 48.0 + GUTTER_WIDTH))
+        .clamp(0.0, GUTTER_WIDTH)
+        .floor();
     let prose_w = (pane_w - 48.0 - extra_right - GUTTER_WIDTH)
         .clamp(200.0, PROSE_MAX_WIDTH)
         .floor();
+    let hit_kit = k.clone();
+    let hit_rich_style = rich_style_for_kit(k);
     col()
         .key("content-pane")
         .motion(drawer_spring)
@@ -4007,6 +4875,164 @@ fn preview_content(
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
+                .on_any_press(|s: &mut State, btn, p, tx| {
+                    if btn == PointerButton::Primary
+                        && !p.touch()
+                        && let Some(doc) = s.active_document_mut()
+                        && doc.mode == DocumentMode::Preview
+                    {
+                        doc.selection_drag = None;
+                    }
+                    tx.live_only();
+                })
+                .on_pointer_move_local(move |s: &mut State, p, tx| {
+                    if s.settings.is_some() || s.outline_drag.is_some() {
+                        tx.live_only();
+                        return;
+                    }
+                    let (sans, mono) = s.appearance.font_families();
+                    let Some(doc) = s.active_document_mut() else {
+                        tx.live_only();
+                        return;
+                    };
+                    if doc.mode != DocumentMode::Preview
+                        || doc.block_drag.is_some()
+                        || doc.block_menu.is_some()
+                        || doc.code_lang_picker.is_some()
+                        || doc.link_popover.is_some()
+                        || doc.active_code_block.is_some()
+                    {
+                        tx.live_only();
+                        return;
+                    }
+                    if !p.pressing {
+                        if doc.selection_drag.take().is_some()
+                            && let Some(sel) = doc.multi_selection
+                            && !sel.is_multi_block(&doc.blocks)
+                            && doc
+                                .blocks
+                                .position_by_id(sel.anchor.block_id)
+                                .is_some_and(|i| doc.blocks.is_rich_at(i))
+                        {
+                            doc.multi_selection = None;
+                            doc.focus_rich_block(sel.anchor.block_id, None);
+                            if let Some(EditorBlock::Rich { edit, .. }) =
+                                doc.blocks.materialize_by_id_mut(sel.anchor.block_id)
+                            {
+                                let len = edit.text.len();
+                                let a = edit.text.floor_char_boundary(sel.anchor.offset.min(len));
+                                let f = edit.text.floor_char_boundary(sel.focus.offset.min(len));
+                                edit.set_selection(a, f);
+                                edit.focused = true;
+                            }
+                            doc.bump_block_rev(sel.anchor.block_id);
+                            tx.focus(format!("rich-block-{}", sel.anchor.block_id), false);
+                            return;
+                        }
+                        tx.live_only();
+                        return;
+                    }
+                    if p.touch() {
+                        tx.live_only();
+                        return;
+                    }
+                    if let Some(mut drag) = doc.selection_drag {
+                        if !drag.active_multi
+                            && (p.window_x - drag.start_window[0])
+                                .hypot(p.window_y - drag.start_window[1])
+                                < 2.0
+                        {
+                            tx.live_only();
+                            return;
+                        }
+                        let Some(target) = doc.hit_test_doc_point(
+                            p.window_x,
+                            p.window_y,
+                            &sans,
+                            &mono,
+                            hit_rich_style,
+                            &hit_kit,
+                        ) else {
+                            tx.live_only();
+                            return;
+                        };
+                        if drag.active_multi || target.block_id != drag.anchor.block_id {
+                            drag.active_multi = true;
+                            doc.selection_drag = Some(drag);
+                            doc.multi_selection = Some(selection::MultiBlockSelection {
+                                anchor: drag.anchor,
+                                focus: target,
+                            });
+                            if doc.focused_block.is_some() {
+                                doc.clear_editor_focus();
+                                tx.blur();
+                            }
+                            return;
+                        }
+                        if let Some(EditorBlock::Rich { edit, .. }) =
+                            doc.blocks.materialize_by_id_mut(drag.anchor.block_id)
+                        {
+                            let len = edit.text.len();
+                            let a = edit.text.floor_char_boundary(drag.anchor.offset.min(len));
+                            let f = edit.text.floor_char_boundary(target.offset.min(len));
+                            if (edit.anchor, edit.focus) != (a, f) {
+                                edit.set_selection(a, f);
+                                edit.focused = true;
+                                doc.bump_block_rev(drag.anchor.block_id);
+                                return;
+                            }
+                        }
+                        tx.live_only();
+                        return;
+                    }
+                    if let Some(focused_id) = doc.focused_block
+                        && doc
+                            .blocks
+                            .position_by_id(focused_id)
+                            .is_some_and(|i| doc.blocks.is_rich_at(i))
+                        && let Some(field_rect) = doc.rich_field_window_rect(focused_id)
+                        && (p.window_y < field_rect[1]
+                            || p.window_y > field_rect[1] + field_rect[3])
+                    {
+                        let anchor_off = doc
+                            .blocks
+                            .with_block_by_id(focused_id, doc.focused_block, |b| {
+                                b.rich_edit().map(|e| e.anchor)
+                            })
+                            .flatten()
+                            .unwrap_or(0);
+                        let Some(target) = doc.hit_test_doc_point(
+                            p.window_x,
+                            p.window_y,
+                            &sans,
+                            &mono,
+                            hit_rich_style,
+                            &hit_kit,
+                        ) else {
+                            tx.live_only();
+                            return;
+                        };
+                        if target.block_id != focused_id {
+                            let anchor = selection::DocPoint {
+                                block_id: focused_id,
+                                offset: anchor_off,
+                            };
+                            doc.selection_drag = Some(selection::SelectionDrag {
+                                anchor,
+                                start_window: [p.window_x, p.window_y],
+                                active_multi: true,
+                            });
+                            doc.multi_selection = Some(selection::MultiBlockSelection {
+                                anchor,
+                                focus: target,
+                            });
+                            doc.clear_editor_focus();
+                            tx.blur();
+                            return;
+                        }
+                    }
+                    tx.live_only();
+                })
                 .child(
                     col()
                         .key("document-canvas")
@@ -4014,6 +5040,16 @@ fn preview_content(
                         .pl(24.0)
                         .pr(24.0 + extra_right)
                         .py(48.0)
+                        .on_press_tx(|s: &mut State, tx| {
+                            if let Some(doc) = s.active_document_mut()
+                                && doc.multi_selection.is_some()
+                            {
+                                doc.multi_selection = None;
+                                doc.selection_drag = None;
+                                doc.clear_editor_focus();
+                                tx.blur();
+                            }
+                        })
                         .on_layout_tx(|s: &mut State, rect, tx| {
                             let changed = s.active_document_mut().is_some_and(|doc| {
                                 if (doc.canvas_y - rect[1]).abs() <= 0.5 {
@@ -4644,6 +5680,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             }
             if let Some(path) = files.first() {
                 load_file(s, path);
+            }
+        })
+        .on_paste(|s: &mut State, text, tx| {
+            if let Some(doc) = s.active_document_mut()
+                && doc.mode == DocumentMode::Preview
+                && doc.multi_selection.is_some()
+            {
+                doc.replace_multi_selection_with_text(text, tx);
             }
         });
     let mut overlays = Vec::new();
@@ -9132,5 +10176,355 @@ mod tests {
             0 < caret && caret < len,
             "expected table caret strictly inside cell (0..{len}), got {caret}"
         );
+    }
+
+    fn element_rect(rt: &mut Runtime<State>, key: &str) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("expected element {key:?} mounted"))
+            .rect
+    }
+
+    fn send_key(rt: &mut Runtime<State>, ev: KeyEvent) {
+        let mut handled = false;
+        rt.update(|s, tx| handled = handle_key(s, &ev, tx));
+        if !handled {
+            rt.key(ev);
+        }
+    }
+
+    #[test]
+    fn dragging_from_focused_block_into_following_blocks_creates_multi_block_selection_and_copies()
+    {
+        let md = "First paragraph here.\n\nSecond paragraph here.\n\nThird paragraph here.\n";
+        let path = temp_markdown("drag-focused-multi", md);
+        let mut rt = runtime();
+        let cb = rune::clipboard::memory();
+        rt.use_clipboard(&cb);
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        rt.frame(0.0);
+
+        let (id0, id1, id2) = {
+            let doc = open_document(&rt.state);
+            (
+                doc.blocks.id_at(0).unwrap(),
+                doc.blocks.id_at(1).unwrap(),
+                doc.blocks.id_at(2).unwrap(),
+            )
+        };
+        let r0 = element_rect(&mut rt, &format!("rich-block-{id0}"));
+        rt.pointer_down(r0[0] + 60.0, r0[1] + r0[3] * 0.5);
+        rt.pointer_up(r0[0] + 60.0, r0[1] + r0[3] * 0.5);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(open_document(&rt.state).focused_block, Some(id0));
+
+        let r0 = element_rect(&mut rt, &format!("rich-block-{id0}"));
+        let r1 = element_rect(&mut rt, &format!("rich-block-{id1}"));
+        let r2 = element_rect(&mut rt, &format!("rich-block-{id2}"));
+        rt.pointer_down(r0[0] + 60.0, r0[1] + r0[3] * 0.5);
+        rt.pointer_move(r1[0] + 60.0, r1[1] + r1[3] * 0.5);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(r2[0] + 60.0, r2[1] + r2[3] * 0.5);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(r2[0] + 60.0, r2[1] + r2[3] * 0.5);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let expected = {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.focused_block, None);
+            let sel = doc
+                .multi_selection
+                .expect("expected multi_selection after cross-block drag");
+            let ((start_idx, start_pt), (end_idx, end_pt)) = sel.ordered(&doc.blocks).unwrap();
+            assert_eq!((start_idx, end_idx), (0, 2));
+            let len0 = doc
+                .blocks
+                .with_block(0, doc.focused_block, |b| b.rich_edit().unwrap().text.len())
+                .unwrap();
+            let len2 = doc
+                .blocks
+                .with_block(2, doc.focused_block, |b| b.rich_edit().unwrap().text.len())
+                .unwrap();
+            assert!(0 < start_pt.offset && start_pt.offset < len0);
+            assert!(0 < end_pt.offset && end_pt.offset < len2);
+            selection::extract_selected_markdown(&doc.blocks, sel).unwrap()
+        };
+
+        send_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("c".into()),
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            },
+        );
+        rt.frame(1.0 / 60.0);
+
+        assert!(expected.contains("Second paragraph here."));
+        let copied = cb.text();
+        assert_eq!(
+            copied.as_deref().map(String::as_str),
+            Some(expected.as_str())
+        );
+    }
+
+    #[test]
+    fn dragging_from_unfocused_block_across_multiple_blocks_selects_and_deletes_merging_edges() {
+        let md = "Alpha prefix trailing.\n\nMiddle block to delete.\n\nLeading third suffix.\n";
+        let path = temp_markdown("drag-unfocused-delete", md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        rt.frame(0.0);
+
+        let (id0, id1, id2) = {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.focused_block, None);
+            (
+                doc.blocks.id_at(0).unwrap(),
+                doc.blocks.id_at(1).unwrap(),
+                doc.blocks.id_at(2).unwrap(),
+            )
+        };
+        let r0 = element_rect(&mut rt, &format!("rich-block-{id0}"));
+        let r1 = element_rect(&mut rt, &format!("rich-block-{id1}"));
+        let r2 = element_rect(&mut rt, &format!("rich-block-{id2}"));
+
+        rt.pointer_down(r0[0] + 60.0, r0[1] + r0[3] * 0.5);
+        rt.pointer_move(r1[0] + 60.0, r1[1] + r1[3] * 0.5);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(r2[0] + 60.0, r2[1] + r2[3] * 0.5);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(r2[0] + 60.0, r2[1] + r2[3] * 0.5);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let (expected_prefix, expected_suffix) = {
+            let doc = open_document(&rt.state);
+            let sel = doc
+                .multi_selection
+                .expect("expected multi_selection across 3 blocks");
+            let ((start_idx, start_pt), (end_idx, end_pt)) = sel.ordered(&doc.blocks).unwrap();
+            assert_eq!((start_idx, end_idx), (0, 2));
+            let t0 = doc
+                .blocks
+                .with_block(0, doc.focused_block, |b| {
+                    b.rich_edit().unwrap().text.clone()
+                })
+                .unwrap();
+            let t2 = doc
+                .blocks
+                .with_block(2, doc.focused_block, |b| {
+                    b.rich_edit().unwrap().text.clone()
+                })
+                .unwrap();
+            (
+                t0[..start_pt.offset].to_owned(),
+                t2[end_pt.offset..].to_owned(),
+            )
+        };
+
+        send_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Backspace,
+                mods: Mods::default(),
+            },
+        );
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let doc = open_document(&rt.state);
+        assert_eq!(doc.multi_selection, None);
+        assert_eq!(doc.blocks.len(), 1);
+        assert_eq!(doc.focused_block, Some(id0));
+        let edit = doc
+            .blocks
+            .with_block(0, doc.focused_block, |b| b.rich_edit().unwrap().clone())
+            .unwrap();
+        assert_eq!(edit.text, format!("{expected_prefix}{expected_suffix}"));
+        assert_eq!(edit.anchor, expected_prefix.len());
+        assert_eq!(edit.focus, expected_prefix.len());
+    }
+
+    #[test]
+    fn dragging_within_unfocused_block_selects_text_on_first_gesture() {
+        let md = "Drag across this unfocused single paragraph.\n";
+        let path = temp_markdown("drag-within-unfocused", md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        rt.frame(0.0);
+
+        let id0 = open_document(&rt.state).blocks.id_at(0).unwrap();
+        let r0 = element_rect(&mut rt, &format!("rich-block-{id0}"));
+
+        rt.pointer_down(r0[0] + 40.0, r0[1] + r0[3] * 0.5);
+        rt.pointer_move(r0[0] + 160.0, r0[1] + r0[3] * 0.5);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(r0[0] + 160.0, r0[1] + r0[3] * 0.5);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let doc = open_document(&rt.state);
+        assert_eq!(doc.multi_selection, None);
+        assert_eq!(doc.focused_block, Some(id0));
+        let edit = doc
+            .blocks
+            .with_block(0, doc.focused_block, |b| b.rich_edit().unwrap().clone())
+            .unwrap();
+        assert!(
+            edit.anchor < edit.focus,
+            "expected non-empty selection, got {}..{}",
+            edit.anchor,
+            edit.focus
+        );
+    }
+
+    #[test]
+    fn shift_click_and_ctrl_a_select_across_multiple_blocks() {
+        let md = "First block text.\n\nSecond block text.\n\nThird block text.\n";
+        let path = temp_markdown("shift-click-ctrl-a", md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        rt.frame(0.0);
+
+        let (id0, id2) = {
+            let doc = open_document(&rt.state);
+            (doc.blocks.id_at(0).unwrap(), doc.blocks.id_at(2).unwrap())
+        };
+        let r0 = element_rect(&mut rt, &format!("rich-block-{id0}"));
+        rt.pointer_down(r0[0] + 40.0, r0[1] + r0[3] * 0.5);
+        rt.pointer_up(r0[0] + 40.0, r0[1] + r0[3] * 0.5);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(open_document(&rt.state).focused_block, Some(id0));
+
+        let r2 = element_rect(&mut rt, &format!("rich-block-{id2}"));
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods {
+            shift: true,
+            ..Mods::default()
+        }));
+        rt.pointer_down(r2[0] + 60.0, r2[1] + r2[3] * 0.5);
+        rt.pointer_up(r2[0] + 60.0, r2[1] + r2[3] * 0.5);
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        {
+            let doc = open_document(&rt.state);
+            let sel = doc
+                .multi_selection
+                .expect("Shift+Click should create cross-block selection");
+            let ((start_idx, _), (end_idx, _)) = sel.ordered(&doc.blocks).unwrap();
+            assert_eq!((start_idx, end_idx), (0, 2));
+        }
+
+        // Clear and test double Cmd/Ctrl+A: first selects Block 0, second selects all blocks.
+        send_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        rt.frame(1.0 / 60.0);
+        let r0 = element_rect(&mut rt, &format!("rich-block-{id0}"));
+        rt.pointer_down(r0[0] + 40.0, r0[1] + r0[3] * 0.5);
+        rt.pointer_up(r0[0] + 40.0, r0[1] + r0[3] * 0.5);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        let select_all = KeyEvent {
+            key: Key::Command('a'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        };
+        send_key(&mut rt, select_all.clone());
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).multi_selection, None);
+        send_key(&mut rt, select_all);
+        rt.frame(1.0 / 60.0);
+
+        {
+            let doc = open_document(&rt.state);
+            let sel = doc
+                .multi_selection
+                .expect("second Cmd/Ctrl+A should select all blocks");
+            let ((start_idx, start_pt), (end_idx, end_pt)) = sel.ordered(&doc.blocks).unwrap();
+            let len2 = doc
+                .blocks
+                .with_block(2, doc.focused_block, |b| b.rich_edit().unwrap().text.len())
+                .unwrap();
+            assert_eq!((start_idx, start_pt.offset), (0, 0));
+            assert_eq!((end_idx, end_pt.offset), (2, len2));
+        }
+
+        send_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("Replaced".into()),
+                mods: Mods::default(),
+            },
+        );
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let doc = open_document(&rt.state);
+        assert_eq!(doc.multi_selection, None);
+        assert_eq!(doc.blocks.len(), 1);
+        assert_eq!(doc.blocks.to_markdown().trim_end(), "Replaced");
+    }
+
+    #[test]
+    fn focusing_rich_block_preserves_pixel_alignment_without_shift() {
+        let md = "3. `msync(MS_INVALIDATE)` **按源码应该丢掉已装入的物理页，但在这台设备上返回 0、实际什么都没做。**\n";
+        let path = temp_markdown("focus-pixel-alignment", md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        rt.frame(0.0);
+
+        let id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        let key = format!("rich-block-{id}");
+        let rect_before = element_rect(&mut rt, &key);
+
+        rt.pointer_down(
+            rect_before[0] + rect_before[2] * 0.42,
+            rect_before[1] + rect_before[3] * 0.5,
+        );
+        rt.pointer_up(
+            rect_before[0] + rect_before[2] * 0.42,
+            rect_before[1] + rect_before[3] * 0.5,
+        );
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert_eq!(open_document(&rt.state).focused_block, Some(id));
+        let rect_after = element_rect(&mut rt, &key);
+        for i in 0..4 {
+            assert!(
+                (rect_before[i] - rect_after[i]).abs() < 0.01,
+                "expected rect[{i}] unchanged on focus: before={rect_before:?}, after={rect_after:?}"
+            );
+        }
     }
 }

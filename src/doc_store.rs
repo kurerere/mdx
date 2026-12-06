@@ -1000,7 +1000,6 @@ impl BlockStore {
         self.slots.len()
     }
 
-    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.slots.is_empty()
     }

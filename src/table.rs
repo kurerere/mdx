@@ -703,6 +703,7 @@ fn table_cell_widget(
                 .wrap()
                 .wrap_anywhere()
                 .align(col_align)
+                .pixel_snap(false)
         } else {
             let (spans, strikes, _, _) = cell.rich_display_specs(style, rich_style);
             let mut el = rich(cell.text.clone(), spans)
@@ -711,7 +712,8 @@ fn table_cell_widget(
                 .rich_style(rich_style)
                 .w_full()
                 .wrap_anywhere()
-                .align(col_align);
+                .align(col_align)
+                .pixel_snap(false);
             if !strikes.is_empty() {
                 el = el.strikes(
                     strikes
@@ -734,6 +736,8 @@ fn table_cell_widget(
                 }
                 let (sans, mono) = s.appearance.font_families();
                 if let Some(doc) = s.active_document_mut() {
+                    doc.multi_selection = None;
+                    doc.selection_drag = None;
                     doc.clear_editor_focus();
                     doc.focused_block = Some(block_id);
                     if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
@@ -763,6 +767,7 @@ fn table_cell_widget(
         .color(c.text_base)
         .caret(c.text_base, k.selection())
         .rich_style(rich_style)
+        .pixel_snap(false)
         .on_edit(move |s: &mut State| {
             let doc = s
                 .active_document_mut()
