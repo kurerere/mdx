@@ -44,6 +44,10 @@ impl DefaultEditorBackend for SystemDefaultEditorBackend {
     }
 }
 
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", test)),
+    allow(dead_code)
+)]
 pub(crate) fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     let raw = path.to_string_lossy();
     if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
@@ -55,6 +59,10 @@ pub(crate) fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     }
 }
 
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", test)),
+    allow(dead_code)
+)]
 fn normalize_exe_for_compare(path: &Path) -> PathBuf {
     let raw = path.to_string_lossy();
     let trimmed = raw.trim().trim_matches('"');
@@ -74,6 +82,10 @@ fn normalize_exe_for_compare(path: &Path) -> PathBuf {
     }
 }
 
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", test)),
+    allow(dead_code)
+)]
 pub(crate) fn paths_refer_to_same_exe(a: &Path, b: &Path) -> bool {
     normalize_exe_for_compare(a) == normalize_exe_for_compare(b)
 }

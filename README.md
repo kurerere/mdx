@@ -1,0 +1,101 @@
+# mdx
+
+基于 Rust 与 [Rune](https://github.com/anomalyco/rune) 构建的轻量级原生 Markdown 编辑器与阅读器，支持 Windows、macOS 与 Linux。
+
+## 主要特性
+
+- **双模式编辑与预览**：支持所见即所得的块级预览编辑与纯文本源码模式一键切换，两者实时保持同一份文档状态。
+- **完整 GFM 与图表支持**：
+  - 标题、嵌套有序/无序列表、任务列表（支持直接勾选）、引用块、分割线
+  - 代码块语法高亮与语言搜索切换，超长代码自动折叠/展开
+  - 表格行内编辑、列宽锁定、行列增删与对齐方式设置，支持单元格子区域选区与复制
+  - 原生 Mermaid 图表渲染与实时编辑预览
+- **流畅编辑体验**：
+  - `/` 块命令菜单与 Markdown 快捷输入规则（`# `、`- `、`1. `、`[] `、`> `、`` ``` ``）
+  - 选中文本弹出浮动格式栏（粗体、斜体、删除线、行内代码、链接）与段落转换菜单
+  - 左侧手柄支持块操作菜单与拖拽排序
+  - 跨块选区选择，复制时同时写入 Markdown 与语义化 HTML 富文本，支持剪贴板图片粘贴与拖放 `.md` 文件打开
+- **多标签与文档导航**：
+  - 支持多标签页新建、拖拽排序、右键菜单批量关闭与未保存更改确认弹窗
+  - 左侧可拖拽调整宽度的章节大纲抽屉，以及右侧悬浮大纲缩略图（支持悬停预览与点击跳转）
+  - 针对大文档提供虚拟化列表、LRU 块缓存按需解析与原子临时文件保存
+- **个性化设置与系统集成**：
+  - 浅色 / 深色 / 跟随系统主题切换，支持简体中文与 English 界面
+  - 内置 `Inter`、`HarmonyOS Sans SC` 与 `Geist Mono` 字体，并支持选择系统已安装字体
+  - 自动持久化外观设置、大纲宽度与最近打开文件列表
+  - 支持在设置中将 `mdx` 注册为默认 `.md` 编辑器（Windows / Linux），支持命令行传参打开文件
+  - 内置 GitHub Releases 更新检查、SHA-256 校验与一键下载重启更新
+
+## 下载与安装
+
+前往 [GitHub Releases](https://github.com/kurerere/mdx/releases) 下载对应平台的预编译二进制包（每个发布版本同时附带 `SHA256SUMS.txt` 校验文件）：
+
+| 平台 | 发布包 |
+| :--- | :--- |
+| Windows (`x86_64`) | `mdx-v0.1.0-windows-x86_64.zip` |
+| macOS (`Apple Silicon`) | `mdx-v0.1.0-macos-aarch64.tar.gz` |
+| macOS (`Intel`) | `mdx-v0.1.0-macos-x86_64.tar.gz` |
+| Linux (`x86_64`) | `mdx-v0.1.0-linux-x86_64.tar.gz` |
+
+解压后可直接运行，也可通过命令行传入 Markdown 文件路径启动：
+
+```bash
+mdx README.md
+```
+
+如需设为系统默认 `.md` 打开方式，可点击窗口左下角设置图标，进入 **通用 -> 默认 .md 编辑器** 进行配置。
+
+## 常用快捷键
+
+以下以 Windows / Linux 的 `Ctrl` 为例，macOS 请对应替换为 `Cmd`（`Ctrl + Tab` 切换标签页除外）：
+
+| 快捷键 | 功能 |
+| :--- | :--- |
+| `Ctrl/Cmd + O` | 打开文件 |
+| `Ctrl/Cmd + N` | 新建空白文档 |
+| `Ctrl/Cmd + T` | 新建空标签页 |
+| `Ctrl/Cmd + W` | 关闭当前标签页 |
+| `Ctrl/Cmd + S` | 保存文档 |
+| `Ctrl/Cmd + Shift + S` | 另存为 |
+| `Ctrl/Cmd + /` | 切换预览 / 源码模式 |
+| `Ctrl/Cmd + ,` | 打开 / 关闭设置 |
+| `Ctrl + Tab` / `Ctrl + Shift + Tab` | 下一个 / 上一个标签页 |
+| `Ctrl/Cmd + 1..8` / `Ctrl/Cmd + 9` | 切换到第 1..8 个标签页 / 最后一个标签页 |
+| `Ctrl/Cmd + A` | 全选（支持块内、表格与跨块全选） |
+| `Ctrl/Cmd + C` / `Ctrl/Cmd + X` | 复制 / 剪切选中内容 |
+| `Ctrl/Cmd + B` | 粗体 |
+| `Ctrl/Cmd + I` | 斜体 |
+| `Ctrl/Cmd + E` 或 `` Ctrl/Cmd + ` `` | 行内代码 |
+| `Ctrl/Cmd + Shift + X` | 删除线 |
+| `Ctrl/Cmd + K` | 插入 / 编辑链接 |
+
+## 从源码构建与验证
+
+项目通过 [rust-toolchain.toml](rust-toolchain.toml) 固定使用 Rust `1.99.1`。
+
+在 **Linux** 上构建前需先安装图形与窗口系统依赖：
+
+```bash
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends \
+  cmake libvulkan1 libxkbcommon-dev libwayland-dev pkg-config
+```
+
+运行、构建与完整测试验证命令：
+
+```bash
+# 运行应用
+cargo run
+
+# 构建发布版
+cargo build --release --locked
+
+# 代码格式、静态检查与测试
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --locked
+```
+
+## 许可证
+
+本项目基于 [MIT License](Cargo.toml) 开源。
