@@ -1,8 +1,9 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod blocks;
 mod code_lang;
+mod default_editor;
 mod doc_store;
 mod format;
 mod i18n;
@@ -20,6 +21,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -1715,6 +1717,7 @@ pub(crate) struct State {
     pending_after_save: Option<UnsavedConfirmAction>,
     pub(crate) appearance: AppearanceSettings,
     pub(crate) settings: Option<SettingsDialogState>,
+    pub(crate) default_editor_backend: Arc<dyn default_editor::DefaultEditorBackend>,
     pub(crate) updater: updater::UpdaterState,
     drag_over: bool,
     error: Option<String>,
@@ -1737,6 +1740,7 @@ impl Default for State {
             pending_after_save: None,
             appearance: AppearanceSettings::default(),
             settings: None,
+            default_editor_backend: Arc::new(default_editor::NoopDefaultEditorBackend),
             updater: updater::UpdaterState::default(),
             drag_over: false,
             error: None,
@@ -1809,6 +1813,62 @@ impl State {
         if let Some(doc) = self.active_document_mut() {
             doc.clear_editor_focus();
         }
+    }
+
+    pub(crate) fn open_settings(&mut self) {
+        self.commit_active_document_block();
+        let status = self.default_editor_backend.status();
+        self.settings = Some(SettingsDialogState {
+            default_editor: settings::DefaultEditorUiState {
+                status,
+                feedback: None,
+            },
+            ..SettingsDialogState::default()
+        });
+    }
+
+    pub(crate) fn refresh_default_editor_status(&mut self) {
+        let Some(dialog) = &mut self.settings else {
+            return;
+        };
+        let status = self.default_editor_backend.status();
+        dialog.default_editor.status = status;
+        if status == default_editor::DefaultEditorStatus::Default {
+            dialog.default_editor.feedback = None;
+        }
+    }
+
+    pub(crate) fn set_as_default_md_editor(&mut self) {
+        let outcome = self.default_editor_backend.set_as_default();
+        let refreshed_status = match &outcome {
+            Ok(default_editor::SetDefaultOutcome::SetImmediately) => {
+                Some(default_editor::DefaultEditorStatus::Default)
+            }
+            Ok(default_editor::SetDefaultOutcome::Unsupported) => {
+                Some(default_editor::DefaultEditorStatus::Unsupported)
+            }
+            Ok(default_editor::SetDefaultOutcome::OpenedSystemSettings) | Err(_) => {
+                Some(self.default_editor_backend.status())
+            }
+        };
+        let Some(dialog) = &mut self.settings else {
+            return;
+        };
+        if let Some(status) = refreshed_status {
+            dialog.default_editor.status = status;
+        }
+        dialog.default_editor.feedback = match outcome {
+            Ok(default_editor::SetDefaultOutcome::SetImmediately)
+            | Ok(default_editor::SetDefaultOutcome::Unsupported) => None,
+            Ok(default_editor::SetDefaultOutcome::OpenedSystemSettings) => {
+                if dialog.default_editor.status == default_editor::DefaultEditorStatus::Default {
+                    None
+                } else {
+                    Some(settings::DefaultEditorFeedback::OpenedSystemSettings)
+                }
+            }
+            Err(err) => Some(settings::DefaultEditorFeedback::Failed(err)),
+        };
     }
 
     fn reset_to_empty(&mut self) {
@@ -2613,8 +2673,7 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if s.settings.is_some() {
             s.settings = None;
         } else {
-            s.commit_active_document_block();
-            s.settings = Some(SettingsDialogState::default());
+            s.open_settings();
         }
         return true;
     }
@@ -3015,8 +3074,7 @@ fn settings_button(s: &State, k: &Kit) -> El {
             if s.settings.is_some() {
                 s.settings = None;
             } else {
-                s.commit_active_document_block();
-                s.settings = Some(SettingsDialogState::default());
+                s.open_settings();
             }
         })
         .child(
@@ -6850,6 +6908,12 @@ fn main() {
                 s.appearance.theme = Theme::Dark;
                 s.settings = Some(SettingsDialogState::default());
             }),
+            ("settings-general", |s| {
+                s.open_settings();
+                if let Some(dialog) = &mut s.settings {
+                    dialog.section = settings::SettingsSection::General;
+                }
+            }),
             ("outline", |s| {
                 load_scene_doc(s);
                 if let Some(document) = s.active_document_mut() {
@@ -7038,6 +7102,11 @@ fn main() {
     .titlebar(Titlebar::new(TITLEBAR_HEIGHT))
     .on_key_capture(handle_key)
     .on_open_files(|s, paths, _| open_initial_paths(s, paths))
+    .on_focus(|s, focused, _| {
+        if focused {
+            s.refresh_default_editor_status();
+        }
+    })
     .on_close_request(handle_close_request)
     .on_quit_request(handle_quit_request)
     .on_close(|s, _| s.persist_config());
@@ -7048,6 +7117,7 @@ fn main() {
         let current_exe = std::env::current_exe().ok();
         let initial_paths: Vec<PathBuf> = rune::extra_args().iter().map(PathBuf::from).collect();
         handle.update(move |s, tx| {
+            s.default_editor_backend = Arc::new(default_editor::SystemDefaultEditorBackend);
             s.updater.bind_runtime(bind_handle, current_exe);
             if let Some(cfg_path) = settings::default_config_path() {
                 s.load_config(cfg_path, Some(tx));
@@ -7970,6 +8040,164 @@ mod tests {
         });
         rt.frame(0.0);
         assert!(rt.find("settings-panel").is_none());
+    }
+
+    struct StubDefaultEditor {
+        status: std::sync::Mutex<default_editor::DefaultEditorStatus>,
+        result: std::sync::Mutex<Result<default_editor::SetDefaultOutcome, String>>,
+    }
+
+    struct StubDefaultEditorBackend(Arc<StubDefaultEditor>);
+
+    impl StubDefaultEditor {
+        fn new(
+            status: default_editor::DefaultEditorStatus,
+            result: Result<default_editor::SetDefaultOutcome, String>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                status: std::sync::Mutex::new(status),
+                result: std::sync::Mutex::new(result),
+            })
+        }
+    }
+
+    impl default_editor::DefaultEditorBackend for StubDefaultEditorBackend {
+        fn status(&self) -> default_editor::DefaultEditorStatus {
+            *self.0.status.lock().unwrap()
+        }
+
+        fn set_as_default(&self) -> Result<default_editor::SetDefaultOutcome, String> {
+            let res = self.0.result.lock().unwrap().clone();
+            if matches!(res, Ok(default_editor::SetDefaultOutcome::SetImmediately)) {
+                *self.0.status.lock().unwrap() = default_editor::DefaultEditorStatus::Default;
+            }
+            res
+        }
+    }
+
+    #[test]
+    fn settings_general_section_switches_and_sets_default_md_editor_immediately() {
+        let stub = StubDefaultEditor::new(
+            default_editor::DefaultEditorStatus::NotDefault,
+            Ok(default_editor::SetDefaultOutcome::SetImmediately),
+        );
+        for (vp, scale) in [(DEFAULT_WINDOW_SIZE, 1.0), (MIN_WINDOW_SIZE, 1.25)] {
+            let env = Env {
+                system_dark: false,
+                scale,
+            };
+            let mut rt = Runtime::new(State::default(), view, vp, env);
+            rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
+            let backend_stub = Arc::clone(&stub);
+            *backend_stub.status.lock().unwrap() = default_editor::DefaultEditorStatus::NotDefault;
+            rt.update(move |s, _| {
+                s.default_editor_backend = Arc::new(StubDefaultEditorBackend(backend_stub));
+            });
+            rt.frame(0.0);
+
+            click(&mut rt, "settings-button");
+            assert!(rt.find("settings-nav-general").is_some());
+            click(&mut rt, "settings-nav-general");
+            assert!(rt.find("setting-default-editor").is_some());
+            let btn = element_info(&rt, "set-default-md-editor");
+            assert_in_viewport(&btn, vp);
+            for el in rt.elements() {
+                if el.path.contains("settings-panel") && !el.truncate && el.text.is_some() {
+                    assert!(
+                        !el.text_cut,
+                        "general settings text {:?} unexpectedly cut at {vp:?}@{scale}",
+                        el.text
+                    );
+                }
+            }
+
+            click(&mut rt, "set-default-md-editor");
+            assert!(rt.find("set-default-md-editor").is_none());
+            assert!(rt.find("default-md-editor-status").is_some());
+            assert!(rt.find("default-md-editor-feedback").is_none());
+            let status_has_zh = rt.elements().into_iter().any(|el| {
+                el.path.contains("default-md-editor-status")
+                    && el.text.as_deref() == Some("已是默认")
+            });
+            assert!(status_has_zh, "expected ZH active default status text");
+
+            rt.update(|s, _| s.appearance.language = Language::En);
+            rt.frame(0.0);
+            let status_has_en = rt.elements().into_iter().any(|el| {
+                el.path.contains("default-md-editor-status")
+                    && el.text.as_deref() == Some("Default")
+            });
+            assert!(status_has_en, "expected EN active default status text");
+        }
+    }
+
+    #[test]
+    fn settings_default_md_editor_opens_system_settings_and_refreshes_on_focus() {
+        let stub = StubDefaultEditor::new(
+            default_editor::DefaultEditorStatus::NotDefault,
+            Ok(default_editor::SetDefaultOutcome::OpenedSystemSettings),
+        );
+        let mut rt = runtime();
+        let backend_stub = Arc::clone(&stub);
+        rt.update(move |s, _| {
+            s.default_editor_backend = Arc::new(StubDefaultEditorBackend(backend_stub));
+        });
+        rt.frame(0.0);
+
+        click(&mut rt, "settings-button");
+        click(&mut rt, "settings-nav-general");
+        click(&mut rt, "set-default-md-editor");
+
+        assert!(rt.find("set-default-md-editor").is_some());
+        let feedback = element_info(&rt, "default-md-editor-feedback");
+        assert_eq!(
+            feedback.text.as_deref(),
+            Some(strings(Language::Zh).default_md_editor_opened_settings)
+        );
+
+        *stub.status.lock().unwrap() = default_editor::DefaultEditorStatus::Default;
+        rt.update(|s, _| s.refresh_default_editor_status());
+        rt.frame(0.0);
+
+        assert!(rt.find("set-default-md-editor").is_none());
+        assert!(rt.find("default-md-editor-status").is_some());
+        assert!(rt.find("default-md-editor-feedback").is_none());
+    }
+
+    #[test]
+    fn settings_default_md_editor_handles_error_and_unsupported_states() {
+        let stub = StubDefaultEditor::new(
+            default_editor::DefaultEditorStatus::NotDefault,
+            Err("access denied".to_owned()),
+        );
+        let mut rt = runtime();
+        let backend_stub = Arc::clone(&stub);
+        rt.update(move |s, _| {
+            s.default_editor_backend = Arc::new(StubDefaultEditorBackend(backend_stub));
+        });
+        rt.frame(0.0);
+
+        click(&mut rt, "settings-button");
+        click(&mut rt, "settings-nav-general");
+        click(&mut rt, "set-default-md-editor");
+
+        assert!(rt.find("set-default-md-editor").is_some());
+        let feedback = element_info(&rt, "default-md-editor-feedback");
+        assert_eq!(
+            feedback.text.as_deref(),
+            Some("无法设为默认编辑器：access denied")
+        );
+
+        *stub.status.lock().unwrap() = default_editor::DefaultEditorStatus::Unsupported;
+        rt.update(|s, _| s.refresh_default_editor_status());
+        rt.frame(0.0);
+
+        assert!(rt.find("set-default-md-editor").is_none());
+        let status = element_info(&rt, "default-md-editor-status");
+        assert_eq!(
+            status.text.as_deref(),
+            Some(strings(Language::Zh).default_md_editor_unsupported)
+        );
     }
 
     #[test]

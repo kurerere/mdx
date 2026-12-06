@@ -17,6 +17,10 @@ tar = "0.4"
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-registry = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

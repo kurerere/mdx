@@ -6,14 +6,17 @@ use std::sync::{Once, OnceLock};
 use serde::{Deserialize, Serialize};
 
 use rune::text::{InstalledFamily, installed_families};
-use rune::{Cursor, El, Family, Icon, ScrollSpec, TextStyle, Tx, col, icon, rich, row, text};
+use rune::{
+    Color, Cursor, El, Family, Icon, ScrollSpec, TextStyle, Tx, col, icon, rich, row, text,
+};
 use rune_kit::syntax::{SyntaxTheme, highlight};
 use rune_kit::{
     Button, ButtonVariant, Combobox, ComboboxOption, ComboboxState, ControlSize, Dialog,
     IconButton, IconButtonVariant, Kit, Placement, ScrollBar,
 };
 
-use crate::i18n::{Language, strings};
+use crate::default_editor::DefaultEditorStatus;
+use crate::i18n::{Language, error_set_default_editor, strings};
 use crate::{State, horizontal_rule, kit, vertical_rule};
 
 pub const BUNDLED_BASE_LATIN_FONT: &str = "Inter";
@@ -63,6 +66,16 @@ static APPEARANCE_ICON: Icon = Icon {
     ),
 };
 
+static GENERAL_ICON: Icon = Icon {
+    name: "mdx-general",
+    view: 16.0,
+    body: concat!(
+        r#"<path d="M2.5 4.75h11M2.5 11.25h11" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
+        r#"<circle cx="5.5" cy="4.75" r="1.5" fill="currentColor"/>"#,
+        r#"<circle cx="10.5" cy="11.25" r="1.5" fill="currentColor"/>"#,
+    ),
+};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Theme {
@@ -86,6 +99,19 @@ impl Theme {
 pub enum SettingsSection {
     #[default]
     Appearance,
+    General,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DefaultEditorFeedback {
+    OpenedSystemSettings,
+    Failed(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DefaultEditorUiState {
+    pub status: DefaultEditorStatus,
+    pub feedback: Option<DefaultEditorFeedback>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -219,6 +245,7 @@ pub struct SettingsDialogState {
     pub section: SettingsSection,
     pub code_font_picker: ComboboxState,
     pub base_font_picker: ComboboxState,
+    pub default_editor: DefaultEditorUiState,
 }
 
 struct BundledFamilyEntry {
@@ -639,8 +666,10 @@ pub fn settings_dialog(
                 .center_y()
                 .gap(8.0)
                 .radius(8.0)
-                .fill(match dialog.section {
-                    SettingsSection::Appearance => k.c.layer_02,
+                .fill(if dialog.section == SettingsSection::Appearance {
+                    k.c.layer_02
+                } else {
+                    Color::TRANSPARENT
                 })
                 .hover(k.c.hover)
                 .press(k.c.pressed)
@@ -651,7 +680,170 @@ pub fn settings_dialog(
                 })
                 .child(icon(&APPEARANCE_ICON, 15.0).color(k.c.text_base))
                 .child(text(t.appearance).font(k.ty.ui_medium).color(k.c.text_base)),
+        )
+        .child(
+            row()
+                .key("settings-nav-general")
+                .role("button")
+                .label(t.general)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .h(32.0)
+                .px(10.0)
+                .center_y()
+                .gap(8.0)
+                .radius(8.0)
+                .fill(if dialog.section == SettingsSection::General {
+                    k.c.layer_02
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(k.c.hover)
+                .press(k.c.pressed)
+                .on_press(|s: &mut State| {
+                    if let Some(dialog) = &mut s.settings {
+                        dialog.code_font_picker.close();
+                        dialog.base_font_picker.close();
+                        dialog.section = SettingsSection::General;
+                    }
+                })
+                .child(icon(&GENERAL_ICON, 15.0).color(k.c.text_base))
+                .child(text(t.general).font(k.ty.ui_medium).color(k.c.text_base)),
         );
+
+    let section_body = match dialog.section {
+        SettingsSection::Appearance => col()
+            .w_full()
+            .px(28.0)
+            .py(22.0)
+            .gap(20.0)
+            .child(
+                text(t.appearance)
+                    .font(TextStyle {
+                        size: 15.0,
+                        weight: 600.0,
+                        ..k.ty.ui_medium
+                    })
+                    .color(k.c.text_base),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .gap(12.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .justify_between()
+                            .child(text(t.theme).font(k.ty.ui_medium).color(k.c.text_base))
+                            .child(system_toggle),
+                    )
+                    .child(theme_cards),
+            )
+            .child(horizontal_rule(k))
+            .child(
+                row()
+                    .key("setting-language")
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .gap(16.0)
+                    .child(text(t.language).font(k.ty.ui_medium).color(k.c.text_base))
+                    .child(row().center_y().gap(8.0).child(lang_zh).child(lang_en)),
+            )
+            .child(horizontal_rule(k))
+            .child(
+                row()
+                    .key("setting-code-font")
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .gap(16.0)
+                    .child(text(t.code_font).font(k.ty.ui_medium).color(k.c.text_base))
+                    .child(code_font_picker),
+            )
+            .child(
+                row()
+                    .key("setting-base-font")
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .gap(16.0)
+                    .child(text(t.base_font).font(k.ty.ui_medium).color(k.c.text_base))
+                    .child(base_font_picker),
+            ),
+        SettingsSection::General => {
+            let default_control = match dialog.default_editor.status {
+                DefaultEditorStatus::Default => row()
+                    .key("default-md-editor-status")
+                    .center_y()
+                    .gap(6.0)
+                    .child(icon(k.glyph.check, 13.0).color(k.c.text_accent))
+                    .child(
+                        text(t.default_md_editor_active)
+                            .font(k.ty.ui_compact)
+                            .color(k.c.text_muted),
+                    ),
+                DefaultEditorStatus::NotDefault => Button::new(t.set_default_md_editor)
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut State| s.set_as_default_md_editor())
+                    .build(k)
+                    .key("set-default-md-editor"),
+                DefaultEditorStatus::Unsupported => text(t.default_md_editor_unsupported)
+                    .key("default-md-editor-status")
+                    .font(k.ty.ui_compact)
+                    .color(k.c.text_faint),
+            };
+            let mut default_group = col().w_full().gap(8.0).child(
+                row()
+                    .key("setting-default-editor")
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .gap(16.0)
+                    .child(
+                        text(t.default_md_editor)
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_base),
+                    )
+                    .child(default_control),
+            );
+            if let Some(feedback) = &dialog.default_editor.feedback {
+                let (message, color) = match feedback {
+                    DefaultEditorFeedback::OpenedSystemSettings => (
+                        t.default_md_editor_opened_settings.to_owned(),
+                        k.c.text_muted,
+                    ),
+                    DefaultEditorFeedback::Failed(err) => {
+                        (error_set_default_editor(lang, err), k.c.danger.fg)
+                    }
+                };
+                default_group = default_group.child(
+                    text(message)
+                        .key("default-md-editor-feedback")
+                        .font(k.ty.ui_compact)
+                        .color(color),
+                );
+            }
+            col()
+                .w_full()
+                .px(28.0)
+                .py(22.0)
+                .gap(20.0)
+                .child(
+                    text(t.general)
+                        .font(TextStyle {
+                            size: 15.0,
+                            weight: 600.0,
+                            ..k.ty.ui_medium
+                        })
+                        .color(k.c.text_base),
+                )
+                .child(default_group)
+        }
+    };
 
     let content = col()
         .key("settings-content")
@@ -661,68 +853,7 @@ pub fn settings_dialog(
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .child(
-            col()
-                .w_full()
-                .px(28.0)
-                .py(22.0)
-                .gap(20.0)
-                .child(
-                    text(t.appearance)
-                        .font(TextStyle {
-                            size: 15.0,
-                            weight: 600.0,
-                            ..k.ty.ui_medium
-                        })
-                        .color(k.c.text_base),
-                )
-                .child(
-                    col()
-                        .w_full()
-                        .gap(12.0)
-                        .child(
-                            row()
-                                .w_full()
-                                .center_y()
-                                .justify_between()
-                                .child(text(t.theme).font(k.ty.ui_medium).color(k.c.text_base))
-                                .child(system_toggle),
-                        )
-                        .child(theme_cards),
-                )
-                .child(horizontal_rule(k))
-                .child(
-                    row()
-                        .key("setting-language")
-                        .w_full()
-                        .center_y()
-                        .justify_between()
-                        .gap(16.0)
-                        .child(text(t.language).font(k.ty.ui_medium).color(k.c.text_base))
-                        .child(row().center_y().gap(8.0).child(lang_zh).child(lang_en)),
-                )
-                .child(horizontal_rule(k))
-                .child(
-                    row()
-                        .key("setting-code-font")
-                        .w_full()
-                        .center_y()
-                        .justify_between()
-                        .gap(16.0)
-                        .child(text(t.code_font).font(k.ty.ui_medium).color(k.c.text_base))
-                        .child(code_font_picker),
-                )
-                .child(
-                    row()
-                        .key("setting-base-font")
-                        .w_full()
-                        .center_y()
-                        .justify_between()
-                        .gap(16.0)
-                        .child(text(t.base_font).font(k.ty.ui_medium).color(k.c.text_base))
-                        .child(base_font_picker),
-                ),
-        );
+        .child(section_body);
 
     let panel = col()
         .key("settings-panel")

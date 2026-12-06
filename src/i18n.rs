@@ -68,6 +68,12 @@ pub struct Strings {
     pub all_files_filter: &'static str,
 
     pub appearance: &'static str,
+    pub general: &'static str,
+    pub default_md_editor: &'static str,
+    pub set_default_md_editor: &'static str,
+    pub default_md_editor_active: &'static str,
+    pub default_md_editor_unsupported: &'static str,
+    pub default_md_editor_opened_settings: &'static str,
     pub language: &'static str,
     pub lang_zh: &'static str,
     pub lang_en: &'static str,
@@ -201,6 +207,12 @@ pub static ZH: Strings = Strings {
     all_files_filter: "所有文件",
 
     appearance: "外观",
+    general: "通用",
+    default_md_editor: "默认 .md 编辑器",
+    set_default_md_editor: "设为默认",
+    default_md_editor_active: "已是默认",
+    default_md_editor_unsupported: "当前系统不支持",
+    default_md_editor_opened_settings: "已打开系统默认应用设置，请选择 mdx。",
     language: "语言",
     lang_zh: "简体中文",
     lang_en: "English",
@@ -334,6 +346,12 @@ pub static EN: Strings = Strings {
     all_files_filter: "All Files",
 
     appearance: "Appearance",
+    general: "General",
+    default_md_editor: "Default .md Editor",
+    set_default_md_editor: "Set as Default",
+    default_md_editor_active: "Default",
+    default_md_editor_unsupported: "Unavailable",
+    default_md_editor_opened_settings: "Opened system Default Apps settings. Select mdx there.",
     language: "Language",
     lang_zh: "简体中文",
     lang_en: "English",
@@ -487,6 +505,13 @@ pub fn error_save_clipboard_image(lang: Language, err: &dyn Display) -> String {
     match lang {
         Language::Zh => format!("无法保存剪贴板图片：{err}"),
         Language::En => format!("Failed to save clipboard image: {err}"),
+    }
+}
+
+pub fn error_set_default_editor(lang: Language, err: &str) -> String {
+    match lang {
+        Language::Zh => format!("无法设为默认编辑器：{err}"),
+        Language::En => format!("Failed to set default editor: {err}"),
     }
 }
 
