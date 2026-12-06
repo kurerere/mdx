@@ -8842,7 +8842,8 @@ mod tests {
         let drag_x = (new_tab[0] + new_tab[2] + (DEFAULT_WINDOW_WIDTH - caption_width)) * 0.5;
         let drag_y = TITLEBAR_HEIGHT * 0.5;
         rt.pointer_down(drag_x, drag_y);
-        rt.pointer_up(drag_x, drag_y);
+        rt.pointer_move(drag_x + 12.0, drag_y);
+        rt.pointer_up(drag_x + 12.0, drag_y);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.take_titlebar_action(), Some(TitlebarAction::Drag));
 
@@ -8867,8 +8868,10 @@ mod tests {
             .rect;
         let empty_drag_x =
             (empty_new_tab[0] + empty_new_tab[2] + (DEFAULT_WINDOW_WIDTH - caption_width)) * 0.5;
-        rt.pointer_down(empty_drag_x, TITLEBAR_HEIGHT * 0.5);
-        rt.pointer_up(empty_drag_x, TITLEBAR_HEIGHT * 0.5);
+        let empty_drag_y = TITLEBAR_HEIGHT * 0.5;
+        rt.pointer_down(empty_drag_x, empty_drag_y);
+        rt.pointer_move(empty_drag_x + 12.0, empty_drag_y);
+        rt.pointer_up(empty_drag_x + 12.0, empty_drag_y);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.take_titlebar_action(), Some(TitlebarAction::Drag));
     }
