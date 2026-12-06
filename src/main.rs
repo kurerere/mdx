@@ -8707,4 +8707,56 @@ mod tests {
             "# First\n\nSecond.\n\nThird.\n"
         );
     }
+
+    #[test]
+    fn typing_in_table_cell_keeps_other_columns_locked_without_squeezing_left() {
+        let md = concat!(
+            "## 环境\n\n",
+            "| 项 | 值 |\n",
+            "|:--|:--|\n",
+            "| 平台 | Linux / ARM64 |\n",
+            "| CPU | Cortex-A55, ARMv8-A, 4 核, 最高 2.0GHz, 当前 1.8GHz |\n",
+        );
+        let path = temp_markdown("table-col-lock", md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        rt.frame(0.0);
+
+        let tid = open_document(&rt.state)
+            .blocks
+            .first_table_id()
+            .expect("table exists");
+        let left_key = format!("table-{tid}-wrap-2-0");
+        let left_before = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(left_key.as_str()))
+            .expect("left wrap mounted")
+            .rect;
+
+        click(&mut rt, &table::cell_key(tid, 2, 1));
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        rt.key(KeyEvent {
+            key: Key::Text("dddddddddddd".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+
+        let left_after = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(left_key.as_str()))
+            .expect("left wrap still mounted")
+            .rect;
+        assert!(
+            (left_after[2] - left_before[2]).abs() < 0.01,
+            "left column width squeezed from {} to {}",
+            left_before[2],
+            left_after[2]
+        );
+    }
 }

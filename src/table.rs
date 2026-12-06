@@ -135,12 +135,14 @@ fn measure_table_columns(
     block_rev: u64,
     rich_style: RichStyle,
     avail_cells_w: f32,
+    lock_columns: bool,
     k: &Kit,
 ) -> Vec<f32> {
     let cols = table.col_count();
-    if let Some(cached) = table.cached_metrics.borrow().as_ref()
-        && cached.block_rev == block_rev
+    let prev_cached = table.cached_metrics.borrow().clone();
+    if let Some(cached) = &prev_cached
         && cached.natural.len() == cols
+        && (lock_columns || cached.block_rev == block_rev)
     {
         return compute_column_widths(&cached.natural, &cached.fit, avail_cells_w);
     }
@@ -174,6 +176,24 @@ fn measure_table_columns(
                 .min(natural[c])
         })
         .collect();
+
+    if let Some(mut cached) = prev_cached
+        && cached.natural.len() == cols
+    {
+        let prev_widths = compute_column_widths(&cached.natural, &cached.fit, avail_cells_w);
+        let prev_sum: f32 = prev_widths.iter().sum();
+        if prev_sum <= avail_cells_w + 0.5
+            && natural
+                .iter()
+                .zip(&prev_widths)
+                .all(|(&nat, &prev_w)| nat <= prev_w + 0.5)
+        {
+            cached.block_rev = block_rev;
+            *table.cached_metrics.borrow_mut() = Some(cached);
+            return prev_widths;
+        }
+    }
+
     *table.cached_metrics.borrow_mut() = Some(CachedTableMetrics {
         block_rev,
         natural: natural.clone(),
@@ -710,10 +730,10 @@ fn table_cell_widget(
             .child(display);
     }
     text_input(cell, style)
-        .single_line()
         .key(cell_key(block_id, r, c_idx))
         .label(table_cell_label(lang, r + 1, c_idx + 1))
         .w_full()
+        .wrap_anywhere()
         .align(col_align)
         .color(c.text_base)
         .caret(c.text_base, k.selection())
@@ -878,7 +898,14 @@ pub(crate) fn render_table_block(
     let avail_w = (prose_w.min(760.0) - 2.0 * TABLE_BORDER).max(160.0);
     let dividers_w = cols.saturating_sub(1) as f32 * DIVIDER_W;
     let avail_cells_w = (avail_w - dividers_w).max(MIN_COL_WIDTH);
-    let col_widths = measure_table_columns(table, block_rev, rich_style, avail_cells_w, k);
+    let col_widths = measure_table_columns(
+        table,
+        block_rev,
+        rich_style,
+        avail_cells_w,
+        focused_in_table,
+        k,
+    );
     let grid_w = (col_widths.iter().sum::<f32>() + dividers_w).max(avail_w);
     let overflows_x = grid_w > avail_w + 0.5;
 
@@ -1225,7 +1252,7 @@ mod tests {
         let k = crate::kit(false);
         let rich = RichStyle::default();
 
-        let w1 = measure_table_columns(&table, 1, rich, 600.0, &k);
+        let w1 = measure_table_columns(&table, 1, rich, 600.0, false, &k);
         assert_eq!(
             table.cached_metrics.borrow().as_ref().map(|m| m.block_rev),
             Some(1)
@@ -1240,18 +1267,30 @@ mod tests {
 
         // Mutate cell text without bumping block_rev: cache hit keeps previous metrics.
         table.rows[0][0] = new_cell_edit("much longer cell content that widens col zero", false);
-        let w2 = measure_table_columns(&table, 1, rich, 600.0, &k);
+        let w2 = measure_table_columns(&table, 1, rich, 600.0, false, &k);
         assert_eq!(w1, w2);
         assert_eq!(
             table.cached_metrics.borrow().as_ref().unwrap().natural,
             first_nat
         );
 
-        // Advance block_rev: cache invalidates and recomputes wider metrics.
-        let w3 = measure_table_columns(&table, 2, rich, 600.0, &k);
+        // While editing (lock_columns = true), advancing block_rev still keeps column widths locked.
+        let w_locked = measure_table_columns(&table, 2, rich, 600.0, true, &k);
+        assert_eq!(w_locked, w1);
+
+        // Short edit on col 1 that still fits within w1[1] does not squeeze col 0 after blur.
+        let mut small_table = parse_gfm_table("| 项 | 值 |\n|:--|:--|\n| CPU | Cortex-A55 |\n")
+            .expect("valid GFM table");
+        let small_w1 = measure_table_columns(&small_table, 1, rich, 757.0, false, &k);
+        small_table.rows[0][1] = new_cell_edit("Cortex-A55, ARMv8-A, 4 core", false);
+        let small_w2 = measure_table_columns(&small_table, 2, rich, 757.0, false, &k);
+        assert_eq!(small_w2, small_w1);
+
+        // Advance block_rev when unlocked and content genuinely exceeds prior width: recomputes wider metrics.
+        let w3 = measure_table_columns(&table, 3, rich, 600.0, false, &k);
         assert_eq!(
             table.cached_metrics.borrow().as_ref().map(|m| m.block_rev),
-            Some(2)
+            Some(3)
         );
         let updated_nat = table
             .cached_metrics
