@@ -1,11 +1,13 @@
 use std::ops::Range;
 
+#[cfg(test)]
+use pulldown_cmark::CodeBlockKind;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use rune::{Block, MAX_LIST_LEVEL, Mark, MarkRange, TextEdit};
 
 use crate::blocks::{FenceKind, serialize_code_block};
 #[cfg(test)]
-use crate::blocks::{code_block_body, detect_fence, extract_link_ref_defs};
+use crate::blocks::{code_block_body, detect_fence_with_kind, extract_link_ref_defs};
 use crate::i18n::{Language, strings};
 #[cfg(test)]
 use crate::table::parse_gfm_table;
@@ -398,6 +400,15 @@ pub(crate) fn markdown_options() -> Options {
     Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS
 }
 
+pub(crate) fn is_html_br(html: &str) -> bool {
+    let t = html.trim();
+    let Some(inner) = t.strip_prefix('<').and_then(|s| s.strip_suffix('>')) else {
+        return false;
+    };
+    let inner = inner.trim().strip_suffix('/').unwrap_or(inner).trim();
+    inner.eq_ignore_ascii_case("br")
+}
+
 pub(crate) fn parse_inline_markdown_with_refs(raw: &str, ref_defs: &str) -> TextEdit {
     let owned_with_refs;
     let input = if raw.contains('[') && !ref_defs.trim().is_empty() {
@@ -474,6 +485,15 @@ pub(crate) fn parse_inline_markdown_with_refs(raw: &str, ref_defs: &str) -> Text
             Event::SoftBreak | Event::HardBreak if !text.is_empty() => {
                 text.push('\n');
             }
+            Event::InlineHtml(html) => {
+                if is_html_br(&html) {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                } else {
+                    text.push_str(&html);
+                }
+            }
             _ => {}
         }
     }
@@ -521,6 +541,47 @@ struct ActiveSpanFlags<'a> {
     code: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenInlineTag<'a> {
+    Link(&'a str),
+    Bold,
+    Italic,
+    Strike,
+}
+
+impl<'a> OpenInlineTag<'a> {
+    fn is_active_in(self, flags: &ActiveSpanFlags<'a>) -> bool {
+        match self {
+            Self::Link(url) => flags.link == Some(url),
+            Self::Bold => flags.bold,
+            Self::Italic => flags.italic,
+            Self::Strike => flags.strike,
+        }
+    }
+
+    fn write_open(self, out: &mut String) {
+        match self {
+            Self::Link(_) => out.push('['),
+            Self::Bold => out.push_str("**"),
+            Self::Italic => out.push('*'),
+            Self::Strike => out.push_str("~~"),
+        }
+    }
+
+    fn write_close(self, out: &mut String) {
+        match self {
+            Self::Link(url) => {
+                out.push_str("](");
+                out.push_str(url);
+                out.push(')');
+            }
+            Self::Bold => out.push_str("**"),
+            Self::Italic => out.push('*'),
+            Self::Strike => out.push_str("~~"),
+        }
+    }
+}
+
 fn serialize_line_marks(text: &str, line_range: Range<usize>, marks: &[MarkRange]) -> String {
     if line_range.is_empty() {
         return String::new();
@@ -540,33 +601,7 @@ fn serialize_line_marks(text: &str, line_range: Range<usize>, marks: &[MarkRange
     boundaries.dedup();
 
     let mut out = String::new();
-    let mut prev = ActiveSpanFlags::default();
-
-    let close_flags = |cur: &ActiveSpanFlags<'_>,
-                       target: &ActiveSpanFlags<'_>,
-                       out: &mut String| {
-        if cur.strike
-            && (!target.strike
-                || cur.link != target.link
-                || cur.bold != target.bold
-                || cur.italic != target.italic)
-        {
-            out.push_str("~~");
-        }
-        if cur.italic && (!target.italic || cur.link != target.link || cur.bold != target.bold) {
-            out.push('*');
-        }
-        if cur.bold && (!target.bold || cur.link != target.link) {
-            out.push_str("**");
-        }
-        if let Some(url) = cur.link
-            && cur.link != target.link
-        {
-            out.push_str("](");
-            out.push_str(url);
-            out.push(')');
-        }
-    };
+    let mut open_stack: Vec<OpenInlineTag<'_>> = Vec::new();
 
     for pair in boundaries.windows(2) {
         let s = pair[0];
@@ -588,23 +623,30 @@ fn serialize_line_marks(text: &str, line_range: Range<usize>, marks: &[MarkRange
             }
         }
 
-        close_flags(&prev, &next, &mut out);
+        if let Some(cut) = open_stack.iter().position(|tag| !tag.is_active_in(&next)) {
+            while open_stack.len() > cut {
+                if let Some(tag) = open_stack.pop() {
+                    tag.write_close(&mut out);
+                }
+            }
+        }
 
-        let still_bold = prev.bold && prev.link == next.link;
-        let still_italic = prev.italic && still_bold;
-        let still_strike = prev.strike && still_italic;
-
-        if next.link.is_some() && next.link != prev.link {
-            out.push('[');
+        if let Some(url) = next.link
+            && !open_stack.contains(&OpenInlineTag::Link(url))
+        {
+            let tag = OpenInlineTag::Link(url);
+            tag.write_open(&mut out);
+            open_stack.push(tag);
         }
-        if next.bold && !still_bold {
-            out.push_str("**");
-        }
-        if next.italic && !still_italic {
-            out.push('*');
-        }
-        if next.strike && !still_strike {
-            out.push_str("~~");
+        for (active, tag) in [
+            (next.bold, OpenInlineTag::Bold),
+            (next.italic, OpenInlineTag::Italic),
+            (next.strike, OpenInlineTag::Strike),
+        ] {
+            if active && !open_stack.contains(&tag) {
+                tag.write_open(&mut out);
+                open_stack.push(tag);
+            }
         }
 
         let seg = &text[s..e];
@@ -613,13 +655,11 @@ fn serialize_line_marks(text: &str, line_range: Range<usize>, marks: &[MarkRange
         } else {
             out.push_str(seg);
         }
-        prev = ActiveSpanFlags {
-            code: false,
-            ..next
-        };
     }
 
-    close_flags(&prev, &ActiveSpanFlags::default(), &mut out);
+    while let Some(tag) = open_stack.pop() {
+        tag.write_close(&mut out);
+    }
     out
 }
 
@@ -679,6 +719,7 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
     let mut list_stack: Vec<ListLevelCtx> = Vec::new();
 
     let mut in_text_container: Option<RichBlockKind> = None;
+    let mut item_emitted_primary: Vec<bool> = Vec::new();
     let mut task_for_item: Option<bool> = None;
     let mut skip_code_depth = 0usize;
     let mut skip_table_depth = 0usize;
@@ -702,6 +743,37 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
             edit,
         });
     };
+
+    let ensure_list_container =
+        |in_text_container: &mut Option<RichBlockKind>,
+         list_stack: &[ListLevelCtx],
+         task_for_item: &mut Option<bool>,
+         item_emitted_primary: &mut [bool]| {
+            if in_text_container.is_none()
+                && let Some(ctx) = list_stack.last()
+            {
+                let kind = if let Some(checked) = task_for_item.take() {
+                    RichBlockKind::Task {
+                        level: ctx.level,
+                        checked,
+                    }
+                } else if ctx.ordered {
+                    RichBlockKind::Numbered {
+                        level: ctx.level,
+                        heading: None,
+                    }
+                } else {
+                    RichBlockKind::Bullet {
+                        level: ctx.level,
+                        heading: None,
+                    }
+                };
+                if let Some(emitted) = item_emitted_primary.last_mut() {
+                    *emitted = true;
+                }
+                *in_text_container = Some(kind);
+            }
+        };
 
     for (event, range) in Parser::new_ext(source, markdown_options()).into_offset_iter() {
         if skip_code_depth > 0 {
@@ -760,8 +832,34 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                 depth += 1;
 
                 match tag {
-                    Tag::BlockQuote(_) => quote_depth += 1,
+                    Tag::BlockQuote(_) => {
+                        if let Some(pending_kind) = in_text_container.take()
+                            && !cur_text.is_empty()
+                        {
+                            flush_rich(
+                                &mut blocks,
+                                pending_kind,
+                                &mut cur_text,
+                                &mut cur_marks,
+                                &mut inline_stack,
+                                &mut alloc_id,
+                            );
+                        }
+                        quote_depth += 1;
+                    }
                     Tag::List(first_num) => {
+                        if let Some(pending_kind) = in_text_container.take()
+                            && !cur_text.is_empty()
+                        {
+                            flush_rich(
+                                &mut blocks,
+                                pending_kind,
+                                &mut cur_text,
+                                &mut cur_marks,
+                                &mut inline_stack,
+                                &mut alloc_id,
+                            );
+                        }
                         let lvl = (list_stack.len() as u8).min(MAX_LIST_LEVEL);
                         list_stack.push(ListLevelCtx {
                             ordered: first_num.is_some(),
@@ -770,13 +868,19 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                     }
                     Tag::Item => {
                         task_for_item = None;
+                        item_emitted_primary.push(false);
                     }
                     Tag::Heading { level, .. } => {
                         cur_text.clear();
                         cur_marks.clear();
                         inline_stack.clear();
                         let h = (level as u8).clamp(1, 6);
-                        let kind = if let Some(ctx) = list_stack.last() {
+                        let kind = if let Some(ctx) = list_stack.last()
+                            && item_emitted_primary.last() != Some(&true)
+                        {
+                            if let Some(emitted) = item_emitted_primary.last_mut() {
+                                *emitted = true;
+                            }
                             if ctx.ordered {
                                 RichBlockKind::Numbered {
                                     level: ctx.level,
@@ -799,7 +903,12 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                         cur_text.clear();
                         cur_marks.clear();
                         inline_stack.clear();
-                        let kind = if let Some(ctx) = list_stack.last() {
+                        let kind = if let Some(ctx) = list_stack.last()
+                            && item_emitted_primary.last() != Some(&true)
+                        {
+                            if let Some(emitted) = item_emitted_primary.last_mut() {
+                                *emitted = true;
+                            }
                             if let Some(checked) = task_for_item.take() {
                                 RichBlockKind::Task {
                                     level: ctx.level,
@@ -823,7 +932,7 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                         };
                         in_text_container = Some(kind);
                     }
-                    Tag::CodeBlock(_) => {
+                    Tag::CodeBlock(cb_kind) => {
                         if let Some(pending_kind) = in_text_container.take()
                             && !cur_text.is_empty()
                         {
@@ -836,10 +945,17 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                                 &mut alloc_id,
                             );
                         }
+                        if let Some(emitted) = item_emitted_primary.last_mut() {
+                            *emitted = true;
+                        }
                         let ls = line_start_at(source, range.start);
                         let end = trim_trailing_line_breaks(source, ls, range.end);
                         let raw = source.get(ls..end).unwrap_or("");
-                        let (fence, language) = detect_fence(source, ls);
+                        let (fence, language) = detect_fence_with_kind(
+                            source,
+                            ls,
+                            matches!(cb_kind, CodeBlockKind::Fenced(_)),
+                        );
                         let body = code_block_body(raw, &fence);
                         let mut edit = TextEdit::new(body);
                         let len = edit.text.len();
@@ -854,6 +970,21 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                         skip_code_depth = 1;
                     }
                     Tag::Table(_) => {
+                        if let Some(pending_kind) = in_text_container.take()
+                            && !cur_text.is_empty()
+                        {
+                            flush_rich(
+                                &mut blocks,
+                                pending_kind,
+                                &mut cur_text,
+                                &mut cur_marks,
+                                &mut inline_stack,
+                                &mut alloc_id,
+                            );
+                        }
+                        if let Some(emitted) = item_emitted_primary.last_mut() {
+                            *emitted = true;
+                        }
                         let ls = line_start_at(source, range.start);
                         let end = trim_trailing_line_breaks(source, ls, range.end);
                         let raw = source.get(ls..end).unwrap_or("");
@@ -872,34 +1003,48 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                         skip_table_depth = 1;
                     }
                     Tag::Strong => {
-                        if in_text_container.is_none() && list_stack.last().is_some() {
-                            let ctx = list_stack.last().unwrap();
-                            let kind = if let Some(checked) = task_for_item.take() {
-                                RichBlockKind::Task {
-                                    level: ctx.level,
-                                    checked,
-                                }
-                            } else if ctx.ordered {
-                                RichBlockKind::Numbered {
-                                    level: ctx.level,
-                                    heading: None,
-                                }
-                            } else {
-                                RichBlockKind::Bullet {
-                                    level: ctx.level,
-                                    heading: None,
-                                }
-                            };
-                            in_text_container = Some(kind);
-                        }
+                        ensure_list_container(
+                            &mut in_text_container,
+                            &list_stack,
+                            &mut task_for_item,
+                            &mut item_emitted_primary,
+                        );
                         inline_stack.push(InlineOpen::Bold(cur_text.len()));
                     }
-                    Tag::Emphasis => inline_stack.push(InlineOpen::Italic(cur_text.len())),
-                    Tag::Strikethrough => inline_stack.push(InlineOpen::Strike(cur_text.len())),
+                    Tag::Emphasis => {
+                        ensure_list_container(
+                            &mut in_text_container,
+                            &list_stack,
+                            &mut task_for_item,
+                            &mut item_emitted_primary,
+                        );
+                        inline_stack.push(InlineOpen::Italic(cur_text.len()));
+                    }
+                    Tag::Strikethrough => {
+                        ensure_list_container(
+                            &mut in_text_container,
+                            &list_stack,
+                            &mut task_for_item,
+                            &mut item_emitted_primary,
+                        );
+                        inline_stack.push(InlineOpen::Strike(cur_text.len()));
+                    }
                     Tag::Link { dest_url, .. } => {
+                        ensure_list_container(
+                            &mut in_text_container,
+                            &list_stack,
+                            &mut task_for_item,
+                            &mut item_emitted_primary,
+                        );
                         inline_stack.push(InlineOpen::Link(cur_text.len(), dest_url.into_string()));
                     }
                     Tag::Image { dest_url, .. } => {
+                        ensure_list_container(
+                            &mut in_text_container,
+                            &list_stack,
+                            &mut task_for_item,
+                            &mut item_emitted_primary,
+                        );
                         img_depth += 1;
                         inline_stack
                             .push(InlineOpen::Image(cur_text.len(), dest_url.into_string()));
@@ -995,6 +1140,7 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                                 &mut alloc_id,
                             );
                         }
+                        item_emitted_primary.pop();
                         task_for_item = None;
                     }
                     TagEnd::List(_) => {
@@ -1018,49 +1164,21 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                 task_for_item = Some(checked);
             }
             Event::Text(t) => {
-                if in_text_container.is_none() && list_stack.last().is_some() {
-                    let ctx = list_stack.last().unwrap();
-                    let kind = if let Some(checked) = task_for_item.take() {
-                        RichBlockKind::Task {
-                            level: ctx.level,
-                            checked,
-                        }
-                    } else if ctx.ordered {
-                        RichBlockKind::Numbered {
-                            level: ctx.level,
-                            heading: None,
-                        }
-                    } else {
-                        RichBlockKind::Bullet {
-                            level: ctx.level,
-                            heading: None,
-                        }
-                    };
-                    in_text_container = Some(kind);
-                }
+                ensure_list_container(
+                    &mut in_text_container,
+                    &list_stack,
+                    &mut task_for_item,
+                    &mut item_emitted_primary,
+                );
                 cur_text.push_str(&t);
             }
             Event::Code(code) => {
-                if in_text_container.is_none() && list_stack.last().is_some() {
-                    let ctx = list_stack.last().unwrap();
-                    let kind = if let Some(checked) = task_for_item.take() {
-                        RichBlockKind::Task {
-                            level: ctx.level,
-                            checked,
-                        }
-                    } else if ctx.ordered {
-                        RichBlockKind::Numbered {
-                            level: ctx.level,
-                            heading: None,
-                        }
-                    } else {
-                        RichBlockKind::Bullet {
-                            level: ctx.level,
-                            heading: None,
-                        }
-                    };
-                    in_text_container = Some(kind);
-                }
+                ensure_list_container(
+                    &mut in_text_container,
+                    &list_stack,
+                    &mut task_for_item,
+                    &mut item_emitted_primary,
+                );
                 if img_depth > 0 {
                     cur_text.push_str(&code);
                 } else {
@@ -1071,22 +1189,64 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                     }
                 }
             }
+            Event::InlineHtml(html) => {
+                ensure_list_container(
+                    &mut in_text_container,
+                    &list_stack,
+                    &mut task_for_item,
+                    &mut item_emitted_primary,
+                );
+                if is_html_br(&html) {
+                    if !cur_text.is_empty() {
+                        cur_text.push('\n');
+                    }
+                } else {
+                    cur_text.push_str(&html);
+                }
+            }
             Event::SoftBreak | Event::HardBreak => {
                 if !cur_text.is_empty() {
                     cur_text.push('\n');
                 }
             }
-            Event::Rule if depth == 0 => {
-                let start = line_start_at(source, range.start);
-                let end = trim_trailing_line_breaks(source, start, range.end);
-                covered_ranges.push(start..end);
+            Event::Rule => {
+                if let Some(pending_kind) = in_text_container.take()
+                    && !cur_text.is_empty()
+                {
+                    flush_rich(
+                        &mut blocks,
+                        pending_kind,
+                        &mut cur_text,
+                        &mut cur_marks,
+                        &mut inline_stack,
+                        &mut alloc_id,
+                    );
+                }
+                if depth == 0 {
+                    let start = line_start_at(source, range.start);
+                    let end = trim_trailing_line_breaks(source, start, range.end);
+                    covered_ranges.push(start..end);
+                }
                 blocks.push(EditorBlock::Rule { id: alloc_id() });
             }
-            Event::Html(_) if depth == 0 => {
+            Event::Html(_) => {
+                if let Some(pending_kind) = in_text_container.take()
+                    && !cur_text.is_empty()
+                {
+                    flush_rich(
+                        &mut blocks,
+                        pending_kind,
+                        &mut cur_text,
+                        &mut cur_marks,
+                        &mut inline_stack,
+                        &mut alloc_id,
+                    );
+                }
                 let start = line_start_at(source, range.start);
                 let end = trim_trailing_line_breaks(source, start, range.end);
                 let raw_chunk = source.get(start..end).unwrap_or("");
-                if let Some(prev_range) = covered_ranges.last_mut()
+                if depth == 0
+                    && let Some(prev_range) = covered_ranges.last_mut()
                     && let Some(EditorBlock::Html { raw, .. }) = blocks.last_mut()
                 {
                     let gap = source.get(prev_range.end..start).unwrap_or("");
@@ -1096,7 +1256,9 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                         continue;
                     }
                 }
-                covered_ranges.push(start..end);
+                if depth == 0 {
+                    covered_ranges.push(start..end);
+                }
                 blocks.push(EditorBlock::Html {
                     id: alloc_id(),
                     raw: raw_chunk.to_owned(),
@@ -1156,7 +1318,7 @@ pub(crate) fn write_editor_block_markdown<W: std::fmt::Write>(
                     for counter in ordered_counters.iter_mut().skip(slot) {
                         *counter = 0;
                     }
-                    let indent = "  ".repeat(level.min(MAX_LIST_LEVEL) as usize);
+                    let indent = "    ".repeat(level.min(MAX_LIST_LEVEL) as usize);
                     out.write_str(&indent)?;
                     out.write_str("- ")?;
                     write_heading_hashes(out, heading)?;
@@ -1169,7 +1331,7 @@ pub(crate) fn write_editor_block_markdown<W: std::fmt::Write>(
                     }
                     ordered_counters[slot] += 1;
                     let n = ordered_counters[slot];
-                    let indent = "  ".repeat(level.min(MAX_LIST_LEVEL) as usize);
+                    let indent = "    ".repeat(level.min(MAX_LIST_LEVEL) as usize);
                     write!(out, "{indent}{n}. ")?;
                     write_heading_hashes(out, heading)?;
                     out.write_str(&inline)?;
@@ -1179,7 +1341,7 @@ pub(crate) fn write_editor_block_markdown<W: std::fmt::Write>(
                     for counter in ordered_counters.iter_mut().skip(slot) {
                         *counter = 0;
                     }
-                    let indent = "  ".repeat(level.min(MAX_LIST_LEVEL) as usize);
+                    let indent = "    ".repeat(level.min(MAX_LIST_LEVEL) as usize);
                     let box_mark = if checked { "[x]" } else { "[ ]" };
                     write!(out, "{indent}- {box_mark} {inline}")?;
                 }
@@ -1655,5 +1817,119 @@ mod tests {
         let (blocks, refs) = markdown_to_blocks(md, &mut id);
         assert_eq!(blocks.len(), 4);
         assert_eq!(blocks_to_markdown(&blocks, &refs), md);
+    }
+
+    #[test]
+    fn p0_nested_lists_inline_marks_html_and_loose_lists_round_trip() {
+        // 1. Nested tight list must stay distinct blocks with preserved levels.
+        let nested = "- Bullet one\n- Bullet two\n  - Nested bullet\n";
+        let mut id = 1;
+        let (blocks, refs) = markdown_to_blocks(nested, &mut id);
+        assert_eq!(blocks.len(), 3, "nested tight list must produce 3 blocks");
+        assert!(matches!(
+            &blocks[1],
+            EditorBlock::Rich {
+                kind: RichBlockKind::Bullet { level: 0, heading: None },
+                edit,
+                ..
+            } if edit.text == "Bullet two"
+        ));
+        assert!(matches!(
+            &blocks[2],
+            EditorBlock::Rich {
+                kind: RichBlockKind::Bullet { level: 1, heading: None },
+                edit,
+                ..
+            } if edit.text == "Nested bullet"
+        ));
+        let re_md = blocks_to_markdown(&blocks, &refs);
+        let mut id2 = 1;
+        let (re_blocks, _) = markdown_to_blocks(&re_md, &mut id2);
+        assert_eq!(re_blocks.len(), 3);
+
+        // 2. Nested inline marks without bold/italic parent must not duplicate markers.
+        for src in [
+            "*hello `code` world*",
+            "*hello ~~strike~~*",
+            "~~hello `code` world~~",
+            "*a **b** c*",
+            "**a *b* c**",
+            "~~a **b** c~~",
+            "[link *italic*](https://example.com)",
+        ] {
+            let edit = parse_inline_markdown(src);
+            let out = serialize_inline_markdown(&edit);
+            assert_eq!(out, src, "nested inline serialization corrupted {src:?}");
+            let reparsed = parse_inline_markdown(&out);
+            assert_eq!(reparsed.text, edit.text);
+            assert_eq!(serialize_inline_markdown(&reparsed), src);
+        }
+
+        // 3. Inline HTML (`<br>` and tags) must not be silently dropped.
+        let br_edit = parse_inline_markdown("foo<br>bar");
+        assert_eq!(br_edit.text, "foo\nbar");
+        let kbd_edit = parse_inline_markdown("Press <kbd>Ctrl</kbd>");
+        assert_eq!(kbd_edit.text, "Press <kbd>Ctrl</kbd>");
+
+        // 4. Multi-paragraph loose list continuation must not become a new numbered item.
+        let loose = "1. Para1\n\n   Para2\n\n2. Para3\n";
+        let mut lid = 1;
+        let (loose_blocks, _) = markdown_to_blocks(loose, &mut lid);
+        assert_eq!(loose_blocks.len(), 3);
+        assert!(matches!(
+            &loose_blocks[0],
+            EditorBlock::Rich {
+                kind: RichBlockKind::Numbered { level: 0, heading: None },
+                edit,
+                ..
+            } if edit.text == "Para1"
+        ));
+        assert!(matches!(
+            &loose_blocks[1],
+            EditorBlock::Rich {
+                kind: RichBlockKind::Paragraph,
+                edit,
+                ..
+            } if edit.text == "Para2"
+        ));
+        assert!(matches!(
+            &loose_blocks[2],
+            EditorBlock::Rich {
+                kind: RichBlockKind::Numbered { level: 0, heading: None },
+                edit,
+                ..
+            } if edit.text == "Para3"
+        ));
+
+        // 5. Ordered list child indented with Tab must survive serialize + reparse.
+        let ordered_nested = vec![
+            EditorBlock::Rich {
+                id: 1,
+                kind: RichBlockKind::Numbered {
+                    level: 0,
+                    heading: None,
+                },
+                edit: new_rich_edit("Parent", Vec::new()),
+            },
+            EditorBlock::Rich {
+                id: 2,
+                kind: RichBlockKind::Bullet {
+                    level: 1,
+                    heading: None,
+                },
+                edit: new_rich_edit("Child", Vec::new()),
+            },
+        ];
+        let ord_md = blocks_to_markdown(&ordered_nested, "");
+        let mut oid = 1;
+        let (ord_reparsed, _) = markdown_to_blocks(&ord_md, &mut oid);
+        assert!(matches!(
+            &ord_reparsed[1],
+            EditorBlock::Rich {
+                kind: RichBlockKind::Bullet { level: 1, heading: None },
+                edit,
+                ..
+            } if edit.text == "Child"
+        ));
     }
 }

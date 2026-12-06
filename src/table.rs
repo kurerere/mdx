@@ -244,42 +244,57 @@ fn strip_outer_pipes(line: &str) -> &str {
     inner
 }
 
+fn strip_blockquote_prefix(mut line: &str) -> &str {
+    loop {
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        if let Some(after_gt) = trimmed.strip_prefix('>') {
+            line = after_gt.strip_prefix(' ').unwrap_or(after_gt);
+        } else {
+            return line;
+        }
+    }
+}
+
 fn for_each_table_cell(line: &str, mut on_cell: impl FnMut(&str) -> bool) -> usize {
     let inner = strip_outer_pipes(line);
     let mut count = 0usize;
     let mut cur = String::new();
-    let mut chars = inner.chars().peekable();
-    let mut in_code = false;
+    let bytes = inner.as_bytes();
+    let mut idx = 0usize;
+    let mut code_ticks = 0usize;
 
-    while let Some(ch) = chars.next() {
-        if ch == '\\'
-            && !in_code
-            && let Some(&next) = chars.peek()
-        {
-            if next == '|' {
-                cur.push('|');
-                chars.next();
-            } else {
-                cur.push('\\');
-                cur.push(next);
-                chars.next();
+    while idx < bytes.len() {
+        if bytes[idx] == b'\\' && idx + 1 < bytes.len() && bytes[idx + 1] == b'|' {
+            cur.push('|');
+            idx += 2;
+            continue;
+        }
+        if bytes[idx] == b'`' {
+            let start = idx;
+            while idx < bytes.len() && bytes[idx] == b'`' {
+                idx += 1;
             }
+            let run = idx - start;
+            if code_ticks == 0 {
+                code_ticks = run;
+            } else if code_ticks == run {
+                code_ticks = 0;
+            }
+            cur.push_str(&inner[start..idx]);
             continue;
         }
-        if ch == '`' {
-            in_code = !in_code;
-            cur.push(ch);
-            continue;
-        }
-        if ch == '|' && !in_code {
+        if bytes[idx] == b'|' && code_ticks == 0 {
             count += 1;
             if !on_cell(cur.trim()) {
                 return count;
             }
             cur.clear();
+            idx += 1;
             continue;
         }
+        let ch = inner[idx..].chars().next().expect("valid utf8 boundary");
         cur.push(ch);
+        idx += ch.len_utf8();
     }
     count += 1;
     on_cell(cur.trim());
@@ -302,6 +317,7 @@ pub(crate) fn scan_gfm_table_metrics(
     let mut lines = raw
         .lines()
         .map(str::trim_end)
+        .map(strip_blockquote_prefix)
         .filter(|l| !l.trim().is_empty());
     let header_line = lines.next()?;
     let delim_line = lines.next()?;
@@ -367,6 +383,7 @@ pub(crate) fn parse_gfm_table(raw: &str) -> Option<TableEditState> {
     let lines: Vec<&str> = raw
         .lines()
         .map(str::trim_end)
+        .map(strip_blockquote_prefix)
         .filter(|l| !l.trim().is_empty())
         .collect();
     if lines.len() < 2 {
@@ -416,14 +433,9 @@ fn escape_table_cell(raw: &str) -> String {
     let single_line = raw.replace("\r\n", "<br>").replace('\n', "<br>");
     let trimmed = single_line.trim();
     let mut out = String::with_capacity(trimmed.len());
-    let mut in_code = false;
     let mut prev_bs = false;
     for ch in trimmed.chars() {
-        if ch == '`' {
-            in_code = !in_code;
-            prev_bs = false;
-            out.push(ch);
-        } else if ch == '|' && !in_code && !prev_bs {
+        if ch == '|' && !prev_bs {
             out.push_str("\\|");
             prev_bs = false;
         } else {
@@ -1507,7 +1519,7 @@ mod tests {
 
     #[test]
     fn split_and_serialize_protect_escaped_and_code_pipes() {
-        let raw = "| 名称 | 表达式 | 对齐 |\n|:---|:---:|---:|\n| a\\|b | `x | y` | 100 |";
+        let raw = "| 名称 | 表达式 | 对齐 |\n|:---|:---:|---:|\n| a\\|b | `x \\| y` | 100 |";
         let parsed = parse_gfm_table(raw).expect("valid pipe table");
         assert_eq!(
             parsed.alignments,
@@ -1519,7 +1531,7 @@ mod tests {
 
         let out = serialize_gfm_table(&parsed);
         assert!(out.contains("a\\|b"));
-        assert!(out.contains("`x | y`"));
+        assert!(out.contains("`x \\| y`"));
         assert!(out.contains("|:--|:-:|--:|"));
     }
 
@@ -1623,5 +1635,41 @@ mod tests {
             .clone();
         assert!(updated_nat[0] > first_nat[0]);
         assert!(w3[0] > w1[0]);
+    }
+
+    #[test]
+    fn p0_table_pipes_double_backticks_br_and_quoted_table_parse_and_round_trip() {
+        let double_ticks = "| 代码 | 说明 |\n|:--|:--|\n| ``a | b`` | ok |\n";
+        let parsed_dt = parse_gfm_table(double_ticks).expect("double backtick table");
+        assert_eq!(parsed_dt.col_count(), 2);
+        assert_eq!(parsed_dt.rows[0][0].text, "a | b");
+        assert!(parsed_dt.rows[0][0].has_mark(&Mark::Code));
+        let serialized_dt = serialize_gfm_table(&parsed_dt);
+        assert!(serialized_dt.contains("\\|"));
+        let events: Vec<_> =
+            pulldown_cmark::Parser::new_ext(&serialized_dt, crate::rich_md::markdown_options())
+                .collect();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, pulldown_cmark::Event::Start(pulldown_cmark::Tag::Table(cols)) if cols.len() == 2)),
+            "serialized table must remain 2 columns in pulldown_cmark: {serialized_dt:?}"
+        );
+
+        let std_escaped = "| Expr |\n|:--|\n| `a \\| b` |\n";
+        let parsed_std = parse_gfm_table(std_escaped).expect("escaped code pipe");
+        assert_eq!(parsed_std.rows[0][0].text, "a | b");
+
+        let mut multiline = parse_gfm_table("| H |\n|:--|\n| foo |\n").unwrap();
+        multiline.rows[0][0] = new_cell_edit("foo\nbar", false);
+        let multiline_md = serialize_gfm_table(&multiline);
+        assert!(multiline_md.contains("foo<br>bar"));
+        let reparsed_ml = parse_gfm_table(&multiline_md).unwrap();
+        assert_eq!(reparsed_ml.rows[0][0].text, "foo\nbar");
+
+        let quoted = "> | A | B |\n> |:--|:--|\n> | 1 | 2 |\n";
+        let parsed_q = parse_gfm_table(quoted).expect("quoted GFM table");
+        assert_eq!(parsed_q.col_count(), 2);
+        assert_eq!(parsed_q.rows[0][0].text, "1");
     }
 }

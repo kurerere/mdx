@@ -11,12 +11,58 @@ pub(crate) enum FenceKind {
     Indented,
 }
 
-pub(crate) fn detect_fence(slice: &str, line_start: usize) -> (FenceKind, Option<String>) {
+fn split_container_prefix(line: &str) -> (&str, &str) {
+    let mut split = 0usize;
+    for (idx, ch) in line.char_indices() {
+        match ch {
+            ' ' | '\t' | '>' => split = idx + ch.len_utf8(),
+            _ => break,
+        }
+    }
+    line.split_at(split)
+}
+
+fn strip_container_prefix<'a>(line: &'a str, prefix: &str) -> &'a str {
+    if prefix.is_empty() {
+        return line;
+    }
+    if let Some(rest) = line.strip_prefix(prefix) {
+        return rest;
+    }
+    let trimmed_prefix = prefix.trim_end_matches([' ', '\t']);
+    if !trimmed_prefix.is_empty() && line == trimmed_prefix {
+        return "";
+    }
+    let lb = line.as_bytes();
+    let pb = prefix.as_bytes();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < lb.len() && j < pb.len() {
+        if lb[i] == pb[j] || (pb[j] == b' ' && lb[i] == b'\t') {
+            i += 1;
+            j += 1;
+        } else if pb[j] == b' ' || pb[j] == b'\t' {
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    &line[i..]
+}
+
+pub(crate) fn detect_fence_with_kind(
+    slice: &str,
+    line_start: usize,
+    is_fenced: bool,
+) -> (FenceKind, Option<String>) {
     let tail = &slice[line_start..];
     let first_line = tail.split('\n').next().unwrap_or("").trim_end_matches('\r');
-    let lead = first_line.bytes().take_while(|&b| b == b' ').count().min(3);
-    let indent = &first_line[..lead];
-    let rest = &first_line[lead..];
+    let (indent, rest) = if is_fenced {
+        split_container_prefix(first_line)
+    } else {
+        let lead = first_line.bytes().take_while(|&b| b == b' ').count().min(3);
+        first_line.split_at(lead)
+    };
 
     for marker in ['`', '~'] {
         let len = rest.bytes().take_while(|&b| b == marker as u8).count();
@@ -100,18 +146,31 @@ pub(crate) fn extract_link_ref_defs(source: &str, ranges: &[Range<usize>]) -> St
 
 pub(crate) fn code_block_body(raw: &str, fence: &FenceKind) -> String {
     match fence {
-        FenceKind::Fenced { marker, len, .. } => {
+        FenceKind::Fenced {
+            marker,
+            len,
+            indent,
+            ..
+        } => {
             let mut lines: Vec<&str> = raw.split('\n').map(|l| l.trim_end_matches('\r')).collect();
             if !lines.is_empty() {
                 lines.remove(0);
             }
             if let Some(last) = lines.last() {
-                let trimmed = last.trim();
+                let trimmed = strip_container_prefix(last, indent).trim();
                 if trimmed.len() >= *len && trimmed.chars().all(|c| c == *marker) {
                     lines.pop();
                 }
             }
-            lines.join("\n")
+            if indent.is_empty() {
+                lines.join("\n")
+            } else {
+                lines
+                    .into_iter()
+                    .map(|l| strip_container_prefix(l, indent))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
         }
         FenceKind::Indented => raw
             .split('\n')
@@ -158,8 +217,22 @@ pub(crate) fn serialize_code_block(fence: &FenceKind, body: &str) -> String {
             let clean_body = body.strip_suffix('\n').unwrap_or(body);
             if clean_body.is_empty() {
                 format!("{indent}{fence_str}{info}\n{indent}{fence_str}")
+            } else if indent.is_empty() {
+                format!("{fence_str}{info}\n{clean_body}\n{fence_str}")
             } else {
-                format!("{indent}{fence_str}{info}\n{clean_body}\n{indent}{fence_str}")
+                let empty_prefix = indent.trim_end_matches([' ', '\t']);
+                let prefixed_body = clean_body
+                    .split('\n')
+                    .map(|line| {
+                        if line.is_empty() {
+                            empty_prefix.to_owned()
+                        } else {
+                            format!("{indent}{line}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!("{indent}{fence_str}{info}\n{prefixed_body}\n{indent}{fence_str}")
             }
         }
         FenceKind::Indented => body
@@ -267,5 +340,22 @@ mod tests {
                 indent: String::new(),
             }
         );
+    }
+
+    #[test]
+    fn p0_container_prefixed_fenced_code_round_trips_cleanly() {
+        let quoted = "> ```rust\n> fn f() {}\n> ```";
+        let (fence, lang) = detect_fence_with_kind(quoted, 0, true);
+        assert_eq!(lang.as_deref(), Some("rust"));
+        let body = code_block_body(quoted, &fence);
+        assert_eq!(body, "fn f() {}");
+        assert_eq!(serialize_code_block(&fence, &body), quoted);
+
+        let nested = "    ```python\n    print(1)\n    ```";
+        let (nfence, nlang) = detect_fence_with_kind(nested, 0, true);
+        assert_eq!(nlang.as_deref(), Some("python"));
+        let nbody = code_block_body(nested, &nfence);
+        assert_eq!(nbody, "print(1)");
+        assert_eq!(serialize_code_block(&nfence, &nbody), nested);
     }
 }

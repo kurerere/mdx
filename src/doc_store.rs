@@ -6,10 +6,10 @@ use std::io;
 use std::ops::Range;
 use std::sync::Arc;
 
-use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
 use rune::{MAX_LIST_LEVEL, TextEdit};
 
-use crate::blocks::{code_block_body, detect_fence, extract_link_ref_defs};
+use crate::blocks::{code_block_body, detect_fence_with_kind, extract_link_ref_defs};
 use crate::mermaid::{estimate_mermaid_height_lines, is_mermaid_language};
 use crate::rich_md::{
     BlockKindTag, EditorBlock, RichBlockKind, collapsed_gap_for_tags, line_start_at,
@@ -288,6 +288,7 @@ enum RawBlockSummary {
     },
     Code {
         is_mermaid: bool,
+        is_fenced: bool,
         line_count: usize,
         wrapped_lines: usize,
     },
@@ -408,6 +409,7 @@ impl BlockSlot {
                     is_mermaid,
                     line_count,
                     wrapped_lines,
+                    ..
                 } if expanded_code => {
                     estimate_code_content_height(*is_mermaid, *line_count, *wrapped_lines, true)
                 }
@@ -478,6 +480,7 @@ impl BlockStore {
         let mut heading_buf = String::new();
         let mut heading_img_stack: Vec<(usize, String)> = Vec::new();
         let mut item_line_start: Option<usize> = None;
+        let mut item_emitted_primary: Vec<bool> = Vec::new();
         let mut inline_span: Option<(usize, usize)> = None;
         let mut task_for_item: Option<bool> = None;
         let mut skip_code_depth = 0usize;
@@ -536,6 +539,45 @@ impl BlockStore {
             }));
         };
 
+        let ensure_list_slot_container =
+            |in_text_container: &mut Option<RichBlockKind>,
+             container_block_start: &mut Option<usize>,
+             item_line_start: &mut Option<usize>,
+             list_stack: &[(bool, u8)],
+             task_for_item: &mut Option<bool>,
+             item_emitted_primary: &mut [bool],
+             range_start: usize| {
+                if in_text_container.is_none()
+                    && let Some(&(ordered, lvl)) = list_stack.last()
+                {
+                    let kind = if let Some(checked) = task_for_item.take() {
+                        RichBlockKind::Task {
+                            level: lvl,
+                            checked,
+                        }
+                    } else if ordered {
+                        RichBlockKind::Numbered {
+                            level: lvl,
+                            heading: None,
+                        }
+                    } else {
+                        RichBlockKind::Bullet {
+                            level: lvl,
+                            heading: None,
+                        }
+                    };
+                    if let Some(emitted) = item_emitted_primary.last_mut() {
+                        *emitted = true;
+                    }
+                    *container_block_start = Some(
+                        item_line_start
+                            .take()
+                            .unwrap_or_else(|| line_start_at(src, range_start)),
+                    );
+                    *in_text_container = Some(kind);
+                }
+            };
+
         for (event, range) in Parser::new_ext(src, markdown_options()).into_offset_iter() {
             if skip_code_depth > 0 {
                 match event {
@@ -590,14 +632,51 @@ impl BlockStore {
                     depth += 1;
 
                     match tag {
-                        Tag::BlockQuote(_) => quote_depth += 1,
+                        Tag::BlockQuote(_) => {
+                            if let Some(pending_kind) = in_text_container.take()
+                                && inline_span.is_some()
+                            {
+                                let bs = container_block_start
+                                    .take()
+                                    .unwrap_or_else(|| line_start_at(src, range.start));
+                                flush_rich_slot(
+                                    &mut slots,
+                                    pending_kind,
+                                    bs,
+                                    range.start,
+                                    &mut heading_range,
+                                    &mut heading_buf,
+                                    &mut inline_span,
+                                    &mut alloc_id,
+                                );
+                            }
+                            quote_depth += 1;
+                        }
                         Tag::List(first_num) => {
+                            if let Some(pending_kind) = in_text_container.take()
+                                && inline_span.is_some()
+                            {
+                                let bs = container_block_start
+                                    .take()
+                                    .unwrap_or_else(|| line_start_at(src, range.start));
+                                flush_rich_slot(
+                                    &mut slots,
+                                    pending_kind,
+                                    bs,
+                                    range.start,
+                                    &mut heading_range,
+                                    &mut heading_buf,
+                                    &mut inline_span,
+                                    &mut alloc_id,
+                                );
+                            }
                             let lvl = (list_stack.len() as u8).min(MAX_LIST_LEVEL);
                             list_stack.push((first_num.is_some(), lvl));
                         }
                         Tag::Item => {
                             task_for_item = None;
                             item_line_start = Some(line_start_at(src, range.start));
+                            item_emitted_primary.push(false);
                         }
                         Tag::Heading { level, .. } => {
                             heading_buf.clear();
@@ -605,7 +684,12 @@ impl BlockStore {
                             inline_span = None;
                             heading_range = Some(range.clone());
                             let h = (level as u8).clamp(1, 6);
-                            let (kind, bs) = if let Some(&(ordered, lvl)) = list_stack.last() {
+                            let (kind, bs) = if let Some(&(ordered, lvl)) = list_stack.last()
+                                && item_emitted_primary.last() != Some(&true)
+                            {
+                                if let Some(emitted) = item_emitted_primary.last_mut() {
+                                    *emitted = true;
+                                }
                                 let kind = if ordered {
                                     RichBlockKind::Numbered {
                                         level: lvl,
@@ -636,7 +720,14 @@ impl BlockStore {
                             heading_buf.clear();
                             inline_span = None;
                             heading_range = None;
-                            let kind = if let Some(&(ordered, lvl)) = list_stack.last() {
+                            let is_primary_list_para = !list_stack.is_empty()
+                                && item_emitted_primary.last() != Some(&true);
+                            let kind = if is_primary_list_para
+                                && let Some(&(ordered, lvl)) = list_stack.last()
+                            {
+                                if let Some(emitted) = item_emitted_primary.last_mut() {
+                                    *emitted = true;
+                                }
                                 if let Some(checked) = task_for_item.take() {
                                     RichBlockKind::Task {
                                         level: lvl,
@@ -658,17 +749,17 @@ impl BlockStore {
                             } else {
                                 RichBlockKind::Paragraph
                             };
-                            let bs = if list_stack.is_empty() {
-                                line_start_at(src, range.start)
-                            } else {
+                            let bs = if is_primary_list_para {
                                 item_line_start
                                     .take()
                                     .unwrap_or_else(|| line_start_at(src, range.start))
+                            } else {
+                                line_start_at(src, range.start)
                             };
                             container_block_start = Some(bs);
                             in_text_container = Some(kind);
                         }
-                        Tag::CodeBlock(_) => {
+                        Tag::CodeBlock(cb_kind) => {
                             if let Some(pending_kind) = in_text_container.take()
                                 && inline_span.is_some()
                             {
@@ -686,10 +777,14 @@ impl BlockStore {
                                     &mut alloc_id,
                                 );
                             }
+                            if let Some(emitted) = item_emitted_primary.last_mut() {
+                                *emitted = true;
+                            }
                             let ls = line_start_at(src, range.start);
                             let end = trim_trailing_line_breaks(src, ls, range.end);
                             let raw = src.get(ls..end).unwrap_or("");
-                            let (fence, language) = detect_fence(src, ls);
+                            let is_fenced = matches!(cb_kind, CodeBlockKind::Fenced(_));
+                            let (fence, language) = detect_fence_with_kind(src, ls, is_fenced);
                             let is_mermaid = is_mermaid_language(language.as_deref());
                             let (body_lines, wrapped_lines) =
                                 code_block_line_metrics(raw, &fence, CODE_VIEW_AVAIL_W);
@@ -703,6 +798,7 @@ impl BlockStore {
                                 id: alloc_id(),
                                 summary: RawBlockSummary::Code {
                                     is_mermaid,
+                                    is_fenced,
                                     line_count: body_lines,
                                     wrapped_lines,
                                 },
@@ -713,6 +809,26 @@ impl BlockStore {
                             skip_code_depth = 1;
                         }
                         Tag::Table(_) => {
+                            if let Some(pending_kind) = in_text_container.take()
+                                && inline_span.is_some()
+                            {
+                                let bs = container_block_start
+                                    .take()
+                                    .unwrap_or_else(|| line_start_at(src, range.start));
+                                flush_rich_slot(
+                                    &mut slots,
+                                    pending_kind,
+                                    bs,
+                                    range.start,
+                                    &mut heading_range,
+                                    &mut heading_buf,
+                                    &mut inline_span,
+                                    &mut alloc_id,
+                                );
+                            }
+                            if let Some(emitted) = item_emitted_primary.last_mut() {
+                                *emitted = true;
+                            }
                             let ls = line_start_at(src, range.start);
                             let end = trim_trailing_line_breaks(src, ls, range.end);
                             let raw = src.get(ls..end).unwrap_or("");
@@ -745,39 +861,28 @@ impl BlockStore {
                             }
                             skip_table_depth = 1;
                         }
-                        Tag::Strong => {
-                            if in_text_container.is_none()
-                                && let Some(&(ordered, lvl)) = list_stack.last()
-                            {
-                                let kind = if let Some(checked) = task_for_item.take() {
-                                    RichBlockKind::Task {
-                                        level: lvl,
-                                        checked,
-                                    }
-                                } else if ordered {
-                                    RichBlockKind::Numbered {
-                                        level: lvl,
-                                        heading: None,
-                                    }
-                                } else {
-                                    RichBlockKind::Bullet {
-                                        level: lvl,
-                                        heading: None,
-                                    }
-                                };
-                                container_block_start = Some(
-                                    item_line_start
-                                        .take()
-                                        .unwrap_or_else(|| line_start_at(src, range.start)),
-                                );
-                                in_text_container = Some(kind);
-                            }
-                            record_inline(&mut inline_span, &range);
-                        }
-                        Tag::Emphasis | Tag::Strikethrough | Tag::Link { .. } => {
+                        Tag::Strong | Tag::Emphasis | Tag::Strikethrough | Tag::Link { .. } => {
+                            ensure_list_slot_container(
+                                &mut in_text_container,
+                                &mut container_block_start,
+                                &mut item_line_start,
+                                &list_stack,
+                                &mut task_for_item,
+                                &mut item_emitted_primary,
+                                range.start,
+                            );
                             record_inline(&mut inline_span, &range);
                         }
                         Tag::Image { dest_url, .. } => {
+                            ensure_list_slot_container(
+                                &mut in_text_container,
+                                &mut container_block_start,
+                                &mut item_line_start,
+                                &list_stack,
+                                &mut task_for_item,
+                                &mut item_emitted_primary,
+                                range.start,
+                            );
                             if heading_range.is_some() {
                                 heading_img_stack.push((heading_buf.len(), dest_url.into_string()));
                             }
@@ -870,6 +975,7 @@ impl BlockStore {
                                     &mut alloc_id,
                                 );
                             }
+                            item_emitted_primary.pop();
                             item_line_start = None;
                             task_for_item = None;
                         }
@@ -894,66 +1000,53 @@ impl BlockStore {
                     task_for_item = Some(checked);
                 }
                 Event::Text(t) => {
-                    if in_text_container.is_none()
-                        && let Some(&(ordered, lvl)) = list_stack.last()
-                    {
-                        let kind = if let Some(checked) = task_for_item.take() {
-                            RichBlockKind::Task {
-                                level: lvl,
-                                checked,
-                            }
-                        } else if ordered {
-                            RichBlockKind::Numbered {
-                                level: lvl,
-                                heading: None,
-                            }
-                        } else {
-                            RichBlockKind::Bullet {
-                                level: lvl,
-                                heading: None,
-                            }
-                        };
-                        container_block_start = Some(
-                            item_line_start
-                                .take()
-                                .unwrap_or_else(|| line_start_at(src, range.start)),
-                        );
-                        in_text_container = Some(kind);
-                    }
+                    ensure_list_slot_container(
+                        &mut in_text_container,
+                        &mut container_block_start,
+                        &mut item_line_start,
+                        &list_stack,
+                        &mut task_for_item,
+                        &mut item_emitted_primary,
+                        range.start,
+                    );
                     if heading_range.is_some() {
                         heading_buf.push_str(&t);
                     }
                     record_inline(&mut inline_span, &range);
                 }
                 Event::Code(code) => {
-                    if in_text_container.is_none()
-                        && let Some(&(ordered, lvl)) = list_stack.last()
-                    {
-                        let kind = if let Some(checked) = task_for_item.take() {
-                            RichBlockKind::Task {
-                                level: lvl,
-                                checked,
-                            }
-                        } else if ordered {
-                            RichBlockKind::Numbered {
-                                level: lvl,
-                                heading: None,
-                            }
-                        } else {
-                            RichBlockKind::Bullet {
-                                level: lvl,
-                                heading: None,
-                            }
-                        };
-                        container_block_start = Some(
-                            item_line_start
-                                .take()
-                                .unwrap_or_else(|| line_start_at(src, range.start)),
-                        );
-                        in_text_container = Some(kind);
-                    }
+                    ensure_list_slot_container(
+                        &mut in_text_container,
+                        &mut container_block_start,
+                        &mut item_line_start,
+                        &list_stack,
+                        &mut task_for_item,
+                        &mut item_emitted_primary,
+                        range.start,
+                    );
                     if heading_range.is_some() {
                         heading_buf.push_str(&code);
+                    }
+                    record_inline(&mut inline_span, &range);
+                }
+                Event::InlineHtml(html) => {
+                    ensure_list_slot_container(
+                        &mut in_text_container,
+                        &mut container_block_start,
+                        &mut item_line_start,
+                        &list_stack,
+                        &mut task_for_item,
+                        &mut item_emitted_primary,
+                        range.start,
+                    );
+                    if heading_range.is_some() {
+                        if crate::rich_md::is_html_br(&html) {
+                            if !heading_buf.is_empty() {
+                                heading_buf.push('\n');
+                            }
+                        } else {
+                            heading_buf.push_str(&html);
+                        }
                     }
                     record_inline(&mut inline_span, &range);
                 }
@@ -965,10 +1058,29 @@ impl BlockStore {
                         record_inline(&mut inline_span, &range);
                     }
                 }
-                Event::Rule if depth == 0 => {
+                Event::Rule => {
+                    if let Some(pending_kind) = in_text_container.take()
+                        && inline_span.is_some()
+                    {
+                        let bs = container_block_start
+                            .take()
+                            .unwrap_or_else(|| line_start_at(src, range.start));
+                        flush_rich_slot(
+                            &mut slots,
+                            pending_kind,
+                            bs,
+                            range.start,
+                            &mut heading_range,
+                            &mut heading_buf,
+                            &mut inline_span,
+                            &mut alloc_id,
+                        );
+                    }
                     let start = line_start_at(src, range.start);
                     let end = trim_trailing_line_breaks(src, start, range.end);
-                    covered_ranges.push(start..end);
+                    if depth == 0 {
+                        covered_ranges.push(start..end);
+                    }
                     slots.push(BlockSlot::Raw(RawBlockMeta {
                         id: alloc_id(),
                         summary: RawBlockSummary::Rule,
@@ -977,10 +1089,28 @@ impl BlockStore {
                         content_height: 21.0,
                     }));
                 }
-                Event::Html(_) if depth == 0 => {
+                Event::Html(_) => {
+                    if let Some(pending_kind) = in_text_container.take()
+                        && inline_span.is_some()
+                    {
+                        let bs = container_block_start
+                            .take()
+                            .unwrap_or_else(|| line_start_at(src, range.start));
+                        flush_rich_slot(
+                            &mut slots,
+                            pending_kind,
+                            bs,
+                            range.start,
+                            &mut heading_range,
+                            &mut heading_buf,
+                            &mut inline_span,
+                            &mut alloc_id,
+                        );
+                    }
                     let start = line_start_at(src, range.start);
                     let end = trim_trailing_line_breaks(src, start, range.end);
-                    if let Some(prev_range) = covered_ranges.last_mut()
+                    if depth == 0
+                        && let Some(prev_range) = covered_ranges.last_mut()
                         && let Some(BlockSlot::Raw(RawBlockMeta {
                             summary: RawBlockSummary::Html,
                             source_range,
@@ -999,7 +1129,9 @@ impl BlockStore {
                             continue;
                         }
                     }
-                    covered_ranges.push(start..end);
+                    if depth == 0 {
+                        covered_ranges.push(start..end);
+                    }
                     let raw_chunk = src.get(start..end).unwrap_or("");
                     let content_height = raw_chunk.lines().count().max(1) as f32 * 22.0 + 12.0;
                     slots.push(BlockSlot::Raw(RawBlockMeta {
@@ -1458,7 +1590,7 @@ impl BlockStore {
                             }
                             ordered_counters[s] += 1;
                             let n = ordered_counters[s];
-                            let indent = "  ".repeat((*level).min(MAX_LIST_LEVEL) as usize);
+                            let indent = "    ".repeat((*level).min(MAX_LIST_LEVEL) as usize);
                             let body = self.raw_source.get(meta.source_range.clone()).unwrap_or("");
                             write!(tail_tracker, "{indent}{n}. {body}")?;
                         }
@@ -1639,9 +1771,10 @@ fn materialize_raw_block(meta: &RawBlockMeta, raw_source: &str, ref_defs: &str) 
                 edit,
             }
         }
-        RawBlockSummary::Code { .. } => {
+        RawBlockSummary::Code { is_fenced, .. } => {
             let raw = raw_source.get(meta.source_range.clone()).unwrap_or("");
-            let (fence, language) = detect_fence(raw_source, meta.source_range.start);
+            let (fence, language) =
+                detect_fence_with_kind(raw_source, meta.source_range.start, *is_fenced);
             let body = code_block_body(raw, &fence);
             let mut edit = TextEdit::new(body);
             let len = edit.text.len();
@@ -1739,6 +1872,48 @@ mod tests {
         assert_eq!(store.ref_defs, expected_refs);
         assert_eq!(store.to_markdown(), md);
         assert_eq!(store.content_fingerprint(), ContentFingerprint::of_str(md));
+        assert_eq!(
+            store
+                .with_block(3, None, |b| match b {
+                    EditorBlock::Rich {
+                        kind: RichBlockKind::Bullet { level: 0, .. },
+                        edit,
+                        ..
+                    } => Some(edit.text.clone()),
+                    _ => None,
+                })
+                .flatten()
+                .as_deref(),
+            Some("Bullet one")
+        );
+        assert_eq!(
+            store
+                .with_block(4, None, |b| match b {
+                    EditorBlock::Rich {
+                        kind: RichBlockKind::Bullet { level: 0, .. },
+                        edit,
+                        ..
+                    } => Some(edit.text.clone()),
+                    _ => None,
+                })
+                .flatten()
+                .as_deref(),
+            Some("Bullet two")
+        );
+        assert_eq!(
+            store
+                .with_block(5, None, |b| match b {
+                    EditorBlock::Rich {
+                        kind: RichBlockKind::Bullet { level: 1, .. },
+                        edit,
+                        ..
+                    } => Some(edit.text.clone()),
+                    _ => None,
+                })
+                .flatten()
+                .as_deref(),
+            Some("Nested bullet")
+        );
 
         for (idx, exp) in expected_blocks.iter().enumerate() {
             store
@@ -1873,5 +2048,80 @@ mod tests {
         assert!(store.materialize_mut(3).is_some());
         store.mark_touched();
         assert_eq!(store.to_markdown(), md);
+    }
+
+    #[test]
+    fn p0_nested_tight_loose_lists_containers_and_inline_html_parse_cleanly() {
+        let md = concat!(
+            "- Bullet one\n",
+            "- Bullet two\n",
+            "  - Nested bullet\n\n",
+            "1. Para1\n\n",
+            "   Para2\n\n",
+            "2. Para3\n\n",
+            "> ```rust\n",
+            "> fn f() {}\n",
+            "> ```\n\n",
+            "> | A | B |\n",
+            "> |:--|:--|\n",
+            "> | 1 | 2 |\n\n",
+            "Press <kbd>Ctrl</kbd>\n",
+        );
+        let mut id = 1;
+        let store = BlockStore::from_markdown(md.to_owned(), &mut id);
+        assert_eq!(store.len(), 9);
+        assert!(matches!(
+            store
+                .with_block(1, None, |b| b.rich_edit().map(|e| e.text.clone()))
+                .flatten()
+                .as_deref(),
+            Some("Bullet two")
+        ));
+        assert!(matches!(
+            store
+                .with_block(2, None, |b| match b {
+                    EditorBlock::Rich {
+                        kind: RichBlockKind::Bullet { level: 1, .. },
+                        edit,
+                        ..
+                    } => Some(edit.text.clone()),
+                    _ => None,
+                })
+                .flatten()
+                .as_deref(),
+            Some("Nested bullet")
+        ));
+        assert!(matches!(
+            store
+                .with_block(4, None, |b| match b {
+                    EditorBlock::Rich {
+                        kind: RichBlockKind::Paragraph,
+                        edit,
+                        ..
+                    } => Some(edit.text.clone()),
+                    _ => None,
+                })
+                .flatten()
+                .as_deref(),
+            Some("Para2")
+        ));
+        assert!(matches!(
+            store.with_block(6, None, |b| match b {
+                EditorBlock::Code { language, edit, .. } => Some((language.clone(), edit.text.clone())),
+                _ => None,
+            }).flatten(),
+            Some((Some(lang), body)) if lang == "rust" && body == "fn f() {}"
+        ));
+        assert!(matches!(
+            store.with_block(7, None, |b| matches!(b, EditorBlock::Table { .. })),
+            Some(true)
+        ));
+        assert_eq!(
+            store
+                .with_block(8, None, |b| b.rich_edit().map(|e| e.text.clone()))
+                .flatten()
+                .as_deref(),
+            Some("Press <kbd>Ctrl</kbd>")
+        );
     }
 }
