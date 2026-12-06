@@ -90,15 +90,29 @@ jobs:
           cache-on-failure: false
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
-      - name: Package release archive (Windows zip)
+      - name: Install Inno Setup
         if: matrix.package == 'windows'
         shell: pwsh
         run: |
-          $tag = "${{ needs.verify-tag.outputs.tag }}"
-          $bin = "target/${{ matrix.target }}/release/mdx.exe"
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $archive = "dist/mdx-$tag-${{ matrix.id }}.zip"
-          Compress-Archive -Path $bin -DestinationPath $archive -Force
+          $found = @(
+            (Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+            "$env:LocalAppData\Programs\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+          if (-not $found) {
+            choco install innosetup -y --no-progress
+          }
+      - name: Package Windows zip and installer
+        if: matrix.package == 'windows'
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File tools/package-windows.ps1 `
+            -BinaryPath "target/${{ matrix.target }}/release/mdx.exe" `
+            -Version "${{ needs.verify-tag.outputs.version }}" `
+            -Tag "${{ needs.verify-tag.outputs.tag }}" `
+            -MatrixId "${{ matrix.id }}" `
+            -OutDir dist
       - name: Package macOS .app tar.gz and .dmg
         if: matrix.package == 'macos'
         shell: bash

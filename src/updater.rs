@@ -28,6 +28,8 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(33);
 const CHECKSUM_ASSET_NAME: &str = "SHA256SUMS.txt";
+#[cfg(target_os = "windows")]
+pub const WINDOWS_INNO_UNINSTALL_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{8E6B3C7A-4F2D-4A91-9B5E-7C1D2E3F4A5B}_is1";
 
 static UPDATE_ARROW_ICON: rune::Icon = rune::Icon {
     name: "mdx-update-arrow",
@@ -347,7 +349,7 @@ impl UpdaterState {
             }
         };
 
-        match apply_update_and_relaunch(&target_exe, staged_binary, staging_dir) {
+        match apply_update_and_relaunch(&target_exe, staged_binary, staging_dir, &release.version) {
             Ok(()) => {
                 self.dialog = None;
                 tx.quit();
@@ -479,6 +481,59 @@ pub fn expected_asset_suffix_for(os: &str, arch: &str) -> Option<&'static str> {
     }
 }
 
+pub fn expected_windows_installer_suffix_for(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("windows", "x86_64") => Some("-windows-x86_64-setup.exe"),
+        ("windows", "aarch64") => Some("-windows-aarch64-setup.exe"),
+        _ => None,
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
+    fn normalize(path: &Path) -> String {
+        let stripped = crate::default_editor::strip_verbatim_prefix(path);
+        let raw = stripped.to_string_lossy();
+        let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+        if cfg!(target_os = "windows") {
+            trimmed.replace('/', "\\").to_ascii_lowercase()
+        } else {
+            trimmed.to_owned()
+        }
+    }
+    let na = normalize(a);
+    let nb = normalize(b);
+    !na.is_empty() && na == nb
+}
+
+pub(crate) fn is_windows_installer_payload(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.to_ascii_lowercase().ends_with("-setup.exe"))
+}
+
+#[cfg(target_os = "windows")]
+fn should_use_windows_installer_update() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(parent) = exe.parent() else {
+        return false;
+    };
+    let Ok(key) = windows_registry::LOCAL_MACHINE.open(WINDOWS_INNO_UNINSTALL_SUBKEY) else {
+        return false;
+    };
+    let Ok(install_loc) = key.get_string("InstallLocation") else {
+        return false;
+    };
+    paths_refer_to_same_dir(Path::new(&install_loc), parent)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn should_use_windows_installer_update() -> bool {
+    false
+}
+
 #[derive(Deserialize)]
 struct GithubAsset {
     name: String,
@@ -501,11 +556,22 @@ struct GithubRelease {
     assets: Vec<GithubAsset>,
 }
 
+#[cfg(test)]
 pub fn parse_github_release(
     json: &str,
     current_version: &str,
     os: &str,
     arch: &str,
+) -> Result<Option<ReleaseInfo>, String> {
+    parse_github_release_with_mode(json, current_version, os, arch, false)
+}
+
+pub fn parse_github_release_with_mode(
+    json: &str,
+    current_version: &str,
+    os: &str,
+    arch: &str,
+    prefer_windows_installer: bool,
 ) -> Result<Option<ReleaseInfo>, String> {
     let release: GithubRelease =
         serde_json::from_str(json).map_err(|e| format!("Invalid release JSON: {e}"))?;
@@ -523,11 +589,23 @@ pub fn parse_github_release(
         return Ok(None);
     }
 
-    let Some(suffix) = expected_asset_suffix_for(os, arch) else {
-        return Ok(None);
+    let installer_asset = if prefer_windows_installer {
+        expected_windows_installer_suffix_for(os, arch)
+            .and_then(|suffix| release.assets.iter().find(|a| a.name.ends_with(suffix)))
+    } else {
+        None
     };
-    let Some(asset) = release.assets.iter().find(|a| a.name.ends_with(suffix)) else {
-        return Ok(None);
+    let asset = match installer_asset {
+        Some(found) => found,
+        None => {
+            let Some(suffix) = expected_asset_suffix_for(os, arch) else {
+                return Ok(None);
+            };
+            let Some(found) = release.assets.iter().find(|a| a.name.ends_with(suffix)) else {
+                return Ok(None);
+            };
+            found
+        }
     };
     let checksum_url = release
         .assets
@@ -603,11 +681,12 @@ pub fn check_for_update() -> Result<Option<ReleaseInfo>, String> {
         .read_to_string()
         .map_err(|e| format!("Failed reading update response: {e}"))?;
 
-    parse_github_release(
+    parse_github_release_with_mode(
         &body,
         &version,
         std::env::consts::OS,
         std::env::consts::ARCH,
+        should_use_windows_installer_update(),
     )
 }
 
@@ -706,6 +785,11 @@ fn download_and_stage_update(
                     release.asset_name
                 ));
             }
+        }
+
+        if cfg!(windows) && is_windows_installer_payload(&archive_path) {
+            ensure_executable_metadata(&archive_path)?;
+            return Ok(archive_path);
         }
 
         let staged_name = if cfg!(windows) {
@@ -889,13 +973,86 @@ pub fn swap_binary_files(target_exe: &Path, staged_binary: &Path) -> Result<(), 
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn launch_windows_installer(installer_path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    fn wide(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    let op = wide("open");
+    let clean_path = crate::default_editor::strip_verbatim_prefix(installer_path);
+    let file: Vec<u16> = clean_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let params =
+        wide("/SP- /SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /ALLUSERS /RELAUNCH");
+    // SAFETY: `op`, `file`, and `params` are NUL-terminated UTF-16 strings outliving the synchronous call.
+    let ret = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            params.as_ptr(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (ret as isize) <= 32 {
+        return Err(format!(
+            "Failed launching Windows installer (ShellExecuteW code {})",
+            ret as isize
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn sync_windows_uninstall_version(target_exe: &Path, new_version: &str) {
+    let Some(parent) = target_exe.parent() else {
+        return;
+    };
+    let Ok(key) = windows_registry::CURRENT_USER
+        .options()
+        .read()
+        .write()
+        .open(WINDOWS_INNO_UNINSTALL_SUBKEY)
+    else {
+        return;
+    };
+    let Ok(install_loc) = key.get_string("InstallLocation") else {
+        return;
+    };
+    if paths_refer_to_same_dir(Path::new(&install_loc), parent) {
+        let _ = key.set_string("DisplayVersion", new_version);
+    }
+}
+
 fn apply_update_and_relaunch(
     target_exe: &Path,
     staged_binary: &Path,
     staging_dir: &Path,
+    new_version: &str,
 ) -> Result<(), String> {
+    let _ = new_version;
+    #[cfg(target_os = "windows")]
+    if is_windows_installer_payload(staged_binary) {
+        launch_windows_installer(staged_binary)?;
+        return Ok(());
+    }
     swap_binary_files(target_exe, staged_binary)?;
     let _ = fs::remove_dir_all(staging_dir);
+    #[cfg(target_os = "windows")]
+    sync_windows_uninstall_version(target_exe, new_version);
     #[cfg(target_os = "macos")]
     if let Some(bundle_dir) = crate::default_editor::macos_app_bundle_dir(target_exe) {
         let _ = std::process::Command::new("codesign")
@@ -1740,5 +1897,84 @@ mod tests {
 
         let mut settled_tx = Tx::default();
         assert!(!updater.poll(t + 1.0 / 60.0, &mut settled_tx));
+    }
+
+    #[test]
+    fn parse_github_release_with_mode_prefers_windows_installer_and_falls_back_to_zip() {
+        let with_installer = r#"{
+  "tag_name": "v0.2.0",
+  "draft": false,
+  "prerelease": false,
+  "body": "Installer test.",
+  "html_url": "https://github.com/kurerere/mdx/releases/tag/v0.2.0",
+  "assets": [
+    {
+      "name": "mdx-v0.2.0-windows-x86_64.zip",
+      "browser_download_url": "https://example.test/mdx-v0.2.0-windows-x86_64.zip",
+      "size": 111
+    },
+    {
+      "name": "mdx-v0.2.0-windows-x86_64-setup.exe",
+      "browser_download_url": "https://example.test/mdx-v0.2.0-windows-x86_64-setup.exe",
+      "size": 222
+    }
+  ]
+}"#;
+        let preferred =
+            parse_github_release_with_mode(with_installer, "0.1.1", "windows", "x86_64", true)
+                .unwrap()
+                .unwrap();
+        assert_eq!(preferred.asset_name, "mdx-v0.2.0-windows-x86_64-setup.exe");
+        assert_eq!(preferred.asset_size, Some(222));
+
+        let portable =
+            parse_github_release_with_mode(with_installer, "0.1.1", "windows", "x86_64", false)
+                .unwrap()
+                .unwrap();
+        assert_eq!(portable.asset_name, "mdx-v0.2.0-windows-x86_64.zip");
+
+        let zip_only = sample_release_json("v0.2.0", false, false);
+        let fallback =
+            parse_github_release_with_mode(&zip_only, "0.1.1", "windows", "x86_64", true)
+                .unwrap()
+                .unwrap();
+        assert_eq!(fallback.asset_name, "mdx-v0.2.0-windows-x86_64.zip");
+    }
+
+    #[test]
+    fn paths_refer_to_same_dir_handles_slashes_verbatim_and_case() {
+        assert!(paths_refer_to_same_dir(
+            Path::new(r"C:\Program Files\mdx\"),
+            Path::new(r"\\?\C:\Program Files\mdx")
+        ));
+        assert!(paths_refer_to_same_dir(
+            Path::new(r"C:\Users\Alice\AppData\Local\Programs\mdx/"),
+            Path::new(r"C:\Users\Alice\AppData\Local\Programs\mdx")
+        ));
+        if cfg!(target_os = "windows") {
+            assert!(paths_refer_to_same_dir(
+                Path::new(r"c:\program files\mdx\"),
+                Path::new(r"C:\Program Files\MDX")
+            ));
+        }
+        assert!(!paths_refer_to_same_dir(
+            Path::new(r"C:\Apps\mdx"),
+            Path::new(r"C:\Apps\mdx2")
+        ));
+        assert!(!paths_refer_to_same_dir(Path::new(""), Path::new("")));
+    }
+
+    #[test]
+    fn is_windows_installer_payload_matches_setup_exe_suffix() {
+        assert!(is_windows_installer_payload(Path::new(
+            r"C:\Temp\mdx-v0.2.0-windows-x86_64-setup.exe"
+        )));
+        assert!(is_windows_installer_payload(Path::new(
+            "MDX-V0.2.0-WINDOWS-X86_64-SETUP.EXE"
+        )));
+        assert!(!is_windows_installer_payload(Path::new("staged-mdx.exe")));
+        assert!(!is_windows_installer_payload(Path::new(
+            "mdx-v0.2.0-windows-x86_64.zip"
+        )));
     }
 }

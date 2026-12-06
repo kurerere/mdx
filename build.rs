@@ -5,6 +5,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/icon.ico");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
@@ -25,12 +26,48 @@ fn main() {
         return;
     }
 
+    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_owned());
+    let (major, minor, patch) = parse_version_triplet(&pkg_version);
+    let escaped_version = pkg_version.replace('"', "\"\"");
+
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     let rc_path = out_dir.join("mdx.rc");
     let res_path = out_dir.join("mdx.res");
 
     let ico_escaped = ico_path.to_string_lossy().replace('\\', "/");
-    let rc_content = format!("1 ICON \"{ico_escaped}\"\n");
+    let rc_content = format!(
+        "#pragma code_page(65001)\n\
+         1 ICON \"{ico_escaped}\"\n\
+         \n\
+         1 VERSIONINFO\n\
+         FILEVERSION {major},{minor},{patch},0\n\
+         PRODUCTVERSION {major},{minor},{patch},0\n\
+         FILEFLAGSMASK 0x3fL\n\
+         FILEFLAGS 0x0L\n\
+         FILEOS 0x40004L\n\
+         FILETYPE 0x1L\n\
+         FILESUBTYPE 0x0L\n\
+         BEGIN\n\
+             BLOCK \"StringFileInfo\"\n\
+             BEGIN\n\
+                 BLOCK \"040904b0\"\n\
+                 BEGIN\n\
+                     VALUE \"CompanyName\", \"kurerere\"\n\
+                     VALUE \"FileDescription\", \"mdx\"\n\
+                     VALUE \"FileVersion\", \"{escaped_version}\"\n\
+                     VALUE \"InternalName\", \"mdx\"\n\
+                     VALUE \"LegalCopyright\", \"MIT License\"\n\
+                     VALUE \"OriginalFilename\", \"mdx.exe\"\n\
+                     VALUE \"ProductName\", \"mdx\"\n\
+                     VALUE \"ProductVersion\", \"{escaped_version}\"\n\
+                 END\n\
+             END\n\
+             BLOCK \"VarFileInfo\"\n\
+             BEGIN\n\
+                 VALUE \"Translation\", 0x0409, 1200\n\
+             END\n\
+         END\n"
+    );
     fs::write(&rc_path, rc_content).expect("write mdx.rc");
 
     let status = Command::new(&rc_exe)
@@ -102,4 +139,13 @@ fn latest_rc_in_bin(bin_dir: &Path, arch_dir: &str) -> Option<PathBuf> {
 
     versions.sort_by(|a, b| b.0.cmp(&a.0));
     versions.into_iter().next().map(|(_, path)| path)
+}
+
+fn parse_version_triplet(version: &str) -> (u16, u16, u16) {
+    let base = version.split('-').next().unwrap_or(version);
+    let mut parts = base.split('.').map(|s| s.parse::<u16>().unwrap_or(0));
+    let major = parts.next().unwrap_or(0);
+    let minor = parts.next().unwrap_or(0);
+    let patch = parts.next().unwrap_or(0);
+    (major, minor, patch)
 }
