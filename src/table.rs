@@ -1,6 +1,6 @@
 use rune::{
-    Align, Cursor, El, Key, RichStyle, Side, TextEdit, TextStyle, col, el, rich, row, text,
-    text_input,
+    Align, Cursor, Drag, El, Key, Phase, RichStyle, Side, TextEdit, TextStyle, col, el, rich, row,
+    text, text_input,
 };
 use rune_kit::{Kit, ScrollBar, ScrollBarStyle};
 
@@ -514,17 +514,29 @@ impl TableEditState {
         }
     }
 
-    pub(crate) fn focus_cell(&mut self, block_id: u64, r: usize, c: usize) -> String {
+    pub(crate) fn focus_cell_at(
+        &mut self,
+        block_id: u64,
+        r: usize,
+        c: usize,
+        caret: usize,
+    ) -> String {
         let row_idx = r.min(self.total_rows() - 1);
         let col_idx = c.min(self.col_count() - 1);
         self.clear_focus();
         if let Some(target) = self.cell_mut(row_idx, col_idx) {
-            let len = target.text.len();
-            target.set_caret(len);
+            let clamped = target
+                .text
+                .floor_char_boundary(caret.min(target.text.len()));
+            target.set_caret(clamped);
             target.focused = true;
         }
         self.active_cell = (row_idx, col_idx);
         cell_key(block_id, row_idx, col_idx)
+    }
+
+    pub(crate) fn focus_cell(&mut self, block_id: u64, r: usize, c: usize) -> String {
+        self.focus_cell_at(block_id, r, c, usize::MAX)
     }
 
     pub(crate) fn insert_row_below(&mut self, block_id: u64) -> String {
@@ -716,12 +728,25 @@ fn table_cell_widget(
             .min_h(21.0)
             .justify_center()
             .cursor(Cursor::Text)
-            .on_press_tx(move |s: &mut State, tx| {
+            .on_drag(move |s: &mut State, d: &mut Drag, tx| {
+                if d.phase != Phase::Down {
+                    return;
+                }
+                let (sans, mono) = s.appearance.font_families();
                 if let Some(doc) = s.active_document_mut() {
                     doc.clear_editor_focus();
                     doc.focused_block = Some(block_id);
                     if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
-                        table.focus_cell(block_id, r, c_idx);
+                        let caret = table
+                            .cell(r, c_idx)
+                            .map(|cell| {
+                                crate::hit_test_rich_edit(
+                                    cell, style, rich_style, col_align, true, &sans, &mono, d.w,
+                                    d.h, d.start_x, d.start_y,
+                                )
+                            })
+                            .unwrap_or(usize::MAX);
+                        table.focus_cell_at(block_id, r, c_idx, caret);
                     }
                     doc.bump_block_rev(block_id);
                     tx.focus(cell_key(block_id, r, c_idx), false);

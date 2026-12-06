@@ -40,7 +40,7 @@ use rich_md::{
     new_rich_edit, split_rich_edit,
 };
 use rune::{
-    App, AppIcon, AppSpec, ChromeInsets, Color, Cursor, Curve, Cx, Easing, Edge, El,
+    Align, App, AppIcon, AppSpec, ChromeInsets, Color, Cursor, Curve, Cx, Drag, Easing, Edge, El,
     FileDialogOptions, FileDialogResult, GrowthSpec, HelpKey, Icon, Key, KeyEvent, MAX_LIST_LEVEL,
     Orientation, Phase, RichStyle, ScrollSpec, Side, Spring, SpringPair, TextEdit, TextStyle,
     Titlebar, Transition, Tx, Vec2, col, el, icon, memo, rich, row, set_app_icon_choice, text,
@@ -467,7 +467,7 @@ impl OpenDocument {
         if let Some(EditorBlock::Rich { edit, .. }) = self.blocks.materialize_by_id_mut(block_id) {
             edit.focused = true;
             if let Some(pos) = caret {
-                let clamped = pos.min(edit.text.len());
+                let clamped = edit.text.floor_char_boundary(pos.min(edit.text.len()));
                 edit.set_caret(clamped);
             }
         }
@@ -1966,24 +1966,27 @@ fn outline_minimap(
             let key_for_scroll = h.key.clone();
             let row_key = format!("minimap-row-{}", h.key);
             let label = jump_to_heading(lang, &h.text);
+            let indent_extra = (h.level.saturating_sub(2).min(3) as f32) * 10.0;
+            let slot_w = 14.0 + indent_extra;
             let dash_slot = if is_active {
                 let w = if h.level <= 2 { 12.0 } else { 8.0 };
                 row()
-                    .w(14.0)
+                    .w(slot_w)
+                    .pl(indent_extra)
                     .center_y()
                     .child(el().w(w).h(2.0).radius(1.0).fill(k.c.border_focus))
             } else if h.level == 1 {
                 row()
-                    .w(14.0)
+                    .w(slot_w)
                     .center_y()
                     .child(el().w(12.0).h(1.5).radius(0.75).fill(h1_dash))
             } else if h.level == 2 {
                 row()
-                    .w(14.0)
+                    .w(slot_w)
                     .center_y()
                     .child(el().w(10.0).h(1.5).radius(0.75).fill(row_sub_dash))
             } else {
-                row().w(14.0 + ((h.level - 2).min(3) as f32) * 10.0)
+                row().w(slot_w)
             };
 
             rows = rows.child(
@@ -2605,6 +2608,104 @@ fn render_code_editor_card(
     card
 }
 
+struct HitTextCache {
+    sans: String,
+    mono: String,
+    epoch: u64,
+    calls: u32,
+    ts: rune::text::TextSystem,
+}
+
+thread_local! {
+    static HIT_TEXT_SYSTEM: std::cell::RefCell<Option<HitTextCache>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn with_hit_text_system<R>(
+    sans: &str,
+    mono: &str,
+    f: impl FnOnce(&mut rune::text::TextSystem) -> R,
+) -> R {
+    HIT_TEXT_SYSTEM.with_borrow_mut(|slot| {
+        let current_epoch = rune::text::font_epoch();
+        match slot.as_mut() {
+            None => {
+                *slot = Some(HitTextCache {
+                    sans: sans.to_owned(),
+                    mono: mono.to_owned(),
+                    epoch: current_epoch,
+                    calls: 0,
+                    ts: rune::text::TextSystem::new(&[], (sans, mono)),
+                });
+            }
+            Some(cache) => {
+                if cache.sans != sans || cache.mono != mono {
+                    cache.ts.set_families(sans, mono);
+                    sans.clone_into(&mut cache.sans);
+                    mono.clone_into(&mut cache.mono);
+                    cache.epoch = rune::text::font_epoch();
+                } else if cache.epoch != current_epoch {
+                    cache.ts = rune::text::TextSystem::new(&[], (sans, mono));
+                    cache.epoch = rune::text::font_epoch();
+                }
+            }
+        }
+        let cache = slot.as_mut().expect("hit text system initialized");
+        cache.calls = cache.calls.wrapping_add(1);
+        if cache.calls.is_multiple_of(256) {
+            cache.ts.end_commit();
+        }
+        f(&mut cache.ts)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hit_test_rich_edit(
+    edit: &TextEdit,
+    font_style: TextStyle,
+    rich_style: RichStyle,
+    align: Align,
+    center_y: bool,
+    sans_family: &str,
+    mono_family: &str,
+    box_w: f32,
+    box_h: f32,
+    click_x: f32,
+    click_y: f32,
+) -> usize {
+    if edit.text.is_empty() {
+        return 0;
+    }
+    let flat_spans = if edit.is_plain() {
+        Vec::new()
+    } else {
+        let (spans, _, _, _) = edit.rich_display_specs(font_style, rich_style);
+        rune::text::flatten_spans(&spans)
+    };
+    let parley_align = match align {
+        Align::Start => rune::text::parley::Alignment::Start,
+        Align::Center => rune::text::parley::Alignment::Center,
+        Align::End => rune::text::parley::Alignment::End,
+    };
+    let options = rune::text::RichLayoutOptions::new()
+        .align(parley_align)
+        .wrap_anywhere();
+    let max_width = (box_w > 0.0 && box_w.is_finite()).then_some(box_w);
+    let idx = with_hit_text_system(sans_family, mono_family, |ts| {
+        let layout =
+            ts.layout_rich_with(&edit.text, &flat_spans, font_style, 1.0, max_width, options);
+        let y = if center_y {
+            let text_h = rune::text::layout_height(&layout, font_style, 1.0);
+            let y_off = ((box_h - text_h) * 0.5).max(0.0);
+            (click_y - y_off).max(0.0)
+        } else {
+            click_y
+        };
+        rune::text::cursor_from_point(&layout, click_x, y).index()
+    });
+    edit.text.floor_char_boundary(idx.min(edit.text.len()))
+}
+
 fn rich_text_style(kind: RichBlockKind, k: &Kit) -> TextStyle {
     if let Some(lvl) = kind.heading_level() {
         let (size, weight, lh) = match lvl {
@@ -2663,9 +2764,34 @@ fn rich_block_widget(
             .w_full()
             .min_h(font_style.line_height)
             .cursor(Cursor::Text)
-            .on_press_tx(move |s: &mut State, tx| {
+            .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
+                if d.phase != Phase::Down {
+                    return;
+                }
+                let (sans, mono) = s.appearance.font_families();
                 if let Some(doc) = s.active_document_mut() {
-                    doc.focus_rich_block(block_id, Some(usize::MAX));
+                    let caret = doc
+                        .blocks
+                        .with_block_by_id(block_id, doc.focused_block, |b| {
+                            b.rich_edit().map(|edit| {
+                                hit_test_rich_edit(
+                                    edit,
+                                    font_style,
+                                    rich_style,
+                                    Align::Start,
+                                    false,
+                                    &sans,
+                                    &mono,
+                                    d.w,
+                                    d.h,
+                                    d.start_x,
+                                    d.start_y,
+                                )
+                            })
+                        })
+                        .flatten()
+                        .unwrap_or(usize::MAX);
+                    doc.focus_rich_block(block_id, Some(caret));
                     doc.bump_block_rev(block_id);
                     tx.focus(format!("rich-block-{block_id}"), false);
                 }
@@ -8757,6 +8883,254 @@ mod tests {
             "left column width squeezed from {} to {}",
             left_before[2],
             left_after[2]
+        );
+    }
+
+    #[test]
+    fn activating_h3_minimap_row_does_not_shift_its_text_left() {
+        let md = "# Root\n\n## Section\n\n### Subsection A\n\n### Subsection B\n";
+        let path = temp_markdown("minimap-h3-align", md);
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            load_file(s, &path);
+            s.outline_minimap_open = true;
+        });
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let h2_key = open_document(&rt.state).cached_headings[1].key.clone();
+        let h3_key = open_document(&rt.state).cached_headings[2].key.clone();
+        let inside = |row_rect: [f32; 4], elem_rect: [f32; 4]| {
+            elem_rect[0] >= row_rect[0]
+                && elem_rect[0] < row_rect[0] + row_rect[2]
+                && elem_rect[1] >= row_rect[1]
+                && elem_rect[1] < row_rect[1] + row_rect[3]
+        };
+
+        let elems_before = rt.elements();
+        let h2_row_rect = elems_before
+            .iter()
+            .find(|e| e.key.as_deref() == Some(format!("minimap-row-{h2_key}").as_str()))
+            .expect("H2 minimap row mounted")
+            .rect;
+        let h3_row_rect = elems_before
+            .iter()
+            .find(|e| e.key.as_deref() == Some(format!("minimap-row-{h3_key}").as_str()))
+            .expect("H3 minimap row mounted")
+            .rect;
+        let h2_text_x = elems_before
+            .iter()
+            .find(|e| e.text.as_deref() == Some("Section") && inside(h2_row_rect, e.rect))
+            .expect("H2 minimap text mounted")
+            .rect[0];
+        let h3_before_x = elems_before
+            .iter()
+            .find(|e| e.text.as_deref() == Some("Subsection A") && inside(h3_row_rect, e.rect))
+            .expect("H3 minimap text mounted")
+            .rect[0];
+        assert!(
+            h3_before_x > h2_text_x + 5.0,
+            "expected H3 text ({h3_before_x}) indented past H2 text ({h2_text_x})"
+        );
+
+        click(&mut rt, &format!("minimap-row-{h3_key}"));
+
+        let elems_after = rt.elements();
+        let h3_row_after = elems_after
+            .iter()
+            .find(|e| e.key.as_deref() == Some(format!("minimap-row-{h3_key}").as_str()))
+            .expect("H3 minimap row still mounted")
+            .rect;
+        let h3_after_x = elems_after
+            .iter()
+            .find(|e| e.text.as_deref() == Some("Subsection A") && inside(h3_row_after, e.rect))
+            .expect("H3 minimap text still mounted")
+            .rect[0];
+        assert!(
+            (h3_after_x - h3_before_x).abs() < 0.01,
+            "H3 minimap text jumped horizontally from {h3_before_x} to {h3_after_x}"
+        );
+    }
+
+    #[test]
+    fn clicking_unfocused_rich_block_places_caret_at_clicked_position() {
+        let md = "1. `msync(MS_INVALIDATE)` **按源码应该丢掉已装入的物理页，但在这台设备上返回 0、实际什么都没做。**\n";
+        let path = temp_markdown("click-rich-caret", md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        rt.frame(0.0);
+
+        let id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        let key = format!("rich-block-{id}");
+        let rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key.as_str()))
+            .expect("unfocused rich block mounted")
+            .rect;
+
+        let click_x = rect[0] + rect[2] * 0.42;
+        let click_y = rect[1] + rect[3] * 0.5;
+        rt.pointer_down(click_x, click_y);
+        rt.pointer_up(click_x, click_y);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let doc = open_document(&rt.state);
+        assert_eq!(doc.focused_block, Some(id));
+        let edit = doc
+            .blocks
+            .with_block_by_id(id, doc.focused_block, |b| {
+                b.rich_edit().expect("rich edit").clone()
+            })
+            .unwrap();
+        assert_eq!(edit.anchor, edit.focus);
+        let caret = edit.focus;
+        let min_pos = "msync(MS_INVALIDATE) ".len();
+        let max_pos = edit.text.find("但在这台设备上").unwrap();
+        assert!(
+            caret > min_pos && caret < max_pos,
+            "expected caret strictly in the clicked middle region ({min_pos}..{max_pos}), got {caret} in {:?}",
+            edit.text
+        );
+
+        rt.key(KeyEvent {
+            key: Key::Text("X".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+
+        let doc_after = open_document(&rt.state);
+        let text_after = doc_after
+            .blocks
+            .with_block_by_id(id, doc_after.focused_block, |b| {
+                b.rich_edit().expect("rich edit").text.clone()
+            })
+            .unwrap();
+        assert_eq!(
+            text_after.find('X'),
+            Some(caret),
+            "expected typed char inserted at clicked caret {caret}, got {:?}",
+            text_after
+        );
+    }
+
+    #[test]
+    fn clicking_wrapped_unfocused_rich_block_distinguishes_lines() {
+        let md = "This is a deliberately long paragraph containing many words so that it wraps cleanly onto at least two full lines and keeps plenty of horizontal content across the entire second line too.\n";
+        let path = temp_markdown("click-wrapped-caret", md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        rt.frame(0.0);
+
+        let id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        let key = format!("rich-block-{id}");
+        let rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key.as_str()))
+            .expect("unfocused wrapped block mounted")
+            .rect;
+        assert!(
+            rect[3] >= 40.0,
+            "expected wrapped multi-line height, got {}",
+            rect[3]
+        );
+
+        rt.pointer_down(rect[0] + rect[2] * 0.5, rect[1] + 10.0);
+        rt.pointer_up(rect[0] + rect[2] * 0.5, rect[1] + 10.0);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let caret_line1 = {
+            let doc = open_document(&rt.state);
+            doc.blocks
+                .with_block_by_id(id, doc.focused_block, |b| {
+                    b.rich_edit().expect("rich edit").focus
+                })
+                .unwrap()
+        };
+
+        rt.update(|s, tx| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.clear_editor_focus();
+            }
+            tx.blur();
+        });
+        rt.frame(1.0 / 60.0);
+
+        let rect2 = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key.as_str()))
+            .expect("unfocused wrapped block remounted")
+            .rect;
+        rt.pointer_down(rect2[0] + rect2[2] * 0.35, rect2[1] + rect2[3] - 10.0);
+        rt.pointer_up(rect2[0] + rect2[2] * 0.35, rect2[1] + rect2[3] - 10.0);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let (caret_line2, text_len) = {
+            let doc = open_document(&rt.state);
+            doc.blocks
+                .with_block_by_id(id, doc.focused_block, |b| {
+                    let e = b.rich_edit().expect("rich edit");
+                    (e.focus, e.text.len())
+                })
+                .unwrap()
+        };
+
+        assert!(
+            0 < caret_line1 && caret_line1 < caret_line2 && caret_line2 < text_len,
+            "expected 0 < {caret_line1} < {caret_line2} < {text_len}"
+        );
+    }
+
+    #[test]
+    fn clicking_unfocused_table_cell_places_caret_at_clicked_position() {
+        let md = "| Item | Value |\n| --- | --- |\n| CPU | Cortex-A55, ARMv8-A, 4 cores, max 2.0GHz, current 1.8GHz |\n";
+        let path = temp_markdown("click-table-caret", md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        rt.frame(0.0);
+
+        let tid = open_document(&rt.state).blocks.id_at(0).unwrap();
+        let cell_key = table::cell_key(tid, 1, 1);
+        let rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(cell_key.as_str()))
+            .expect("unfocused table cell mounted")
+            .rect;
+
+        rt.pointer_down(rect[0] + rect[2] * 0.25, rect[1] + rect[3] * 0.5);
+        rt.pointer_up(rect[0] + rect[2] * 0.25, rect[1] + rect[3] * 0.5);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let doc = open_document(&rt.state);
+        let (caret, len) = doc
+            .blocks
+            .with_block_by_id(tid, doc.focused_block, |b| {
+                let EditorBlock::Table { table, .. } = b else {
+                    panic!("expected table block");
+                };
+                let cell = table.cell(1, 1).expect("target cell");
+                (cell.focus, cell.text.len())
+            })
+            .unwrap();
+        assert!(
+            0 < caret && caret < len,
+            "expected table caret strictly inside cell (0..{len}), got {caret}"
         );
     }
 }
