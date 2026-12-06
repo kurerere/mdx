@@ -32,10 +32,10 @@
 
 | 平台 | 发布包 |
 | :--- | :--- |
-| Windows (`x86_64`) | `mdx-v0.1.0-windows-x86_64.zip` |
-| macOS (`Apple Silicon`) | `mdx-v0.1.0-macos-aarch64.dmg`（或含 `mdx.app` 的 `.tar.gz`） |
-| macOS (`Intel`) | `mdx-v0.1.0-macos-x86_64.dmg`（或含 `mdx.app` 的 `.tar.gz`） |
-| Linux (`x86_64`) | `mdx-v0.1.0-linux-x86_64.tar.gz` |
+| Windows (`x86_64`) | `mdx-v0.1.1-windows-x86_64.zip` |
+| macOS (`Apple Silicon`) | `mdx-v0.1.1-macos-aarch64.dmg`（或含 `mdx.app` 的 `.tar.gz`） |
+| macOS (`Intel`) | `mdx-v0.1.1-macos-x86_64.dmg`（或含 `mdx.app` 的 `.tar.gz`） |
+| Linux (`x86_64`) | `mdx-v0.1.1-linux-x86_64.tar.gz` |
 
 macOS 用户打开 `.dmg` 后将 `mdx.app` 拖入 `Applications` 即可；Windows / Linux 解压后可直接运行，也可通过命令行传入 Markdown 文件路径启动：
 
