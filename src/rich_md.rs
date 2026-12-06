@@ -15,25 +15,52 @@ use crate::table::{TableEditState, serialize_gfm_table};
 pub(crate) enum RichBlockKind {
     Paragraph,
     Heading(u8),
-    Quote,
-    Bullet(u8),
-    Numbered(u8),
+    Quote { heading: Option<u8> },
+    Bullet { level: u8, heading: Option<u8> },
+    Numbered { level: u8, heading: Option<u8> },
     Task { level: u8, checked: bool },
 }
 
 impl RichBlockKind {
+    pub(crate) fn heading_level(self) -> Option<u8> {
+        match self {
+            Self::Heading(h)
+            | Self::Quote { heading: Some(h) }
+            | Self::Bullet {
+                heading: Some(h), ..
+            }
+            | Self::Numbered {
+                heading: Some(h), ..
+            } => Some(h.clamp(1, 6)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_quote(self) -> bool {
+        matches!(self, Self::Quote { .. })
+    }
+
+    pub(crate) fn is_numbered(self) -> bool {
+        matches!(self, Self::Numbered { .. })
+    }
+
     pub(crate) fn badge(self) -> &'static str {
+        if let Some(h) = self.heading_level() {
+            return match h {
+                1 => "H1",
+                2 => "H2",
+                3 => "H3",
+                4 => "H4",
+                5 => "H5",
+                _ => "H6",
+            };
+        }
         match self {
             Self::Paragraph => "T",
-            Self::Heading(1) => "H1",
-            Self::Heading(2) => "H2",
-            Self::Heading(3) => "H3",
-            Self::Heading(4) => "H4",
-            Self::Heading(5) => "H5",
-            Self::Heading(_) => "H6",
-            Self::Quote => "❝",
-            Self::Bullet(_) => "•",
-            Self::Numbered(_) => "1.",
+            Self::Heading(_) => "H1",
+            Self::Quote { .. } => "❝",
+            Self::Bullet { .. } => "•",
+            Self::Numbered { .. } => "1.",
             Self::Task { .. } => "☑",
         }
     }
@@ -46,9 +73,9 @@ impl RichBlockKind {
             Self::Heading(2) => t.slash_heading2,
             Self::Heading(3) => t.slash_heading3,
             Self::Heading(_) => t.heading_generic,
-            Self::Quote => t.slash_quote,
-            Self::Bullet(_) => t.slash_bullet_list,
-            Self::Numbered(_) => t.slash_ordered_list,
+            Self::Quote { .. } => t.slash_quote,
+            Self::Bullet { .. } => t.slash_bullet_list,
+            Self::Numbered { .. } => t.slash_ordered_list,
             Self::Task { .. } => t.task_item,
         }
     }
@@ -56,13 +83,22 @@ impl RichBlockKind {
     pub(crate) fn is_list(self) -> bool {
         matches!(
             self,
-            Self::Bullet(_) | Self::Numbered(_) | Self::Task { .. }
+            Self::Bullet { .. } | Self::Numbered { .. } | Self::Task { .. }
         )
     }
 
     pub(crate) fn list_level(self) -> Option<u8> {
         match self {
-            Self::Bullet(l) | Self::Numbered(l) | Self::Task { level: l, .. } => Some(l),
+            Self::Bullet { level, .. }
+            | Self::Numbered { level, .. }
+            | Self::Task { level, .. } => Some(level),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn numbered_level(self) -> Option<u8> {
+        match self {
+            Self::Numbered { level, .. } => Some(level),
             _ => None,
         }
     }
@@ -70,13 +106,95 @@ impl RichBlockKind {
     pub(crate) fn with_list_level(self, level: u8) -> Self {
         let clamped = level.min(MAX_LIST_LEVEL);
         match self {
-            Self::Bullet(_) => Self::Bullet(clamped),
-            Self::Numbered(_) => Self::Numbered(clamped),
+            Self::Bullet { heading, .. } => Self::Bullet {
+                level: clamped,
+                heading,
+            },
+            Self::Numbered { heading, .. } => Self::Numbered {
+                level: clamped,
+                heading,
+            },
             Self::Task { checked, .. } => Self::Task {
                 level: clamped,
                 checked,
             },
             other => other,
+        }
+    }
+
+    pub(crate) fn with_heading(self, heading: Option<u8>) -> Self {
+        let heading = heading.map(|h| h.clamp(1, 6));
+        match self {
+            Self::Paragraph | Self::Heading(_) => match heading {
+                Some(h) => Self::Heading(h),
+                None => Self::Paragraph,
+            },
+            Self::Quote { .. } => Self::Quote { heading },
+            Self::Bullet { level, .. } => Self::Bullet { level, heading },
+            Self::Numbered { level, .. } => Self::Numbered { level, heading },
+            Self::Task { .. } => self,
+        }
+    }
+
+    pub(crate) fn strip_container(self) -> Self {
+        match self {
+            Self::Quote { heading: Some(h) }
+            | Self::Bullet {
+                heading: Some(h), ..
+            }
+            | Self::Numbered {
+                heading: Some(h), ..
+            } => Self::Heading(h.clamp(1, 6)),
+            _ => Self::Paragraph,
+        }
+    }
+
+    pub(crate) fn same_family(self, target: Self) -> bool {
+        match (self, target) {
+            (Self::Paragraph, Self::Paragraph) => true,
+            (Self::Heading(a), Self::Heading(b)) => a == b,
+            (Self::Quote { .. }, Self::Quote { .. }) => true,
+            (Self::Bullet { .. }, Self::Bullet { .. }) => true,
+            (Self::Numbered { .. }, Self::Numbered { .. }) => true,
+            (Self::Task { .. }, Self::Task { .. }) => true,
+            (
+                Self::Quote { heading: Some(h) }
+                | Self::Bullet {
+                    heading: Some(h), ..
+                }
+                | Self::Numbered {
+                    heading: Some(h), ..
+                },
+                Self::Heading(b),
+            ) => h == b,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn convert_preserving(self, target: Self) -> Self {
+        match target {
+            Self::Paragraph => Self::Paragraph,
+            Self::Heading(h) => match self {
+                Self::Quote { .. } | Self::Bullet { .. } | Self::Numbered { .. } => {
+                    self.with_heading(Some(h))
+                }
+                _ => Self::Heading(h),
+            },
+            Self::Quote { .. } => Self::Quote {
+                heading: self.heading_level(),
+            },
+            Self::Bullet { .. } => Self::Bullet {
+                level: self.list_level().unwrap_or(0),
+                heading: self.heading_level(),
+            },
+            Self::Numbered { .. } => Self::Numbered {
+                level: self.list_level().unwrap_or(0),
+                heading: self.heading_level(),
+            },
+            Self::Task { .. } => Self::Task {
+                level: self.list_level().unwrap_or(0),
+                checked: matches!(self, Self::Task { checked: true, .. }),
+            },
         }
     }
 
@@ -86,8 +204,21 @@ impl RichBlockKind {
             Self::Heading(2) => (26.0, 10.0),
             Self::Heading(_) => (18.0, 8.0),
             Self::Paragraph => (0.0, 10.0),
-            Self::Bullet(_) | Self::Numbered(_) | Self::Task { .. } => (3.0, 4.0),
-            Self::Quote => (10.0, 12.0),
+            Self::Quote { heading: None } => (10.0, 12.0),
+            Self::Quote { heading: Some(_) } => (12.0, 12.0),
+            Self::Bullet { heading: None, .. }
+            | Self::Numbered { heading: None, .. }
+            | Self::Task { .. } => (3.0, 4.0),
+            Self::Bullet {
+                heading: Some(h), ..
+            }
+            | Self::Numbered {
+                heading: Some(h), ..
+            } => match h.clamp(1, 6) {
+                1 => (12.0, 10.0),
+                2 => (16.0, 8.0),
+                _ => (12.0, 6.0),
+            },
         }
     }
 }
@@ -228,12 +359,11 @@ pub(crate) fn collapsed_gap_for_tags(prev: Option<BlockKindTag>, cur: BlockKindT
     {
         return 3.0;
     }
-    if matches!(
-        cur,
-        BlockKindTag::Rich(RichBlockKind::Heading(_)) | BlockKindTag::Rule
-    ) {
+    if matches!(cur, BlockKindTag::Rich(k) if k.heading_level().is_some())
+        || matches!(cur, BlockKindTag::Rule)
+    {
         cur_mt.max(prev_mb)
-    } else if matches!(prev_tag, BlockKindTag::Rich(RichBlockKind::Heading(_))) {
+    } else if matches!(prev_tag, BlockKindTag::Rich(k) if k.heading_level().is_some()) {
         prev_mb
     } else {
         cur_mt.max(prev_mb)
@@ -645,7 +775,25 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                         cur_text.clear();
                         cur_marks.clear();
                         inline_stack.clear();
-                        in_text_container = Some(RichBlockKind::Heading((level as u8).clamp(1, 6)));
+                        let h = (level as u8).clamp(1, 6);
+                        let kind = if let Some(ctx) = list_stack.last() {
+                            if ctx.ordered {
+                                RichBlockKind::Numbered {
+                                    level: ctx.level,
+                                    heading: Some(h),
+                                }
+                            } else {
+                                RichBlockKind::Bullet {
+                                    level: ctx.level,
+                                    heading: Some(h),
+                                }
+                            }
+                        } else if quote_depth > 0 {
+                            RichBlockKind::Quote { heading: Some(h) }
+                        } else {
+                            RichBlockKind::Heading(h)
+                        };
+                        in_text_container = Some(kind);
                     }
                     Tag::Paragraph => {
                         cur_text.clear();
@@ -658,12 +806,18 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                                     checked,
                                 }
                             } else if ctx.ordered {
-                                RichBlockKind::Numbered(ctx.level)
+                                RichBlockKind::Numbered {
+                                    level: ctx.level,
+                                    heading: None,
+                                }
                             } else {
-                                RichBlockKind::Bullet(ctx.level)
+                                RichBlockKind::Bullet {
+                                    level: ctx.level,
+                                    heading: None,
+                                }
                             }
                         } else if quote_depth > 0 {
-                            RichBlockKind::Quote
+                            RichBlockKind::Quote { heading: None }
                         } else {
                             RichBlockKind::Paragraph
                         };
@@ -726,9 +880,15 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                                     checked,
                                 }
                             } else if ctx.ordered {
-                                RichBlockKind::Numbered(ctx.level)
+                                RichBlockKind::Numbered {
+                                    level: ctx.level,
+                                    heading: None,
+                                }
                             } else {
-                                RichBlockKind::Bullet(ctx.level)
+                                RichBlockKind::Bullet {
+                                    level: ctx.level,
+                                    heading: None,
+                                }
                             };
                             in_text_container = Some(kind);
                         }
@@ -816,9 +976,15 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                                     checked,
                                 }
                             } else if ctx.ordered {
-                                RichBlockKind::Numbered(ctx.level)
+                                RichBlockKind::Numbered {
+                                    level: ctx.level,
+                                    heading: None,
+                                }
                             } else {
-                                RichBlockKind::Bullet(ctx.level)
+                                RichBlockKind::Bullet {
+                                    level: ctx.level,
+                                    heading: None,
+                                }
                             };
                             flush_rich(
                                 &mut blocks,
@@ -860,9 +1026,15 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                             checked,
                         }
                     } else if ctx.ordered {
-                        RichBlockKind::Numbered(ctx.level)
+                        RichBlockKind::Numbered {
+                            level: ctx.level,
+                            heading: None,
+                        }
                     } else {
-                        RichBlockKind::Bullet(ctx.level)
+                        RichBlockKind::Bullet {
+                            level: ctx.level,
+                            heading: None,
+                        }
                     };
                     in_text_container = Some(kind);
                 }
@@ -877,9 +1049,15 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                             checked,
                         }
                     } else if ctx.ordered {
-                        RichBlockKind::Numbered(ctx.level)
+                        RichBlockKind::Numbered {
+                            level: ctx.level,
+                            heading: None,
+                        }
                     } else {
-                        RichBlockKind::Bullet(ctx.level)
+                        RichBlockKind::Bullet {
+                            level: ctx.level,
+                            heading: None,
+                        }
                     };
                     in_text_container = Some(kind);
                 }
@@ -932,6 +1110,16 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
     (blocks, ref_defs)
 }
 
+fn write_heading_hashes<W: std::fmt::Write>(out: &mut W, heading: Option<u8>) -> std::fmt::Result {
+    if let Some(lvl) = heading {
+        for _ in 0..lvl.clamp(1, 6) {
+            out.write_char('#')?;
+        }
+        out.write_char(' ')?;
+    }
+    Ok(())
+}
+
 pub(crate) fn write_editor_block_markdown<W: std::fmt::Write>(
     out: &mut W,
     block: &EditorBlock,
@@ -948,39 +1136,49 @@ pub(crate) fn write_editor_block_markdown<W: std::fmt::Write>(
             match *kind {
                 RichBlockKind::Paragraph => out.write_str(&inline)?,
                 RichBlockKind::Heading(lvl) => {
-                    for _ in 0..lvl.clamp(1, 6) {
-                        out.write_char('#')?;
-                    }
-                    out.write_char(' ')?;
+                    write_heading_hashes(out, Some(lvl))?;
                     out.write_str(&inline)?;
                 }
-                RichBlockKind::Quote => {
+                RichBlockKind::Quote { heading } => {
                     for (line_idx, line) in inline.split('\n').enumerate() {
                         if line_idx > 0 {
                             out.write_char('\n')?;
                         }
                         out.write_str("> ")?;
+                        if line_idx == 0 {
+                            write_heading_hashes(out, heading)?;
+                        }
                         out.write_str(line)?;
                     }
                 }
-                RichBlockKind::Bullet(lvl) => {
-                    let indent = "  ".repeat(lvl.min(MAX_LIST_LEVEL) as usize);
-                    ordered_counters[(lvl as usize).min(3)] = 0;
+                RichBlockKind::Bullet { level, heading } => {
+                    let slot = (level as usize).min(3);
+                    for counter in ordered_counters.iter_mut().skip(slot) {
+                        *counter = 0;
+                    }
+                    let indent = "  ".repeat(level.min(MAX_LIST_LEVEL) as usize);
                     out.write_str(&indent)?;
                     out.write_str("- ")?;
+                    write_heading_hashes(out, heading)?;
                     out.write_str(&inline)?;
                 }
-                RichBlockKind::Numbered(lvl) => {
-                    let slot = (lvl as usize).min(3);
+                RichBlockKind::Numbered { level, heading } => {
+                    let slot = (level as usize).min(3);
                     for counter in ordered_counters.iter_mut().skip(slot + 1) {
                         *counter = 0;
                     }
                     ordered_counters[slot] += 1;
                     let n = ordered_counters[slot];
-                    let indent = "  ".repeat(lvl.min(MAX_LIST_LEVEL) as usize);
-                    write!(out, "{indent}{n}. {inline}")?;
+                    let indent = "  ".repeat(level.min(MAX_LIST_LEVEL) as usize);
+                    write!(out, "{indent}{n}. ")?;
+                    write_heading_hashes(out, heading)?;
+                    out.write_str(&inline)?;
                 }
                 RichBlockKind::Task { level, checked } => {
+                    let slot = (level as usize).min(3);
+                    for counter in ordered_counters.iter_mut().skip(slot) {
+                        *counter = 0;
+                    }
                     let indent = "  ".repeat(level.min(MAX_LIST_LEVEL) as usize);
                     let box_mark = if checked { "[x]" } else { "[ ]" };
                     write!(out, "{indent}- {box_mark} {inline}")?;
@@ -1119,11 +1317,13 @@ fn shift_edit_prefix(edit: &mut TextEdit, consume_bytes: usize) {
     edit.set_marks(shifted);
 }
 
-pub(crate) fn apply_block_input_rule(kind: &mut RichBlockKind, edit: &mut TextEdit) -> bool {
+fn apply_block_input_rule_once(kind: &mut RichBlockKind, edit: &mut TextEdit) -> bool {
     let text = edit.text.as_str();
-    if let Some(rest_start) = ["[x] ", "[X] "]
-        .iter()
-        .find_map(|p| text.starts_with(p).then_some(p.len()))
+    if (*kind == RichBlockKind::Paragraph
+        || matches!(*kind, RichBlockKind::Bullet { heading: None, .. }))
+        && let Some(rest_start) = ["[x] ", "[X] "]
+            .iter()
+            .find_map(|p| text.starts_with(p).then_some(p.len()))
     {
         *kind = RichBlockKind::Task {
             level: kind.list_level().unwrap_or(0),
@@ -1132,9 +1332,11 @@ pub(crate) fn apply_block_input_rule(kind: &mut RichBlockKind, edit: &mut TextEd
         shift_edit_prefix(edit, rest_start);
         return true;
     }
-    if let Some(rest_start) = ["[] ", "[ ] "]
-        .iter()
-        .find_map(|p| text.starts_with(p).then_some(p.len()))
+    if (*kind == RichBlockKind::Paragraph
+        || matches!(*kind, RichBlockKind::Bullet { heading: None, .. }))
+        && let Some(rest_start) = ["[] ", "[ ] "]
+            .iter()
+            .find_map(|p| text.starts_with(p).then_some(p.len()))
     {
         *kind = RichBlockKind::Task {
             level: kind.list_level().unwrap_or(0),
@@ -1143,31 +1345,56 @@ pub(crate) fn apply_block_input_rule(kind: &mut RichBlockKind, edit: &mut TextEd
         shift_edit_prefix(edit, rest_start);
         return true;
     }
-    if *kind == RichBlockKind::Paragraph {
+
+    if *kind == RichBlockKind::Paragraph
+        || matches!(
+            *kind,
+            RichBlockKind::Bullet { heading: None, .. }
+                | RichBlockKind::Numbered { heading: None, .. }
+                | RichBlockKind::Quote { heading: None }
+        )
+    {
         let hashes = text.bytes().take_while(|&b| b == b'#').count();
         if (1..=6).contains(&hashes) && text.as_bytes().get(hashes) == Some(&b' ') {
-            *kind = RichBlockKind::Heading(hashes as u8);
+            *kind = kind.with_heading(Some(hashes as u8));
             shift_edit_prefix(edit, hashes + 1);
             return true;
         }
+    }
+
+    if matches!(*kind, RichBlockKind::Paragraph | RichBlockKind::Heading(_)) {
+        let heading = kind.heading_level();
         if text.starts_with("> ") {
-            *kind = RichBlockKind::Quote;
+            *kind = RichBlockKind::Quote { heading };
             shift_edit_prefix(edit, 2);
             return true;
         }
         if text.starts_with("- ") || text.starts_with("* ") || text.starts_with("+ ") {
-            *kind = RichBlockKind::Bullet(0);
+            *kind = RichBlockKind::Bullet { level: 0, heading };
             shift_edit_prefix(edit, 2);
             return true;
         }
         let digits = text.bytes().take_while(|b| b.is_ascii_digit()).count();
-        if digits > 0 && text[digits..].starts_with(". ") {
-            *kind = RichBlockKind::Numbered(0);
+        if (1..=9).contains(&digits)
+            && (text[digits..].starts_with(". ") || text[digits..].starts_with(") "))
+        {
+            *kind = RichBlockKind::Numbered { level: 0, heading };
             shift_edit_prefix(edit, digits + 2);
             return true;
         }
     }
     false
+}
+
+pub(crate) fn apply_block_input_rule(kind: &mut RichBlockKind, edit: &mut TextEdit) -> bool {
+    let mut changed = false;
+    for _ in 0..2 {
+        if !apply_block_input_rule_once(kind, edit) {
+            break;
+        }
+        changed = true;
+    }
+    changed
 }
 
 pub(crate) fn apply_inline_input_rule(edit: &mut TextEdit) -> bool {
@@ -1304,14 +1531,17 @@ mod tests {
         assert!(blocks.iter().any(|b| matches!(
             b,
             EditorBlock::Rich {
-                kind: RichBlockKind::Bullet(0),
+                kind: RichBlockKind::Bullet {
+                    level: 0,
+                    heading: None
+                },
                 ..
             }
         )));
         assert!(blocks.iter().any(|b| matches!(
             b,
             EditorBlock::Rich {
-                kind: RichBlockKind::Quote,
+                kind: RichBlockKind::Quote { heading: None },
                 ..
             }
         )));
@@ -1347,5 +1577,83 @@ mod tests {
         assert!(!edit.has_mark(&Mark::Code));
         edit.insert(" now");
         assert_eq!(serialize_inline_markdown(&edit), "use `cargo test` now");
+    }
+
+    #[test]
+    fn heading_list_input_rules_and_round_trip_work_both_orders() {
+        let mut kind = RichBlockKind::Paragraph;
+        let mut edit = new_rich_edit("## ", Vec::new());
+        assert!(apply_block_input_rule(&mut kind, &mut edit));
+        assert_eq!(kind, RichBlockKind::Heading(2));
+        edit.insert("1. ");
+        assert!(apply_block_input_rule(&mut kind, &mut edit));
+        assert_eq!(
+            kind,
+            RichBlockKind::Numbered {
+                level: 0,
+                heading: Some(2)
+            }
+        );
+        assert_eq!(edit.text, "");
+
+        let mut rev_kind = RichBlockKind::Paragraph;
+        let mut rev_edit = new_rich_edit("1. ", Vec::new());
+        assert!(apply_block_input_rule(&mut rev_kind, &mut rev_edit));
+        assert_eq!(
+            rev_kind,
+            RichBlockKind::Numbered {
+                level: 0,
+                heading: None
+            }
+        );
+        rev_edit.insert("## ");
+        assert!(apply_block_input_rule(&mut rev_kind, &mut rev_edit));
+        assert_eq!(rev_kind, kind);
+
+        let mut one_shot_kind = RichBlockKind::Paragraph;
+        let mut one_shot_edit = new_rich_edit("## 1. Title", Vec::new());
+        assert!(apply_block_input_rule(
+            &mut one_shot_kind,
+            &mut one_shot_edit
+        ));
+        assert_eq!(one_shot_kind, kind);
+        assert_eq!(one_shot_edit.text, "Title");
+
+        let mut paren_kind = RichBlockKind::Heading(2);
+        let mut paren_edit = new_rich_edit("1) Item", Vec::new());
+        assert!(apply_block_input_rule(&mut paren_kind, &mut paren_edit));
+        assert_eq!(paren_kind, kind);
+        assert_eq!(paren_edit.text, "Item");
+
+        let mut bullet_kind = RichBlockKind::Heading(3);
+        let mut bullet_edit = new_rich_edit("- Branch", Vec::new());
+        assert!(apply_block_input_rule(&mut bullet_kind, &mut bullet_edit));
+        assert_eq!(
+            bullet_kind,
+            RichBlockKind::Bullet {
+                level: 0,
+                heading: Some(3)
+            }
+        );
+
+        let mut quote_kind = RichBlockKind::Heading(2);
+        let mut quote_edit = new_rich_edit("> Quoted", Vec::new());
+        assert!(apply_block_input_rule(&mut quote_kind, &mut quote_edit));
+        assert_eq!(quote_kind, RichBlockKind::Quote { heading: Some(2) });
+
+        // `[ ] ` inside heading or numbered list must NOT overwrite the block into a Task.
+        let mut guarded_kind = RichBlockKind::Heading(2);
+        let mut guarded_edit = new_rich_edit("[ ] keep", Vec::new());
+        assert!(!apply_block_input_rule(
+            &mut guarded_kind,
+            &mut guarded_edit
+        ));
+        assert_eq!(guarded_kind, RichBlockKind::Heading(2));
+
+        let md = "1. ## First\n2. ## Second\n- ### Bullet Heading\n\n> ## Quote Heading\n";
+        let mut id = 1;
+        let (blocks, refs) = markdown_to_blocks(md, &mut id);
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(blocks_to_markdown(&blocks, &refs), md);
     }
 }

@@ -248,11 +248,7 @@ fn theme_card(
         if card_dark { 0.08 } else { 0.035 },
     );
 
-    let snippet = [
-        "fn greet(name: &str) {",
-        "    println!(\"Hi, {name}\");",
-        "}",
-    ];
+    let snippet = ["fn greet(name: &str) {", "  println!(\"Hi, {name}\");", "}"];
     let syntax = SyntaxTheme::from_kit(&preview_kit);
     let code_style = TextStyle::new(11.5, 400.0).family(Family::Mono).lh(17.0);
     let line_num_style = TextStyle::new(11.0, 400.0).family(Family::Mono).lh(17.0);
@@ -368,7 +364,13 @@ fn promote_picker_modal(
     }
 }
 
-pub fn settings_dialog(s: &State, k: &Kit, system_dark: bool, overlays: &mut Vec<El>) {
+pub fn settings_dialog(
+    s: &State,
+    k: &Kit,
+    system_dark: bool,
+    viewport: [f32; 2],
+    overlays: &mut Vec<El>,
+) {
     let Some(dialog) = &s.settings else {
         return;
     };
@@ -655,11 +657,14 @@ pub fn settings_dialog(s: &State, k: &Kit, system_dark: bool, overlays: &mut Vec
                 .child(content.scroll_bar(k)),
         );
 
+    let dialog_w = 780.0_f32.min((viewport[0] - 40.0).max(360.0));
+    let dialog_h = 540.0_f32.min((viewport[1] - 40.0).max(320.0));
+
     Dialog::new("settings", t.settings)
         .open(true)
         .header(false)
-        .width(780.0)
-        .height(540.0)
+        .width(dialog_w)
+        .height(dialog_h)
         .on_close(|s: &mut State| s.settings = None)
         .child(panel.grow(1.0).min_h(0.0))
         .build(k, overlays);

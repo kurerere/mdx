@@ -1,4 +1,4 @@
-use rune::{Align, Cursor, El, ScrollSpec, Side, TextStyle, col, el, row, text};
+use rune::{Align, Cursor, El, Icon, ScrollSpec, Side, TextStyle, col, el, icon, row, text};
 use rune_kit::{Kit, ScrollBar};
 
 use crate::State;
@@ -302,13 +302,51 @@ fn convert_choice_label(id_suffix: &str, lang: Language) -> &'static str {
     }
 }
 
+static ICON_MOVE_UP: Icon = Icon {
+    name: "mdx-menu-up",
+    view: 16.0,
+    body: r#"<path d="M8 12.5V3.5M4.5 7L8 3.5L11.5 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+static ICON_MOVE_DOWN: Icon = Icon {
+    name: "mdx-menu-down",
+    view: 16.0,
+    body: r#"<path d="M8 3.5V12.5M4.5 9L8 12.5L11.5 9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+static ICON_DUPLICATE: Icon = Icon {
+    name: "mdx-menu-duplicate",
+    view: 16.0,
+    body: r#"<rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.5" stroke="currentColor" stroke-width="1.4"/><path d="M10.5 5.5V4C10.5 3.17 9.83 2.5 9 2.5H4C3.17 2.5 2.5 3.17 2.5 4V9C2.5 9.83 3.17 10.5 4 10.5H5.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#,
+};
+
+static ICON_TRASH: Icon = Icon {
+    name: "mdx-menu-trash",
+    view: 16.0,
+    body: r#"<path d="M3 4.5H13M6 4.5V3C6 2.72 6.22 2.5 6.5 2.5H9.5C9.78 2.5 10 2.72 10 3V4.5M5 4.5L5.5 12.5C5.53 13.06 5.99 13.5 6.55 13.5H9.45C10.01 13.5 10.47 13.06 10.5 12.5L11 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 const CONVERT_CHOICES: &[(&str, &str, RichBlockKind)] = &[
     ("para", "T", RichBlockKind::Paragraph),
     ("h1", "H1", RichBlockKind::Heading(1)),
     ("h2", "H2", RichBlockKind::Heading(2)),
     ("h3", "H3", RichBlockKind::Heading(3)),
-    ("bullet", "•", RichBlockKind::Bullet(0)),
-    ("numbered", "1.", RichBlockKind::Numbered(0)),
+    (
+        "bullet",
+        "•",
+        RichBlockKind::Bullet {
+            level: 0,
+            heading: None,
+        },
+    ),
+    (
+        "numbered",
+        "1.",
+        RichBlockKind::Numbered {
+            level: 0,
+            heading: None,
+        },
+    ),
     (
         "task",
         "☑",
@@ -317,7 +355,7 @@ const CONVERT_CHOICES: &[(&str, &str, RichBlockKind)] = &[
             checked: false,
         },
     ),
-    ("quote", "❝", RichBlockKind::Quote),
+    ("quote", "❝", RichBlockKind::Quote { heading: None }),
 ];
 
 pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
@@ -342,21 +380,15 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
     let t = strings(lang);
     let c = &k.c;
     let hairline = k.alpha(c.text_base, if k.dark { 0.16 } else { 0.10 });
-    overlays.push(
-        el().key("block-menu-backdrop")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .fill(rune::Color::TRANSPARENT)
-            .on_press(|s: &mut State| {
-                if let Some(doc) = s.active_document_mut() {
-                    doc.block_menu = None;
-                }
-            }),
-    );
 
+    type BlockActionCallback = Box<dyn Fn(&mut State, &mut rune::Tx) + 'static>;
     let action_row = |key: &'static str,
                       label: &'static str,
+                      glyph: &'static Icon,
                       danger: bool,
-                      on_press: Box<dyn Fn(&mut State) + 'static>| {
+                      on_press: BlockActionCallback| {
+        let fg = if danger { c.danger.fg } else { c.text_base };
+        let ic = if danger { c.danger.fg } else { c.icon_muted };
         row()
             .key(key)
             .role("button")
@@ -364,35 +396,42 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
             .focusable(true)
             .cursor(Cursor::Pointer)
             .w_full()
-            .h(30.0)
-            .px(10.0)
+            .h(28.0)
+            .px(8.0)
+            .gap(8.0)
             .center_y()
             .radius(6.0)
             .hover(c.hover)
             .press(c.pressed)
-            .on_press(move |s: &mut State| on_press(s))
-            .child(
-                text(label)
-                    .font(k.ty.ui_compact)
-                    .color(if danger { c.danger.fg } else { c.text_base })
-                    .a11y_hidden(),
-            )
+            .on_press_tx(move |s: &mut State, tx| on_press(s, tx))
+            .child(icon(glyph, 14.0).color(ic).a11y_hidden())
+            .child(text(label).font(k.ty.ui_compact).color(fg).a11y_hidden())
     };
 
-    let mut items = col().w_full().padding(4.0).gap(2.0);
+    let focus_rich_at = |doc: &mut crate::OpenDocument, target_idx: usize, tx: &mut rune::Tx| {
+        if let Some(target_id) = doc.blocks.id_at(target_idx)
+            && doc.blocks.is_rich_at(target_idx)
+        {
+            doc.focus_rich_block(target_id, Some(0));
+            tx.focus(format!("rich-block-{target_id}"), false);
+        }
+    };
+
+    let mut items = col().w_full().padding(4.0).gap(1.0);
     if let Some(cur_kind) = rich_kind {
-        let mut strip = row().w_full().px(4.0).py(4.0).gap(2.0).center_y();
-        for &(id_suffix, badge, target_kind) in CONVERT_CHOICES {
-            let label = convert_choice_label(id_suffix, lang);
-            let active = cur_kind == target_kind;
-            strip = strip.child(
+        let make_chip =
+            |id_suffix: &'static str, badge: &'static str, target_kind: RichBlockKind| {
+                let label = convert_choice_label(id_suffix, lang);
+                let active = cur_kind.same_family(target_kind);
                 row()
                     .key(format!("block-convert-{id_suffix}"))
                     .role("button")
                     .label(label)
                     .help(label)
-                    .w(24.0)
-                    .h(24.0)
+                    .focusable(true)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h(26.0)
                     .center()
                     .radius(5.0)
                     .fill(if active {
@@ -408,7 +447,7 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                             if let Some(EditorBlock::Rich { kind, edit, .. }) =
                                 doc.blocks.materialize_mut(idx)
                             {
-                                *kind = target_kind;
+                                *kind = kind.convert_preserving(target_kind);
                                 edit.focused = true;
                                 doc.focused_block = Some(block_id);
                             }
@@ -424,11 +463,18 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                             .font(TextStyle::new(11.0, 600.0).lh(14.0))
                             .color(if active { c.text_base } else { c.text_muted })
                             .a11y_hidden(),
-                    ),
-            );
+                    )
+            };
+        let mut grid_row_1 = row().w_full().gap(2.0).center_y();
+        for &(id_suffix, badge, target_kind) in &CONVERT_CHOICES[..4] {
+            grid_row_1 = grid_row_1.child(make_chip(id_suffix, badge, target_kind));
+        }
+        let mut grid_row_2 = row().w_full().gap(2.0).center_y();
+        for &(id_suffix, badge, target_kind) in &CONVERT_CHOICES[4..] {
+            grid_row_2 = grid_row_2.child(make_chip(id_suffix, badge, target_kind));
         }
         items = items
-            .child(strip)
+            .child(col().w_full().gap(2.0).child(grid_row_1).child(grid_row_2))
             .child(el().w_full().h(1.0).my(2.0).fill(hairline));
     }
 
@@ -436,11 +482,13 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
         items = items.child(action_row(
             "block-menu-up",
             t.move_up,
+            &ICON_MOVE_UP,
             false,
-            Box::new(move |s: &mut State| {
+            Box::new(move |s: &mut State, tx| {
                 if let Some(doc) = s.active_document_mut() {
                     doc.move_block_slot(idx, idx - 1);
                     doc.block_menu = None;
+                    focus_rich_at(doc, idx - 1, tx);
                 }
             }),
         ));
@@ -449,11 +497,13 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
         items = items.child(action_row(
             "block-menu-down",
             t.move_down,
+            &ICON_MOVE_DOWN,
             false,
-            Box::new(move |s: &mut State| {
+            Box::new(move |s: &mut State, tx| {
                 if let Some(doc) = s.active_document_mut() {
                     doc.move_block_slot(idx, idx + 2);
                     doc.block_menu = None;
+                    focus_rich_at(doc, idx + 1, tx);
                 }
             }),
         ));
@@ -461,39 +511,52 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
     items = items.child(action_row(
         "block-menu-duplicate",
         t.duplicate_block,
+        &ICON_DUPLICATE,
         false,
-        Box::new(move |s: &mut State| {
+        Box::new(move |s: &mut State, tx| {
             if let Some(doc) = s.active_document_mut() {
                 doc.duplicate_editor_block(idx);
                 doc.block_menu = None;
+                focus_rich_at(doc, idx + 1, tx);
             }
         }),
     ));
-    items = items.child(action_row(
-        "block-menu-delete",
-        t.delete,
-        true,
-        Box::new(move |s: &mut State| {
-            if let Some(doc) = s.active_document_mut() {
-                doc.delete_editor_block(idx);
-                doc.block_menu = None;
-            }
-        }),
-    ));
+    items = items
+        .child(el().w_full().h(1.0).my(2.0).fill(hairline))
+        .child(action_row(
+            "block-menu-delete",
+            t.delete,
+            &ICON_TRASH,
+            true,
+            Box::new(move |s: &mut State, tx| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.delete_editor_block(idx);
+                    doc.block_menu = None;
+                    let len = doc.blocks.len();
+                    if len > 0 {
+                        focus_rich_at(doc, idx.min(len - 1), tx);
+                    }
+                }
+            }),
+        ));
 
+    let menu_w = if rich_kind.is_some() { 156.0 } else { 140.0 };
     let menu = col()
         .key("block-menu")
-        .w(218.0)
+        .w(menu_w)
         .radius(10.0)
+        .clip_rounded(10.0)
         .fill(c.bg_base)
         .border(1.0, hairline)
         .child(items);
-    let menu = k.elevate(menu, &k.elevation.overlay).anchored_fit(
-        format!("block-drag-{idx}"),
-        Side::Bottom,
-        Align::Start,
-        4.0,
-    );
+    let menu = k
+        .elevate(menu, &k.elevation.overlay)
+        .anchored_fit(format!("block-drag-{idx}"), Side::Bottom, Align::Start, 4.0)
+        .modal(true, |s: &mut State| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.block_menu = None;
+            }
+        });
     overlays.push(menu);
 }
 

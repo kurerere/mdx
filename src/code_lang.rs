@@ -768,11 +768,12 @@ pub(crate) fn code_lang_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
             }
         })
         .on_input_key(move |s: &mut State, ev, tx| {
-            let count = s
+            let choices = s
                 .active_document()
                 .and_then(|d| d.code_lang_picker.as_ref())
-                .map(|p| filter_code_languages(&p.query.text).len())
-                .unwrap_or(0);
+                .map(|p| filter_code_languages(&p.query.text))
+                .unwrap_or_default();
+            let count = choices.len();
             match ev.key {
                 Key::Down => {
                     if count > 0
@@ -780,6 +781,8 @@ pub(crate) fn code_lang_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
                         && let Some(picker) = &mut doc.code_lang_picker
                     {
                         picker.selected = (picker.selected + 1) % count;
+                        let key = option_key(&choices[picker.selected]);
+                        tx.scroll_into_view_in("code-lang-list", key);
                     }
                     true
                 }
@@ -793,6 +796,8 @@ pub(crate) fn code_lang_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
                         } else {
                             picker.selected - 1
                         };
+                        let key = option_key(&choices[picker.selected]);
+                        tx.scroll_into_view_in("code-lang-list", key);
                     }
                     true
                 }

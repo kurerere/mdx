@@ -207,31 +207,36 @@ pub(crate) fn estimate_block_content_height(block: &EditorBlock, expanded_code: 
 }
 
 fn estimate_rich_content_height(kind: RichBlockKind, text: &str, prose_w: f32) -> f32 {
-    let (font_size, lh) = match kind {
-        RichBlockKind::Heading(lvl) => match lvl.clamp(1, 6) {
+    let (font_size, lh): (f32, f32) = if let Some(lvl) = kind.heading_level() {
+        match lvl {
             1 => (26.0, 36.0),
             2 => (20.0, 30.0),
             3 => (16.5, 25.0),
             4 => (15.0, 22.5),
             _ => (14.0, 21.0),
-        },
-        RichBlockKind::Quote => (14.5, 23.0),
-        _ => (15.0, 25.0),
+        }
+    } else if kind.is_quote() {
+        (14.5, 23.0)
+    } else {
+        (15.0, 25.0)
     };
-    let indent = match kind {
-        RichBlockKind::Quote => 17.0,
-        RichBlockKind::Bullet(lvl)
-        | RichBlockKind::Numbered(lvl)
-        | RichBlockKind::Task { level: lvl, .. } => ((lvl as f32) * 20.0 + 24.0).min(240.0),
-        RichBlockKind::Heading(_) | RichBlockKind::Paragraph => 0.0,
-    };
-    let avail_w = (prose_w - indent).max(120.0);
-    let lines = estimate_wrapped_lines(text, font_size, avail_w);
-    let extra = if matches!(kind, RichBlockKind::Quote) {
-        2.0
+    let indent = if let Some(lvl) = kind.list_level() {
+        let marker_w = if kind.is_numbered() {
+            (font_size * 1.45).max(22.0) + 4.0
+        } else if matches!(kind, RichBlockKind::Bullet { .. }) {
+            (font_size * 1.1).max(16.0) + 4.0
+        } else {
+            24.0
+        };
+        ((lvl as f32) * 20.0 + marker_w).min(240.0)
+    } else if kind.is_quote() {
+        17.0
     } else {
         0.0
     };
+    let avail_w = (prose_w - indent).max(120.0);
+    let lines = estimate_wrapped_lines(text, font_size, avail_w);
+    let extra = if kind.is_quote() { 2.0 } else { 0.0 };
     lines as f32 * lh + extra
 }
 
@@ -321,10 +326,10 @@ impl BlockSlot {
     }
 
     fn is_heading(&self) -> bool {
-        matches!(
-            self.kind_tag(),
-            BlockKindTag::Rich(RichBlockKind::Heading(_))
-        )
+        match self.kind_tag() {
+            BlockKindTag::Rich(kind) => !kind.is_quote() && kind.heading_level().is_some(),
+            _ => false,
+        }
     }
 
     fn heading_info<'a>(&'a self, raw_source: &'a str) -> Option<(u64, usize, &'a str)> {
@@ -334,17 +339,20 @@ impl BlockSlot {
                 id,
                 summary:
                     RawBlockSummary::Rich {
-                        kind: RichBlockKind::Heading(lvl),
+                        kind,
                         heading_text: Some(text),
                     },
                 ..
-            }) if !text.trim().is_empty() => Some((*id, *lvl as usize, text.as_str())),
+            }) if !kind.is_quote() && !text.trim().is_empty() => kind
+                .heading_level()
+                .map(|lvl| (*id, lvl as usize, text.as_str())),
             Self::Edited(block) => match block.as_ref() {
-                EditorBlock::Rich {
-                    id,
-                    kind: RichBlockKind::Heading(lvl),
-                    edit,
-                } if !edit.text.trim().is_empty() => Some((*id, *lvl as usize, edit.text.as_str())),
+                EditorBlock::Rich { id, kind, edit }
+                    if !kind.is_quote() && !edit.text.trim().is_empty() =>
+                {
+                    kind.heading_level()
+                        .map(|lvl| (*id, lvl as usize, edit.text.as_str()))
+                }
                 _ => None,
             },
             _ => None,
@@ -353,7 +361,7 @@ impl BlockSlot {
 
     fn numbered_level(&self) -> Option<u8> {
         match self.kind_tag() {
-            BlockKindTag::Rich(RichBlockKind::Numbered(lvl)) => Some(lvl),
+            BlockKindTag::Rich(kind) => kind.numbered_level(),
             _ => None,
         }
     }
@@ -468,7 +476,7 @@ impl BlockStore {
             let block_end = trim_trailing_line_breaks(src, block_start, end_hint);
             let block_range = block_start..block_end;
 
-            let (source_range, heading_text) = if matches!(kind, RichBlockKind::Heading(_)) {
+            let (source_range, heading_text) = if kind.heading_level().is_some() {
                 let hr = h_range.unwrap_or_else(|| block_range.clone());
                 let h_end = trim_trailing_line_breaks(src, hr.start, hr.end);
                 let h_text = std::mem::take(heading_buf);
@@ -566,9 +574,33 @@ impl BlockStore {
                             heading_img_stack.clear();
                             inline_span = None;
                             heading_range = Some(range.clone());
-                            container_block_start = Some(line_start_at(src, range.start));
-                            in_text_container =
-                                Some(RichBlockKind::Heading((level as u8).clamp(1, 6)));
+                            let h = (level as u8).clamp(1, 6);
+                            let (kind, bs) = if let Some(&(ordered, lvl)) = list_stack.last() {
+                                let kind = if ordered {
+                                    RichBlockKind::Numbered {
+                                        level: lvl,
+                                        heading: Some(h),
+                                    }
+                                } else {
+                                    RichBlockKind::Bullet {
+                                        level: lvl,
+                                        heading: Some(h),
+                                    }
+                                };
+                                let bs = item_line_start
+                                    .take()
+                                    .unwrap_or_else(|| line_start_at(src, range.start));
+                                (kind, bs)
+                            } else if quote_depth > 0 {
+                                (
+                                    RichBlockKind::Quote { heading: Some(h) },
+                                    line_start_at(src, range.start),
+                                )
+                            } else {
+                                (RichBlockKind::Heading(h), line_start_at(src, range.start))
+                            };
+                            container_block_start = Some(bs);
+                            in_text_container = Some(kind);
                         }
                         Tag::Paragraph => {
                             heading_buf.clear();
@@ -581,12 +613,18 @@ impl BlockStore {
                                         checked,
                                     }
                                 } else if ordered {
-                                    RichBlockKind::Numbered(lvl)
+                                    RichBlockKind::Numbered {
+                                        level: lvl,
+                                        heading: None,
+                                    }
                                 } else {
-                                    RichBlockKind::Bullet(lvl)
+                                    RichBlockKind::Bullet {
+                                        level: lvl,
+                                        heading: None,
+                                    }
                                 }
                             } else if quote_depth > 0 {
-                                RichBlockKind::Quote
+                                RichBlockKind::Quote { heading: None }
                             } else {
                                 RichBlockKind::Paragraph
                             };
@@ -681,9 +719,15 @@ impl BlockStore {
                                         checked,
                                     }
                                 } else if ordered {
-                                    RichBlockKind::Numbered(lvl)
+                                    RichBlockKind::Numbered {
+                                        level: lvl,
+                                        heading: None,
+                                    }
                                 } else {
-                                    RichBlockKind::Bullet(lvl)
+                                    RichBlockKind::Bullet {
+                                        level: lvl,
+                                        heading: None,
+                                    }
                                 };
                                 container_block_start = Some(
                                     item_line_start
@@ -766,9 +810,15 @@ impl BlockStore {
                                         checked,
                                     }
                                 } else if ordered {
-                                    RichBlockKind::Numbered(lvl)
+                                    RichBlockKind::Numbered {
+                                        level: lvl,
+                                        heading: None,
+                                    }
                                 } else {
-                                    RichBlockKind::Bullet(lvl)
+                                    RichBlockKind::Bullet {
+                                        level: lvl,
+                                        heading: None,
+                                    }
                                 };
                                 let bs = item_line_start
                                     .take()
@@ -817,9 +867,15 @@ impl BlockStore {
                                 checked,
                             }
                         } else if ordered {
-                            RichBlockKind::Numbered(lvl)
+                            RichBlockKind::Numbered {
+                                level: lvl,
+                                heading: None,
+                            }
                         } else {
-                            RichBlockKind::Bullet(lvl)
+                            RichBlockKind::Bullet {
+                                level: lvl,
+                                heading: None,
+                            }
                         };
                         container_block_start = Some(
                             item_line_start
@@ -843,9 +899,15 @@ impl BlockStore {
                                 checked,
                             }
                         } else if ordered {
-                            RichBlockKind::Numbered(lvl)
+                            RichBlockKind::Numbered {
+                                level: lvl,
+                                heading: None,
+                            }
                         } else {
-                            RichBlockKind::Bullet(lvl)
+                            RichBlockKind::Bullet {
+                                level: lvl,
+                                heading: None,
+                            }
                         };
                         container_block_start = Some(
                             item_line_start
@@ -1330,24 +1392,38 @@ impl BlockStore {
                     }
                     match &meta.summary {
                         RawBlockSummary::Rich {
-                            kind: RichBlockKind::Bullet(lvl),
+                            kind: RichBlockKind::Bullet { level, .. },
                             ..
                         } => {
-                            ordered_counters[(*lvl as usize).min(3)] = 0;
+                            let s = (*level as usize).min(3);
+                            for counter in ordered_counters.iter_mut().skip(s) {
+                                *counter = 0;
+                            }
                             let slice = self.raw_source.get(meta.block_range.clone()).unwrap_or("");
                             tail_tracker.write_str(slice)?;
                         }
                         RawBlockSummary::Rich {
-                            kind: RichBlockKind::Numbered(lvl),
+                            kind: RichBlockKind::Task { level, .. },
                             ..
                         } => {
-                            let s = (*lvl as usize).min(3);
+                            let s = (*level as usize).min(3);
+                            for counter in ordered_counters.iter_mut().skip(s) {
+                                *counter = 0;
+                            }
+                            let slice = self.raw_source.get(meta.block_range.clone()).unwrap_or("");
+                            tail_tracker.write_str(slice)?;
+                        }
+                        RawBlockSummary::Rich {
+                            kind: RichBlockKind::Numbered { level, .. },
+                            ..
+                        } => {
+                            let s = (*level as usize).min(3);
                             for counter in ordered_counters.iter_mut().skip(s + 1) {
                                 *counter = 0;
                             }
                             ordered_counters[s] += 1;
                             let n = ordered_counters[s];
-                            let indent = "  ".repeat((*lvl).min(MAX_LIST_LEVEL) as usize);
+                            let indent = "  ".repeat((*level).min(MAX_LIST_LEVEL) as usize);
                             let body = self.raw_source.get(meta.source_range.clone()).unwrap_or("");
                             write!(tail_tracker, "{indent}{n}. {body}")?;
                         }
@@ -1487,7 +1563,7 @@ fn materialize_raw_block(meta: &RawBlockMeta, raw_source: &str, ref_defs: &str) 
             let raw_slice = raw_source.get(meta.source_range.clone()).unwrap_or("");
             let edit = if raw_slice.is_empty() {
                 new_rich_edit("", Vec::new())
-            } else if *kind == RichBlockKind::Quote {
+            } else if *kind == (RichBlockKind::Quote { heading: None }) {
                 let cleaned = strip_quote_continuation_markers(raw_slice);
                 parse_inline_markdown_with_refs(&cleaned, ref_defs)
             } else {
@@ -1706,5 +1782,32 @@ mod tests {
         assert!(streamed_str.contains("Paragraph block #0 with steady content."));
         assert!(streamed_str.contains("Paragraph block #519 with steady content."));
         assert!(store.is_raw_at(519));
+    }
+
+    #[test]
+    fn heading_list_items_preserve_container_in_raw_and_edited_round_trips() {
+        let md = "1. ## First\n2. ## Second\n- ### Bullet\n\n> ## Quoted\n";
+        let mut next_id = 1u64;
+        let mut store = BlockStore::from_markdown(md.to_owned(), &mut next_id);
+        assert_eq!(store.len(), 4);
+        assert_eq!(
+            store.heading_info_at(0).map(|(_, l, t)| (l, t)),
+            Some((2, "First"))
+        );
+        assert_eq!(
+            store.heading_info_at(1).map(|(_, l, t)| (l, t)),
+            Some((2, "Second"))
+        );
+        assert_eq!(
+            store.heading_info_at(2).map(|(_, l, t)| (l, t)),
+            Some((3, "Bullet"))
+        );
+        assert!(store.heading_info_at(3).is_none());
+
+        // Materialize and mark touched without modifying text: Raw and Edited output must agree.
+        assert!(store.materialize_mut(0).is_some());
+        assert!(store.materialize_mut(3).is_some());
+        store.mark_touched();
+        assert_eq!(store.to_markdown(), md);
     }
 }

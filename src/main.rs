@@ -66,6 +66,13 @@ const COLLAPSE_LINE_COUNT: usize = 12;
 const COLLAPSED_PREVIEW_LINES: usize = 14;
 const MAX_RECENT_FILES: usize = 5;
 const TITLEBAR_HEIGHT: f32 = 38.0;
+pub(crate) const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
+pub(crate) const DEFAULT_WINDOW_HEIGHT: f32 = 800.0;
+pub(crate) const DEFAULT_WINDOW_SIZE: (f32, f32) = (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
+const MIN_WINDOW_SIZE: (f32, f32) = (640.0, 480.0);
+const PROSE_MAX_WIDTH: f32 = 760.0;
+const GUTTER_WIDTH: f32 = 68.0;
+const COLUMN_MAX_WIDTH: f32 = PROSE_MAX_WIDTH + GUTTER_WIDTH;
 const OUTLINE_PANEL_WIDTH: f32 = 236.0;
 const OUTLINE_MIN_WIDTH: f32 = 160.0;
 const OUTLINE_MAX_WIDTH: f32 = 480.0;
@@ -164,8 +171,8 @@ pub(crate) struct OpenDocument {
     origin: DocumentOrigin,
     mode: DocumentMode,
     outline_open: bool,
-    expanded_code: Vec<usize>,
-    pub(crate) copied_block: Option<usize>,
+    expanded_code: Vec<u64>,
+    pub(crate) copied_block: Option<u64>,
     pub(crate) blocks: BlockStore,
     next_block_id: u64,
     pub(crate) focused_block: Option<u64>,
@@ -597,13 +604,19 @@ impl OpenDocument {
                     SlashCommand::Heading2 => RichBlockKind::Heading(2),
                     SlashCommand::Heading3 => RichBlockKind::Heading(3),
                     SlashCommand::Paragraph => RichBlockKind::Paragraph,
-                    SlashCommand::BulletList => RichBlockKind::Bullet(0),
-                    SlashCommand::OrderedList => RichBlockKind::Numbered(0),
+                    SlashCommand::BulletList => RichBlockKind::Bullet {
+                        level: 0,
+                        heading: None,
+                    },
+                    SlashCommand::OrderedList => RichBlockKind::Numbered {
+                        level: 0,
+                        heading: None,
+                    },
                     SlashCommand::TaskList => RichBlockKind::Task {
                         level: 0,
                         checked: false,
                     },
-                    SlashCommand::Quote => RichBlockKind::Quote,
+                    SlashCommand::Quote => RichBlockKind::Quote { heading: None },
                     SlashCommand::CodeBlock
                     | SlashCommand::Mermaid
                     | SlashCommand::Table
@@ -739,6 +752,10 @@ impl OpenDocument {
         }
         if self.active_code_block == Some(removed_id) {
             self.active_code_block = None;
+        }
+        self.expanded_code.retain(|id| *id != removed_id);
+        if self.copied_block == Some(removed_id) {
+            self.copied_block = None;
         }
         self.block_rects.clear();
         self.block_doc_y.clear();
@@ -1073,7 +1090,9 @@ impl State {
             })
         {
             self.commit_active_document_block();
-            if let TabContent::Document(existing) = &mut self.tabs[idx].content {
+            if let TabContent::Document(existing) = &mut self.tabs[idx].content
+                && !existing.is_dirty()
+            {
                 **existing = doc;
             }
             self.active = idx;
@@ -1361,7 +1380,11 @@ fn toggle_document_mode(s: &mut State) {
 }
 
 fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if ev.mods.cmd && !ev.mods.alt && !ev.mods.shift && ev.key == Key::Text(",".into()) {
+    if s.updater.dialog.is_some() {
+        return false;
+    }
+    let cmd_ch = format::command_char(&ev.key);
+    if ev.mods.cmd && !ev.mods.alt && !ev.mods.shift && cmd_ch == Some(',') {
         s.tab_context_menu = None;
         if s.settings.is_some() {
             s.settings = None;
@@ -1389,17 +1412,28 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             doc.block_menu = None;
             return true;
         }
+        if doc.format_block_picker {
+            doc.format_block_picker = false;
+            return true;
+        }
+        if let Some(lp) = doc.link_popover.take() {
+            tx.focus(format::target_widget_key(lp.block_id, lp.table_cell), false);
+            return true;
+        }
+    }
+    if ev.key == Key::Escape
+        && s.error.is_some()
+        && s.active_document()
+            .is_none_or(|d| d.focused_block.is_none() && d.active_code_block.is_none())
+    {
+        s.error = None;
+        return true;
     }
     if ev.key == Key::Tab && ev.mods.ctrl && !ev.mods.alt {
         s.cycle_tab(if ev.mods.shift { -1 } else { 1 });
         return true;
     }
-    if ev.mods.cmd
-        && !ev.mods.alt
-        && ev.mods.shift
-        && let Key::Text(ref ch) = ev.key
-        && ch.eq_ignore_ascii_case("s")
-    {
+    if ev.mods.cmd && !ev.mods.alt && ev.mods.shift && cmd_ch == Some('s') {
         if s.active_document().is_some() {
             request_save_as(s, tx);
             return true;
@@ -1409,41 +1443,40 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !ev.mods.cmd || ev.mods.alt || ev.mods.shift {
         return false;
     }
-    let Key::Text(ref ch) = ev.key else {
+    let Some(ch) = cmd_ch else {
         return false;
     };
-    if ch.eq_ignore_ascii_case("t") {
+    if ch == 't' {
         s.new_empty_tab();
         true
-    } else if ch.eq_ignore_ascii_case("o") {
+    } else if ch == 'o' {
         request_open_file(s, tx);
         true
-    } else if ch.eq_ignore_ascii_case("n") {
+    } else if ch == 'n' {
         open_blank_document(s);
         true
-    } else if ch.eq_ignore_ascii_case("w") {
+    } else if ch == 'w' {
         s.close_active_tab()
-    } else if ch.eq_ignore_ascii_case("s") {
+    } else if ch == 's' {
         if s.active_document().is_some() {
             save_active_document(s, tx);
             true
         } else {
             false
         }
-    } else if ch == "/" {
+    } else if ch == '/' {
         if s.active_document().is_some() {
             toggle_document_mode(s);
             true
         } else {
             false
         }
-    } else if let Some(n) = ch
-        .chars()
-        .next()
-        .filter(|_| ch.len() == 1)
-        .and_then(|c| c.to_digit(10))
+    } else if let Some(n) = ch.to_digit(10)
         && (1..=9).contains(&n)
     {
+        s.tab_context_menu = None;
+        s.outline_drag = None;
+        s.outline_minimap_open = false;
         if n == 9 {
             if s.tabs.len() > 1 {
                 s.commit_active_document_block();
@@ -1730,6 +1763,7 @@ fn outline_toggle(document: &OpenDocument, lang: Language, k: &Kit) -> El {
 
 fn outline_panel(
     headings: &[Heading],
+    active_key: Option<&str>,
     tab_id: u64,
     structure_rev: u64,
     width: f32,
@@ -1740,18 +1774,35 @@ fn outline_panel(
     let c = &k.c;
     let dark = k.dark;
     let panel_kit = k.clone();
+    let active_owned = active_key.map(str::to_owned);
     let list = memo(
         format!("outline-list-{tab_id}"),
-        (structure_rev, lang, dark),
+        (structure_rev, active_owned.clone(), lang, dark),
         || {
             let c = &panel_kit.c;
             let mut list = col().w_full().gap(2.0).padding(8.0).pb(48.0);
+            if headings.is_empty() {
+                list = list.child(
+                    row().w_full().h(32.0).px(10.0).center_y().child(
+                        text(t.no_headings)
+                            .font(panel_kit.ty.small)
+                            .color(c.text_faint),
+                    ),
+                );
+                return list;
+            }
             for h in headings {
+                let is_active = active_owned.as_deref() == Some(h.key.as_str());
                 let key_for_state = h.key.clone();
                 let key = h.key.clone();
                 let row_key = format!("outline-row-{}", h.key);
                 let label = jump_to_heading(lang, &h.text);
                 let indent = 10.0 + (h.level.saturating_sub(1) as f32) * 14.0;
+                let active_fill = if is_active {
+                    panel_kit.alpha(c.text_base, if dark { 0.10 } else { 0.06 })
+                } else {
+                    Color::TRANSPARENT
+                };
                 list = list.child(
                     row()
                         .key(row_key)
@@ -1765,6 +1816,7 @@ fn outline_panel(
                         .pr(8.0)
                         .center_y()
                         .radius(5.0)
+                        .fill(active_fill)
                         .hover(c.hover)
                         .press(c.pressed)
                         .on_press_tx(move |s: &mut State, tx| {
@@ -1775,12 +1827,12 @@ fn outline_panel(
                         })
                         .child(
                             text(h.text.clone())
-                                .font(if h.level == 1 {
+                                .font(if h.level == 1 || is_active {
                                     panel_kit.ty.ui_medium
                                 } else {
                                     panel_kit.ty.ui_compact
                                 })
-                                .color(if h.level == 1 {
+                                .color(if h.level == 1 || is_active {
                                     c.text_base
                                 } else {
                                     c.text_muted
@@ -2158,7 +2210,7 @@ fn wrap_code_frame(card: El, language: Option<&str>, meta: CodeFrameMeta, k: &Ki
         .on_press_tx(move |s: &mut State, tx| {
             tx.copy(&source);
             if let Some(document) = s.active_document_mut() {
-                document.copied_block = Some(index);
+                document.copied_block = Some(block_id);
             }
         })
         .build(k)
@@ -2195,10 +2247,12 @@ fn wrap_code_frame(card: El, language: Option<&str>, meta: CodeFrameMeta, k: &Ki
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut State| {
                     if let Some(document) = s.active_document_mut() {
-                        if let Some(at) = document.expanded_code.iter().position(|i| *i == index) {
+                        if let Some(at) =
+                            document.expanded_code.iter().position(|id| *id == block_id)
+                        {
                             document.expanded_code.remove(at);
                         } else {
-                            document.expanded_code.push(index);
+                            document.expanded_code.push(block_id);
                         }
                     }
                 })
@@ -2447,7 +2501,7 @@ fn render_code_editor_card(
         .on_press_tx(move |s: &mut State, tx| {
             tx.copy(&copy_source);
             if let Some(document) = s.active_document_mut() {
-                document.copied_block = Some(code_index);
+                document.copied_block = Some(block_id);
             }
         })
         .build(k)
@@ -2552,32 +2606,33 @@ fn render_code_editor_card(
 }
 
 fn rich_text_style(kind: RichBlockKind, k: &Kit) -> TextStyle {
-    match kind {
-        RichBlockKind::Heading(lvl) => {
-            let (size, weight, lh) = match lvl.clamp(1, 6) {
-                1 => (26.0, 700.0, 36.0),
-                2 => (20.0, 600.0, 30.0),
-                3 => (16.5, 600.0, 25.0),
-                4 => (15.0, 600.0, 22.5),
-                _ => (14.0, 600.0, 21.0),
-            };
-            TextStyle {
-                size,
-                weight,
-                line_height: lh,
-                ..k.ty.body
-            }
-        }
-        RichBlockKind::Quote => TextStyle {
+    if let Some(lvl) = kind.heading_level() {
+        let (size, weight, lh) = match lvl {
+            1 => (26.0, 700.0, 36.0),
+            2 => (20.0, 600.0, 30.0),
+            3 => (16.5, 600.0, 25.0),
+            4 => (15.0, 600.0, 22.5),
+            _ => (14.0, 600.0, 21.0),
+        };
+        return TextStyle {
+            size,
+            weight,
+            line_height: lh,
+            ..k.ty.body
+        };
+    }
+    if kind.is_quote() {
+        TextStyle {
             size: 14.5,
             line_height: 23.0,
             ..k.ty.body
-        },
-        _ => TextStyle {
+        }
+    } else {
+        TextStyle {
             size: 15.0,
             line_height: 25.0,
             ..k.ty.body
-        },
+        }
     }
 }
 
@@ -2596,7 +2651,7 @@ fn rich_block_widget(
     let c = &k.c;
     let font_style = rich_text_style(kind, k);
     let text_color = match kind {
-        RichBlockKind::Quote => c.text_muted,
+        RichBlockKind::Quote { .. } => c.text_muted,
         RichBlockKind::Task { checked: true, .. } => c.text_muted,
         _ => c.text_base,
     };
@@ -2677,10 +2732,26 @@ fn rich_block_widget(
                     }
                 }
             })
-            .on_input_selection(|_: &mut State, _| {})
+            .on_input_selection(move |s: &mut State, _| {
+                if let Some(doc) = s.active_document_mut()
+                    && doc.format_block_picker
+                    && let Some(idx) = doc.blocks.position_by_id(block_id)
+                {
+                    let has_sel = doc
+                        .blocks
+                        .with_block(idx, doc.focused_block, |b| {
+                            b.rich_edit().is_some_and(|e| e.anchor != e.focus)
+                        })
+                        .unwrap_or(false);
+                    if !has_sel {
+                        doc.format_block_picker = false;
+                    }
+                }
+            })
             .on_input_change(move |s: &mut State, _| {
                 if let Some(doc) = s.active_document_mut() {
                     doc.slash_dismissed_block = None;
+                    doc.format_block_picker = false;
                     let mut refresh_meta = false;
                     if let Some((_, kind, edit)) = find_rich_block_mut(&mut doc.blocks, block_id) {
                         let prev_kind = *kind;
@@ -2688,10 +2759,8 @@ fn rich_block_widget(
                             apply_inline_input_rule(edit);
                         }
                         if *kind != prev_kind
-                            || matches!(
-                                *kind,
-                                RichBlockKind::Heading(_) | RichBlockKind::Numbered(_)
-                            )
+                            || kind.heading_level().is_some()
+                            || kind.is_numbered()
                         {
                             refresh_meta = true;
                         }
@@ -2739,10 +2808,8 @@ fn rich_block_widget(
                             let prev_kind = *kind;
                             apply_block_input_rule(kind, edit);
                             refresh_meta = *kind != prev_kind
-                                || matches!(
-                                    *kind,
-                                    RichBlockKind::Heading(_) | RichBlockKind::Numbered(_)
-                                );
+                                || kind.heading_level().is_some()
+                                || kind.is_numbered();
                         }
                         doc.bump_block_rev(block_id);
                         if refresh_meta {
@@ -2774,10 +2841,18 @@ fn rich_block_widget(
                     })
                     .flatten();
                 if let Some(q) = slash_q.as_deref() {
+                    if ev.key == Key::Escape {
+                        doc.slash_dismissed_block = Some(block_id);
+                        return true;
+                    }
                     let cmds = filter_commands(q);
                     if !cmds.is_empty() {
                         if ev.key == Key::Down {
                             doc.slash_selected = (doc.slash_selected + 1) % cmds.len();
+                            tx.scroll_into_view_in(
+                                "slash-menu-scroll",
+                                format!("slash-item-{}", cmds[doc.slash_selected].id()),
+                            );
                             return true;
                         }
                         if ev.key == Key::Up {
@@ -2786,15 +2861,15 @@ fn rich_block_widget(
                             } else {
                                 doc.slash_selected - 1
                             };
+                            tx.scroll_into_view_in(
+                                "slash-menu-scroll",
+                                format!("slash-item-{}", cmds[doc.slash_selected].id()),
+                            );
                             return true;
                         }
                         if ev.key == Key::Tab {
                             let cmd = cmds[doc.slash_selected.min(cmds.len() - 1)];
                             doc.apply_slash_command(block_id, cmd, lang, tx);
-                            return true;
-                        }
-                        if ev.key == Key::Escape {
-                            doc.slash_dismissed_block = Some(block_id);
                             return true;
                         }
                     }
@@ -2829,6 +2904,7 @@ fn rich_block_widget(
                     };
                     *kind = kind.with_list_level(next_lvl);
                     doc.bump_block_rev(block_id);
+                    doc.refresh_block_metadata();
                     doc.mark_blocks_modified();
                     return true;
                 }
@@ -2845,15 +2921,9 @@ fn rich_block_widget(
                             doc.blocks.materialize_mut(idx)
                             && *kind != RichBlockKind::Paragraph
                         {
-                            *kind = match *kind {
-                                RichBlockKind::Bullet(l)
-                                | RichBlockKind::Numbered(l)
-                                | RichBlockKind::Task { level: l, .. }
-                                    if l > 0 =>
-                                {
-                                    kind.with_list_level(l - 1)
-                                }
-                                _ => RichBlockKind::Paragraph,
+                            *kind = match kind.list_level() {
+                                Some(l) if l > 0 => kind.with_list_level(l - 1),
+                                _ => kind.strip_container(),
                             };
                             doc.bump_block_rev(block_id);
                             doc.refresh_block_metadata();
@@ -2952,14 +3022,18 @@ fn rich_block_widget(
                     }
                 }
 
-                let trimmed = doc
+                let (is_paragraph, trimmed) = doc
                     .blocks
-                    .with_block(idx, doc.focused_block, |b| {
-                        b.rich_edit().map_or("", |e| e.text.trim()).to_owned()
+                    .with_block(idx, doc.focused_block, |b| match b {
+                        EditorBlock::Rich { kind, edit, .. } => (
+                            *kind == RichBlockKind::Paragraph,
+                            edit.text.trim().to_owned(),
+                        ),
+                        _ => (false, String::new()),
                     })
-                    .unwrap_or_default();
+                    .unwrap_or((false, String::new()));
 
-                if trimmed == "---" || trimmed == "***" {
+                if is_paragraph && (trimmed == "---" || trimmed == "***") {
                     let rule_id = doc.alloc_block_id();
                     doc.blocks
                         .replace_block(idx, EditorBlock::Rule { id: rule_id });
@@ -2967,7 +3041,7 @@ fn rich_block_widget(
                     return;
                 }
 
-                if let Some(info) = trimmed.strip_prefix("```") {
+                if is_paragraph && let Some(info) = trimmed.strip_prefix("```") {
                     let lang_tok = info.trim();
                     if !lang_tok.contains(char::is_whitespace) && !lang_tok.contains('`') {
                         let code_id = doc.alloc_block_id();
@@ -3000,18 +3074,19 @@ fn rich_block_widget(
                 let split_res = if let Some(EditorBlock::Rich { kind, edit, .. }) =
                     doc.blocks.materialize_mut(idx)
                 {
-                    if edit.text.trim().is_empty()
-                        && (kind.is_list() || *kind == RichBlockKind::Quote)
-                    {
+                    if edit.text.trim().is_empty() && (kind.is_list() || kind.is_quote()) {
                         *kind = RichBlockKind::Paragraph;
                         None
                     } else {
+                        if edit.anchor != edit.focus {
+                            edit.insert("");
+                        }
                         let split_at = edit.focus.min(edit.text.len());
                         let (left_edit, mut right_edit) = split_rich_edit(edit, split_at);
                         *edit = left_edit;
                         let cur_kind = *kind;
                         let next_kind = match cur_kind {
-                            RichBlockKind::Heading(_) | RichBlockKind::Quote => {
+                            RichBlockKind::Heading(_) | RichBlockKind::Quote { .. } => {
                                 RichBlockKind::Paragraph
                             }
                             RichBlockKind::Task { level, .. } => RichBlockKind::Task {
@@ -3054,7 +3129,7 @@ fn rich_block_widget(
     };
 
     match kind {
-        RichBlockKind::Quote => col()
+        RichBlockKind::Quote { .. } => col()
             .w_full()
             .border_sides(
                 [3.0, 0.0, 0.0, 0.0],
@@ -3063,41 +3138,53 @@ fn rich_block_widget(
             .pl(14.0)
             .py(1.0)
             .child(field),
-        RichBlockKind::Bullet(lvl) => {
-            let marker = match lvl {
+        RichBlockKind::Bullet { level, heading } => {
+            let marker = match level {
                 0 => "•",
                 1 => "◦",
                 _ => "▪",
             };
+            let marker_style = if heading.is_some() {
+                font_style
+            } else {
+                k.ty.body
+            };
+            let marker_w = (marker_style.size * 1.1).max(16.0);
             row()
                 .w_full()
-                .pl((lvl as f32) * 20.0)
+                .pl((level as f32) * 20.0)
                 .gap(4.0)
                 .child(
                     row()
-                        .w(16.0)
-                        .h(25.0)
+                        .w(marker_w)
+                        .h(marker_style.line_height)
                         .center()
-                        .child(text(marker).font(k.ty.body).color(c.text_muted)),
+                        .child(text(marker).font(marker_style).color(c.text_muted)),
                 )
                 .child(col().grow(1.0).min_w(0.0).child(field))
         }
-        RichBlockKind::Numbered(lvl) => {
+        RichBlockKind::Numbered { level, heading } => {
             let n = ordered_num.unwrap_or(1);
+            let marker_style = if heading.is_some() {
+                font_style
+            } else {
+                TextStyle {
+                    size: 14.5,
+                    line_height: 25.0,
+                    ..k.ty.body
+                }
+            };
+            let marker_w = (marker_style.size * 1.45).max(22.0);
             row()
                 .w_full()
-                .pl((lvl as f32) * 20.0)
+                .pl((level as f32) * 20.0)
                 .gap(4.0)
                 .child(
-                    row().min_w(22.0).h(25.0).center_y().child(
-                        text(format!("{n}."))
-                            .font(TextStyle {
-                                size: 14.5,
-                                line_height: 25.0,
-                                ..k.ty.body
-                            })
-                            .color(c.text_muted),
-                    ),
+                    row()
+                        .min_w(marker_w)
+                        .h(marker_style.line_height)
+                        .center_y()
+                        .child(text(format!("{n}.")).font(marker_style).color(c.text_muted)),
                 )
                 .child(col().grow(1.0).min_w(0.0).child(field))
         }
@@ -3156,20 +3243,49 @@ fn rich_block_widget(
     }
 }
 
-fn compute_target_slot(blocks: &BlockStore, block_rects: &HashMap<u64, [f32; 4]>, y: f32) -> usize {
+fn compute_target_slot(
+    blocks: &BlockStore,
+    block_rects: &HashMap<u64, [f32; 4]>,
+    block_doc_y: &HashMap<u64, f32>,
+    cached_row_heights: &[f32],
+    canvas_y: f32,
+    y: f32,
+) -> usize {
     let mut slot = 0usize;
+    let mut fallback_doc_y = 48.0f32;
     for i in 0..blocks.len() {
-        if let Some(id) = blocks.id_at(i)
-            && let Some(rect) = block_rects.get(&id)
-        {
-            if y > rect[1] + rect[3] * 0.5 {
+        let est_h = cached_row_heights.get(i).copied().unwrap_or(48.0);
+        if let Some(id) = blocks.id_at(i) {
+            let block_y = block_doc_y
+                .get(&id)
+                .copied()
+                .map(|dy| canvas_y + dy)
+                .or_else(|| block_rects.get(&id).map(|r| r[1]))
+                .unwrap_or(canvas_y + fallback_doc_y);
+            let block_h = block_rects.get(&id).map(|r| r[3]).unwrap_or(est_h);
+            if y > block_y + block_h * 0.5 {
                 slot = i + 1;
             } else {
                 break;
             }
         }
+        fallback_doc_y += est_h;
     }
     slot
+}
+
+fn block_handle_top_offset(block: &EditorBlock) -> f32 {
+    match block {
+        EditorBlock::Rich { kind, .. } => match kind.heading_level() {
+            Some(1) => 7.0,
+            Some(2) => 4.0,
+            _ => 1.5,
+        },
+        EditorBlock::Code { .. } => 5.0,
+        EditorBlock::Table { .. } => 7.0,
+        EditorBlock::Rule { .. } => 0.0,
+        EditorBlock::Html { .. } => 2.0,
+    }
 }
 
 struct GutterBlockSpec {
@@ -3177,6 +3293,7 @@ struct GutterBlockSpec {
     block_idx: usize,
     badge: &'static str,
     top_gap: f32,
+    handle_top_offset: f32,
     always_show_handles: bool,
     menu_open: bool,
     dragging_this: bool,
@@ -3190,6 +3307,7 @@ fn render_block_with_gutter(spec: GutterBlockSpec, content: El, lang: Language, 
         block_idx,
         badge,
         top_gap,
+        handle_top_offset,
         always_show_handles,
         menu_open,
         dragging_this,
@@ -3243,6 +3361,26 @@ fn render_block_with_gutter(spec: GutterBlockSpec, content: El, lang: Language, 
         .hover(c.hover)
         .press(c.pressed)
         .cursor(Cursor::Grab)
+        .on_key(move |s: &mut State, ev, _| {
+            let activate = ev.key == Key::Enter || matches!(&ev.key, Key::Text(t) if t == " ");
+            if !activate {
+                return false;
+            }
+            if let Some(doc) = s.active_document_mut()
+                && let Some(pos) = doc.blocks.position_by_id(block_id)
+            {
+                doc.block_menu = if doc.block_menu == Some(pos) {
+                    None
+                } else {
+                    doc.code_lang_picker = None;
+                    doc.link_popover = None;
+                    doc.format_block_picker = false;
+                    Some(pos)
+                };
+                return true;
+            }
+            false
+        })
         .on_drag(move |s: &mut State, d, tx| {
             let Some(doc) = s.active_document_mut() else {
                 return;
@@ -3255,7 +3393,7 @@ fn render_block_with_gutter(spec: GutterBlockSpec, content: El, lang: Language, 
                     let win_y = doc
                         .block_rects
                         .get(&block_id)
-                        .map_or(d.start_y, |r| r[1] + d.start_y);
+                        .map_or(d.start_y, |r| r[1] + handle_top_offset + d.start_y);
                     doc.block_drag = Some(BlockDragState {
                         from: pos,
                         origin_y: win_y,
@@ -3265,22 +3403,39 @@ fn render_block_with_gutter(spec: GutterBlockSpec, content: El, lang: Language, 
                     tx.live_only();
                 }
                 Phase::Move => {
-                    let rects = doc.block_rects.clone();
+                    let Some(drag) = doc.block_drag.as_ref() else {
+                        return;
+                    };
+                    let moved = drag.moved || d.dy.abs() > 4.0;
+                    let pointer_y = drag.origin_y + d.dy;
+                    let target_slot = if moved {
+                        compute_target_slot(
+                            &doc.blocks,
+                            &doc.block_rects,
+                            &doc.block_doc_y,
+                            &doc.cached_row_heights,
+                            doc.canvas_y,
+                            pointer_y,
+                        )
+                    } else {
+                        drag.target_slot
+                    };
                     if let Some(drag) = &mut doc.block_drag {
-                        if d.dy.abs() > 4.0 {
-                            drag.moved = true;
-                            doc.block_menu = None;
-                        }
-                        if drag.moved {
-                            let pointer_y = drag.origin_y + d.dy;
-                            drag.target_slot = compute_target_slot(&doc.blocks, &rects, pointer_y);
-                        }
+                        drag.moved = moved;
+                        drag.target_slot = target_slot;
+                    }
+                    if moved {
+                        doc.block_menu = None;
                     }
                 }
                 Phase::Up => {
                     let Some(drag) = doc.block_drag.take() else {
                         return;
                     };
+                    if d.cancelled() {
+                        tx.instant();
+                        return;
+                    }
                     if drag.moved {
                         doc.move_block_slot(drag.from, drag.target_slot);
                         tx.instant();
@@ -3288,6 +3443,9 @@ fn render_block_with_gutter(spec: GutterBlockSpec, content: El, lang: Language, 
                         doc.block_menu = if doc.block_menu == Some(pos) {
                             None
                         } else {
+                            doc.code_lang_picker = None;
+                            doc.link_popover = None;
+                            doc.format_block_picker = false;
                             Some(pos)
                         };
                     }
@@ -3304,9 +3462,9 @@ fn render_block_with_gutter(spec: GutterBlockSpec, content: El, lang: Language, 
 
     let mut gutter = row()
         .key("gutter")
-        .w(62.0)
+        .w(GUTTER_WIDTH)
         .pr(6.0)
-        .pt(2.0)
+        .pt(handle_top_offset)
         .gap(2.0)
         .center_y()
         .child(add_btn)
@@ -3319,7 +3477,7 @@ fn render_block_with_gutter(spec: GutterBlockSpec, content: El, lang: Language, 
         .key("center")
         .grow(1.0)
         .min_w(0.0)
-        .max_w(760.0)
+        .max_w(PROSE_MAX_WIDTH)
         .on_layout_tx(move |s: &mut State, rect, tx| {
             let changed = s.active_document_mut().is_some_and(|doc| {
                 doc.block_rects.insert(block_id, rect);
@@ -3334,8 +3492,9 @@ fn render_block_with_gutter(spec: GutterBlockSpec, content: El, lang: Language, 
 
     let mut line_row = row()
         .w_full()
-        .max_w(822.0)
+        .max_w(COLUMN_MAX_WIDTH)
         .self_center()
+        .items_start()
         .child(gutter)
         .child(center);
     if dragging_moved {
@@ -3352,13 +3511,13 @@ fn drop_indicator_row(k: &Kit) -> El {
     row()
         .key("block-drop-indicator")
         .w_full()
-        .max_w(822.0)
+        .max_w(COLUMN_MAX_WIDTH)
         .self_center()
-        .child(el().w(62.0).h(2.0))
+        .child(el().w(GUTTER_WIDTH).h(2.0))
         .child(
             el().grow(1.0)
                 .min_w(0.0)
-                .max_w(760.0)
+                .max_w(PROSE_MAX_WIDTH)
                 .h(2.0)
                 .radius(1.0)
                 .fill(k.c.border_focus),
@@ -3404,10 +3563,12 @@ fn markdown_document(
                     .key("empty-doc-block")
                     .role("button")
                     .label(t.type_content)
+                    .focusable(true)
                     .w_full()
-                    .max_w(760.0)
+                    .max_w(COLUMN_MAX_WIDTH)
                     .self_center()
-                    .min_h(44.0)
+                    .pl(GUTTER_WIDTH)
+                    .min_h(220.0)
                     .py(8.0)
                     .cursor(Cursor::Text)
                     .on_press_tx(|s: &mut State, tx| {
@@ -3440,8 +3601,8 @@ fn markdown_document(
             if i == doc.blocks.len() {
                 return Some(96.0);
             }
-            if let Some(c_idx) = doc.cached_code_indices.get(i).copied().flatten()
-                && doc.expanded_code.contains(&c_idx)
+            if let Some(block_id) = doc.blocks.id_at(i)
+                && doc.expanded_code.contains(&block_id)
             {
                 return Some(doc.blocks.estimate_slot_height(i, true));
             }
@@ -3509,8 +3670,8 @@ fn markdown_document(
                 let code_idx = doc.cached_code_indices.get(idx).copied().flatten();
                 let focused_here = doc.focused_block == Some(block_id);
                 let active_code_here = doc.active_code_block == Some(block_id);
-                let expanded_here = code_idx.is_some_and(|c| doc.expanded_code.contains(&c));
-                let copied_here = code_idx.is_some_and(|c| doc.copied_block == Some(c));
+                let expanded_here = doc.expanded_code.contains(&block_id);
+                let copied_here = doc.copied_block == Some(block_id);
                 let lang_picker_here = doc
                     .code_lang_picker
                     .as_ref()
@@ -3674,6 +3835,7 @@ fn markdown_document(
                                     block_idx: idx,
                                     badge: block.badge(),
                                     top_gap,
+                                    handle_top_offset: block_handle_top_offset(block),
                                     always_show_handles: focused_here,
                                     menu_open: menu_open_here,
                                     dragging_this,
@@ -3699,9 +3861,9 @@ fn preview_content(
     pane_w: f32,
     drawer_spring: Spring,
 ) -> El {
-    let extra_right = (pane_w - 870.0).clamp(0.0, 62.0);
-    let prose_w = (pane_w - 48.0 - extra_right - 62.0)
-        .clamp(200.0, 760.0)
+    let extra_right = (pane_w - (PROSE_MAX_WIDTH + 48.0 + GUTTER_WIDTH)).clamp(0.0, GUTTER_WIDTH);
+    let prose_w = (pane_w - 48.0 - extra_right - GUTTER_WIDTH)
+        .clamp(200.0, PROSE_MAX_WIDTH)
         .floor();
     col()
         .key("content-pane")
@@ -3742,7 +3904,7 @@ fn preview_content(
                             col()
                                 .key("markdown-column")
                                 .w_full()
-                                .max_w(822.0)
+                                .max_w(COLUMN_MAX_WIDTH)
                                 .self_center()
                                 .motion(drawer_spring)
                                 .child(markdown_document(document, tab_id, lang, k, prose_w)),
@@ -3809,7 +3971,10 @@ fn document_area(
     k: &Kit,
     cx: &Cx<State>,
 ) -> El {
-    let [body_w, body_h] = cx.layout_size("document-body").unwrap_or([1120.0, 682.0]);
+    let [body_w, body_h] = cx.layout_size("document-body").unwrap_or([
+        DEFAULT_WINDOW_WIDTH,
+        DEFAULT_WINDOW_HEIGHT - TITLEBAR_HEIGHT - 1.0,
+    ]);
     let outline_w = clamp_outline_width(s.outline_width, body_w);
     let dragging_outline = s.outline_drag.is_some();
     let drawer_spring = if dragging_outline || cx.is_reduced_motion() {
@@ -3852,6 +4017,7 @@ fn document_area(
                 .transition(drawer_transition)
                 .child(outline_panel(
                     &document.cached_headings,
+                    document.active_heading_key(),
                     tab_id,
                     document.structure_rev,
                     outline_w,
@@ -3883,7 +4049,10 @@ fn document_area(
             lang,
             k,
         ));
-    } else if document.mode == DocumentMode::Preview && !document.cached_headings.is_empty() {
+    } else if document.mode == DocumentMode::Preview
+        && !document.cached_headings.is_empty()
+        && pane_w >= 960.0
+    {
         body = body.child(outline_minimap(
             &document.cached_headings,
             document.active_heading_key(),
@@ -4214,19 +4383,34 @@ fn empty_state(s: &State, k: &Kit) -> El {
         .child(foreground)
 }
 
-fn error_bar(message: &str, k: &Kit) -> El {
+fn error_bar(message: &str, lang: Language, k: &Kit) -> El {
+    let t = strings(lang);
     row()
         .key("error-bar")
         .w_full()
         .h(32.0)
-        .px(14.0)
+        .pl(14.0)
+        .pr(6.0)
+        .gap(8.0)
         .center_y()
+        .justify_between()
         .fill(k.c.danger.bg)
         .child(
             text(message.to_owned())
                 .font(k.ty.small)
                 .color(k.c.danger.fg)
-                .truncate(),
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(
+            IconButton::new(k.glyph.close)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .label(t.update_cancel)
+                .on_press(|s: &mut State| s.error = None)
+                .build(k)
+                .key("error-bar-close"),
         )
 }
 
@@ -4259,7 +4443,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(tab_bar(s, insets, &k, cx))
         .child(horizontal_rule(&k));
     if let Some(error) = &s.error {
-        root = root.child(error_bar(error, &k)).child(horizontal_rule(&k));
+        root = root
+            .child(error_bar(error, s.appearance.language, &k))
+            .child(horizontal_rule(&k));
     }
     let content = if let Some(document) = s.active_document() {
         document_area(
@@ -4341,7 +4527,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     block_menu_overlay(s, &k, &mut overlays);
     code_lang_picker_overlay(s, &k, &mut overlays);
     tab_context_menu_overlay(s, &k, &mut overlays);
-    settings_dialog(s, &k, cx.system_dark(), &mut overlays);
+    let viewport = cx
+        .layout_size("app")
+        .unwrap_or([DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT]);
+    settings_dialog(s, &k, cx.system_dark(), viewport, &mut overlays);
     updater::update_dialog(s, &k, &mut overlays);
     rune_kit::root(base, overlays)
 }
@@ -4635,9 +4824,11 @@ fn main() {
             }),
         ],
         families: (settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT),
+        min_size: Some(MIN_WINDOW_SIZE),
         poll: Some(poll_app),
-        ..AppSpec::new("mdx", (1120.0, 720.0), State::default, view)
+        ..AppSpec::new("mdx", DEFAULT_WINDOW_SIZE, State::default, view)
     })
+    .centered()
     .titlebar(Titlebar::new(TITLEBAR_HEIGHT))
     .on_key_capture(handle_key);
 
@@ -4716,7 +4907,7 @@ mod tests {
             TEST_SAMPLE.to_owned(),
             PathBuf::from("README.md"),
         ));
-        let mut rt = Runtime::new(state, view, (1120.0, 720.0), env);
+        let mut rt = Runtime::new(state, view, DEFAULT_WINDOW_SIZE, env);
         rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
         rt.frame(0.0);
         rt
@@ -4728,7 +4919,7 @@ mod tests {
             system_dark: false,
             scale: 2.0,
         };
-        let mut rt = Runtime::new(State::default(), view, (1120.0, 720.0), env);
+        let mut rt = Runtime::new(State::default(), view, DEFAULT_WINDOW_SIZE, env);
         rt.frame(0.0);
 
         assert!(rt.state.active_document().is_none());
@@ -4934,8 +5125,13 @@ mod tests {
             .find(|e| e.key.as_deref() == Some("code-frame-0"))
             .unwrap()
             .rect[3];
+        let first_code_id = open_document(&rt.state).blocks.first_code_id().unwrap();
         click(&mut rt, "expand-code-0");
-        assert!(open_document(&rt.state).expanded_code.contains(&0));
+        assert!(
+            open_document(&rt.state)
+                .expanded_code
+                .contains(&first_code_id)
+        );
         for _ in 0..30 {
             rt.frame(1.0 / 60.0);
         }
@@ -5521,7 +5717,7 @@ mod tests {
             system_dark: true,
             scale: 2.0,
         };
-        let mut rt = Runtime::new(State::default(), view, (1120.0, 720.0), env);
+        let mut rt = Runtime::new(State::default(), view, DEFAULT_WINDOW_SIZE, env);
         rt.frame(0.0);
 
         click(&mut rt, "settings-button");
@@ -5857,7 +6053,7 @@ mod tests {
             .expect("content-pane mounted")
             .rect;
         assert_eq!(pane_closed[0], 0.0);
-        assert_eq!(pane_closed[2], 1120.0);
+        assert_eq!(pane_closed[2], DEFAULT_WINDOW_WIDTH);
 
         let toggle_closed = rt
             .elements()
@@ -5916,9 +6112,9 @@ mod tests {
             .expect("new-tab-button mounted")
             .rect;
         assert!(new_tab[1] >= 0.0 && new_tab[1] + new_tab[3] <= TITLEBAR_HEIGHT);
-        assert!(new_tab[0] + new_tab[2] <= 1120.0 - caption_width);
+        assert!(new_tab[0] + new_tab[2] <= DEFAULT_WINDOW_WIDTH - caption_width);
 
-        let drag_x = (new_tab[0] + new_tab[2] + (1120.0 - caption_width)) * 0.5;
+        let drag_x = (new_tab[0] + new_tab[2] + (DEFAULT_WINDOW_WIDTH - caption_width)) * 0.5;
         let drag_y = TITLEBAR_HEIGHT * 0.5;
         rt.pointer_down(drag_x, drag_y);
         rt.pointer_up(drag_x, drag_y);
@@ -5944,7 +6140,8 @@ mod tests {
             .find(|e| e.key.as_deref() == Some("new-tab-button"))
             .expect("missing new-tab-button in empty state")
             .rect;
-        let empty_drag_x = (empty_new_tab[0] + empty_new_tab[2] + (1120.0 - caption_width)) * 0.5;
+        let empty_drag_x =
+            (empty_new_tab[0] + empty_new_tab[2] + (DEFAULT_WINDOW_WIDTH - caption_width)) * 0.5;
         rt.pointer_down(empty_drag_x, TITLEBAR_HEIGHT * 0.5);
         rt.pointer_up(empty_drag_x, TITLEBAR_HEIGHT * 0.5);
         rt.frame(1.0 / 60.0);
@@ -5967,7 +6164,10 @@ mod tests {
                 .as_deref()
                 .is_some_and(|h| h.contains("源码"))
         );
-        assert_eq!(preview_toggle.rect, [1074.0, 49.0, 32.0, 32.0]);
+        assert_eq!(
+            preview_toggle.rect,
+            [DEFAULT_WINDOW_WIDTH - 46.0, 49.0, 32.0, 32.0]
+        );
 
         click(&mut rt, "mode-toggle");
         assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
@@ -5985,7 +6185,10 @@ mod tests {
                 .as_deref()
                 .is_some_and(|h| h.contains("预览"))
         );
-        assert_eq!(source_toggle.rect, [1074.0, 49.0, 32.0, 32.0]);
+        assert_eq!(
+            source_toggle.rect,
+            [DEFAULT_WINDOW_WIDTH - 46.0, 49.0, 32.0, 32.0]
+        );
 
         let cmd_mods = Mods {
             cmd: true,
@@ -6013,7 +6216,7 @@ mod tests {
                 .find(|e| e.key.as_deref() == Some("settings-button"))
                 .expect("settings-button mounted")
                 .rect;
-            assert_eq!(gear, [10.0, 678.0, 32.0, 32.0]);
+            assert_eq!(gear, [10.0, DEFAULT_WINDOW_HEIGHT - 42.0, 32.0, 32.0]);
         };
 
         assert_bottom_left(&rt);
@@ -8259,5 +8462,249 @@ mod tests {
         click(&mut rt, "update-restart-later");
         assert!(rt.find("update-dialog").is_none());
         assert!(rt.find("update-glyph-ready").is_some());
+    }
+
+    #[test]
+    fn typing_hash_then_numbered_list_creates_heading_list_and_continues_on_enter() {
+        let path = temp_markdown("heading-list-flow", "# Doc\n");
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        click(&mut rt, "block-add-0");
+        for ch in ["#", "#", " ", "1", ".", " ", "First"] {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: Mods::default(),
+            });
+        }
+        rt.frame(0.0);
+        assert_eq!(
+            open_document(&rt.state).markdown_text(),
+            "# Doc\n\n1. ## First\n"
+        );
+
+        // Tab indents while preserving heading level and refreshing numbering.
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(
+            open_document(&rt.state)
+                .blocks
+                .with_block(1, None, |b| matches!(
+                    b,
+                    EditorBlock::Rich {
+                        kind: RichBlockKind::Numbered {
+                            level: 1,
+                            heading: Some(2)
+                        },
+                        ..
+                    }
+                ))
+                .unwrap_or(false)
+        );
+
+        // Shift+Tab back to level 0, then Enter continues with another H2 numbered item.
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.key(KeyEvent {
+            key: Key::Text("Second".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            open_document(&rt.state).markdown_text(),
+            "# Doc\n\n1. ## First\n2. ## Second\n"
+        );
+
+        // Backspace at offset 0 strips list container first (leaving Heading(2)), then reverts to Paragraph.
+        rt.key(KeyEvent {
+            key: Key::Home,
+            mods: Mods::default(),
+        });
+        rt.key(KeyEvent {
+            key: Key::Backspace,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(
+            open_document(&rt.state)
+                .blocks
+                .with_block(2, None, |b| matches!(
+                    b,
+                    EditorBlock::Rich {
+                        kind: RichBlockKind::Heading(2),
+                        ..
+                    }
+                ))
+                .unwrap_or(false)
+        );
+        rt.key(KeyEvent {
+            key: Key::Backspace,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(
+            open_document(&rt.state)
+                .blocks
+                .with_block(2, None, |b| matches!(
+                    b,
+                    EditorBlock::Rich {
+                        kind: RichBlockKind::Paragraph,
+                        ..
+                    }
+                ))
+                .unwrap_or(false)
+        );
+    }
+
+    #[test]
+    fn block_menu_uses_compact_widths_and_escape_works_on_empty_slash_and_dirty_reopen_keeps_edits()
+    {
+        let path = temp_markdown(
+            "compact-menu-and-guard",
+            "# Top\n\nBody.\n\n```rust\nlet x = 1;\n```\n",
+        );
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+
+        // Rich block menu: 156px compact width with 2x4 conversion grid.
+        click(&mut rt, "block-drag-1");
+        let rich_menu = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("block-menu"))
+            .expect("rich block-menu mounted");
+        assert!(
+            (rich_menu.rect[2] - 156.0).abs() < 1.0,
+            "expected ~156px rich block menu, got {}",
+            rich_menu.rect[2]
+        );
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("block-menu").is_none());
+
+        // Code block menu: 140px compact width without conversion grid.
+        click(&mut rt, "block-drag-2");
+        let code_menu = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("block-menu"))
+            .expect("code block-menu mounted");
+        assert!(
+            (code_menu.rect[2] - 140.0).abs() < 1.0,
+            "expected ~140px code block menu, got {}",
+            code_menu.rect[2]
+        );
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+
+        // Slash query with zero matching commands still dismisses cleanly on Escape without blurring.
+        click(&mut rt, "block-add-0");
+        rt.key(KeyEvent {
+            key: Key::Text("/dev/container".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("slash-menu").is_some());
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("slash-menu").is_none());
+        assert!(open_document(&rt.state).focused_block.is_some());
+
+        // Re-opening an already open dirty file switches to it instead of overwriting unsaved edits.
+        let edited_md = open_document(&rt.state).markdown_text();
+        assert!(edited_md.contains("/dev/container"));
+        rt.update(|s, _| s.new_empty_tab());
+        rt.frame(0.0);
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("/dev/container")
+        );
+        std::fs::remove_file(&path).unwrap();
+
+        // Global shortcuts accept Key::Command (the variant Rune emits on native desktops).
+        let cmd_mods = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        rt.update(|s, tx| {
+            assert!(handle_key(
+                s,
+                &KeyEvent {
+                    key: Key::Command('/'),
+                    mods: cmd_mods
+                },
+                tx
+            ));
+        });
+        rt.frame(0.0);
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+
+        rt.update(|s, tx| {
+            assert!(handle_key(
+                s,
+                &KeyEvent {
+                    key: Key::Command(','),
+                    mods: cmd_mods
+                },
+                tx
+            ));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("settings-panel").is_some());
+    }
+
+    #[test]
+    fn cancelled_block_drag_does_not_reorder_blocks() {
+        let path = temp_markdown("cancel-drag", "# First\n\nSecond.\n\nThird.\n");
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        let (x, y) = rt.find("block-drag-0").expect("block-drag-0 mounted");
+        let b2_y = rt.find("preview-block-2").expect("preview-block-2").1;
+        rt.pointer_down(x, y);
+        rt.pointer_move(x, b2_y + 12.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("block-drop-indicator").is_some());
+
+        // Pressing Escape mid-drag cancels the pointer gesture; blocks must remain unchanged.
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("block-drop-indicator").is_none());
+        assert_eq!(
+            open_document(&rt.state).markdown_text(),
+            "# First\n\nSecond.\n\nThird.\n"
+        );
     }
 }

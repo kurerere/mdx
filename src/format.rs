@@ -99,7 +99,7 @@ pub(crate) fn apply_rich_format(edit: &mut TextEdit, fmt: InlineFormat) -> bool 
     }
 }
 
-fn command_char(key: &Key) -> Option<char> {
+pub(crate) fn command_char(key: &Key) -> Option<char> {
     match key {
         Key::Command(c) => Some(c.to_ascii_lowercase()),
         Key::Text(s) if s.chars().count() == 1 => s.chars().next().map(|c| c.to_ascii_lowercase()),
@@ -419,7 +419,7 @@ pub(crate) fn rich_target_edit_mut(
     }
 }
 
-fn target_widget_key(block_id: u64, table_cell: Option<(usize, usize)>) -> String {
+pub(crate) fn target_widget_key(block_id: u64, table_cell: Option<(usize, usize)>) -> String {
     match table_cell {
         Some((r, c)) => cell_key(block_id, r, c),
         None => format!("rich-block-{block_id}"),
@@ -446,8 +446,22 @@ const BLOCK_TYPE_CHOICES: &[(&str, &str, RichBlockKind)] = &[
     ("h1", "H1", RichBlockKind::Heading(1)),
     ("h2", "H2", RichBlockKind::Heading(2)),
     ("h3", "H3", RichBlockKind::Heading(3)),
-    ("bullet", "•", RichBlockKind::Bullet(0)),
-    ("numbered", "1.", RichBlockKind::Numbered(0)),
+    (
+        "bullet",
+        "•",
+        RichBlockKind::Bullet {
+            level: 0,
+            heading: None,
+        },
+    ),
+    (
+        "numbered",
+        "1.",
+        RichBlockKind::Numbered {
+            level: 0,
+            heading: None,
+        },
+    ),
     (
         "task",
         "☑",
@@ -456,7 +470,7 @@ const BLOCK_TYPE_CHOICES: &[(&str, &str, RichBlockKind)] = &[
             checked: false,
         },
     ),
-    ("quote", "❝", RichBlockKind::Quote),
+    ("quote", "❝", RichBlockKind::Quote { heading: None }),
 ];
 
 pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlays: &mut Vec<El>) {
@@ -701,7 +715,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             .border(1.0, hairline);
         for &(id_suffix, badge, target_kind) in BLOCK_TYPE_CHOICES {
             let label = block_type_choice_label(id_suffix, lang);
-            let is_cur = rich_kind == Some(target_kind);
+            let is_cur = rich_kind.is_some_and(|k| k.same_family(target_kind));
             picker = picker.child(
                 row()
                     .key(format!("format-block-{id_suffix}"))
@@ -726,7 +740,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                             if let Some(EditorBlock::Rich { kind, edit, .. }) =
                                 doc.blocks.materialize_by_id_mut(block_id)
                             {
-                                *kind = target_kind;
+                                *kind = kind.convert_preserving(target_kind);
                                 edit.focused = true;
                             }
                             doc.format_block_picker = false;
@@ -859,14 +873,29 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
         && caret[2] >= 0.0
         && caret[3] > 0.0
     {
-        let win_w = cx.layout_size("app").map_or(1120.0, |[w, _]| w);
-        let est_w = if rich_kind.is_some() { 230.0 } else { 180.0 };
-        let left = (caret[0] - est_w * 0.4).clamp(16.0, (win_w - est_w - 20.0).max(16.0));
-        let top = if caret[1] >= 88.0 {
-            caret[1] - 42.0
+        let [win_w, win_h] = cx
+            .layout_size("app")
+            .unwrap_or([crate::DEFAULT_WINDOW_WIDTH, crate::DEFAULT_WINDOW_HEIGHT]);
+        let bar_w: f32 = if rich_kind.is_some() { 230.0 } else { 180.0 };
+        let est_w = if doc.link_popover.is_some() {
+            bar_w.max(336.0)
         } else {
-            caret[1] + caret[3] + 6.0
+            bar_w
         };
+        let est_h = if doc.format_block_picker && rich_kind.is_some() {
+            290.0
+        } else if doc.link_popover.is_some() {
+            82.0
+        } else {
+            38.0
+        };
+        let left = (caret[0] - bar_w * 0.4).clamp(16.0, (win_w - est_w - 20.0).max(16.0));
+        let above_y = caret[1] - 42.0;
+        let below_y = caret[1] + caret[3] + 6.0;
+        let prefer_above = caret[1] >= 88.0 && !(doc.format_block_picker && caret[1] < 320.0);
+        let raw_top = if prefer_above { above_y } else { below_y };
+        let max_top = (win_h - est_h - 12.0).max(46.0);
+        let top = raw_top.clamp(46.0, max_top);
         overlays.push(stack.pin(Some(left), Some(top), None, None));
     } else {
         let anchored = stack.anchored_fit(anchor_key, Side::Top, Align::Start, 6.0);
