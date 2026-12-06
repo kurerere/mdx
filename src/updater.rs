@@ -896,6 +896,13 @@ fn apply_update_and_relaunch(
 ) -> Result<(), String> {
     swap_binary_files(target_exe, staged_binary)?;
     let _ = fs::remove_dir_all(staging_dir);
+    #[cfg(target_os = "macos")]
+    if let Some(bundle_dir) = crate::default_editor::macos_app_bundle_dir(target_exe) {
+        let _ = std::process::Command::new("codesign")
+            .args(["--force", "--deep", "--sign", "-"])
+            .arg(&bundle_dir)
+            .status();
+    }
     spawn_updated_executable(target_exe)
 }
 
@@ -1640,6 +1647,42 @@ mod tests {
         // Reject path traversal
         assert!(!is_safe_single_binary(Path::new("../mdx.exe"), "mdx.exe"));
         assert!(is_safe_single_binary(Path::new("bin/mdx.exe"), "mdx.exe"));
+
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn extract_binary_from_macos_app_bundle_tar_gz() {
+        let temp = std::env::temp_dir().join(format!("mdx-macos-tar-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir_all(&temp).unwrap();
+
+        let tar_path = temp.join("mdx-v0.2.0-macos-aarch64.tar.gz");
+        {
+            let file = File::create(&tar_path).unwrap();
+            let gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut tar = tar::Builder::new(gz);
+            let plist = b"<plist/>";
+            let mut plist_hdr = tar::Header::new_gnu();
+            plist_hdr.set_size(plist.len() as u64);
+            plist_hdr.set_mode(0o644);
+            plist_hdr.set_cksum();
+            tar.append_data(&mut plist_hdr, "mdx.app/Contents/Info.plist", &plist[..])
+                .unwrap();
+
+            let payload = b"macho-binary-payload";
+            let mut bin_hdr = tar::Header::new_gnu();
+            bin_hdr.set_size(payload.len() as u64);
+            bin_hdr.set_mode(0o755);
+            bin_hdr.set_cksum();
+            tar.append_data(&mut bin_hdr, "mdx.app/Contents/MacOS/mdx", &payload[..])
+                .unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+
+        let extracted = temp.join("staged-mdx");
+        extract_binary_from_archive(&tar_path, &extracted, false).unwrap();
+        assert_eq!(fs::read(&extracted).unwrap(), b"macho-binary-payload");
 
         let _ = fs::remove_dir_all(&temp);
     }

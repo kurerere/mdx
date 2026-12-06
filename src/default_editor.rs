@@ -90,6 +90,24 @@ pub(crate) fn paths_refer_to_same_exe(a: &Path, b: &Path) -> bool {
     normalize_exe_for_compare(a) == normalize_exe_for_compare(b)
 }
 
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn macos_app_bundle_dir(exe: &Path) -> Option<PathBuf> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name().and_then(|s| s.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|s| s.to_str()) != Some("Contents") {
+        return None;
+    }
+    let app_dir = contents_dir.parent()?;
+    let is_app = app_dir
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+    is_app.then(|| app_dir.to_path_buf())
+}
+
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub(crate) fn windows_command_value(exe: &Path) -> String {
     format!("\"{}\" \"%1\"", strip_verbatim_prefix(exe).display())
@@ -502,6 +520,222 @@ mod linux_impl {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod macos_impl {
+    use std::ffi::c_void;
+    use std::os::raw::c_char;
+
+    use super::{DefaultEditorStatus, SetDefaultOutcome, macos_app_bundle_dir};
+
+    type CFTypeRef = *const c_void;
+    type CFBundleRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFIndex = isize;
+    type Boolean = u8;
+    type OSStatus = i32;
+    type LSRolesMask = u32;
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_LS_ROLES_ALL: LSRolesMask = 0xFFFF_FFFF;
+
+    #[allow(unsafe_code)]
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFBundleGetMainBundle() -> CFBundleRef;
+        fn CFBundleGetIdentifier(bundle: CFBundleRef) -> CFStringRef;
+        fn CFStringCreateWithBytes(
+            alloc: CFTypeRef,
+            bytes: *const u8,
+            num_bytes: CFIndex,
+            encoding: u32,
+            is_external_representation: Boolean,
+        ) -> CFStringRef;
+        fn CFStringGetLength(the_string: CFStringRef) -> CFIndex;
+        fn CFStringGetMaximumSizeForEncoding(length: CFIndex, encoding: u32) -> CFIndex;
+        fn CFStringGetCString(
+            the_string: CFStringRef,
+            buffer: *mut c_char,
+            buffer_size: CFIndex,
+            encoding: u32,
+        ) -> Boolean;
+        fn CFRelease(cf: CFTypeRef);
+    }
+
+    #[allow(unsafe_code)]
+    #[link(name = "CoreServices", kind = "framework")]
+    unsafe extern "C" {
+        fn LSCopyDefaultRoleHandlerForContentType(
+            in_content_type: CFStringRef,
+            in_role: LSRolesMask,
+        ) -> CFStringRef;
+        fn LSSetDefaultRoleHandlerForContentType(
+            in_content_type: CFStringRef,
+            in_role: LSRolesMask,
+            in_handler_bundle_id: CFStringRef,
+        ) -> OSStatus;
+        fn UTTypeCreatePreferredIdentifierForTag(
+            in_tag_class: CFStringRef,
+            in_tag: CFStringRef,
+            in_conforming_to_uti: CFStringRef,
+        ) -> CFStringRef;
+    }
+
+    struct CfRef(CFTypeRef);
+
+    impl Drop for CfRef {
+        #[allow(unsafe_code)]
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `CfRef` exclusively wraps owned non-null `Create`/`Copy` CF objects.
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn create_cf_string(s: &str) -> Option<CfRef> {
+        let len = CFIndex::try_from(s.len()).ok()?;
+        // SAFETY: `s.as_ptr()` is valid for `len` UTF-8 bytes during the synchronous call.
+        let ptr = unsafe {
+            CFStringCreateWithBytes(
+                std::ptr::null(),
+                s.as_ptr(),
+                len,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            )
+        };
+        (!ptr.is_null()).then_some(CfRef(ptr))
+    }
+
+    #[allow(unsafe_code)]
+    fn cfstring_to_string(s: CFStringRef) -> Option<String> {
+        if s.is_null() {
+            return None;
+        }
+        // SAFETY: `s` is a valid non-null `CFStringRef`.
+        let len = unsafe { CFStringGetLength(s) };
+        // SAFETY: `s` length is valid for UTF-8 size estimation.
+        let max_size = unsafe { CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) };
+        if max_size < 0 {
+            return None;
+        }
+        let buf_len = usize::try_from(max_size).ok()?.checked_add(1)?;
+        let mut buf = vec![0u8; buf_len];
+        let buf_cap = CFIndex::try_from(buf.len()).ok()?;
+        // SAFETY: `buf` is writable for `buf_cap` bytes; returns non-zero when NUL-terminated.
+        let ok = unsafe {
+            CFStringGetCString(
+                s,
+                buf.as_mut_ptr().cast::<c_char>(),
+                buf_cap,
+                K_CF_STRING_ENCODING_UTF8,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        Some(String::from_utf8_lossy(&buf[..nul]).into_owned())
+    }
+
+    #[allow(unsafe_code)]
+    fn current_bundle_id() -> Option<String> {
+        let exe = std::env::current_exe().ok()?;
+        macos_app_bundle_dir(&exe)?;
+        // SAFETY: `CFBundleGetMainBundle` returns the borrowed main bundle (never CFRelease'd).
+        let bundle = unsafe { CFBundleGetMainBundle() };
+        if bundle.is_null() {
+            return None;
+        }
+        // SAFETY: `bundle` is non-null; `CFBundleGetIdentifier` returns a borrowed CFStringRef.
+        let ident = unsafe { CFBundleGetIdentifier(bundle) };
+        cfstring_to_string(ident).filter(|id| !id.trim().is_empty())
+    }
+
+    #[allow(unsafe_code)]
+    fn preferred_uti_for_ext(ext: &str) -> Option<String> {
+        let tag_class = create_cf_string("public.filename-extension")?;
+        let tag = create_cf_string(ext)?;
+        // SAFETY: Arguments are valid CFStringRefs (or null for optional conforming UTI).
+        let raw =
+            unsafe { UTTypeCreatePreferredIdentifierForTag(tag_class.0, tag.0, std::ptr::null()) };
+        if raw.is_null() {
+            return None;
+        }
+        let owned = CfRef(raw);
+        let uti = cfstring_to_string(owned.0)?;
+        if uti.starts_with("dyn.") || uti.trim().is_empty() {
+            None
+        } else {
+            Some(uti)
+        }
+    }
+
+    #[allow(unsafe_code)]
+    pub fn status() -> DefaultEditorStatus {
+        let Some(bundle_id) = current_bundle_id() else {
+            return DefaultEditorStatus::Unsupported;
+        };
+        let target_uti =
+            preferred_uti_for_ext("md").unwrap_or_else(|| "net.daringfireball.markdown".to_owned());
+        let Some(uti_cf) = create_cf_string(&target_uti) else {
+            return DefaultEditorStatus::NotDefault;
+        };
+        // SAFETY: `uti_cf.0` is a valid CFStringRef and returned string is owned (`Copy` rule).
+        let handler_raw =
+            unsafe { LSCopyDefaultRoleHandlerForContentType(uti_cf.0, K_LS_ROLES_ALL) };
+        if handler_raw.is_null() {
+            return DefaultEditorStatus::NotDefault;
+        }
+        let handler = CfRef(handler_raw);
+        let Some(current_handler) = cfstring_to_string(handler.0) else {
+            return DefaultEditorStatus::NotDefault;
+        };
+        if current_handler.eq_ignore_ascii_case(&bundle_id) {
+            DefaultEditorStatus::Default
+        } else {
+            DefaultEditorStatus::NotDefault
+        }
+    }
+
+    #[allow(unsafe_code)]
+    pub fn set_as_default() -> Result<SetDefaultOutcome, String> {
+        let Some(bundle_id) = current_bundle_id() else {
+            return Ok(SetDefaultOutcome::Unsupported);
+        };
+        let bundle_cf =
+            create_cf_string(&bundle_id).ok_or_else(|| "invalid bundle identifier".to_owned())?;
+        let mut targets = Vec::new();
+        if let Some(uti) = preferred_uti_for_ext("md") {
+            targets.push(uti);
+        }
+        if !targets
+            .iter()
+            .any(|u| u.eq_ignore_ascii_case("net.daringfireball.markdown"))
+        {
+            targets.push("net.daringfireball.markdown".to_owned());
+        }
+        if let Some(uti) = preferred_uti_for_ext("markdown")
+            && !targets.iter().any(|u| u.eq_ignore_ascii_case(&uti))
+        {
+            targets.push(uti);
+        }
+
+        for uti in targets {
+            let uti_cf = create_cf_string(&uti).ok_or_else(|| format!("invalid UTI `{uti}`"))?;
+            // SAFETY: Both `uti_cf.0` and `bundle_cf.0` are valid CFStringRefs.
+            let rc = unsafe {
+                LSSetDefaultRoleHandlerForContentType(uti_cf.0, K_LS_ROLES_ALL, bundle_cf.0)
+            };
+            if rc != 0 {
+                return Err(format!("LaunchServices error {rc}"));
+            }
+        }
+        Ok(SetDefaultOutcome::SetImmediately)
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn platform_status() -> DefaultEditorStatus {
     windows_impl::status()
@@ -522,12 +756,22 @@ fn platform_set_as_default() -> Result<SetDefaultOutcome, String> {
     linux_impl::set_as_default()
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+#[cfg(target_os = "macos")]
+fn platform_status() -> DefaultEditorStatus {
+    macos_impl::status()
+}
+
+#[cfg(target_os = "macos")]
+fn platform_set_as_default() -> Result<SetDefaultOutcome, String> {
+    macos_impl::set_as_default()
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 fn platform_status() -> DefaultEditorStatus {
     DefaultEditorStatus::Unsupported
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 fn platform_set_as_default() -> Result<SetDefaultOutcome, String> {
     Ok(SetDefaultOutcome::Unsupported)
 }
@@ -600,5 +844,18 @@ mod tests {
             unquoted,
             Path::new("/usr/bin/mdx")
         ));
+    }
+
+    #[test]
+    fn macos_app_bundle_dir_recognizes_bundle_and_rejects_bare_binary() {
+        assert_eq!(
+            macos_app_bundle_dir(Path::new("/Applications/mdx.app/Contents/MacOS/mdx")),
+            Some(PathBuf::from("/Applications/mdx.app"))
+        );
+        assert_eq!(macos_app_bundle_dir(Path::new("/tmp/mdx")), None);
+        assert_eq!(
+            macos_app_bundle_dir(Path::new("/tmp/Contents/MacOS/mdx")),
+            None
+        );
     }
 }

@@ -23,6 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
     steps:
       - uses: actions/checkout@v5
       - id: meta
@@ -40,6 +41,7 @@ jobs:
             exit 1
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$PKG_VER" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build ${{ matrix.id }}
@@ -51,23 +53,19 @@ jobs:
           - id: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
-            ext: .exe
-            archive: zip
+            package: windows
           - id: macos-aarch64
             os: macos-latest
             target: aarch64-apple-darwin
-            ext: ""
-            archive: tar.gz
+            package: macos
           - id: macos-x86_64
             os: macos-latest
             target: x86_64-apple-darwin
-            ext: ""
-            archive: tar.gz
+            package: macos
           - id: linux-x86_64
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            ext: ""
-            archive: tar.gz
+            package: linux
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -93,7 +91,7 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Package release archive (Windows zip)
-        if: matrix.archive == 'zip'
+        if: matrix.package == 'windows'
         shell: pwsh
         run: |
           $tag = "${{ needs.verify-tag.outputs.tag }}"
@@ -101,8 +99,18 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $archive = "dist/mdx-$tag-${{ matrix.id }}.zip"
           Compress-Archive -Path $bin -DestinationPath $archive -Force
-      - name: Package release archive (Unix tar.gz)
-        if: matrix.archive == 'tar.gz'
+      - name: Package macOS .app tar.gz and .dmg
+        if: matrix.package == 'macos'
+        shell: bash
+        run: |
+          bash tools/package-macos.sh \
+            "target/${{ matrix.target }}/release/mdx" \
+            "${{ needs.verify-tag.outputs.version }}" \
+            "${{ needs.verify-tag.outputs.tag }}" \
+            "${{ matrix.id }}" \
+            dist
+      - name: Package release archive (Linux tar.gz)
+        if: matrix.package == 'linux'
         shell: bash
         run: |
           TAG="${{ needs.verify-tag.outputs.tag }}"
@@ -120,6 +128,10 @@ jobs:
     name: Publish GitHub Release
     needs: [verify-tag, build]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -130,6 +142,12 @@ jobs:
           cd dist
           sha256sum mdx-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
+      - name: Attest release artifacts
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            dist/mdx-*
+            dist/SHA256SUMS.txt
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}

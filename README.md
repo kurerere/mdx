@@ -23,27 +23,45 @@
   - 浅色 / 深色 / 跟随系统主题切换，支持简体中文与 English 界面
   - 内置 `Inter`、`HarmonyOS Sans SC` 与 `Geist Mono` 字体，并支持选择系统已安装字体
   - 自动持久化外观设置、大纲宽度与最近打开文件列表
-  - 支持在设置中将 `mdx` 注册为默认 `.md` 编辑器（Windows / Linux），支持命令行传参打开文件
+  - 支持在设置中将 `mdx` 注册为默认 `.md` 编辑器（Windows / macOS `.app` / Linux），支持命令行传参打开文件
   - 内置 GitHub Releases 更新检查、SHA-256 校验与一键下载重启更新
 
 ## 下载与安装
 
-前往 [GitHub Releases](https://github.com/kurerere/mdx/releases) 下载对应平台的预编译二进制包（每个发布版本同时附带 `SHA256SUMS.txt` 校验文件）：
+前往 [GitHub Releases](https://github.com/kurerere/mdx/releases) 下载对应平台的预编译发布包（每个发布版本同时附带 `SHA256SUMS.txt` 与 GitHub Artifact Attestations 构建溯源签名）：
 
 | 平台 | 发布包 |
 | :--- | :--- |
 | Windows (`x86_64`) | `mdx-v0.1.0-windows-x86_64.zip` |
-| macOS (`Apple Silicon`) | `mdx-v0.1.0-macos-aarch64.tar.gz` |
-| macOS (`Intel`) | `mdx-v0.1.0-macos-x86_64.tar.gz` |
+| macOS (`Apple Silicon`) | `mdx-v0.1.0-macos-aarch64.dmg`（或含 `mdx.app` 的 `.tar.gz`） |
+| macOS (`Intel`) | `mdx-v0.1.0-macos-x86_64.dmg`（或含 `mdx.app` 的 `.tar.gz`） |
 | Linux (`x86_64`) | `mdx-v0.1.0-linux-x86_64.tar.gz` |
 
-解压后可直接运行，也可通过命令行传入 Markdown 文件路径启动：
+macOS 用户打开 `.dmg` 后将 `mdx.app` 拖入 `Applications` 即可；Windows / Linux 解压后可直接运行，也可通过命令行传入 Markdown 文件路径启动：
 
 ```bash
 mdx README.md
 ```
 
-如需设为系统默认 `.md` 打开方式，可点击窗口左下角设置图标，进入 **通用 -> 默认 .md 编辑器** 进行配置。
+如需设为系统默认 `.md` 打开方式，可点击窗口左下角设置图标，进入 **通用 -> 默认 .md 编辑器** 进行配置（macOS 需从 `mdx.app` 启动）。
+
+## 安全校验与首次运行
+
+- **GitHub 构建溯源验证（Sigstore）**：安装 [GitHub CLI](https://cli.github.com/) 后，可通过以下命令验证任意发布包确实由本仓库 CI 构建产出且未被篡改：
+
+```bash
+gh attestation verify <下载的文件> -R kurerere/mdx
+```
+
+- **SHA-256 校验**：所有发布包均在 `SHA256SUMS.txt` 中附带摘要，应用内自动更新器也会在安装前自动校验。
+- **首次运行拦截说明**：当前发布版本暂未配置 Apple Developer ID 公证与 Windows Authenticode 商业代码签名：
+  - **macOS**：首次打开如提示“无法验证开发者”或应用已损坏，可在 **系统设置 -> 隐私与安全性** 允许运行，或在终端执行：
+
+```bash
+xattr -d com.apple.quarantine /Applications/mdx.app
+```
+
+  - **Windows**：首次打开如弹出 SmartScreen 提示，点击“更多信息 -> 仍要运行”即可。
 
 ## 常用快捷键
 
