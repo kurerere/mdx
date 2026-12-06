@@ -6789,6 +6789,50 @@ mod tests {
         }
     }
 
+    fn dispatch_key(rt: &mut Runtime<State>, ev: KeyEvent) -> bool {
+        let mut captured = false;
+        rt.update_if(|s, tx| {
+            captured = handle_key(s, &ev, tx);
+            captured
+        });
+        if !captured {
+            rt.key(ev);
+        }
+        rt.frame(1.0 / 60.0);
+        captured
+    }
+
+    fn element_info(rt: &Runtime<State>, key: &str) -> rune::ElementInfo {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key:?}"))
+    }
+
+    fn colors_close(a: Color, b: Color) -> bool {
+        (a.r - b.r).abs() < 0.01
+            && (a.g - b.g).abs() < 0.01
+            && (a.b - b.b).abs() < 0.01
+            && (a.a - b.a).abs() < 0.01
+    }
+
+    fn assert_in_viewport(info: &rune::ElementInfo, vp: (f32, f32)) {
+        let label = info.key.as_deref().unwrap_or(info.role);
+        assert!(
+            info.visible[2] > 0.0 && info.visible[3] > 0.0,
+            "{label} must have non-empty visible rect, got {:?}",
+            info.visible
+        );
+        assert!(
+            info.visible[0] >= -0.5
+                && info.visible[1] >= -0.5
+                && info.visible[0] + info.visible[2] <= vp.0 + 0.5
+                && info.visible[1] + info.visible[3] <= vp.1 + 0.5,
+            "{label} visible {:?} escaped viewport {vp:?}",
+            info.visible
+        );
+    }
+
     fn open_document(s: &State) -> &OpenDocument {
         s.active_document().expect("a document is open")
     }
@@ -7521,26 +7565,76 @@ mod tests {
             rt.frame(0.0);
 
             click(&mut rt, "settings-button");
+            let k_light = kit(false);
             assert_eq!(rt.state.appearance.theme, Theme::Light);
             assert!(rt.find("theme-card-light-check").is_some());
             assert!(rt.find("theme-card-dark-check").is_none());
+            assert!(
+                element_info(&rt, "theme-card-light")
+                    .border_color
+                    .is_some_and(|c| colors_close(c, k_light.c.border_focus)),
+                "light card must use focus border when Light is selected"
+            );
+            assert!(
+                element_info(&rt, "theme-card-dark")
+                    .border_color
+                    .is_some_and(|c| colors_close(c, k_light.c.border_base)),
+                "dark card must use base border when Light is selected"
+            );
 
             click(&mut rt, "theme-card-dark");
+            let k_dark = kit(true);
             assert_eq!(rt.state.appearance.theme, Theme::Dark);
             assert!(rt.find("theme-card-light-check").is_none());
             assert!(rt.find("theme-card-dark-check").is_some());
+            assert!(
+                element_info(&rt, "theme-card-dark")
+                    .border_color
+                    .is_some_and(|c| colors_close(c, k_dark.c.border_focus)),
+                "dark card must use focus border when Dark is selected"
+            );
+            assert!(
+                element_info(&rt, "theme-card-light")
+                    .border_color
+                    .is_some_and(|c| colors_close(c, k_dark.c.border_base)),
+                "light card must use base border when Dark is selected"
+            );
 
             click(&mut rt, "theme-card-light");
+            let k_explicit_light = kit(false);
             assert_eq!(rt.state.appearance.theme, Theme::Light);
             assert!(rt.find("theme-card-light-check").is_some());
             assert!(rt.find("theme-card-dark-check").is_none());
+            assert!(
+                element_info(&rt, "theme-card-light")
+                    .border_color
+                    .is_some_and(|c| colors_close(c, k_explicit_light.c.border_focus))
+            );
+            assert!(
+                element_info(&rt, "theme-card-dark")
+                    .border_color
+                    .is_some_and(|c| colors_close(c, k_explicit_light.c.border_base))
+            );
 
             click(&mut rt, "theme-system");
+            let k_sys = kit(system_dark);
             assert_eq!(rt.state.appearance.theme, Theme::System);
             assert!(rt.state.appearance.theme.is_dark(true));
             assert!(!rt.state.appearance.theme.is_dark(false));
             assert!(rt.find("theme-card-light-check").is_none());
             assert!(rt.find("theme-card-dark-check").is_none());
+            assert!(
+                element_info(&rt, "theme-card-light")
+                    .border_color
+                    .is_some_and(|c| colors_close(c, k_sys.c.border_base)),
+                "light card must not show focus border in System mode"
+            );
+            assert!(
+                element_info(&rt, "theme-card-dark")
+                    .border_color
+                    .is_some_and(|c| colors_close(c, k_sys.c.border_base)),
+                "dark card must not show focus border in System mode"
+            );
 
             click(&mut rt, "theme-system");
             if system_dark {
@@ -7551,6 +7645,171 @@ mod tests {
                 assert_eq!(rt.state.appearance.theme, Theme::Light);
                 assert!(rt.find("theme-card-light-check").is_some());
                 assert!(rt.find("theme-card-dark-check").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn key_capture_dispatch_routes_shortcuts_and_focused_input_consistently() {
+        let mut rt = runtime();
+        let cmd_mods = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text(",".into()),
+                mods: cmd_mods,
+            },
+        ));
+        assert!(rt.find("settings-panel").is_some());
+
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        assert!(rt.find("settings-panel").is_none());
+
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("/".into()),
+                mods: cmd_mods,
+            },
+        ));
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+        assert!(rt.find("source-editor").is_some());
+
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("/".into()),
+                mods: cmd_mods,
+            },
+        ));
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Preview);
+
+        let para_id = open_document(&rt.state).blocks.id_at(1).unwrap();
+        click(&mut rt, &format!("rich-block-{para_id}"));
+        let before_len = open_document(&rt.state)
+            .blocks
+            .with_block(1, open_document(&rt.state).focused_block, |b| match b {
+                EditorBlock::Rich { edit, .. } => edit.text.len(),
+                _ => 0,
+            })
+            .unwrap();
+        assert!(!dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("Z".into()),
+                mods: Mods::default(),
+            },
+        ));
+        let after_len = open_document(&rt.state)
+            .blocks
+            .with_block(1, open_document(&rt.state).focused_block, |b| match b {
+                EditorBlock::Rich { edit, .. } => edit.text.len(),
+                _ => 0,
+            })
+            .unwrap();
+        assert_eq!(after_len, before_len + 1);
+
+        assert!(!dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        ));
+        assert!(open_document(&rt.state).focused_block.is_none());
+    }
+
+    #[test]
+    fn core_scenes_satisfy_theme_contrast_and_viewport_invariants() {
+        for (vp, scale) in [
+            (DEFAULT_WINDOW_SIZE, 2.0),
+            (MIN_WINDOW_SIZE, 1.0),
+            ((960.0, 640.0), 1.25),
+        ] {
+            let env = Env {
+                system_dark: false,
+                scale,
+            };
+            let mut rt = Runtime::new(State::default(), view, vp, env);
+            rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
+            rt.frame(0.0);
+
+            assert_in_viewport(&element_info(&rt, "settings-button"), vp);
+            assert_in_viewport(&element_info(&rt, "new-tab-button"), vp);
+            assert_in_viewport(&element_info(&rt, "open-button"), vp);
+            assert_in_viewport(&element_info(&rt, "new-document"), vp);
+            for el in rt.elements() {
+                if !el.truncate && el.text.is_some() {
+                    assert!(
+                        !el.text_cut,
+                        "empty state text {:?} unexpectedly cut at {vp:?}@{scale}",
+                        el.text
+                    );
+                }
+            }
+
+            rt.update(|s, _| {
+                s.open_document_in_tab(OpenDocument::file(
+                    TEST_SAMPLE.to_owned(),
+                    PathBuf::from("README.md"),
+                ));
+            });
+            rt.frame(0.0);
+            let light_page_fill = element_info(&rt, "content-pane").fill;
+            assert!(colors_close(light_page_fill, kit(false).c.page));
+            assert_in_viewport(&element_info(&rt, "settings-button"), vp);
+            assert_in_viewport(&element_info(&rt, "mode-toggle"), vp);
+            assert_in_viewport(&element_info(&rt, "outline-toggle"), vp);
+
+            rt.update(|s, _| s.appearance.theme = Theme::Dark);
+            for _ in 0..30 {
+                rt.frame(1.0 / 60.0);
+            }
+            let dark_page_fill = element_info(&rt, "content-pane").fill;
+            assert!(colors_close(dark_page_fill, kit(true).c.page));
+            assert!(
+                !colors_close(light_page_fill, dark_page_fill),
+                "dark theme must change page background fill"
+            );
+            let para_id = open_document(&rt.state).blocks.id_at(1).unwrap();
+            let para_info = element_info(&rt, &format!("rich-block-{para_id}"));
+            if let Some(tc) = para_info.text_color {
+                assert!(
+                    !colors_close(tc, dark_page_fill),
+                    "dark mode paragraph text color must contrast with page fill"
+                );
+            }
+
+            click(&mut rt, "outline-toggle");
+            assert_in_viewport(&element_info(&rt, "outline-panel"), vp);
+            assert_in_viewport(&element_info(&rt, "mode-toggle"), vp);
+
+            click(&mut rt, "mode-toggle");
+            assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+            assert_in_viewport(&element_info(&rt, "source-editor"), vp);
+
+            click(&mut rt, "settings-button");
+            let settings_panel = element_info(&rt, "settings-panel");
+            assert_in_viewport(&settings_panel, vp);
+            assert!(colors_close(settings_panel.fill, kit(true).c.bg_base));
+            for el in rt.elements() {
+                if el.path.contains("settings-panel") && !el.truncate && el.text.is_some() {
+                    assert!(
+                        !el.text_cut,
+                        "settings text {:?} unexpectedly cut at {vp:?}@{scale}",
+                        el.text
+                    );
+                }
             }
         }
     }
