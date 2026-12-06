@@ -20,6 +20,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use blocks::FenceKind;
@@ -41,20 +42,20 @@ use rich_md::{
     new_rich_edit, split_rich_edit,
 };
 use rune::{
-    Align, App, AppIcon, AppSpec, ChromeInsets, Color, Cursor, Curve, Cx, Drag, DragAutoScroll,
-    Easing, Edge, El, FileDialogOptions, FileDialogResult, GrowthSpec, HelpKey, Icon, Key,
-    KeyEvent, MAX_LIST_LEVEL, Orientation, Phase, PointerButton, RichStyle, ScrollSpec, Side,
-    Spring, SpringPair, TextEdit, TextHighlight, TextStyle, Titlebar, Transition, Tx, Vec2, col,
-    el, icon, memo, rich, row, set_app_icon_choice, text, text_input,
+    Align, App, AppIcon, AppSpec, ChromeInsets, CloseResponse, Color, Cursor, Curve, Cx, Drag,
+    DragAutoScroll, Easing, Edge, El, FileDialogOptions, FileDialogResult, GrowthSpec, HelpKey,
+    Icon, Key, KeyEvent, MAX_LIST_LEVEL, Orientation, Phase, PointerButton, QuitResponse,
+    RichStyle, ScrollSpec, Side, Spring, SpringPair, TextEdit, TextHighlight, TextStyle, Titlebar,
+    Transition, Tx, Vec2, col, el, icon, memo, rich, row, set_app_icon_choice, text, text_input,
 };
 use rune_kit::shell::{
     TabDragState, TabItem, TabItemStatus, TabOrientation, TabOverflow, TabReorder, TabStrip,
     WindowTitlebar,
 };
 use rune_kit::{
-    Button, ButtonVariant, CodeEditor, CodeFrame, CodeView, ControlSize, DialogMetrics, IconButton,
-    IconButtonVariant, Kit, Markdown, MarkdownStyle, Menu, MenuItem, ScrollBar, TextArea,
-    TextAreaMetrics, glyphs,
+    Button, ButtonVariant, CodeEditor, CodeFrame, CodeView, ControlSize, Dialog, DialogMetrics,
+    IconButton, IconButtonVariant, Kit, Markdown, MarkdownStyle, Menu, MenuItem, ScrollBar,
+    TextArea, TextAreaMetrics, glyphs,
 };
 use settings::{AppearanceSettings, SETTINGS_ICON, SettingsDialogState, Theme, settings_dialog};
 use slash::{
@@ -1689,6 +1690,16 @@ fn outline_surface_bg(k: &Kit) -> Color {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnsavedConfirmAction {
+    CloseTab(u64),
+    CloseOtherTabs(u64),
+    CloseTabsToLeft(u64),
+    CloseTabsToRight(u64),
+    CloseWindow,
+    QuitApp,
+}
+
 pub(crate) struct State {
     tabs: Vec<Tab>,
     active: usize,
@@ -1699,6 +1710,9 @@ pub(crate) struct State {
     outline_drag: Option<OutlineDragState>,
     outline_minimap_open: bool,
     recent: Vec<PathBuf>,
+    config_path: Option<PathBuf>,
+    unsaved_confirm: Option<UnsavedConfirmAction>,
+    pending_after_save: Option<UnsavedConfirmAction>,
     pub(crate) appearance: AppearanceSettings,
     pub(crate) settings: Option<SettingsDialogState>,
     pub(crate) updater: updater::UpdaterState,
@@ -1718,6 +1732,9 @@ impl Default for State {
             outline_drag: None,
             outline_minimap_open: false,
             recent: Vec::new(),
+            config_path: None,
+            unsaved_confirm: None,
+            pending_after_save: None,
             appearance: AppearanceSettings::default(),
             settings: None,
             updater: updater::UpdaterState::default(),
@@ -1750,6 +1767,42 @@ impl State {
         self.tabs
             .iter()
             .any(|tab| tab.as_document().is_some_and(OpenDocument::is_dirty))
+    }
+
+    pub(crate) fn persist_config(&self) {
+        let Some(path) = &self.config_path else {
+            return;
+        };
+        let cfg = settings::PersistedConfig {
+            theme: self.appearance.theme,
+            language: self.appearance.language,
+            base_font: self.appearance.base_font.clone(),
+            code_font: self.appearance.code_font.clone(),
+            outline_width: self.outline_width,
+            recent: self.recent.clone(),
+        };
+        let _ = settings::save_config_to(path, &cfg);
+    }
+
+    fn load_config(&mut self, path: PathBuf, tx: Option<&mut Tx>) {
+        self.config_path = Some(path.clone());
+        let Some(cfg) = settings::load_config_from(&path) else {
+            return;
+        };
+        self.appearance.theme = cfg.theme;
+        self.appearance.language = cfg.language;
+        self.appearance.base_font = cfg.base_font;
+        self.appearance.code_font = cfg.code_font;
+        if cfg.outline_width.is_finite() {
+            self.outline_width = cfg
+                .outline_width
+                .clamp(OUTLINE_MIN_WIDTH, OUTLINE_MAX_WIDTH);
+        }
+        self.recent = cfg.recent;
+        self.recent.truncate(MAX_RECENT_FILES);
+        if let Some(tx) = tx {
+            settings::apply_fonts(&self.appearance, tx);
+        }
     }
 
     fn commit_active_document_block(&mut self) {
@@ -1862,12 +1915,123 @@ impl State {
         self.error = None;
     }
 
-    fn close_active_tab(&mut self) -> bool {
+    fn affected_tab_ids(&self, action: UnsavedConfirmAction) -> Vec<u64> {
+        match action {
+            UnsavedConfirmAction::CloseTab(id) => {
+                if self.tabs.len() == 1 && self.tabs[0].is_empty() {
+                    Vec::new()
+                } else {
+                    self.tabs
+                        .iter()
+                        .find(|t| t.id == id)
+                        .map(|t| vec![t.id])
+                        .unwrap_or_default()
+                }
+            }
+            UnsavedConfirmAction::CloseOtherTabs(id) => {
+                if self.tabs.iter().any(|t| t.id == id) {
+                    self.tabs
+                        .iter()
+                        .filter(|t| t.id != id)
+                        .map(|t| t.id)
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            }
+            UnsavedConfirmAction::CloseTabsToLeft(id) => {
+                if let Some(idx) = self.tabs.iter().position(|t| t.id == id) {
+                    self.tabs[..idx].iter().map(|t| t.id).collect()
+                } else {
+                    Vec::new()
+                }
+            }
+            UnsavedConfirmAction::CloseTabsToRight(id) => {
+                if let Some(idx) = self.tabs.iter().position(|t| t.id == id) {
+                    self.tabs[idx + 1..].iter().map(|t| t.id).collect()
+                } else {
+                    Vec::new()
+                }
+            }
+            UnsavedConfirmAction::CloseWindow | UnsavedConfirmAction::QuitApp => {
+                self.tabs.iter().map(|t| t.id).collect()
+            }
+        }
+    }
+
+    fn dirty_tabs_for(&self, action: UnsavedConfirmAction) -> Vec<u64> {
+        let affected = self.affected_tab_ids(action);
+        self.tabs
+            .iter()
+            .filter(|t| {
+                affected.contains(&t.id) && t.as_document().is_some_and(OpenDocument::is_dirty)
+            })
+            .map(|t| t.id)
+            .collect()
+    }
+
+    fn request_close_tab_by_id(&mut self, id: &str) {
+        let Some(tab) = self.tabs.iter().find(|t| t.key_id() == id) else {
+            return;
+        };
+        let action = UnsavedConfirmAction::CloseTab(tab.id);
+        if self.dirty_tabs_for(action).is_empty() {
+            self.close_tab_by_id(id);
+        } else {
+            self.tab_context_menu = None;
+            self.settings = None;
+            self.unsaved_confirm = Some(action);
+        }
+    }
+
+    fn request_close_other_tabs(&mut self, id: &str) {
+        let Some(tab) = self.tabs.iter().find(|t| t.key_id() == id) else {
+            return;
+        };
+        let action = UnsavedConfirmAction::CloseOtherTabs(tab.id);
+        if self.dirty_tabs_for(action).is_empty() {
+            self.close_other_tabs(id);
+        } else {
+            self.tab_context_menu = None;
+            self.settings = None;
+            self.unsaved_confirm = Some(action);
+        }
+    }
+
+    fn request_close_tabs_to_left(&mut self, id: &str) {
+        let Some(tab) = self.tabs.iter().find(|t| t.key_id() == id) else {
+            return;
+        };
+        let action = UnsavedConfirmAction::CloseTabsToLeft(tab.id);
+        if self.dirty_tabs_for(action).is_empty() {
+            self.close_tabs_to_left(id);
+        } else {
+            self.tab_context_menu = None;
+            self.settings = None;
+            self.unsaved_confirm = Some(action);
+        }
+    }
+
+    fn request_close_tabs_to_right(&mut self, id: &str) {
+        let Some(tab) = self.tabs.iter().find(|t| t.key_id() == id) else {
+            return;
+        };
+        let action = UnsavedConfirmAction::CloseTabsToRight(tab.id);
+        if self.dirty_tabs_for(action).is_empty() {
+            self.close_tabs_to_right(id);
+        } else {
+            self.tab_context_menu = None;
+            self.settings = None;
+            self.unsaved_confirm = Some(action);
+        }
+    }
+
+    fn request_close_active_tab(&mut self) -> bool {
         if self.tabs.len() == 1 && self.tabs[0].is_empty() {
             return false;
         }
         let id = self.active_tab().key_id();
-        self.close_tab_by_id(&id);
+        self.request_close_tab_by_id(&id);
         true
     }
 
@@ -1958,11 +2122,22 @@ fn load_file(s: &mut State, path: &Path) {
             let path_buf = path.to_path_buf();
             s.open_document_in_tab(OpenDocument::file(contents, path_buf.clone()));
             record_recent(&mut s.recent, path_buf);
+            s.persist_config();
             s.error = None;
         }
         Err(e) => {
             s.error = Some(error_read_file(s.appearance.language, &file_name(path), &e));
         }
+    }
+}
+
+fn open_initial_paths(s: &mut State, paths: &[PathBuf]) {
+    for path in paths {
+        let s_str = path.to_string_lossy();
+        if s_str.starts_with('-') && !path.exists() {
+            continue;
+        }
+        load_file(s, path);
     }
 }
 
@@ -2087,12 +2262,27 @@ fn open_blank_document(s: &mut State) {
     s.error = None;
 }
 
-fn write_document_to_path(s: &mut State, path: PathBuf) {
+fn write_document_to_path_for_tab(s: &mut State, tab_id: u64, path: PathBuf) -> bool {
+    static NEXT_SAVE_TMP: AtomicU64 = AtomicU64::new(1);
+    let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id) else {
+        return false;
+    };
+    if s.tabs[tab_idx].as_document().is_none() {
+        return false;
+    }
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let seq = NEXT_SAVE_TMP.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".mdx-save-{}-{seq}.tmp", std::process::id()));
+
     let write_res: std::io::Result<ContentFingerprint> = (|| {
-        let Some(doc) = s.active_document() else {
-            return Err(std::io::Error::other("no active document"));
+        let Some(doc) = s.tabs[tab_idx].as_document() else {
+            return Err(std::io::Error::other("no target document"));
         };
-        let file = File::create(&path)?;
+        let file = File::create(&tmp_path)?;
         let mut writer = HashingIoWriter::new(BufWriter::new(file));
         match doc.mode {
             DocumentMode::Source => {
@@ -2103,49 +2293,107 @@ fn write_document_to_path(s: &mut State, path: PathBuf) {
             }
         }
         writer.flush()?;
-        Ok(writer.finish())
+        let (buf, fp) = writer.into_parts();
+        let file = buf
+            .into_inner()
+            .map_err(std::io::IntoInnerError::into_error)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, &path)?;
+        Ok(fp)
     })();
-    if s.active_document().is_none() {
-        return;
-    }
+
     match write_res {
         Ok(fp) => {
-            if let Some(doc) = s.active_document_mut() {
+            if let Some(doc) = s.tabs[tab_idx].as_document_mut() {
                 doc.saved_fingerprint = fp;
                 doc.origin = DocumentOrigin::File(path.clone());
                 doc.cached_dirty = false;
             }
+            let active_id = s.tabs[s.active].id;
+            let mut i = 0usize;
+            while i < s.tabs.len() {
+                let duplicate = s.tabs[i].id != tab_id
+                    && s.tabs[i]
+                        .as_document()
+                        .and_then(OpenDocument::path)
+                        .is_some_and(|p| p == path.as_path());
+                if duplicate {
+                    s.tabs.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+            s.active = s
+                .tabs
+                .iter()
+                .position(|t| t.id == active_id)
+                .or_else(|| s.tabs.iter().position(|t| t.id == tab_id))
+                .unwrap_or(0);
             record_recent(&mut s.recent, path);
+            s.persist_config();
             s.error = None;
+            true
         }
         Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
             s.error = Some(error_save_file(
                 s.appearance.language,
                 &file_name(&path),
                 &e,
             ));
+            false
         }
     }
 }
 
-fn save_dialog_result(s: &mut State, result: FileDialogResult) {
+#[cfg(test)]
+fn write_document_to_path(s: &mut State, path: PathBuf) {
+    let tab_id = s.active_tab().id;
+    write_document_to_path_for_tab(s, tab_id, path);
+}
+
+fn save_dialog_result_for_tab(s: &mut State, tab_id: u64, result: FileDialogResult, tx: &mut Tx) {
     match result {
-        Ok(Some(path)) => write_document_to_path(s, path),
-        Ok(None) => {}
-        Err(e) => s.error = Some(error_save_dialog(s.appearance.language, &e)),
+        Ok(Some(path)) => {
+            if write_document_to_path_for_tab(s, tab_id, path) {
+                if let Some(action) = s.pending_after_save.take() {
+                    continue_pending_save_and_close(s, action, tx);
+                }
+            } else {
+                s.pending_after_save = None;
+            }
+        }
+        Ok(None) => {
+            s.pending_after_save = None;
+        }
+        Err(e) => {
+            s.pending_after_save = None;
+            s.error = Some(error_save_dialog(s.appearance.language, &e));
+        }
     }
 }
 
-fn request_save_as(s: &mut State, tx: &mut Tx) {
+fn request_save_as_for_tab(s: &mut State, tab_id: u64, tx: &mut Tx) {
     s.error = None;
     let lang = s.appearance.language;
     let t = strings(lang);
-    let default_name = s
-        .active_document()
+    let doc_ref = s
+        .tabs
+        .iter()
+        .find(|t| t.id == tab_id)
+        .and_then(Tab::as_document);
+    let default_name = doc_ref
         .map(|doc| doc.title(lang))
         .unwrap_or_else(|| t.untitled_doc.to_owned());
+    let directory = doc_ref
+        .and_then(OpenDocument::path)
+        .and_then(|p| p.parent())
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(Path::to_path_buf);
     let options = FileDialogOptions {
         title: t.save_markdown_title.into(),
+        directory,
         file_name: Some(default_name),
         filters: vec![
             (
@@ -2156,21 +2404,176 @@ fn request_save_as(s: &mut State, tx: &mut Tx) {
         ],
         ..Default::default()
     };
-    tx.save_file(options, |s: &mut State, result, _| {
-        save_dialog_result(s, result);
+    tx.save_file(options, move |s: &mut State, result, tx| {
+        save_dialog_result_for_tab(s, tab_id, result, tx);
     });
 }
 
+fn request_save_as(s: &mut State, tx: &mut Tx) {
+    let tab_id = s.active_tab().id;
+    request_save_as_for_tab(s, tab_id, tx);
+}
+
 fn save_active_document(s: &mut State, tx: &mut Tx) {
+    let tab_id = s.active_tab().id;
     let existing_path = s.active_document().and_then(|doc| match &doc.origin {
         DocumentOrigin::File(path) => Some(path.clone()),
         DocumentOrigin::Untitled => None,
     });
     if let Some(path) = existing_path {
-        write_document_to_path(s, path);
+        write_document_to_path_for_tab(s, tab_id, path);
     } else if s.active_document().is_some() {
-        request_save_as(s, tx);
+        request_save_as_for_tab(s, tab_id, tx);
     }
+}
+
+fn execute_close_action_force(s: &mut State, action: UnsavedConfirmAction, tx: &mut Tx) {
+    match action {
+        UnsavedConfirmAction::CloseTab(id) => {
+            s.close_tab_by_id(&id.to_string());
+        }
+        UnsavedConfirmAction::CloseOtherTabs(id) => {
+            s.close_other_tabs(&id.to_string());
+        }
+        UnsavedConfirmAction::CloseTabsToLeft(id) => {
+            s.close_tabs_to_left(&id.to_string());
+        }
+        UnsavedConfirmAction::CloseTabsToRight(id) => {
+            s.close_tabs_to_right(&id.to_string());
+        }
+        UnsavedConfirmAction::CloseWindow => {
+            s.persist_config();
+            tx.close_window();
+        }
+        UnsavedConfirmAction::QuitApp => {
+            s.persist_config();
+            tx.quit();
+        }
+    }
+}
+
+fn continue_pending_save_and_close(s: &mut State, action: UnsavedConfirmAction, tx: &mut Tx) {
+    let dirty_ids = s.dirty_tabs_for(action);
+    for tid in dirty_ids {
+        let path = s
+            .tabs
+            .iter()
+            .find(|t| t.id == tid)
+            .and_then(Tab::as_document)
+            .and_then(OpenDocument::path)
+            .map(Path::to_path_buf);
+        if let Some(path) = path
+            && !write_document_to_path_for_tab(s, tid, path)
+        {
+            s.pending_after_save = None;
+            return;
+        }
+    }
+
+    let remaining = s.dirty_tabs_for(action);
+    if let Some(&first_untitled_id) = remaining.first() {
+        if let Some(idx) = s.tabs.iter().position(|t| t.id == first_untitled_id) {
+            s.commit_active_document_block();
+            s.active = idx;
+        }
+        s.pending_after_save = Some(action);
+        request_save_as_for_tab(s, first_untitled_id, tx);
+    } else {
+        execute_close_action_force(s, action, tx);
+    }
+}
+
+fn handle_close_request(s: &mut State, _tx: &mut Tx) -> CloseResponse {
+    if s.has_unsaved_documents() {
+        s.tab_context_menu = None;
+        s.settings = None;
+        s.unsaved_confirm = Some(UnsavedConfirmAction::CloseWindow);
+        CloseResponse::Defer
+    } else {
+        s.persist_config();
+        CloseResponse::Close
+    }
+}
+
+fn handle_quit_request(s: &mut State, _tx: &mut Tx) -> QuitResponse {
+    if s.has_unsaved_documents() {
+        s.tab_context_menu = None;
+        s.settings = None;
+        s.unsaved_confirm = Some(UnsavedConfirmAction::QuitApp);
+        QuitResponse::Defer
+    } else {
+        s.persist_config();
+        QuitResponse::Quit
+    }
+}
+
+fn unsaved_confirm_dialog(s: &State, k: &Kit, overlays: &mut Vec<El>) {
+    let Some(action) = s.unsaved_confirm else {
+        return;
+    };
+    let lang = s.appearance.language;
+    let t = strings(lang);
+    let dirty_ids = s.dirty_tabs_for(action);
+    let names: Vec<String> = s
+        .tabs
+        .iter()
+        .filter(|tab| dirty_ids.contains(&tab.id))
+        .map(|tab| tab.title(lang))
+        .collect();
+    let desc = i18n::unsaved_confirm_description(lang, &names);
+
+    let footer = row()
+        .gap(8.0)
+        .center_y()
+        .child(
+            Button::new(t.unsaved_cancel)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut State| {
+                    s.unsaved_confirm = None;
+                    s.pending_after_save = None;
+                })
+                .build(k)
+                .key("unsaved-confirm-cancel"),
+        )
+        .child(
+            Button::new(t.unsaved_discard)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .on_press_tx(|s: &mut State, tx| {
+                    if let Some(action) = s.unsaved_confirm.take() {
+                        s.pending_after_save = None;
+                        execute_close_action_force(s, action, tx);
+                    }
+                })
+                .build(k)
+                .key("unsaved-confirm-discard"),
+        )
+        .child(
+            Button::new(t.unsaved_save)
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Regular)
+                .on_press_tx(|s: &mut State, tx| {
+                    if let Some(action) = s.unsaved_confirm.take() {
+                        continue_pending_save_and_close(s, action, tx);
+                    }
+                })
+                .build(k)
+                .key("unsaved-confirm-save"),
+        );
+
+    Dialog::new("unsaved-confirm", t.unsaved_confirm_title)
+        .open(true)
+        .width(420.0)
+        .fit()
+        .description(desc)
+        .close_label(t.unsaved_cancel)
+        .on_close(|s: &mut State| {
+            s.unsaved_confirm = None;
+            s.pending_after_save = None;
+        })
+        .footer(footer)
+        .build(k, overlays);
 }
 
 fn shortcut_label(key: &str) -> String {
@@ -2201,7 +2604,7 @@ fn toggle_document_mode(s: &mut State) {
 }
 
 fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.updater.dialog.is_some() {
+    if s.updater.dialog.is_some() || s.unsaved_confirm.is_some() {
         return false;
     }
     let cmd_ch = format::command_char(&ev.key);
@@ -2406,7 +2809,7 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         open_blank_document(s);
         true
     } else if ch == 'w' {
-        s.close_active_tab()
+        s.request_close_active_tab()
     } else if ch == 's' {
         if s.active_document().is_some() {
             save_active_document(s, tx);
@@ -2507,7 +2910,7 @@ fn tab_bar(s: &State, insets: ChromeInsets, k: &Kit, cx: &Cx<State>) -> El {
         .tabs(items)
         .trailing_action(new_tab)
         .on_select(|s: &mut State, id, _| s.select_tab_by_id(id))
-        .on_close(|s: &mut State, id, _| s.close_tab_by_id(id))
+        .on_close(|s: &mut State, id, _| s.request_close_tab_by_id(id))
         .on_reorder(|s: &mut State, r, _| s.reorder_tab(r))
         .build(k);
 
@@ -2556,26 +2959,26 @@ fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
             MenuItem::new(t.close_tab)
                 .key("tab-ctx-close")
                 .disabled(!can_close)
-                .on_select(move |s: &mut State| s.close_tab_by_id(&id_close)),
+                .on_select(move |s: &mut State| s.request_close_tab_by_id(&id_close)),
         )
         .separator()
         .item(
             MenuItem::new(t.close_other_tabs)
                 .key("tab-ctx-close-others")
                 .disabled(!can_close_others)
-                .on_select(move |s: &mut State| s.close_other_tabs(&id_others)),
+                .on_select(move |s: &mut State| s.request_close_other_tabs(&id_others)),
         )
         .item(
             MenuItem::new(t.close_left_tabs)
                 .key("tab-ctx-close-left")
                 .disabled(!can_close_left)
-                .on_select(move |s: &mut State| s.close_tabs_to_left(&id_left)),
+                .on_select(move |s: &mut State| s.request_close_tabs_to_left(&id_left)),
         )
         .item(
             MenuItem::new(t.close_right_tabs)
                 .key("tab-ctx-close-right")
                 .disabled(!can_close_right)
-                .on_select(move |s: &mut State| s.close_tabs_to_right(&id_right)),
+                .on_select(move |s: &mut State| s.request_close_tabs_to_right(&id_right)),
         )
         .build(k, overlays);
 }
@@ -2884,12 +3287,15 @@ fn outline_resize_handle(
                 if d.cancelled() {
                     s.outline_width = drag.start_width;
                     tx.instant();
+                } else {
+                    s.persist_config();
                 }
             }
         })
         .on_double_press(|s: &mut State| {
             s.outline_drag = None;
             s.outline_width = OUTLINE_PANEL_WIDTH;
+            s.persist_config();
         })
         .child(indicator)
 }
@@ -6330,6 +6736,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .layout_size("app")
         .unwrap_or([DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT]);
     settings_dialog(s, &k, cx.system_dark(), viewport, &mut overlays);
+    unsaved_confirm_dialog(s, &k, &mut overlays);
     updater::update_dialog(s, &k, &mut overlays);
     rune_kit::root(base, overlays)
 }
@@ -6629,14 +7036,25 @@ fn main() {
     })
     .centered()
     .titlebar(Titlebar::new(TITLEBAR_HEIGHT))
-    .on_key_capture(handle_key);
+    .on_key_capture(handle_key)
+    .on_open_files(|s, paths, _| open_initial_paths(s, paths))
+    .on_close_request(handle_close_request)
+    .on_quit_request(handle_quit_request)
+    .on_close(|s, _| s.persist_config());
 
     if !is_headless_cli() {
         let handle = app.handle();
         let bind_handle = handle.clone();
         let current_exe = std::env::current_exe().ok();
-        handle.update(move |s, _| {
+        let initial_paths: Vec<PathBuf> = rune::extra_args().iter().map(PathBuf::from).collect();
+        handle.update(move |s, tx| {
             s.updater.bind_runtime(bind_handle, current_exe);
+            if let Some(cfg_path) = settings::default_config_path() {
+                s.load_config(cfg_path, Some(tx));
+            }
+            if !initial_paths.is_empty() {
+                open_initial_paths(s, &initial_paths);
+            }
         });
         updater::spawn_startup_check(handle);
     }
@@ -12049,5 +12467,223 @@ mod tests {
                 .is_some_and(|h| h.contains("<pre><code class=\"language-rust\">let x = 1;")),
             "expected pre/code html, got {html:?}"
         );
+    }
+
+    #[test]
+    fn p0_config_persists_theme_language_fonts_outline_width_and_recent_across_restart() {
+        let dir = std::env::temp_dir().join(format!("mdx-state-cfg-{}", std::process::id()));
+        let cfg_path = dir.join("config.json");
+        let doc_path = temp_markdown("persist-recent", "# Persisted\n");
+
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(State::default(), view, DEFAULT_WINDOW_SIZE, env);
+        rt.update(|s, tx| {
+            s.load_config(cfg_path.clone(), Some(tx));
+            load_file(s, &doc_path);
+        });
+        rt.frame(0.0);
+
+        click(&mut rt, "settings-button");
+        click(&mut rt, "theme-card-dark");
+        click(&mut rt, "lang-en");
+        click(&mut rt, "settings-close");
+
+        click(&mut rt, "outline-toggle");
+        let (hx, hy) = rt.find("outline-resize-handle").expect("resize handle");
+        rt.pointer_down(hx, hy);
+        rt.pointer_move(hx + 64.0, hy);
+        rt.pointer_up(hx + 64.0, hy);
+        rt.frame(1.0 / 60.0);
+        let expected_outline_w = rt.state.outline_width;
+
+        let mut restored = State::default();
+        restored.load_config(cfg_path.clone(), None);
+        assert_eq!(restored.appearance.theme, Theme::Dark);
+        assert_eq!(restored.appearance.language, Language::En);
+        assert_eq!(restored.outline_width, expected_outline_w);
+        assert_eq!(restored.recent, vec![doc_path.clone()]);
+
+        let _ = std::fs::remove_file(&doc_path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p0_closing_dirty_tab_or_window_prompts_and_handles_cancel_discard_save() {
+        let path = temp_markdown("dirty-close", "Initial\n");
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+
+        // Make the loaded file tab dirty.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.switch_to_source();
+            doc.edit.text.push_str("Updated line\n");
+            doc.update_dirty_flag();
+            assert!(doc.is_dirty());
+        });
+        rt.frame(0.0);
+
+        // 1. Cmd+W on dirty tab shows confirmation and Cancel preserves edits.
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("w".into()),
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            },
+        ));
+        assert!(rt.find("unsaved-confirm-cancel").is_some());
+        assert!(rt.find("unsaved-confirm-discard").is_some());
+        assert!(rt.find("unsaved-confirm-save").is_some());
+
+        click(&mut rt, "unsaved-confirm-cancel");
+        assert!(rt.find("unsaved-confirm-cancel").is_none());
+        assert_eq!(rt.state.tabs.len(), 2);
+        assert!(open_document(&rt.state).is_dirty());
+
+        // 2. Window close / quit requests defer when dirty, close when clean.
+        let mut close_resp = CloseResponse::Close;
+        let mut quit_resp = QuitResponse::Quit;
+        rt.update(|s, tx| {
+            close_resp = handle_close_request(s, tx);
+        });
+        assert_eq!(close_resp, CloseResponse::Defer);
+        rt.frame(0.0);
+        assert!(rt.find("unsaved-confirm-save").is_some());
+
+        // 3. Save saves dirty file to disk and proceeds; closing remaining clean tab works.
+        click(&mut rt, "unsaved-confirm-cancel");
+        rt.update(|s, tx| {
+            quit_resp = handle_quit_request(s, tx);
+        });
+        assert_eq!(quit_resp, QuitResponse::Defer);
+        rt.frame(0.0);
+        click(&mut rt, "unsaved-confirm-cancel");
+
+        close_active_tab_button(&mut rt);
+        assert!(rt.find("unsaved-confirm-save").is_some());
+        click(&mut rt, "unsaved-confirm-save");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "Initial\nUpdated line\n"
+        );
+        assert_eq!(rt.state.tabs.len(), 1);
+        assert!(!rt.state.has_unsaved_documents());
+
+        rt.update(|s, tx| {
+            close_resp = handle_close_request(s, tx);
+            quit_resp = handle_quit_request(s, tx);
+        });
+        assert_eq!(close_resp, CloseResponse::Close);
+        assert_eq!(quit_resp, QuitResponse::Quit);
+
+        // 4. Discard closes a dirty untitled document without saving.
+        click(&mut rt, "new-tab-button");
+        click(&mut rt, "new-document");
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.edit.insert("Scratch");
+            doc.update_dirty_flag();
+        });
+        rt.frame(0.0);
+        close_active_tab_button(&mut rt);
+        assert!(rt.find("unsaved-confirm-discard").is_some());
+        click(&mut rt, "unsaved-confirm-discard");
+        assert_eq!(rt.state.tabs.len(), 1);
+        assert!(!rt.state.has_unsaved_documents());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn p0_open_initial_paths_opens_multiple_cli_files_without_empty_tab() {
+        let p1 = temp_markdown("cli-one", "# One\n");
+        let p2 = temp_markdown("cli-two", "# Two\n");
+        let mut s = State::default();
+        open_initial_paths(
+            &mut s,
+            &[PathBuf::from("--nonexistent-flag"), p1.clone(), p2.clone()],
+        );
+        assert_eq!(s.tabs.len(), 2);
+        assert_eq!(
+            s.tabs[0].as_document().and_then(OpenDocument::path),
+            Some(p1.as_path())
+        );
+        assert_eq!(
+            s.tabs[1].as_document().and_then(OpenDocument::path),
+            Some(p2.as_path())
+        );
+        let _ = std::fs::remove_file(&p1);
+        let _ = std::fs::remove_file(&p2);
+    }
+
+    #[test]
+    fn p0_save_as_binds_target_tab_deduplicates_open_tabs_and_preserves_file_on_write_error() {
+        let out_a = std::env::temp_dir().join(format!("mdx-save-a-{}.md", std::process::id()));
+        let path_b = temp_markdown("save-b", "Content B\n");
+        let _ = std::fs::remove_file(&out_a);
+
+        let mut rt = runtime();
+        close_active_tab_button(&mut rt);
+
+        // Tab A: untitled document with content A.
+        click(&mut rt, "new-document");
+        let tab_a_id = rt.state.active_tab().key_id();
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.edit.insert("Content A\n");
+            doc.update_dirty_flag();
+        });
+
+        // Tab B: loaded file with content B.
+        rt.update(|s, _| load_file(s, &path_b));
+        let tab_b_id = rt.state.active_tab().key_id();
+        rt.frame(0.0);
+
+        // Switch back to Tab A and trigger Save As.
+        rt.update(|s, tx| {
+            s.select_tab_by_id(&tab_a_id);
+            request_save_as(s, tx);
+        });
+        assert!(rt.file_dialog().is_some());
+
+        // Switch to Tab B while Save As dialog is open!
+        rt.update(|s, _| s.select_tab_by_id(&tab_b_id));
+        assert_eq!(rt.state.active_tab().key_id(), tab_b_id);
+
+        rt.resolve_file_dialog(Some(out_a.clone())).unwrap();
+        rt.frame(0.0);
+
+        // Must have written Tab A's content, not Tab B's.
+        assert_eq!(std::fs::read_to_string(&out_a).unwrap(), "Content A\n");
+        assert_eq!(open_document(&rt.state).path(), Some(path_b.as_path()));
+
+        // Saving Tab A over already-open path_b deduplicates Tab B.
+        rt.update(|s, tx| {
+            s.select_tab_by_id(&tab_a_id);
+            request_save_as(s, tx);
+        });
+        rt.resolve_file_dialog(Some(path_b.clone())).unwrap();
+        rt.frame(0.0);
+        assert_eq!(rt.state.tabs.len(), 1);
+        assert_eq!(std::fs::read_to_string(&path_b).unwrap(), "Content A\n");
+
+        // Failing atomic write preserves existing file contents.
+        let bad_target = path_b.join("cannot-create-inside-file.md");
+        rt.update(|s, _| {
+            let tab_id = s.active_tab().id;
+            assert!(!write_document_to_path_for_tab(s, tab_id, bad_target));
+            assert!(s.error.is_some());
+        });
+        assert_eq!(std::fs::read_to_string(&path_b).unwrap(), "Content A\n");
+
+        let _ = std::fs::remove_file(&out_a);
+        let _ = std::fs::remove_file(&path_b);
     }
 }

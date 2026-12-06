@@ -108,8 +108,13 @@ impl<W: io::Write> HashingIoWriter<W> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn finish(self) -> ContentFingerprint {
         self.hasher.finish()
+    }
+
+    pub(crate) fn into_parts(self) -> (W, ContentFingerprint) {
+        (self.inner, self.hasher.finish())
     }
 }
 

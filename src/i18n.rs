@@ -1,8 +1,11 @@
 use std::fmt::Display;
 
+use serde::{Deserialize, Serialize};
+
 use rune_kit::shell::TabWords;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Language {
     #[default]
     Zh,
@@ -144,6 +147,11 @@ pub struct Strings {
     pub update_retry: &'static str,
     pub update_open_release: &'static str,
     pub update_unsaved_warning: &'static str,
+
+    pub unsaved_confirm_title: &'static str,
+    pub unsaved_save: &'static str,
+    pub unsaved_discard: &'static str,
+    pub unsaved_cancel: &'static str,
 }
 
 pub static ZH: Strings = Strings {
@@ -272,6 +280,11 @@ pub static ZH: Strings = Strings {
     update_retry: "重试",
     update_open_release: "打开发布页",
     update_unsaved_warning: "当前有未保存的文档，建议先保存后再重启。",
+
+    unsaved_confirm_title: "是否保存更改？",
+    unsaved_save: "保存",
+    unsaved_discard: "不保存",
+    unsaved_cancel: "取消",
 };
 
 pub static EN: Strings = Strings {
@@ -400,6 +413,11 @@ pub static EN: Strings = Strings {
     update_retry: "Retry",
     update_open_release: "Open Release",
     update_unsaved_warning: "You have unsaved documents. Save them before restarting.",
+
+    unsaved_confirm_title: "Save changes?",
+    unsaved_save: "Save",
+    unsaved_discard: "Don't Save",
+    unsaved_cancel: "Cancel",
 };
 
 pub const fn strings(lang: Language) -> &'static Strings {
@@ -497,6 +515,27 @@ pub fn update_restart_prompt(lang: Language, version: &str) -> String {
     match lang {
         Language::Zh => format!("v{version} 已下载完成，是否立即重启以应用更新？"),
         Language::En => format!("v{version} is ready. Restart now to apply the update?"),
+    }
+}
+
+pub fn unsaved_confirm_description(lang: Language, names: &[String]) -> String {
+    match (lang, names) {
+        (Language::Zh, [single]) => format!("“{single}”有未保存的更改。如果关闭，更改将会丢失。"),
+        (Language::En, [single]) => {
+            format!(
+                "Do you want to save the changes made to \"{single}\"? Your changes will be lost if you don't save them."
+            )
+        }
+        (Language::Zh, many) => format!(
+            "有 {} 个文档包含未保存的更改（{}）。如果关闭，这些更改将会丢失。",
+            many.len(),
+            many.join("、")
+        ),
+        (Language::En, many) => format!(
+            "Save changes to {} documents ({}) before closing? Your changes will be lost if you don't save them.",
+            many.len(),
+            many.join(", ")
+        ),
     }
 }
 

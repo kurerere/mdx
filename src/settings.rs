@@ -1,4 +1,9 @@
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Once, OnceLock};
+
+use serde::{Deserialize, Serialize};
 
 use rune::text::{InstalledFamily, installed_families};
 use rune::{Cursor, El, Family, Icon, ScrollSpec, TextStyle, Tx, col, icon, rich, row, text};
@@ -58,7 +63,8 @@ static APPEARANCE_ICON: Icon = Icon {
     ),
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Theme {
     #[default]
     Light,
@@ -88,6 +94,90 @@ pub struct AppearanceSettings {
     pub language: Language,
     pub base_font: Option<String>,
     pub code_font: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersistedConfig {
+    pub theme: Theme,
+    pub language: Language,
+    pub base_font: Option<String>,
+    pub code_font: Option<String>,
+    pub outline_width: f32,
+    pub recent: Vec<PathBuf>,
+}
+
+impl Default for PersistedConfig {
+    fn default() -> Self {
+        Self {
+            theme: Theme::Light,
+            language: Language::Zh,
+            base_font: None,
+            code_font: None,
+            outline_width: 236.0,
+            recent: Vec::new(),
+        }
+    }
+}
+
+pub fn default_config_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join(".config")))
+            .map(|dir| dir.join("mdx").join("config.json"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .map(|p| PathBuf::from(p).join("Library/Application Support/mdx/config.json"))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
+            .map(|dir| dir.join("mdx").join("config.json"))
+    }
+}
+
+pub fn load_config_from(path: &Path) -> Option<PersistedConfig> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn save_config_to(path: &Path, cfg: &PersistedConfig) -> std::io::Result<()> {
+    static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".mdx-cfg-{}-{seq}.tmp", std::process::id()));
+    let bytes = serde_json::to_vec_pretty(cfg)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp_path)?;
+        file.write_all(&bytes)?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
 }
 
 impl AppearanceSettings {
@@ -330,6 +420,7 @@ fn theme_card(
         .press(k.c.pressed)
         .on_press(move |s: &mut State| {
             s.appearance.theme = target;
+            s.persist_config();
         })
         .child(card_header)
         .child(row().w_full().child(preview_surface.grow(1.0).min_w(0.0)));
@@ -392,6 +483,7 @@ pub fn settings_dialog(
             } else {
                 Theme::System
             };
+            s.persist_config();
         })
         .build(k)
         .key("theme-system");
@@ -425,6 +517,7 @@ pub fn settings_dialog(
         .control_size(ControlSize::Small)
         .on_press(|s: &mut State| {
             s.appearance.language = Language::Zh;
+            s.persist_config();
         })
         .build(k)
         .key("lang-zh");
@@ -438,6 +531,7 @@ pub fn settings_dialog(
         .control_size(ControlSize::Small)
         .on_press(|s: &mut State| {
             s.appearance.language = Language::En;
+            s.persist_config();
         })
         .build(k)
         .key("lang-en");
@@ -467,6 +561,7 @@ pub fn settings_dialog(
     .on_choose(|s, id, tx| {
         s.appearance.code_font = (!id.is_empty()).then(|| id.to_owned());
         apply_fonts(&s.appearance, tx);
+        s.persist_config();
     })
     .build(k, &mut code_picker_overlays);
 
@@ -495,6 +590,7 @@ pub fn settings_dialog(
     .on_choose(|s, id, tx| {
         s.appearance.base_font = (!id.is_empty()).then(|| id.to_owned());
         apply_fonts(&s.appearance, tx);
+        s.persist_config();
     })
     .build(k, &mut base_picker_overlays);
 
@@ -763,5 +859,23 @@ mod tests {
             .count();
         assert_eq!(cjk_count, 1);
         assert_eq!(code_count, 1);
+    }
+
+    #[test]
+    fn persisted_config_round_trips_atomically() {
+        let dir = std::env::temp_dir().join(format!("mdx-cfg-test-{}", std::process::id()));
+        let path = dir.join("config.json");
+        let cfg = PersistedConfig {
+            theme: Theme::Dark,
+            language: Language::En,
+            base_font: Some("Inter".to_owned()),
+            code_font: Some("Geist Mono".to_owned()),
+            outline_width: 312.0,
+            recent: vec![PathBuf::from("README.md")],
+        };
+        save_config_to(&path, &cfg).expect("save config");
+        let loaded = load_config_from(&path).expect("load config");
+        assert_eq!(loaded, cfg);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
