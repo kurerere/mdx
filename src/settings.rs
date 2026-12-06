@@ -219,23 +219,18 @@ fn base_font_options(lang: Language) -> &'static [ComboboxOption] {
     OPTIONS[lang.index()].get_or_init(|| build_base_font_options(installed_families(), lang))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn theme_card(
     k: &Kit,
     key: &'static str,
     title: &'static str,
     preview_title: &'static str,
-    card_dark: bool,
     current: Theme,
-    system_dark: bool,
     target: Theme,
 ) -> El {
-    let explicit = current == target;
-    let system_match = current == Theme::System && system_dark == card_dark;
-    let (border_width, border_color) = if explicit {
+    let card_dark = target == Theme::Dark;
+    let selected = current == target;
+    let (border_width, border_color) = if selected {
         (2.0, k.c.border_focus)
-    } else if system_match {
-        (1.5, k.alpha(k.c.border_focus, 0.55))
     } else {
         (1.0, k.c.border_base)
     };
@@ -312,13 +307,12 @@ fn theme_card(
         .justify_between()
         .a11y_hidden()
         .child(text(title).font(k.ty.ui_compact).color(k.c.text_base));
-    if explicit || system_match {
-        let check_color = if explicit {
-            k.c.text_accent
-        } else {
-            k.alpha(k.c.text_accent, 0.7)
-        };
-        card_header = card_header.child(icon(k.glyph.check, 13.0).color(check_color));
+    if selected {
+        card_header = card_header.child(
+            icon(k.glyph.check, 13.0)
+                .key(format!("{key}-check"))
+                .color(k.c.text_accent),
+        );
     }
 
     let card = col()
@@ -410,9 +404,7 @@ pub fn settings_dialog(
             "theme-card-light",
             t.theme_light,
             t.markdown_preview_sample,
-            false,
             s.appearance.theme,
-            system_dark,
             Theme::Light,
         ))
         .child(theme_card(
@@ -420,9 +412,7 @@ pub fn settings_dialog(
             "theme-card-dark",
             t.theme_dark,
             t.markdown_preview_sample,
-            true,
             s.appearance.theme,
-            system_dark,
             Theme::Dark,
         ));
 

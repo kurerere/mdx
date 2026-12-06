@@ -6883,26 +6883,47 @@ mod tests {
 
     #[test]
     fn settings_switches_light_dark_and_system_themes() {
-        let env = Env {
-            system_dark: true,
-            scale: 2.0,
-        };
-        let mut rt = Runtime::new(State::default(), view, DEFAULT_WINDOW_SIZE, env);
-        rt.frame(0.0);
+        for system_dark in [true, false] {
+            let env = Env {
+                system_dark,
+                scale: 2.0,
+            };
+            let mut rt = Runtime::new(State::default(), view, DEFAULT_WINDOW_SIZE, env);
+            rt.frame(0.0);
 
-        click(&mut rt, "settings-button");
-        assert_eq!(rt.state.appearance.theme, Theme::Light);
+            click(&mut rt, "settings-button");
+            assert_eq!(rt.state.appearance.theme, Theme::Light);
+            assert!(rt.find("theme-card-light-check").is_some());
+            assert!(rt.find("theme-card-dark-check").is_none());
 
-        click(&mut rt, "theme-card-dark");
-        assert_eq!(rt.state.appearance.theme, Theme::Dark);
+            click(&mut rt, "theme-card-dark");
+            assert_eq!(rt.state.appearance.theme, Theme::Dark);
+            assert!(rt.find("theme-card-light-check").is_none());
+            assert!(rt.find("theme-card-dark-check").is_some());
 
-        click(&mut rt, "theme-card-light");
-        assert_eq!(rt.state.appearance.theme, Theme::Light);
+            click(&mut rt, "theme-card-light");
+            assert_eq!(rt.state.appearance.theme, Theme::Light);
+            assert!(rt.find("theme-card-light-check").is_some());
+            assert!(rt.find("theme-card-dark-check").is_none());
 
-        click(&mut rt, "theme-system");
-        assert_eq!(rt.state.appearance.theme, Theme::System);
-        assert!(rt.state.appearance.theme.is_dark(true));
-        assert!(!rt.state.appearance.theme.is_dark(false));
+            click(&mut rt, "theme-system");
+            assert_eq!(rt.state.appearance.theme, Theme::System);
+            assert!(rt.state.appearance.theme.is_dark(true));
+            assert!(!rt.state.appearance.theme.is_dark(false));
+            assert!(rt.find("theme-card-light-check").is_none());
+            assert!(rt.find("theme-card-dark-check").is_none());
+
+            click(&mut rt, "theme-system");
+            if system_dark {
+                assert_eq!(rt.state.appearance.theme, Theme::Dark);
+                assert!(rt.find("theme-card-light-check").is_none());
+                assert!(rt.find("theme-card-dark-check").is_some());
+            } else {
+                assert_eq!(rt.state.appearance.theme, Theme::Light);
+                assert!(rt.find("theme-card-light-check").is_some());
+                assert!(rt.find("theme-card-dark-check").is_none());
+            }
+        }
     }
 
     #[test]
