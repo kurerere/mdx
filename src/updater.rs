@@ -6,18 +6,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rune::{
-    AppHandle, Color, Cursor, Curve, Easing, El, LineCap, MotionIntent, ScrollSpec, Shape, Spring,
-    SpringPair, TextStyle, Transition, Tx, col, el, icon, row, text,
+    AppHandle, Color, Cursor, Curve, Easing, El, Family, LineCap, MotionIntent, ScrollSpec, Shape,
+    Spring, SpringPair, TextStyle, Transition, Tx, col, el, icon, row, text,
 };
-use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit};
-use serde::Deserialize;
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, Dialog, Kit, Markdown, MarkdownStyle, ScrollBar,
+};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::State;
 use crate::i18n::{
-    strings, update_available_tooltip, update_downloading_tooltip, update_ready_tooltip,
-    update_restart_prompt,
+    changelog_updated_title, strings, update_available_tooltip, update_downloading_tooltip,
+    update_ready_tooltip, update_restart_prompt,
 };
+use crate::table::subtle_scrollbar_style;
 
 pub const GITHUB_OWNER: &str = "kurerere";
 pub const GITHUB_REPO: &str = "mdx";
@@ -100,10 +103,89 @@ impl UpdatePhase {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingChangelog {
+    pub from_version: Option<String>,
+    pub version: String,
+    pub tag: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub html_url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StartupChangelogAction {
+    None,
+    ShowImmediate(PendingChangelog),
+    FetchRemoteTag {
+        from_version: String,
+        version: String,
+        tag: String,
+    },
+}
+
+fn normalize_version(raw: &str) -> String {
+    raw.trim().trim_start_matches(['v', 'V']).to_owned()
+}
+
+fn parse_semver(raw: &str) -> Option<semver::Version> {
+    semver::Version::parse(&normalize_version(raw)).ok()
+}
+
+fn versions_match(a: &str, b: &str) -> bool {
+    match (parse_semver(a), parse_semver(b)) {
+        (Some(va), Some(vb)) => va == vb,
+        _ => {
+            let na = normalize_version(a);
+            let nb = normalize_version(b);
+            !na.is_empty() && na == nb
+        }
+    }
+}
+
+fn is_newer_version(prev: &str, current: &str) -> bool {
+    matches!(
+        (parse_semver(prev), parse_semver(current)),
+        (Some(p), Some(c)) if c > p
+    )
+}
+
+pub fn resolve_startup_changelog(
+    current_version: &str,
+    last_seen: Option<&str>,
+    pending: Option<PendingChangelog>,
+) -> StartupChangelogAction {
+    if let Some(mut p) = pending
+        && versions_match(&p.version, current_version)
+    {
+        if p.from_version.is_none() {
+            p.from_version = last_seen
+                .filter(|prev| !versions_match(prev, current_version))
+                .map(normalize_version);
+        }
+        return StartupChangelogAction::ShowImmediate(p);
+    }
+
+    if let Some(prev) = last_seen
+        && is_newer_version(prev, current_version)
+    {
+        let ver = normalize_version(current_version);
+        return StartupChangelogAction::FetchRemoteTag {
+            from_version: normalize_version(prev),
+            version: ver.clone(),
+            tag: format!("v{ver}"),
+        };
+    }
+
+    StartupChangelogAction::None
+}
+
 #[derive(Default)]
 pub struct UpdaterState {
     pub phase: UpdatePhase,
     pub dialog: Option<UpdateDialogKind>,
+    pub changelog: Option<PendingChangelog>,
     pub display_progress: f32,
     pub target_progress: f32,
     pub indeterminate_phase: f32,
@@ -149,12 +231,33 @@ impl UpdaterState {
             UpdatePhase::Failed { .. } => UpdateDialogKind::Error,
         };
         tx.animated();
+        self.changelog = None;
         self.dialog = Some(kind);
     }
 
     pub fn close_dialog(&mut self, tx: &mut Tx) {
         tx.animated();
         self.dialog = None;
+    }
+
+    pub fn has_open_dialog(&self) -> bool {
+        self.dialog.is_some() || self.changelog.is_some()
+    }
+
+    pub fn show_changelog(&mut self, changelog: PendingChangelog, tx: &mut Tx) {
+        tx.animated();
+        self.changelog = Some(changelog);
+    }
+
+    pub fn show_changelog_if_idle(&mut self, changelog: PendingChangelog, tx: &mut Tx) {
+        if self.dialog.is_none() {
+            self.show_changelog(changelog, tx);
+        }
+    }
+
+    pub fn close_changelog(&mut self, tx: &mut Tx) {
+        tx.animated();
+        self.changelog = None;
     }
 
     pub fn start_download(&mut self, tx: &mut Tx) {
@@ -323,48 +426,6 @@ impl UpdaterState {
         tx.animated();
     }
 
-    pub fn confirm_restart(&mut self, tx: &mut Tx) {
-        let UpdatePhase::ReadyToRestart {
-            release,
-            staged_binary,
-            staging_dir,
-        } = &self.phase
-        else {
-            return;
-        };
-        let target_exe = match self
-            .current_exe
-            .clone()
-            .or_else(|| std::env::current_exe().ok())
-        {
-            Some(path) => path,
-            None => {
-                self.phase = UpdatePhase::Failed {
-                    release: release.clone(),
-                    message: "Unable to resolve current executable path".to_owned(),
-                };
-                self.dialog = Some(UpdateDialogKind::Error);
-                tx.animated();
-                return;
-            }
-        };
-
-        match apply_update_and_relaunch(&target_exe, staged_binary, staging_dir, &release.version) {
-            Ok(()) => {
-                self.dialog = None;
-                tx.quit();
-            }
-            Err(message) => {
-                self.phase = UpdatePhase::Failed {
-                    release: release.clone(),
-                    message,
-                };
-                self.dialog = Some(UpdateDialogKind::Error);
-                tx.animated();
-            }
-        }
-    }
-
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         let active = matches!(
             self.phase,
@@ -435,6 +496,58 @@ impl UpdaterState {
         };
         self.display_progress = 1.0;
         self.target_progress = 1.0;
+    }
+}
+
+pub fn confirm_restart(s: &mut State, tx: &mut Tx) {
+    let UpdatePhase::ReadyToRestart {
+        release,
+        staged_binary,
+        staging_dir,
+    } = s.updater.phase.clone()
+    else {
+        return;
+    };
+    let target_exe = match s
+        .updater
+        .current_exe
+        .clone()
+        .or_else(|| std::env::current_exe().ok())
+    {
+        Some(path) => path,
+        None => {
+            s.updater.phase = UpdatePhase::Failed {
+                release,
+                message: "Unable to resolve current executable path".to_owned(),
+            };
+            s.updater.dialog = Some(UpdateDialogKind::Error);
+            tx.animated();
+            return;
+        }
+    };
+
+    let pending = PendingChangelog {
+        from_version: Some(current_app_version()),
+        version: release.version.clone(),
+        tag: release.tag.clone(),
+        notes: release.notes.clone(),
+        html_url: release.html_url.clone(),
+    };
+    let prev_pending = s.pending_changelog.replace(pending);
+    s.persist_config();
+
+    match apply_update_and_relaunch(&target_exe, &staged_binary, &staging_dir, &release.version) {
+        Ok(()) => {
+            s.updater.dialog = None;
+            tx.quit();
+        }
+        Err(message) => {
+            s.pending_changelog = prev_pending;
+            s.persist_config();
+            s.updater.phase = UpdatePhase::Failed { release, message };
+            s.updater.dialog = Some(UpdateDialogKind::Error);
+            tx.animated();
+        }
     }
 }
 
@@ -659,6 +772,105 @@ fn http_agent(timeout: Duration) -> ureq::Agent {
         .timeout_global(Some(timeout))
         .build();
     config.into()
+}
+
+pub fn parse_github_release_changelog(
+    json: &str,
+    from_version: Option<String>,
+    expected_version: &str,
+) -> Result<Option<PendingChangelog>, String> {
+    let release: GithubRelease =
+        serde_json::from_str(json).map_err(|e| format!("Invalid release JSON: {e}"))?;
+    if release.draft {
+        return Ok(None);
+    }
+
+    let notes = release.body.unwrap_or_default().trim().to_owned();
+    if notes.is_empty() {
+        return Ok(None);
+    }
+
+    let version = parse_semver(&release.tag_name)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| normalize_version(expected_version));
+    let tag = if release.tag_name.trim().is_empty() {
+        format!("v{version}")
+    } else {
+        release.tag_name
+    };
+    let html_url = if release.html_url.trim().is_empty() {
+        format!("https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/tag/{tag}")
+    } else {
+        release.html_url
+    };
+
+    Ok(Some(PendingChangelog {
+        from_version,
+        version,
+        tag,
+        notes,
+        html_url,
+    }))
+}
+
+pub fn fetch_release_changelog_by_tag(
+    from_version: Option<String>,
+    version: &str,
+    tag: &str,
+) -> Result<Option<PendingChangelog>, String> {
+    let url = std::env::var("MDX_RELEASE_TAG_ENDPOINT")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            format!("https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/tags/{tag}")
+        });
+
+    let app_ver = current_app_version();
+    let user_agent = format!("mdx/{app_ver}");
+    let agent = http_agent(CHECK_TIMEOUT);
+    let body = agent
+        .get(&url)
+        .header("User-Agent", &user_agent)
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|e| format!("Release notes fetch failed: {e}"))?
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("Failed reading release notes response: {e}"))?;
+
+    parse_github_release_changelog(&body, from_version, version)
+}
+
+pub fn spawn_changelog_fetch(
+    handle: AppHandle<State>,
+    from_version: String,
+    version: String,
+    tag: String,
+) {
+    if matches!(
+        std::env::var("MDX_DISABLE_UPDATE_CHECK")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE")
+    ) {
+        return;
+    }
+
+    std::thread::Builder::new()
+        .name("mdx-changelog-fetch".to_owned())
+        .spawn(move || {
+            let Ok(Some(changelog)) =
+                fetch_release_changelog_by_tag(Some(from_version), &version, &tag)
+            else {
+                return;
+            };
+            handle.update(move |s, tx| {
+                s.updater.show_changelog_if_idle(changelog, tx);
+            });
+        })
+        .ok();
 }
 
 pub fn check_for_update() -> Result<Option<ReleaseInfo>, String> {
@@ -1379,16 +1591,159 @@ pub fn update_indicator(s: &State, k: &Kit) -> Option<El> {
     Some(k.focus_ring(button, 2.0, 2.0))
 }
 
-pub fn update_dialog(s: &State, k: &Kit, overlays: &mut Vec<El>) {
+fn changelog_markdown_style(k: &Kit, width: f32) -> MarkdownStyle {
+    let hairline = k.alpha(k.c.text_base, if k.dark { 0.18 } else { 0.09 });
+    let soft_fill = k.alpha(k.c.text_base, if k.dark { 0.075 } else { 0.04 });
+    let code_fill = k.alpha(k.c.text_base, if k.dark { 0.09 } else { 0.032 });
+    MarkdownStyle::from_kit(k)
+        .text_width(width)
+        .prose_width(width)
+        .prose_center(false)
+        .body_font(TextStyle::new(13.0, 400.0).lh(20.0))
+        .heading_font(1, TextStyle::new(15.5, 600.0).lh(22.0))
+        .heading_font(2, TextStyle::new(14.5, 600.0).lh(20.0))
+        .heading_font(3, TextStyle::new(13.5, 600.0).lh(19.0))
+        .heading_font(4, TextStyle::new(13.0, 600.0).lh(19.0))
+        .paragraph_margin(0.0, 8.0)
+        .heading_margin(1, 4.0, 6.0)
+        .heading_margin(2, 10.0, 6.0)
+        .heading_margin(3, 8.0, 4.0)
+        .list_margin(2.0, 8.0)
+        .code_margin(6.0, 10.0)
+        .inline_code_bg(k.alpha(k.c.text_base, if k.dark { 0.12 } else { 0.06 }))
+        .code_block(code_fill, hairline)
+        .code_block_padding(10.0, 8.0)
+        .code_block_font(TextStyle::new(12.0, 400.0).family(Family::Mono).lh(18.0))
+        .table_outline(Some(hairline))
+        .table_rules(hairline)
+        .table_header_rule(hairline)
+        .table_header_fill(soft_fill)
+}
+
+fn render_release_notes(
+    notes: &str,
+    key: &'static str,
+    k: &Kit,
+    content_width: f32,
+    max_height: f32,
+) -> El {
+    let inner_width = (content_width - 24.0).max(180.0);
+    let md = Markdown::new(notes)
+        .selectable(true)
+        .wrap_anywhere(true)
+        .style(changelog_markdown_style(k, inner_width))
+        .on_link_tx(|_: &mut State, url, tx| {
+            let _ = tx.open_url(url);
+        })
+        .build(k);
+
+    let scroller = col()
+        .w_full()
+        .max_h(max_height)
+        .padding(12.0)
+        .radius(8.0)
+        .fill(k.c.layer_02)
+        .border(0.5, k.c.border_muted)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(md);
+
+    col()
+        .key(key)
+        .w_full()
+        .px(16.0)
+        .pb(12.0)
+        .child(ScrollBar::scroll_bar_styled(
+            scroller,
+            subtle_scrollbar_style(k),
+        ))
+}
+
+pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<El>) {
+    let lang = s.appearance.language;
+    let t = strings(lang);
+
     let Some(dialog_kind) = s.updater.dialog else {
+        if let Some(changelog) = &s.updater.changelog {
+            let dialog_w = 480.0_f32.min((viewport[0] - 40.0).max(320.0));
+            let notes_max_h = 320.0_f32.min((viewport[1] - 200.0).max(140.0));
+            let mut dialog = Dialog::new(
+                "changelog",
+                changelog_updated_title(lang, &changelog.version),
+            )
+            .open(true)
+            .width(dialog_w)
+            .fit()
+            .close_label(t.changelog_dismiss)
+            .on_close(|s: &mut State| {
+                s.updater.changelog = None;
+            });
+
+            if let Some(from) = &changelog.from_version
+                && !from.trim().is_empty()
+                && !versions_match(from, &changelog.version)
+            {
+                dialog = dialog.description(format!(
+                    "v{} → v{}",
+                    normalize_version(from),
+                    normalize_version(&changelog.version)
+                ));
+            }
+
+            let body = if !changelog.notes.trim().is_empty() {
+                render_release_notes(
+                    &changelog.notes,
+                    "changelog-notes",
+                    k,
+                    dialog_w - 32.0,
+                    notes_max_h,
+                )
+            } else {
+                col()
+                    .key("changelog-notes")
+                    .w_full()
+                    .px(16.0)
+                    .pb(12.0)
+                    .child(
+                        text(t.changelog_empty)
+                            .font(k.ty.ui.lh(19.0))
+                            .color(k.c.text_muted)
+                            .w_full(),
+                    )
+            };
+
+            let mut footer = row().gap(8.0).center_y();
+            let release_url = changelog.html_url.trim().to_owned();
+            if !release_url.is_empty() {
+                footer = footer.child(
+                    Button::new(t.changelog_view_release)
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Regular)
+                        .on_press_tx(move |_: &mut State, tx| {
+                            let _ = tx.open_url(&release_url);
+                        })
+                        .build(k)
+                        .key("changelog-open-release"),
+                );
+            }
+            footer = footer.child(
+                Button::new(t.changelog_dismiss)
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Regular)
+                    .on_press_tx(|s: &mut State, tx| s.updater.close_changelog(tx))
+                    .build(k)
+                    .key("changelog-dismiss"),
+            );
+
+            dialog.child(body).footer(footer).build(k, overlays);
+        }
         return;
     };
     let Some(release) = s.updater.phase.release() else {
         return;
     };
 
-    let lang = s.appearance.language;
-    let t = strings(lang);
     let current = current_app_version();
 
     match dialog_kind {
@@ -1403,34 +1758,14 @@ pub fn update_dialog(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                     s.updater.dialog = None;
                 });
 
-            if !release.notes.is_empty() {
-                dialog = dialog.child(
-                    col()
-                        .key("update-notes")
-                        .w_full()
-                        .max_h(180.0)
-                        .px(16.0)
-                        .pb(12.0)
-                        .child(
-                            col()
-                                .w_full()
-                                .max_h(168.0)
-                                .padding(12.0)
-                                .radius(8.0)
-                                .fill(k.c.layer_02)
-                                .border(0.5, k.c.border_muted)
-                                .scroll(ScrollSpec {
-                                    stick_bottom: false,
-                                })
-                                .child(
-                                    text(release.notes.clone())
-                                        .font(k.ty.ui.lh(19.0))
-                                        .color(k.c.text_muted)
-                                        .wrap()
-                                        .w_full(),
-                                ),
-                        ),
-                );
+            if !release.notes.trim().is_empty() {
+                dialog = dialog.child(render_release_notes(
+                    &release.notes,
+                    "update-notes",
+                    k,
+                    420.0 - 32.0,
+                    180.0,
+                ));
             }
 
             let footer = row()
@@ -1592,7 +1927,7 @@ pub fn update_dialog(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                     Button::new(t.update_restart_now)
                         .variant(ButtonVariant::Contrast)
                         .control_size(ControlSize::Regular)
-                        .on_press_tx(|s: &mut State, tx| s.updater.confirm_restart(tx))
+                        .on_press_tx(confirm_restart)
                         .build(k)
                         .key("update-confirm-restart"),
                 );
@@ -1976,5 +2311,115 @@ mod tests {
         assert!(!is_windows_installer_payload(Path::new(
             "mdx-v0.2.0-windows-x86_64.zip"
         )));
+    }
+
+    #[test]
+    fn resolve_startup_changelog_handles_pending_external_upgrade_fresh_and_same_version() {
+        let pending = PendingChangelog {
+            from_version: Some("0.1.2".to_owned()),
+            version: "0.2.0".to_owned(),
+            tag: "v0.2.0".to_owned(),
+            notes: "- New feature".to_owned(),
+            html_url: "https://example.test/v0.2.0".to_owned(),
+        };
+        assert_eq!(
+            resolve_startup_changelog("0.2.0", Some("0.1.2"), Some(pending.clone())),
+            StartupChangelogAction::ShowImmediate(pending.clone())
+        );
+
+        let missing_from = PendingChangelog {
+            from_version: None,
+            ..pending.clone()
+        };
+        assert_eq!(
+            resolve_startup_changelog("0.2.0", Some("v0.1.1"), Some(missing_from)),
+            StartupChangelogAction::ShowImmediate(PendingChangelog {
+                from_version: Some("0.1.1".to_owned()),
+                ..pending.clone()
+            })
+        );
+
+        // External upgrade: no pending_changelog, last_seen < current
+        assert_eq!(
+            resolve_startup_changelog("0.2.0", Some("0.1.2"), None),
+            StartupChangelogAction::FetchRemoteTag {
+                from_version: "0.1.2".to_owned(),
+                version: "0.2.0".to_owned(),
+                tag: "v0.2.0".to_owned(),
+            }
+        );
+
+        // Stale pending_changelog for an older version falls back to external upgrade check
+        let stale_pending = PendingChangelog {
+            version: "0.1.5".to_owned(),
+            ..pending
+        };
+        assert_eq!(
+            resolve_startup_changelog("0.2.0", Some("0.1.2"), Some(stale_pending)),
+            StartupChangelogAction::FetchRemoteTag {
+                from_version: "0.1.2".to_owned(),
+                version: "0.2.0".to_owned(),
+                tag: "v0.2.0".to_owned(),
+            }
+        );
+
+        // Fresh install, same version, and downgrade do not prompt
+        assert_eq!(
+            resolve_startup_changelog("0.2.0", None, None),
+            StartupChangelogAction::None
+        );
+        assert_eq!(
+            resolve_startup_changelog("0.2.0", Some("0.2.0"), None),
+            StartupChangelogAction::None
+        );
+        assert_eq!(
+            resolve_startup_changelog("0.1.2", Some("0.2.0"), None),
+            StartupChangelogAction::None
+        );
+    }
+
+    #[test]
+    fn parse_github_release_changelog_extracts_notes_and_skips_draft_or_empty() {
+        let json = sample_release_json("v0.2.0", false, false);
+        let parsed = parse_github_release_changelog(&json, Some("0.1.2".to_owned()), "0.2.0")
+            .unwrap()
+            .expect("release changelog");
+        assert_eq!(parsed.from_version.as_deref(), Some("0.1.2"));
+        assert_eq!(parsed.version, "0.2.0");
+        assert_eq!(parsed.tag, "v0.2.0");
+        assert_eq!(parsed.notes, "Faster block loading and Mermaid support.");
+        assert_eq!(
+            parsed.html_url,
+            "https://github.com/kurerere/mdx/releases/tag/v0.2.0"
+        );
+
+        let draft = sample_release_json("v0.2.0", true, false);
+        assert!(
+            parse_github_release_changelog(&draft, None, "0.2.0")
+                .unwrap()
+                .is_none()
+        );
+
+        let empty_body = r#"{
+  "tag_name": "v0.2.0",
+  "draft": false,
+  "prerelease": false,
+  "body": "   ",
+  "html_url": ""
+}"#;
+        assert!(
+            parse_github_release_changelog(empty_body, None, "0.2.0")
+                .unwrap()
+                .is_none()
+        );
+
+        let fallback_url = "{\n  \"tag_name\": \"v0.2.0\",\n  \"draft\": false,\n  \"prerelease\": false,\n  \"body\": \"## Changes\\n- Fixed bug\",\n  \"html_url\": \"\"\n}";
+        let parsed_fallback = parse_github_release_changelog(fallback_url, None, "0.2.0")
+            .unwrap()
+            .expect("fallback url");
+        assert_eq!(
+            parsed_fallback.html_url,
+            "https://github.com/kurerere/mdx/releases/tag/v0.2.0"
+        );
     }
 }

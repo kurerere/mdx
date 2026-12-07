@@ -1768,6 +1768,8 @@ pub(crate) struct State {
     window_size: Option<(f32, f32)>,
     window_maximized: bool,
     window_config_save_at: Option<f64>,
+    pub(crate) last_seen_version: Option<String>,
+    pub(crate) pending_changelog: Option<updater::PendingChangelog>,
     unsaved_confirm: Option<UnsavedConfirmAction>,
     pending_after_save: Option<UnsavedConfirmAction>,
     pub(crate) appearance: AppearanceSettings,
@@ -1794,6 +1796,8 @@ impl Default for State {
             window_size: None,
             window_maximized: false,
             window_config_save_at: None,
+            last_seen_version: None,
+            pending_changelog: None,
             unsaved_confirm: None,
             pending_after_save: None,
             appearance: AppearanceSettings::default(),
@@ -1844,6 +1848,8 @@ impl State {
             window_width: self.window_size.map(|(w, _)| w),
             window_height: self.window_size.map(|(_, h)| h),
             window_maximized: self.window_maximized,
+            last_seen_version: self.last_seen_version.clone(),
+            pending_changelog: self.pending_changelog.clone(),
             recent: self.recent.clone(),
         };
         let _ = settings::save_config_to(path, &cfg);
@@ -1871,11 +1877,32 @@ impl State {
         }
         self.window_size = sanitize_window_size(cfg.window_width, cfg.window_height);
         self.window_maximized = cfg.window_maximized;
+        self.last_seen_version = cfg.last_seen_version;
+        self.pending_changelog = cfg.pending_changelog;
         self.recent = cfg.recent;
         self.recent.truncate(MAX_RECENT_FILES);
         if let Some(tx) = tx {
             settings::apply_fonts(&self.appearance, tx);
         }
+    }
+
+    fn consume_startup_changelog(
+        &mut self,
+        current_version: &str,
+    ) -> updater::StartupChangelogAction {
+        let had_pending = self.pending_changelog.is_some();
+        let pending = self.pending_changelog.take();
+        let action = updater::resolve_startup_changelog(
+            current_version,
+            self.last_seen_version.as_deref(),
+            pending,
+        );
+        if self.last_seen_version.as_deref() != Some(current_version) || had_pending {
+            self.last_seen_version = Some(current_version.to_owned());
+            self.pending_changelog = None;
+            self.persist_config();
+        }
+        action
     }
 
     #[cfg(test)]
@@ -2814,7 +2841,7 @@ fn toggle_document_mode(s: &mut State) {
 }
 
 fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.updater.dialog.is_some() || s.unsaved_confirm.is_some() {
+    if s.updater.has_open_dialog() || s.unsaved_confirm.is_some() {
         return false;
     }
     let cmd_ch = format::command_char(&ev.key);
@@ -6945,7 +6972,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .unwrap_or([DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT]);
     settings_dialog(s, &k, cx.system_dark(), viewport, &mut overlays);
     unsaved_confirm_dialog(s, &k, &mut overlays);
-    updater::update_dialog(s, &k, &mut overlays);
+    updater::update_dialog(s, &k, viewport, &mut overlays);
     rune_kit::root(base, overlays)
 }
 
@@ -7272,6 +7299,29 @@ fn main() {
                 set_scene_ready(s);
                 s.updater.dialog = Some(updater::UpdateDialogKind::ConfirmRestart);
             }),
+            ("update-changelog", |s| {
+                load_scene_doc(s);
+                let rel = scene_release_info();
+                s.updater.changelog = Some(updater::PendingChangelog {
+                    from_version: Some("0.1.2".to_owned()),
+                    version: rel.version,
+                    tag: rel.tag,
+                    notes: rel.notes,
+                    html_url: rel.html_url,
+                });
+            }),
+            ("update-changelog-dark", |s| {
+                load_scene_doc(s);
+                s.appearance.theme = Theme::Dark;
+                let rel = scene_release_info();
+                s.updater.changelog = Some(updater::PendingChangelog {
+                    from_version: Some("0.1.2".to_owned()),
+                    version: rel.version,
+                    tag: rel.tag,
+                    notes: rel.notes,
+                    html_url: rel.html_url,
+                });
+            }),
         ],
         families: (settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT),
         min_size: Some(MIN_WINDOW_SIZE),
@@ -7310,12 +7360,27 @@ fn main() {
     if !headless {
         let handle = app.handle();
         let bind_handle = handle.clone();
+        let fetch_handle = handle.clone();
         let current_exe = std::env::current_exe().ok();
         let initial_paths: Vec<PathBuf> = rune::extra_args().iter().map(PathBuf::from).collect();
         handle.update(move |s, tx| {
             s.default_editor_backend = Arc::new(default_editor::SystemDefaultEditorBackend);
             s.updater.bind_runtime(bind_handle, current_exe);
             settings::apply_fonts(&s.appearance, tx);
+            let current_ver = updater::current_app_version();
+            match s.consume_startup_changelog(&current_ver) {
+                updater::StartupChangelogAction::ShowImmediate(changelog) => {
+                    s.updater.show_changelog(changelog, tx);
+                }
+                updater::StartupChangelogAction::FetchRemoteTag {
+                    from_version,
+                    version,
+                    tag,
+                } => {
+                    updater::spawn_changelog_fetch(fetch_handle, from_version, version, tag);
+                }
+                updater::StartupChangelogAction::None => {}
+            }
             if !initial_paths.is_empty() {
                 open_initial_paths(s, &initial_paths);
             }
@@ -13346,5 +13411,134 @@ mod tests {
             (DEFAULT_WINDOW_SIZE, true)
         );
         assert_eq!(startup_window_config(None), (DEFAULT_WINDOW_SIZE, false));
+    }
+
+    #[test]
+    fn p0_upgrade_changelog_dialog_shows_once_fits_viewports_and_dismisses() {
+        let dir = std::env::temp_dir().join(format!("mdx-changelog-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+
+        let pending = updater::PendingChangelog {
+            from_version: Some("0.1.2".to_owned()),
+            version: "0.2.0".to_owned(),
+            tag: "v0.2.0".to_owned(),
+            notes: "## What's New\n\n- Remember window size\n- Show changelog after upgrade\n\n```rust\nprintln!(\"hello\");\n```".to_owned(),
+            html_url: "https://github.com/kurerere/mdx/releases/tag/v0.2.0".to_owned(),
+        };
+        let initial_cfg = settings::PersistedConfig {
+            last_seen_version: Some("0.1.2".to_owned()),
+            pending_changelog: Some(pending.clone()),
+            ..Default::default()
+        };
+        settings::save_config_to(&cfg_path, &initial_cfg).expect("save initial config");
+
+        for vp in [DEFAULT_WINDOW_SIZE, MIN_WINDOW_SIZE] {
+            let mut state = State::default();
+            state.load_config(cfg_path.clone(), None);
+            let mut rt = Runtime::new(
+                state,
+                view,
+                vp,
+                Env {
+                    system_dark: false,
+                    scale: 2.0,
+                },
+            );
+            rt.update(|s, tx| {
+                if vp == DEFAULT_WINDOW_SIZE {
+                    match s.consume_startup_changelog("0.2.0") {
+                        updater::StartupChangelogAction::ShowImmediate(changelog) => {
+                            s.updater.show_changelog(changelog, tx);
+                        }
+                        other => panic!("expected ShowImmediate, got {other:?}"),
+                    }
+                } else {
+                    s.updater.show_changelog(pending.clone(), tx);
+                }
+            });
+            rt.frame(1.0 / 60.0);
+
+            let dialog = element_info(&rt, "changelog-dialog");
+            assert_in_viewport(&dialog, vp);
+            assert!(rt.find("changelog-notes").is_some());
+            assert!(rt.find("changelog-open-release").is_some());
+            assert!(rt.find("changelog-dismiss").is_some());
+
+            // Shortcuts must be suppressed while changelog dialog is open.
+            rt.update(|s, tx| {
+                let intercepted = handle_key(
+                    s,
+                    &KeyEvent {
+                        key: Key::Text(",".into()),
+                        mods: Mods {
+                            cmd: true,
+                            ..Mods::default()
+                        },
+                    },
+                    tx,
+                );
+                assert!(!intercepted);
+                assert!(s.settings.is_none());
+            });
+
+            click(&mut rt, "changelog-dismiss");
+            rt.frame(1.0 / 60.0);
+            assert!(rt.find("changelog-dialog").is_none());
+            assert!(!rt.state.updater.has_open_dialog());
+        }
+
+        // Persisted state should have cleared pending_changelog and updated last_seen_version.
+        let reloaded_cfg = settings::load_config_from(&cfg_path).expect("reload config");
+        assert_eq!(reloaded_cfg.last_seen_version.as_deref(), Some("0.2.0"));
+        assert_eq!(reloaded_cfg.pending_changelog, None);
+
+        // Next launch on the same version must not show changelog again.
+        let mut second_launch = State::default();
+        second_launch.load_config(cfg_path.clone(), None);
+        assert_eq!(
+            second_launch.consume_startup_changelog("0.2.0"),
+            updater::StartupChangelogAction::None
+        );
+
+        // External upgrade (without pending_changelog) returns FetchRemoteTag and respects active dialogs.
+        let ext_cfg = settings::PersistedConfig {
+            last_seen_version: Some("0.1.2".to_owned()),
+            pending_changelog: None,
+            ..Default::default()
+        };
+        settings::save_config_to(&cfg_path, &ext_cfg).expect("save external upgrade config");
+        let mut rt_ext = Runtime::new(
+            State::default(),
+            view,
+            DEFAULT_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 2.0,
+            },
+        );
+        rt_ext.update(|s, tx| {
+            s.load_config(cfg_path.clone(), Some(tx));
+            assert_eq!(
+                s.consume_startup_changelog("0.2.0"),
+                updater::StartupChangelogAction::FetchRemoteTag {
+                    from_version: "0.1.2".to_owned(),
+                    version: "0.2.0".to_owned(),
+                    tag: "v0.2.0".to_owned(),
+                }
+            );
+            // Does not override an already open updater dialog.
+            s.updater.set_available(scene_release_info());
+            s.updater.dialog = Some(updater::UpdateDialogKind::ConfirmUpdate);
+            s.updater.show_changelog_if_idle(pending.clone(), tx);
+            assert!(s.updater.changelog.is_none());
+
+            // Shows when idle.
+            s.updater.dialog = None;
+            s.updater.show_changelog_if_idle(pending.clone(), tx);
+            assert_eq!(s.updater.changelog, Some(pending.clone()));
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

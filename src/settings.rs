@@ -133,6 +133,8 @@ pub struct PersistedConfig {
     pub window_width: Option<f32>,
     pub window_height: Option<f32>,
     pub window_maximized: bool,
+    pub last_seen_version: Option<String>,
+    pub pending_changelog: Option<crate::updater::PendingChangelog>,
     pub recent: Vec<PathBuf>,
 }
 
@@ -147,6 +149,8 @@ impl Default for PersistedConfig {
             window_width: None,
             window_height: None,
             window_maximized: false,
+            last_seen_version: None,
+            pending_changelog: None,
             recent: Vec::new(),
         }
     }
@@ -1011,6 +1015,14 @@ mod tests {
             window_width: Some(1440.0),
             window_height: Some(900.0),
             window_maximized: true,
+            last_seen_version: Some("0.1.2".to_owned()),
+            pending_changelog: Some(crate::updater::PendingChangelog {
+                from_version: Some("0.1.1".to_owned()),
+                version: "0.1.2".to_owned(),
+                tag: "v0.1.2".to_owned(),
+                notes: "- Added window size persistence".to_owned(),
+                html_url: "https://github.com/kurerere/mdx/releases/tag/v0.1.2".to_owned(),
+            }),
             recent: vec![PathBuf::from("README.md")],
         };
         save_config_to(&path, &cfg).expect("save config");
@@ -1034,5 +1046,7 @@ mod tests {
         assert_eq!(parsed.window_width, None);
         assert_eq!(parsed.window_height, None);
         assert!(!parsed.window_maximized);
+        assert_eq!(parsed.last_seen_version, None);
+        assert_eq!(parsed.pending_changelog, None);
     }
 }

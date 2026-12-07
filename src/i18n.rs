@@ -154,6 +154,10 @@ pub struct Strings {
     pub update_open_release: &'static str,
     pub update_unsaved_warning: &'static str,
 
+    pub changelog_dismiss: &'static str,
+    pub changelog_view_release: &'static str,
+    pub changelog_empty: &'static str,
+
     pub unsaved_confirm_title: &'static str,
     pub unsaved_save: &'static str,
     pub unsaved_discard: &'static str,
@@ -292,6 +296,10 @@ pub static ZH: Strings = Strings {
     update_retry: "重试",
     update_open_release: "打开发布页",
     update_unsaved_warning: "当前有未保存的文档，建议先保存后再重启。",
+
+    changelog_dismiss: "知道了",
+    changelog_view_release: "查看发布页",
+    changelog_empty: "暂无更新说明。",
 
     unsaved_confirm_title: "是否保存更改？",
     unsaved_save: "保存",
@@ -432,6 +440,10 @@ pub static EN: Strings = Strings {
     update_open_release: "Open Release",
     update_unsaved_warning: "You have unsaved documents. Save them before restarting.",
 
+    changelog_dismiss: "Got it",
+    changelog_view_release: "View on GitHub",
+    changelog_empty: "No release notes.",
+
     unsaved_confirm_title: "Save changes?",
     unsaved_save: "Save",
     unsaved_discard: "Don't Save",
@@ -540,6 +552,13 @@ pub fn update_restart_prompt(lang: Language, version: &str) -> String {
     match lang {
         Language::Zh => format!("v{version} 已下载完成，是否立即重启以应用更新？"),
         Language::En => format!("v{version} is ready. Restart now to apply the update?"),
+    }
+}
+
+pub fn changelog_updated_title(lang: Language, version: &str) -> String {
+    match lang {
+        Language::Zh => format!("已更新至 v{version}"),
+        Language::En => format!("Updated to v{version}"),
     }
 }
 
