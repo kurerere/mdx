@@ -22,9 +22,9 @@
 - **个性化设置与系统集成**：
   - 浅色 / 深色 / 跟随系统主题切换，支持简体中文与 English 界面
   - 内置 `Inter`、`HarmonyOS Sans SC` 与 `Geist Mono` 字体，并支持选择系统已安装字体
-  - 自动持久化外观设置、大纲宽度与最近打开文件列表
+  - 自动持久化外观设置、窗口大小与最大化状态、大纲宽度与最近打开文件列表
   - 支持在设置中将 `mdx` 注册为默认 `.md` 编辑器（Windows / macOS `.app` / Linux），支持命令行传参打开文件
-  - 内置 GitHub Releases 更新检查、SHA-256 校验与一键下载重启更新
+  - 内置 GitHub Releases 更新检查、SHA-256 校验、一键下载重启更新与升级后 Changelog 提示
 
 ## 下载与安装
 
@@ -32,10 +32,10 @@
 
 | 平台 | 发布包 |
 | :--- | :--- |
-| Windows (`x86_64`) | `mdx-v0.1.2-windows-x86_64-setup.exe`（安装版，推荐） / `mdx-v0.1.2-windows-x86_64.zip`（便携版） |
-| macOS (`Apple Silicon`) | `mdx-v0.1.2-macos-aarch64.dmg`（或含 `mdx.app` 的 `.tar.gz`） |
-| macOS (`Intel`) | `mdx-v0.1.2-macos-x86_64.dmg`（或含 `mdx.app` 的 `.tar.gz`） |
-| Linux (`x86_64`) | `mdx-v0.1.2-linux-x86_64.tar.gz` |
+| Windows (`x86_64`) | `mdx-v0.1.3-windows-x86_64-setup.exe`（安装版，推荐） / `mdx-v0.1.3-windows-x86_64.zip`（便携版） |
+| macOS (`Apple Silicon`) | `mdx-v0.1.3-macos-aarch64.dmg`（或含 `mdx.app` 的 `.tar.gz`） |
+| macOS (`Intel`) | `mdx-v0.1.3-macos-x86_64.dmg`（或含 `mdx.app` 的 `.tar.gz`） |
+| Linux (`x86_64`) | `mdx-v0.1.3-linux-x86_64.tar.gz` |
 
 Windows 安装版默认以当前用户身份免 UAC 安装，并支持切换全体用户安装、创建桌面快捷方式、注册 `.md`/`.markdown` 文件关联、添加资源管理器右键菜单及加入 `PATH`；macOS 用户打开 `.dmg` 后将 `mdx.app` 拖入 `Applications` 即可；Windows 便携版 / Linux 解压后可直接运行，也可通过命令行传入 Markdown 文件路径启动：
 
