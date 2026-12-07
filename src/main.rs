@@ -43,12 +43,15 @@ use rich_md::{
     EditorBlock, RichBlockKind, apply_block_input_rule, apply_inline_input_rule, merge_rich_edits,
     new_rich_edit, split_rich_edit,
 };
+#[cfg(all(unix, not(target_os = "macos")))]
+use rune::WindowGeometry;
 use rune::{
     Align, App, AppIcon, AppSpec, ChromeInsets, CloseResponse, Color, Cursor, Curve, Cx, Drag,
     DragAutoScroll, Easing, Edge, El, FileDialogOptions, FileDialogResult, GrowthSpec, HelpKey,
     Icon, Key, KeyEvent, MAX_LIST_LEVEL, Orientation, Phase, PointerButton, QuitResponse,
     RichStyle, ScrollSpec, Side, Spring, SpringPair, TextEdit, TextHighlight, TextStyle, Titlebar,
-    Transition, Tx, Vec2, col, el, icon, memo, rich, row, set_app_icon_choice, text, text_input,
+    Transition, Tx, Vec2, WindowPlacement, col, el, icon, memo, rich, row, set_app_icon_choice,
+    text, text_input,
 };
 use rune_kit::shell::{
     TabDragState, TabItem, TabItemStatus, TabOrientation, TabOverflow, TabReorder, TabStrip,
@@ -74,6 +77,55 @@ pub(crate) const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
 pub(crate) const DEFAULT_WINDOW_HEIGHT: f32 = 800.0;
 pub(crate) const DEFAULT_WINDOW_SIZE: (f32, f32) = (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
 const MIN_WINDOW_SIZE: (f32, f32) = (640.0, 480.0);
+const MAX_WINDOW_SIZE: (f32, f32) = (16_384.0, 16_384.0);
+const WINDOW_CONFIG_SAVE_DEBOUNCE_SECS: f64 = 0.5;
+
+fn sanitize_window_size(width: Option<f32>, height: Option<f32>) -> Option<(f32, f32)> {
+    let (w, h) = (width?, height?);
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    Some((
+        w.round().clamp(MIN_WINDOW_SIZE.0, MAX_WINDOW_SIZE.0),
+        h.round().clamp(MIN_WINDOW_SIZE.1, MAX_WINDOW_SIZE.1),
+    ))
+}
+
+fn logical_window_size(physical_size: (u32, u32), scale: f64) -> Option<(f32, f32)> {
+    if physical_size.0 == 0 || physical_size.1 == 0 {
+        return None;
+    }
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    sanitize_window_size(
+        Some((f64::from(physical_size.0) / scale) as f32),
+        Some((f64::from(physical_size.1) / scale) as f32),
+    )
+}
+
+fn startup_window_config(cfg: Option<&settings::PersistedConfig>) -> ((f32, f32), bool) {
+    let size = cfg
+        .and_then(|c| sanitize_window_size(c.window_width, c.window_height))
+        .unwrap_or(DEFAULT_WINDOW_SIZE);
+    let maximized = cfg.is_some_and(|c| c.window_maximized);
+    (size, maximized)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn is_wayland_session() -> bool {
+    if let Ok(backend) = std::env::var("WINIT_UNIX_BACKEND") {
+        if backend.eq_ignore_ascii_case("x11") {
+            return false;
+        }
+        if backend.eq_ignore_ascii_case("wayland") {
+            return true;
+        }
+    }
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+}
 const PROSE_MAX_WIDTH: f32 = 760.0;
 const GUTTER_WIDTH: f32 = 68.0;
 const COLUMN_MAX_WIDTH: f32 = PROSE_MAX_WIDTH + GUTTER_WIDTH;
@@ -1713,6 +1765,9 @@ pub(crate) struct State {
     outline_minimap_open: bool,
     recent: Vec<PathBuf>,
     config_path: Option<PathBuf>,
+    window_size: Option<(f32, f32)>,
+    window_maximized: bool,
+    window_config_save_at: Option<f64>,
     unsaved_confirm: Option<UnsavedConfirmAction>,
     pending_after_save: Option<UnsavedConfirmAction>,
     pub(crate) appearance: AppearanceSettings,
@@ -1736,6 +1791,9 @@ impl Default for State {
             outline_minimap_open: false,
             recent: Vec::new(),
             config_path: None,
+            window_size: None,
+            window_maximized: false,
+            window_config_save_at: None,
             unsaved_confirm: None,
             pending_after_save: None,
             appearance: AppearanceSettings::default(),
@@ -1783,14 +1841,23 @@ impl State {
             base_font: self.appearance.base_font.clone(),
             code_font: self.appearance.code_font.clone(),
             outline_width: self.outline_width,
+            window_width: self.window_size.map(|(w, _)| w),
+            window_height: self.window_size.map(|(_, h)| h),
+            window_maximized: self.window_maximized,
             recent: self.recent.clone(),
         };
         let _ = settings::save_config_to(path, &cfg);
     }
 
-    fn load_config(&mut self, path: PathBuf, tx: Option<&mut Tx>) {
-        self.config_path = Some(path.clone());
-        let Some(cfg) = settings::load_config_from(&path) else {
+    fn apply_loaded_config(
+        &mut self,
+        path: PathBuf,
+        cfg: Option<settings::PersistedConfig>,
+        tx: Option<&mut Tx>,
+    ) {
+        self.config_path = Some(path);
+        self.window_config_save_at = None;
+        let Some(cfg) = cfg else {
             return;
         };
         self.appearance.theme = cfg.theme;
@@ -1802,11 +1869,94 @@ impl State {
                 .outline_width
                 .clamp(OUTLINE_MIN_WIDTH, OUTLINE_MAX_WIDTH);
         }
+        self.window_size = sanitize_window_size(cfg.window_width, cfg.window_height);
+        self.window_maximized = cfg.window_maximized;
         self.recent = cfg.recent;
         self.recent.truncate(MAX_RECENT_FILES);
         if let Some(tx) = tx {
             settings::apply_fonts(&self.appearance, tx);
         }
+    }
+
+    #[cfg(test)]
+    fn load_config(&mut self, path: PathBuf, tx: Option<&mut Tx>) {
+        let cfg = settings::load_config_from(&path);
+        self.apply_loaded_config(path, cfg, tx);
+    }
+
+    fn schedule_window_config_save(&mut self, tx: &mut Tx) {
+        if self.config_path.is_none() {
+            return;
+        }
+        let due = tx.clock() + WINDOW_CONFIG_SAVE_DEBOUNCE_SECS;
+        self.window_config_save_at = Some(due);
+        tx.wake_at(due);
+    }
+
+    fn poll_window_config_save(&mut self, now: f64) {
+        if self.window_config_save_at.is_some_and(|due| now >= due) {
+            self.window_config_save_at = None;
+            self.persist_config();
+        }
+    }
+
+    fn update_window_bounds(
+        &mut self,
+        restored_size: Option<(f32, f32)>,
+        maximized: bool,
+        tx: &mut Tx,
+    ) {
+        let mut should_save = false;
+        if self.window_maximized != maximized {
+            self.window_maximized = maximized;
+            should_save = true;
+        }
+        if let Some(size) = restored_size
+            && self.window_size != Some(size)
+        {
+            let first_default_sync = self.window_size.is_none() && size == DEFAULT_WINDOW_SIZE;
+            self.window_size = Some(size);
+            if !first_default_sync {
+                should_save = true;
+            }
+        }
+        if should_save {
+            self.schedule_window_config_save(tx);
+        }
+    }
+
+    fn record_window_placement(&mut self, placement: WindowPlacement, tx: &mut Tx) {
+        if placement.minimized || placement.full_screen {
+            return;
+        }
+        let restored_size = if placement.maximized {
+            placement
+                .restore
+                .and_then(|(_, size)| logical_window_size(size, placement.scale))
+        } else {
+            logical_window_size(placement.content_size, placement.scale)
+        };
+        self.update_window_bounds(restored_size, placement.maximized, tx);
+    }
+
+    #[cfg(any(test, all(unix, not(target_os = "macos"))))]
+    fn record_window_geometry_sample(
+        &mut self,
+        physical_size: (u32, u32),
+        scale: f64,
+        maximized: bool,
+        full_screen: bool,
+        tx: &mut Tx,
+    ) {
+        if full_screen || physical_size.0 == 0 || physical_size.1 == 0 {
+            return;
+        }
+        let restored_size = if maximized {
+            None
+        } else {
+            logical_window_size(physical_size, scale)
+        };
+        self.update_window_bounds(restored_size, maximized, tx);
     }
 
     fn commit_active_document_block(&mut self) {
@@ -6799,7 +6949,25 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     rune_kit::root(base, overlays)
 }
 
+fn handle_window_placement(s: &mut State, placement: WindowPlacement, tx: &mut Tx) -> bool {
+    s.record_window_placement(placement, tx);
+    false
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn handle_window_geometry(s: &mut State, geometry: WindowGeometry, tx: &mut Tx) -> bool {
+    s.record_window_geometry_sample(
+        geometry.physical_size,
+        geometry.scale_factor,
+        geometry.maximized,
+        geometry.full_screen,
+        tx,
+    );
+    false
+}
+
 fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    s.poll_window_config_save(now);
     s.updater.poll(now, tx)
 }
 
@@ -6883,7 +7051,19 @@ fn main() {
         s.next_tab_id = 2;
     }
 
-    let app = App::new(AppSpec::<State> {
+    let headless = is_headless_cli();
+    let startup_config = if !headless {
+        settings::default_config_path().map(|path| {
+            let loaded = settings::load_config_from(&path);
+            (path, loaded)
+        })
+    } else {
+        None
+    };
+    let (initial_window_size, initial_window_maximized) =
+        startup_window_config(startup_config.as_ref().and_then(|(_, cfg)| cfg.as_ref()));
+
+    let mut app = App::new(AppSpec::<State> {
         scenes: &[
             ("light", |s| {
                 load_scene_doc(s);
@@ -7096,9 +7276,10 @@ fn main() {
         families: (settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT),
         min_size: Some(MIN_WINDOW_SIZE),
         poll: Some(poll_app),
-        ..AppSpec::new("mdx", DEFAULT_WINDOW_SIZE, State::default, view)
+        ..AppSpec::new("mdx", initial_window_size, State::default, view)
     })
     .centered()
+    .maximized(initial_window_maximized)
     .titlebar(Titlebar::new(TITLEBAR_HEIGHT))
     .on_key_capture(handle_key)
     .on_open_files(|s, paths, _| open_initial_paths(s, paths))
@@ -7107,11 +7288,26 @@ fn main() {
             s.refresh_default_editor_status();
         }
     })
+    .on_placement(handle_window_placement)
     .on_close_request(handle_close_request)
     .on_quit_request(handle_quit_request)
-    .on_close(|s, _| s.persist_config());
+    .on_close(|s, _| s.persist_config())
+    .on_quit(|s, _| s.persist_config());
 
-    if !is_headless_cli() {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if !headless && is_wayland_session() {
+        app = app.on_window_geometry(handle_window_geometry);
+    }
+
+    if let Some((cfg_path, loaded_cfg)) = startup_config {
+        app = app.init(move || {
+            let mut state = State::default();
+            state.apply_loaded_config(cfg_path, loaded_cfg, None);
+            state
+        });
+    }
+
+    if !headless {
         let handle = app.handle();
         let bind_handle = handle.clone();
         let current_exe = std::env::current_exe().ok();
@@ -7119,9 +7315,7 @@ fn main() {
         handle.update(move |s, tx| {
             s.default_editor_backend = Arc::new(default_editor::SystemDefaultEditorBackend);
             s.updater.bind_runtime(bind_handle, current_exe);
-            if let Some(cfg_path) = settings::default_config_path() {
-                s.load_config(cfg_path, Some(tx));
-            }
+            settings::apply_fonts(&s.appearance, tx);
             if !initial_paths.is_empty() {
                 open_initial_paths(s, &initial_paths);
             }
@@ -12916,5 +13110,241 @@ mod tests {
 
         let _ = std::fs::remove_file(&out_a);
         let _ = std::fs::remove_file(&path_b);
+    }
+
+    #[test]
+    fn p0_window_size_and_maximized_persist_debounced_and_restore_on_startup() {
+        let dir = std::env::temp_dir().join(format!("mdx-win-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(State::default(), view, DEFAULT_WINDOW_SIZE, env);
+        rt.update(|s, tx| s.load_config(cfg_path.clone(), Some(tx)));
+        rt.frame(0.0);
+
+        // Initial default size sync should not schedule a write.
+        rt.update(|s, tx| {
+            let changed = handle_window_placement(
+                s,
+                WindowPlacement {
+                    content_size: (2560, 1600),
+                    scale: 2.0,
+                    ..Default::default()
+                },
+                tx,
+            );
+            assert!(!changed);
+        });
+        assert_eq!(rt.state.window_size, Some(DEFAULT_WINDOW_SIZE));
+        assert!(rt.state.window_config_save_at.is_none());
+        assert!(settings::load_config_from(&cfg_path).is_none());
+
+        // Dragging resize across multiple frames within 0.5s debounces disk writes.
+        rt.frame(0.2);
+        rt.update(|s, tx| {
+            assert!(!handle_window_placement(
+                s,
+                WindowPlacement {
+                    content_size: (2100, 1350), // scale 1.5 -> (1400, 900)
+                    scale: 1.5,
+                    ..Default::default()
+                },
+                tx,
+            ));
+        });
+        assert_eq!(rt.state.window_size, Some((1400.0, 900.0)));
+        assert!(rt.state.window_config_save_at.is_some());
+
+        rt.frame(0.3);
+        rt.update(|s, tx| {
+            poll_app(s, tx.clock(), tx);
+        });
+        assert!(rt.state.window_config_save_at.is_some());
+        assert!(settings::load_config_from(&cfg_path).is_none());
+
+        // Another resize resets the debounce timer.
+        rt.update(|s, tx| {
+            assert!(!handle_window_placement(
+                s,
+                WindowPlacement {
+                    content_size: (3000, 1900), // scale 2.0 -> (1500, 950)
+                    scale: 2.0,
+                    ..Default::default()
+                },
+                tx,
+            ));
+        });
+        rt.frame(0.3);
+        rt.update(|s, tx| {
+            poll_app(s, tx.clock(), tx);
+        });
+        assert!(settings::load_config_from(&cfg_path).is_none());
+
+        // Advancing past debounce flushes to disk.
+        rt.frame(0.25);
+        rt.update(|s, tx| {
+            poll_app(s, tx.clock(), tx);
+        });
+        assert!(rt.state.window_config_save_at.is_none());
+        let saved = settings::load_config_from(&cfg_path).expect("debounced config saved");
+        assert_eq!(saved.window_width, Some(1500.0));
+        assert_eq!(saved.window_height, Some(950.0));
+        assert!(!saved.window_maximized);
+        assert_eq!(
+            startup_window_config(Some(&saved)),
+            ((1500.0, 950.0), false)
+        );
+
+        // Maximizing without OS restore rect keeps the last normal window size.
+        rt.update(|s, tx| {
+            handle_window_placement(
+                s,
+                WindowPlacement {
+                    content_size: (3840, 2100),
+                    scale: 2.0,
+                    maximized: true,
+                    restore: None,
+                    ..Default::default()
+                },
+                tx,
+            );
+        });
+        assert_eq!(rt.state.window_size, Some((1500.0, 950.0)));
+        assert!(rt.state.window_maximized);
+
+        // Maximizing with Windows restore rect adopts its logical restored size.
+        rt.update(|s, tx| {
+            handle_window_placement(
+                s,
+                WindowPlacement {
+                    content_size: (3840, 2100),
+                    scale: 2.0,
+                    maximized: true,
+                    restore: Some(((100, 100), (2640, 1720))),
+                    ..Default::default()
+                },
+                tx,
+            );
+        });
+        assert_eq!(rt.state.window_size, Some((1320.0, 860.0)));
+        assert!(rt.state.window_maximized);
+
+        // Minimizing (0x0) or entering full screen must not clobber saved bounds or maximized flag.
+        rt.update(|s, tx| {
+            handle_window_placement(
+                s,
+                WindowPlacement {
+                    content_size: (0, 0),
+                    scale: 2.0,
+                    minimized: true,
+                    maximized: false,
+                    ..Default::default()
+                },
+                tx,
+            );
+            handle_window_placement(
+                s,
+                WindowPlacement {
+                    content_size: (3840, 2160),
+                    scale: 2.0,
+                    full_screen: true,
+                    maximized: false,
+                    ..Default::default()
+                },
+                tx,
+            );
+        });
+        assert_eq!(rt.state.window_size, Some((1320.0, 860.0)));
+        assert!(rt.state.window_maximized);
+
+        rt.frame(0.55);
+        rt.update(|s, tx| {
+            poll_app(s, tx.clock(), tx);
+        });
+        let saved_max = settings::load_config_from(&cfg_path).expect("maximized config saved");
+        assert_eq!(
+            startup_window_config(Some(&saved_max)),
+            ((1320.0, 860.0), true)
+        );
+
+        // Restoring back to a normal window clears window_maximized.
+        rt.update(|s, tx| {
+            handle_window_placement(
+                s,
+                WindowPlacement {
+                    content_size: (2400, 1500),
+                    scale: 2.0,
+                    maximized: false,
+                    ..Default::default()
+                },
+                tx,
+            );
+        });
+        assert_eq!(rt.state.window_size, Some((1200.0, 750.0)));
+        assert!(!rt.state.window_maximized);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wayland_geometry_samples_and_window_size_sanitization() {
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(State::default(), view, DEFAULT_WINDOW_SIZE, env);
+        rt.frame(0.0);
+
+        rt.update(|s, tx| {
+            s.config_path = Some(std::env::temp_dir().join("mdx-unused-wayland-test.json"));
+            s.record_window_geometry_sample((1366, 768), 1.0, false, false, tx);
+            assert_eq!(s.window_size, Some((1366.0, 768.0)));
+            assert!(!s.window_maximized);
+
+            // Maximizing preserves normal logical size and records maximized state.
+            s.record_window_geometry_sample((2560, 1440), 1.0, true, false, tx);
+            assert_eq!(s.window_size, Some((1366.0, 768.0)));
+            assert!(s.window_maximized);
+
+            // Full screen and zero sizes are ignored.
+            s.record_window_geometry_sample((2560, 1440), 1.0, false, true, tx);
+            s.record_window_geometry_sample((0, 0), 1.0, false, false, tx);
+            assert_eq!(s.window_size, Some((1366.0, 768.0)));
+            assert!(s.window_maximized);
+        });
+
+        assert_eq!(sanitize_window_size(None, Some(800.0)), None);
+        assert_eq!(sanitize_window_size(Some(1000.0), None), None);
+        assert_eq!(sanitize_window_size(Some(-10.0), Some(800.0)), None);
+        assert_eq!(sanitize_window_size(Some(0.0), Some(800.0)), None);
+        assert_eq!(sanitize_window_size(Some(f32::NAN), Some(800.0)), None);
+        assert_eq!(
+            sanitize_window_size(Some(1000.0), Some(f32::INFINITY)),
+            None
+        );
+        assert_eq!(
+            sanitize_window_size(Some(300.0), Some(200.0)),
+            Some(MIN_WINDOW_SIZE)
+        );
+        assert_eq!(
+            sanitize_window_size(Some(25_000.0), Some(30_000.0)),
+            Some(MAX_WINDOW_SIZE)
+        );
+
+        let invalid_cfg = settings::PersistedConfig {
+            window_width: Some(-100.0),
+            window_height: Some(700.0),
+            window_maximized: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            startup_window_config(Some(&invalid_cfg)),
+            (DEFAULT_WINDOW_SIZE, true)
+        );
+        assert_eq!(startup_window_config(None), (DEFAULT_WINDOW_SIZE, false));
     }
 }

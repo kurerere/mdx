@@ -130,6 +130,9 @@ pub struct PersistedConfig {
     pub base_font: Option<String>,
     pub code_font: Option<String>,
     pub outline_width: f32,
+    pub window_width: Option<f32>,
+    pub window_height: Option<f32>,
+    pub window_maximized: bool,
     pub recent: Vec<PathBuf>,
 }
 
@@ -141,6 +144,9 @@ impl Default for PersistedConfig {
             base_font: None,
             code_font: None,
             outline_width: 236.0,
+            window_width: None,
+            window_height: None,
+            window_maximized: false,
             recent: Vec::new(),
         }
     }
@@ -1002,11 +1008,31 @@ mod tests {
             base_font: Some("Inter".to_owned()),
             code_font: Some("Geist Mono".to_owned()),
             outline_width: 312.0,
+            window_width: Some(1440.0),
+            window_height: Some(900.0),
+            window_maximized: true,
             recent: vec![PathBuf::from("README.md")],
         };
         save_config_to(&path, &cfg).expect("save config");
         let loaded = load_config_from(&path).expect("load config");
         assert_eq!(loaded, cfg);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_config_without_window_fields_deserializes_with_defaults() {
+        let legacy = r#"{
+            "theme": "dark",
+            "language": "en",
+            "outline_width": 280.0,
+            "recent": []
+        }"#;
+        let parsed: PersistedConfig = serde_json::from_str(legacy).expect("parse legacy config");
+        assert_eq!(parsed.theme, Theme::Dark);
+        assert_eq!(parsed.language, Language::En);
+        assert_eq!(parsed.outline_width, 280.0);
+        assert_eq!(parsed.window_width, None);
+        assert_eq!(parsed.window_height, None);
+        assert!(!parsed.window_maximized);
     }
 }
