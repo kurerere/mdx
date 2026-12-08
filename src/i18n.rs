@@ -162,6 +162,20 @@ pub struct Strings {
     pub unsaved_save: &'static str,
     pub unsaved_discard: &'static str,
     pub unsaved_cancel: &'static str,
+
+    pub find_placeholder: &'static str,
+    pub replace_placeholder: &'static str,
+    pub toggle_replace: &'static str,
+    pub match_case: &'static str,
+    pub whole_word: &'static str,
+    pub previous_match: &'static str,
+    pub next_match: &'static str,
+    pub close_find: &'static str,
+    pub replace_action: &'static str,
+    pub replace_all_action: &'static str,
+    pub replace_all_tooltip: &'static str,
+    pub reload_confirm_title: &'static str,
+    pub reload_confirm_action: &'static str,
 }
 
 pub static ZH: Strings = Strings {
@@ -305,6 +319,20 @@ pub static ZH: Strings = Strings {
     unsaved_save: "保存",
     unsaved_discard: "不保存",
     unsaved_cancel: "取消",
+
+    find_placeholder: "查找",
+    replace_placeholder: "替换",
+    toggle_replace: "展开/收起替换",
+    match_case: "区分大小写",
+    whole_word: "全字匹配",
+    previous_match: "上一个",
+    next_match: "下一个",
+    close_find: "关闭查找",
+    replace_action: "替换",
+    replace_all_action: "全部",
+    replace_all_tooltip: "全部替换",
+    reload_confirm_title: "放弃更改并重新加载？",
+    reload_confirm_action: "重新加载",
 };
 
 pub static EN: Strings = Strings {
@@ -448,6 +476,20 @@ pub static EN: Strings = Strings {
     unsaved_save: "Save",
     unsaved_discard: "Don't Save",
     unsaved_cancel: "Cancel",
+
+    find_placeholder: "Find",
+    replace_placeholder: "Replace",
+    toggle_replace: "Toggle Replace",
+    match_case: "Match Case",
+    whole_word: "Whole Word",
+    previous_match: "Previous Match",
+    next_match: "Next Match",
+    close_find: "Close Find",
+    replace_action: "Replace",
+    replace_all_action: "All",
+    replace_all_tooltip: "Replace All",
+    reload_confirm_title: "Discard changes and reload?",
+    reload_confirm_action: "Reload",
 };
 
 pub const fn strings(lang: Language) -> &'static Strings {
@@ -580,6 +622,15 @@ pub fn unsaved_confirm_description(lang: Language, names: &[String]) -> String {
             many.len(),
             many.join(", ")
         ),
+    }
+}
+
+pub fn reload_confirm_description(lang: Language, name: &str) -> String {
+    match lang {
+        Language::Zh => format!("“{name}”有未保存的更改。从磁盘重新加载将会丢失这些更改。"),
+        Language::En => {
+            format!("\"{name}\" has unsaved changes. Reloading from disk will discard them.")
+        }
     }
 }
 

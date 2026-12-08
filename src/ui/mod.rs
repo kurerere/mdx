@@ -227,6 +227,9 @@ pub(crate) fn document_area(
     body = body
         .child(outline_toggle(document, lang, k))
         .child(mode_toggle(document, lang, k));
+    if document.find_replace.open {
+        body = body.child(crate::find_replace::find_replace_bar(document, lang, k));
+    }
     if dragging_outline {
         body = body.child(
             el().key("outline-drag-shield")

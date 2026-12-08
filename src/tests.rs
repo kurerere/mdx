@@ -6440,4 +6440,547 @@ mod suite {
             }
         }
     }
+
+    #[test]
+    fn preview_find_and_replace_shortcuts_highlights_navigation_and_undo() {
+        let mut long_code = String::from("```rust\n");
+        for i in 0..14 {
+            long_code.push_str(&format!("let line_{i} = {i};\n"));
+        }
+        long_code.push_str("let found = \"target\";\n```\n");
+
+        let md = format!(
+            "# Heading target\n\n\
+            Normal **target** and plain Target.\n\n\
+            | Col A | Col B |\n\
+            |:--|:--|\n\
+            | target cell | other |\n\n\
+            {long_code}"
+        );
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.open_document_in_tab(OpenDocument::file(md.clone(), PathBuf::from("find.md")));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let cmd_mods = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        let cmd_shift = Mods {
+            cmd: true,
+            shift: true,
+            ..Mods::default()
+        };
+        let cmd_alt = Mods {
+            cmd: true,
+            alt: true,
+            ..Mods::default()
+        };
+
+        // Prefill from single-line selection inside a rich block.
+        let p_id = open_document(&rt.state).blocks.id_at(1).unwrap();
+        click(&mut rt, &format!("rich-block-{p_id}"));
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(p_id) {
+                edit.set_selection(7, 13); // "target"
+            }
+        });
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('f'),
+                mods: cmd_mods,
+            },
+        ));
+        assert!(rt.find("find-replace-bar").is_some());
+        assert!(rt.find("find-input").is_some());
+        assert!(rt.find("replace-input").is_none());
+        assert_eq!(open_document(&rt.state).find_replace.query.text, "target");
+        // Heading + bold target + plain Target + table cell + code block = 5 matches.
+        assert_eq!(open_document(&rt.state).find_replace.matches.len(), 5);
+        assert_eq!(open_document(&rt.state).find_replace.current, 0);
+
+        // Ctrl+A inside find-input must not trigger preview block select-all.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('a'),
+                mods: cmd_mods,
+            },
+        );
+        assert!(open_document(&rt.state).selection.is_none());
+
+        // Navigate with Enter / F3 / Ctrl+G and Shift variants, wrapping around and expanding code.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Enter,
+                mods: Mods::default(),
+            },
+        );
+        assert_eq!(open_document(&rt.state).find_replace.current, 1);
+
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Function(3),
+                mods: Mods::default(),
+            },
+        );
+        assert_eq!(open_document(&rt.state).find_replace.current, 2);
+
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('g'),
+                mods: cmd_mods,
+            },
+        );
+        assert_eq!(open_document(&rt.state).find_replace.current, 3);
+
+        // Next match is in collapsed code block (index 4); navigating there auto-expands it.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('g'),
+                mods: cmd_mods,
+            },
+        );
+        assert_eq!(open_document(&rt.state).find_replace.current, 4);
+        let code_id = open_document(&rt.state).blocks.first_code_id().unwrap();
+        assert!(open_document(&rt.state).expanded_code.contains(&code_id));
+
+        // Wrap forward -> 0, then backward -> 4, then back to 1 (bold **target**).
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Function(3),
+                mods: Mods::default(),
+            },
+        );
+        assert_eq!(open_document(&rt.state).find_replace.current, 0);
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Function(3),
+                mods: Mods {
+                    shift: true,
+                    ..Mods::default()
+                },
+            },
+        );
+        assert_eq!(open_document(&rt.state).find_replace.current, 4);
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('g'),
+                mods: cmd_shift,
+            },
+        );
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('g'),
+                mods: cmd_shift,
+            },
+        );
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('g'),
+                mods: cmd_shift,
+            },
+        );
+        assert_eq!(open_document(&rt.state).find_replace.current, 1);
+
+        // Open replace row via Ctrl+H, then verify Cmd+Alt+F also works.
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('h'),
+                mods: cmd_mods,
+            },
+        ));
+        assert!(rt.find("replace-input").is_some());
+        assert!(open_document(&rt.state).find_replace.replacement.focused);
+
+        for ch in "updated".chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            open_document(&rt.state).find_replace.replacement.text,
+            "updated"
+        );
+
+        // Single replace via Enter in replace-input preserves bold mark on match 1.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Enter,
+                mods: Mods::default(),
+            },
+        );
+        let after_single = open_document(&rt.state).markdown_text();
+        assert!(after_single.contains("**updated**"));
+        assert_eq!(open_document(&rt.state).find_replace.matches.len(), 4);
+
+        // Ctrl+Z while replace-input is focused must stay inside replace-input (not undo the document).
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('z'),
+                mods: cmd_mods,
+            },
+        );
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("**updated**")
+        );
+        assert_eq!(open_document(&rt.state).find_replace.replacement.text, "");
+        // Redo inside replace-input restores "updated" without touching document history.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('z'),
+                mods: cmd_shift,
+            },
+        );
+        assert_eq!(
+            open_document(&rt.state).find_replace.replacement.text,
+            "updated"
+        );
+
+        // Close find bar with Esc, then undo single replace with Ctrl+Z.
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        ));
+        assert!(!open_document(&rt.state).find_replace_open());
+        assert!(rt.find("find-replace-bar").is_none());
+
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('z'),
+                mods: cmd_mods,
+            },
+        ));
+        assert!(!open_document(&rt.state).is_dirty());
+
+        // Re-open Replace via Cmd+Alt+F and test Replace All + atomic Undo / Redo.
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('f'),
+                mods: cmd_alt,
+            },
+        ));
+        assert!(open_document(&rt.state).find_replace.replace_open);
+        assert_eq!(open_document(&rt.state).find_replace.matches.len(), 5);
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Enter,
+                mods: cmd_mods,
+            },
+        );
+        let after_all = open_document(&rt.state).markdown_text();
+        assert!(
+            !after_all.to_lowercase().contains("target"),
+            "after_all={after_all:?}"
+        );
+        assert!(after_all.contains("**updated**"), "after_all={after_all:?}");
+        assert!(after_all.contains("| updated cell |"));
+        assert!(after_all.contains("let found = \"updated\";"));
+        assert_eq!(open_document(&rt.state).find_replace.matches.len(), 0);
+
+        // Esc closes bar, single Ctrl+Z reverts all 5 replacements atomically, Ctrl+Shift+Z redoes.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('z'),
+                mods: cmd_mods,
+            },
+        );
+        assert!(!open_document(&rt.state).is_dirty());
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("Heading target")
+        );
+
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('z'),
+                mods: cmd_shift,
+            },
+        );
+        assert!(open_document(&rt.state).is_dirty());
+        assert!(
+            !open_document(&rt.state)
+                .markdown_text()
+                .contains("Heading target")
+        );
+    }
+
+    #[test]
+    fn source_mode_find_replace_and_mode_switch_sync() {
+        let md = "# Alpha\n\nalpha beta Alpha.\n";
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.open_document_in_tab(OpenDocument::file(md.to_owned(), PathBuf::from("src.md")));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let cmd_mods = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        let cmd_shift = Mods {
+            cmd: true,
+            shift: true,
+            ..Mods::default()
+        };
+
+        // Open find in Preview, then switch to Source while bar remains open.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('f'),
+                mods: cmd_mods,
+            },
+        );
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.find_replace.query = rune::TextEdit::new("alpha");
+            doc.refresh_find_matches();
+        });
+        assert_eq!(open_document(&rt.state).find_replace.matches.len(), 3);
+
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("/".into()),
+                mods: cmd_mods,
+            },
+        );
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+        assert!(open_document(&rt.state).find_replace_open());
+        assert_eq!(open_document(&rt.state).find_replace.matches.len(), 3);
+
+        // Toggle whole-word & case-sensitive, replace single, then replace all + undo.
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.find_replace.replace_open = true;
+            doc.find_replace.case_sensitive = true;
+            doc.find_replace.whole_word = true;
+            doc.find_replace.replacement = rune::TextEdit::new("gamma");
+            doc.refresh_find_matches();
+            assert_eq!(doc.find_replace.matches.len(), 1);
+            assert!(doc.replace_current_match(tx));
+        });
+        assert_eq!(
+            open_document(&rt.state).edit.text,
+            "# Alpha\n\ngamma beta Alpha.\n"
+        );
+        assert_eq!(open_document(&rt.state).find_replace.matches.len(), 0);
+
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.find_replace.case_sensitive = false;
+            doc.refresh_find_matches();
+            assert_eq!(doc.find_replace.matches.len(), 2);
+            assert_eq!(doc.replace_all_matches(tx), 2);
+        });
+        assert_eq!(
+            open_document(&rt.state).edit.text,
+            "# gamma\n\ngamma beta gamma.\n"
+        );
+
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('z'),
+                mods: cmd_mods,
+            },
+        );
+        assert_eq!(
+            open_document(&rt.state).edit.text,
+            "# Alpha\n\ngamma beta Alpha.\n"
+        );
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('z'),
+                mods: cmd_mods,
+            },
+        );
+        assert_eq!(open_document(&rt.state).edit.text, md);
+        assert!(!open_document(&rt.state).is_dirty());
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('z'),
+                mods: cmd_shift,
+            },
+        );
+        assert_eq!(
+            open_document(&rt.state).edit.text,
+            "# Alpha\n\ngamma beta Alpha.\n"
+        );
+    }
+
+    #[test]
+    fn refresh_shortcut_reloads_clean_dirty_missing_and_untitled_documents() {
+        let initial = "# Old Title\n\nOld body alpha.\n";
+        let path = temp_markdown("refresh-reload", initial);
+        std::fs::write(&path, initial).unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(1.0 / 60.0);
+
+        let cmd_mods = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+
+        // Open outline and Find bar so we can verify both survive reload cleanly.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.outline_open = true;
+            doc.find_replace.open = true;
+            doc.find_replace.query = rune::TextEdit::new("alpha");
+            doc.refresh_find_matches();
+        });
+        assert_eq!(open_document(&rt.state).find_replace.matches.len(), 1);
+
+        // 1. Clean reload via Ctrl/Cmd+R loads updated disk contents and updates find matches.
+        let disk_v2 = "# New Title\n\nUpdated body alpha and alpha.\n";
+        std::fs::write(&path, disk_v2).unwrap();
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('r'),
+                mods: cmd_mods,
+            },
+        ));
+        assert!(rt.state.unsaved_confirm.is_none());
+        assert!(!open_document(&rt.state).is_dirty());
+        assert!(open_document(&rt.state).outline_open);
+        assert_eq!(open_document(&rt.state).markdown_text(), disk_v2);
+        assert_eq!(open_document(&rt.state).find_replace.matches.len(), 2);
+
+        // 2. Dirty document + F5 opens reload confirmation dialog; Cancel preserves local edits.
+        let first_id = open_document(&rt.state).blocks.id_at(1).unwrap();
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(first_id)
+            {
+                edit.text = "Unsaved local edit".to_owned();
+            }
+            doc.bump_block_rev(first_id);
+            doc.mark_blocks_modified();
+        });
+        assert!(open_document(&rt.state).is_dirty());
+
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Function(5),
+                mods: Mods::default(),
+            },
+        ));
+        assert!(matches!(
+            rt.state.unsaved_confirm,
+            Some(UnsavedConfirmAction::ReloadTab(_))
+        ));
+        assert!(rt.find("unsaved-confirm-cancel").is_some());
+        assert!(rt.find("unsaved-confirm-reload").is_some());
+
+        click(&mut rt, "unsaved-confirm-cancel");
+        assert!(rt.state.unsaved_confirm.is_none());
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("Unsaved local edit")
+        );
+
+        // 3. Confirm Reload discards dirty edits and loads latest disk content (also switch to Source first).
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("/".into()),
+                mods: cmd_mods,
+            },
+        );
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+        let disk_v3 = "# Reloaded V3\n\nFresh content.\n";
+        std::fs::write(&path, disk_v3).unwrap();
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('r'),
+                mods: cmd_mods,
+            },
+        ));
+        click(&mut rt, "unsaved-confirm-reload");
+        assert!(rt.state.unsaved_confirm.is_none());
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+        assert!(!open_document(&rt.state).is_dirty());
+        assert_eq!(open_document(&rt.state).edit.text, disk_v3);
+
+        // 4. Missing file on disk sets s.error without destroying current buffer.
+        let _ = std::fs::remove_file(&path);
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('r'),
+                mods: cmd_mods,
+            },
+        ));
+        assert!(rt.state.error.is_some());
+        assert_eq!(open_document(&rt.state).edit.text, disk_v3);
+
+        // 5. Untitled document ignores reload gracefully without error.
+        rt.state.error = None;
+        rt.update(|s, _| open_blank_document(s));
+        rt.update(|s, _| {
+            open_document_mut(s).edit.text = "draft".to_owned();
+        });
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Function(5),
+                mods: Mods::default(),
+            },
+        ));
+        assert!(rt.state.error.is_none());
+        assert_eq!(open_document(&rt.state).edit.text, "draft");
+    }
 }

@@ -56,6 +56,10 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             tx.focus(format::target_widget_key(lp.block_id, lp.table_cell), false);
             return true;
         }
+        if doc.find_replace_open() {
+            doc.close_find_replace(tx);
+            return true;
+        }
     }
     if ev.key == Key::Escape
         && s.error.is_some()
@@ -67,7 +71,53 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.mods.cmd
         && !ev.mods.alt
+        && !ev.mods.shift
+        && cmd_ch == Some('f')
         && let Some(doc) = s.active_document_mut()
+    {
+        doc.open_find_replace(false, tx);
+        return true;
+    }
+    if ((ev.mods.cmd && !ev.mods.alt && !ev.mods.shift && cmd_ch == Some('h'))
+        || (ev.mods.cmd && ev.mods.alt && !ev.mods.shift && cmd_ch == Some('f')))
+        && let Some(doc) = s.active_document_mut()
+    {
+        doc.open_find_replace(true, tx);
+        return true;
+    }
+    if (ev.mods.cmd && !ev.mods.alt && !ev.mods.shift && cmd_ch == Some('r'))
+        || (ev.key == Key::Function(5)
+            && !ev.mods.cmd
+            && !ev.mods.ctrl
+            && !ev.mods.alt
+            && !ev.mods.shift)
+    {
+        return request_reload_active_document(s, tx);
+    }
+    if let Some(doc) = s.active_document_mut()
+        && doc.find_replace_open()
+    {
+        if ev.key == Key::Function(3) && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
+            if ev.mods.shift {
+                doc.find_prev(tx);
+            } else {
+                doc.find_next(tx);
+            }
+            return true;
+        }
+        if ev.mods.cmd && !ev.mods.alt && cmd_ch == Some('g') {
+            if ev.mods.shift {
+                doc.find_prev(tx);
+            } else {
+                doc.find_next(tx);
+            }
+            return true;
+        }
+    }
+    if ev.mods.cmd
+        && !ev.mods.alt
+        && let Some(doc) = s.active_document_mut()
+        && !doc.find_replace_input_focused()
         && doc.link_popover.is_none()
         && doc.code_lang_picker.is_none()
     {
@@ -85,6 +135,7 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if let Some(doc) = s.active_document_mut()
         && doc.mode == DocumentMode::Preview
+        && !doc.find_replace_input_focused()
     {
         if let Some(sel) = doc.selection {
             if ev.key == Key::Escape {

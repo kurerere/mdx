@@ -5,6 +5,7 @@ use rune::{
 use rune_kit::{Kit, ScrollBar, ScrollBarStyle};
 
 use crate::doc_store::BlockStore;
+use crate::find_replace::highlights_for_ranges;
 use crate::format::{
     SmartPasteOutcome, apply_rich_format, format_shortcut_for_key, handle_smart_paste,
     selection_range,
@@ -738,13 +739,15 @@ fn table_cell_widget(
     is_active: bool,
     col_align: Align,
     rich_style: RichStyle,
+    find_ranges: &[(usize, usize, bool)],
     lang: Language,
     k: &Kit,
 ) -> El {
     let c = &k.c;
     let style = cell_text_style(is_header, k);
+    let hls = highlights_for_ranges(find_ranges, &cell.text, k);
     if !is_active {
-        let display = if cell.is_plain() {
+        let mut display = if cell.is_plain() {
             text(cell.text.clone())
                 .font(style)
                 .color(c.text_base)
@@ -772,6 +775,9 @@ fn table_cell_widget(
             }
             el
         };
+        if !hls.is_empty() {
+            display = display.text_highlights(hls);
+        }
         return col()
             .key(cell_key(block_id, r, c_idx))
             .label(table_cell_label(lang, r + 1, c_idx + 1))
@@ -887,7 +893,7 @@ fn table_cell_widget(
             })
             .child(display);
     }
-    text_input(cell, style)
+    let mut field = text_input(cell, style)
         .key(cell_key(block_id, r, c_idx))
         .label(table_cell_label(lang, r + 1, c_idx + 1))
         .w_full()
@@ -896,7 +902,11 @@ fn table_cell_widget(
         .color(c.text_base)
         .caret(c.text_base, k.selection())
         .rich_style(rich_style)
-        .pixel_snap(false)
+        .pixel_snap(false);
+    if !hls.is_empty() {
+        field = field.text_highlights(hls);
+    }
+    field
         .on_edit(move |s: &mut State| {
             let doc = s
                 .active_document_mut()
@@ -1180,6 +1190,7 @@ pub(crate) fn render_table_block(
     rich_style: RichStyle,
     focused_in_table: bool,
     table_sel: crate::selection::TableVisualSelection,
+    find_ranges: &[(usize, usize, usize, usize, bool)],
     prose_w: f32,
     lang: Language,
     k: &Kit,
@@ -1244,6 +1255,11 @@ pub(crate) fn render_table_block(
         } else {
             rune::Color::TRANSPARENT
         };
+        let cell_find_ranges: Vec<(usize, usize, bool)> = find_ranges
+            .iter()
+            .filter(|(mr, mc, _, _, _)| *mr == r && *mc == c_idx)
+            .map(|(_, _, a, b, active)| (*a, *b, *active))
+            .collect();
         col()
             .key(format!("table-{block_id}-wrap-{r}-{c_idx}"))
             .w(col_widths[c_idx])
@@ -1266,7 +1282,17 @@ pub(crate) fn render_table_block(
                 tx.live_only();
             })
             .child(table_cell_widget(
-                block_id, r, c_idx, cell, is_header, is_active, col_align, rich_style, lang, k,
+                block_id,
+                r,
+                c_idx,
+                cell,
+                is_header,
+                is_active,
+                col_align,
+                rich_style,
+                &cell_find_ranges,
+                lang,
+                k,
             ))
     };
 

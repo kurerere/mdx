@@ -148,6 +148,7 @@ pub(crate) enum UnsavedConfirmAction {
     CloseTabsToRight(u64),
     CloseWindow,
     QuitApp,
+    ReloadTab(u64),
 }
 
 pub(crate) struct State {
@@ -590,6 +591,12 @@ impl State {
             UnsavedConfirmAction::CloseWindow | UnsavedConfirmAction::QuitApp => {
                 self.tabs.iter().map(|t| t.id).collect()
             }
+            UnsavedConfirmAction::ReloadTab(id) => self
+                .tabs
+                .iter()
+                .find(|t| t.id == id)
+                .map(|t| vec![t.id])
+                .unwrap_or_default(),
         }
     }
 
@@ -1051,7 +1058,65 @@ pub(crate) fn execute_close_action_force(s: &mut State, action: UnsavedConfirmAc
             s.persist_config();
             tx.quit();
         }
+        UnsavedConfirmAction::ReloadTab(id) => {
+            reload_tab_from_disk_force(s, id, tx);
+        }
     }
+}
+
+pub(crate) fn reload_tab_from_disk_force(s: &mut State, tab_id: u64, tx: &mut Tx) -> bool {
+    let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id) else {
+        return false;
+    };
+    let Some(path) = s.tabs[tab_idx]
+        .as_document()
+        .and_then(OpenDocument::path)
+        .map(Path::to_path_buf)
+    else {
+        return false;
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(contents) => {
+            if let Some(doc) = s.tabs[tab_idx].as_document_mut() {
+                doc.reload_from_disk_contents(contents);
+                if doc.find_replace_open() {
+                    doc.scroll_to_current_find_match(tx);
+                }
+            }
+            s.error = None;
+            true
+        }
+        Err(e) => {
+            s.error = Some(error_read_file(
+                s.appearance.language,
+                &file_name(&path),
+                &e,
+            ));
+            false
+        }
+    }
+}
+
+pub(crate) fn request_reload_active_document(s: &mut State, tx: &mut Tx) -> bool {
+    if s.active_document().is_none() {
+        return false;
+    }
+    s.reconcile_all_dirty_flags();
+    let tab_id = s.active_tab().id;
+    let Some(doc) = s.active_document() else {
+        return false;
+    };
+    if doc.path().is_none() {
+        return true;
+    }
+    if doc.is_dirty() {
+        s.tab_context_menu = None;
+        s.settings = None;
+        s.unsaved_confirm = Some(UnsavedConfirmAction::ReloadTab(tab_id));
+        return true;
+    }
+    reload_tab_from_disk_force(s, tab_id, tx);
+    true
 }
 
 pub(crate) fn continue_pending_save_and_close(

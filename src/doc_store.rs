@@ -1423,6 +1423,36 @@ impl BlockStore {
         }
     }
 
+    pub(crate) fn for_each_searchable_block(
+        &self,
+        should_inspect_raw: impl Fn(&str, bool) -> bool,
+        mut visit: impl FnMut(usize, &EditorBlock),
+    ) {
+        for (idx, slot) in self.slots.iter().enumerate() {
+            match slot {
+                BlockSlot::Edited(block) => visit(idx, block),
+                BlockSlot::Raw(meta) => {
+                    if matches!(meta.summary, RawBlockSummary::Rule) {
+                        continue;
+                    }
+                    if let Some(cached) = self.live_cache.borrow().entries.get(&meta.id) {
+                        visit(idx, &cached.block);
+                        continue;
+                    }
+                    let raw = self.raw_source.get(meta.block_range.clone()).unwrap_or("");
+                    let allow_inline_fallback = matches!(
+                        meta.summary,
+                        RawBlockSummary::Rich { .. } | RawBlockSummary::Table
+                    );
+                    if should_inspect_raw(raw, allow_inline_fallback) {
+                        let block = materialize_raw_block(meta, &self.raw_source, &self.ref_defs);
+                        visit(idx, &block);
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn with_block_by_id<R>(
         &self,
         block_id: u64,

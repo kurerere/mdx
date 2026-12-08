@@ -6,6 +6,7 @@ use crate::app::*;
 use crate::blocks::FenceKind;
 use crate::doc_store::BlockStore;
 use crate::document::*;
+use crate::find_replace::highlights_for_ranges;
 use crate::format::{
     self, SmartPasteOutcome, apply_rich_format, format_shortcut_for_key, handle_smart_paste,
 };
@@ -25,7 +26,7 @@ use rune::{
     Phase, PointerButton, RichStyle, ScrollSpec, Spring, TextEdit, TextHighlight, TextStyle, Tx,
     col, el, icon, memo, rich, row, text, text_input,
 };
-use rune_kit::{Kit, Markdown, ScrollBar, TextArea, glyphs};
+use rune_kit::{FieldMetrics, Kit, Markdown, ScrollBar, TextAreaMetrics, glyphs};
 
 fn record_rich_field_layout(
     s: &mut State,
@@ -55,6 +56,7 @@ fn rich_unfocused_field(
     text_color: Color,
     rich_style: RichStyle,
     selection: Option<(usize, usize)>,
+    find_ranges: &[(usize, usize, bool)],
     lang: Language,
     k: &Kit,
 ) -> El {
@@ -151,6 +153,11 @@ fn rich_unfocused_field(
         let b = edit.text.floor_char_boundary(sb.min(len));
         (a < b).then_some(TextHighlight::new(a..b, k.selection()))
     });
+    let mut hls = Vec::new();
+    if let Some(hl) = valid_highlight {
+        hls.push(hl);
+    }
+    hls.extend(highlights_for_ranges(find_ranges, &edit.text, k));
     if !edit.text.is_empty() {
         let mut display = if edit.is_plain() {
             text(edit.text.clone())
@@ -178,8 +185,8 @@ fn rich_unfocused_field(
             }
             el
         };
-        if let Some(hl) = valid_highlight {
-            display = display.text_highlight(hl);
+        if !hls.is_empty() {
+            display = display.text_highlights(hls);
         }
         box_el = box_el.child(display);
     } else if selection.is_some() {
@@ -202,6 +209,7 @@ fn rich_focused_field(
     font_style: TextStyle,
     text_color: Color,
     rich_style: RichStyle,
+    find_ranges: &[(usize, usize, bool)],
     lang: Language,
     k: &Kit,
 ) -> El {
@@ -219,6 +227,10 @@ fn rich_focused_field(
         .on_layout_tx(move |s: &mut State, rect, tx| {
             record_rich_field_layout(s, doc_tab_id, block_id, rect, tx);
         });
+    let hls = highlights_for_ranges(find_ranges, &edit.text, k);
+    if !hls.is_empty() {
+        field = field.text_highlights(hls);
+    }
 
     if kind == RichBlockKind::Paragraph {
         field = field.placeholder(t.block_placeholder, c.text_faint);
@@ -897,6 +909,7 @@ pub(crate) fn rich_block_widget(
     rich_style: RichStyle,
     focused_here: bool,
     selection: Option<(usize, usize)>,
+    find_ranges: &[(usize, usize, bool)],
     lang: Language,
     k: &Kit,
 ) -> El {
@@ -909,12 +922,30 @@ pub(crate) fn rich_block_widget(
     };
     let field = if !focused_here {
         rich_unfocused_field(
-            doc_tab_id, block_id, kind, edit, font_style, text_color, rich_style, selection, lang,
+            doc_tab_id,
+            block_id,
+            kind,
+            edit,
+            font_style,
+            text_color,
+            rich_style,
+            selection,
+            find_ranges,
+            lang,
             k,
         )
     } else {
         rich_focused_field(
-            doc_tab_id, block_id, kind, edit, font_style, text_color, rich_style, lang, k,
+            doc_tab_id,
+            block_id,
+            kind,
+            edit,
+            font_style,
+            text_color,
+            rich_style,
+            find_ranges,
+            lang,
+            k,
         )
     };
     wrap_rich_container(block_id, kind, ordered_num, font_style, field, lang, k)
@@ -1420,6 +1451,10 @@ pub(crate) fn markdown_document(
                                     .selection
                                     .and_then(|sel| sel.blocks_sel())
                                     .is_some_and(|sel| sel.covers_non_rich(&doc.blocks, idx));
+                        let find_sig = doc.find_replace.block_find_sig(block_id);
+                        let find_linear = doc.find_replace.rich_or_code_ranges_for(block_id);
+                        let find_table = doc.find_replace.table_ranges_for(block_id);
+                        let html_active_match = doc.find_replace.html_is_active_match(block_id);
                         #[derive(Hash)]
                         struct RowVersion<E> {
                             idx: usize,
@@ -1433,6 +1468,7 @@ pub(crate) fn markdown_document(
                             sel_range: Option<(usize, usize)>,
                             table_sel: selection::TableVisualSelection,
                             block_selected: bool,
+                            find_sig: u64,
                             prose_key: u32,
                             lang: Language,
                         }
@@ -1458,6 +1494,7 @@ pub(crate) fn markdown_document(
                             sel_range,
                             table_sel,
                             block_selected,
+                            find_sig,
                             prose_key,
                             lang,
                         };
@@ -1473,6 +1510,7 @@ pub(crate) fn markdown_document(
                                     rich_style,
                                     focused_here,
                                     sel_range,
+                                    &find_linear,
                                     lang,
                                     &row_kit,
                                 ),
@@ -1506,6 +1544,7 @@ pub(crate) fn markdown_document(
                                                 expanded: expanded_here,
                                                 copied: copied_here,
                                                 picker_open: lang_picker_here,
+                                                find_ranges: &find_linear,
                                                 lang,
                                             },
                                             prose_w,
@@ -1521,6 +1560,7 @@ pub(crate) fn markdown_document(
                                     rich_style,
                                     focused_here,
                                     table_sel,
+                                    &find_table,
                                     prose_w,
                                     lang,
                                     &row_kit,
@@ -1538,7 +1578,7 @@ pub(crate) fn markdown_document(
                                 EditorBlock::Html { raw, .. } => {
                                     let style =
                                         markdown_style(&row_kit, prose_w).prose_center(false);
-                                    col()
+                                    let mut html_box = col()
                                         .key(format!("rich-html-{block_id}"))
                                         .w_full()
                                         .on_drag(move |s: &mut State, d: &mut Drag, tx| {
@@ -1552,7 +1592,17 @@ pub(crate) fn markdown_document(
                                                 .wrap_anywhere(true)
                                                 .style(style)
                                                 .build(&row_kit),
-                                        )
+                                        );
+                                    if html_active_match {
+                                        let active_fill = rune::oklch(0.76, 0.17, 65.0).alpha(0.14);
+                                        let active_border =
+                                            rune::oklch(0.76, 0.17, 65.0).alpha(0.60);
+                                        html_box = html_box
+                                            .fill(active_fill)
+                                            .border(1.0, active_border)
+                                            .radius(6.0);
+                                    }
+                                    html_box
                                 }
                             };
 
@@ -2126,6 +2176,78 @@ pub(crate) fn source_content(
     drawer_spring: Spring,
 ) -> El {
     let t = strings(lang);
+    let c = &k.c;
+    let metrics = k
+        .metrics
+        .text_area
+        .unwrap_or_else(|| TextAreaMetrics::kit(k));
+    let style = metrics.style;
+    let padding = metrics.padding;
+    let min_height = k.metrics.text_area_min_height.unwrap_or(80.0).max(0.0);
+    let line = style.line_px();
+    let max_inner = (height - 2.0 * padding).max(line);
+    let min_inner = (28.0 * line).max(min_height - 2.0 * padding).min(max_inner);
+    let mut field = text_input(&document.edit, style)
+        .key("input")
+        .color(c.text_base)
+        .rich_style(rich_style_for_kit(k))
+        .placeholder(t.markdown_placeholder, c.text_faint)
+        .caret(c.text_base, k.selection())
+        .label(t.markdown_source)
+        .w_full()
+        .on_edit(|s: &mut State| {
+            let doc = s
+                .active_document_mut()
+                .expect("source editor requires an open document");
+            doc.ensure_source_snapshot();
+            &mut doc.edit
+        })
+        .on_focus_change(|s: &mut State, focused, _| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.edit.focused = focused;
+            }
+        })
+        .on_input_change(|s: &mut State, _| {
+            if let Some(document) = s.active_document_mut() {
+                document.commit_source_snapshot();
+            }
+        });
+    let hls = document
+        .find_replace
+        .source_highlights(&document.edit.text, k);
+    if !hls.is_empty() {
+        field = field.text_highlights(hls);
+    }
+    let viewport = col()
+        .key("scroll")
+        .w_full()
+        .shrink()
+        .min_h(min_inner)
+        .max_h(max_inner)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(field.animate_edit_layout());
+    let scrolled = ScrollBar::scroll_bar(viewport, k);
+    let field_metrics = k.metrics.field.unwrap_or_else(|| FieldMetrics::kit(k));
+    let shell = col()
+        .key("source-editor")
+        .role("textbox")
+        .w_full()
+        .min_h(min_inner + 2.0 * padding)
+        .padding(padding)
+        .radius(field_metrics.radius)
+        .fill(c.bg_base)
+        .child(scrolled);
+    let shell = if document.edit.focused {
+        shell.outline(
+            field_metrics.focus_width,
+            field_metrics.focus_offset,
+            c.border_focus,
+        )
+    } else {
+        k.elevate(shell, k.elevation.input())
+    };
     col()
         .key("content-pane")
         .motion(drawer_spring)
@@ -2141,28 +2263,6 @@ pub(crate) fn source_content(
                 .pt(48.0)
                 .px(18.0)
                 .pb(18.0)
-                .child(
-                    TextArea::new(&document.edit)
-                        .width(None)
-                        .rows(28)
-                        .max_height(height)
-                        .scroll_bar(true)
-                        .label(t.markdown_source)
-                        .placeholder(t.markdown_placeholder)
-                        .on_edit(|s: &mut State| {
-                            let doc = s
-                                .active_document_mut()
-                                .expect("source editor requires an open document");
-                            doc.ensure_source_snapshot();
-                            &mut doc.edit
-                        })
-                        .on_change(|s: &mut State, _| {
-                            if let Some(document) = s.active_document_mut() {
-                                document.commit_source_snapshot();
-                            }
-                        })
-                        .build(k)
-                        .key("source-editor"),
-                ),
+                .child(shell),
         )
 }

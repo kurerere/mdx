@@ -7,6 +7,7 @@ mod code_lang;
 mod default_editor;
 mod doc_store;
 mod document;
+mod find_replace;
 mod format;
 mod history;
 mod hit_test;

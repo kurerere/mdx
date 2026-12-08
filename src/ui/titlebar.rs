@@ -21,6 +21,54 @@ pub(crate) fn unsaved_confirm_dialog(s: &State, k: &Kit, overlays: &mut Vec<El>)
     };
     let lang = s.appearance.language;
     let t = strings(lang);
+    if let UnsavedConfirmAction::ReloadTab(tab_id) = action {
+        let name = s
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| tab.title(lang))
+            .unwrap_or_else(|| t.untitled_doc.to_owned());
+        let desc = i18n::reload_confirm_description(lang, &name);
+        let footer = row()
+            .gap(8.0)
+            .center_y()
+            .child(
+                Button::new(t.unsaved_cancel)
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|s: &mut State| {
+                        s.unsaved_confirm = None;
+                        s.pending_after_save = None;
+                    })
+                    .build(k)
+                    .key("unsaved-confirm-cancel"),
+            )
+            .child(
+                Button::new(t.reload_confirm_action)
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Regular)
+                    .on_press_tx(move |s: &mut State, tx| {
+                        s.unsaved_confirm = None;
+                        s.pending_after_save = None;
+                        reload_tab_from_disk_force(s, tab_id, tx);
+                    })
+                    .build(k)
+                    .key("unsaved-confirm-reload"),
+            );
+        Dialog::new("unsaved-confirm", t.reload_confirm_title)
+            .open(true)
+            .width(420.0)
+            .fit()
+            .description(desc)
+            .close_label(t.unsaved_cancel)
+            .on_close(|s: &mut State| {
+                s.unsaved_confirm = None;
+                s.pending_after_save = None;
+            })
+            .footer(footer)
+            .build(k, overlays);
+        return;
+    }
     let dirty_ids = s.dirty_tabs_for(action);
     let names: Vec<String> = s
         .tabs

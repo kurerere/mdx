@@ -41,6 +41,9 @@ pub(crate) enum HistoryOp {
         before: Vec<EditorBlock>,
         after: Vec<EditorBlock>,
     },
+    PatchBlocks {
+        patches: Vec<(usize, EditorBlock, EditorBlock)>,
+    },
     MoveBlock {
         from: usize,
         to: usize,
