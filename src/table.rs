@@ -901,6 +901,7 @@ fn table_cell_widget(
             let doc = s
                 .active_document_mut()
                 .expect("table edit requires an open document");
+            doc.ensure_edit_snapshot(block_id, Some((r, c_idx)));
             if let Some(table) = find_table_mut(&mut doc.blocks, block_id)
                 && ((r == 0 && c_idx < table.headers.len())
                     || (r > 0 && r - 1 < table.rows.len() && c_idx < table.rows[r - 1].len()))
@@ -944,7 +945,9 @@ fn table_cell_widget(
         .on_input_change(move |s: &mut State, _| {
             if let Some(doc) = s.active_document_mut() {
                 doc.bump_block_rev(block_id);
+                doc.refresh_single_block_metadata(block_id);
                 doc.mark_blocks_modified();
+                doc.commit_edit_snapshot(block_id, Some((r, c_idx)), true);
             }
         })
         .on_input_paste(move |s: &mut State, content, _| {
@@ -955,6 +958,7 @@ fn table_cell_widget(
             let Some(doc) = s.active_document_mut() else {
                 return false;
             };
+            doc.ensure_edit_snapshot(block_id, Some((r, c_idx)));
             let outcome = {
                 let Some(table) = find_table_mut(&mut doc.blocks, block_id) else {
                     return false;
@@ -968,7 +972,9 @@ fn table_cell_widget(
                 SmartPasteOutcome::NotHandled => false,
                 SmartPasteOutcome::Applied => {
                     doc.bump_block_rev(block_id);
+                    doc.refresh_single_block_metadata(block_id);
                     doc.mark_blocks_modified();
+                    doc.commit_edit_snapshot(block_id, Some((r, c_idx)), false);
                     s.error = None;
                     true
                 }
@@ -1093,6 +1099,7 @@ fn table_cell_widget(
             }
 
             if ev.key == Key::Tab && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt {
+                let snap = doc.snapshot_block_for_history(block_id);
                 let res = find_table_mut(&mut doc.blocks, block_id).map(|table| {
                     let before_rows = table.rows.len();
                     let key = if ev.mods.shift {
@@ -1107,6 +1114,7 @@ fn table_cell_widget(
                     if added_row {
                         doc.refresh_block_metadata();
                         doc.mark_blocks_modified();
+                        doc.record_block_history(snap, false);
                     }
                     tx.focus(key, false);
                     return true;
@@ -1127,12 +1135,15 @@ fn table_cell_widget(
                     doc.open_link_popover(block_id, Some((r, c_idx)), tx);
                     return true;
                 }
+                let snap = doc.snapshot_block_for_history(block_id);
                 let applied = find_table_mut(&mut doc.blocks, block_id)
                     .and_then(|t| t.cell_mut(r, c_idx))
                     .is_some_and(|cell| apply_rich_format(cell, fmt));
                 if applied {
                     doc.bump_block_rev(block_id);
+                    doc.refresh_single_block_metadata(block_id);
                     doc.mark_blocks_modified();
+                    doc.record_block_history(snap, false);
                     return true;
                 }
             }
@@ -1142,6 +1153,7 @@ fn table_cell_widget(
             let Some(doc) = s.active_document_mut() else {
                 return;
             };
+            let snap = doc.snapshot_block_for_history(block_id);
             let res = find_table_mut(&mut doc.blocks, block_id).map(|table| {
                 let before_rows = table.rows.len();
                 let key = table.move_down_cell(block_id);
@@ -1152,6 +1164,7 @@ fn table_cell_widget(
                 if added_row {
                     doc.refresh_block_metadata();
                     doc.mark_blocks_modified();
+                    doc.record_block_history(snap, false);
                 }
                 tx.focus(key, false);
             }
@@ -1365,12 +1378,14 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
             k,
             move |s, tx| {
                 if let Some(doc) = s.active_document_mut() {
+                    let snap = doc.snapshot_block_for_history(block_id);
                     let next = find_table_mut(&mut doc.blocks, block_id)
                         .map(|t| t.insert_row_below(block_id));
                     if let Some(key) = next {
                         doc.bump_block_rev(block_id);
                         doc.refresh_block_metadata();
                         doc.mark_blocks_modified();
+                        doc.record_block_history(snap, false);
                         tx.focus(key, false);
                     }
                 }
@@ -1384,12 +1399,14 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
             move |s, tx| {
                 let lang = s.appearance.language;
                 if let Some(doc) = s.active_document_mut() {
+                    let snap = doc.snapshot_block_for_history(block_id);
                     let next = find_table_mut(&mut doc.blocks, block_id)
                         .map(|t| t.insert_col_right(block_id, lang));
                     if let Some(key) = next {
                         doc.bump_block_rev(block_id);
                         doc.refresh_block_metadata();
                         doc.mark_blocks_modified();
+                        doc.record_block_history(snap, false);
                         tx.focus(key, false);
                     }
                 }
@@ -1402,12 +1419,14 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
             k,
             move |s, tx| {
                 if let Some(doc) = s.active_document_mut() {
+                    let snap = doc.snapshot_block_for_history(block_id);
                     let next = find_table_mut(&mut doc.blocks, block_id)
                         .and_then(|t| t.delete_active_row(block_id));
                     if let Some(key) = next {
                         doc.bump_block_rev(block_id);
                         doc.refresh_block_metadata();
                         doc.mark_blocks_modified();
+                        doc.record_block_history(snap, false);
                         tx.focus(key, false);
                     }
                 }
@@ -1420,12 +1439,14 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
             k,
             move |s, tx| {
                 if let Some(doc) = s.active_document_mut() {
+                    let snap = doc.snapshot_block_for_history(block_id);
                     let next = find_table_mut(&mut doc.blocks, block_id)
                         .and_then(|t| t.delete_active_col(block_id));
                     if let Some(key) = next {
                         doc.bump_block_rev(block_id);
                         doc.refresh_block_metadata();
                         doc.mark_blocks_modified();
+                        doc.record_block_history(snap, false);
                         tx.focus(key, false);
                     }
                 }
@@ -1438,6 +1459,7 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
             k,
             move |s, tx| {
                 if let Some(doc) = s.active_document_mut() {
+                    let snap = doc.snapshot_block_for_history(block_id);
                     let refocus = find_table_mut(&mut doc.blocks, block_id).map(|t| {
                         t.cycle_active_col_align();
                         t.focus_cell(block_id, t.active_cell.0, t.active_cell.1)
@@ -1445,6 +1467,7 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
                     if let Some(key) = refocus {
                         doc.bump_block_rev(block_id);
                         doc.mark_blocks_modified();
+                        doc.record_block_history(snap, false);
                         tx.focus(key, false);
                     }
                 }

@@ -6,6 +6,7 @@ mod code_lang;
 mod default_editor;
 mod doc_store;
 mod format;
+mod history;
 mod i18n;
 mod mermaid;
 mod rich_md;
@@ -265,6 +266,9 @@ pub(crate) struct OpenDocument {
     saved_rev: Option<u64>,
     dirty_reconcile_pending: bool,
     dirty_reconcile_at: Option<f64>,
+    history: history::DocumentHistory,
+    pending_edit_snapshot: Option<(u64, EditorBlock, history::FocusAnchor)>,
+    pending_source_snapshot: Option<(String, usize)>,
 }
 
 impl OpenDocument {
@@ -329,6 +333,9 @@ impl OpenDocument {
             saved_rev: Some(0),
             dirty_reconcile_pending: false,
             dirty_reconcile_at: None,
+            history: history::DocumentHistory::default(),
+            pending_edit_snapshot: None,
+            pending_source_snapshot: None,
         };
         if doc.mode == DocumentMode::Preview {
             doc.refresh_block_metadata();
@@ -578,6 +585,412 @@ impl OpenDocument {
         }
     }
 
+    fn clear_history(&mut self) {
+        self.history.clear();
+        self.pending_edit_snapshot = None;
+        self.pending_source_snapshot = None;
+    }
+
+    pub(crate) fn current_focus_anchor(&self) -> Option<history::FocusAnchor> {
+        if self.mode == DocumentMode::Source {
+            return Some(history::FocusAnchor::Source {
+                caret: self.edit.focus.min(self.edit.text.len()),
+            });
+        }
+        let fid = self.focused_block?;
+        self.blocks
+            .with_block_by_id(fid, self.focused_block, |block| match block {
+                EditorBlock::Rich { edit, .. } => Some(history::FocusAnchor::Rich {
+                    block_id: fid,
+                    caret: edit.focus.min(edit.text.len()),
+                }),
+                EditorBlock::Code { edit, .. } => Some(history::FocusAnchor::Code {
+                    block_id: fid,
+                    caret: edit.focus.min(edit.text.len()),
+                }),
+                EditorBlock::Table { table, .. } => {
+                    let (r, c) = table.active_cell;
+                    let caret = table.cell(r, c).map_or(0, |e| e.focus.min(e.text.len()));
+                    Some(history::FocusAnchor::Table {
+                        block_id: fid,
+                        cell: (r, c),
+                        caret,
+                    })
+                }
+                EditorBlock::Rule { .. } | EditorBlock::Html { .. } => None,
+            })
+            .flatten()
+    }
+
+    pub(crate) fn ensure_edit_snapshot(
+        &mut self,
+        block_id: u64,
+        table_cell: Option<(usize, usize)>,
+    ) {
+        let Some(idx) = self.blocks.position_by_id(block_id) else {
+            return;
+        };
+        if let Some((snap_id, _, anchor)) = &mut self.pending_edit_snapshot
+            && *snap_id == block_id
+            && anchor.table_cell() == table_cell
+        {
+            if let Some(current_anchor) = self
+                .blocks
+                .with_block(idx, self.focused_block, |b| match (b, table_cell) {
+                    (EditorBlock::Rich { edit, .. }, None) => Some(history::FocusAnchor::Rich {
+                        block_id,
+                        caret: edit.focus.min(edit.text.len()),
+                    }),
+                    (EditorBlock::Code { edit, .. }, None) => Some(history::FocusAnchor::Code {
+                        block_id,
+                        caret: edit.focus.min(edit.text.len()),
+                    }),
+                    (EditorBlock::Table { table, .. }, Some((r, c))) => {
+                        let caret = table.cell(r, c).map_or(0, |e| e.focus.min(e.text.len()));
+                        Some(history::FocusAnchor::Table {
+                            block_id,
+                            cell: (r, c),
+                            caret,
+                        })
+                    }
+                    _ => None,
+                })
+                .flatten()
+            {
+                *anchor = current_anchor;
+            }
+            return;
+        }
+        let Some(block) = self.blocks.snapshot_block(idx) else {
+            return;
+        };
+        let anchor = match (&block, table_cell) {
+            (EditorBlock::Rich { edit, .. }, None) => history::FocusAnchor::Rich {
+                block_id,
+                caret: edit.focus.min(edit.text.len()),
+            },
+            (EditorBlock::Code { edit, .. }, None) => history::FocusAnchor::Code {
+                block_id,
+                caret: edit.focus.min(edit.text.len()),
+            },
+            (EditorBlock::Table { table, .. }, Some((r, c))) => {
+                let caret = table.cell(r, c).map_or(0, |e| e.focus.min(e.text.len()));
+                history::FocusAnchor::Table {
+                    block_id,
+                    cell: (r, c),
+                    caret,
+                }
+            }
+            _ => return,
+        };
+        self.pending_edit_snapshot = Some((block_id, block, anchor));
+    }
+
+    pub(crate) fn commit_edit_snapshot(
+        &mut self,
+        block_id: u64,
+        table_cell: Option<(usize, usize)>,
+        coalesce: bool,
+    ) {
+        let before_rev = self.edit_rev.saturating_sub(1);
+        let Some(idx) = self.blocks.position_by_id(block_id) else {
+            self.pending_edit_snapshot = None;
+            return;
+        };
+        let Some(after_block) = self.blocks.snapshot_block(idx) else {
+            self.pending_edit_snapshot = None;
+            return;
+        };
+        let after_focus = match (&after_block, table_cell) {
+            (EditorBlock::Rich { edit, .. }, None) => Some(history::FocusAnchor::Rich {
+                block_id,
+                caret: edit.focus.min(edit.text.len()),
+            }),
+            (EditorBlock::Code { edit, .. }, None) => Some(history::FocusAnchor::Code {
+                block_id,
+                caret: edit.focus.min(edit.text.len()),
+            }),
+            (EditorBlock::Table { table, .. }, Some((r, c))) => {
+                let caret = table.cell(r, c).map_or(0, |e| e.focus.min(e.text.len()));
+                Some(history::FocusAnchor::Table {
+                    block_id,
+                    cell: (r, c),
+                    caret,
+                })
+            }
+            _ => self.current_focus_anchor(),
+        };
+        if let Some((snap_id, before_block, before_focus)) = self.pending_edit_snapshot.take()
+            && snap_id == block_id
+            && before_focus.table_cell() == table_cell
+        {
+            self.history.push(history::HistoryEntry {
+                before_rev,
+                after_rev: self.edit_rev,
+                op: history::HistoryOp::SpliceBlocks {
+                    index: idx,
+                    before: vec![before_block],
+                    after: vec![after_block.clone()],
+                },
+                before_focus: Some(before_focus),
+                after_focus,
+                coalesce_key: coalesce.then_some(block_id),
+                timestamp_ms: now_ms(),
+            });
+        }
+        if let Some(af) = after_focus {
+            self.pending_edit_snapshot = Some((block_id, after_block, af));
+        }
+    }
+
+    pub(crate) fn snapshot_block_for_history(
+        &self,
+        block_id: u64,
+    ) -> Option<(usize, EditorBlock, Option<history::FocusAnchor>, u64)> {
+        let idx = self.blocks.position_by_id(block_id)?;
+        let before = self.blocks.snapshot_block(idx)?;
+        Some((idx, before, self.current_focus_anchor(), self.edit_rev))
+    }
+
+    pub(crate) fn record_block_history(
+        &mut self,
+        snap: Option<(usize, EditorBlock, Option<history::FocusAnchor>, u64)>,
+        coalesce: bool,
+    ) {
+        let Some((idx, before, before_focus, before_rev)) = snap else {
+            return;
+        };
+        if self.edit_rev == before_rev {
+            return;
+        }
+        let Some(after) = self.blocks.snapshot_block(idx) else {
+            self.pending_edit_snapshot = None;
+            return;
+        };
+        let block_id = after.id();
+        self.pending_edit_snapshot = None;
+        self.history.push(history::HistoryEntry {
+            before_rev,
+            after_rev: self.edit_rev,
+            op: history::HistoryOp::SpliceBlocks {
+                index: idx,
+                before: vec![before],
+                after: vec![after],
+            },
+            before_focus,
+            after_focus: self.current_focus_anchor(),
+            coalesce_key: coalesce.then_some(block_id),
+            timestamp_ms: now_ms(),
+        });
+    }
+
+    pub(crate) fn begin_splice_history(
+        &self,
+        start: usize,
+        end_exclusive: usize,
+    ) -> (usize, Vec<EditorBlock>, Option<history::FocusAnchor>, u64) {
+        let before = self.blocks.snapshot_range(start..end_exclusive);
+        (start, before, self.current_focus_anchor(), self.edit_rev)
+    }
+
+    pub(crate) fn finish_splice_history(
+        &mut self,
+        token: (usize, Vec<EditorBlock>, Option<history::FocusAnchor>, u64),
+        after_end: usize,
+    ) {
+        let (index, before, before_focus, before_rev) = token;
+        if self.edit_rev == before_rev {
+            return;
+        }
+        let after = self.blocks.snapshot_range(index..after_end);
+        self.pending_edit_snapshot = None;
+        self.history.push(history::HistoryEntry {
+            before_rev,
+            after_rev: self.edit_rev,
+            op: history::HistoryOp::SpliceBlocks {
+                index,
+                before,
+                after,
+            },
+            before_focus,
+            after_focus: self.current_focus_anchor(),
+            coalesce_key: None,
+            timestamp_ms: now_ms(),
+        });
+    }
+
+    fn ensure_source_snapshot(&mut self) {
+        let caret = self.edit.focus.min(self.edit.text.len());
+        match &mut self.pending_source_snapshot {
+            Some((prev_text, prev_caret)) if *prev_text == self.edit.text => {
+                *prev_caret = caret;
+            }
+            slot => {
+                *slot = Some((self.edit.text.clone(), caret));
+            }
+        }
+    }
+
+    fn commit_source_snapshot(&mut self) {
+        let before_rev = self.edit_rev;
+        self.mark_source_modified();
+        let after = self.edit.text.clone();
+        let after_caret = self.edit.focus.min(after.len());
+        if let Some((before, before_caret)) = self.pending_source_snapshot.take()
+            && before != after
+        {
+            self.history.push(history::HistoryEntry {
+                before_rev,
+                after_rev: self.edit_rev,
+                op: history::HistoryOp::SourceText {
+                    before,
+                    after: after.clone(),
+                },
+                before_focus: Some(history::FocusAnchor::Source {
+                    caret: before_caret,
+                }),
+                after_focus: Some(history::FocusAnchor::Source { caret: after_caret }),
+                coalesce_key: Some(u64::MAX),
+                timestamp_ms: now_ms(),
+            });
+        }
+        self.pending_source_snapshot = Some((after, after_caret));
+    }
+
+    fn restore_focus_anchor(&mut self, anchor: Option<history::FocusAnchor>, tx: &mut Tx) {
+        self.clear_editor_focus();
+        match anchor {
+            Some(history::FocusAnchor::Rich { block_id, caret }) => {
+                if self.blocks.contains_id(block_id) {
+                    self.focus_rich_block(block_id, Some(caret));
+                    self.bump_block_rev(block_id);
+                    tx.focus(format!("rich-block-{block_id}"), false);
+                } else {
+                    tx.blur();
+                }
+            }
+            Some(history::FocusAnchor::Code { block_id, caret }) => {
+                if let Some(EditorBlock::Code { edit, .. }) =
+                    self.blocks.materialize_by_id_mut(block_id)
+                {
+                    let clamped = edit.text.floor_char_boundary(caret.min(edit.text.len()));
+                    edit.set_caret(clamped);
+                    edit.focused = true;
+                    self.focused_block = Some(block_id);
+                    self.active_code_block = Some(block_id);
+                    self.bump_block_rev(block_id);
+                    tx.focus(format!("code-editor-{block_id}/input"), false);
+                } else {
+                    tx.blur();
+                }
+            }
+            Some(history::FocusAnchor::Table {
+                block_id,
+                cell: (r, c),
+                caret,
+            }) => {
+                if let Some(EditorBlock::Table { table, .. }) =
+                    self.blocks.materialize_by_id_mut(block_id)
+                {
+                    table.focus_cell_at(block_id, r, c, caret);
+                    self.focused_block = Some(block_id);
+                    self.bump_block_rev(block_id);
+                    tx.focus(table::cell_key(block_id, r, c), false);
+                } else {
+                    tx.blur();
+                }
+            }
+            Some(history::FocusAnchor::Source { caret }) => {
+                let clamped = self
+                    .edit
+                    .text
+                    .floor_char_boundary(caret.min(self.edit.text.len()));
+                self.edit.set_caret(clamped);
+                self.edit.focused = true;
+                tx.focus("source-editor", false);
+            }
+            None => {
+                tx.blur();
+            }
+        }
+    }
+
+    pub(crate) fn apply_undo(&mut self, tx: &mut Tx) -> bool {
+        let Some(entry) = self.history.pop_undo() else {
+            return false;
+        };
+        match (self.mode, entry.op) {
+            (
+                DocumentMode::Preview,
+                history::HistoryOp::SpliceBlocks {
+                    index,
+                    before,
+                    after,
+                },
+            ) => {
+                self.blocks.splice_blocks(index, after.len(), before);
+            }
+            (DocumentMode::Preview, history::HistoryOp::MoveBlock { from, to }) => {
+                self.blocks.move_block(to, from);
+            }
+            (DocumentMode::Source, history::HistoryOp::SourceText { before, .. }) => {
+                self.edit = TextEdit::new(before);
+            }
+            _ => return false,
+        }
+        self.selection = None;
+        self.selection_drag = None;
+        self.copied_block = None;
+        self.pending_edit_snapshot = None;
+        self.pending_source_snapshot = None;
+        self.edit_rev = entry.before_rev;
+        if self.mode == DocumentMode::Preview {
+            self.clear_layout_caches();
+            self.refresh_block_metadata();
+        }
+        self.restore_focus_anchor(entry.before_focus, tx);
+        self.refresh_dirty_after_edit();
+        true
+    }
+
+    pub(crate) fn apply_redo(&mut self, tx: &mut Tx) -> bool {
+        let Some(entry) = self.history.pop_redo() else {
+            return false;
+        };
+        match (self.mode, entry.op) {
+            (
+                DocumentMode::Preview,
+                history::HistoryOp::SpliceBlocks {
+                    index,
+                    before,
+                    after,
+                },
+            ) => {
+                self.blocks.splice_blocks(index, before.len(), after);
+            }
+            (DocumentMode::Preview, history::HistoryOp::MoveBlock { from, to }) => {
+                self.blocks.move_block(from, to);
+            }
+            (DocumentMode::Source, history::HistoryOp::SourceText { after, .. }) => {
+                self.edit = TextEdit::new(after);
+            }
+            _ => return false,
+        }
+        self.selection = None;
+        self.selection_drag = None;
+        self.copied_block = None;
+        self.pending_edit_snapshot = None;
+        self.pending_source_snapshot = None;
+        self.edit_rev = entry.after_rev;
+        if self.mode == DocumentMode::Preview {
+            self.clear_layout_caches();
+            self.refresh_block_metadata();
+        }
+        self.restore_focus_anchor(entry.after_focus, tx);
+        self.refresh_dirty_after_edit();
+        true
+    }
+
     pub(crate) fn switch_to_source(&mut self) {
         if self.mode == DocumentMode::Source {
             return;
@@ -585,6 +998,7 @@ impl OpenDocument {
         self.selection = None;
         self.selection_drag = None;
         self.clear_editor_focus();
+        self.clear_history();
         let text = self.blocks.to_markdown();
         self.edit = TextEdit::new(text);
         self.blocks.clear();
@@ -600,6 +1014,7 @@ impl OpenDocument {
         self.selection = None;
         self.selection_drag = None;
         self.clear_editor_focus();
+        self.clear_history();
         let text = std::mem::take(&mut self.edit.text);
         self.edit = TextEdit::new("");
         self.blocks = BlockStore::from_markdown(text, &mut self.next_block_id);
@@ -633,6 +1048,7 @@ impl OpenDocument {
     }
 
     pub(crate) fn set_code_block_language(&mut self, block_id: u64, lang: &str) -> bool {
+        let snap = self.snapshot_block_for_history(block_id);
         let trimmed = lang.split_whitespace().next().unwrap_or("").trim();
         let next_lang = if trimmed.is_empty()
             || trimmed.eq_ignore_ascii_case("plain")
@@ -659,6 +1075,7 @@ impl OpenDocument {
             self.refresh_block_metadata();
         }
         self.mark_blocks_modified();
+        self.record_block_history(snap, false);
         true
     }
 
@@ -1027,7 +1444,32 @@ impl OpenDocument {
         self.block_doc_y.clear();
     }
 
+    fn selection_block_span(&self, sel: selection::PreviewSelection) -> Option<(usize, usize)> {
+        match sel {
+            selection::PreviewSelection::Blocks(b) => {
+                let ((start_idx, _), (end_idx, _)) = b.ordered(&self.blocks)?;
+                Some((start_idx, end_idx + 1))
+            }
+            selection::PreviewSelection::TableCells(cell_sel) => {
+                let idx = self.blocks.position_by_id(cell_sel.block_id)?;
+                Some((idx, idx + 1))
+            }
+        }
+    }
+
     fn delete_selection(&mut self, tx: &mut Tx) -> Option<(u64, usize)> {
+        let sel = self.selection?;
+        let (span_start, span_end) = self.selection_block_span(sel)?;
+        let old_len = self.blocks.len();
+        let tok = self.begin_splice_history(span_start, span_end);
+        let target = self.delete_selection_inner(tx);
+        let removed_span = span_end - span_start;
+        let after_count = self.blocks.len() + removed_span - old_len;
+        self.finish_splice_history(tok, span_start + after_count);
+        target
+    }
+
+    fn delete_selection_inner(&mut self, tx: &mut Tx) -> Option<(u64, usize)> {
         let sel = self.selection.take()?;
         self.selection_drag = None;
         let block_sel = match sel {
@@ -1222,6 +1664,11 @@ impl OpenDocument {
         let Some(sel) = self.selection else {
             return false;
         };
+        let Some((span_start, span_end)) = self.selection_block_span(sel) else {
+            return false;
+        };
+        let old_len = self.blocks.len();
+        let tok = self.begin_splice_history(span_start, span_end);
         let normalized = inserted.replace("\r\n", "\n").replace('\r', "\n");
         if let selection::PreviewSelection::TableCells(cell_sel) = sel {
             let whole = self
@@ -1237,7 +1684,7 @@ impl OpenDocument {
                 .unwrap_or(false);
             if !whole {
                 let ((min_r, min_c), _) = cell_sel.bounds();
-                self.delete_selection(tx);
+                self.delete_selection_inner(tx);
                 if !normalized.is_empty() {
                     if let Some(EditorBlock::Table { table, .. }) =
                         self.blocks.materialize_by_id_mut(cell_sel.block_id)
@@ -1252,14 +1699,23 @@ impl OpenDocument {
                     self.mark_blocks_modified();
                     tx.focus(table::cell_key(cell_sel.block_id, min_r, min_c), false);
                 }
+                let removed_span = span_end - span_start;
+                let after_count = self.blocks.len() + removed_span - old_len;
+                self.finish_splice_history(tok, span_start + after_count);
                 return true;
             }
         }
-        let target = self.delete_selection(tx);
+        let target = self.delete_selection_inner(tx);
         if normalized.is_empty() {
+            let removed_span = span_end - span_start;
+            let after_count = self.blocks.len() + removed_span - old_len;
+            self.finish_splice_history(tok, span_start + after_count);
             return true;
         }
         let Some((target_id, at)) = target else {
+            let removed_span = span_end - span_start;
+            let after_count = self.blocks.len() + removed_span - old_len;
+            self.finish_splice_history(tok, span_start + after_count);
             return true;
         };
         if !normalized.contains('\n') {
@@ -1272,11 +1728,18 @@ impl OpenDocument {
                 edit.focused = true;
             }
             self.bump_block_rev(target_id);
+            self.refresh_single_block_metadata(target_id);
             self.mark_blocks_modified();
             tx.focus(format!("rich-block-{target_id}"), false);
+            let removed_span = span_end - span_start;
+            let after_count = self.blocks.len() + removed_span - old_len;
+            self.finish_splice_history(tok, span_start + after_count);
             return true;
         }
         let Some(idx) = self.blocks.position_by_id(target_id) else {
+            let removed_span = span_end - span_start;
+            let after_count = self.blocks.len() + removed_span - old_len;
+            self.finish_splice_history(tok, span_start + after_count);
             return true;
         };
         let Some((left, right)) = self
@@ -1286,6 +1749,9 @@ impl OpenDocument {
             })
             .flatten()
         else {
+            let removed_span = span_end - span_start;
+            let after_count = self.blocks.len() + removed_span - old_len;
+            self.finish_splice_history(tok, span_start + after_count);
             return true;
         };
         let mut lines = normalized.split('\n').collect::<Vec<_>>();
@@ -1330,6 +1796,9 @@ impl OpenDocument {
         self.refresh_block_metadata();
         self.mark_blocks_modified();
         tx.focus(format!("rich-block-{end_id}"), false);
+        let removed_span = span_end - span_start;
+        let after_count = self.blocks.len() + removed_span - old_len;
+        self.finish_splice_history(tok, span_start + after_count);
         true
     }
 
@@ -1487,7 +1956,7 @@ impl OpenDocument {
         true
     }
 
-    fn insert_paragraph_at(&mut self, index: usize, tx: &mut Tx) {
+    fn insert_paragraph_at_inner(&mut self, index: usize, tx: &mut Tx) {
         self.block_menu = None;
         self.block_drag = None;
         self.code_lang_picker = None;
@@ -1507,6 +1976,13 @@ impl OpenDocument {
         self.refresh_block_metadata();
         self.mark_blocks_modified();
         tx.focus(format!("rich-block-{id}"), false);
+    }
+
+    fn insert_paragraph_at(&mut self, index: usize, tx: &mut Tx) {
+        let pos = index.min(self.blocks.len());
+        let tok = self.begin_splice_history(pos, pos);
+        self.insert_paragraph_at_inner(pos, tx);
+        self.finish_splice_history(tok, pos + 1);
     }
 
     fn append_new_block(&mut self, tx: &mut Tx) {
@@ -1531,6 +2007,7 @@ impl OpenDocument {
         let Some(idx) = self.blocks.position_by_id(block_id) else {
             return;
         };
+        let tok = self.begin_splice_history(idx, idx + 1);
         self.slash_dismissed_block = None;
         self.slash_selected = 0;
         self.selection = None;
@@ -1559,6 +2036,7 @@ impl OpenDocument {
                 self.active_code_block = Some(code_id);
                 self.refresh_block_metadata();
                 self.mark_blocks_modified();
+                self.finish_splice_history(tok, idx + 1);
                 tx.focus(format!("code-editor-{code_id}/input"), false);
             }
             SlashCommand::Mermaid => {
@@ -1585,13 +2063,15 @@ impl OpenDocument {
                 self.active_code_block = Some(code_id);
                 self.refresh_block_metadata();
                 self.mark_blocks_modified();
+                self.finish_splice_history(tok, idx + 1);
                 tx.focus(format!("code-editor-{code_id}/input"), false);
             }
             SlashCommand::Rule => {
                 let rule_id = self.alloc_block_id();
                 self.blocks
                     .replace_block(idx, EditorBlock::Rule { id: rule_id });
-                self.insert_paragraph_at(idx + 1, tx);
+                self.insert_paragraph_at_inner(idx + 1, tx);
+                self.finish_splice_history(tok, idx + 2);
             }
             SlashCommand::Table => {
                 let table_id = self.alloc_block_id();
@@ -1606,6 +2086,7 @@ impl OpenDocument {
                 self.active_code_block = None;
                 self.refresh_block_metadata();
                 self.mark_blocks_modified();
+                self.finish_splice_history(tok, idx + 1);
                 tx.focus(table::cell_key(table_id, 0, 0), false);
             }
             _ => {
@@ -1642,6 +2123,7 @@ impl OpenDocument {
                 self.bump_block_rev(block_id);
                 self.refresh_block_metadata();
                 self.mark_blocks_modified();
+                self.finish_splice_history(tok, idx + 1);
                 tx.focus(format!("rich-block-{block_id}"), false);
             }
         }
@@ -1677,6 +2159,7 @@ impl OpenDocument {
         let Some(lp) = self.link_popover.take() else {
             return;
         };
+        let snap = self.snapshot_block_for_history(lp.block_id);
         let url = lp.url_edit.text.trim().to_owned();
         if let Some(edit) = rich_target_edit_mut(&mut self.blocks, lp.block_id, lp.table_cell) {
             let lo = lp.range.start.min(edit.text.len());
@@ -1691,7 +2174,9 @@ impl OpenDocument {
             edit.focused = true;
         }
         self.bump_block_rev(lp.block_id);
+        self.refresh_single_block_metadata(lp.block_id);
         self.mark_blocks_modified();
+        self.record_block_history(snap, false);
         let key = match lp.table_cell {
             Some((r, c)) => table::cell_key(lp.block_id, r, c),
             None => format!("rich-block-{}", lp.block_id),
@@ -1703,6 +2188,7 @@ impl OpenDocument {
         let Some(lp) = self.link_popover.take() else {
             return;
         };
+        let snap = self.snapshot_block_for_history(lp.block_id);
         if let Some(edit) = rich_target_edit_mut(&mut self.blocks, lp.block_id, lp.table_cell) {
             let lo = lp.range.start.min(edit.text.len());
             let hi = lp.range.end.min(edit.text.len());
@@ -1712,7 +2198,9 @@ impl OpenDocument {
             edit.focused = true;
         }
         self.bump_block_rev(lp.block_id);
+        self.refresh_single_block_metadata(lp.block_id);
         self.mark_blocks_modified();
+        self.record_block_history(snap, false);
         let key = match lp.table_cell {
             Some((r, c)) => table::cell_key(lp.block_id, r, c),
             None => format!("rich-block-{}", lp.block_id),
@@ -1730,12 +2218,24 @@ impl OpenDocument {
         } else {
             target_slot
         };
+        let before_rev = self.edit_rev;
+        let before_focus = self.current_focus_anchor();
         self.blocks.move_block(from, dest);
         self.selection = None;
         self.selection_drag = None;
         self.clear_layout_caches();
         self.refresh_block_metadata();
         self.mark_blocks_modified();
+        self.pending_edit_snapshot = None;
+        self.history.push(history::HistoryEntry {
+            before_rev,
+            after_rev: self.edit_rev,
+            op: history::HistoryOp::MoveBlock { from, to: dest },
+            before_focus,
+            after_focus: self.current_focus_anchor(),
+            coalesce_key: None,
+            timestamp_ms: now_ms(),
+        });
         true
     }
 
@@ -1743,6 +2243,7 @@ impl OpenDocument {
         if index >= self.blocks.len() {
             return false;
         }
+        let tok = self.begin_splice_history(index + 1, index + 1);
         let new_id = self.alloc_block_id();
         if !self.blocks.duplicate_block(index, new_id) {
             return false;
@@ -1752,10 +2253,12 @@ impl OpenDocument {
         self.clear_layout_caches();
         self.refresh_block_metadata();
         self.mark_blocks_modified();
+        self.finish_splice_history(tok, index + 2);
         true
     }
 
     pub(crate) fn delete_editor_block(&mut self, index: usize) -> bool {
+        let tok = self.begin_splice_history(index, index + 1);
         let Some(removed_id) = self.blocks.remove_block(index) else {
             return false;
         };
@@ -1765,6 +2268,7 @@ impl OpenDocument {
         self.clear_layout_caches();
         self.refresh_block_metadata();
         self.mark_blocks_modified();
+        self.finish_splice_history(tok, index);
         true
     }
 
@@ -2542,6 +3046,12 @@ fn open_initial_paths(s: &mut State, paths: &[PathBuf]) {
     }
 }
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
 fn fnv1a(text: &str) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for b in text.as_bytes() {
@@ -3058,6 +3568,24 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.error = None;
         return true;
     }
+    if ev.mods.cmd
+        && !ev.mods.alt
+        && let Some(doc) = s.active_document_mut()
+        && doc.link_popover.is_none()
+        && doc.code_lang_picker.is_none()
+    {
+        let is_undo = !ev.mods.shift && cmd_ch == Some('z');
+        let is_redo = (ev.mods.shift && cmd_ch == Some('z'))
+            || (!cfg!(target_os = "macos") && !ev.mods.shift && cmd_ch == Some('y'));
+        if is_undo {
+            doc.apply_undo(tx);
+            return true;
+        }
+        if is_redo {
+            doc.apply_redo(tx);
+            return true;
+        }
+    }
     if let Some(doc) = s.active_document_mut()
         && doc.mode == DocumentMode::Preview
     {
@@ -3120,36 +3648,43 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 return true;
             }
             if ev.key == Key::Enter && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
-                if let Some((target_id, at)) = doc.delete_selection(tx)
-                    && let Some(idx) = doc.blocks.position_by_id(target_id)
-                {
-                    let split = doc
-                        .blocks
-                        .with_block(idx, doc.focused_block, |b| {
-                            b.rich_edit().map(|e| split_rich_edit(e, at))
-                        })
-                        .flatten();
-                    if let Some((left, right)) = split {
-                        if let Some(EditorBlock::Rich { edit, .. }) =
-                            doc.blocks.materialize_mut(idx)
-                        {
-                            *edit = left;
+                if let Some((span_start, span_end)) = doc.selection_block_span(sel) {
+                    let old_len = doc.blocks.len();
+                    let tok = doc.begin_splice_history(span_start, span_end);
+                    if let Some((target_id, at)) = doc.delete_selection_inner(tx)
+                        && let Some(idx) = doc.blocks.position_by_id(target_id)
+                    {
+                        let split = doc
+                            .blocks
+                            .with_block(idx, doc.focused_block, |b| {
+                                b.rich_edit().map(|e| split_rich_edit(e, at))
+                            })
+                            .flatten();
+                        if let Some((left, right)) = split {
+                            if let Some(EditorBlock::Rich { edit, .. }) =
+                                doc.blocks.materialize_mut(idx)
+                            {
+                                *edit = left;
+                            }
+                            let next_id = doc.alloc_block_id();
+                            doc.blocks.insert_block(
+                                idx + 1,
+                                EditorBlock::Rich {
+                                    id: next_id,
+                                    kind: RichBlockKind::Paragraph,
+                                    edit: right,
+                                },
+                            );
+                            doc.focus_rich_block(next_id, Some(0));
+                            doc.bump_block_rev(target_id);
+                            doc.refresh_block_metadata();
+                            doc.mark_blocks_modified();
+                            tx.focus(format!("rich-block-{next_id}"), false);
                         }
-                        let next_id = doc.alloc_block_id();
-                        doc.blocks.insert_block(
-                            idx + 1,
-                            EditorBlock::Rich {
-                                id: next_id,
-                                kind: RichBlockKind::Paragraph,
-                                edit: right,
-                            },
-                        );
-                        doc.focus_rich_block(next_id, Some(0));
-                        doc.bump_block_rev(target_id);
-                        doc.refresh_block_metadata();
-                        doc.mark_blocks_modified();
-                        tx.focus(format!("rich-block-{next_id}"), false);
                     }
+                    let removed_span = span_end - span_start;
+                    let after_count = doc.blocks.len() + removed_span - old_len;
+                    doc.finish_splice_history(tok, span_start + after_count);
                 }
                 return true;
             }
@@ -4319,6 +4854,7 @@ fn render_code_editor_card(
             let doc = s
                 .active_document_mut()
                 .expect("code editor requires an open document");
+            doc.ensure_edit_snapshot(block_id, None);
             find_code_block_mut(&mut doc.blocks, block_id).unwrap_or(&mut doc.fallback_edit)
         })
         .on_change(move |s: &mut State, _| {
@@ -4326,6 +4862,7 @@ fn render_code_editor_card(
                 doc.bump_block_rev(block_id);
                 doc.refresh_single_block_metadata(block_id);
                 doc.mark_blocks_modified();
+                doc.commit_edit_snapshot(block_id, None, true);
             }
         })
         .on_submit(|s: &mut State, _| {
@@ -4705,6 +5242,7 @@ fn rich_block_widget(
                 let doc = s
                     .active_document_mut()
                     .expect("rich edit requires an open document");
+                doc.ensure_edit_snapshot(block_id, None);
                 find_rich_block_mut(&mut doc.blocks, block_id)
                     .map_or(&mut doc.fallback_edit, |(_, _, e)| e)
             })
@@ -4778,6 +5316,7 @@ fn rich_block_widget(
                         doc.refresh_single_block_metadata(block_id);
                     }
                     doc.mark_blocks_modified();
+                    doc.commit_edit_snapshot(block_id, None, !full_refresh);
                 }
             })
             .on_input_paste(move |s: &mut State, content, _| {
@@ -4788,6 +5327,7 @@ fn rich_block_widget(
                 let Some(doc) = s.active_document_mut() else {
                     return false;
                 };
+                doc.ensure_edit_snapshot(block_id, None);
                 let outcome = {
                     let Some((_, _, edit)) = find_rich_block_mut(&mut doc.blocks, block_id) else {
                         return false;
@@ -4812,6 +5352,7 @@ fn rich_block_widget(
                             doc.refresh_single_block_metadata(block_id);
                         }
                         doc.mark_blocks_modified();
+                        doc.commit_edit_snapshot(block_id, None, false);
                         s.error = None;
                         true
                     }
@@ -4959,11 +5500,14 @@ fn rich_block_widget(
                         doc.open_link_popover(block_id, None, tx);
                         return true;
                     }
+                    let snap = doc.snapshot_block_for_history(block_id);
                     if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(idx)
                         && apply_rich_format(edit, fmt)
                     {
                         doc.bump_block_rev(block_id);
+                        doc.refresh_single_block_metadata(block_id);
                         doc.mark_blocks_modified();
+                        doc.record_block_history(snap, false);
                         return true;
                     }
                 }
@@ -4973,19 +5517,23 @@ fn rich_block_widget(
                     && !ev.mods.cmd
                     && !ev.mods.alt
                     && doc.blocks.list_level_at(idx).is_some()
-                    && let Some(EditorBlock::Rich { kind, .. }) = doc.blocks.materialize_mut(idx)
-                    && let Some(lvl) = kind.list_level()
                 {
-                    let next_lvl = if ev.mods.shift {
-                        lvl.saturating_sub(1)
-                    } else {
-                        (lvl + 1).min(MAX_LIST_LEVEL)
-                    };
-                    *kind = kind.with_list_level(next_lvl);
-                    doc.bump_block_rev(block_id);
-                    doc.refresh_block_metadata();
-                    doc.mark_blocks_modified();
-                    return true;
+                    let snap = doc.snapshot_block_for_history(block_id);
+                    if let Some(EditorBlock::Rich { kind, .. }) = doc.blocks.materialize_mut(idx)
+                        && let Some(lvl) = kind.list_level()
+                    {
+                        let next_lvl = if ev.mods.shift {
+                            lvl.saturating_sub(1)
+                        } else {
+                            (lvl + 1).min(MAX_LIST_LEVEL)
+                        };
+                        *kind = kind.with_list_level(next_lvl);
+                        doc.bump_block_rev(block_id);
+                        doc.refresh_block_metadata();
+                        doc.mark_blocks_modified();
+                        doc.record_block_history(snap, false);
+                        return true;
+                    }
                 }
 
                 if ev.key == Key::Backspace && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt {
@@ -4996,21 +5544,32 @@ fn rich_block_widget(
                         })
                         .unwrap_or(false);
                     if at_start {
-                        if let Some(EditorBlock::Rich { kind, .. }) =
-                            doc.blocks.materialize_mut(idx)
-                            && *kind != RichBlockKind::Paragraph
-                        {
-                            *kind = match kind.list_level() {
-                                Some(l) if l > 0 => kind.with_list_level(l - 1),
-                                _ => kind.strip_container(),
-                            };
-                            doc.bump_block_rev(block_id);
-                            doc.refresh_block_metadata();
-                            doc.mark_blocks_modified();
-                            return true;
+                        let is_non_para = doc
+                            .blocks
+                            .with_block(idx, doc.focused_block, |b| {
+                                matches!(b, EditorBlock::Rich { kind, .. } if *kind != RichBlockKind::Paragraph)
+                            })
+                            .unwrap_or(false);
+                        if is_non_para {
+                            let snap = doc.snapshot_block_for_history(block_id);
+                            if let Some(EditorBlock::Rich { kind, .. }) =
+                                doc.blocks.materialize_mut(idx)
+                                && *kind != RichBlockKind::Paragraph
+                            {
+                                *kind = match kind.list_level() {
+                                    Some(l) if l > 0 => kind.with_list_level(l - 1),
+                                    _ => kind.strip_container(),
+                                };
+                                doc.bump_block_rev(block_id);
+                                doc.refresh_block_metadata();
+                                doc.mark_blocks_modified();
+                                doc.record_block_history(snap, false);
+                                return true;
+                            }
                         }
                         if idx > 0 {
                             if doc.blocks.is_rich_at(idx - 1) {
+                                let tok = doc.begin_splice_history(idx - 1, idx + 1);
                                 let prev_rich = doc.blocks.id_at(idx - 1).unwrap_or(0);
                                 let removed = doc.blocks.remove_block_taking(idx);
                                 if let (
@@ -5027,13 +5586,16 @@ fn rich_block_widget(
                                     doc.bump_block_rev(prev_rich);
                                     doc.refresh_block_metadata();
                                     doc.mark_blocks_modified();
+                                    doc.finish_splice_history(tok, idx);
                                     tx.focus(format!("rich-block-{prev_rich}"), false);
                                     return true;
                                 }
                             } else if doc.blocks.is_rule_at(idx - 1) {
+                                let tok = doc.begin_splice_history(idx - 1, idx);
                                 doc.blocks.remove_block(idx - 1);
                                 doc.refresh_block_metadata();
                                 doc.mark_blocks_modified();
+                                doc.finish_splice_history(tok, idx - 1);
                                 return true;
                             }
                         }
@@ -5113,16 +5675,19 @@ fn rich_block_widget(
                     .unwrap_or((false, String::new()));
 
                 if is_paragraph && (trimmed == "---" || trimmed == "***") {
+                    let tok = doc.begin_splice_history(idx, idx + 1);
                     let rule_id = doc.alloc_block_id();
                     doc.blocks
                         .replace_block(idx, EditorBlock::Rule { id: rule_id });
-                    doc.insert_paragraph_at(idx + 1, tx);
+                    doc.insert_paragraph_at_inner(idx + 1, tx);
+                    doc.finish_splice_history(tok, idx + 2);
                     return;
                 }
 
                 if is_paragraph && let Some(info) = trimmed.strip_prefix("```") {
                     let lang_tok = info.trim();
                     if !lang_tok.contains(char::is_whitespace) && !lang_tok.contains('`') {
+                        let tok = doc.begin_splice_history(idx, idx + 1);
                         let code_id = doc.alloc_block_id();
                         let language = (!lang_tok.is_empty()).then(|| lang_tok.to_owned());
                         let mut edit = TextEdit::new("");
@@ -5145,11 +5710,13 @@ fn rich_block_widget(
                         doc.active_code_block = Some(code_id);
                         doc.refresh_block_metadata();
                         doc.mark_blocks_modified();
+                        doc.finish_splice_history(tok, idx + 1);
                         tx.focus(format!("code-editor-{code_id}/input"), false);
                         return;
                     }
                 }
 
+                let tok = doc.begin_splice_history(idx, idx + 1);
                 let split_res = if let Some(EditorBlock::Rich { kind, edit, .. }) =
                     doc.blocks.materialize_mut(idx)
                 {
@@ -5186,6 +5753,7 @@ fn rich_block_widget(
                         doc.bump_block_rev(block_id);
                         doc.refresh_block_metadata();
                         doc.mark_blocks_modified();
+                        doc.finish_splice_history(tok, idx + 1);
                     }
                     Some((next_kind, right_edit)) => {
                         let new_id = doc.alloc_block_id();
@@ -5201,6 +5769,7 @@ fn rich_block_widget(
                         doc.bump_block_rev(block_id);
                         doc.refresh_block_metadata();
                         doc.mark_blocks_modified();
+                        doc.finish_splice_history(tok, idx + 2);
                         tx.focus(format!("rich-block-{new_id}"), false);
                     }
                 }
@@ -5295,6 +5864,7 @@ fn rich_block_widget(
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut State| {
                     if let Some(doc) = s.active_document_mut() {
+                        let snap = doc.snapshot_block_for_history(block_id);
                         if let Some((_, kind, _)) = find_rich_block_mut(&mut doc.blocks, block_id)
                             && let RichBlockKind::Task { checked: ch, .. } = kind
                         {
@@ -5302,6 +5872,7 @@ fn rich_block_widget(
                         }
                         doc.bump_block_rev(block_id);
                         doc.mark_blocks_modified();
+                        doc.record_block_history(snap, false);
                     }
                 });
             if checked {
@@ -6547,14 +7118,15 @@ fn source_content(
                         .label(t.markdown_source)
                         .placeholder(t.markdown_placeholder)
                         .on_edit(|s: &mut State| {
-                            &mut s
+                            let doc = s
                                 .active_document_mut()
-                                .expect("source editor requires an open document")
-                                .edit
+                                .expect("source editor requires an open document");
+                            doc.ensure_source_snapshot();
+                            &mut doc.edit
                         })
                         .on_change(|s: &mut State, _| {
                             if let Some(document) = s.active_document_mut() {
-                                document.mark_source_modified();
+                                document.commit_source_snapshot();
                             }
                         })
                         .build(k)
@@ -7078,33 +7650,39 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .collect::<Vec<_>>()
                     .join("\n");
                 if let Some(doc) = s.active_document_mut() {
-                    if let Some(fid) = doc.focused_block
-                        && let Some(block) = doc.blocks.materialize_by_id_mut(fid)
-                    {
-                        match block {
-                            EditorBlock::Rich { edit, .. } => {
-                                edit.insert(&md);
-                                doc.bump_block_rev(fid);
-                                doc.refresh_single_block_metadata(fid);
-                                doc.mark_blocks_modified();
-                            }
-                            EditorBlock::Table { table, .. } => {
-                                let (ar, ac) = table.active_cell;
-                                if let Some(cell) = table.cell_mut(ar, ac) {
-                                    cell.insert(&md);
+                    if let Some(fid) = doc.focused_block {
+                        let snap = doc.snapshot_block_for_history(fid);
+                        if let Some(block) = doc.blocks.materialize_by_id_mut(fid) {
+                            match block {
+                                EditorBlock::Rich { edit, .. } => {
+                                    edit.insert(&md);
                                     doc.bump_block_rev(fid);
                                     doc.refresh_single_block_metadata(fid);
                                     doc.mark_blocks_modified();
+                                    doc.record_block_history(snap, false);
                                 }
+                                EditorBlock::Table { table, .. } => {
+                                    let (ar, ac) = table.active_cell;
+                                    if let Some(cell) = table.cell_mut(ar, ac) {
+                                        cell.insert(&md);
+                                        doc.bump_block_rev(fid);
+                                        doc.refresh_single_block_metadata(fid);
+                                        doc.mark_blocks_modified();
+                                        doc.record_block_history(snap, false);
+                                    }
+                                }
+                                EditorBlock::Code { .. }
+                                | EditorBlock::Rule { .. }
+                                | EditorBlock::Html { .. } => {}
                             }
-                            EditorBlock::Code { .. }
-                            | EditorBlock::Rule { .. }
-                            | EditorBlock::Html { .. } => {}
                         }
                     } else if doc.mode == DocumentMode::Source {
+                        doc.ensure_source_snapshot();
                         doc.edit.insert(&md);
-                        doc.update_dirty_flag();
+                        doc.commit_source_snapshot();
                     } else {
+                        let pos = doc.blocks.len();
+                        let tok = doc.begin_splice_history(pos, pos);
                         let new_id = doc.alloc_block_id();
                         doc.blocks.push_block(EditorBlock::Rich {
                             id: new_id,
@@ -7113,6 +7691,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         });
                         doc.refresh_block_metadata();
                         doc.mark_blocks_modified();
+                        doc.finish_splice_history(tok, pos + 1);
                     }
                     doc.copied_block = None;
                 }
@@ -13761,5 +14340,171 @@ mod tests {
         poll_app(&mut st, 1.0 + DIRTY_RECONCILE_DEBOUNCE_SECS + 0.05, &mut tx);
         assert!(!open_document(&st).dirty_reconcile_pending);
         assert!(open_document(&st).is_dirty());
+    }
+
+    #[test]
+    fn document_undo_and_redo_work_across_typing_splits_selections_slash_tables_and_source() {
+        let initial = "# Title\n\nFirst para\n\nSecond para\n\n| A | B |\n|:--|:--|\n| 1 | 2 |\n";
+        let path = temp_markdown("undo-redo", initial);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        rt.frame(0.0);
+
+        let send_undo = |rt: &mut Runtime<State>| {
+            dispatch_key(
+                rt,
+                KeyEvent {
+                    key: Key::Text("z".into()),
+                    mods: Mods {
+                        cmd: true,
+                        ..Mods::default()
+                    },
+                },
+            );
+        };
+        let send_redo = |rt: &mut Runtime<State>| {
+            dispatch_key(
+                rt,
+                KeyEvent {
+                    key: Key::Text("z".into()),
+                    mods: Mods {
+                        cmd: true,
+                        shift: true,
+                        ..Mods::default()
+                    },
+                },
+            );
+        };
+
+        // 1. Typing burst in rich block -> undo -> redo -> undo clears dirty flag!
+        let p1_id = open_document(&rt.state).blocks.id_at(1).unwrap();
+        click(&mut rt, &format!("rich-block-{p1_id}"));
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        for ch in ["!", "?"] {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(open_document(&rt.state).is_dirty());
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("First para!?")
+        );
+
+        send_undo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), initial);
+        assert!(!open_document(&rt.state).is_dirty());
+
+        send_redo(&mut rt);
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("First para!?")
+        );
+        assert!(open_document(&rt.state).is_dirty());
+
+        // 2. Enter split -> undo restores block count & content -> redo splits again.
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).blocks.len(), 5);
+        send_undo(&mut rt);
+        assert_eq!(open_document(&rt.state).blocks.len(), 4);
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("First para!?")
+        );
+
+        // 3. Multi-block selection delete -> undo -> redo.
+        let p2_id = open_document(&rt.state).blocks.id_at(2).unwrap();
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.selection = Some(selection::PreviewSelection::Blocks(
+                selection::MultiBlockSelection {
+                    anchor: selection::DocPoint {
+                        block_id: p1_id,
+                        offset: 6,
+                    },
+                    focus: selection::DocPoint {
+                        block_id: p2_id,
+                        offset: 6,
+                    },
+                },
+            ));
+            doc.delete_selection(tx);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).blocks.len(), 3);
+        send_undo(&mut rt);
+        assert_eq!(open_document(&rt.state).blocks.len(), 4);
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("Second para")
+        );
+
+        // 4. Move, duplicate, delete, slash command -> undo restores cleanly.
+        let before_struct = open_document(&rt.state).markdown_text();
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.move_block_slot(1, 3);
+            doc.duplicate_editor_block(1);
+            doc.delete_editor_block(2);
+            let id = doc.blocks.id_at(1).unwrap();
+            doc.apply_slash_command(id, SlashCommand::Heading2, Language::En, tx);
+        });
+        assert_ne!(open_document(&rt.state).markdown_text(), before_struct);
+        for _ in 0..4 {
+            send_undo(&mut rt);
+        }
+        assert_eq!(open_document(&rt.state).markdown_text(), before_struct);
+
+        // 5. Table cell edit & add row -> undo -> redo.
+        let tid = open_document(&rt.state).blocks.first_table_id().unwrap();
+        click(&mut rt, &table::cell_key(tid, 1, 0));
+        rt.key(KeyEvent {
+            key: Key::Text("9".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "table-add-row");
+        assert!(open_document(&rt.state).markdown_text().contains("|  |  |"));
+        send_undo(&mut rt);
+        assert!(!open_document(&rt.state).markdown_text().contains("|  |  |"));
+        send_undo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), before_struct);
+        send_undo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), initial);
+        assert!(!open_document(&rt.state).is_dirty());
+
+        // 6. Source mode undo / redo.
+        click(&mut rt, "mode-toggle");
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.ensure_source_snapshot();
+            doc.edit.text.push_str("\nAppended line\n");
+            doc.commit_source_snapshot();
+        });
+        assert!(open_document(&rt.state).is_dirty());
+        send_undo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), initial);
+        assert!(!open_document(&rt.state).is_dirty());
+        send_redo(&mut rt);
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("Appended line")
+        );
     }
 }

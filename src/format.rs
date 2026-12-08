@@ -681,12 +681,15 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                     return;
                 }
                 doc.format_block_picker = false;
+                let snap = doc.snapshot_block_for_history(block_id);
                 if let Some(edit) = rich_target_edit_mut(&mut doc.blocks, block_id, table_cell)
                     && apply_rich_format(edit, fmt)
                 {
                     edit.focused = true;
                     doc.bump_block_rev(block_id);
+                    doc.refresh_single_block_metadata(block_id);
                     doc.mark_blocks_modified();
+                    doc.record_block_history(snap, false);
                     tx.focus(target_widget_key(block_id, table_cell), false);
                 }
             })
@@ -737,6 +740,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                     .cursor(Cursor::Pointer)
                     .on_press_tx(move |s: &mut State, tx| {
                         if let Some(doc) = s.active_document_mut() {
+                            let snap = doc.snapshot_block_for_history(block_id);
                             if let Some(EditorBlock::Rich { kind, edit, .. }) =
                                 doc.blocks.materialize_by_id_mut(block_id)
                             {
@@ -747,6 +751,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                             doc.bump_block_rev(block_id);
                             doc.refresh_block_metadata();
                             doc.mark_blocks_modified();
+                            doc.record_block_history(snap, false);
                             tx.focus(target_widget_key(block_id, None), false);
                         }
                     })

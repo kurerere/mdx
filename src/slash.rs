@@ -450,6 +450,7 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                     .cursor(Cursor::Pointer)
                     .on_press_tx(move |s: &mut State, tx| {
                         if let Some(doc) = s.active_document_mut() {
+                            let snap = doc.snapshot_block_for_history(block_id);
                             if let Some(EditorBlock::Rich { kind, edit, .. }) =
                                 doc.blocks.materialize_mut(idx)
                             {
@@ -461,6 +462,7 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                             doc.bump_block_rev(block_id);
                             doc.refresh_block_metadata();
                             doc.mark_blocks_modified();
+                            doc.record_block_history(snap, false);
                             tx.focus(format!("rich-block-{block_id}"), false);
                         }
                     })
