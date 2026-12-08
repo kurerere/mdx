@@ -1,9 +1,9 @@
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use rune::{
     AppHandle, Color, Cursor, Curve, Easing, El, Family, LineCap, MotionIntent, ScrollSpec, Shape,
@@ -31,6 +31,8 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(33);
 const CHECKSUM_ASSET_NAME: &str = "SHA256SUMS.txt";
+const STAGING_LOCK_FILE: &str = ".lock";
+const ORPHAN_STAGING_MAX_AGE: Duration = Duration::from_secs(600);
 #[cfg(target_os = "windows")]
 pub const WINDOWS_INNO_UNINSTALL_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{8E6B3C7A-4F2D-4A91-9B5E-7C1D2E3F4A5B}_is1";
 
@@ -191,6 +193,7 @@ pub struct UpdaterState {
     pub indeterminate_phase: f32,
     last_clock: Option<f64>,
     cancel_flag: Option<Arc<AtomicBool>>,
+    staging_lock: Option<File>,
     app_handle: Option<AppHandle<State>>,
     current_exe: Option<PathBuf>,
 }
@@ -269,6 +272,7 @@ impl UpdaterState {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel_flag = Some(Arc::clone(&cancel));
+        self.staging_lock = None;
         self.display_progress = 0.0;
         self.target_progress = 0.0;
         self.indeterminate_phase = 0.0;
@@ -286,6 +290,12 @@ impl UpdaterState {
         let Some(handle) = self.app_handle.clone() else {
             return;
         };
+        let running_macos_bundle = cfg!(target_os = "macos")
+            && self
+                .current_exe
+                .as_deref()
+                .and_then(crate::default_editor::macos_app_bundle_dir)
+                .is_some();
 
         std::thread::Builder::new()
             .name("mdx-updater".to_owned())
@@ -299,6 +309,7 @@ impl UpdaterState {
                 let res = download_and_stage_update(
                     &release,
                     &cancel,
+                    running_macos_bundle,
                     |downloaded, total_opt| {
                         let now = Instant::now();
                         let pct = total_opt
@@ -376,10 +387,11 @@ impl UpdaterState {
                 }
 
                 match res {
-                    Ok((staged_binary, staging_dir)) => {
+                    Ok((staged_binary, staging_dir, lock_file)) => {
                         handle.update(move |s, tx| {
                             tx.animated();
                             s.updater.cancel_flag = None;
+                            s.updater.staging_lock = Some(lock_file);
                             s.updater.last_clock = None;
                             s.updater.display_progress = 1.0;
                             s.updater.target_progress = 1.0;
@@ -397,6 +409,7 @@ impl UpdaterState {
                         handle.update(move |s, tx| {
                             tx.animated();
                             s.updater.cancel_flag = None;
+                            s.updater.staging_lock = None;
                             s.updater.last_clock = None;
                             s.updater.display_progress = 0.0;
                             s.updater.target_progress = 0.0;
@@ -416,6 +429,7 @@ impl UpdaterState {
             flag.store(true, Ordering::Relaxed);
         }
         self.cancel_flag = None;
+        self.staging_lock = None;
         self.last_clock = None;
         self.display_progress = 0.0;
         self.target_progress = 0.0;
@@ -536,12 +550,18 @@ pub fn confirm_restart(s: &mut State, tx: &mut Tx) {
     let prev_pending = s.pending_changelog.replace(pending);
     s.persist_config();
 
+    if !is_windows_installer_payload(&staged_binary) {
+        // Release the staging dir lock before apply_update_and_relaunch deletes staging_dir.
+        s.updater.staging_lock = None;
+    }
+
     match apply_update_and_relaunch(&target_exe, &staged_binary, &staging_dir, &release.version) {
         Ok(()) => {
             s.updater.dialog = None;
             tx.quit();
         }
         Err(message) => {
+            s.updater.staging_lock = None;
             s.pending_changelog = prev_pending;
             s.persist_config();
             s.updater.phase = UpdatePhase::Failed { release, message };
@@ -902,12 +922,83 @@ pub fn check_for_update() -> Result<Option<ReleaseInfo>, String> {
     )
 }
 
+fn allow_insecure_update_urls() -> bool {
+    std::env::var_os("MDX_UPDATE_ENDPOINT").is_some_and(|v| !v.is_empty())
+}
+
+pub(crate) fn validate_update_url(url: &str, allow_http_override: bool) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.starts_with("https://") {
+        return Ok(());
+    }
+    if allow_http_override && trimmed.starts_with("http://") {
+        return Ok(());
+    }
+    Err(format!("Refusing non-HTTPS update URL `{trimmed}`"))
+}
+
+pub(crate) fn verify_sha256_manifest_with(
+    checksum_url: Option<&str>,
+    asset_name: &str,
+    actual_hex: &str,
+    allow_http_override: bool,
+    fetch_sums: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<(), String> {
+    let Some(url) = checksum_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(format!(
+            "Missing {CHECKSUM_ASSET_NAME} checksum manifest for {asset_name}"
+        ));
+    };
+    validate_update_url(url, allow_http_override)?;
+    let sums_body = fetch_sums(url)?;
+    let expected = parse_sha256sums(&sums_body, asset_name)
+        .ok_or_else(|| format!("Checksum entry missing for {asset_name}"))?;
+    if actual_hex != expected {
+        return Err(format!(
+            "Checksum mismatch for {asset_name}: expected {expected}, got {actual_hex}"
+        ));
+    }
+    Ok(())
+}
+
+fn acquire_staging_lock(staging_dir: &Path) -> Result<File, String> {
+    let lock_path = staging_dir.join(STAGING_LOCK_FILE);
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| format!("Failed creating staging lock: {e}"))?;
+    file.try_lock().map_err(|e| match e {
+        TryLockError::WouldBlock => "Another update staging process holds this lock".to_owned(),
+        TryLockError::Error(io_err) => format!("Failed locking staging directory: {io_err}"),
+    })?;
+    Ok(file)
+}
+
 fn download_and_stage_update(
     release: &ReleaseInfo,
     cancel: &AtomicBool,
+    macos_bundle_update: bool,
     mut on_progress: impl FnMut(u64, Option<u64>),
     on_installing: impl FnOnce(),
-) -> Result<(PathBuf, PathBuf), String> {
+) -> Result<(PathBuf, PathBuf, File), String> {
+    let allow_http = allow_insecure_update_urls();
+    validate_update_url(&release.download_url, allow_http)?;
+    if release
+        .checksum_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        return Err(format!(
+            "Missing {CHECKSUM_ASSET_NAME} checksum manifest for {}",
+            release.asset_name
+        ));
+    }
+
     let staging_dir = std::env::temp_dir().join(format!(
         "mdx-update-{}-{}",
         release.version,
@@ -918,6 +1009,13 @@ fn download_and_stage_update(
     }
     fs::create_dir_all(&staging_dir)
         .map_err(|e| format!("Failed creating staging directory: {e}"))?;
+    let lock_file = match acquire_staging_lock(&staging_dir) {
+        Ok(lock) => lock,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err);
+        }
+    };
 
     let archive_path = staging_dir.join(&release.asset_name);
     let result = (|| -> Result<PathBuf, String> {
@@ -977,31 +1075,35 @@ fn download_and_stage_update(
 
         on_installing();
 
-        if let Some(checksum_url) = &release.checksum_url {
-            let sums_agent = http_agent(CHECK_TIMEOUT);
-            let sums_body = sums_agent
-                .get(checksum_url)
-                .header("User-Agent", &user_agent)
-                .call()
-                .map_err(|e| format!("Failed downloading checksums: {e}"))?
-                .body_mut()
-                .read_to_string()
-                .map_err(|e| format!("Failed reading checksums: {e}"))?;
-
-            let expected = parse_sha256sums(&sums_body, &release.asset_name)
-                .ok_or_else(|| format!("Checksum entry missing for {}", release.asset_name))?;
-            let actual = format!("{:x}", hasher.finalize());
-            if actual != expected {
-                return Err(format!(
-                    "Checksum mismatch for {}: expected {expected}, got {actual}",
-                    release.asset_name
-                ));
-            }
-        }
+        let actual = format!("{:x}", hasher.finalize());
+        verify_sha256_manifest_with(
+            release.checksum_url.as_deref(),
+            &release.asset_name,
+            &actual,
+            allow_http,
+            |checksum_url| {
+                let sums_agent = http_agent(CHECK_TIMEOUT);
+                sums_agent
+                    .get(checksum_url)
+                    .header("User-Agent", &user_agent)
+                    .call()
+                    .map_err(|e| format!("Failed downloading checksums: {e}"))?
+                    .body_mut()
+                    .read_to_string()
+                    .map_err(|e| format!("Failed reading checksums: {e}"))
+            },
+        )?;
 
         if cfg!(windows) && is_windows_installer_payload(&archive_path) {
             ensure_executable_metadata(&archive_path)?;
             return Ok(archive_path);
+        }
+
+        if cfg!(target_os = "macos") && macos_bundle_update {
+            let staged_bundle = staging_dir.join("mdx.app");
+            extract_macos_app_bundle(&archive_path, &staged_bundle)?;
+            let _ = fs::remove_file(&archive_path);
+            return Ok(staged_bundle);
         }
 
         let staged_name = if cfg!(windows) {
@@ -1016,8 +1118,9 @@ fn download_and_stage_update(
     })();
 
     match result {
-        Ok(staged) => Ok((staged, staging_dir)),
+        Ok(staged) => Ok((staged, staging_dir, lock_file)),
         Err(err) => {
+            drop(lock_file);
             let _ = fs::remove_dir_all(&staging_dir);
             Err(err)
         }
@@ -1099,18 +1202,211 @@ pub fn extract_binary_from_archive(
     }
 }
 
-fn is_safe_single_binary(path: &Path, target_name: &str) -> bool {
-    if path.components().any(|c| {
+fn has_unsafe_path_component(path: &Path) -> bool {
+    path.components().any(|c| {
         matches!(
             c,
             Component::ParentDir | Component::RootDir | Component::Prefix(_)
         )
-    }) {
+    })
+}
+
+fn is_safe_single_binary(path: &Path, target_name: &str) -> bool {
+    if has_unsafe_path_component(path) {
         return false;
     }
     path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|name| name == target_name)
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn safe_bundle_rel_path(path: &Path) -> Option<PathBuf> {
+    if has_unsafe_path_component(path) {
+        return None;
+    }
+    let mut parts = path
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir));
+    let first = parts.next()?;
+    let Component::Normal(first_name) = first else {
+        return None;
+    };
+    if first_name != "mdx.app" {
+        return None;
+    }
+    let mut rel = PathBuf::new();
+    for part in parts {
+        if let Component::Normal(name) = part {
+            rel.push(name);
+        } else {
+            return None;
+        }
+    }
+    (!rel.as_os_str().is_empty()).then_some(rel)
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn extract_macos_app_bundle(archive_path: &Path, dest_app_dir: &Path) -> Result<(), String> {
+    let file = File::open(archive_path).map_err(|e| format!("Open tar.gz failed: {e}"))?;
+    let gz = flate2::read::GzDecoder::new(file);
+    let mut archive = tar::Archive::new(gz);
+    let entries = archive
+        .entries()
+        .map_err(|e| format!("Read tar.gz entries failed: {e}"))?;
+
+    if dest_app_dir.exists() {
+        let _ = fs::remove_dir_all(dest_app_dir);
+    }
+    fs::create_dir_all(dest_app_dir)
+        .map_err(|e| format!("Create staged bundle directory failed: {e}"))?;
+
+    let mut extracted_any = false;
+    for entry_res in entries {
+        let mut entry = entry_res.map_err(|e| format!("Read tar entry failed: {e}"))?;
+        let entry_type = entry.header().entry_type();
+        let path = entry
+            .path()
+            .map_err(|e| format!("Read tar entry path failed: {e}"))?
+            .into_owned();
+        if has_unsafe_path_component(&path) {
+            return Err(format!("Unsafe archive entry path: {}", path.display()));
+        }
+        let Some(rel) = safe_bundle_rel_path(&path) else {
+            continue;
+        };
+        if entry_type.is_symlink() || entry_type.is_hard_link() {
+            return Err(format!(
+                "Unsupported link entry in app bundle: {}",
+                path.display()
+            ));
+        }
+        let dest = dest_app_dir.join(&rel);
+        if entry_type.is_dir() {
+            fs::create_dir_all(&dest)
+                .map_err(|e| format!("Create bundle directory failed: {e}"))?;
+            continue;
+        }
+        if !entry_type.is_file() {
+            continue;
+        }
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("Create bundle parent failed: {e}"))?;
+        }
+        let mut out = File::create(&dest).map_err(|e| format!("Create bundle file failed: {e}"))?;
+        std::io::copy(&mut entry, &mut out)
+            .map_err(|e| format!("Extract bundle file failed: {e}"))?;
+        out.flush()
+            .map_err(|e| format!("Flush bundle file failed: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = entry.header().mode().unwrap_or(0o644);
+            let is_main_bin = rel == Path::new("Contents/MacOS/mdx");
+            let target_mode = if is_main_bin || (mode & 0o100 != 0) {
+                0o755
+            } else {
+                0o644
+            };
+            fs::set_permissions(&dest, fs::Permissions::from_mode(target_mode))
+                .map_err(|e| format!("Set bundle file permissions failed: {e}"))?;
+        }
+        extracted_any = true;
+    }
+
+    if !extracted_any {
+        return Err("`mdx.app` bundle not found in tar.gz archive".to_owned());
+    }
+    let main_bin = dest_app_dir.join("Contents").join("MacOS").join("mdx");
+    ensure_executable_metadata(&main_bin)?;
+    Ok(())
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn backup_bundle_path_for(target_bundle: &Path) -> PathBuf {
+    let stem = target_bundle
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mdx");
+    target_bundle.with_file_name(format!("{stem}.old.app"))
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn sibling_tmp_bundle_path_for(target_bundle: &Path) -> PathBuf {
+    target_bundle.with_file_name(".mdx-update-new.app")
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst)
+        .map_err(|e| format!("Create directory {} failed: {e}", dst.display()))?;
+    let entries =
+        fs::read_dir(src).map_err(|e| format!("Read directory {} failed: {e}", src.display()))?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| format!("Read dir entry failed: {e}"))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("Stat entry failed: {e}"))?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_all(&from, &to)?;
+        } else if file_type.is_file() {
+            fs::copy(&from, &to).map_err(|e| format!("Copy {} failed: {e}", from.display()))?;
+            #[cfg(unix)]
+            {
+                let perms = fs::metadata(&from)
+                    .map_err(|e| format!("Stat {} failed: {e}", from.display()))?
+                    .permissions();
+                fs::set_permissions(&to, perms)
+                    .map_err(|e| format!("Set permissions on {} failed: {e}", to.display()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn swap_macos_app_bundle(target_bundle: &Path, staged_bundle: &Path) -> Result<(), String> {
+    let parent = target_bundle
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "Target app bundle has no parent directory".to_owned())?;
+    let _ = parent;
+    if !staged_bundle.is_dir() {
+        return Err(format!(
+            "Staged app bundle missing at {}",
+            staged_bundle.display()
+        ));
+    }
+
+    let sibling_tmp = sibling_tmp_bundle_path_for(target_bundle);
+    if sibling_tmp.exists() {
+        let _ = fs::remove_dir_all(&sibling_tmp);
+    }
+    copy_dir_all(staged_bundle, &sibling_tmp)?;
+
+    let backup = backup_bundle_path_for(target_bundle);
+    if backup.exists() {
+        let _ = fs::remove_dir_all(&backup);
+    }
+
+    if target_bundle.exists() {
+        fs::rename(target_bundle, &backup).map_err(|e| {
+            let _ = fs::remove_dir_all(&sibling_tmp);
+            format!("Failed moving active app bundle aside: {e}")
+        })?;
+    }
+
+    if let Err(err) = fs::rename(&sibling_tmp, target_bundle) {
+        if backup.exists() {
+            let _ = fs::rename(&backup, target_bundle);
+        }
+        let _ = fs::remove_dir_all(&sibling_tmp);
+        return Err(format!("Failed installing updated app bundle: {err}"));
+    }
+
+    Ok(())
 }
 
 fn ensure_executable_metadata(path: &Path) -> Result<(), String> {
@@ -1261,6 +1557,21 @@ fn apply_update_and_relaunch(
         launch_windows_installer(staged_binary)?;
         return Ok(());
     }
+    #[cfg(target_os = "macos")]
+    if staged_binary
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+        && let Some(bundle_dir) = crate::default_editor::macos_app_bundle_dir(target_exe)
+    {
+        swap_macos_app_bundle(&bundle_dir, staged_binary)?;
+        let _ = fs::remove_dir_all(staging_dir);
+        let _ = std::process::Command::new("codesign")
+            .args(["--force", "--deep", "--sign", "-"])
+            .arg(&bundle_dir)
+            .status();
+        return spawn_updated_executable(target_exe);
+    }
     swap_binary_files(target_exe, staged_binary)?;
     let _ = fs::remove_dir_all(staging_dir);
     #[cfg(target_os = "windows")]
@@ -1323,6 +1634,49 @@ fn spawn_updated_executable(target_exe: &Path) -> Result<(), String> {
     }
 }
 
+fn is_staging_dir_for_pid(dir_name: &str, pid: u32) -> bool {
+    let suffix = format!("-{pid}");
+    dir_name.ends_with(&suffix)
+}
+
+fn cleanup_staging_dirs_in(temp_root: &Path, current_pid: u32, now: SystemTime) {
+    let Ok(entries) = fs::read_dir(temp_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !path.is_dir() || !name.starts_with("mdx-update-") {
+            continue;
+        }
+        if is_staging_dir_for_pid(name, current_pid) {
+            continue;
+        }
+        let lock_path = path.join(STAGING_LOCK_FILE);
+        if lock_path.is_file() {
+            let Ok(lock_file) = File::options().read(true).write(true).open(&lock_path) else {
+                continue;
+            };
+            if lock_file.try_lock().is_err() {
+                continue;
+            }
+            drop(lock_file);
+            let _ = fs::remove_dir_all(path);
+            continue;
+        }
+        let is_stale = fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= ORPHAN_STAGING_MAX_AGE);
+        if is_stale {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
 pub fn cleanup_old_binaries() {
     if let Ok(exe) = std::env::current_exe() {
         let backup = backup_path_for(&exe);
@@ -1339,21 +1693,20 @@ pub fn cleanup_old_binaries() {
                 let _ = fs::remove_file(&sibling_tmp);
             }
         }
-    }
-
-    if let Ok(entries) = fs::read_dir(std::env::temp_dir()) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir()
-                && path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("mdx-update-"))
-            {
-                let _ = fs::remove_dir_all(path);
+        #[cfg(target_os = "macos")]
+        if let Some(bundle_dir) = crate::default_editor::macos_app_bundle_dir(&exe) {
+            let backup_bundle = backup_bundle_path_for(&bundle_dir);
+            if backup_bundle.exists() {
+                let _ = fs::remove_dir_all(&backup_bundle);
+            }
+            let tmp_bundle = sibling_tmp_bundle_path_for(&bundle_dir);
+            if tmp_bundle.exists() {
+                let _ = fs::remove_dir_all(&tmp_bundle);
             }
         }
     }
+
+    cleanup_staging_dirs_in(&std::env::temp_dir(), std::process::id(), SystemTime::now());
 }
 
 fn hex_color(code: &str) -> Color {
@@ -2421,5 +2774,162 @@ mod tests {
             parsed_fallback.html_url,
             "https://github.com/kurerere/mdx/releases/tag/v0.2.0"
         );
+    }
+
+    #[test]
+    fn verify_sha256_manifest_fails_closed_when_missing_or_insecure_or_mismatched() {
+        let digest = "a".repeat(64);
+        let sums = format!("{digest}  mdx-v0.2.0-windows-x86_64.zip\n");
+
+        let missing = verify_sha256_manifest_with(
+            None,
+            "mdx-v0.2.0-windows-x86_64.zip",
+            &digest,
+            false,
+            |_| unreachable!("must fail before fetching"),
+        );
+        assert!(missing.is_err());
+
+        let insecure = verify_sha256_manifest_with(
+            Some("http://example.test/SHA256SUMS.txt"),
+            "mdx-v0.2.0-windows-x86_64.zip",
+            &digest,
+            false,
+            |_| unreachable!("must reject http without override"),
+        );
+        assert!(insecure.is_err());
+
+        let mismatch = verify_sha256_manifest_with(
+            Some("https://example.test/SHA256SUMS.txt"),
+            "mdx-v0.2.0-windows-x86_64.zip",
+            &"b".repeat(64),
+            false,
+            |_| Ok(sums.clone()),
+        );
+        assert!(mismatch.is_err());
+
+        verify_sha256_manifest_with(
+            Some("https://example.test/SHA256SUMS.txt"),
+            "mdx-v0.2.0-windows-x86_64.zip",
+            &digest,
+            false,
+            |_| Ok(sums),
+        )
+        .expect("matching sha256 over https succeeds");
+    }
+
+    #[test]
+    fn cleanup_staging_dirs_respects_active_locks_and_current_pid() {
+        let root = std::env::temp_dir().join(format!("mdx-clean-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let current_pid = 4242u32;
+        let own_dir = root.join(format!("mdx-update-0.2.0-{current_pid}"));
+        let locked_dir = root.join("mdx-update-0.2.0-9001");
+        let unlocked_dir = root.join("mdx-update-0.2.0-9002");
+        let fresh_legacy_dir = root.join("mdx-update-0.2.0-9003");
+        for dir in [&own_dir, &locked_dir, &unlocked_dir, &fresh_legacy_dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        let held_lock = acquire_staging_lock(&locked_dir).expect("acquire lock");
+        let released_lock = acquire_staging_lock(&unlocked_dir).expect("acquire lock");
+        drop(released_lock);
+
+        cleanup_staging_dirs_in(&root, current_pid, SystemTime::now());
+        assert!(own_dir.exists(), "own pid staging dir must survive");
+        assert!(locked_dir.exists(), "actively locked dir must survive");
+        assert!(!unlocked_dir.exists(), "unlocked stale dir must be deleted");
+        assert!(
+            fresh_legacy_dir.exists(),
+            "fresh directory without lock file must not be deleted prematurely"
+        );
+
+        let future = SystemTime::now() + ORPHAN_STAGING_MAX_AGE + Duration::from_secs(5);
+        cleanup_staging_dirs_in(&root, current_pid, future);
+        assert!(
+            !fresh_legacy_dir.exists(),
+            "expired directory without lock file must be cleaned"
+        );
+        assert!(locked_dir.exists(), "locked dir survives even past age");
+
+        drop(held_lock);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extract_and_swap_macos_app_bundle_updates_plist_resources_and_binary() {
+        let temp = std::env::temp_dir().join(format!("mdx-bundle-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir_all(&temp).unwrap();
+
+        let tar_path = temp.join("mdx-v0.2.0-macos-aarch64.tar.gz");
+        {
+            let file = File::create(&tar_path).unwrap();
+            let gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut tar = tar::Builder::new(gz);
+            let append_file = |tar: &mut tar::Builder<_>, path: &str, data: &[u8], mode: u32| {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(data.len() as u64);
+                hdr.set_mode(mode);
+                hdr.set_cksum();
+                tar.append_data(&mut hdr, path, data).unwrap();
+            };
+            append_file(
+                &mut tar,
+                "mdx.app/Contents/Info.plist",
+                b"<plist>0.2.0</plist>",
+                0o644,
+            );
+            append_file(
+                &mut tar,
+                "mdx.app/Contents/Resources/mdx.icns",
+                b"icns-v2",
+                0o644,
+            );
+            append_file(&mut tar, "mdx.app/Contents/MacOS/mdx", b"bin-v2", 0o755);
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+
+        let staged_bundle = temp.join("staged/mdx.app");
+        extract_macos_app_bundle(&tar_path, &staged_bundle).unwrap();
+        assert_eq!(
+            fs::read(staged_bundle.join("Contents/Info.plist")).unwrap(),
+            b"<plist>0.2.0</plist>"
+        );
+        assert_eq!(
+            fs::read(staged_bundle.join("Contents/Resources/mdx.icns")).unwrap(),
+            b"icns-v2"
+        );
+        assert_eq!(
+            fs::read(staged_bundle.join("Contents/MacOS/mdx")).unwrap(),
+            b"bin-v2"
+        );
+
+        let target_bundle = temp.join("Applications/mdx.app");
+        fs::create_dir_all(target_bundle.join("Contents/MacOS")).unwrap();
+        fs::write(
+            target_bundle.join("Contents/Info.plist"),
+            b"<plist>0.1.3</plist>",
+        )
+        .unwrap();
+        fs::write(target_bundle.join("Contents/MacOS/mdx"), b"bin-v1").unwrap();
+
+        swap_macos_app_bundle(&target_bundle, &staged_bundle).unwrap();
+        assert_eq!(
+            fs::read(target_bundle.join("Contents/Info.plist")).unwrap(),
+            b"<plist>0.2.0</plist>"
+        );
+        assert_eq!(
+            fs::read(target_bundle.join("Contents/MacOS/mdx")).unwrap(),
+            b"bin-v2"
+        );
+        assert_eq!(
+            fs::read(backup_bundle_path_for(&target_bundle).join("Contents/Info.plist")).unwrap(),
+            b"<plist>0.1.3</plist>"
+        );
+
+        let _ = fs::remove_dir_all(&temp);
     }
 }
