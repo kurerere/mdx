@@ -32,10 +32,10 @@
 
 | 平台 | 发布包 |
 | :--- | :--- |
-| Windows (`x86_64`) | `mdx-v0.1.3-windows-x86_64-setup.exe`（安装版，推荐） / `mdx-v0.1.3-windows-x86_64.zip`（便携版） |
-| macOS (`Apple Silicon`) | `mdx-v0.1.3-macos-aarch64.dmg`（或含 `mdx.app` 的 `.tar.gz`） |
-| macOS (`Intel`) | `mdx-v0.1.3-macos-x86_64.dmg`（或含 `mdx.app` 的 `.tar.gz`） |
-| Linux (`x86_64`) | `mdx-v0.1.3-linux-x86_64.tar.gz` |
+| Windows (`x86_64`) | `mdx-v0.1.5-windows-x86_64-setup.exe`（安装版，推荐） / `mdx-v0.1.5-windows-x86_64.zip`（便携版） |
+| macOS (`Apple Silicon`) | `mdx-v0.1.5-macos-aarch64.dmg`（或含 `mdx.app` 的 `.tar.gz`） |
+| macOS (`Intel`) | `mdx-v0.1.5-macos-x86_64.dmg`（或含 `mdx.app` 的 `.tar.gz`） |
+| Linux (`x86_64`) | `mdx-v0.1.5-linux-x86_64.tar.gz` |
 
 Windows 安装版默认以当前用户身份免 UAC 安装，并支持切换全体用户安装、创建桌面快捷方式、注册 `.md`/`.markdown` 文件关联、添加资源管理器右键菜单及加入 `PATH`；macOS 用户打开 `.dmg` 后将 `mdx.app` 拖入 `Applications` 即可；Windows 便携版 / Linux 解压后可直接运行，也可通过命令行传入 Markdown 文件路径启动：
 
