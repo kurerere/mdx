@@ -28,7 +28,10 @@ use std::time::Duration;
 
 use blocks::FenceKind;
 use code_lang::{CodeLangPickerState, code_lang_picker_overlay, code_lang_trigger};
-use doc_store::{BlockStore, ContentFingerprint, HashingIoWriter};
+use doc_store::{
+    BlockStore, ContentFingerprint, HashingIoWriter, LineEnding, fingerprint_str_with_ending,
+    write_io_str_with_ending,
+};
 use format::{
     LinkPopoverState, SmartPasteOutcome, apply_rich_format, format_shortcut_for_key,
     format_toolbar_overlay, handle_smart_paste, is_image_path, markdown_image_for_path,
@@ -228,6 +231,7 @@ struct BlockDragState {
 pub(crate) struct OpenDocument {
     pub(crate) edit: TextEdit,
     saved_fingerprint: ContentFingerprint,
+    line_ending: LineEnding,
     origin: DocumentOrigin,
     mode: DocumentMode,
     outline_open: bool,
@@ -277,6 +281,7 @@ impl OpenDocument {
             DocumentOrigin::Untitled => DocumentMode::Source,
             DocumentOrigin::File(_) => DocumentMode::Preview,
         };
+        let line_ending = LineEnding::detect(&contents);
         let saved_fingerprint = ContentFingerprint::of_str(&contents);
         let mut next_block_id = 1u64;
         let (edit, blocks) = match mode {
@@ -295,6 +300,7 @@ impl OpenDocument {
         let mut doc = Self {
             edit,
             saved_fingerprint,
+            line_ending,
             origin,
             mode,
             outline_open: false,
@@ -539,8 +545,10 @@ impl OpenDocument {
 
     pub(crate) fn reconcile_dirty_flag(&mut self) {
         let cur_fp = match self.mode {
-            DocumentMode::Source => ContentFingerprint::of_str(&self.edit.text),
-            DocumentMode::Preview => self.blocks.content_fingerprint(),
+            DocumentMode::Source => fingerprint_str_with_ending(&self.edit.text, self.line_ending),
+            DocumentMode::Preview => self
+                .blocks
+                .content_fingerprint_with_ending(self.line_ending),
         };
         let dirty = cur_fp != self.saved_fingerprint;
         self.cached_dirty = dirty;
@@ -3182,7 +3190,14 @@ fn write_document_to_path_for_tab(s: &mut State, tab_id: u64, path: PathBuf) -> 
         return false;
     }
 
-    let parent = path
+    let target_path = if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone())
+    } else {
+        path.clone()
+    };
+
+    let parent = target_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
@@ -3197,10 +3212,12 @@ fn write_document_to_path_for_tab(s: &mut State, tab_id: u64, path: PathBuf) -> 
         let mut writer = HashingIoWriter::new(BufWriter::new(file));
         match doc.mode {
             DocumentMode::Source => {
-                writer.write_all(doc.edit.text.as_bytes())?;
+                writer = write_io_str_with_ending(writer, &doc.edit.text, doc.line_ending)?;
             }
             DocumentMode::Preview => {
-                writer = doc.blocks.write_markdown_io(writer)?;
+                writer = doc
+                    .blocks
+                    .write_markdown_io_with_ending(writer, doc.line_ending)?;
             }
         }
         writer.flush()?;
@@ -3210,7 +3227,11 @@ fn write_document_to_path_for_tab(s: &mut State, tab_id: u64, path: PathBuf) -> 
             .map_err(std::io::IntoInnerError::into_error)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&tmp_path, &path)?;
+        #[cfg(unix)]
+        if let Ok(meta) = std::fs::metadata(&target_path) {
+            let _ = std::fs::set_permissions(&tmp_path, meta.permissions());
+        }
+        std::fs::rename(&tmp_path, &target_path)?;
         Ok(fp)
     })();
 
@@ -14506,5 +14527,45 @@ mod tests {
                 .markdown_text()
                 .contains("Appended line")
         );
+    }
+
+    #[test]
+    fn crlf_line_endings_survive_preview_edits_and_atomic_save() {
+        let crlf_initial = "# Title\r\n\r\nFirst line.\r\n\r\nSecond line.\r\n";
+        let path = temp_markdown("crlf-save", crlf_initial);
+        std::fs::write(&path, crlf_initial).unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        assert_eq!(open_document(&rt.state).line_ending, LineEnding::CrLf);
+        assert!(!open_document(&rt.state).is_dirty());
+
+        let first_id = open_document(&rt.state).blocks.id_at(1).unwrap();
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(first_id)
+            {
+                edit.text.push_str(" Edited.");
+            }
+            doc.bump_block_rev(first_id);
+            doc.mark_blocks_modified();
+        });
+        assert!(open_document(&rt.state).is_dirty());
+
+        rt.update(|s, _| write_document_to_path(s, path.clone()));
+        assert!(!open_document(&rt.state).is_dirty());
+
+        let saved_bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let saved_text = String::from_utf8(saved_bytes).unwrap();
+        assert_eq!(
+            saved_text,
+            "# Title\r\n\r\nFirst line. Edited.\r\n\r\nSecond line.\r\n"
+        );
+        for (idx, b) in saved_text.as_bytes().iter().enumerate() {
+            if *b == b'\n' {
+                assert!(idx > 0 && saved_text.as_bytes()[idx - 1] == b'\r');
+            }
+        }
     }
 }

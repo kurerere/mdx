@@ -21,6 +21,53 @@ use crate::{COLLAPSE_LINE_COUNT, COLLAPSED_CODE_HEIGHT};
 
 pub(crate) const MAX_CACHED_LIVE_BLOCKS: usize = 192;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LineEnding {
+    #[default]
+    Lf,
+    CrLf,
+}
+
+impl LineEnding {
+    pub(crate) fn detect(s: &str) -> Self {
+        if s.contains("\r\n") {
+            Self::CrLf
+        } else {
+            Self::Lf
+        }
+    }
+}
+
+pub(crate) fn write_str_with_ending<W: fmt::Write>(
+    out: &mut W,
+    text: &str,
+    ending: LineEnding,
+) -> fmt::Result {
+    match ending {
+        LineEnding::Lf => out.write_str(text),
+        LineEnding::CrLf => {
+            let mut crlf = CrLfFmtWriter::new(out);
+            crlf.write_str(text)
+        }
+    }
+}
+
+pub(crate) fn write_io_str_with_ending<W: io::Write>(
+    writer: W,
+    text: &str,
+    ending: LineEnding,
+) -> io::Result<W> {
+    let mut adapter = IoFmtAdapter::new(writer);
+    let _ = write_str_with_ending(&mut adapter, text, ending);
+    adapter.into_result()
+}
+
+pub(crate) fn fingerprint_str_with_ending(text: &str, ending: LineEnding) -> ContentFingerprint {
+    let mut hasher = FingerprintHasher::new();
+    let _ = write_str_with_ending(&mut hasher, text, ending);
+    hasher.finish()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ContentFingerprint {
     len: usize,
@@ -1674,9 +1721,32 @@ impl BlockStore {
         Ok(())
     }
 
+    pub(crate) fn write_markdown_with_ending<W: fmt::Write>(
+        &self,
+        out: &mut W,
+        ending: LineEnding,
+    ) -> fmt::Result {
+        match ending {
+            LineEnding::Lf => self.write_markdown(out),
+            LineEnding::CrLf => {
+                let mut crlf = CrLfFmtWriter::new(out);
+                self.write_markdown(&mut crlf)
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn write_markdown_io<W: io::Write>(&self, writer: W) -> io::Result<W> {
+        self.write_markdown_io_with_ending(writer, LineEnding::Lf)
+    }
+
+    pub(crate) fn write_markdown_io_with_ending<W: io::Write>(
+        &self,
+        writer: W,
+        ending: LineEnding,
+    ) -> io::Result<W> {
         let mut adapter = IoFmtAdapter::new(writer);
-        let _ = self.write_markdown(&mut adapter);
+        let _ = self.write_markdown_with_ending(&mut adapter, ending);
         adapter.into_result()
     }
 
@@ -1689,18 +1759,62 @@ impl BlockStore {
         out
     }
 
-    pub(crate) fn content_fingerprint(&self) -> ContentFingerprint {
+    pub(crate) fn content_fingerprint_with_ending(&self, ending: LineEnding) -> ContentFingerprint {
         if !self.touched {
             return ContentFingerprint::of_str(&self.raw_source);
         }
         let mut hasher = FingerprintHasher::new();
-        let _ = self.write_markdown(&mut hasher);
+        let _ = self.write_markdown_with_ending(&mut hasher, ending);
         hasher.finish()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn content_fingerprint(&self) -> ContentFingerprint {
+        self.content_fingerprint_with_ending(LineEnding::Lf)
     }
 
     #[cfg(test)]
     pub(crate) fn is_raw_at(&self, idx: usize) -> bool {
         matches!(self.slots.get(idx), Some(BlockSlot::Raw(_)))
+    }
+}
+
+struct CrLfFmtWriter<'a, W: fmt::Write> {
+    inner: &'a mut W,
+    prev_cr: bool,
+}
+
+impl<'a, W: fmt::Write> CrLfFmtWriter<'a, W> {
+    fn new(inner: &'a mut W) -> Self {
+        Self {
+            inner,
+            prev_cr: false,
+        }
+    }
+}
+
+impl<W: fmt::Write> fmt::Write for CrLfFmtWriter<'_, W> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let mut rest = s;
+        while let Some(pos) = rest.find('\n') {
+            let before = &rest[..pos];
+            if !before.is_empty() {
+                self.inner.write_str(before)?;
+                self.prev_cr = before.ends_with('\r');
+            }
+            if self.prev_cr {
+                self.inner.write_char('\n')?;
+            } else {
+                self.inner.write_str("\r\n")?;
+            }
+            self.prev_cr = false;
+            rest = &rest[pos + 1..];
+        }
+        if !rest.is_empty() {
+            self.inner.write_str(rest)?;
+            self.prev_cr = rest.ends_with('\r');
+        }
+        Ok(())
     }
 }
 
