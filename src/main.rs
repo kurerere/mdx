@@ -19,6 +19,7 @@ mod rich_md;
 mod scenes;
 mod selection;
 mod settings;
+mod shortcuts;
 mod slash;
 mod table;
 #[cfg(test)]

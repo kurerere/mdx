@@ -3,6 +3,7 @@ use crate::document::*;
 use crate::format::{self};
 use crate::rich_md::{EditorBlock, RichBlockKind, split_rich_edit};
 use crate::selection;
+use crate::shortcuts::{ShortcutAction, chord_from_event};
 use rune::{Key, KeyEvent, Tx};
 
 pub(crate) fn toggle_document_mode(s: &mut State) {
@@ -20,8 +21,37 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.updater.has_open_dialog() || s.unsaved_confirm.is_some() {
         return false;
     }
-    let cmd_ch = format::command_char(&ev.key);
-    if ev.mods.cmd && !ev.mods.alt && !ev.mods.shift && cmd_ch == Some(',') {
+
+    if let Some(action) = s.settings.as_ref().and_then(|d| d.recording_shortcut) {
+        if matches!(ev.key, Key::Modifier { .. }) {
+            return true;
+        }
+        if ev.key == Key::Escape && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift
+        {
+            if let Some(dialog) = &mut s.settings {
+                dialog.recording_shortcut = None;
+                dialog.shortcut_conflict = None;
+            }
+            return true;
+        }
+        if let Some(chord) = chord_from_event(ev, tx) {
+            if let Some(owner) = s.shortcuts.find_conflict(action, chord) {
+                if let Some(dialog) = &mut s.settings {
+                    dialog.shortcut_conflict = Some((action, owner));
+                }
+            } else {
+                s.shortcuts.set(action, Some(chord));
+                if let Some(dialog) = &mut s.settings {
+                    dialog.recording_shortcut = None;
+                    dialog.shortcut_conflict = None;
+                }
+                s.persist_config();
+            }
+        }
+        return true;
+    }
+
+    if s.shortcuts.matches(ShortcutAction::OpenSettings, ev, tx) {
         s.tab_context_menu = None;
         if s.settings.is_some() {
             s.settings = None;
@@ -69,51 +99,50 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.error = None;
         return true;
     }
-    if ev.mods.cmd
-        && !ev.mods.alt
-        && !ev.mods.shift
-        && cmd_ch == Some('f')
+
+    if s.shortcuts.matches(ShortcutAction::Find, ev, tx)
         && let Some(doc) = s.active_document_mut()
     {
         doc.open_find_replace(false, tx);
         return true;
     }
-    if ((ev.mods.cmd && !ev.mods.alt && !ev.mods.shift && cmd_ch == Some('h'))
-        || (ev.mods.cmd && ev.mods.alt && !ev.mods.shift && cmd_ch == Some('f')))
+    if s.shortcuts.matches(ShortcutAction::Replace, ev, tx)
         && let Some(doc) = s.active_document_mut()
     {
         doc.open_find_replace(true, tx);
         return true;
     }
-    if (ev.mods.cmd && !ev.mods.alt && !ev.mods.shift && cmd_ch == Some('r'))
-        || (ev.key == Key::Function(5)
-            && !ev.mods.cmd
-            && !ev.mods.ctrl
-            && !ev.mods.alt
-            && !ev.mods.shift)
-    {
+    if s.shortcuts.matches(ShortcutAction::Reload, ev, tx) {
         return request_reload_active_document(s, tx);
     }
-    if let Some(doc) = s.active_document_mut()
-        && doc.find_replace_open()
+    if s.active_document()
+        .is_some_and(OpenDocument::find_replace_open)
     {
-        if ev.key == Key::Function(3) && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
-            if ev.mods.shift {
-                doc.find_prev(tx);
-            } else {
+        if s.shortcuts.matches(ShortcutAction::FindNext, ev, tx) {
+            if let Some(doc) = s.active_document_mut() {
                 doc.find_next(tx);
             }
             return true;
         }
-        if ev.mods.cmd && !ev.mods.alt && cmd_ch == Some('g') {
-            if ev.mods.shift {
+        if s.shortcuts.matches(ShortcutAction::FindPrev, ev, tx) {
+            if let Some(doc) = s.active_document_mut() {
                 doc.find_prev(tx);
-            } else {
-                doc.find_next(tx);
+            }
+            return true;
+        }
+        if ev.key == Key::Function(3) && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
+            if let Some(doc) = s.active_document_mut() {
+                if ev.mods.shift {
+                    doc.find_prev(tx);
+                } else {
+                    doc.find_next(tx);
+                }
             }
             return true;
         }
     }
+
+    let cmd_ch = format::command_char(&ev.key);
     if ev.mods.cmd
         && !ev.mods.alt
         && let Some(doc) = s.active_document_mut()
@@ -270,49 +299,56 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return doc.select_all_blocks(tx);
         }
     }
+
     if ev.key == Key::Tab && ev.mods.ctrl && !ev.mods.alt {
         s.cycle_tab(if ev.mods.shift { -1 } else { 1 });
         return true;
     }
-    if ev.mods.cmd && !ev.mods.alt && ev.mods.shift && cmd_ch == Some('s') {
+
+    if s.shortcuts.matches(ShortcutAction::SaveAs, ev, tx) {
         if s.active_document().is_some() {
             request_save_as(s, tx);
             return true;
         }
         return false;
     }
+    if s.shortcuts.matches(ShortcutAction::Save, ev, tx) {
+        if s.active_document().is_some() {
+            save_active_document(s, tx);
+            return true;
+        }
+        return false;
+    }
+    if s.shortcuts.matches(ShortcutAction::OpenFile, ev, tx) {
+        request_open_file(s, tx);
+        return true;
+    }
+    if s.shortcuts.matches(ShortcutAction::NewDocument, ev, tx) {
+        open_blank_document(s);
+        return true;
+    }
+    if s.shortcuts.matches(ShortcutAction::NewTab, ev, tx) {
+        s.new_empty_tab();
+        return true;
+    }
+    if s.shortcuts.matches(ShortcutAction::CloseTab, ev, tx) {
+        return s.request_close_active_tab();
+    }
+    if s.shortcuts.matches(ShortcutAction::ToggleMode, ev, tx) {
+        if s.active_document().is_some() {
+            toggle_document_mode(s);
+            return true;
+        }
+        return false;
+    }
+
     if !ev.mods.cmd || ev.mods.alt || ev.mods.shift {
         return false;
     }
     let Some(ch) = cmd_ch else {
         return false;
     };
-    if ch == 't' {
-        s.new_empty_tab();
-        true
-    } else if ch == 'o' {
-        request_open_file(s, tx);
-        true
-    } else if ch == 'n' {
-        open_blank_document(s);
-        true
-    } else if ch == 'w' {
-        s.request_close_active_tab()
-    } else if ch == 's' {
-        if s.active_document().is_some() {
-            save_active_document(s, tx);
-            true
-        } else {
-            false
-        }
-    } else if ch == '/' {
-        if s.active_document().is_some() {
-            toggle_document_mode(s);
-            true
-        } else {
-            false
-        }
-    } else if let Some(n) = ch.to_digit(10)
+    if let Some(n) = ch.to_digit(10)
         && (1..=9).contains(&n)
     {
         s.tab_context_menu = None;

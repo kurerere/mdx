@@ -77,10 +77,10 @@ xattr -d com.apple.quarantine /Applications/mdx.app
 | `Ctrl/Cmd + Shift + S` | 另存为 |
 | `Ctrl/Cmd + /` | 切换预览 / 源码模式 |
 | `Ctrl/Cmd + F` | 查找文本 |
-| `Ctrl + H` / `Cmd + Option + F` | 查找并替换 |
-| `F3` / `Shift + F3` / `Ctrl/Cmd + G` | 跳转到下一个 / 上一个匹配项 |
-| `Ctrl/Cmd + R` / `F5` | 从磁盘刷新重新加载文档 |
-| `Ctrl/Cmd + ,` | 打开 / 关闭设置 |
+| `Ctrl/Cmd + Shift + R` | 查找并替换 |
+| `Ctrl/Cmd + G` / `Ctrl/Cmd + Shift + G`（或 `F3` / `Shift + F3`） | 跳转到下一个 / 上一个匹配项 |
+| `Ctrl/Cmd + R` | 从磁盘刷新重新加载文档 |
+| `Ctrl/Cmd + ,` | 打开 / 关闭设置（可在 **设置 -> 快捷键** 中自定义以上快捷键） |
 | `Ctrl + Tab` / `Ctrl + Shift + Tab` | 下一个 / 上一个标签页 |
 | `Ctrl/Cmd + 1..8` / `Ctrl/Cmd + 9` | 切换到第 1..8 个标签页 / 最后一个标签页 |
 | `Ctrl/Cmd + A` | 全选（支持块内、表格与跨块全选） |

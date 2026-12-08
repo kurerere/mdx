@@ -1,0 +1,495 @@
+use serde::{Deserialize, Serialize};
+
+use rune::{Chord, ChordKey, ChordMod, HelpKey, Key, KeyEvent, KeyPlatform, Tx};
+
+use crate::i18n::{Language, strings};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortcutGroup {
+    Search,
+    File,
+    View,
+}
+
+impl ShortcutGroup {
+    pub fn label(self, lang: Language) -> &'static str {
+        let t = strings(lang);
+        match self {
+            Self::Search => t.shortcuts_group_search,
+            Self::File => t.shortcuts_group_file,
+            Self::View => t.shortcuts_group_view,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ShortcutAction {
+    Find,
+    Replace,
+    Reload,
+    FindNext,
+    FindPrev,
+    OpenFile,
+    NewDocument,
+    NewTab,
+    CloseTab,
+    Save,
+    SaveAs,
+    ToggleMode,
+    OpenSettings,
+}
+
+impl ShortcutAction {
+    pub const ALL: &'static [ShortcutAction] = &[
+        Self::Find,
+        Self::Replace,
+        Self::Reload,
+        Self::FindNext,
+        Self::FindPrev,
+        Self::OpenFile,
+        Self::NewDocument,
+        Self::NewTab,
+        Self::CloseTab,
+        Self::Save,
+        Self::SaveAs,
+        Self::ToggleMode,
+        Self::OpenSettings,
+    ];
+
+    pub const GROUPS: &'static [(ShortcutGroup, &'static [ShortcutAction])] = &[
+        (
+            ShortcutGroup::Search,
+            &[
+                Self::Find,
+                Self::Replace,
+                Self::Reload,
+                Self::FindNext,
+                Self::FindPrev,
+            ],
+        ),
+        (
+            ShortcutGroup::File,
+            &[
+                Self::OpenFile,
+                Self::NewDocument,
+                Self::NewTab,
+                Self::CloseTab,
+                Self::Save,
+                Self::SaveAs,
+            ],
+        ),
+        (ShortcutGroup::View, &[Self::ToggleMode, Self::OpenSettings]),
+    ];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Find => "find",
+            Self::Replace => "replace",
+            Self::Reload => "reload",
+            Self::FindNext => "find-next",
+            Self::FindPrev => "find-prev",
+            Self::OpenFile => "open-file",
+            Self::NewDocument => "new-document",
+            Self::NewTab => "new-tab",
+            Self::CloseTab => "close-tab",
+            Self::Save => "save",
+            Self::SaveAs => "save-as",
+            Self::ToggleMode => "toggle-mode",
+            Self::OpenSettings => "open-settings",
+        }
+    }
+
+    pub const fn default_spec(self) -> &'static str {
+        match self {
+            Self::Find => "mod+f",
+            Self::Replace => "mod+shift+r",
+            Self::Reload => "mod+r",
+            Self::FindNext => "mod+g",
+            Self::FindPrev => "mod+shift+g",
+            Self::OpenFile => "mod+o",
+            Self::NewDocument => "mod+n",
+            Self::NewTab => "mod+t",
+            Self::CloseTab => "mod+w",
+            Self::Save => "mod+s",
+            Self::SaveAs => "mod+shift+s",
+            Self::ToggleMode => "mod+/",
+            Self::OpenSettings => "mod+comma",
+        }
+    }
+
+    pub fn default_chord(self) -> Chord {
+        Chord::parse(self.default_spec()).expect("built-in default shortcut must parse")
+    }
+
+    pub fn label(self, lang: Language) -> &'static str {
+        let t = strings(lang);
+        match self {
+            Self::Find => t.shortcut_find,
+            Self::Replace => t.shortcut_replace,
+            Self::Reload => t.shortcut_reload,
+            Self::FindNext => t.shortcut_find_next,
+            Self::FindPrev => t.shortcut_find_prev,
+            Self::OpenFile => t.open_file,
+            Self::NewDocument => t.new_document,
+            Self::NewTab => t.new_tab_action,
+            Self::CloseTab => t.close_tab,
+            Self::Save => t.shortcut_save,
+            Self::SaveAs => t.shortcut_save_as,
+            Self::ToggleMode => t.shortcut_toggle_mode,
+            Self::OpenSettings => t.settings,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShortcutConfig {
+    pub find: String,
+    pub replace: String,
+    pub reload: String,
+    pub find_next: String,
+    pub find_prev: String,
+    pub open_file: String,
+    pub new_document: String,
+    pub new_tab: String,
+    pub close_tab: String,
+    pub save: String,
+    pub save_as: String,
+    pub toggle_mode: String,
+    pub open_settings: String,
+}
+
+impl Default for ShortcutConfig {
+    fn default() -> Self {
+        Self {
+            find: ShortcutAction::Find.default_spec().to_owned(),
+            replace: ShortcutAction::Replace.default_spec().to_owned(),
+            reload: ShortcutAction::Reload.default_spec().to_owned(),
+            find_next: ShortcutAction::FindNext.default_spec().to_owned(),
+            find_prev: ShortcutAction::FindPrev.default_spec().to_owned(),
+            open_file: ShortcutAction::OpenFile.default_spec().to_owned(),
+            new_document: ShortcutAction::NewDocument.default_spec().to_owned(),
+            new_tab: ShortcutAction::NewTab.default_spec().to_owned(),
+            close_tab: ShortcutAction::CloseTab.default_spec().to_owned(),
+            save: ShortcutAction::Save.default_spec().to_owned(),
+            save_as: ShortcutAction::SaveAs.default_spec().to_owned(),
+            toggle_mode: ShortcutAction::ToggleMode.default_spec().to_owned(),
+            open_settings: ShortcutAction::OpenSettings.default_spec().to_owned(),
+        }
+    }
+}
+
+impl ShortcutConfig {
+    pub fn spec(&self, action: ShortcutAction) -> &str {
+        match action {
+            ShortcutAction::Find => &self.find,
+            ShortcutAction::Replace => &self.replace,
+            ShortcutAction::Reload => &self.reload,
+            ShortcutAction::FindNext => &self.find_next,
+            ShortcutAction::FindPrev => &self.find_prev,
+            ShortcutAction::OpenFile => &self.open_file,
+            ShortcutAction::NewDocument => &self.new_document,
+            ShortcutAction::NewTab => &self.new_tab,
+            ShortcutAction::CloseTab => &self.close_tab,
+            ShortcutAction::Save => &self.save,
+            ShortcutAction::SaveAs => &self.save_as,
+            ShortcutAction::ToggleMode => &self.toggle_mode,
+            ShortcutAction::OpenSettings => &self.open_settings,
+        }
+    }
+
+    fn spec_mut(&mut self, action: ShortcutAction) -> &mut String {
+        match action {
+            ShortcutAction::Find => &mut self.find,
+            ShortcutAction::Replace => &mut self.replace,
+            ShortcutAction::Reload => &mut self.reload,
+            ShortcutAction::FindNext => &mut self.find_next,
+            ShortcutAction::FindPrev => &mut self.find_prev,
+            ShortcutAction::OpenFile => &mut self.open_file,
+            ShortcutAction::NewDocument => &mut self.new_document,
+            ShortcutAction::NewTab => &mut self.new_tab,
+            ShortcutAction::CloseTab => &mut self.close_tab,
+            ShortcutAction::Save => &mut self.save,
+            ShortcutAction::SaveAs => &mut self.save_as,
+            ShortcutAction::ToggleMode => &mut self.toggle_mode,
+            ShortcutAction::OpenSettings => &mut self.open_settings,
+        }
+    }
+
+    pub fn chord(&self, action: ShortcutAction) -> Option<Chord> {
+        let raw = self.spec(action).trim();
+        if raw.is_empty() || raw.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        Chord::parse(raw)
+            .ok()
+            .or_else(|| Some(action.default_chord()))
+    }
+
+    pub fn matches(&self, action: ShortcutAction, ev: &KeyEvent, tx: &Tx) -> bool {
+        self.chord(action).is_some_and(|c| c.matches_tx(ev, tx))
+    }
+
+    pub fn set(&mut self, action: ShortcutAction, chord: Option<Chord>) {
+        *self.spec_mut(action) = match chord {
+            Some(c) => c.to_string(),
+            None => "none".to_owned(),
+        };
+    }
+
+    pub fn reset(&mut self, action: ShortcutAction) {
+        *self.spec_mut(action) = action.default_spec().to_owned();
+    }
+
+    pub fn reset_all(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn is_default(&self, action: ShortcutAction) -> bool {
+        self.chord(action)
+            .is_some_and(|c| c.same_keys(&action.default_chord(), KeyPlatform::current()))
+    }
+
+    pub fn is_all_default(&self) -> bool {
+        ShortcutAction::ALL.iter().all(|&a| self.is_default(a))
+    }
+
+    pub fn find_conflict(&self, target: ShortcutAction, chord: Chord) -> Option<ShortcutAction> {
+        self.find_conflict_on(target, chord, KeyPlatform::current())
+    }
+
+    pub fn find_conflict_on(
+        &self,
+        target: ShortcutAction,
+        chord: Chord,
+        platform: KeyPlatform,
+    ) -> Option<ShortcutAction> {
+        ShortcutAction::ALL.iter().copied().find(|&other| {
+            other != target
+                && self
+                    .chord(other)
+                    .is_some_and(|existing| existing.same_keys(&chord, platform))
+        })
+    }
+
+    pub fn label(&self, action: ShortcutAction) -> String {
+        self.chord(action).map(|c| c.label()).unwrap_or_default()
+    }
+
+    pub fn keycaps(&self, action: ShortcutAction) -> Vec<String> {
+        self.chord(action)
+            .map(|c| c.keycaps_on(KeyPlatform::current()))
+            .unwrap_or_default()
+    }
+
+    pub fn help_keys(&self, action: ShortcutAction) -> Vec<HelpKey> {
+        self.keycaps(action)
+            .into_iter()
+            .map(|cap| {
+                if let Some(icon) = HelpKey::modifier_icon(&cap) {
+                    HelpKey::icon(icon, cap)
+                } else {
+                    HelpKey::text(cap)
+                }
+            })
+            .collect()
+    }
+}
+
+pub(crate) fn chord_from_event(ev: &KeyEvent, tx: &Tx) -> Option<Chord> {
+    chord_from_event_on(ev, tx, KeyPlatform::current())
+}
+
+pub(crate) fn chord_from_event_on(ev: &KeyEvent, tx: &Tx, platform: KeyPlatform) -> Option<Chord> {
+    let base_ascii = tx
+        .key_base()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .map(|c| c.to_ascii_lowercase());
+
+    let (chord_key, is_function) = match &ev.key {
+        Key::Function(n) if (1..=24).contains(n) => (ChordKey::Function(*n), true),
+        Key::Enter => (ChordKey::Enter, false),
+        Key::Tab => (ChordKey::Tab, false),
+        Key::Backspace => (ChordKey::Backspace, false),
+        Key::Delete => (ChordKey::Delete, false),
+        Key::Insert => (ChordKey::Insert, false),
+        Key::Home => (ChordKey::Home, false),
+        Key::End => (ChordKey::End, false),
+        Key::PageUp => (ChordKey::PageUp, false),
+        Key::PageDown => (ChordKey::PageDown, false),
+        Key::Left => (ChordKey::Left, false),
+        Key::Right => (ChordKey::Right, false),
+        Key::Up => (ChordKey::Up, false),
+        Key::Down => (ChordKey::Down, false),
+        Key::Command(c) => (
+            ChordKey::Char(base_ascii.unwrap_or(*c).to_ascii_lowercase()),
+            false,
+        ),
+        Key::Text(s) => {
+            let mut chars = s.chars();
+            let ch = match (chars.next(), chars.next()) {
+                (Some(c), None) => c,
+                _ => return None,
+            };
+            let resolved = base_ascii.unwrap_or(ch);
+            if !resolved.is_ascii_graphic() && resolved != ' ' {
+                return None;
+            }
+            (ChordKey::Char(resolved.to_ascii_lowercase()), false)
+        }
+        _ => return None,
+    };
+
+    let m = ev.mods;
+    let mut chord = Chord::new(chord_key);
+    let mut has_non_shift_mod = false;
+
+    if platform == KeyPlatform::Mac {
+        if m.cmd || m.logo {
+            chord = chord.with(ChordMod::Primary);
+            has_non_shift_mod = true;
+        }
+        if m.ctrl {
+            chord = chord.with(ChordMod::Ctrl);
+            has_non_shift_mod = true;
+        }
+    } else {
+        if m.cmd || m.ctrl {
+            chord = chord.with(ChordMod::Primary);
+            has_non_shift_mod = true;
+        }
+        if m.logo {
+            chord = chord.with(ChordMod::Super);
+            has_non_shift_mod = true;
+        }
+    }
+
+    if m.alt {
+        chord = chord.with(ChordMod::Alt);
+        has_non_shift_mod = true;
+    }
+    if m.shift {
+        chord = chord.with(ChordMod::Shift);
+    }
+
+    if !is_function && !has_non_shift_mod {
+        return None;
+    }
+
+    Chord::parse(&chord.to_string()).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::Mods;
+
+    #[test]
+    fn default_shortcuts_match_user_preferences_and_round_trip() {
+        let cfg = ShortcutConfig::default();
+        assert!(cfg.is_all_default());
+        assert_eq!(cfg.spec(ShortcutAction::Find), "mod+f");
+        assert_eq!(cfg.spec(ShortcutAction::Reload), "mod+r");
+        assert_eq!(cfg.spec(ShortcutAction::Replace), "mod+shift+r");
+        assert_eq!(cfg.spec(ShortcutAction::FindNext), "mod+g");
+        assert_eq!(cfg.spec(ShortcutAction::FindPrev), "mod+shift+g");
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: ShortcutConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, cfg);
+
+        // Legacy partial JSON fills missing fields with defaults.
+        let legacy: ShortcutConfig = serde_json::from_str(r#"{"reload":"f5"}"#).unwrap();
+        assert_eq!(legacy.spec(ShortcutAction::Reload), "f5");
+        assert_eq!(legacy.spec(ShortcutAction::Find), "mod+f");
+        assert_eq!(legacy.spec(ShortcutAction::Replace), "mod+shift+r");
+    }
+
+    #[test]
+    fn chord_from_event_rejects_bare_keys_and_accepts_modifiers_and_fn_keys() {
+        let tx = Tx::default();
+        assert!(
+            chord_from_event_on(
+                &KeyEvent {
+                    key: Key::Text("a".into()),
+                    mods: Mods::default(),
+                },
+                &tx,
+                KeyPlatform::Windows,
+            )
+            .is_none()
+        );
+        assert!(
+            chord_from_event_on(
+                &KeyEvent {
+                    key: Key::Text("a".into()),
+                    mods: Mods {
+                        shift: true,
+                        ..Mods::default()
+                    },
+                },
+                &tx,
+                KeyPlatform::Windows,
+            )
+            .is_none()
+        );
+
+        let f5 = chord_from_event_on(
+            &KeyEvent {
+                key: Key::Function(5),
+                mods: Mods::default(),
+            },
+            &tx,
+            KeyPlatform::Windows,
+        )
+        .unwrap();
+        assert_eq!(f5.to_string(), "f5");
+
+        let ctrl_shift_r = chord_from_event_on(
+            &KeyEvent {
+                key: Key::Command('r'),
+                mods: Mods {
+                    cmd: true,
+                    ctrl: true,
+                    shift: true,
+                    ..Mods::default()
+                },
+            },
+            &tx,
+            KeyPlatform::Windows,
+        )
+        .unwrap();
+        assert!(
+            ctrl_shift_r.same_keys(&Chord::parse("mod+shift+r").unwrap(), KeyPlatform::Windows)
+        );
+    }
+
+    #[test]
+    fn conflict_detection_and_reset_work_across_platforms() {
+        let mut cfg = ShortcutConfig::default();
+        let mod_r = Chord::parse("mod+r").unwrap();
+        assert_eq!(
+            cfg.find_conflict_on(ShortcutAction::Find, mod_r, KeyPlatform::Windows),
+            Some(ShortcutAction::Reload)
+        );
+        // On Windows/Linux, "ctrl+r" and "mod+r" are identical.
+        let ctrl_r = Chord::parse("ctrl+r").unwrap();
+        assert_eq!(
+            cfg.find_conflict_on(ShortcutAction::Find, ctrl_r, KeyPlatform::Windows),
+            Some(ShortcutAction::Reload)
+        );
+        // On macOS, "ctrl+r" and "mod+r" (Cmd+R) are distinct.
+        assert_eq!(
+            cfg.find_conflict_on(ShortcutAction::Find, ctrl_r, KeyPlatform::Mac),
+            None
+        );
+
+        cfg.set(ShortcutAction::Reload, Some(Chord::parse("f5").unwrap()));
+        assert!(!cfg.is_default(ShortcutAction::Reload));
+        assert!(!cfg.is_all_default());
+
+        cfg.reset(ShortcutAction::Reload);
+        assert!(cfg.is_default(ShortcutAction::Reload));
+        assert!(cfg.is_all_default());
+    }
+}

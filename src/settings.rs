@@ -12,11 +12,12 @@ use rune::{
 use rune_kit::syntax::{SyntaxTheme, highlight};
 use rune_kit::{
     Button, ButtonVariant, Combobox, ComboboxOption, ComboboxState, ControlSize, Dialog,
-    IconButton, IconButtonVariant, Kit, Placement, ScrollBar,
+    IconButton, IconButtonVariant, Keybind, KeybindVariant, Kit, Placement, ScrollBar, glyphs,
 };
 
 use crate::default_editor::DefaultEditorStatus;
-use crate::i18n::{Language, error_set_default_editor, strings};
+use crate::i18n::{Language, error_set_default_editor, shortcut_conflict_message, strings};
+use crate::shortcuts::{ShortcutAction, ShortcutConfig};
 use crate::{State, horizontal_rule, kit, vertical_rule};
 
 pub const BUNDLED_BASE_LATIN_FONT: &str = "Inter";
@@ -108,6 +109,7 @@ pub enum SettingsSection {
     #[default]
     Appearance,
     General,
+    Shortcuts,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -137,6 +139,7 @@ pub struct PersistedConfig {
     pub language: Language,
     pub base_font: Option<String>,
     pub code_font: Option<String>,
+    pub shortcuts: ShortcutConfig,
     pub outline_width: f32,
     pub window_width: Option<f32>,
     pub window_height: Option<f32>,
@@ -153,6 +156,7 @@ impl Default for PersistedConfig {
             language: Language::Zh,
             base_font: None,
             code_font: None,
+            shortcuts: ShortcutConfig::default(),
             outline_width: 236.0,
             window_width: None,
             window_height: None,
@@ -264,6 +268,8 @@ pub struct SettingsDialogState {
     pub code_font_picker: ComboboxState,
     pub base_font_picker: ComboboxState,
     pub default_editor: DefaultEditorUiState,
+    pub recording_shortcut: Option<ShortcutAction>,
+    pub shortcut_conflict: Option<(ShortcutAction, ShortcutAction)>,
 }
 
 struct BundledFamilyEntry {
@@ -689,6 +695,8 @@ pub fn settings_dialog(
                 .press(k.c.pressed)
                 .on_press(|s: &mut State| {
                     if let Some(dialog) = &mut s.settings {
+                        dialog.recording_shortcut = None;
+                        dialog.shortcut_conflict = None;
                         dialog.section = SettingsSection::Appearance;
                     }
                 })
@@ -719,11 +727,45 @@ pub fn settings_dialog(
                     if let Some(dialog) = &mut s.settings {
                         dialog.code_font_picker.close();
                         dialog.base_font_picker.close();
+                        dialog.recording_shortcut = None;
+                        dialog.shortcut_conflict = None;
                         dialog.section = SettingsSection::General;
                     }
                 })
                 .child(icon(&GENERAL_ICON, 15.0).color(k.c.text_base))
                 .child(text(t.general).font(k.ty.ui_medium).color(k.c.text_base)),
+        )
+        .child(
+            row()
+                .key("settings-nav-shortcuts")
+                .role("button")
+                .label(t.shortcuts)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .h(32.0)
+                .px(10.0)
+                .center_y()
+                .gap(8.0)
+                .radius(8.0)
+                .fill(if dialog.section == SettingsSection::Shortcuts {
+                    k.c.layer_02
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(k.c.hover)
+                .press(k.c.pressed)
+                .on_press(|s: &mut State| {
+                    if let Some(dialog) = &mut s.settings {
+                        dialog.code_font_picker.close();
+                        dialog.base_font_picker.close();
+                        dialog.recording_shortcut = None;
+                        dialog.shortcut_conflict = None;
+                        dialog.section = SettingsSection::Shortcuts;
+                    }
+                })
+                .child(icon(&glyphs::KEYBOARD, 15.0).color(k.c.text_base))
+                .child(text(t.shortcuts).font(k.ty.ui_medium).color(k.c.text_base)),
         );
 
     let section_body = match dialog.section {
@@ -856,6 +898,166 @@ pub fn settings_dialog(
                         .color(k.c.text_base),
                 )
                 .child(default_group)
+        }
+        SettingsSection::Shortcuts => {
+            let is_all_default = s.shortcuts.is_all_default();
+            let reset_all_btn = Button::new(t.shortcut_reset_all)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(is_all_default)
+                .on_press(|s: &mut State| {
+                    s.shortcuts.reset_all();
+                    if let Some(dialog) = &mut s.settings {
+                        dialog.recording_shortcut = None;
+                        dialog.shortcut_conflict = None;
+                    }
+                    s.persist_config();
+                })
+                .build(k)
+                .key("shortcuts-reset-all");
+
+            let mut page = col().w_full().px(28.0).py(22.0).gap(16.0).child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .child(
+                        text(t.shortcuts)
+                            .font(TextStyle {
+                                size: 15.0,
+                                weight: 600.0,
+                                ..k.ty.ui_medium
+                            })
+                            .color(k.c.text_base),
+                    )
+                    .child(reset_all_btn),
+            );
+
+            if let Some((_, owner)) = dialog.shortcut_conflict {
+                page = page.child(
+                    row()
+                        .key("shortcut-conflict")
+                        .w_full()
+                        .px(10.0)
+                        .py(6.0)
+                        .radius(6.0)
+                        .fill(k.c.danger.bg)
+                        .child(
+                            text(shortcut_conflict_message(lang, owner.label(lang)))
+                                .font(k.ty.ui_compact)
+                                .color(k.c.danger.fg),
+                        ),
+                );
+            }
+
+            let hairline = k.alpha(k.c.text_base, if k.dark { 0.14 } else { 0.09 });
+            let recording_bg = k.alpha(k.c.border_focus, if k.dark { 0.14 } else { 0.08 });
+            let idle_bg = k.alpha(k.c.text_base, if k.dark { 0.06 } else { 0.03 });
+
+            for (group_idx, &(group, actions)) in ShortcutAction::GROUPS.iter().enumerate() {
+                if group_idx > 0 {
+                    page = page.child(horizontal_rule(k));
+                }
+                let mut group_col = col().w_full().gap(6.0).child(
+                    text(group.label(lang))
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_muted),
+                );
+                for &action in actions {
+                    let is_recording = dialog.recording_shortcut == Some(action);
+                    let is_default = s.shortcuts.is_default(action);
+                    let caps = s.shortcuts.keycaps(action);
+
+                    let mut right = row().center_y().gap(6.0);
+                    if !is_default {
+                        let reset_btn = Button::new(t.shortcut_reset)
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut State| {
+                                s.shortcuts.reset(action);
+                                if let Some(dialog) = &mut s.settings {
+                                    if dialog.recording_shortcut == Some(action) {
+                                        dialog.recording_shortcut = None;
+                                    }
+                                    dialog.shortcut_conflict = None;
+                                }
+                                s.persist_config();
+                            })
+                            .build(k)
+                            .key(format!("shortcut-reset-{}", action.id()));
+                        right = right.child(reset_btn);
+                    }
+
+                    let bind_content = if is_recording {
+                        text(t.shortcut_press_keys)
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_accent)
+                            .a11y_hidden()
+                    } else if caps.is_empty() {
+                        text(t.shortcut_unset)
+                            .font(k.ty.small)
+                            .color(k.c.text_faint)
+                            .a11y_hidden()
+                    } else {
+                        Keybind::new(&caps)
+                            .variant(KeybindVariant::Neutral)
+                            .build(k)
+                    };
+
+                    let bind_btn = row()
+                        .key(format!("shortcut-bind-{}", action.id()))
+                        .role("button")
+                        .label(action.label(lang))
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .h(28.0)
+                        .min_w(104.0)
+                        .px(10.0)
+                        .center()
+                        .radius(6.0)
+                        .fill(if is_recording { recording_bg } else { idle_bg })
+                        .border(
+                            if is_recording { 1.5 } else { 1.0 },
+                            if is_recording {
+                                k.c.border_focus
+                            } else {
+                                hairline
+                            },
+                        )
+                        .hover(k.c.hover)
+                        .press(k.c.pressed)
+                        .on_press(move |s: &mut State| {
+                            if let Some(dialog) = &mut s.settings {
+                                dialog.shortcut_conflict = None;
+                                if dialog.recording_shortcut == Some(action) {
+                                    dialog.recording_shortcut = None;
+                                } else {
+                                    dialog.recording_shortcut = Some(action);
+                                }
+                            }
+                        })
+                        .child(bind_content);
+                    right = right.child(k.focus_ring(bind_btn, 2.0, 2.0));
+
+                    group_col = group_col.child(
+                        row()
+                            .key(format!("shortcut-row-{}", action.id()))
+                            .w_full()
+                            .h(34.0)
+                            .center_y()
+                            .justify_between()
+                            .gap(16.0)
+                            .child(
+                                text(action.label(lang))
+                                    .font(k.ty.ui_medium)
+                                    .color(k.c.text_base),
+                            )
+                            .child(right),
+                    );
+                }
+                page = page.child(group_col);
+            }
+            page
         }
     };
 
@@ -1012,6 +1214,10 @@ mod tests {
             language: Language::En,
             base_font: Some("Inter".to_owned()),
             code_font: Some("Geist Mono".to_owned()),
+            shortcuts: ShortcutConfig {
+                reload: "f5".to_owned(),
+                ..ShortcutConfig::default()
+            },
             outline_width: 312.0,
             window_width: Some(1440.0),
             window_height: Some(900.0),

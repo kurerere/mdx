@@ -176,6 +176,23 @@ pub struct Strings {
     pub replace_all_tooltip: &'static str,
     pub reload_confirm_title: &'static str,
     pub reload_confirm_action: &'static str,
+
+    pub shortcuts: &'static str,
+    pub shortcuts_group_search: &'static str,
+    pub shortcuts_group_file: &'static str,
+    pub shortcuts_group_view: &'static str,
+    pub shortcut_find: &'static str,
+    pub shortcut_replace: &'static str,
+    pub shortcut_reload: &'static str,
+    pub shortcut_find_next: &'static str,
+    pub shortcut_find_prev: &'static str,
+    pub shortcut_save: &'static str,
+    pub shortcut_save_as: &'static str,
+    pub shortcut_toggle_mode: &'static str,
+    pub shortcut_press_keys: &'static str,
+    pub shortcut_unset: &'static str,
+    pub shortcut_reset: &'static str,
+    pub shortcut_reset_all: &'static str,
 }
 
 pub static ZH: Strings = Strings {
@@ -333,6 +350,23 @@ pub static ZH: Strings = Strings {
     replace_all_tooltip: "全部替换",
     reload_confirm_title: "放弃更改并重新加载？",
     reload_confirm_action: "重新加载",
+
+    shortcuts: "快捷键",
+    shortcuts_group_search: "查找与刷新",
+    shortcuts_group_file: "文件与标签页",
+    shortcuts_group_view: "视图与应用",
+    shortcut_find: "查找",
+    shortcut_replace: "替换",
+    shortcut_reload: "刷新文档",
+    shortcut_find_next: "下一个匹配",
+    shortcut_find_prev: "上一个匹配",
+    shortcut_save: "保存",
+    shortcut_save_as: "另存为",
+    shortcut_toggle_mode: "切换预览 / 源码",
+    shortcut_press_keys: "按下快捷键…",
+    shortcut_unset: "未设置",
+    shortcut_reset: "重置",
+    shortcut_reset_all: "恢复默认",
 };
 
 pub static EN: Strings = Strings {
@@ -490,6 +524,23 @@ pub static EN: Strings = Strings {
     replace_all_tooltip: "Replace All",
     reload_confirm_title: "Discard changes and reload?",
     reload_confirm_action: "Reload",
+
+    shortcuts: "Shortcuts",
+    shortcuts_group_search: "Search & Refresh",
+    shortcuts_group_file: "File & Tabs",
+    shortcuts_group_view: "View & App",
+    shortcut_find: "Find",
+    shortcut_replace: "Replace",
+    shortcut_reload: "Reload from Disk",
+    shortcut_find_next: "Find Next",
+    shortcut_find_prev: "Find Previous",
+    shortcut_save: "Save",
+    shortcut_save_as: "Save As",
+    shortcut_toggle_mode: "Toggle Preview / Source",
+    shortcut_press_keys: "Press keys…",
+    shortcut_unset: "Not set",
+    shortcut_reset: "Reset",
+    shortcut_reset_all: "Reset All",
 };
 
 pub const fn strings(lang: Language) -> &'static Strings {
@@ -631,6 +682,13 @@ pub fn reload_confirm_description(lang: Language, name: &str) -> String {
         Language::En => {
             format!("\"{name}\" has unsaved changes. Reloading from disk will discard them.")
         }
+    }
+}
+
+pub fn shortcut_conflict_message(lang: Language, other_label: &str) -> String {
+    match lang {
+        Language::Zh => format!("该快捷键已被「{other_label}」占用"),
+        Language::En => format!("Already assigned to {other_label}"),
     }
 }
 

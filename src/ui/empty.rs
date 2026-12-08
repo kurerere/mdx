@@ -1,5 +1,6 @@
 use crate::app::*;
 use crate::i18n::strings;
+use crate::shortcuts::ShortcutAction;
 use crate::ui::*;
 use rune::{Color, Cursor, El, Icon, TextStyle, col, el, icon, row, text};
 use rune_kit::{Kit, glyphs};
@@ -142,12 +143,11 @@ pub(crate) fn empty_state(s: &State, k: &Kit) -> El {
         )
     } else {
         let primary = empty_primary_tokens(k);
-        let open_shortcut = shortcut_label("O");
-        let open_btn = row()
+        let open_shortcut = s.shortcuts.label(ShortcutAction::OpenFile);
+        let mut open_btn = row()
             .key("open-button")
             .role("button")
             .label(t.open_file)
-            .shortcut_hint(open_shortcut.clone())
             .focusable(true)
             .cursor(Cursor::Pointer)
             .w_full()
@@ -174,21 +174,26 @@ pub(crate) fn empty_state(s: &State, k: &Kit) -> El {
                             .color(primary.ink)
                             .truncate(),
                     ),
-            )
-            .child(empty_shortcut_badge(
-                open_shortcut,
-                primary.kbd_fill,
-                primary.kbd_border,
-                primary.kbd_ink,
-            ));
+            );
+        if !open_shortcut.is_empty() {
+            open_btn = open_btn
+                .shortcut_hint(open_shortcut.clone())
+                .child(empty_shortcut_badge(
+                    open_shortcut,
+                    primary.kbd_fill,
+                    primary.kbd_border,
+                    primary.kbd_ink,
+                ));
+        }
         let open_btn = k.focus_ring(open_btn, 2.0, 2.0);
 
+        let new_shortcut = s.shortcuts.label(ShortcutAction::NewDocument);
         let new_btn = empty_secondary_button(
             k,
             "new-document",
             &glyphs::PLUS,
             t.new_document,
-            Some(shortcut_label("N")),
+            (!new_shortcut.is_empty()).then_some(new_shortcut),
             open_blank_document,
         );
 

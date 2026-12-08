@@ -6472,11 +6472,6 @@ mod suite {
             shift: true,
             ..Mods::default()
         };
-        let cmd_alt = Mods {
-            cmd: true,
-            alt: true,
-            ..Mods::default()
-        };
 
         // Prefill from single-line selection inside a rich block.
         let p_id = open_document(&rt.state).blocks.id_at(1).unwrap();
@@ -6595,12 +6590,12 @@ mod suite {
         );
         assert_eq!(open_document(&rt.state).find_replace.current, 1);
 
-        // Open replace row via Ctrl+H, then verify Cmd+Alt+F also works.
+        // Open replace row via Ctrl/Cmd+Shift+R.
         assert!(dispatch_key(
             &mut rt,
             KeyEvent {
-                key: Key::Command('h'),
-                mods: cmd_mods,
+                key: Key::Command('r'),
+                mods: cmd_shift,
             },
         ));
         assert!(rt.find("replace-input").is_some());
@@ -6677,12 +6672,12 @@ mod suite {
         ));
         assert!(!open_document(&rt.state).is_dirty());
 
-        // Re-open Replace via Cmd+Alt+F and test Replace All + atomic Undo / Redo.
+        // Re-open Replace via Ctrl/Cmd+Shift+R and test Replace All + atomic Undo / Redo.
         assert!(dispatch_key(
             &mut rt,
             KeyEvent {
-                key: Key::Command('f'),
-                mods: cmd_alt,
+                key: Key::Command('r'),
+                mods: cmd_shift,
             },
         ));
         assert!(open_document(&rt.state).find_replace.replace_open);
@@ -6896,7 +6891,7 @@ mod suite {
         assert_eq!(open_document(&rt.state).markdown_text(), disk_v2);
         assert_eq!(open_document(&rt.state).find_replace.matches.len(), 2);
 
-        // 2. Dirty document + F5 opens reload confirmation dialog; Cancel preserves local edits.
+        // 2. Dirty document + Ctrl/Cmd+R opens reload confirmation dialog; Cancel preserves local edits.
         let first_id = open_document(&rt.state).blocks.id_at(1).unwrap();
         rt.update(|s, _| {
             let doc = open_document_mut(s);
@@ -6912,8 +6907,8 @@ mod suite {
         assert!(dispatch_key(
             &mut rt,
             KeyEvent {
-                key: Key::Function(5),
-                mods: Mods::default(),
+                key: Key::Command('r'),
+                mods: cmd_mods,
             },
         ));
         assert!(matches!(
@@ -6976,11 +6971,251 @@ mod suite {
         assert!(dispatch_key(
             &mut rt,
             KeyEvent {
-                key: Key::Function(5),
-                mods: Mods::default(),
+                key: Key::Command('r'),
+                mods: cmd_mods,
             },
         ));
         assert!(rt.state.error.is_none());
         assert_eq!(open_document(&rt.state).edit.text, "draft");
+    }
+
+    #[test]
+    fn right_action_rail_buttons_mount_below_mode_toggle_and_trigger_find_replace_reload() {
+        let initial = "# Rail Test\n\nAlpha line.\n";
+        let path = temp_markdown("action-rail", initial);
+        std::fs::write(&path, initial).unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(1.0 / 60.0);
+
+        let vp = DEFAULT_WINDOW_SIZE;
+        let toggle = element_info(&rt, "mode-toggle");
+        let rail = element_info(&rt, "document-action-rail");
+        let find_btn = element_info(&rt, "action-find");
+        let replace_btn = element_info(&rt, "action-replace");
+        let reload_btn = element_info(&rt, "action-reload");
+
+        for info in [&toggle, &rail, &find_btn, &replace_btn, &reload_btn] {
+            assert_in_viewport(info, vp);
+        }
+        assert!((toggle.rect[0] - find_btn.rect[0]).abs() <= 0.5);
+        assert!(find_btn.rect[1] >= toggle.rect[1] + toggle.rect[3] + 4.0);
+        assert!(replace_btn.rect[1] >= find_btn.rect[1] + find_btn.rect[3] + 4.0);
+        assert!(reload_btn.rect[1] >= replace_btn.rect[1] + replace_btn.rect[3] + 4.0);
+
+        // Clicking Find toggles find-only bar, without overlapping the right rail.
+        click(&mut rt, "action-find");
+        assert!(open_document(&rt.state).find_replace_open());
+        assert!(!open_document(&rt.state).find_replace.replace_open);
+        let bar = element_info(&rt, "find-replace-bar");
+        assert_in_viewport(&bar, vp);
+        assert!(bar.rect[0] + bar.rect[2] <= rail.rect[0] - 2.0);
+        click(&mut rt, "action-find");
+        assert!(!open_document(&rt.state).find_replace_open());
+
+        // Clicking Replace toggles replace bar.
+        click(&mut rt, "action-replace");
+        assert!(open_document(&rt.state).find_replace_open());
+        assert!(open_document(&rt.state).find_replace.replace_open);
+        assert!(rt.find("replace-input").is_some());
+        click(&mut rt, "action-replace");
+        assert!(!open_document(&rt.state).find_replace_open());
+
+        // Clicking Reload refreshes clean disk content.
+        let updated = "# Rail Test\n\nReloaded via rail.\n";
+        std::fs::write(&path, updated).unwrap();
+        click(&mut rt, "action-reload");
+        assert_eq!(open_document(&rt.state).markdown_text(), updated);
+        let _ = std::fs::remove_file(&path);
+
+        // On an untitled document, action-reload is disabled and clicking it is a no-op.
+        rt.update(|s, _| open_blank_document(s));
+        rt.frame(1.0 / 60.0);
+        let reload_untitled = element_info(&rt, "action-reload");
+        assert!(!reload_untitled.focusable);
+        click(&mut rt, "action-reload");
+        assert!(rt.state.error.is_none());
+    }
+
+    #[test]
+    fn settings_shortcuts_page_records_detects_conflicts_persists_and_resets() {
+        let dir = std::env::temp_dir().join(format!("mdx-shortcuts-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+        let doc_path = dir.join("note.md");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&doc_path, "# Shortcuts\n\nInitial.\n").unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.load_config(cfg_path.clone(), Some(tx));
+            load_file(s, &doc_path);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let cmd_mods = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+
+        // Open Settings via Ctrl/Cmd+, and navigate to Shortcuts page.
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command(','),
+                mods: cmd_mods,
+            },
+        ));
+        click(&mut rt, "settings-nav-shortcuts");
+        assert!(rt.find("shortcut-row-find").is_some());
+        assert!(rt.find("shortcut-row-replace").is_some());
+        assert!(rt.find("shortcut-row-reload").is_some());
+        assert!(!element_info(&rt, "shortcuts-reset-all").focusable);
+
+        // Start recording Reload shortcut.
+        click(&mut rt, "shortcut-bind-reload");
+        assert_eq!(
+            rt.state.settings.as_ref().unwrap().recording_shortcut,
+            Some(crate::shortcuts::ShortcutAction::Reload)
+        );
+
+        // Attempting to bind Ctrl+F (assigned to Find) reports conflict and keeps recording.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('f'),
+                mods: cmd_mods,
+            },
+        );
+        assert!(rt.find("shortcut-conflict").is_some());
+        assert_eq!(
+            rt.state.settings.as_ref().unwrap().recording_shortcut,
+            Some(crate::shortcuts::ShortcutAction::Reload)
+        );
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Reload),
+            "mod+r"
+        );
+
+        // Bare letter without modifier is ignored during recording.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("k".into()),
+                mods: Mods::default(),
+            },
+        );
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Reload),
+            "mod+r"
+        );
+
+        // Pressing Escape cancels recording without closing Settings.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        assert!(rt.state.settings.is_some());
+        assert_eq!(rt.state.settings.as_ref().unwrap().recording_shortcut, None);
+        assert!(rt.find("shortcut-conflict").is_none());
+
+        // Re-record Reload to F5 and verify persistence.
+        click(&mut rt, "shortcut-bind-reload");
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Function(5),
+                mods: Mods::default(),
+            },
+        );
+        assert_eq!(rt.state.settings.as_ref().unwrap().recording_shortcut, None);
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Reload),
+            "f5"
+        );
+        assert!(rt.find("shortcut-reset-reload").is_some());
+        assert!(element_info(&rt, "shortcuts-reset-all").focusable);
+
+        // Close Settings and test that F5 reloads while old Ctrl+R no longer triggers reload.
+        click(&mut rt, "settings-close");
+        assert!(rt.state.settings.is_none());
+
+        std::fs::write(&doc_path, "# Shortcuts\n\nDisk V2.\n").unwrap();
+        assert!(!dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('r'),
+                mods: cmd_mods,
+            },
+        ));
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("Initial.")
+        );
+
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Function(5),
+                mods: Mods::default(),
+            },
+        ));
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("Disk V2.")
+        );
+
+        // Verify persisted config loads back with custom Reload = f5.
+        let mut reloaded_state = State::default();
+        reloaded_state.load_config(cfg_path.clone(), None);
+        assert_eq!(
+            reloaded_state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Reload),
+            "f5"
+        );
+
+        // Reset Reload via single reset, then customize Find and test Reset All.
+        click(&mut rt, "settings-button");
+        click(&mut rt, "settings-nav-shortcuts");
+        click(&mut rt, "shortcut-reset-reload");
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Reload),
+            "mod+r"
+        );
+        assert!(rt.find("shortcut-reset-reload").is_none());
+
+        click(&mut rt, "shortcut-bind-find");
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Function(6),
+                mods: Mods::default(),
+            },
+        );
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Find),
+            "f6"
+        );
+        click(&mut rt, "shortcuts-reset-all");
+        assert!(rt.state.shortcuts.is_all_default());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

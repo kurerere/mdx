@@ -4,9 +4,10 @@ use crate::i18n;
 use crate::i18n::{Language, strings, tab_words};
 use crate::input::toggle_document_mode;
 use crate::settings::SETTINGS_ICON;
+use crate::shortcuts::ShortcutAction;
 use crate::ui::*;
 use crate::updater;
-use rune::{ChromeInsets, Cursor, Cx, El, Side, icon, row, text};
+use rune::{ChromeInsets, Cursor, Cx, El, Side, col, icon, row, text};
 use rune_kit::shell::{
     TabItem, TabItemStatus, TabOrientation, TabOverflow, TabStrip, WindowTitlebar,
 };
@@ -166,11 +167,17 @@ pub(crate) fn tab_bar(s: &State, insets: ChromeInsets, k: &Kit, cx: &Cx<State>) 
                 })
             })
     });
+    let new_tab_sc = s.shortcuts.label(ShortcutAction::NewTab);
+    let new_tab_help = if new_tab_sc.is_empty() {
+        t.new_tab_action.to_owned()
+    } else {
+        format!("{} ({new_tab_sc})", t.new_tab_action)
+    };
     let new_tab = IconButton::new(&glyphs::PLUS)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Regular)
         .label(t.new_tab_action)
-        .help(format!("{} ({})", t.new_tab_action, shortcut_label("T")))
+        .help(new_tab_help)
         .on_press(State::new_empty_tab)
         .build(k)
         .key("new-tab-button")
@@ -270,12 +277,11 @@ pub(crate) fn settings_button(s: &State, k: &Kit) -> El {
         k.alpha(c.bg_base, 0.92)
     };
     let border = k.alpha(c.text_base, if k.dark { 0.14 } else { 0.09 });
-    let button = row()
+    let mut button = row()
         .key("settings-button")
         .role("button")
         .label(t.settings)
         .help(t.settings)
-        .help_keys(shortcut_help_keys(","))
         .help_side(Side::Right)
         .focusable(true)
         .cursor(Cursor::Pointer)
@@ -300,10 +306,14 @@ pub(crate) fn settings_button(s: &State, k: &Kit) -> El {
                 .color(if open { c.text_base } else { c.icon_muted })
                 .a11y_hidden(),
         );
+    let help_keys = s.shortcuts.help_keys(ShortcutAction::OpenSettings);
+    if !help_keys.is_empty() {
+        button = button.help_keys(help_keys);
+    }
     k.focus_ring(button, 2.0, 2.0)
 }
 
-pub(crate) fn mode_toggle(document: &OpenDocument, lang: Language, k: &Kit) -> El {
+pub(crate) fn mode_toggle(s: &State, document: &OpenDocument, lang: Language, k: &Kit) -> El {
     let t = strings(lang);
     let c = &k.c;
     let source_mode = document.mode == DocumentMode::Source;
@@ -318,12 +328,11 @@ pub(crate) fn mode_toggle(document: &OpenDocument, lang: Language, k: &Kit) -> E
         k.alpha(c.bg_base, 0.92)
     };
     let border = k.alpha(c.text_base, if k.dark { 0.14 } else { 0.09 });
-    let button = row()
+    let mut button = row()
         .key("mode-toggle")
         .role("button")
         .label(label)
         .help(label)
-        .help_keys(shortcut_help_keys("/"))
         .help_side(Side::Left)
         .focusable(true)
         .cursor(Cursor::Pointer)
@@ -346,7 +355,158 @@ pub(crate) fn mode_toggle(document: &OpenDocument, lang: Language, k: &Kit) -> E
                 })
                 .a11y_hidden(),
         );
+    let help_keys = s.shortcuts.help_keys(ShortcutAction::ToggleMode);
+    if !help_keys.is_empty() {
+        button = button.help_keys(help_keys);
+    }
     k.focus_ring(button, 2.0, 2.0)
+}
+
+struct RailButtonSpec {
+    key: &'static str,
+    label: &'static str,
+    action: ShortcutAction,
+    glyph: &'static rune::Icon,
+    glyph_size: f32,
+    active: bool,
+    enabled: bool,
+}
+
+fn rail_icon_button(
+    s: &State,
+    spec: RailButtonSpec,
+    k: &Kit,
+    on_press: impl Fn(&mut State, &mut rune::Tx) + 'static,
+) -> El {
+    let c = &k.c;
+    let fill = if spec.active {
+        c.layer_02
+    } else {
+        k.alpha(c.bg_base, 0.92)
+    };
+    let border = k.alpha(c.text_base, if k.dark { 0.14 } else { 0.09 });
+    let icon_color = if !spec.enabled {
+        c.text_faint
+    } else if spec.active {
+        c.text_base
+    } else {
+        c.icon_muted
+    };
+    let mut button = row()
+        .key(spec.key)
+        .role("button")
+        .label(spec.label)
+        .help(spec.label)
+        .help_side(Side::Left)
+        .w(32.0)
+        .h(32.0)
+        .center()
+        .radius(8.0)
+        .fill(fill)
+        .border(1.0, border)
+        .child(
+            icon(spec.glyph, spec.glyph_size)
+                .color(icon_color)
+                .a11y_hidden(),
+        );
+    let help_keys = s.shortcuts.help_keys(spec.action);
+    if !help_keys.is_empty() {
+        button = button.help_keys(help_keys);
+    }
+    if !spec.enabled {
+        return button.disabled(true);
+    }
+    button = button
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .hover(c.hover)
+        .press(c.pressed)
+        .on_press_tx(on_press);
+    k.focus_ring(button, 2.0, 2.0)
+}
+
+pub(crate) fn document_action_rail(
+    s: &State,
+    document: &OpenDocument,
+    lang: Language,
+    k: &Kit,
+) -> El {
+    let t = strings(lang);
+    let find_active = document.find_replace.open && !document.find_replace.replace_open;
+    let replace_active = document.find_replace.open && document.find_replace.replace_open;
+    let can_reload = document.path().is_some();
+
+    let find_btn = rail_icon_button(
+        s,
+        RailButtonSpec {
+            key: "action-find",
+            label: t.shortcut_find,
+            action: ShortcutAction::Find,
+            glyph: &glyphs::SEARCH,
+            glyph_size: 15.0,
+            active: find_active,
+            enabled: true,
+        },
+        k,
+        |s: &mut State, tx| {
+            if let Some(doc) = s.active_document_mut() {
+                if doc.find_replace.open && !doc.find_replace.replace_open {
+                    doc.close_find_replace(tx);
+                } else {
+                    doc.find_replace.replace_open = false;
+                    doc.open_find_replace(false, tx);
+                }
+            }
+        },
+    );
+
+    let replace_btn = rail_icon_button(
+        s,
+        RailButtonSpec {
+            key: "action-replace",
+            label: t.shortcut_replace,
+            action: ShortcutAction::Replace,
+            glyph: &REPLACE_ICON,
+            glyph_size: 16.0,
+            active: replace_active,
+            enabled: true,
+        },
+        k,
+        |s: &mut State, tx| {
+            if let Some(doc) = s.active_document_mut() {
+                if doc.find_replace.open && doc.find_replace.replace_open {
+                    doc.close_find_replace(tx);
+                } else {
+                    doc.open_find_replace(true, tx);
+                }
+            }
+        },
+    );
+
+    let reload_btn = rail_icon_button(
+        s,
+        RailButtonSpec {
+            key: "action-reload",
+            label: t.shortcut_reload,
+            action: ShortcutAction::Reload,
+            glyph: &REFRESH_ICON,
+            glyph_size: 16.0,
+            active: false,
+            enabled: can_reload,
+        },
+        k,
+        |s: &mut State, tx| {
+            request_reload_active_document(s, tx);
+        },
+    );
+
+    col()
+        .key("document-action-rail")
+        .pin(None, Some(48.0), Some(14.0), None)
+        .gap(6.0)
+        .child(find_btn)
+        .child(replace_btn)
+        .child(reload_btn)
 }
 
 pub(crate) fn outline_toggle(document: &OpenDocument, lang: Language, k: &Kit) -> El {

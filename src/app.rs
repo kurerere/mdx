@@ -10,6 +10,7 @@ use crate::i18n::{
     Language, error_open_dialog, error_read_file, error_save_dialog, error_save_file, strings,
 };
 use crate::settings::{self, AppearanceSettings, SettingsDialogState};
+use crate::shortcuts::ShortcutConfig;
 use crate::ui::outline::*;
 use crate::{default_editor, updater};
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -170,6 +171,7 @@ pub(crate) struct State {
     pub(crate) unsaved_confirm: Option<UnsavedConfirmAction>,
     pub(crate) pending_after_save: Option<UnsavedConfirmAction>,
     pub(crate) appearance: AppearanceSettings,
+    pub(crate) shortcuts: ShortcutConfig,
     pub(crate) settings: Option<SettingsDialogState>,
     pub(crate) default_editor_backend: Arc<dyn default_editor::DefaultEditorBackend>,
     pub(crate) updater: updater::UpdaterState,
@@ -198,6 +200,7 @@ impl Default for State {
             unsaved_confirm: None,
             pending_after_save: None,
             appearance: AppearanceSettings::default(),
+            shortcuts: ShortcutConfig::default(),
             settings: None,
             default_editor_backend: Arc::new(default_editor::NoopDefaultEditorBackend),
             updater: updater::UpdaterState::default(),
@@ -241,6 +244,7 @@ impl State {
             language: self.appearance.language,
             base_font: self.appearance.base_font.clone(),
             code_font: self.appearance.code_font.clone(),
+            shortcuts: self.shortcuts.clone(),
             outline_width: self.outline_width,
             window_width: self.window_size.map(|(w, _)| w),
             window_height: self.window_size.map(|(_, h)| h),
@@ -267,6 +271,7 @@ impl State {
         self.appearance.language = cfg.language;
         self.appearance.base_font = cfg.base_font;
         self.appearance.code_font = cfg.code_font;
+        self.shortcuts = cfg.shortcuts;
         if cfg.outline_width.is_finite() {
             self.outline_width = cfg
                 .outline_width

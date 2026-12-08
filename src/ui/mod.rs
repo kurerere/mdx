@@ -18,9 +18,7 @@ use crate::ui::outline::*;
 use crate::ui::preview::*;
 use crate::ui::titlebar::*;
 use crate::updater;
-use rune::{
-    Color, Cursor, Cx, Edge, El, HelpKey, Icon, Spring, SpringPair, Transition, col, el, row, text,
-};
+use rune::{Color, Cursor, Cx, Edge, El, Icon, Spring, SpringPair, Transition, col, el, row, text};
 use rune_kit::{
     ControlSize, DialogMetrics, IconButton, IconButtonVariant, Kit, MarkdownStyle, TextAreaMetrics,
 };
@@ -70,21 +68,23 @@ pub(crate) static GRIP_ICON: Icon = Icon {
     ),
 };
 
-pub(crate) fn shortcut_label(key: &str) -> String {
-    if cfg!(target_os = "macos") {
-        format!("⌘{key}")
-    } else {
-        format!("Ctrl+{key}")
-    }
-}
+pub(crate) static REPLACE_ICON: Icon = Icon {
+    name: "mdx-replace",
+    view: 24.0,
+    body: concat!(
+        r#"<path d="M4 8.5H16.5M13.5 5.5L16.5 8.5L13.5 11.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+        r#"<path d="M20 15.5H7.5M10.5 12.5L7.5 15.5L10.5 18.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    ),
+};
 
-pub(crate) fn shortcut_help_keys(key: &'static str) -> [HelpKey; 2] {
-    if cfg!(target_os = "macos") {
-        [HelpKey::cmd(), HelpKey::text(key)]
-    } else {
-        [HelpKey::text("Ctrl"), HelpKey::text(key)]
-    }
-}
+pub(crate) static REFRESH_ICON: Icon = Icon {
+    name: "mdx-refresh",
+    view: 24.0,
+    body: concat!(
+        r#"<path d="M20 12a8 8 0 1 1-2.34-5.66" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+        r#"<path d="M20 4.5v4.5h-4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    ),
+};
 
 pub(crate) fn vertical_rule(k: &Kit) -> El {
     el().w(1.0).h_full().fill(k.c.border_muted)
@@ -226,7 +226,8 @@ pub(crate) fn document_area(
     }
     body = body
         .child(outline_toggle(document, lang, k))
-        .child(mode_toggle(document, lang, k));
+        .child(mode_toggle(s, document, lang, k))
+        .child(document_action_rail(s, document, lang, k));
     if document.find_replace.open {
         body = body.child(crate::find_replace::find_replace_bar(document, lang, k));
     }
