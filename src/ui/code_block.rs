@@ -1,0 +1,450 @@
+use crate::app::*;
+use crate::blocks::{self, FenceKind};
+use crate::code_lang::code_lang_trigger;
+use crate::document::*;
+use crate::i18n::{Language, expand_lines, strings};
+use crate::mermaid;
+use crate::table::subtle_scrollbar_style;
+use crate::ui::markdown_style;
+use rune::{Color, Cursor, Drag, El, Key, TextEdit, TextStyle, col, el, row};
+use rune_kit::{
+    Button, ButtonVariant, CodeEditor, CodeFrame, CodeView, ControlSize, Kit, Markdown,
+};
+
+pub(crate) struct CodeFrameMeta {
+    pub(crate) block_id: u64,
+    pub(crate) index: usize,
+    pub(crate) expanded: bool,
+    pub(crate) copied: bool,
+    pub(crate) picker_open: bool,
+    pub(crate) is_mermaid: bool,
+    pub(crate) lang: Language,
+    pub(crate) full_source: String,
+    pub(crate) full_lines: usize,
+}
+
+pub(crate) fn preview_code_slice(body: &str, max_lines: usize) -> &str {
+    if max_lines == 0 {
+        return "";
+    }
+    let mut seen = 0usize;
+    for (idx, b) in body.bytes().enumerate() {
+        if b == b'\n' {
+            seen += 1;
+            if seen == max_lines {
+                return &body[..idx];
+            }
+        }
+    }
+    body
+}
+
+pub(crate) fn wrap_code_frame(
+    card: El,
+    language: Option<&str>,
+    meta: CodeFrameMeta,
+    k: &Kit,
+) -> El {
+    let CodeFrameMeta {
+        block_id,
+        index,
+        expanded,
+        copied,
+        picker_open,
+        is_mermaid,
+        lang,
+        full_source,
+        full_lines,
+    } = meta;
+    let t = strings(lang);
+    let c = &k.c;
+    let source = full_source;
+    let lines = full_lines;
+    let collapsible = !is_mermaid && lines > COLLAPSE_LINE_COUNT;
+
+    let copy_label = if copied { t.copied } else { t.copy };
+    let copy = Button::new(copy_label)
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut State, tx| {
+            tx.copy(&source);
+            if let Some(document) = s.active_document_mut() {
+                document.copied_block = Some(block_id);
+            }
+        })
+        .build(k)
+        .key(format!("copy-code-{index}"));
+
+    let mut controls = row().center_y().gap(4.0);
+    if is_mermaid {
+        let edit_btn = Button::new(t.edit)
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut State, tx| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.selection = None;
+                    doc.selection_drag = None;
+                    doc.clear_editor_focus();
+                    doc.active_code_block = Some(block_id);
+                    doc.focused_block = Some(block_id);
+                    if let Some(edit) = find_code_block_mut(&mut doc.blocks, block_id) {
+                        edit.focused = true;
+                    }
+                    tx.focus(format!("code-editor-{block_id}/input"), false);
+                }
+            })
+            .build(k)
+            .key(format!("edit-code-{index}"));
+        controls = controls.child(edit_btn);
+    } else if collapsible {
+        let toggle_label = if expanded {
+            t.collapse.to_owned()
+        } else {
+            expand_lines(lang, lines)
+        };
+        controls = controls.child(
+            Button::new(toggle_label)
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut State| {
+                    if let Some(document) = s.active_document_mut() {
+                        if let Some(at) =
+                            document.expanded_code.iter().position(|id| *id == block_id)
+                        {
+                            document.expanded_code.remove(at);
+                        } else {
+                            document.expanded_code.push(block_id);
+                        }
+                    }
+                })
+                .build(k)
+                .key(format!("expand-code-{index}")),
+        );
+    }
+    controls = controls.child(copy);
+
+    let hairline = k.alpha(c.text_base, if k.dark { 0.18 } else { 0.09 });
+    let fill = k.alpha(c.text_base, if k.dark { 0.09 } else { 0.032 });
+    let header_fill = k.alpha(c.text_base, if k.dark { 0.12 } else { 0.052 });
+    let header = row()
+        .w_full()
+        .h(32.0)
+        .px(10.0)
+        .center_y()
+        .justify_between()
+        .fill(header_fill)
+        .border_sides([0.0, 0.0, 0.5, 0.0], hairline)
+        .child(code_lang_trigger(block_id, language, picker_open, lang, k))
+        .child(controls);
+    let body = if collapsible && !expanded {
+        card.max_h(COLLAPSED_CODE_HEIGHT).clip_soft(18.0)
+    } else {
+        card
+    };
+
+    col().w_full().child(
+        col()
+            .key(format!("code-frame-{index}"))
+            .w_full()
+            .fill(fill)
+            .border(0.5, hairline)
+            .radius(8.0)
+            .clip_rounded(8.0)
+            .child(header)
+            .child(body),
+    )
+}
+
+pub(crate) fn code_frame(card: El, frame: &CodeFrame<'_>, meta: CodeFrameMeta, k: &Kit) -> El {
+    let card = card
+        .fill(Color::TRANSPARENT)
+        .border(0.0, Color::TRANSPARENT)
+        .radius(0.0);
+    wrap_code_frame(card, frame.language, meta, k)
+}
+
+pub(crate) struct CodeCardSpec<'a> {
+    pub(crate) block_id: u64,
+    pub(crate) fence: &'a FenceKind,
+    pub(crate) language: Option<&'a str>,
+    pub(crate) body: &'a str,
+    pub(crate) code_index: usize,
+    pub(crate) expanded: bool,
+    pub(crate) copied: bool,
+    pub(crate) picker_open: bool,
+    pub(crate) lang: Language,
+}
+
+pub(crate) fn render_code_source_view(
+    body: &str,
+    language: Option<&str>,
+    prose_w: f32,
+    k: &Kit,
+) -> El {
+    let wrap_w = (prose_w.min(760.0) - 29.0).max(120.0);
+    CodeView::new(body)
+        .language_opt(language.map(str::to_owned))
+        .style(TextStyle {
+            size: 13.0,
+            line_height: 20.0,
+            ..k.ty.mono
+        })
+        .line_numbers(false)
+        .wrap_anywhere(true)
+        .wrap_width(Some(wrap_w))
+        .plain()
+        .padding(14.0, 12.0)
+        .selectable(true)
+        .build(k)
+}
+
+pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) -> El {
+    let CodeCardSpec {
+        block_id,
+        fence,
+        language,
+        body,
+        code_index,
+        expanded,
+        copied,
+        picker_open,
+        lang,
+    } = spec;
+    let is_mermaid = mermaid::is_mermaid_language(language);
+    let full_lines = body.lines().count();
+    let collapsible = !is_mermaid && full_lines > COLLAPSE_LINE_COUNT;
+    let display_body = if collapsible && !expanded && full_lines > COLLAPSED_PREVIEW_LINES {
+        preview_code_slice(body, COLLAPSED_PREVIEW_LINES)
+    } else {
+        body
+    };
+    let meta = CodeFrameMeta {
+        block_id,
+        index: code_index,
+        expanded,
+        copied,
+        picker_open,
+        is_mermaid,
+        lang,
+        full_source: body.to_owned(),
+        full_lines,
+    };
+    let inner = if is_mermaid {
+        let card_content = if body.trim().is_empty() {
+            render_code_source_view(body, language, prose_w, k)
+        } else {
+            let max_diagram_w = (prose_w.min(760.0) - 2.0).max(240.0);
+            match mermaid::render_mermaid_drawing(block_id, body, max_diagram_w, k) {
+                Ok(diagram) => diagram,
+                Err(err_msg) => col()
+                    .w_full()
+                    .child(mermaid::render_mermaid_error_banner(block_id, &err_msg, k))
+                    .child(render_code_source_view(body, language, prose_w, k)),
+            }
+        };
+        wrap_code_frame(card_content, language, meta, k)
+    } else if language.is_some_and(|l| l.eq_ignore_ascii_case("diff")) {
+        let style = markdown_style(k, prose_w).prose_center(false);
+        let raw = blocks::serialize_code_block(fence, display_body);
+        let lang_owned = language.map(str::to_owned);
+        let frame_kit = k.clone();
+        Markdown::new(raw)
+            .selectable(true)
+            .scroll_wide(true)
+            .wrap_anywhere(true)
+            .style(style)
+            .code_frame_key((
+                k.dark,
+                expanded,
+                copied,
+                code_index,
+                lang_owned,
+                picker_open,
+                lang,
+                full_lines,
+            ))
+            .code_frame(move |card, frame| {
+                code_frame(
+                    card,
+                    frame,
+                    CodeFrameMeta {
+                        block_id: meta.block_id,
+                        index: meta.index,
+                        expanded: meta.expanded,
+                        copied: meta.copied,
+                        picker_open: meta.picker_open,
+                        is_mermaid: meta.is_mermaid,
+                        lang: meta.lang,
+                        full_source: meta.full_source.clone(),
+                        full_lines: meta.full_lines,
+                    },
+                    &frame_kit,
+                )
+            })
+            .build(k)
+    } else {
+        let code_view = render_code_source_view(display_body, language, prose_w, k);
+        wrap_code_frame(code_view, language, meta, k)
+    };
+    col()
+        .key(format!("code-block-{block_id}"))
+        .w_full()
+        .cursor(if is_mermaid {
+            Cursor::Pointer
+        } else {
+            Cursor::Text
+        })
+        .on_drag(move |s: &mut State, d: &mut Drag, tx| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.atomic_drag_start(block_id, d, tx);
+            }
+        })
+        .on_press_tx(move |s: &mut State, tx| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.selection = None;
+                doc.selection_drag = None;
+                doc.clear_editor_focus();
+                doc.active_code_block = Some(block_id);
+                doc.focused_block = Some(block_id);
+                if let Some(edit) = find_code_block_mut(&mut doc.blocks, block_id) {
+                    edit.focused = true;
+                }
+                tx.focus(format!("code-editor-{block_id}/input"), false);
+            }
+        })
+        .child(inner)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_code_editor_card(
+    block_id: u64,
+    language: Option<&str>,
+    edit: &TextEdit,
+    code_index: usize,
+    prose_w: f32,
+    k: &Kit,
+    copied: bool,
+    picker_open: bool,
+    lang: Language,
+) -> El {
+    let t = strings(lang);
+    let c = &k.c;
+    let is_mermaid = mermaid::is_mermaid_language(language);
+    let hairline = k.alpha(c.text_base, if k.dark { 0.18 } else { 0.09 });
+    let fill = k.alpha(c.text_base, if k.dark { 0.09 } else { 0.032 });
+    let header_fill = k.alpha(c.text_base, if k.dark { 0.12 } else { 0.052 });
+    let copy_source = edit.text.clone();
+    let copy_label = if copied { t.copied } else { t.copy };
+    let copy_btn = Button::new(copy_label)
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut State, tx| {
+            tx.copy(&copy_source);
+            if let Some(document) = s.active_document_mut() {
+                document.copied_block = Some(block_id);
+            }
+        })
+        .build(k)
+        .key(format!("copy-code-{code_index}"));
+    let finish_btn = Button::new(t.done)
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press(|s: &mut State| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.clear_editor_focus();
+            }
+        })
+        .build(k)
+        .key("finish-code-edit");
+    let header = row()
+        .w_full()
+        .h(32.0)
+        .px(10.0)
+        .center_y()
+        .justify_between()
+        .fill(header_fill)
+        .border_sides([0.0, 0.0, 0.5, 0.0], hairline)
+        .child(code_lang_trigger(block_id, language, picker_open, lang, k))
+        .child(row().center_y().gap(4.0).child(finish_btn).child(copy_btn));
+    let lines = edit.text.split('\n').count().clamp(3, 24);
+    let editor = CodeEditor::new(edit)
+        .language_opt(language.map(str::to_owned))
+        .style(TextStyle {
+            size: 13.0,
+            line_height: 20.0,
+            ..k.ty.mono
+        })
+        .line_numbers(true)
+        .wrap_anywhere(true)
+        .plain()
+        .rows(lines)
+        .max_height(460.0)
+        .scroll_bar_styled(subtle_scrollbar_style(k))
+        .label(t.edit_code_block)
+        .on_edit(move |s: &mut State| {
+            let doc = s
+                .active_document_mut()
+                .expect("code editor requires an open document");
+            doc.ensure_edit_snapshot(block_id, None);
+            find_code_block_mut(&mut doc.blocks, block_id).unwrap_or(&mut doc.fallback_edit)
+        })
+        .on_change(move |s: &mut State, _| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.bump_block_rev(block_id);
+                doc.refresh_single_block_metadata(block_id);
+                doc.mark_blocks_modified();
+                doc.commit_edit_snapshot(block_id, None, true);
+            }
+        })
+        .on_submit(|s: &mut State, _| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.clear_editor_focus();
+            }
+        })
+        .on_key(|s: &mut State, ev, tx| {
+            if ev.key == Key::Escape {
+                if let Some(doc) = s.active_document_mut() {
+                    if doc.code_lang_picker.is_some() {
+                        doc.code_lang_picker = None;
+                        return true;
+                    }
+                    doc.clear_editor_focus();
+                }
+                tx.blur();
+                true
+            } else {
+                false
+            }
+        })
+        .build(k)
+        .key(format!("code-editor-{block_id}"));
+
+    let mut card = col()
+        .key(format!("code-block-{block_id}"))
+        .w_full()
+        .max_w(760.0)
+        .self_center()
+        .fill(fill)
+        .border(0.5, hairline)
+        .radius(8.0)
+        .clip_rounded(8.0)
+        .child(header)
+        .child(editor);
+
+    if is_mermaid && !edit.text.trim().is_empty() {
+        let max_diagram_w = (prose_w.min(760.0) - 2.0).max(240.0);
+        let live_content =
+            match mermaid::render_mermaid_drawing(block_id, &edit.text, max_diagram_w, k) {
+                Ok(diagram) => diagram,
+                Err(err_msg) => mermaid::render_mermaid_error_banner(block_id, &err_msg, k),
+            };
+        card = card.child(el().w_full().h(0.5).fill(hairline)).child(
+            col()
+                .key(format!("mermaid-live-preview-{block_id}"))
+                .w_full()
+                .child(live_content),
+        );
+    }
+
+    card
+}

@@ -1,0 +1,2261 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use crate::app::{TITLEBAR_HEIGHT, file_name};
+use crate::blocks::{self, FenceKind};
+use crate::code_lang::CodeLangPickerState;
+use crate::doc_store::{BlockStore, ContentFingerprint, LineEnding, fingerprint_str_with_ending};
+use crate::format::{LinkPopoverState, rich_target_edit_mut, selection_range};
+use crate::hit_test::{hit_test_rich_edit, rich_text_style};
+use crate::i18n::{Language, strings};
+use crate::rich_md::{
+    EditorBlock, RichBlockKind, merge_rich_edits, new_rich_edit, split_rich_edit,
+};
+use crate::slash::SlashCommand;
+use crate::table::{self, TableEditState};
+use crate::ui::outline::OUTLINE_SCROLL_SPY_OFFSET;
+use crate::{history, mermaid, selection};
+#[cfg(test)]
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use rune::{Align, Drag, Phase, RichStyle, TextEdit, Tx};
+use rune_kit::Kit;
+
+pub(crate) const COLLAPSED_CODE_HEIGHT: f32 = 176.0;
+pub(crate) const COLLAPSE_LINE_COUNT: usize = 12;
+pub(crate) const COLLAPSED_PREVIEW_LINES: usize = 14;
+pub(crate) const INLINE_FINGERPRINT_MAX_BLOCKS: usize = 64;
+pub(crate) const INLINE_FINGERPRINT_MAX_BYTES: usize = 8 * 1024;
+pub(crate) const DIRTY_RECONCILE_DEBOUNCE_SECS: f64 = 0.35;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DocumentMode {
+    Preview,
+    Source,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DocumentOrigin {
+    Untitled,
+    File(PathBuf),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Heading {
+    pub(crate) level: usize,
+    pub(crate) text: String,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) offset: usize,
+    pub(crate) key: String,
+    pub(crate) block_id: u64,
+    pub(crate) block_index: usize,
+}
+
+#[cfg(test)]
+pub(crate) struct ParsedHeading {
+    pub(crate) level: usize,
+    pub(crate) text: String,
+    pub(crate) offset: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct BlockDragState {
+    pub(crate) from: usize,
+    pub(crate) origin_y: f32,
+    pub(crate) target_slot: usize,
+    pub(crate) moved: bool,
+}
+
+pub(crate) struct OpenDocument {
+    pub(crate) edit: TextEdit,
+    pub(crate) saved_fingerprint: ContentFingerprint,
+    pub(crate) line_ending: LineEnding,
+    pub(crate) origin: DocumentOrigin,
+    pub(crate) mode: DocumentMode,
+    pub(crate) outline_open: bool,
+    pub(crate) expanded_code: Vec<u64>,
+    pub(crate) copied_block: Option<u64>,
+    pub(crate) blocks: BlockStore,
+    pub(crate) next_block_id: u64,
+    pub(crate) focused_block: Option<u64>,
+    pub(crate) active_code_block: Option<u64>,
+    pub(crate) slash_dismissed_block: Option<u64>,
+    pub(crate) slash_selected: usize,
+    pub(crate) link_popover: Option<LinkPopoverState>,
+    pub(crate) format_block_picker: bool,
+    pub(crate) code_lang_picker: Option<CodeLangPickerState>,
+    pub(crate) fallback_edit: TextEdit,
+    pub(crate) block_rects: HashMap<u64, [f32; 4]>,
+    pub(crate) rich_field_doc_rects: HashMap<u64, [f32; 4]>,
+    pub(crate) table_cell_doc_rects: HashMap<(u64, usize, usize), [f32; 4]>,
+    pub(crate) canvas_y: f32,
+    pub(crate) block_doc_y: HashMap<u64, f32>,
+    pub(crate) active_heading: Option<String>,
+    pub(crate) block_drag: Option<BlockDragState>,
+    pub(crate) selection: Option<selection::PreviewSelection>,
+    pub(crate) selection_drag: Option<selection::SelectionDrag>,
+    pub(crate) block_menu: Option<usize>,
+    pub(crate) structure_rev: u64,
+    pub(crate) block_revs: HashMap<u64, u64>,
+    pub(crate) cached_headings: Vec<Heading>,
+    pub(crate) cached_row_keys: Vec<String>,
+    pub(crate) cached_ordered_nums: Vec<Option<usize>>,
+    pub(crate) cached_code_indices: Vec<Option<usize>>,
+    pub(crate) cached_row_heights: Vec<f32>,
+    pub(crate) cached_row_offsets: Vec<f32>,
+    pub(crate) cached_dirty: bool,
+    pub(crate) edit_rev: u64,
+    pub(crate) saved_rev: Option<u64>,
+    pub(crate) dirty_reconcile_pending: bool,
+    pub(crate) dirty_reconcile_at: Option<f64>,
+    pub(crate) history: history::DocumentHistory,
+    pub(crate) pending_edit_snapshot: Option<(u64, EditorBlock, history::FocusAnchor)>,
+    pub(crate) pending_source_snapshot: Option<(String, usize)>,
+}
+
+impl OpenDocument {
+    pub(crate) fn new(contents: String, origin: DocumentOrigin) -> Self {
+        let mode = match origin {
+            DocumentOrigin::Untitled => DocumentMode::Source,
+            DocumentOrigin::File(_) => DocumentMode::Preview,
+        };
+        let line_ending = LineEnding::detect(&contents);
+        let saved_fingerprint = ContentFingerprint::of_str(&contents);
+        let mut next_block_id = 1u64;
+        let (edit, blocks) = match mode {
+            DocumentMode::Source => {
+                let mut e = TextEdit::new(contents);
+                if matches!(origin, DocumentOrigin::Untitled) {
+                    e.focused = true;
+                }
+                (e, BlockStore::empty())
+            }
+            DocumentMode::Preview => (
+                TextEdit::new(""),
+                BlockStore::from_markdown(contents, &mut next_block_id),
+            ),
+        };
+        let mut doc = Self {
+            edit,
+            saved_fingerprint,
+            line_ending,
+            origin,
+            mode,
+            outline_open: false,
+            expanded_code: Vec::new(),
+            copied_block: None,
+            blocks,
+            next_block_id,
+            focused_block: None,
+            active_code_block: None,
+            slash_dismissed_block: None,
+            slash_selected: 0,
+            link_popover: None,
+            format_block_picker: false,
+            code_lang_picker: None,
+            fallback_edit: TextEdit::new(""),
+            block_rects: HashMap::new(),
+            rich_field_doc_rects: HashMap::new(),
+            table_cell_doc_rects: HashMap::new(),
+            canvas_y: TITLEBAR_HEIGHT + 1.0,
+            block_doc_y: HashMap::new(),
+            active_heading: None,
+            block_drag: None,
+            selection: None,
+            selection_drag: None,
+            block_menu: None,
+            structure_rev: 1,
+            block_revs: HashMap::new(),
+            cached_headings: Vec::new(),
+            cached_row_keys: Vec::new(),
+            cached_ordered_nums: Vec::new(),
+            cached_code_indices: Vec::new(),
+            cached_row_heights: Vec::new(),
+            cached_row_offsets: Vec::new(),
+            cached_dirty: false,
+            edit_rev: 0,
+            saved_rev: Some(0),
+            dirty_reconcile_pending: false,
+            dirty_reconcile_at: None,
+            history: history::DocumentHistory::default(),
+            pending_edit_snapshot: None,
+            pending_source_snapshot: None,
+        };
+        if doc.mode == DocumentMode::Preview {
+            doc.refresh_block_metadata();
+        }
+        doc
+    }
+
+    pub(crate) fn alloc_block_id(&mut self) -> u64 {
+        let id = self.next_block_id;
+        self.next_block_id += 1;
+        id
+    }
+
+    pub(crate) fn bump_block_rev(&mut self, block_id: u64) {
+        let rev = self.block_revs.entry(block_id).or_insert(0);
+        *rev = rev.wrapping_add(1);
+    }
+
+    pub(crate) fn refresh_single_block_metadata(&mut self, block_id: u64) {
+        let Some(idx) = self.blocks.position_by_id(block_id) else {
+            return;
+        };
+        if self.cached_row_heights.len() != self.blocks.len()
+            || self.cached_row_offsets.len() != self.blocks.len() + 1
+            || self.cached_row_keys.len() != self.blocks.len()
+        {
+            self.refresh_block_metadata();
+            return;
+        }
+
+        let new_h = self.blocks.estimate_slot_height(idx, false);
+        let delta = new_h - self.cached_row_heights[idx];
+        if delta != 0.0 {
+            self.cached_row_heights[idx] = new_h;
+            for off in &mut self.cached_row_offsets[idx + 1..] {
+                *off += delta;
+            }
+        }
+
+        let heading_now = self
+            .blocks
+            .heading_info_at(idx)
+            .map(|(_, lvl, txt)| (lvl, txt.to_owned()));
+        let existing_h_pos = self
+            .cached_headings
+            .iter()
+            .position(|h| h.block_id == block_id);
+
+        match (existing_h_pos, heading_now) {
+            (Some(h_pos), Some((level, new_text))) => {
+                let old_level = self.cached_headings[h_pos].level;
+                if old_level != level {
+                    self.refresh_block_metadata();
+                    return;
+                }
+                let old_digest = fnv1a(&self.cached_headings[h_pos].text);
+                let new_digest = fnv1a(&new_text);
+                let had_collision = self.cached_headings.iter().enumerate().any(|(i, h)| {
+                    i != h_pos && h.level == old_level && fnv1a(&h.text) == old_digest
+                });
+                let has_collision =
+                    self.cached_headings.iter().enumerate().any(|(i, h)| {
+                        i != h_pos && h.level == level && fnv1a(&h.text) == new_digest
+                    });
+                if had_collision || has_collision {
+                    self.refresh_block_metadata();
+                    return;
+                }
+                let key = format!("h{level}-{new_digest:016x}-0");
+                let key_changed = self.cached_row_keys[idx] != key;
+                self.cached_headings[h_pos].text = new_text;
+                self.cached_headings[h_pos].key = key.clone();
+                self.cached_row_keys[idx] = key;
+                if key_changed {
+                    self.structure_rev = self.structure_rev.wrapping_add(1);
+                }
+            }
+            (None, None) => {}
+            _ => {
+                self.refresh_block_metadata();
+            }
+        }
+    }
+
+    pub(crate) fn refresh_block_metadata(&mut self) {
+        let len = self.blocks.len();
+        let mut occurrences: HashMap<(usize, u64), usize> = HashMap::new();
+        let mut headings = Vec::new();
+        let mut row_keys = Vec::with_capacity(len);
+        let mut code_indices = Vec::with_capacity(len);
+        let mut code_counter = 0usize;
+
+        for idx in 0..len {
+            if let Some((id, level, heading_text)) = self.blocks.heading_info_at(idx) {
+                let digest = fnv1a(heading_text);
+                let occ = occurrences.entry((level, digest)).or_insert(0);
+                let key = format!("h{level}-{digest:016x}-{occ}");
+                *occ += 1;
+                headings.push(Heading {
+                    level,
+                    text: heading_text.to_owned(),
+                    offset: 0,
+                    key: key.clone(),
+                    block_id: id,
+                    block_index: idx,
+                });
+                row_keys.push(key);
+                code_indices.push(None);
+            } else if self.blocks.is_code_at(idx) {
+                let id = self.blocks.id_at(idx).unwrap_or(0);
+                row_keys.push(format!("doc-block-{id}"));
+                code_indices.push(Some(code_counter));
+                code_counter += 1;
+            } else {
+                let id = self.blocks.id_at(idx).unwrap_or(0);
+                row_keys.push(format!("doc-block-{id}"));
+                code_indices.push(None);
+            }
+        }
+
+        let ordered_nums = self.blocks.compute_ordered_numbers();
+        let row_heights = self.blocks.all_row_heights();
+        let mut row_offsets = Vec::with_capacity(row_heights.len() + 1);
+        row_offsets.push(0.0);
+        let mut acc = 0.0f32;
+        for &h in &row_heights {
+            acc += h;
+            row_offsets.push(acc);
+        }
+        let keys_changed = self.cached_row_keys != row_keys;
+        self.cached_headings = headings;
+        self.cached_row_keys = row_keys;
+        self.cached_ordered_nums = ordered_nums;
+        self.cached_code_indices = code_indices;
+        self.cached_row_heights = row_heights;
+        self.cached_row_offsets = row_offsets;
+        if keys_changed {
+            self.structure_rev = self.structure_rev.wrapping_add(1);
+            self.block_revs.retain(|id, _| self.blocks.contains_id(*id));
+            self.block_rects
+                .retain(|id, _| self.blocks.contains_id(*id));
+            self.rich_field_doc_rects
+                .retain(|id, _| self.blocks.contains_id(*id));
+            self.table_cell_doc_rects
+                .retain(|(id, _, _), _| self.blocks.contains_id(*id));
+            self.block_doc_y
+                .retain(|id, _| self.blocks.contains_id(*id));
+        }
+    }
+
+    pub(crate) fn active_heading_key(&self) -> Option<&str> {
+        if let Some(active) = self.active_heading.as_deref()
+            && self.cached_headings.iter().any(|h| h.key == active)
+        {
+            return Some(active);
+        }
+        self.cached_headings.first().map(|h| h.key.as_str())
+    }
+
+    pub(crate) fn update_active_heading_from_scroll(&mut self) -> bool {
+        if self.cached_headings.is_empty() {
+            let changed = self.active_heading.is_some();
+            self.active_heading = None;
+            return changed;
+        }
+        let reading_doc_y = (TITLEBAR_HEIGHT + OUTLINE_SCROLL_SPY_OFFSET) - self.canvas_y;
+        let mut chosen = &self.cached_headings[0];
+        for h in &self.cached_headings {
+            let y = self
+                .block_doc_y
+                .get(&h.block_id)
+                .copied()
+                .unwrap_or_else(|| {
+                    48.0 + self
+                        .cached_row_offsets
+                        .get(h.block_index)
+                        .copied()
+                        .unwrap_or(0.0)
+                });
+            if y <= reading_doc_y {
+                chosen = h;
+            } else {
+                break;
+            }
+        }
+        let next = Some(chosen.key.clone());
+        if self.active_heading != next {
+            self.active_heading = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn is_small_document_for_inline_fingerprint(&self) -> bool {
+        match self.mode {
+            DocumentMode::Source => self.edit.text.len() <= INLINE_FINGERPRINT_MAX_BYTES,
+            DocumentMode::Preview => self.blocks.len() <= INLINE_FINGERPRINT_MAX_BLOCKS,
+        }
+    }
+
+    pub(crate) fn reconcile_dirty_flag(&mut self) {
+        let cur_fp = match self.mode {
+            DocumentMode::Source => fingerprint_str_with_ending(&self.edit.text, self.line_ending),
+            DocumentMode::Preview => self
+                .blocks
+                .content_fingerprint_with_ending(self.line_ending),
+        };
+        let dirty = cur_fp != self.saved_fingerprint;
+        self.cached_dirty = dirty;
+        if !dirty {
+            self.saved_rev = Some(self.edit_rev);
+        } else if self.saved_rev == Some(self.edit_rev) {
+            self.saved_rev = None;
+        }
+        self.dirty_reconcile_pending = false;
+        self.dirty_reconcile_at = None;
+    }
+
+    pub(crate) fn refresh_dirty_after_edit(&mut self) {
+        if self.saved_rev == Some(self.edit_rev) {
+            self.cached_dirty = false;
+            self.dirty_reconcile_pending = false;
+            self.dirty_reconcile_at = None;
+            return;
+        }
+        if self.is_small_document_for_inline_fingerprint() {
+            self.reconcile_dirty_flag();
+        } else {
+            self.cached_dirty = true;
+            self.dirty_reconcile_pending = true;
+            self.dirty_reconcile_at = None;
+        }
+    }
+
+    pub(crate) fn update_dirty_flag(&mut self) {
+        self.reconcile_dirty_flag();
+    }
+
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.cached_dirty
+    }
+
+    #[cfg(test)]
+    pub(crate) fn markdown_text(&self) -> String {
+        match self.mode {
+            DocumentMode::Source => self.edit.text.clone(),
+            DocumentMode::Preview => self.blocks.to_markdown(),
+        }
+    }
+
+    pub(crate) fn clear_history(&mut self) {
+        self.history.clear();
+        self.pending_edit_snapshot = None;
+        self.pending_source_snapshot = None;
+    }
+
+    pub(crate) fn current_focus_anchor(&self) -> Option<history::FocusAnchor> {
+        if self.mode == DocumentMode::Source {
+            return Some(history::FocusAnchor::Source {
+                caret: self.edit.focus.min(self.edit.text.len()),
+            });
+        }
+        let fid = self.focused_block?;
+        self.blocks
+            .with_block_by_id(fid, self.focused_block, |block| match block {
+                EditorBlock::Rich { edit, .. } => Some(history::FocusAnchor::Rich {
+                    block_id: fid,
+                    caret: edit.focus.min(edit.text.len()),
+                }),
+                EditorBlock::Code { edit, .. } => Some(history::FocusAnchor::Code {
+                    block_id: fid,
+                    caret: edit.focus.min(edit.text.len()),
+                }),
+                EditorBlock::Table { table, .. } => {
+                    let (r, c) = table.active_cell;
+                    let caret = table.cell(r, c).map_or(0, |e| e.focus.min(e.text.len()));
+                    Some(history::FocusAnchor::Table {
+                        block_id: fid,
+                        cell: (r, c),
+                        caret,
+                    })
+                }
+                EditorBlock::Rule { .. } | EditorBlock::Html { .. } => None,
+            })
+            .flatten()
+    }
+
+    pub(crate) fn ensure_edit_snapshot(
+        &mut self,
+        block_id: u64,
+        table_cell: Option<(usize, usize)>,
+    ) {
+        let Some(idx) = self.blocks.position_by_id(block_id) else {
+            return;
+        };
+        if let Some((snap_id, _, anchor)) = &mut self.pending_edit_snapshot
+            && *snap_id == block_id
+            && anchor.table_cell() == table_cell
+        {
+            if let Some(current_anchor) = self
+                .blocks
+                .with_block(idx, self.focused_block, |b| match (b, table_cell) {
+                    (EditorBlock::Rich { edit, .. }, None) => Some(history::FocusAnchor::Rich {
+                        block_id,
+                        caret: edit.focus.min(edit.text.len()),
+                    }),
+                    (EditorBlock::Code { edit, .. }, None) => Some(history::FocusAnchor::Code {
+                        block_id,
+                        caret: edit.focus.min(edit.text.len()),
+                    }),
+                    (EditorBlock::Table { table, .. }, Some((r, c))) => {
+                        let caret = table.cell(r, c).map_or(0, |e| e.focus.min(e.text.len()));
+                        Some(history::FocusAnchor::Table {
+                            block_id,
+                            cell: (r, c),
+                            caret,
+                        })
+                    }
+                    _ => None,
+                })
+                .flatten()
+            {
+                *anchor = current_anchor;
+            }
+            return;
+        }
+        let Some(block) = self.blocks.snapshot_block(idx) else {
+            return;
+        };
+        let anchor = match (&block, table_cell) {
+            (EditorBlock::Rich { edit, .. }, None) => history::FocusAnchor::Rich {
+                block_id,
+                caret: edit.focus.min(edit.text.len()),
+            },
+            (EditorBlock::Code { edit, .. }, None) => history::FocusAnchor::Code {
+                block_id,
+                caret: edit.focus.min(edit.text.len()),
+            },
+            (EditorBlock::Table { table, .. }, Some((r, c))) => {
+                let caret = table.cell(r, c).map_or(0, |e| e.focus.min(e.text.len()));
+                history::FocusAnchor::Table {
+                    block_id,
+                    cell: (r, c),
+                    caret,
+                }
+            }
+            _ => return,
+        };
+        self.pending_edit_snapshot = Some((block_id, block, anchor));
+    }
+
+    pub(crate) fn commit_edit_snapshot(
+        &mut self,
+        block_id: u64,
+        table_cell: Option<(usize, usize)>,
+        coalesce: bool,
+    ) {
+        let before_rev = self.edit_rev.saturating_sub(1);
+        let Some(idx) = self.blocks.position_by_id(block_id) else {
+            self.pending_edit_snapshot = None;
+            return;
+        };
+        let Some(after_block) = self.blocks.snapshot_block(idx) else {
+            self.pending_edit_snapshot = None;
+            return;
+        };
+        let after_focus = match (&after_block, table_cell) {
+            (EditorBlock::Rich { edit, .. }, None) => Some(history::FocusAnchor::Rich {
+                block_id,
+                caret: edit.focus.min(edit.text.len()),
+            }),
+            (EditorBlock::Code { edit, .. }, None) => Some(history::FocusAnchor::Code {
+                block_id,
+                caret: edit.focus.min(edit.text.len()),
+            }),
+            (EditorBlock::Table { table, .. }, Some((r, c))) => {
+                let caret = table.cell(r, c).map_or(0, |e| e.focus.min(e.text.len()));
+                Some(history::FocusAnchor::Table {
+                    block_id,
+                    cell: (r, c),
+                    caret,
+                })
+            }
+            _ => self.current_focus_anchor(),
+        };
+        if let Some((snap_id, before_block, before_focus)) = self.pending_edit_snapshot.take()
+            && snap_id == block_id
+            && before_focus.table_cell() == table_cell
+        {
+            self.history.push(history::HistoryEntry {
+                before_rev,
+                after_rev: self.edit_rev,
+                op: history::HistoryOp::SpliceBlocks {
+                    index: idx,
+                    before: vec![before_block],
+                    after: vec![after_block.clone()],
+                },
+                before_focus: Some(before_focus),
+                after_focus,
+                coalesce_key: coalesce.then_some(block_id),
+                timestamp_ms: now_ms(),
+            });
+        }
+        if let Some(af) = after_focus {
+            self.pending_edit_snapshot = Some((block_id, after_block, af));
+        }
+    }
+
+    pub(crate) fn snapshot_block_for_history(
+        &self,
+        block_id: u64,
+    ) -> Option<(usize, EditorBlock, Option<history::FocusAnchor>, u64)> {
+        let idx = self.blocks.position_by_id(block_id)?;
+        let before = self.blocks.snapshot_block(idx)?;
+        Some((idx, before, self.current_focus_anchor(), self.edit_rev))
+    }
+
+    pub(crate) fn record_block_history(
+        &mut self,
+        snap: Option<(usize, EditorBlock, Option<history::FocusAnchor>, u64)>,
+        coalesce: bool,
+    ) {
+        let Some((idx, before, before_focus, before_rev)) = snap else {
+            return;
+        };
+        if self.edit_rev == before_rev {
+            return;
+        }
+        let Some(after) = self.blocks.snapshot_block(idx) else {
+            self.pending_edit_snapshot = None;
+            return;
+        };
+        let block_id = after.id();
+        self.pending_edit_snapshot = None;
+        self.history.push(history::HistoryEntry {
+            before_rev,
+            after_rev: self.edit_rev,
+            op: history::HistoryOp::SpliceBlocks {
+                index: idx,
+                before: vec![before],
+                after: vec![after],
+            },
+            before_focus,
+            after_focus: self.current_focus_anchor(),
+            coalesce_key: coalesce.then_some(block_id),
+            timestamp_ms: now_ms(),
+        });
+    }
+
+    pub(crate) fn begin_splice_history(
+        &self,
+        start: usize,
+        end_exclusive: usize,
+    ) -> (usize, Vec<EditorBlock>, Option<history::FocusAnchor>, u64) {
+        let before = self.blocks.snapshot_range(start..end_exclusive);
+        (start, before, self.current_focus_anchor(), self.edit_rev)
+    }
+
+    pub(crate) fn finish_splice_history(
+        &mut self,
+        token: (usize, Vec<EditorBlock>, Option<history::FocusAnchor>, u64),
+        after_end: usize,
+    ) {
+        let (index, before, before_focus, before_rev) = token;
+        if self.edit_rev == before_rev {
+            return;
+        }
+        let after = self.blocks.snapshot_range(index..after_end);
+        self.pending_edit_snapshot = None;
+        self.history.push(history::HistoryEntry {
+            before_rev,
+            after_rev: self.edit_rev,
+            op: history::HistoryOp::SpliceBlocks {
+                index,
+                before,
+                after,
+            },
+            before_focus,
+            after_focus: self.current_focus_anchor(),
+            coalesce_key: None,
+            timestamp_ms: now_ms(),
+        });
+    }
+
+    pub(crate) fn ensure_source_snapshot(&mut self) {
+        let caret = self.edit.focus.min(self.edit.text.len());
+        match &mut self.pending_source_snapshot {
+            Some((prev_text, prev_caret)) if *prev_text == self.edit.text => {
+                *prev_caret = caret;
+            }
+            slot => {
+                *slot = Some((self.edit.text.clone(), caret));
+            }
+        }
+    }
+
+    pub(crate) fn commit_source_snapshot(&mut self) {
+        let before_rev = self.edit_rev;
+        self.mark_source_modified();
+        let after = self.edit.text.clone();
+        let after_caret = self.edit.focus.min(after.len());
+        if let Some((before, before_caret)) = self.pending_source_snapshot.take()
+            && before != after
+        {
+            self.history.push(history::HistoryEntry {
+                before_rev,
+                after_rev: self.edit_rev,
+                op: history::HistoryOp::SourceText {
+                    before,
+                    after: after.clone(),
+                },
+                before_focus: Some(history::FocusAnchor::Source {
+                    caret: before_caret,
+                }),
+                after_focus: Some(history::FocusAnchor::Source { caret: after_caret }),
+                coalesce_key: Some(u64::MAX),
+                timestamp_ms: now_ms(),
+            });
+        }
+        self.pending_source_snapshot = Some((after, after_caret));
+    }
+
+    pub(crate) fn restore_focus_anchor(
+        &mut self,
+        anchor: Option<history::FocusAnchor>,
+        tx: &mut Tx,
+    ) {
+        self.clear_editor_focus();
+        match anchor {
+            Some(history::FocusAnchor::Rich { block_id, caret }) => {
+                if self.blocks.contains_id(block_id) {
+                    self.focus_rich_block(block_id, Some(caret));
+                    self.bump_block_rev(block_id);
+                    tx.focus(format!("rich-block-{block_id}"), false);
+                } else {
+                    tx.blur();
+                }
+            }
+            Some(history::FocusAnchor::Code { block_id, caret }) => {
+                if let Some(EditorBlock::Code { edit, .. }) =
+                    self.blocks.materialize_by_id_mut(block_id)
+                {
+                    let clamped = edit.text.floor_char_boundary(caret.min(edit.text.len()));
+                    edit.set_caret(clamped);
+                    edit.focused = true;
+                    self.focused_block = Some(block_id);
+                    self.active_code_block = Some(block_id);
+                    self.bump_block_rev(block_id);
+                    tx.focus(format!("code-editor-{block_id}/input"), false);
+                } else {
+                    tx.blur();
+                }
+            }
+            Some(history::FocusAnchor::Table {
+                block_id,
+                cell: (r, c),
+                caret,
+            }) => {
+                if let Some(EditorBlock::Table { table, .. }) =
+                    self.blocks.materialize_by_id_mut(block_id)
+                {
+                    table.focus_cell_at(block_id, r, c, caret);
+                    self.focused_block = Some(block_id);
+                    self.bump_block_rev(block_id);
+                    tx.focus(table::cell_key(block_id, r, c), false);
+                } else {
+                    tx.blur();
+                }
+            }
+            Some(history::FocusAnchor::Source { caret }) => {
+                let clamped = self
+                    .edit
+                    .text
+                    .floor_char_boundary(caret.min(self.edit.text.len()));
+                self.edit.set_caret(clamped);
+                self.edit.focused = true;
+                tx.focus("source-editor", false);
+            }
+            None => {
+                tx.blur();
+            }
+        }
+    }
+
+    pub(crate) fn apply_undo(&mut self, tx: &mut Tx) -> bool {
+        let Some(entry) = self.history.pop_undo() else {
+            return false;
+        };
+        match (self.mode, entry.op) {
+            (
+                DocumentMode::Preview,
+                history::HistoryOp::SpliceBlocks {
+                    index,
+                    before,
+                    after,
+                },
+            ) => {
+                self.blocks.splice_blocks(index, after.len(), before);
+            }
+            (DocumentMode::Preview, history::HistoryOp::MoveBlock { from, to }) => {
+                self.blocks.move_block(to, from);
+            }
+            (DocumentMode::Source, history::HistoryOp::SourceText { before, .. }) => {
+                self.edit = TextEdit::new(before);
+            }
+            _ => return false,
+        }
+        self.selection = None;
+        self.selection_drag = None;
+        self.copied_block = None;
+        self.pending_edit_snapshot = None;
+        self.pending_source_snapshot = None;
+        self.edit_rev = entry.before_rev;
+        if self.mode == DocumentMode::Preview {
+            self.clear_layout_caches();
+            self.refresh_block_metadata();
+        }
+        self.restore_focus_anchor(entry.before_focus, tx);
+        self.refresh_dirty_after_edit();
+        true
+    }
+
+    pub(crate) fn apply_redo(&mut self, tx: &mut Tx) -> bool {
+        let Some(entry) = self.history.pop_redo() else {
+            return false;
+        };
+        match (self.mode, entry.op) {
+            (
+                DocumentMode::Preview,
+                history::HistoryOp::SpliceBlocks {
+                    index,
+                    before,
+                    after,
+                },
+            ) => {
+                self.blocks.splice_blocks(index, before.len(), after);
+            }
+            (DocumentMode::Preview, history::HistoryOp::MoveBlock { from, to }) => {
+                self.blocks.move_block(from, to);
+            }
+            (DocumentMode::Source, history::HistoryOp::SourceText { after, .. }) => {
+                self.edit = TextEdit::new(after);
+            }
+            _ => return false,
+        }
+        self.selection = None;
+        self.selection_drag = None;
+        self.copied_block = None;
+        self.pending_edit_snapshot = None;
+        self.pending_source_snapshot = None;
+        self.edit_rev = entry.after_rev;
+        if self.mode == DocumentMode::Preview {
+            self.clear_layout_caches();
+            self.refresh_block_metadata();
+        }
+        self.restore_focus_anchor(entry.after_focus, tx);
+        self.refresh_dirty_after_edit();
+        true
+    }
+
+    pub(crate) fn switch_to_source(&mut self) {
+        if self.mode == DocumentMode::Source {
+            return;
+        }
+        self.selection = None;
+        self.selection_drag = None;
+        self.clear_editor_focus();
+        self.clear_history();
+        let text = self.blocks.to_markdown();
+        self.edit = TextEdit::new(text);
+        self.blocks.clear();
+        self.outline_open = false;
+        self.mode = DocumentMode::Source;
+        self.update_dirty_flag();
+    }
+
+    pub(crate) fn switch_to_preview(&mut self) {
+        if self.mode == DocumentMode::Preview {
+            return;
+        }
+        self.selection = None;
+        self.selection_drag = None;
+        self.clear_editor_focus();
+        self.clear_history();
+        let text = std::mem::take(&mut self.edit.text);
+        self.edit = TextEdit::new("");
+        self.blocks = BlockStore::from_markdown(text, &mut self.next_block_id);
+        self.mode = DocumentMode::Preview;
+        self.refresh_block_metadata();
+        self.update_dirty_flag();
+    }
+
+    pub(crate) fn mark_blocks_modified(&mut self) {
+        self.blocks.mark_touched();
+        self.copied_block = None;
+        self.edit_rev = self.edit_rev.wrapping_add(1);
+        self.refresh_dirty_after_edit();
+    }
+
+    pub(crate) fn mark_source_modified(&mut self) {
+        self.copied_block = None;
+        self.edit_rev = self.edit_rev.wrapping_add(1);
+        self.refresh_dirty_after_edit();
+    }
+
+    pub(crate) fn clear_editor_focus(&mut self) {
+        self.blocks.clear_focus();
+        self.focused_block = None;
+        self.active_code_block = None;
+        self.link_popover = None;
+        self.format_block_picker = false;
+        self.code_lang_picker = None;
+        self.block_menu = None;
+        self.block_drag = None;
+    }
+
+    pub(crate) fn set_code_block_language(&mut self, block_id: u64, lang: &str) -> bool {
+        let snap = self.snapshot_block_for_history(block_id);
+        let trimmed = lang.split_whitespace().next().unwrap_or("").trim();
+        let next_lang = if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("plain")
+            || trimmed.eq_ignore_ascii_case("plaintext")
+            || trimmed.eq_ignore_ascii_case("text")
+            || trimmed.eq_ignore_ascii_case("txt")
+        {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        };
+        let Some(EditorBlock::Code {
+            language, fence, ..
+        }) = self.blocks.materialize_by_id_mut(block_id)
+        else {
+            return false;
+        };
+        let was_mermaid = mermaid::is_mermaid_language(language.as_deref());
+        let now_mermaid = mermaid::is_mermaid_language(next_lang.as_deref());
+        *language = next_lang.clone();
+        blocks::set_fence_language(fence, next_lang.as_deref());
+        self.bump_block_rev(block_id);
+        if was_mermaid != now_mermaid {
+            self.refresh_block_metadata();
+        }
+        self.mark_blocks_modified();
+        self.record_block_history(snap, false);
+        true
+    }
+
+    pub(crate) fn focus_rich_block(&mut self, block_id: u64, caret: Option<usize>) {
+        self.selection = None;
+        self.selection_drag = None;
+        self.blocks.clear_focus_except(Some(block_id));
+        if let Some(EditorBlock::Rich { edit, .. }) = self.blocks.materialize_by_id_mut(block_id) {
+            edit.focused = true;
+            if let Some(pos) = caret {
+                let clamped = edit.text.floor_char_boundary(pos.min(edit.text.len()));
+                edit.set_caret(clamped);
+            }
+        }
+        self.focused_block = Some(block_id);
+        self.active_code_block = None;
+        self.link_popover = None;
+        self.format_block_picker = false;
+        self.code_lang_picker = None;
+        self.block_menu = None;
+    }
+
+    pub(crate) fn cleanup_removed_block(&mut self, removed_id: u64) {
+        if self.focused_block == Some(removed_id) {
+            self.focused_block = None;
+        }
+        if self.active_code_block == Some(removed_id) {
+            self.active_code_block = None;
+        }
+        self.expanded_code.retain(|id| *id != removed_id);
+        if self.copied_block == Some(removed_id) {
+            self.copied_block = None;
+        }
+    }
+
+    pub(crate) fn rich_field_window_rect(&self, block_id: u64) -> Option<[f32; 4]> {
+        self.rich_field_doc_rects
+            .get(&block_id)
+            .map(|r| [r[0], r[1] + self.canvas_y, r[2], r[3]])
+    }
+
+    pub(crate) fn table_cell_window_rect(
+        &self,
+        block_id: u64,
+        r: usize,
+        c: usize,
+    ) -> Option<[f32; 4]> {
+        self.table_cell_doc_rects
+            .get(&(block_id, r, c))
+            .map(|rect| [rect[0], rect[1] + self.canvas_y, rect[2], rect[3]])
+    }
+
+    pub(crate) fn hit_test_table_cell(
+        &self,
+        block_id: u64,
+        wx: f32,
+        wy: f32,
+    ) -> Option<(usize, usize, [f32; 4])> {
+        let mut candidates: Vec<(usize, usize, [f32; 4])> = self
+            .table_cell_doc_rects
+            .iter()
+            .filter(|((id, _, _), _)| *id == block_id)
+            .map(|((_, r, c), rect)| (*r, *c, [rect[0], rect[1] + self.canvas_y, rect[2], rect[3]]))
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        candidates.sort_unstable_by_key(|(r, c, _)| (*r, *c));
+        for &(r, c, rect) in &candidates {
+            if wx >= rect[0] && wx <= rect[0] + rect[2] && wy >= rect[1] && wy <= rect[1] + rect[3]
+            {
+                return Some((r, c, rect));
+            }
+        }
+        let mut best: Option<(f32, usize, usize, [f32; 4])> = None;
+        for (r, c, rect) in candidates {
+            let dx = (rect[0] - wx).max(wx - (rect[0] + rect[2])).max(0.0);
+            let dy = (rect[1] - wy).max(wy - (rect[1] + rect[3])).max(0.0);
+            let dist = dy * 1000.0 + dx;
+            if best.is_none_or(|(bd, ..)| dist < bd) {
+                best = Some((dist, r, c, rect));
+            }
+        }
+        best.map(|(_, r, c, rect)| (r, c, rect))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn hit_test_table_cell_offset(
+        &self,
+        block_id: u64,
+        r: usize,
+        c: usize,
+        rect: [f32; 4],
+        wx: f32,
+        wy: f32,
+        sans: &str,
+        mono: &str,
+        rich_style: RichStyle,
+        k: &Kit,
+    ) -> usize {
+        self.blocks
+            .with_block_by_id(block_id, self.focused_block, |b| match b {
+                EditorBlock::Table { table, .. } => table.cell(r, c).map(|cell| {
+                    let style = table::cell_text_style(r == 0, k);
+                    let col_align = table
+                        .alignments
+                        .get(c)
+                        .copied()
+                        .unwrap_or(table::TableAlign::None)
+                        .to_rune_align();
+                    hit_test_rich_edit(
+                        cell,
+                        style,
+                        rich_style,
+                        col_align,
+                        true,
+                        sans,
+                        mono,
+                        (rect[2] - 2.0 * table::CELL_PAD_X).max(1.0),
+                        (rect[3] - 2.0 * table::CELL_PAD_Y).max(1.0),
+                        (wx - rect[0] - table::CELL_PAD_X).max(0.0),
+                        (wy - rect[1] - table::CELL_PAD_Y).max(0.0),
+                    )
+                }),
+                _ => None,
+            })
+            .flatten()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn shift_anchor(&self) -> Option<selection::DocPoint> {
+        self.selection
+            .as_ref()
+            .map(|sel| match sel {
+                selection::PreviewSelection::Blocks(b) => b.anchor,
+                selection::PreviewSelection::TableCells(t) => selection::DocPoint {
+                    block_id: t.block_id,
+                    offset: 1,
+                },
+            })
+            .or_else(|| {
+                self.focused_block.map(|fid| {
+                    let offset = self
+                        .blocks
+                        .with_block_by_id(fid, self.focused_block, |b| {
+                            b.rich_edit().map_or(1, |e| e.anchor)
+                        })
+                        .unwrap_or(1);
+                    selection::DocPoint {
+                        block_id: fid,
+                        offset,
+                    }
+                })
+            })
+    }
+
+    pub(crate) fn atomic_drag_start(&mut self, block_id: u64, d: &Drag, tx: &mut Tx) {
+        if d.phase != Phase::Down || d.touch() {
+            return;
+        }
+        if tx.mods().shift
+            && let Some(anchor) = self.shift_anchor()
+            && anchor.block_id != block_id
+        {
+            self.selection = Some(selection::PreviewSelection::Blocks(
+                selection::MultiBlockSelection {
+                    anchor,
+                    focus: selection::DocPoint {
+                        block_id,
+                        offset: 1,
+                    },
+                },
+            ));
+            self.selection_drag = None;
+            self.clear_editor_focus();
+            tx.blur();
+            return;
+        }
+        let start_window = self
+            .block_window_rect(block_id)
+            .map_or([d.start_x, d.start_y], |r| {
+                [r[0] + d.start_x, r[1] + d.start_y]
+            });
+        self.selection_drag = Some(selection::SelectionDrag::AtomicBlock {
+            block_id,
+            start_window,
+            active_multi: false,
+        });
+    }
+
+    pub(crate) fn block_window_rect(&self, block_id: u64) -> Option<[f32; 4]> {
+        let is_rich = self
+            .blocks
+            .position_by_id(block_id)
+            .is_some_and(|i| self.blocks.is_rich_at(i));
+        if is_rich && let Some(rect) = self.rich_field_window_rect(block_id) {
+            return Some(rect);
+        }
+        let r = self.block_rects.get(&block_id)?;
+        let y = self
+            .block_doc_y
+            .get(&block_id)
+            .map_or(r[1], |doc_y| *doc_y + self.canvas_y);
+        Some([r[0], y, r[2], r[3]])
+    }
+
+    pub(crate) fn hit_test_doc_point(
+        &self,
+        wx: f32,
+        wy: f32,
+        sans: &str,
+        mono: &str,
+        rich_style: RichStyle,
+        k: &Kit,
+    ) -> Option<selection::DocPoint> {
+        let mut mounted: Vec<(usize, u64, [f32; 4])> = Vec::new();
+        for &block_id in self.block_rects.keys() {
+            if let Some(idx) = self.blocks.position_by_id(block_id)
+                && let Some(rect) = self.block_window_rect(block_id)
+            {
+                mounted.push((idx, block_id, rect));
+            }
+        }
+        if mounted.is_empty() {
+            for &block_id in self.rich_field_doc_rects.keys() {
+                if let Some(idx) = self.blocks.position_by_id(block_id)
+                    && let Some(rect) = self.rich_field_window_rect(block_id)
+                {
+                    mounted.push((idx, block_id, rect));
+                }
+            }
+        }
+        if mounted.is_empty() {
+            return None;
+        }
+        mounted.sort_unstable_by_key(|(idx, _, _)| *idx);
+
+        let first = mounted[0];
+        let last = *mounted.last()?;
+        let (target_idx, target_id, target_rect, edge_hint) = if wy <= first.2[1] {
+            (first.0, first.1, first.2, Some(false))
+        } else if wy >= last.2[1] + last.2[3] {
+            (last.0, last.1, last.2, Some(true))
+        } else {
+            let mut chosen = None;
+            for i in 0..mounted.len() {
+                let cur = mounted[i];
+                let r = cur.2;
+                if wy >= r[1] && wy <= r[1] + r[3] {
+                    chosen = Some((cur.0, cur.1, r, None));
+                    break;
+                }
+                if i + 1 < mounted.len() {
+                    let next = mounted[i + 1];
+                    let prev_bottom = r[1] + r[3];
+                    let next_top = next.2[1];
+                    if wy > prev_bottom && wy < next_top {
+                        if wy < (prev_bottom + next_top) * 0.5 {
+                            chosen = Some((cur.0, cur.1, r, Some(true)));
+                        } else {
+                            chosen = Some((next.0, next.1, next.2, Some(false)));
+                        }
+                        break;
+                    }
+                }
+            }
+            chosen.unwrap_or((last.0, last.1, last.2, Some(true)))
+        };
+
+        self.blocks
+            .with_block(target_idx, self.focused_block, |block| match block {
+                EditorBlock::Rich { kind, edit, .. } => {
+                    let r = self
+                        .rich_field_window_rect(target_id)
+                        .unwrap_or(target_rect);
+                    let offset = match edge_hint {
+                        Some(false) => 0,
+                        Some(true) => edit.text.len(),
+                        None if wy <= r[1] => 0,
+                        None if wy >= r[1] + r[3] => edit.text.len(),
+                        None => hit_test_rich_edit(
+                            edit,
+                            rich_text_style(*kind, k),
+                            rich_style,
+                            Align::Start,
+                            false,
+                            sans,
+                            mono,
+                            r[2],
+                            r[3],
+                            wx - r[0],
+                            wy - r[1],
+                        ),
+                    };
+                    selection::DocPoint {
+                        block_id: target_id,
+                        offset,
+                    }
+                }
+                _ => {
+                    let offset = match edge_hint {
+                        Some(false) => 0,
+                        Some(true) => usize::MAX,
+                        None => 1,
+                    };
+                    selection::DocPoint {
+                        block_id: target_id,
+                        offset,
+                    }
+                }
+            })
+    }
+
+    pub(crate) fn select_all_blocks(&mut self, tx: &mut Tx) -> bool {
+        let len = self.blocks.len();
+        if len == 0 {
+            return false;
+        }
+        let Some(first_id) = self.blocks.id_at(0) else {
+            return false;
+        };
+        let last_idx = len - 1;
+        let Some(last_id) = self.blocks.id_at(last_idx) else {
+            return false;
+        };
+        let last_len = self
+            .blocks
+            .with_block(last_idx, self.focused_block, |b| {
+                b.rich_edit().map_or(usize::MAX, |e| e.text.len())
+            })
+            .unwrap_or(usize::MAX);
+        if len == 1 && self.blocks.is_rich_at(0) {
+            self.focus_rich_block(first_id, None);
+            if let Some(EditorBlock::Rich { edit, .. }) =
+                self.blocks.materialize_by_id_mut(first_id)
+            {
+                edit.set_selection(0, last_len);
+                edit.focused = true;
+            }
+            self.bump_block_rev(first_id);
+            tx.focus(format!("rich-block-{first_id}"), false);
+            return true;
+        }
+        self.clear_editor_focus();
+        self.selection_drag = None;
+        self.selection = Some(selection::PreviewSelection::Blocks(
+            selection::MultiBlockSelection {
+                anchor: selection::DocPoint {
+                    block_id: first_id,
+                    offset: 0,
+                },
+                focus: selection::DocPoint {
+                    block_id: last_id,
+                    offset: last_len,
+                },
+            },
+        ));
+        tx.blur();
+        true
+    }
+
+    pub(crate) fn clear_layout_caches(&mut self) {
+        self.block_rects.clear();
+        self.rich_field_doc_rects.clear();
+        self.table_cell_doc_rects.clear();
+        self.block_doc_y.clear();
+    }
+
+    pub(crate) fn selection_block_span(
+        &self,
+        sel: selection::PreviewSelection,
+    ) -> Option<(usize, usize)> {
+        match sel {
+            selection::PreviewSelection::Blocks(b) => {
+                let ((start_idx, _), (end_idx, _)) = b.ordered(&self.blocks)?;
+                Some((start_idx, end_idx + 1))
+            }
+            selection::PreviewSelection::TableCells(cell_sel) => {
+                let idx = self.blocks.position_by_id(cell_sel.block_id)?;
+                Some((idx, idx + 1))
+            }
+        }
+    }
+
+    pub(crate) fn delete_selection(&mut self, tx: &mut Tx) -> Option<(u64, usize)> {
+        let sel = self.selection?;
+        let (span_start, span_end) = self.selection_block_span(sel)?;
+        let old_len = self.blocks.len();
+        let tok = self.begin_splice_history(span_start, span_end);
+        let target = self.delete_selection_inner(tx);
+        let removed_span = span_end - span_start;
+        let after_count = self.blocks.len() + removed_span - old_len;
+        self.finish_splice_history(tok, span_start + after_count);
+        target
+    }
+
+    pub(crate) fn delete_selection_inner(&mut self, tx: &mut Tx) -> Option<(u64, usize)> {
+        let sel = self.selection.take()?;
+        self.selection_drag = None;
+        let block_sel = match sel {
+            selection::PreviewSelection::Blocks(b) => b,
+            selection::PreviewSelection::TableCells(cell_sel) => {
+                let idx = self.blocks.position_by_id(cell_sel.block_id)?;
+                let whole_table = self
+                    .blocks
+                    .with_block(idx, self.focused_block, |b| match b {
+                        EditorBlock::Table { table, .. } => cell_sel.is_whole_table(table),
+                        _ => false,
+                    })
+                    .unwrap_or(false);
+                if whole_table {
+                    selection::MultiBlockSelection {
+                        anchor: selection::DocPoint {
+                            block_id: cell_sel.block_id,
+                            offset: 1,
+                        },
+                        focus: selection::DocPoint {
+                            block_id: cell_sel.block_id,
+                            offset: 1,
+                        },
+                    }
+                } else {
+                    let ((min_r, min_c), (max_r, max_c)) = cell_sel.bounds();
+                    self.clear_editor_focus();
+                    let focused = if let Some(EditorBlock::Table { table, .. }) =
+                        self.blocks.materialize_by_id_mut(cell_sel.block_id)
+                    {
+                        for r in min_r..=max_r {
+                            for c in min_c..=max_c {
+                                if let Some(cell) = table.cell_mut(r, c) {
+                                    *cell = table::new_cell_edit("", false);
+                                }
+                            }
+                        }
+                        table.focus_cell_at(cell_sel.block_id, min_r, min_c, 0);
+                        true
+                    } else {
+                        false
+                    };
+                    if focused {
+                        self.focused_block = Some(cell_sel.block_id);
+                        self.bump_block_rev(cell_sel.block_id);
+                        self.refresh_block_metadata();
+                        self.mark_blocks_modified();
+                        tx.focus(table::cell_key(cell_sel.block_id, min_r, min_c), false);
+                    }
+                    return None;
+                }
+            }
+        };
+        let ((start_idx, start_pt), (end_idx, end_pt)) = block_sel.ordered(&self.blocks)?;
+        let mut focus_target: Option<(u64, usize)> = None;
+
+        if start_idx == end_idx {
+            if let Some(EditorBlock::Rich { edit, .. }) = self.blocks.materialize_mut(start_idx) {
+                let len = edit.text.len();
+                let sa = edit.text.floor_char_boundary(start_pt.offset.min(len));
+                let sb = edit.text.floor_char_boundary(end_pt.offset.min(len));
+                if sa < sb {
+                    let mut merged = selection::slice_rich_edit(edit, 0, sa);
+                    let suffix = selection::slice_rich_edit(edit, sb, len);
+                    let join_pos = merge_rich_edits(&mut merged, &suffix);
+                    *edit = merged;
+                    self.focus_rich_block(start_pt.block_id, Some(join_pos));
+                    self.bump_block_rev(start_pt.block_id);
+                    self.mark_blocks_modified();
+                    tx.focus(format!("rich-block-{}", start_pt.block_id), false);
+                    return Some((start_pt.block_id, join_pos));
+                }
+                self.focus_rich_block(start_pt.block_id, Some(sa));
+                tx.focus(format!("rich-block-{}", start_pt.block_id), false);
+                return Some((start_pt.block_id, sa));
+            }
+            if let Some(removed_id) = self.blocks.remove_block(start_idx) {
+                self.cleanup_removed_block(removed_id);
+            }
+            if self.blocks.is_empty() {
+                let id = self.alloc_block_id();
+                self.blocks.insert_block(
+                    0,
+                    EditorBlock::Rich {
+                        id,
+                        kind: RichBlockKind::Paragraph,
+                        edit: new_rich_edit("", Vec::new()),
+                    },
+                );
+                self.focus_rich_block(id, Some(0));
+                tx.focus(format!("rich-block-{id}"), false);
+                focus_target = Some((id, 0));
+            } else {
+                self.clear_editor_focus();
+                tx.blur();
+            }
+            self.clear_layout_caches();
+            self.refresh_block_metadata();
+            self.mark_blocks_modified();
+            return focus_target;
+        }
+
+        let start_prefix = self
+            .blocks
+            .with_block(start_idx, self.focused_block, |b| {
+                b.rich_edit().map(|edit| {
+                    let sa = edit
+                        .text
+                        .floor_char_boundary(start_pt.offset.min(edit.text.len()));
+                    (start_pt.block_id, selection::slice_rich_edit(edit, 0, sa))
+                })
+            })
+            .flatten();
+        let end_suffix = self
+            .blocks
+            .with_block(end_idx, self.focused_block, |b| {
+                b.rich_edit().map(|edit| {
+                    let sb = edit
+                        .text
+                        .floor_char_boundary(end_pt.offset.min(edit.text.len()));
+                    (
+                        end_pt.block_id,
+                        selection::slice_rich_edit(edit, sb, edit.text.len()),
+                    )
+                })
+            })
+            .flatten();
+        let remove_end = (start_prefix.is_some() && end_suffix.is_some())
+            || (!self.blocks.is_rich_at(end_idx)
+                && block_sel.covers_non_rich(&self.blocks, end_idx));
+        let lo = if start_prefix.is_some() {
+            start_idx + 1
+        } else {
+            start_idx
+        };
+        let hi = if remove_end { end_idx } else { end_idx - 1 };
+        if lo <= hi {
+            for i in (lo..=hi).rev() {
+                if let Some(removed_id) = self.blocks.remove_block(i) {
+                    self.cleanup_removed_block(removed_id);
+                }
+            }
+        }
+
+        if let Some((start_id, mut merged)) = start_prefix {
+            let join_pos = if let Some((_, suffix)) = end_suffix {
+                merge_rich_edits(&mut merged, &suffix)
+            } else {
+                merged.text.len()
+            };
+            if let Some(EditorBlock::Rich { edit, .. }) = self.blocks.materialize_mut(start_idx) {
+                *edit = merged;
+            }
+            self.focus_rich_block(start_id, Some(join_pos));
+            self.bump_block_rev(start_id);
+            tx.focus(format!("rich-block-{start_id}"), false);
+            focus_target = Some((start_id, join_pos));
+        } else if let Some((end_id, suffix)) = end_suffix {
+            if let Some(EditorBlock::Rich { edit, .. }) = self.blocks.materialize_by_id_mut(end_id)
+            {
+                *edit = suffix;
+            }
+            self.focus_rich_block(end_id, Some(0));
+            self.bump_block_rev(end_id);
+            tx.focus(format!("rich-block-{end_id}"), false);
+            focus_target = Some((end_id, 0));
+        } else if self.blocks.is_empty() {
+            let id = self.alloc_block_id();
+            self.blocks.insert_block(
+                0,
+                EditorBlock::Rich {
+                    id,
+                    kind: RichBlockKind::Paragraph,
+                    edit: new_rich_edit("", Vec::new()),
+                },
+            );
+            self.focus_rich_block(id, Some(0));
+            tx.focus(format!("rich-block-{id}"), false);
+            focus_target = Some((id, 0));
+        } else {
+            self.clear_editor_focus();
+            tx.blur();
+        }
+
+        self.clear_layout_caches();
+        self.refresh_block_metadata();
+        self.mark_blocks_modified();
+        focus_target
+    }
+
+    pub(crate) fn replace_selection_with_text(&mut self, inserted: &str, tx: &mut Tx) -> bool {
+        let Some(sel) = self.selection else {
+            return false;
+        };
+        let Some((span_start, span_end)) = self.selection_block_span(sel) else {
+            return false;
+        };
+        let old_len = self.blocks.len();
+        let tok = self.begin_splice_history(span_start, span_end);
+        let normalized = inserted.replace("\r\n", "\n").replace('\r', "\n");
+        if let selection::PreviewSelection::TableCells(cell_sel) = sel {
+            let whole = self
+                .blocks
+                .position_by_id(cell_sel.block_id)
+                .and_then(|idx| {
+                    self.blocks
+                        .with_block(idx, self.focused_block, |b| match b {
+                            EditorBlock::Table { table, .. } => cell_sel.is_whole_table(table),
+                            _ => false,
+                        })
+                })
+                .unwrap_or(false);
+            if !whole {
+                let ((min_r, min_c), _) = cell_sel.bounds();
+                self.delete_selection_inner(tx);
+                if !normalized.is_empty() {
+                    if let Some(EditorBlock::Table { table, .. }) =
+                        self.blocks.materialize_by_id_mut(cell_sel.block_id)
+                        && let Some(cell) = table.cell_mut(min_r, min_c)
+                    {
+                        cell.set_caret(0);
+                        cell.insert(&normalized.replace('\n', " "));
+                        cell.focused = true;
+                    }
+                    self.bump_block_rev(cell_sel.block_id);
+                    self.refresh_block_metadata();
+                    self.mark_blocks_modified();
+                    tx.focus(table::cell_key(cell_sel.block_id, min_r, min_c), false);
+                }
+                let removed_span = span_end - span_start;
+                let after_count = self.blocks.len() + removed_span - old_len;
+                self.finish_splice_history(tok, span_start + after_count);
+                return true;
+            }
+        }
+        let target = self.delete_selection_inner(tx);
+        if normalized.is_empty() {
+            let removed_span = span_end - span_start;
+            let after_count = self.blocks.len() + removed_span - old_len;
+            self.finish_splice_history(tok, span_start + after_count);
+            return true;
+        }
+        let Some((target_id, at)) = target else {
+            let removed_span = span_end - span_start;
+            let after_count = self.blocks.len() + removed_span - old_len;
+            self.finish_splice_history(tok, span_start + after_count);
+            return true;
+        };
+        if !normalized.contains('\n') {
+            if let Some(EditorBlock::Rich { edit, .. }) =
+                self.blocks.materialize_by_id_mut(target_id)
+            {
+                let caret = edit.text.floor_char_boundary(at.min(edit.text.len()));
+                edit.set_caret(caret);
+                edit.insert(&normalized);
+                edit.focused = true;
+            }
+            self.bump_block_rev(target_id);
+            self.refresh_single_block_metadata(target_id);
+            self.mark_blocks_modified();
+            tx.focus(format!("rich-block-{target_id}"), false);
+            let removed_span = span_end - span_start;
+            let after_count = self.blocks.len() + removed_span - old_len;
+            self.finish_splice_history(tok, span_start + after_count);
+            return true;
+        }
+        let Some(idx) = self.blocks.position_by_id(target_id) else {
+            let removed_span = span_end - span_start;
+            let after_count = self.blocks.len() + removed_span - old_len;
+            self.finish_splice_history(tok, span_start + after_count);
+            return true;
+        };
+        let Some((left, right)) = self
+            .blocks
+            .with_block(idx, self.focused_block, |b| {
+                b.rich_edit().map(|e| split_rich_edit(e, at))
+            })
+            .flatten()
+        else {
+            let removed_span = span_end - span_start;
+            let after_count = self.blocks.len() + removed_span - old_len;
+            self.finish_splice_history(tok, span_start + after_count);
+            return true;
+        };
+        let mut lines = normalized.split('\n').collect::<Vec<_>>();
+        let first_line = lines.remove(0);
+        let last_line = lines.pop().unwrap_or("");
+        if let Some(EditorBlock::Rich { edit, .. }) = self.blocks.materialize_mut(idx) {
+            let mut first = left;
+            let first_len = first.text.len();
+            first.set_caret(first_len);
+            first.insert(first_line);
+            *edit = first;
+        }
+        self.bump_block_rev(target_id);
+        let mut insert_at = idx + 1;
+        for mid_line in lines {
+            let new_id = self.alloc_block_id();
+            self.blocks.insert_block(
+                insert_at,
+                EditorBlock::Rich {
+                    id: new_id,
+                    kind: RichBlockKind::Paragraph,
+                    edit: new_rich_edit(mid_line, Vec::new()),
+                },
+            );
+            insert_at += 1;
+        }
+        let end_id = self.alloc_block_id();
+        let mut end_edit = new_rich_edit(last_line, Vec::new());
+        merge_rich_edits(&mut end_edit, &right);
+        let end_pos = last_line.len();
+        end_edit.set_caret(end_pos);
+        self.blocks.insert_block(
+            insert_at,
+            EditorBlock::Rich {
+                id: end_id,
+                kind: RichBlockKind::Paragraph,
+                edit: end_edit,
+            },
+        );
+        self.focus_rich_block(end_id, Some(end_pos));
+        self.clear_layout_caches();
+        self.refresh_block_metadata();
+        self.mark_blocks_modified();
+        tx.focus(format!("rich-block-{end_id}"), false);
+        let removed_span = span_end - span_start;
+        let after_count = self.blocks.len() + removed_span - old_len;
+        self.finish_splice_history(tok, span_start + after_count);
+        true
+    }
+
+    pub(crate) fn extend_selection_vertical(&mut self, down: bool) -> bool {
+        match self.selection {
+            Some(selection::PreviewSelection::TableCells(mut cell_sel)) => {
+                let Some(idx) = self.blocks.position_by_id(cell_sel.block_id) else {
+                    return false;
+                };
+                let total_rows = self
+                    .blocks
+                    .with_block(idx, self.focused_block, |b| match b {
+                        EditorBlock::Table { table, .. } => table.total_rows(),
+                        _ => 0,
+                    })
+                    .unwrap_or(0);
+                if down {
+                    if cell_sel.focus.0 + 1 < total_rows {
+                        cell_sel.focus.0 += 1;
+                        self.selection = Some(selection::PreviewSelection::TableCells(cell_sel));
+                        return true;
+                    }
+                    if idx + 1 < self.blocks.len()
+                        && let Some(next_id) = self.blocks.id_at(idx + 1)
+                    {
+                        let next_off = self
+                            .blocks
+                            .with_block(idx + 1, self.focused_block, |b| {
+                                b.rich_edit().map_or(1, |e| e.text.len())
+                            })
+                            .unwrap_or(1);
+                        self.selection = Some(selection::PreviewSelection::Blocks(
+                            selection::MultiBlockSelection {
+                                anchor: selection::DocPoint {
+                                    block_id: cell_sel.block_id,
+                                    offset: 1,
+                                },
+                                focus: selection::DocPoint {
+                                    block_id: next_id,
+                                    offset: next_off,
+                                },
+                            },
+                        ));
+                    }
+                    return true;
+                }
+                if cell_sel.focus.0 > 0 {
+                    cell_sel.focus.0 -= 1;
+                    self.selection = Some(selection::PreviewSelection::TableCells(cell_sel));
+                    return true;
+                }
+                if idx > 0
+                    && let Some(prev_id) = self.blocks.id_at(idx - 1)
+                {
+                    self.selection = Some(selection::PreviewSelection::Blocks(
+                        selection::MultiBlockSelection {
+                            anchor: selection::DocPoint {
+                                block_id: cell_sel.block_id,
+                                offset: 1,
+                            },
+                            focus: selection::DocPoint {
+                                block_id: prev_id,
+                                offset: 0,
+                            },
+                        },
+                    ));
+                }
+                true
+            }
+            Some(selection::PreviewSelection::Blocks(mut sel)) => {
+                let Some(cur_idx) = self.blocks.position_by_id(sel.focus.block_id) else {
+                    return false;
+                };
+                let next_idx = if down {
+                    if cur_idx + 1 >= self.blocks.len() {
+                        return true;
+                    }
+                    cur_idx + 1
+                } else {
+                    if cur_idx == 0 {
+                        return true;
+                    }
+                    cur_idx - 1
+                };
+                let Some(next_id) = self.blocks.id_at(next_idx) else {
+                    return false;
+                };
+                let next_off = if down {
+                    self.blocks
+                        .with_block(next_idx, self.focused_block, |b| {
+                            b.rich_edit().map_or(1, |e| e.text.len())
+                        })
+                        .unwrap_or(1)
+                } else {
+                    0
+                };
+                sel.focus = selection::DocPoint {
+                    block_id: next_id,
+                    offset: next_off,
+                };
+                self.selection = Some(selection::PreviewSelection::Blocks(sel));
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) fn collapse_selection(&mut self, to_end: bool, tx: &mut Tx) -> bool {
+        let Some(sel) = self.selection.take() else {
+            return false;
+        };
+        self.selection_drag = None;
+        match sel {
+            selection::PreviewSelection::Blocks(b) => {
+                if let Some(((start_idx, start_pt), (end_idx, end_pt))) = b.ordered(&self.blocks) {
+                    let (idx, pt) = if to_end {
+                        (end_idx, end_pt)
+                    } else {
+                        (start_idx, start_pt)
+                    };
+                    if self.blocks.is_rich_at(idx) {
+                        self.focus_rich_block(pt.block_id, Some(pt.offset));
+                        tx.focus(format!("rich-block-{}", pt.block_id), false);
+                    }
+                }
+            }
+            selection::PreviewSelection::TableCells(cell_sel) => {
+                let ((min_r, min_c), (max_r, max_c)) = cell_sel.bounds();
+                let (r, c) = if to_end {
+                    (max_r, max_c)
+                } else {
+                    (min_r, min_c)
+                };
+                self.clear_editor_focus();
+                let focused = if let Some(EditorBlock::Table { table, .. }) =
+                    self.blocks.materialize_by_id_mut(cell_sel.block_id)
+                {
+                    let caret = if to_end {
+                        table.cell(r, c).map_or(0, |e| e.text.len())
+                    } else {
+                        0
+                    };
+                    table.focus_cell_at(cell_sel.block_id, r, c, caret);
+                    true
+                } else {
+                    false
+                };
+                if focused {
+                    self.focused_block = Some(cell_sel.block_id);
+                    self.bump_block_rev(cell_sel.block_id);
+                    tx.focus(table::cell_key(cell_sel.block_id, r, c), false);
+                }
+            }
+        }
+        true
+    }
+
+    pub(crate) fn insert_paragraph_at_inner(&mut self, index: usize, tx: &mut Tx) {
+        self.block_menu = None;
+        self.block_drag = None;
+        self.code_lang_picker = None;
+        let id = self.alloc_block_id();
+        let mut edit = new_rich_edit("", Vec::new());
+        edit.focused = true;
+        let pos = index.min(self.blocks.len());
+        self.blocks.insert_block(
+            pos,
+            EditorBlock::Rich {
+                id,
+                kind: RichBlockKind::Paragraph,
+                edit,
+            },
+        );
+        self.focus_rich_block(id, Some(0));
+        self.refresh_block_metadata();
+        self.mark_blocks_modified();
+        tx.focus(format!("rich-block-{id}"), false);
+    }
+
+    pub(crate) fn insert_paragraph_at(&mut self, index: usize, tx: &mut Tx) {
+        let pos = index.min(self.blocks.len());
+        let tok = self.begin_splice_history(pos, pos);
+        self.insert_paragraph_at_inner(pos, tx);
+        self.finish_splice_history(tok, pos + 1);
+    }
+
+    pub(crate) fn append_new_block(&mut self, tx: &mut Tx) {
+        self.block_menu = None;
+        self.block_drag = None;
+        if let Some(target_id) = self.blocks.last_empty_paragraph_id() {
+            self.focus_rich_block(target_id, Some(0));
+            tx.focus(format!("rich-block-{target_id}"), false);
+            return;
+        }
+        let len = self.blocks.len();
+        self.insert_paragraph_at(len, tx);
+    }
+
+    pub(crate) fn apply_slash_command(
+        &mut self,
+        block_id: u64,
+        cmd: SlashCommand,
+        lang: Language,
+        tx: &mut Tx,
+    ) {
+        let Some(idx) = self.blocks.position_by_id(block_id) else {
+            return;
+        };
+        let tok = self.begin_splice_history(idx, idx + 1);
+        self.slash_dismissed_block = None;
+        self.slash_selected = 0;
+        self.selection = None;
+        self.selection_drag = None;
+
+        match cmd {
+            SlashCommand::CodeBlock => {
+                let code_id = self.alloc_block_id();
+                let mut edit = TextEdit::new("");
+                edit.focused = true;
+                self.blocks.replace_block(
+                    idx,
+                    EditorBlock::Code {
+                        id: code_id,
+                        language: None,
+                        fence: FenceKind::Fenced {
+                            marker: '`',
+                            len: 3,
+                            info: String::new(),
+                            indent: String::new(),
+                        },
+                        edit,
+                    },
+                );
+                self.focused_block = Some(code_id);
+                self.active_code_block = Some(code_id);
+                self.refresh_block_metadata();
+                self.mark_blocks_modified();
+                self.finish_splice_history(tok, idx + 1);
+                tx.focus(format!("code-editor-{code_id}/input"), false);
+            }
+            SlashCommand::Mermaid => {
+                let code_id = self.alloc_block_id();
+                let mut edit = TextEdit::new(mermaid::DEFAULT_MERMAID_TEMPLATE);
+                let len = edit.text.len();
+                edit.set_caret(len);
+                edit.focused = true;
+                self.blocks.replace_block(
+                    idx,
+                    EditorBlock::Code {
+                        id: code_id,
+                        language: Some("mermaid".to_owned()),
+                        fence: FenceKind::Fenced {
+                            marker: '`',
+                            len: 3,
+                            info: "mermaid".to_owned(),
+                            indent: String::new(),
+                        },
+                        edit,
+                    },
+                );
+                self.focused_block = Some(code_id);
+                self.active_code_block = Some(code_id);
+                self.refresh_block_metadata();
+                self.mark_blocks_modified();
+                self.finish_splice_history(tok, idx + 1);
+                tx.focus(format!("code-editor-{code_id}/input"), false);
+            }
+            SlashCommand::Rule => {
+                let rule_id = self.alloc_block_id();
+                self.blocks
+                    .replace_block(idx, EditorBlock::Rule { id: rule_id });
+                self.insert_paragraph_at_inner(idx + 1, tx);
+                self.finish_splice_history(tok, idx + 2);
+            }
+            SlashCommand::Table => {
+                let table_id = self.alloc_block_id();
+                self.blocks.replace_block(
+                    idx,
+                    EditorBlock::Table {
+                        id: table_id,
+                        table: Box::new(TableEditState::default_new(lang)),
+                    },
+                );
+                self.focused_block = Some(table_id);
+                self.active_code_block = None;
+                self.refresh_block_metadata();
+                self.mark_blocks_modified();
+                self.finish_splice_history(tok, idx + 1);
+                tx.focus(table::cell_key(table_id, 0, 0), false);
+            }
+            _ => {
+                let target_kind = match cmd {
+                    SlashCommand::Heading1 => RichBlockKind::Heading(1),
+                    SlashCommand::Heading2 => RichBlockKind::Heading(2),
+                    SlashCommand::Heading3 => RichBlockKind::Heading(3),
+                    SlashCommand::Paragraph => RichBlockKind::Paragraph,
+                    SlashCommand::BulletList => RichBlockKind::Bullet {
+                        level: 0,
+                        heading: None,
+                    },
+                    SlashCommand::OrderedList => RichBlockKind::Numbered {
+                        level: 0,
+                        heading: None,
+                    },
+                    SlashCommand::TaskList => RichBlockKind::Task {
+                        level: 0,
+                        checked: false,
+                    },
+                    SlashCommand::Quote => RichBlockKind::Quote { heading: None },
+                    SlashCommand::CodeBlock
+                    | SlashCommand::Mermaid
+                    | SlashCommand::Table
+                    | SlashCommand::Rule => unreachable!(),
+                };
+                if let Some(EditorBlock::Rich { kind, edit, .. }) = self.blocks.materialize_mut(idx)
+                {
+                    *kind = target_kind;
+                    *edit = new_rich_edit("", Vec::new());
+                    edit.focused = true;
+                }
+                self.focus_rich_block(block_id, Some(0));
+                self.bump_block_rev(block_id);
+                self.refresh_block_metadata();
+                self.mark_blocks_modified();
+                self.finish_splice_history(tok, idx + 1);
+                tx.focus(format!("rich-block-{block_id}"), false);
+            }
+        }
+    }
+
+    pub(crate) fn open_link_popover(
+        &mut self,
+        block_id: u64,
+        table_cell: Option<(usize, usize)>,
+        tx: &mut Tx,
+    ) {
+        let Some(edit) = rich_target_edit_mut(&mut self.blocks, block_id, table_cell) else {
+            return;
+        };
+        let Some(range) = selection_range(edit) else {
+            return;
+        };
+        let existing = edit.active_link().unwrap_or("").to_owned();
+        let mut url_edit = TextEdit::new(existing);
+        url_edit.set_selection(0, url_edit.text.len());
+        url_edit.focused = true;
+        self.format_block_picker = false;
+        self.link_popover = Some(LinkPopoverState {
+            block_id,
+            table_cell,
+            range,
+            url_edit,
+        });
+        tx.focus("link-url-input", true);
+    }
+
+    pub(crate) fn apply_link_popover(&mut self, tx: &mut Tx) {
+        let Some(lp) = self.link_popover.take() else {
+            return;
+        };
+        let snap = self.snapshot_block_for_history(lp.block_id);
+        let url = lp.url_edit.text.trim().to_owned();
+        if let Some(edit) = rich_target_edit_mut(&mut self.blocks, lp.block_id, lp.table_cell) {
+            let lo = lp.range.start.min(edit.text.len());
+            let hi = lp.range.end.min(edit.text.len());
+            edit.set_selection(lo, hi);
+            if url.is_empty() {
+                edit.set_link(None);
+            } else {
+                edit.set_link(Some(&url));
+            }
+            edit.set_caret(hi);
+            edit.focused = true;
+        }
+        self.bump_block_rev(lp.block_id);
+        self.refresh_single_block_metadata(lp.block_id);
+        self.mark_blocks_modified();
+        self.record_block_history(snap, false);
+        let key = match lp.table_cell {
+            Some((r, c)) => table::cell_key(lp.block_id, r, c),
+            None => format!("rich-block-{}", lp.block_id),
+        };
+        tx.focus(key, false);
+    }
+
+    pub(crate) fn remove_link_popover(&mut self, tx: &mut Tx) {
+        let Some(lp) = self.link_popover.take() else {
+            return;
+        };
+        let snap = self.snapshot_block_for_history(lp.block_id);
+        if let Some(edit) = rich_target_edit_mut(&mut self.blocks, lp.block_id, lp.table_cell) {
+            let lo = lp.range.start.min(edit.text.len());
+            let hi = lp.range.end.min(edit.text.len());
+            edit.set_selection(lo, hi);
+            edit.set_link(None);
+            edit.set_caret(hi);
+            edit.focused = true;
+        }
+        self.bump_block_rev(lp.block_id);
+        self.refresh_single_block_metadata(lp.block_id);
+        self.mark_blocks_modified();
+        self.record_block_history(snap, false);
+        let key = match lp.table_cell {
+            Some((r, c)) => table::cell_key(lp.block_id, r, c),
+            None => format!("rich-block-{}", lp.block_id),
+        };
+        tx.focus(key, false);
+    }
+
+    pub(crate) fn move_block_slot(&mut self, from: usize, target_slot: usize) -> bool {
+        let len = self.blocks.len();
+        if from >= len || target_slot > len || target_slot == from || target_slot == from + 1 {
+            return false;
+        }
+        let dest = if target_slot > from {
+            target_slot - 1
+        } else {
+            target_slot
+        };
+        let before_rev = self.edit_rev;
+        let before_focus = self.current_focus_anchor();
+        self.blocks.move_block(from, dest);
+        self.selection = None;
+        self.selection_drag = None;
+        self.clear_layout_caches();
+        self.refresh_block_metadata();
+        self.mark_blocks_modified();
+        self.pending_edit_snapshot = None;
+        self.history.push(history::HistoryEntry {
+            before_rev,
+            after_rev: self.edit_rev,
+            op: history::HistoryOp::MoveBlock { from, to: dest },
+            before_focus,
+            after_focus: self.current_focus_anchor(),
+            coalesce_key: None,
+            timestamp_ms: now_ms(),
+        });
+        true
+    }
+
+    pub(crate) fn duplicate_editor_block(&mut self, index: usize) -> bool {
+        if index >= self.blocks.len() {
+            return false;
+        }
+        let tok = self.begin_splice_history(index + 1, index + 1);
+        let new_id = self.alloc_block_id();
+        if !self.blocks.duplicate_block(index, new_id) {
+            return false;
+        }
+        self.selection = None;
+        self.selection_drag = None;
+        self.clear_layout_caches();
+        self.refresh_block_metadata();
+        self.mark_blocks_modified();
+        self.finish_splice_history(tok, index + 2);
+        true
+    }
+
+    pub(crate) fn delete_editor_block(&mut self, index: usize) -> bool {
+        let tok = self.begin_splice_history(index, index + 1);
+        let Some(removed_id) = self.blocks.remove_block(index) else {
+            return false;
+        };
+        self.selection = None;
+        self.selection_drag = None;
+        self.cleanup_removed_block(removed_id);
+        self.clear_layout_caches();
+        self.refresh_block_metadata();
+        self.mark_blocks_modified();
+        self.finish_splice_history(tok, index);
+        true
+    }
+
+    pub(crate) fn blank() -> Self {
+        Self::new(String::new(), DocumentOrigin::Untitled)
+    }
+
+    pub(crate) fn file(contents: String, path: PathBuf) -> Self {
+        Self::new(contents, DocumentOrigin::File(path))
+    }
+
+    pub(crate) fn path(&self) -> Option<&Path> {
+        match &self.origin {
+            DocumentOrigin::File(path) => Some(path.as_path()),
+            DocumentOrigin::Untitled => None,
+        }
+    }
+
+    pub(crate) fn title(&self, lang: Language) -> String {
+        match &self.origin {
+            DocumentOrigin::Untitled => strings(lang).untitled_doc.to_owned(),
+            DocumentOrigin::File(path) => file_name(path),
+        }
+    }
+}
+
+pub(crate) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+pub(crate) fn fnv1a(text: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for b in text.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+#[cfg(test)]
+pub(crate) fn parse_headings(source: &str) -> Vec<ParsedHeading> {
+    let options =
+        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    let mut found = Vec::new();
+    let mut container_depth = 0usize;
+    let mut current: Option<ParsedHeading> = None;
+
+    for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Heading { level, .. }) if container_depth == 0 => {
+                let offset = source[..range.start].rfind('\n').map_or(0, |i| i + 1);
+                current = Some(ParsedHeading {
+                    level: level as usize,
+                    text: String::new(),
+                    offset,
+                });
+            }
+            Event::Start(Tag::BlockQuote(_) | Tag::List(_) | Tag::Item) => container_depth += 1,
+            Event::End(TagEnd::BlockQuote(_) | TagEnd::List(_) | TagEnd::Item) => {
+                container_depth -= 1;
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                if let Some(heading) = current.take()
+                    && !heading.text.trim().is_empty()
+                {
+                    found.push(heading);
+                }
+            }
+            Event::Text(text) | Event::Code(text) => {
+                if let Some(heading) = &mut current {
+                    heading.text.push_str(&text);
+                }
+            }
+            Event::SoftBreak => {
+                if let Some(heading) = &mut current
+                    && !heading.text.is_empty()
+                {
+                    heading.text.push(' ');
+                }
+            }
+            Event::HardBreak => {
+                if let Some(heading) = &mut current {
+                    heading.text.push('\n');
+                }
+            }
+            _ => {}
+        }
+    }
+
+    found
+}
+
+#[cfg(test)]
+pub(crate) fn headings(source: &str) -> Vec<Heading> {
+    let mut occurrences: HashMap<(usize, u64), usize> = HashMap::new();
+    parse_headings(source)
+        .into_iter()
+        .map(|parsed| {
+            let ParsedHeading {
+                level,
+                text,
+                offset,
+            } = parsed;
+            let digest = fnv1a(&text);
+            let occurrence = occurrences.entry((level, digest)).or_insert(0);
+            let key = format!("h{level}-{digest:016x}-{occurrence}");
+            *occurrence += 1;
+            Heading {
+                level,
+                text,
+                offset,
+                key,
+                block_id: 0,
+                block_index: 0,
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn find_rich_block_mut(
+    blocks: &mut BlockStore,
+    block_id: u64,
+) -> Option<(usize, &mut RichBlockKind, &mut TextEdit)> {
+    let idx = blocks.position_by_id(block_id)?;
+    match blocks.materialize_mut(idx)? {
+        EditorBlock::Rich { kind, edit, .. } => Some((idx, kind, edit)),
+        _ => None,
+    }
+}
+
+pub(crate) fn find_code_block_mut(blocks: &mut BlockStore, block_id: u64) -> Option<&mut TextEdit> {
+    match blocks.materialize_by_id_mut(block_id)? {
+        EditorBlock::Code { edit, .. } => Some(edit),
+        _ => None,
+    }
+}

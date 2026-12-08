@@ -1,0 +1,293 @@
+use crate::app::*;
+use crate::document::*;
+use crate::format::{self};
+use crate::rich_md::{EditorBlock, RichBlockKind, split_rich_edit};
+use crate::selection;
+use rune::{Key, KeyEvent, Tx};
+
+pub(crate) fn toggle_document_mode(s: &mut State) {
+    s.outline_drag = None;
+    s.outline_minimap_open = false;
+    if let Some(document) = s.active_document_mut() {
+        match document.mode {
+            DocumentMode::Preview => document.switch_to_source(),
+            DocumentMode::Source => document.switch_to_preview(),
+        }
+    }
+}
+
+pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.updater.has_open_dialog() || s.unsaved_confirm.is_some() {
+        return false;
+    }
+    let cmd_ch = format::command_char(&ev.key);
+    if ev.mods.cmd && !ev.mods.alt && !ev.mods.shift && cmd_ch == Some(',') {
+        s.tab_context_menu = None;
+        if s.settings.is_some() {
+            s.settings = None;
+        } else {
+            s.open_settings();
+        }
+        return true;
+    }
+    if s.settings.is_some() {
+        return false;
+    }
+    if ev.key == Key::Escape && s.tab_context_menu.is_some() {
+        s.tab_context_menu = None;
+        return true;
+    }
+    if ev.key == Key::Escape
+        && let Some(doc) = s.active_document_mut()
+    {
+        if doc.code_lang_picker.is_some() {
+            doc.code_lang_picker = None;
+            return true;
+        }
+        if doc.block_menu.is_some() {
+            doc.block_menu = None;
+            return true;
+        }
+        if doc.format_block_picker {
+            doc.format_block_picker = false;
+            return true;
+        }
+        if let Some(lp) = doc.link_popover.take() {
+            tx.focus(format::target_widget_key(lp.block_id, lp.table_cell), false);
+            return true;
+        }
+    }
+    if ev.key == Key::Escape
+        && s.error.is_some()
+        && s.active_document()
+            .is_none_or(|d| d.focused_block.is_none() && d.active_code_block.is_none())
+    {
+        s.error = None;
+        return true;
+    }
+    if ev.mods.cmd
+        && !ev.mods.alt
+        && let Some(doc) = s.active_document_mut()
+        && doc.link_popover.is_none()
+        && doc.code_lang_picker.is_none()
+    {
+        let is_undo = !ev.mods.shift && cmd_ch == Some('z');
+        let is_redo = (ev.mods.shift && cmd_ch == Some('z'))
+            || (!cfg!(target_os = "macos") && !ev.mods.shift && cmd_ch == Some('y'));
+        if is_undo {
+            doc.apply_undo(tx);
+            return true;
+        }
+        if is_redo {
+            doc.apply_redo(tx);
+            return true;
+        }
+    }
+    if let Some(doc) = s.active_document_mut()
+        && doc.mode == DocumentMode::Preview
+    {
+        if let Some(sel) = doc.selection {
+            if ev.key == Key::Escape {
+                doc.selection = None;
+                doc.selection_drag = None;
+                return true;
+            }
+            if ev.mods.cmd && !ev.mods.alt && !ev.mods.shift && cmd_ch == Some('c') {
+                doc.selection_drag = None;
+                if let Some(clip) = selection::extract_preview_selection_clipboard(&doc.blocks, sel)
+                {
+                    tx.copy_rich(clip);
+                }
+                return true;
+            }
+            if ev.mods.cmd && !ev.mods.alt && !ev.mods.shift && cmd_ch == Some('x') {
+                doc.selection_drag = None;
+                if let Some(clip) = selection::extract_preview_selection_clipboard(&doc.blocks, sel)
+                {
+                    tx.copy_rich(clip);
+                }
+                doc.delete_selection(tx);
+                return true;
+            }
+            if ev.mods.cmd && !ev.mods.alt && !ev.mods.shift && cmd_ch == Some('a') {
+                if let selection::PreviewSelection::TableCells(cell_sel) = sel
+                    && let Some(idx) = doc.blocks.position_by_id(cell_sel.block_id)
+                    && let Some((whole, last_r, last_c)) = doc
+                        .blocks
+                        .with_block(idx, doc.focused_block, |b| match b {
+                            EditorBlock::Table { table, .. } => Some((
+                                cell_sel.is_whole_table(table),
+                                table.total_rows().saturating_sub(1),
+                                table.col_count().saturating_sub(1),
+                            )),
+                            _ => None,
+                        })
+                        .flatten()
+                    && !whole
+                {
+                    doc.selection = Some(selection::PreviewSelection::TableCells(
+                        selection::TableCellSelection {
+                            block_id: cell_sel.block_id,
+                            anchor: (0, 0),
+                            focus: (last_r, last_c),
+                        },
+                    ));
+                    return true;
+                }
+                return doc.select_all_blocks(tx);
+            }
+            if matches!(ev.key, Key::Backspace | Key::Delete)
+                && !ev.mods.cmd
+                && !ev.mods.ctrl
+                && !ev.mods.alt
+            {
+                doc.delete_selection(tx);
+                return true;
+            }
+            if ev.key == Key::Enter && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
+                if let Some((span_start, span_end)) = doc.selection_block_span(sel) {
+                    let old_len = doc.blocks.len();
+                    let tok = doc.begin_splice_history(span_start, span_end);
+                    if let Some((target_id, at)) = doc.delete_selection_inner(tx)
+                        && let Some(idx) = doc.blocks.position_by_id(target_id)
+                    {
+                        let split = doc
+                            .blocks
+                            .with_block(idx, doc.focused_block, |b| {
+                                b.rich_edit().map(|e| split_rich_edit(e, at))
+                            })
+                            .flatten();
+                        if let Some((left, right)) = split {
+                            if let Some(EditorBlock::Rich { edit, .. }) =
+                                doc.blocks.materialize_mut(idx)
+                            {
+                                *edit = left;
+                            }
+                            let next_id = doc.alloc_block_id();
+                            doc.blocks.insert_block(
+                                idx + 1,
+                                EditorBlock::Rich {
+                                    id: next_id,
+                                    kind: RichBlockKind::Paragraph,
+                                    edit: right,
+                                },
+                            );
+                            doc.focus_rich_block(next_id, Some(0));
+                            doc.bump_block_rev(target_id);
+                            doc.refresh_block_metadata();
+                            doc.mark_blocks_modified();
+                            tx.focus(format!("rich-block-{next_id}"), false);
+                        }
+                    }
+                    let removed_span = span_end - span_start;
+                    let after_count = doc.blocks.len() + removed_span - old_len;
+                    doc.finish_splice_history(tok, span_start + after_count);
+                }
+                return true;
+            }
+            if ev.mods.shift
+                && !ev.mods.cmd
+                && !ev.mods.ctrl
+                && !ev.mods.alt
+                && matches!(ev.key, Key::Down | Key::Up)
+            {
+                return doc.extend_selection_vertical(ev.key == Key::Down);
+            }
+            if !ev.mods.shift
+                && !ev.mods.cmd
+                && !ev.mods.ctrl
+                && !ev.mods.alt
+                && matches!(ev.key, Key::Left | Key::Up | Key::Right | Key::Down)
+            {
+                return doc.collapse_selection(matches!(ev.key, Key::Right | Key::Down), tx);
+            }
+            if let Key::Text(txt) = &ev.key
+                && !ev.mods.cmd
+                && !ev.mods.ctrl
+                && !ev.mods.alt
+                && !txt.is_empty()
+            {
+                return doc.replace_selection_with_text(txt, tx);
+            }
+        } else if doc.focused_block.is_none()
+            && doc.active_code_block.is_none()
+            && ev.mods.cmd
+            && !ev.mods.alt
+            && !ev.mods.shift
+            && cmd_ch == Some('a')
+        {
+            return doc.select_all_blocks(tx);
+        }
+    }
+    if ev.key == Key::Tab && ev.mods.ctrl && !ev.mods.alt {
+        s.cycle_tab(if ev.mods.shift { -1 } else { 1 });
+        return true;
+    }
+    if ev.mods.cmd && !ev.mods.alt && ev.mods.shift && cmd_ch == Some('s') {
+        if s.active_document().is_some() {
+            request_save_as(s, tx);
+            return true;
+        }
+        return false;
+    }
+    if !ev.mods.cmd || ev.mods.alt || ev.mods.shift {
+        return false;
+    }
+    let Some(ch) = cmd_ch else {
+        return false;
+    };
+    if ch == 't' {
+        s.new_empty_tab();
+        true
+    } else if ch == 'o' {
+        request_open_file(s, tx);
+        true
+    } else if ch == 'n' {
+        open_blank_document(s);
+        true
+    } else if ch == 'w' {
+        s.request_close_active_tab()
+    } else if ch == 's' {
+        if s.active_document().is_some() {
+            save_active_document(s, tx);
+            true
+        } else {
+            false
+        }
+    } else if ch == '/' {
+        if s.active_document().is_some() {
+            toggle_document_mode(s);
+            true
+        } else {
+            false
+        }
+    } else if let Some(n) = ch.to_digit(10)
+        && (1..=9).contains(&n)
+    {
+        s.tab_context_menu = None;
+        s.outline_drag = None;
+        s.outline_minimap_open = false;
+        if n == 9 {
+            if s.tabs.len() > 1 {
+                s.commit_active_document_block();
+                s.active = s.tabs.len() - 1;
+                s.error = None;
+                true
+            } else {
+                false
+            }
+        } else {
+            let idx = (n - 1) as usize;
+            if idx < s.tabs.len() {
+                s.commit_active_document_block();
+                s.active = idx;
+                s.error = None;
+                true
+            } else {
+                false
+            }
+        }
+    } else {
+        false
+    }
+}

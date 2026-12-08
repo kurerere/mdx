@@ -1,0 +1,1143 @@
+use std::fs::File;
+use std::io::{BufWriter, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::doc_store::{ContentFingerprint, HashingIoWriter, write_io_str_with_ending};
+use crate::document::*;
+use crate::i18n::{
+    Language, error_open_dialog, error_read_file, error_save_dialog, error_save_file, strings,
+};
+use crate::settings::{self, AppearanceSettings, SettingsDialogState};
+use crate::ui::outline::*;
+use crate::{default_editor, updater};
+#[cfg(all(unix, not(target_os = "macos")))]
+use rune::WindowGeometry;
+use rune::{CloseResponse, FileDialogOptions, FileDialogResult, QuitResponse, Tx, WindowPlacement};
+use rune_kit::shell::{TabDragState, TabReorder};
+
+pub(crate) const MAX_RECENT_FILES: usize = 5;
+pub(crate) const TITLEBAR_HEIGHT: f32 = 38.0;
+pub(crate) const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
+pub(crate) const DEFAULT_WINDOW_HEIGHT: f32 = 800.0;
+pub(crate) const DEFAULT_WINDOW_SIZE: (f32, f32) = (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
+pub(crate) const MIN_WINDOW_SIZE: (f32, f32) = (640.0, 480.0);
+pub(crate) const MAX_WINDOW_SIZE: (f32, f32) = (16_384.0, 16_384.0);
+pub(crate) const WINDOW_CONFIG_SAVE_DEBOUNCE_SECS: f64 = 0.5;
+
+pub(crate) fn sanitize_window_size(width: Option<f32>, height: Option<f32>) -> Option<(f32, f32)> {
+    let (w, h) = (width?, height?);
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    Some((
+        w.round().clamp(MIN_WINDOW_SIZE.0, MAX_WINDOW_SIZE.0),
+        h.round().clamp(MIN_WINDOW_SIZE.1, MAX_WINDOW_SIZE.1),
+    ))
+}
+
+pub(crate) fn logical_window_size(physical_size: (u32, u32), scale: f64) -> Option<(f32, f32)> {
+    if physical_size.0 == 0 || physical_size.1 == 0 {
+        return None;
+    }
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    sanitize_window_size(
+        Some((f64::from(physical_size.0) / scale) as f32),
+        Some((f64::from(physical_size.1) / scale) as f32),
+    )
+}
+
+pub(crate) fn startup_window_config(cfg: Option<&settings::PersistedConfig>) -> ((f32, f32), bool) {
+    let size = cfg
+        .and_then(|c| sanitize_window_size(c.window_width, c.window_height))
+        .unwrap_or(DEFAULT_WINDOW_SIZE);
+    let maximized = cfg.is_some_and(|c| c.window_maximized);
+    (size, maximized)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) fn is_wayland_session() -> bool {
+    if let Ok(backend) = std::env::var("WINIT_UNIX_BACKEND") {
+        if backend.eq_ignore_ascii_case("x11") {
+            return false;
+        }
+        if backend.eq_ignore_ascii_case("wayland") {
+            return true;
+        }
+    }
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+}
+
+pub(crate) enum TabContent {
+    Empty,
+    Document(Box<OpenDocument>),
+}
+
+pub(crate) struct Tab {
+    pub(crate) id: u64,
+    pub(crate) content: TabContent,
+}
+
+impl Tab {
+    pub(crate) fn empty(id: u64) -> Self {
+        Self {
+            id,
+            content: TabContent::Empty,
+        }
+    }
+
+    pub(crate) fn document(id: u64, doc: OpenDocument) -> Self {
+        Self {
+            id,
+            content: TabContent::Document(Box::new(doc)),
+        }
+    }
+
+    pub(crate) fn key_id(&self) -> String {
+        self.id.to_string()
+    }
+
+    pub(crate) fn title(&self, lang: Language) -> String {
+        match &self.content {
+            TabContent::Empty => strings(lang).new_tab.to_owned(),
+            TabContent::Document(doc) => doc.title(lang),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(self.content, TabContent::Empty)
+    }
+
+    pub(crate) fn as_document(&self) -> Option<&OpenDocument> {
+        match &self.content {
+            TabContent::Empty => None,
+            TabContent::Document(doc) => Some(doc),
+        }
+    }
+
+    pub(crate) fn as_document_mut(&mut self) -> Option<&mut OpenDocument> {
+        match &mut self.content {
+            TabContent::Empty => None,
+            TabContent::Document(doc) => Some(doc),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TabContextMenuState {
+    pub(crate) tab_id: u64,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OutlineDragState {
+    pub(crate) start_width: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnsavedConfirmAction {
+    CloseTab(u64),
+    CloseOtherTabs(u64),
+    CloseTabsToLeft(u64),
+    CloseTabsToRight(u64),
+    CloseWindow,
+    QuitApp,
+}
+
+pub(crate) struct State {
+    pub(crate) tabs: Vec<Tab>,
+    pub(crate) active: usize,
+    pub(crate) next_tab_id: u64,
+    pub(crate) tab_drag: TabDragState,
+    pub(crate) tab_context_menu: Option<TabContextMenuState>,
+    pub(crate) outline_width: f32,
+    pub(crate) outline_drag: Option<OutlineDragState>,
+    pub(crate) outline_minimap_open: bool,
+    pub(crate) recent: Vec<PathBuf>,
+    pub(crate) config_path: Option<PathBuf>,
+    pub(crate) window_size: Option<(f32, f32)>,
+    pub(crate) window_maximized: bool,
+    pub(crate) window_config_save_at: Option<f64>,
+    pub(crate) last_seen_version: Option<String>,
+    pub(crate) pending_changelog: Option<updater::PendingChangelog>,
+    pub(crate) unsaved_confirm: Option<UnsavedConfirmAction>,
+    pub(crate) pending_after_save: Option<UnsavedConfirmAction>,
+    pub(crate) appearance: AppearanceSettings,
+    pub(crate) settings: Option<SettingsDialogState>,
+    pub(crate) default_editor_backend: Arc<dyn default_editor::DefaultEditorBackend>,
+    pub(crate) updater: updater::UpdaterState,
+    pub(crate) drag_over: bool,
+    pub(crate) error: Option<String>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            tabs: vec![Tab::empty(1)],
+            active: 0,
+            next_tab_id: 2,
+            tab_drag: TabDragState::default(),
+            tab_context_menu: None,
+            outline_width: OUTLINE_PANEL_WIDTH,
+            outline_drag: None,
+            outline_minimap_open: false,
+            recent: Vec::new(),
+            config_path: None,
+            window_size: None,
+            window_maximized: false,
+            window_config_save_at: None,
+            last_seen_version: None,
+            pending_changelog: None,
+            unsaved_confirm: None,
+            pending_after_save: None,
+            appearance: AppearanceSettings::default(),
+            settings: None,
+            default_editor_backend: Arc::new(default_editor::NoopDefaultEditorBackend),
+            updater: updater::UpdaterState::default(),
+            drag_over: false,
+            error: None,
+        }
+    }
+}
+
+impl State {
+    pub(crate) fn alloc_tab_id(&mut self) -> u64 {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        id
+    }
+
+    pub(crate) fn active_tab(&self) -> &Tab {
+        &self.tabs[self.active]
+    }
+
+    pub(crate) fn active_document(&self) -> Option<&OpenDocument> {
+        self.active_tab().as_document()
+    }
+
+    pub(crate) fn active_document_mut(&mut self) -> Option<&mut OpenDocument> {
+        self.tabs[self.active].as_document_mut()
+    }
+
+    pub(crate) fn has_unsaved_documents(&self) -> bool {
+        self.tabs
+            .iter()
+            .any(|tab| tab.as_document().is_some_and(OpenDocument::is_dirty))
+    }
+
+    pub(crate) fn persist_config(&self) {
+        let Some(path) = &self.config_path else {
+            return;
+        };
+        let cfg = settings::PersistedConfig {
+            theme: self.appearance.theme,
+            language: self.appearance.language,
+            base_font: self.appearance.base_font.clone(),
+            code_font: self.appearance.code_font.clone(),
+            outline_width: self.outline_width,
+            window_width: self.window_size.map(|(w, _)| w),
+            window_height: self.window_size.map(|(_, h)| h),
+            window_maximized: self.window_maximized,
+            last_seen_version: self.last_seen_version.clone(),
+            pending_changelog: self.pending_changelog.clone(),
+            recent: self.recent.clone(),
+        };
+        let _ = settings::save_config_to(path, &cfg);
+    }
+
+    pub(crate) fn apply_loaded_config(
+        &mut self,
+        path: PathBuf,
+        cfg: Option<settings::PersistedConfig>,
+        tx: Option<&mut Tx>,
+    ) {
+        self.config_path = Some(path);
+        self.window_config_save_at = None;
+        let Some(cfg) = cfg else {
+            return;
+        };
+        self.appearance.theme = cfg.theme;
+        self.appearance.language = cfg.language;
+        self.appearance.base_font = cfg.base_font;
+        self.appearance.code_font = cfg.code_font;
+        if cfg.outline_width.is_finite() {
+            self.outline_width = cfg
+                .outline_width
+                .clamp(OUTLINE_MIN_WIDTH, OUTLINE_MAX_WIDTH);
+        }
+        self.window_size = sanitize_window_size(cfg.window_width, cfg.window_height);
+        self.window_maximized = cfg.window_maximized;
+        self.last_seen_version = cfg.last_seen_version;
+        self.pending_changelog = cfg.pending_changelog;
+        self.recent = cfg.recent;
+        self.recent.truncate(MAX_RECENT_FILES);
+        if let Some(tx) = tx {
+            settings::apply_fonts(&self.appearance, tx);
+        }
+    }
+
+    pub(crate) fn consume_startup_changelog(
+        &mut self,
+        current_version: &str,
+    ) -> updater::StartupChangelogAction {
+        let had_pending = self.pending_changelog.is_some();
+        let pending = self.pending_changelog.take();
+        let action = updater::resolve_startup_changelog(
+            current_version,
+            self.last_seen_version.as_deref(),
+            pending,
+        );
+        if self.last_seen_version.as_deref() != Some(current_version) || had_pending {
+            self.last_seen_version = Some(current_version.to_owned());
+            self.pending_changelog = None;
+            self.persist_config();
+        }
+        action
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load_config(&mut self, path: PathBuf, tx: Option<&mut Tx>) {
+        let cfg = settings::load_config_from(&path);
+        self.apply_loaded_config(path, cfg, tx);
+    }
+
+    pub(crate) fn schedule_window_config_save(&mut self, tx: &mut Tx) {
+        if self.config_path.is_none() {
+            return;
+        }
+        let due = tx.clock() + WINDOW_CONFIG_SAVE_DEBOUNCE_SECS;
+        self.window_config_save_at = Some(due);
+        tx.wake_at(due);
+    }
+
+    pub(crate) fn poll_window_config_save(&mut self, now: f64) {
+        if self.window_config_save_at.is_some_and(|due| now >= due) {
+            self.window_config_save_at = None;
+            self.persist_config();
+        }
+    }
+
+    pub(crate) fn update_window_bounds(
+        &mut self,
+        restored_size: Option<(f32, f32)>,
+        maximized: bool,
+        tx: &mut Tx,
+    ) {
+        let mut should_save = false;
+        if self.window_maximized != maximized {
+            self.window_maximized = maximized;
+            should_save = true;
+        }
+        if let Some(size) = restored_size
+            && self.window_size != Some(size)
+        {
+            let first_default_sync = self.window_size.is_none() && size == DEFAULT_WINDOW_SIZE;
+            self.window_size = Some(size);
+            if !first_default_sync {
+                should_save = true;
+            }
+        }
+        if should_save {
+            self.schedule_window_config_save(tx);
+        }
+    }
+
+    pub(crate) fn record_window_placement(&mut self, placement: WindowPlacement, tx: &mut Tx) {
+        if placement.minimized || placement.full_screen {
+            return;
+        }
+        let restored_size = if placement.maximized {
+            placement
+                .restore
+                .and_then(|(_, size)| logical_window_size(size, placement.scale))
+        } else {
+            logical_window_size(placement.content_size, placement.scale)
+        };
+        self.update_window_bounds(restored_size, placement.maximized, tx);
+    }
+
+    #[cfg(any(test, all(unix, not(target_os = "macos"))))]
+    pub(crate) fn record_window_geometry_sample(
+        &mut self,
+        physical_size: (u32, u32),
+        scale: f64,
+        maximized: bool,
+        full_screen: bool,
+        tx: &mut Tx,
+    ) {
+        if full_screen || physical_size.0 == 0 || physical_size.1 == 0 {
+            return;
+        }
+        let restored_size = if maximized {
+            None
+        } else {
+            logical_window_size(physical_size, scale)
+        };
+        self.update_window_bounds(restored_size, maximized, tx);
+    }
+
+    pub(crate) fn commit_active_document_block(&mut self) {
+        if let Some(doc) = self.active_document_mut() {
+            doc.clear_editor_focus();
+        }
+    }
+
+    pub(crate) fn open_settings(&mut self) {
+        self.commit_active_document_block();
+        let status = self.default_editor_backend.status();
+        self.settings = Some(SettingsDialogState {
+            default_editor: settings::DefaultEditorUiState {
+                status,
+                feedback: None,
+            },
+            ..SettingsDialogState::default()
+        });
+    }
+
+    pub(crate) fn refresh_default_editor_status(&mut self) {
+        let Some(dialog) = &mut self.settings else {
+            return;
+        };
+        let status = self.default_editor_backend.status();
+        dialog.default_editor.status = status;
+        if status == default_editor::DefaultEditorStatus::Default {
+            dialog.default_editor.feedback = None;
+        }
+    }
+
+    pub(crate) fn set_as_default_md_editor(&mut self) {
+        let outcome = self.default_editor_backend.set_as_default();
+        let refreshed_status = match &outcome {
+            Ok(default_editor::SetDefaultOutcome::SetImmediately) => {
+                Some(default_editor::DefaultEditorStatus::Default)
+            }
+            Ok(default_editor::SetDefaultOutcome::Unsupported) => {
+                Some(default_editor::DefaultEditorStatus::Unsupported)
+            }
+            Ok(default_editor::SetDefaultOutcome::OpenedSystemSettings) | Err(_) => {
+                Some(self.default_editor_backend.status())
+            }
+        };
+        let Some(dialog) = &mut self.settings else {
+            return;
+        };
+        if let Some(status) = refreshed_status {
+            dialog.default_editor.status = status;
+        }
+        dialog.default_editor.feedback = match outcome {
+            Ok(default_editor::SetDefaultOutcome::SetImmediately)
+            | Ok(default_editor::SetDefaultOutcome::Unsupported) => None,
+            Ok(default_editor::SetDefaultOutcome::OpenedSystemSettings) => {
+                if dialog.default_editor.status == default_editor::DefaultEditorStatus::Default {
+                    None
+                } else {
+                    Some(settings::DefaultEditorFeedback::OpenedSystemSettings)
+                }
+            }
+            Err(err) => Some(settings::DefaultEditorFeedback::Failed(err)),
+        };
+    }
+
+    #[cfg(any(debug_assertions, test, feature = "dev-scenes"))]
+    pub(crate) fn reset_to_empty(&mut self) {
+        self.tabs = vec![Tab::empty(1)];
+        self.active = 0;
+        self.next_tab_id = 2;
+        self.tab_context_menu = None;
+        self.outline_drag = None;
+        self.outline_minimap_open = false;
+        self.error = None;
+    }
+
+    pub(crate) fn new_empty_tab(&mut self) {
+        self.commit_active_document_block();
+        self.tab_context_menu = None;
+        self.outline_drag = None;
+        self.outline_minimap_open = false;
+        let id = self.alloc_tab_id();
+        self.tabs.push(Tab::empty(id));
+        self.active = self.tabs.len() - 1;
+        self.error = None;
+    }
+
+    pub(crate) fn select_tab_by_id(&mut self, id: &str) {
+        self.tab_context_menu = None;
+        self.outline_drag = None;
+        self.outline_minimap_open = false;
+        if let Some(idx) = self.tabs.iter().position(|t| t.key_id() == id) {
+            self.commit_active_document_block();
+            self.active = idx;
+            self.error = None;
+        }
+    }
+
+    pub(crate) fn close_tab_by_id(&mut self, id: &str) {
+        self.tab_context_menu = None;
+        self.outline_drag = None;
+        self.outline_minimap_open = false;
+        let Some(idx) = self.tabs.iter().position(|t| t.key_id() == id) else {
+            return;
+        };
+        if self.tabs.len() > 1 {
+            self.tabs.remove(idx);
+            if idx < self.active {
+                self.active -= 1;
+            } else if self.active >= self.tabs.len() {
+                self.active = self.tabs.len() - 1;
+            }
+            self.error = None;
+        } else if !self.tabs[0].is_empty() {
+            self.tabs[0].content = TabContent::Empty;
+            self.active = 0;
+            self.error = None;
+        }
+    }
+
+    pub(crate) fn close_other_tabs(&mut self, id: &str) {
+        self.tab_context_menu = None;
+        let Some(idx) = self.tabs.iter().position(|t| t.key_id() == id) else {
+            return;
+        };
+        if self.tabs.len() <= 1 {
+            return;
+        }
+        if self.active != idx {
+            self.commit_active_document_block();
+        }
+        let keep = self.tabs.remove(idx);
+        self.tabs.clear();
+        self.tabs.push(keep);
+        self.active = 0;
+        self.error = None;
+    }
+
+    pub(crate) fn close_tabs_to_left(&mut self, id: &str) {
+        self.tab_context_menu = None;
+        let Some(idx) = self.tabs.iter().position(|t| t.key_id() == id) else {
+            return;
+        };
+        if idx == 0 {
+            return;
+        }
+        if self.active < idx {
+            self.commit_active_document_block();
+        }
+        self.tabs.drain(0..idx);
+        self.active = self.active.saturating_sub(idx);
+        self.error = None;
+    }
+
+    pub(crate) fn close_tabs_to_right(&mut self, id: &str) {
+        self.tab_context_menu = None;
+        let Some(idx) = self.tabs.iter().position(|t| t.key_id() == id) else {
+            return;
+        };
+        if idx + 1 >= self.tabs.len() {
+            return;
+        }
+        if self.active > idx {
+            self.commit_active_document_block();
+        }
+        self.tabs.truncate(idx + 1);
+        self.active = self.active.min(idx);
+        self.error = None;
+    }
+
+    pub(crate) fn affected_tab_ids(&self, action: UnsavedConfirmAction) -> Vec<u64> {
+        match action {
+            UnsavedConfirmAction::CloseTab(id) => {
+                if self.tabs.len() == 1 && self.tabs[0].is_empty() {
+                    Vec::new()
+                } else {
+                    self.tabs
+                        .iter()
+                        .find(|t| t.id == id)
+                        .map(|t| vec![t.id])
+                        .unwrap_or_default()
+                }
+            }
+            UnsavedConfirmAction::CloseOtherTabs(id) => {
+                if self.tabs.iter().any(|t| t.id == id) {
+                    self.tabs
+                        .iter()
+                        .filter(|t| t.id != id)
+                        .map(|t| t.id)
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            }
+            UnsavedConfirmAction::CloseTabsToLeft(id) => {
+                if let Some(idx) = self.tabs.iter().position(|t| t.id == id) {
+                    self.tabs[..idx].iter().map(|t| t.id).collect()
+                } else {
+                    Vec::new()
+                }
+            }
+            UnsavedConfirmAction::CloseTabsToRight(id) => {
+                if let Some(idx) = self.tabs.iter().position(|t| t.id == id) {
+                    self.tabs[idx + 1..].iter().map(|t| t.id).collect()
+                } else {
+                    Vec::new()
+                }
+            }
+            UnsavedConfirmAction::CloseWindow | UnsavedConfirmAction::QuitApp => {
+                self.tabs.iter().map(|t| t.id).collect()
+            }
+        }
+    }
+
+    pub(crate) fn poll_dirty_reconciles(&mut self, now: f64, tx: &mut Tx) {
+        for tab in &mut self.tabs {
+            let Some(doc) = tab.as_document_mut() else {
+                continue;
+            };
+            if !doc.dirty_reconcile_pending {
+                continue;
+            }
+            match doc.dirty_reconcile_at {
+                None => {
+                    let due = now + DIRTY_RECONCILE_DEBOUNCE_SECS;
+                    doc.dirty_reconcile_at = Some(due);
+                    tx.wake_at(due);
+                }
+                Some(due) if now >= due => {
+                    doc.reconcile_dirty_flag();
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    pub(crate) fn reconcile_all_dirty_flags(&mut self) {
+        for tab in &mut self.tabs {
+            if let Some(doc) = tab.as_document_mut()
+                && doc.dirty_reconcile_pending
+            {
+                doc.reconcile_dirty_flag();
+            }
+        }
+    }
+
+    pub(crate) fn dirty_tabs_for(&self, action: UnsavedConfirmAction) -> Vec<u64> {
+        let affected = self.affected_tab_ids(action);
+        self.tabs
+            .iter()
+            .filter(|t| {
+                affected.contains(&t.id) && t.as_document().is_some_and(OpenDocument::is_dirty)
+            })
+            .map(|t| t.id)
+            .collect()
+    }
+
+    pub(crate) fn request_close_tab_by_id(&mut self, id: &str) {
+        self.reconcile_all_dirty_flags();
+        let Some(tab) = self.tabs.iter().find(|t| t.key_id() == id) else {
+            return;
+        };
+        let action = UnsavedConfirmAction::CloseTab(tab.id);
+        if self.dirty_tabs_for(action).is_empty() {
+            self.close_tab_by_id(id);
+        } else {
+            self.tab_context_menu = None;
+            self.settings = None;
+            self.unsaved_confirm = Some(action);
+        }
+    }
+
+    pub(crate) fn request_close_other_tabs(&mut self, id: &str) {
+        self.reconcile_all_dirty_flags();
+        let Some(tab) = self.tabs.iter().find(|t| t.key_id() == id) else {
+            return;
+        };
+        let action = UnsavedConfirmAction::CloseOtherTabs(tab.id);
+        if self.dirty_tabs_for(action).is_empty() {
+            self.close_other_tabs(id);
+        } else {
+            self.tab_context_menu = None;
+            self.settings = None;
+            self.unsaved_confirm = Some(action);
+        }
+    }
+
+    pub(crate) fn request_close_tabs_to_left(&mut self, id: &str) {
+        self.reconcile_all_dirty_flags();
+        let Some(tab) = self.tabs.iter().find(|t| t.key_id() == id) else {
+            return;
+        };
+        let action = UnsavedConfirmAction::CloseTabsToLeft(tab.id);
+        if self.dirty_tabs_for(action).is_empty() {
+            self.close_tabs_to_left(id);
+        } else {
+            self.tab_context_menu = None;
+            self.settings = None;
+            self.unsaved_confirm = Some(action);
+        }
+    }
+
+    pub(crate) fn request_close_tabs_to_right(&mut self, id: &str) {
+        self.reconcile_all_dirty_flags();
+        let Some(tab) = self.tabs.iter().find(|t| t.key_id() == id) else {
+            return;
+        };
+        let action = UnsavedConfirmAction::CloseTabsToRight(tab.id);
+        if self.dirty_tabs_for(action).is_empty() {
+            self.close_tabs_to_right(id);
+        } else {
+            self.tab_context_menu = None;
+            self.settings = None;
+            self.unsaved_confirm = Some(action);
+        }
+    }
+
+    pub(crate) fn request_close_active_tab(&mut self) -> bool {
+        if self.tabs.len() == 1 && self.tabs[0].is_empty() {
+            return false;
+        }
+        let id = self.active_tab().key_id();
+        self.request_close_tab_by_id(&id);
+        true
+    }
+
+    pub(crate) fn reorder_tab(&mut self, reorder: TabReorder) {
+        self.tab_context_menu = None;
+        let len = self.tabs.len();
+        if reorder.from >= len || reorder.to >= len || reorder.from == reorder.to {
+            return;
+        }
+        let active_id = self.active_tab().id;
+        let tab = self.tabs.remove(reorder.from);
+        self.tabs.insert(reorder.to, tab);
+        if let Some(idx) = self.tabs.iter().position(|t| t.id == active_id) {
+            self.active = idx;
+        }
+    }
+
+    pub(crate) fn cycle_tab(&mut self, delta: isize) {
+        self.tab_context_menu = None;
+        self.outline_drag = None;
+        self.outline_minimap_open = false;
+        let len = self.tabs.len();
+        if len <= 1 {
+            return;
+        }
+        self.commit_active_document_block();
+        self.active = (self.active as isize + delta).rem_euclid(len as isize) as usize;
+        self.error = None;
+    }
+
+    pub(crate) fn open_document_in_tab(&mut self, doc: OpenDocument) {
+        self.tab_context_menu = None;
+        self.outline_drag = None;
+        self.outline_minimap_open = false;
+        if let DocumentOrigin::File(ref path) = doc.origin
+            && let Some(idx) = self.tabs.iter().position(|t| {
+                matches!(
+                    &t.content,
+                    TabContent::Document(d) if matches!(&d.origin, DocumentOrigin::File(p) if p == path)
+                )
+            })
+        {
+            self.commit_active_document_block();
+            if let TabContent::Document(existing) = &mut self.tabs[idx].content
+                && !existing.is_dirty()
+            {
+                **existing = doc;
+            }
+            self.active = idx;
+            return;
+        }
+        self.commit_active_document_block();
+        if self.active_tab().is_empty() {
+            self.tabs[self.active].content = TabContent::Document(Box::new(doc));
+        } else {
+            let id = self.alloc_tab_id();
+            self.tabs.push(Tab::document(id, doc));
+            self.active = self.tabs.len() - 1;
+        }
+    }
+}
+
+pub(crate) fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
+pub(crate) fn parent_name(path: &Path) -> Option<String> {
+    path.parent()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn record_recent(recent: &mut Vec<PathBuf>, path: PathBuf) {
+    recent.retain(|p| p != &path);
+    recent.insert(0, path);
+    recent.truncate(MAX_RECENT_FILES);
+}
+
+pub(crate) fn load_file(s: &mut State, path: &Path) {
+    s.outline_drag = None;
+    s.outline_minimap_open = false;
+    match std::fs::read_to_string(path) {
+        Ok(contents) => {
+            let path_buf = path.to_path_buf();
+            s.open_document_in_tab(OpenDocument::file(contents, path_buf.clone()));
+            record_recent(&mut s.recent, path_buf);
+            s.persist_config();
+            s.error = None;
+        }
+        Err(e) => {
+            s.error = Some(error_read_file(s.appearance.language, &file_name(path), &e));
+        }
+    }
+}
+
+pub(crate) fn open_initial_paths(s: &mut State, paths: &[PathBuf]) {
+    for path in paths {
+        let s_str = path.to_string_lossy();
+        if s_str.starts_with('-') && !path.exists() {
+            continue;
+        }
+        load_file(s, path);
+    }
+}
+
+pub(crate) fn open_dialog_result(s: &mut State, result: FileDialogResult) {
+    match result {
+        Ok(Some(path)) => load_file(s, &path),
+        Ok(None) => {}
+        Err(e) => s.error = Some(error_open_dialog(s.appearance.language, &e)),
+    }
+}
+
+pub(crate) fn request_open_file(s: &mut State, tx: &mut Tx) {
+    s.error = None;
+    let t = strings(s.appearance.language);
+    let options = FileDialogOptions {
+        title: t.open_markdown_title.into(),
+        filters: vec![
+            (
+                "Markdown".into(),
+                vec!["md".into(), "markdown".into(), "mdx".into()],
+            ),
+            (t.all_files_filter.into(), vec!["*".into()]),
+        ],
+        ..Default::default()
+    };
+    tx.open_file(options, |s: &mut State, result, _| {
+        open_dialog_result(s, result);
+    });
+}
+
+pub(crate) fn open_blank_document(s: &mut State) {
+    s.open_document_in_tab(OpenDocument::blank());
+    s.error = None;
+}
+
+pub(crate) fn write_document_to_path_for_tab(s: &mut State, tab_id: u64, path: PathBuf) -> bool {
+    static NEXT_SAVE_TMP: AtomicU64 = AtomicU64::new(1);
+    let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id) else {
+        return false;
+    };
+    if s.tabs[tab_idx].as_document().is_none() {
+        return false;
+    }
+
+    let target_path = if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone())
+    } else {
+        path.clone()
+    };
+
+    let parent = target_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let seq = NEXT_SAVE_TMP.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".mdx-save-{}-{seq}.tmp", std::process::id()));
+
+    let write_res: std::io::Result<ContentFingerprint> = (|| {
+        let Some(doc) = s.tabs[tab_idx].as_document() else {
+            return Err(std::io::Error::other("no target document"));
+        };
+        let file = File::create(&tmp_path)?;
+        let mut writer = HashingIoWriter::new(BufWriter::new(file));
+        match doc.mode {
+            DocumentMode::Source => {
+                writer = write_io_str_with_ending(writer, &doc.edit.text, doc.line_ending)?;
+            }
+            DocumentMode::Preview => {
+                writer = doc
+                    .blocks
+                    .write_markdown_io_with_ending(writer, doc.line_ending)?;
+            }
+        }
+        writer.flush()?;
+        let (buf, fp) = writer.into_parts();
+        let file = buf
+            .into_inner()
+            .map_err(std::io::IntoInnerError::into_error)?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(unix)]
+        if let Ok(meta) = std::fs::metadata(&target_path) {
+            let _ = std::fs::set_permissions(&tmp_path, meta.permissions());
+        }
+        std::fs::rename(&tmp_path, &target_path)?;
+        Ok(fp)
+    })();
+
+    match write_res {
+        Ok(fp) => {
+            if let Some(doc) = s.tabs[tab_idx].as_document_mut() {
+                doc.saved_fingerprint = fp;
+                doc.saved_rev = Some(doc.edit_rev);
+                doc.origin = DocumentOrigin::File(path.clone());
+                doc.cached_dirty = false;
+                doc.dirty_reconcile_pending = false;
+                doc.dirty_reconcile_at = None;
+            }
+            let active_id = s.tabs[s.active].id;
+            let mut i = 0usize;
+            while i < s.tabs.len() {
+                let duplicate = s.tabs[i].id != tab_id
+                    && s.tabs[i]
+                        .as_document()
+                        .and_then(OpenDocument::path)
+                        .is_some_and(|p| p == path.as_path());
+                if duplicate {
+                    s.tabs.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+            s.active = s
+                .tabs
+                .iter()
+                .position(|t| t.id == active_id)
+                .or_else(|| s.tabs.iter().position(|t| t.id == tab_id))
+                .unwrap_or(0);
+            record_recent(&mut s.recent, path);
+            s.persist_config();
+            s.error = None;
+            true
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            s.error = Some(error_save_file(
+                s.appearance.language,
+                &file_name(&path),
+                &e,
+            ));
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn write_document_to_path(s: &mut State, path: PathBuf) {
+    let tab_id = s.active_tab().id;
+    write_document_to_path_for_tab(s, tab_id, path);
+}
+
+pub(crate) fn save_dialog_result_for_tab(
+    s: &mut State,
+    tab_id: u64,
+    result: FileDialogResult,
+    tx: &mut Tx,
+) {
+    match result {
+        Ok(Some(path)) => {
+            if write_document_to_path_for_tab(s, tab_id, path) {
+                if let Some(action) = s.pending_after_save.take() {
+                    continue_pending_save_and_close(s, action, tx);
+                }
+            } else {
+                s.pending_after_save = None;
+            }
+        }
+        Ok(None) => {
+            s.pending_after_save = None;
+        }
+        Err(e) => {
+            s.pending_after_save = None;
+            s.error = Some(error_save_dialog(s.appearance.language, &e));
+        }
+    }
+}
+
+pub(crate) fn request_save_as_for_tab(s: &mut State, tab_id: u64, tx: &mut Tx) {
+    s.error = None;
+    let lang = s.appearance.language;
+    let t = strings(lang);
+    let doc_ref = s
+        .tabs
+        .iter()
+        .find(|t| t.id == tab_id)
+        .and_then(Tab::as_document);
+    let default_name = doc_ref
+        .map(|doc| doc.title(lang))
+        .unwrap_or_else(|| t.untitled_doc.to_owned());
+    let directory = doc_ref
+        .and_then(OpenDocument::path)
+        .and_then(|p| p.parent())
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(Path::to_path_buf);
+    let options = FileDialogOptions {
+        title: t.save_markdown_title.into(),
+        directory,
+        file_name: Some(default_name),
+        filters: vec![
+            (
+                "Markdown".into(),
+                vec!["md".into(), "markdown".into(), "mdx".into()],
+            ),
+            (t.all_files_filter.into(), vec!["*".into()]),
+        ],
+        ..Default::default()
+    };
+    tx.save_file(options, move |s: &mut State, result, tx| {
+        save_dialog_result_for_tab(s, tab_id, result, tx);
+    });
+}
+
+pub(crate) fn request_save_as(s: &mut State, tx: &mut Tx) {
+    let tab_id = s.active_tab().id;
+    request_save_as_for_tab(s, tab_id, tx);
+}
+
+pub(crate) fn save_active_document(s: &mut State, tx: &mut Tx) {
+    let tab_id = s.active_tab().id;
+    let existing_path = s.active_document().and_then(|doc| match &doc.origin {
+        DocumentOrigin::File(path) => Some(path.clone()),
+        DocumentOrigin::Untitled => None,
+    });
+    if let Some(path) = existing_path {
+        write_document_to_path_for_tab(s, tab_id, path);
+    } else if s.active_document().is_some() {
+        request_save_as_for_tab(s, tab_id, tx);
+    }
+}
+
+pub(crate) fn execute_close_action_force(s: &mut State, action: UnsavedConfirmAction, tx: &mut Tx) {
+    match action {
+        UnsavedConfirmAction::CloseTab(id) => {
+            s.close_tab_by_id(&id.to_string());
+        }
+        UnsavedConfirmAction::CloseOtherTabs(id) => {
+            s.close_other_tabs(&id.to_string());
+        }
+        UnsavedConfirmAction::CloseTabsToLeft(id) => {
+            s.close_tabs_to_left(&id.to_string());
+        }
+        UnsavedConfirmAction::CloseTabsToRight(id) => {
+            s.close_tabs_to_right(&id.to_string());
+        }
+        UnsavedConfirmAction::CloseWindow => {
+            s.persist_config();
+            tx.close_window();
+        }
+        UnsavedConfirmAction::QuitApp => {
+            s.persist_config();
+            tx.quit();
+        }
+    }
+}
+
+pub(crate) fn continue_pending_save_and_close(
+    s: &mut State,
+    action: UnsavedConfirmAction,
+    tx: &mut Tx,
+) {
+    let dirty_ids = s.dirty_tabs_for(action);
+    for tid in dirty_ids {
+        let path = s
+            .tabs
+            .iter()
+            .find(|t| t.id == tid)
+            .and_then(Tab::as_document)
+            .and_then(OpenDocument::path)
+            .map(Path::to_path_buf);
+        if let Some(path) = path
+            && !write_document_to_path_for_tab(s, tid, path)
+        {
+            s.pending_after_save = None;
+            return;
+        }
+    }
+
+    let remaining = s.dirty_tabs_for(action);
+    if let Some(&first_untitled_id) = remaining.first() {
+        if let Some(idx) = s.tabs.iter().position(|t| t.id == first_untitled_id) {
+            s.commit_active_document_block();
+            s.active = idx;
+        }
+        s.pending_after_save = Some(action);
+        request_save_as_for_tab(s, first_untitled_id, tx);
+    } else {
+        execute_close_action_force(s, action, tx);
+    }
+}
+
+pub(crate) fn handle_close_request(s: &mut State, _tx: &mut Tx) -> CloseResponse {
+    s.reconcile_all_dirty_flags();
+    if s.has_unsaved_documents() {
+        s.tab_context_menu = None;
+        s.settings = None;
+        s.unsaved_confirm = Some(UnsavedConfirmAction::CloseWindow);
+        CloseResponse::Defer
+    } else {
+        s.persist_config();
+        CloseResponse::Close
+    }
+}
+
+pub(crate) fn handle_quit_request(s: &mut State, _tx: &mut Tx) -> QuitResponse {
+    s.reconcile_all_dirty_flags();
+    if s.has_unsaved_documents() {
+        s.tab_context_menu = None;
+        s.settings = None;
+        s.unsaved_confirm = Some(UnsavedConfirmAction::QuitApp);
+        QuitResponse::Defer
+    } else {
+        s.persist_config();
+        QuitResponse::Quit
+    }
+}
+
+pub(crate) fn handle_window_placement(
+    s: &mut State,
+    placement: WindowPlacement,
+    tx: &mut Tx,
+) -> bool {
+    s.record_window_placement(placement, tx);
+    false
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) fn handle_window_geometry(s: &mut State, geometry: WindowGeometry, tx: &mut Tx) -> bool {
+    s.record_window_geometry_sample(
+        geometry.physical_size,
+        geometry.scale_factor,
+        geometry.maximized,
+        geometry.full_screen,
+        tx,
+    );
+    false
+}
+
+pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    s.poll_window_config_save(now);
+    s.poll_dirty_reconciles(now, tx);
+    s.updater.poll(now, tx)
+}

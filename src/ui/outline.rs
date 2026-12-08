@@ -1,0 +1,401 @@
+use std::time::Duration;
+
+use crate::app::*;
+use crate::document::*;
+use crate::i18n::{Language, jump_to_heading, strings};
+use rune::{
+    Color, Cursor, Curve, Easing, El, Orientation, Phase, ScrollSpec, Spring, SpringPair,
+    Transition, Vec2, col, el, memo, row, text,
+};
+use rune_kit::{Kit, ScrollBar};
+
+pub(crate) const OUTLINE_PANEL_WIDTH: f32 = 236.0;
+pub(crate) const OUTLINE_MIN_WIDTH: f32 = 160.0;
+pub(crate) const OUTLINE_MAX_WIDTH: f32 = 480.0;
+pub(crate) const OUTLINE_MIN_CONTENT_WIDTH: f32 = 320.0;
+pub(crate) const OUTLINE_DIVIDER_WIDTH: f32 = 1.0;
+pub(crate) const OUTLINE_HANDLE_WIDTH: f32 = 8.0;
+pub(crate) const OUTLINE_DIVIDER_ACTIVE_WIDTH: f32 = 2.0;
+pub(crate) const OUTLINE_DRAWER_SPRING: Spring = Spring::new(0.28, 0.0);
+pub(crate) const OUTLINE_MINIMAP_LEFT: f32 = 12.0;
+pub(crate) const OUTLINE_MINIMAP_TOP: f32 = 62.0;
+pub(crate) const OUTLINE_MINIMAP_CARD_WIDTH: f32 = 248.0;
+pub(crate) const OUTLINE_SCROLL_SPY_OFFSET: f32 = 96.0;
+
+pub(crate) fn clamp_outline_width(width: f32, body_w: f32) -> f32 {
+    let max_w = (body_w - OUTLINE_DIVIDER_WIDTH - OUTLINE_MIN_CONTENT_WIDTH)
+        .clamp(OUTLINE_MIN_WIDTH, OUTLINE_MAX_WIDTH);
+    width.round().clamp(OUTLINE_MIN_WIDTH, max_w)
+}
+
+pub(crate) fn outline_surface_bg(k: &Kit) -> Color {
+    if k.dark {
+        rune::oklch(0.215, 0.004, 265.0)
+    } else {
+        rune::oklch(0.985, 0.0, 0.0)
+    }
+}
+
+pub(crate) fn outline_panel(
+    headings: &[Heading],
+    active_key: Option<&str>,
+    tab_id: u64,
+    structure_rev: u64,
+    width: f32,
+    lang: Language,
+    k: &Kit,
+) -> El {
+    let t = strings(lang);
+    let c = &k.c;
+    let dark = k.dark;
+    let panel_kit = k.clone();
+    let active_owned = active_key.map(str::to_owned);
+    let list = memo(
+        format!("outline-list-{tab_id}"),
+        (structure_rev, active_owned.clone(), lang, dark),
+        || {
+            let c = &panel_kit.c;
+            let mut list = col().w_full().gap(2.0).padding(8.0).pb(48.0);
+            if headings.is_empty() {
+                list = list.child(
+                    row().w_full().h(32.0).px(10.0).center_y().child(
+                        text(t.no_headings)
+                            .font(panel_kit.ty.small)
+                            .color(c.text_faint),
+                    ),
+                );
+                return list;
+            }
+            for h in headings {
+                let is_active = active_owned.as_deref() == Some(h.key.as_str());
+                let key_for_state = h.key.clone();
+                let key = h.key.clone();
+                let row_key = format!("outline-row-{}", h.key);
+                let label = jump_to_heading(lang, &h.text);
+                let indent = 10.0 + (h.level.saturating_sub(1) as f32) * 14.0;
+                let active_fill = if is_active {
+                    panel_kit.alpha(c.text_base, if dark { 0.10 } else { 0.06 })
+                } else {
+                    Color::TRANSPARENT
+                };
+                list = list.child(
+                    row()
+                        .key(row_key)
+                        .role("button")
+                        .label(label)
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .w_full()
+                        .h(30.0)
+                        .pl(indent)
+                        .pr(8.0)
+                        .center_y()
+                        .radius(5.0)
+                        .fill(active_fill)
+                        .hover(c.hover)
+                        .press(c.pressed)
+                        .on_press_tx(move |s: &mut State, tx| {
+                            if let Some(doc) = s.active_document_mut() {
+                                doc.active_heading = Some(key_for_state.clone());
+                            }
+                            tx.scroll_key_to(key.clone(), 24.0);
+                        })
+                        .child(
+                            text(h.text.clone())
+                                .font(if h.level == 1 || is_active {
+                                    panel_kit.ty.ui_medium
+                                } else {
+                                    panel_kit.ty.ui_compact
+                                })
+                                .color(if h.level == 1 || is_active {
+                                    c.text_base
+                                } else {
+                                    c.text_muted
+                                })
+                                .truncate(),
+                        ),
+                );
+            }
+            list
+        },
+    );
+
+    col()
+        .key("outline-panel")
+        .w(width)
+        .h_full()
+        .fill(outline_surface_bg(k))
+        .child(
+            row()
+                .w_full()
+                .h(52.0)
+                .pl(50.0)
+                .pr(14.0)
+                .center_y()
+                .child(text(t.outline).font(k.ty.small_medium).color(c.text_muted)),
+        )
+        .child(
+            col()
+                .key("outline-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(list)
+                .scroll_bar(k),
+        )
+}
+
+pub(crate) fn outline_resize_handle(
+    outline_w: f32,
+    body_w: f32,
+    dragging: bool,
+    drawer_spring: Spring,
+    lang: Language,
+    k: &Kit,
+) -> El {
+    let overhang = (OUTLINE_HANDLE_WIDTH - OUTLINE_DIVIDER_WIDTH) * 0.5;
+    let inset = (OUTLINE_HANDLE_WIDTH - OUTLINE_DIVIDER_ACTIVE_WIDTH) * 0.5;
+    let mut indicator = el()
+        .key("outline-resize-indicator")
+        .pin(Some(inset), Some(0.0), None, Some(0.0))
+        .w(OUTLINE_DIVIDER_ACTIVE_WIDTH)
+        .fill(k.c.border_focus)
+        .a11y_hidden()
+        .transition(Transition::none());
+    if !dragging {
+        indicator = indicator.group_opacity(0.0, 1.0).group_motion(
+            Curve::tween(0.10, Easing::EASE_OUT),
+            Curve::tween(0.14, Easing::EASE_IN_OUT),
+        );
+    }
+
+    el().key("outline-resize-handle")
+        .role("separator")
+        .orientation(Orientation::Vertical)
+        .label(strings(lang).resize_outline)
+        .cursor(Cursor::ResizeColumn)
+        .pin(Some(outline_w - overhang), Some(0.0), None, Some(0.0))
+        .w(OUTLINE_HANDLE_WIDTH)
+        .fill(Color::TRANSPARENT)
+        .hover_group_pointer()
+        .motion(drawer_spring)
+        .transition(Transition::none())
+        .on_drag(move |s: &mut State, d, tx| match d.phase {
+            Phase::Down => {
+                let start_width = clamp_outline_width(s.outline_width, body_w);
+                s.outline_width = start_width;
+                s.outline_drag = Some(OutlineDragState { start_width });
+            }
+            Phase::Move => {
+                let Some(drag) = s.outline_drag else {
+                    tx.live_only();
+                    return;
+                };
+                let next = clamp_outline_width(drag.start_width + d.dx, body_w);
+                if (next - s.outline_width).abs() > 0.01 {
+                    s.outline_width = next;
+                    tx.instant();
+                } else {
+                    tx.live_only();
+                }
+            }
+            Phase::Up => {
+                let Some(drag) = s.outline_drag.take() else {
+                    return;
+                };
+                if d.cancelled() {
+                    s.outline_width = drag.start_width;
+                    tx.instant();
+                } else {
+                    s.persist_config();
+                }
+            }
+        })
+        .on_double_press(|s: &mut State| {
+            s.outline_drag = None;
+            s.outline_width = OUTLINE_PANEL_WIDTH;
+            s.persist_config();
+        })
+        .child(indicator)
+}
+
+pub(crate) fn outline_minimap(
+    headings: &[Heading],
+    active_key: Option<&str>,
+    expanded: bool,
+    body_h: f32,
+    reduced_motion: bool,
+    lang: Language,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    let h1_dash = k.alpha(c.text_base, if k.dark { 0.36 } else { 0.30 });
+    let sub_dash = k.alpha(c.text_base, if k.dark { 0.22 } else { 0.18 });
+    let row_sub_dash = k.alpha(c.text_base, if k.dark { 0.24 } else { 0.20 });
+
+    let child = if expanded {
+        let mut rows = col().w_full().gap(1.0).padding(6.0);
+        for h in headings {
+            let is_active = active_key == Some(h.key.as_str());
+            let key_for_state = h.key.clone();
+            let key_for_scroll = h.key.clone();
+            let row_key = format!("minimap-row-{}", h.key);
+            let label = jump_to_heading(lang, &h.text);
+            let indent_extra = (h.level.saturating_sub(2).min(3) as f32) * 10.0;
+            let slot_w = 14.0 + indent_extra;
+            let dash_slot = if is_active {
+                let w = if h.level <= 2 { 12.0 } else { 8.0 };
+                row()
+                    .w(slot_w)
+                    .pl(indent_extra)
+                    .center_y()
+                    .child(el().w(w).h(2.0).radius(1.0).fill(k.c.border_focus))
+            } else if h.level == 1 {
+                row()
+                    .w(slot_w)
+                    .center_y()
+                    .child(el().w(12.0).h(1.5).radius(0.75).fill(h1_dash))
+            } else if h.level == 2 {
+                row()
+                    .w(slot_w)
+                    .center_y()
+                    .child(el().w(10.0).h(1.5).radius(0.75).fill(row_sub_dash))
+            } else {
+                row().w(slot_w)
+            };
+
+            rows = rows.child(
+                row()
+                    .key(row_key)
+                    .role("button")
+                    .label(label)
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .h(28.0)
+                    .px(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(6.0)
+                    .hover(c.hover)
+                    .press(c.pressed)
+                    .on_press_tx(move |s: &mut State, tx| {
+                        if let Some(doc) = s.active_document_mut() {
+                            doc.active_heading = Some(key_for_state.clone());
+                        }
+                        tx.scroll_key_to(key_for_scroll.clone(), 24.0);
+                    })
+                    .child(dash_slot)
+                    .child(
+                        text(h.text.clone())
+                            .font(if h.level == 1 || is_active {
+                                k.ty.ui_medium
+                            } else {
+                                k.ty.ui_compact
+                            })
+                            .color(if is_active { c.text_base } else { c.text_muted })
+                            .truncate()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    ),
+            );
+        }
+
+        let card_transition = if reduced_motion {
+            Transition::none()
+        } else {
+            Transition::scale_anchor(0.96, Vec2::new(0.0, 0.0)).springs(SpringPair {
+                enter: Spring::new(0.20, 0.0),
+                exit: Spring::new(0.15, 0.0),
+            })
+        };
+        let border_color = k.alpha(c.text_base, if k.dark { 0.14 } else { 0.09 });
+        let scroll_list = col()
+            .w_full()
+            .max_h((body_h - 130.0).clamp(180.0, 440.0))
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(rows)
+            .scroll_bar(k);
+        let card_inner = col()
+            .w_full()
+            .radius(10.0)
+            .clip_rounded(10.0)
+            .child(scroll_list);
+        k.elevate(
+            col()
+                .key("outline-minimap-card")
+                .w(OUTLINE_MINIMAP_CARD_WIDTH)
+                .radius(10.0)
+                .fill(c.bg_base)
+                .border(1.0, border_color)
+                .transition(card_transition)
+                .child(card_inner),
+            &k.elevation.floating,
+        )
+    } else {
+        let mut dashes = col()
+            .key("outline-minimap")
+            .px(6.0)
+            .py(8.0)
+            .gap(if headings.len() > 24 { 4.0 } else { 6.0 })
+            .max_h((body_h - 140.0).max(160.0))
+            .clip_soft(0.0)
+            .cursor(Cursor::Pointer);
+        let dash_transition = if reduced_motion {
+            Transition::none()
+        } else {
+            Transition::opacity().springs(SpringPair {
+                enter: Spring::new(0.16, 0.0),
+                exit: Spring::new(0.10, 0.0),
+            })
+        };
+        dashes = dashes.transition(dash_transition);
+        for h in headings {
+            let is_active = active_key == Some(h.key.as_str());
+            let (w, height, radius) = match h.level {
+                1 => (16.0, 2.5, 1.25),
+                2 => (11.0, 2.0, 1.0),
+                _ => (7.0, 1.5, 0.75),
+            };
+            let color = if is_active {
+                k.c.border_focus
+            } else if h.level == 1 {
+                h1_dash
+            } else {
+                sub_dash
+            };
+            dashes = dashes.child(
+                el().key(format!("minimap-dash-{}", h.key))
+                    .w(w)
+                    .h(height)
+                    .radius(radius)
+                    .fill(color),
+            );
+        }
+        dashes
+    };
+
+    col()
+        .key("outline-minimap-anchor")
+        .pin(
+            Some(OUTLINE_MINIMAP_LEFT),
+            Some(OUTLINE_MINIMAP_TOP),
+            None,
+            None,
+        )
+        .hover_delays(Duration::from_millis(40), Duration::from_millis(120))
+        .on_hover_change(|s: &mut State, inside, tx| {
+            if s.outline_minimap_open != inside {
+                s.outline_minimap_open = inside;
+            } else {
+                tx.live_only();
+            }
+        })
+        .transition(Transition::none())
+        .child(child)
+}

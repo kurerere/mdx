@@ -1,0 +1,412 @@
+pub(crate) mod code_block;
+pub(crate) mod empty;
+pub(crate) mod outline;
+pub(crate) mod preview;
+pub(crate) mod titlebar;
+
+use crate::app::*;
+use crate::code_lang::code_lang_picker_overlay;
+use crate::document::*;
+use crate::format::{format_toolbar_overlay, is_image_path, markdown_image_for_path};
+use crate::i18n::{Language, strings};
+use crate::rich_md::{EditorBlock, RichBlockKind, new_rich_edit};
+use crate::settings::settings_dialog;
+use crate::slash::{block_menu_overlay, slash_menu_overlay};
+use crate::table::table_toolbar_overlay;
+use crate::ui::empty::*;
+use crate::ui::outline::*;
+use crate::ui::preview::*;
+use crate::ui::titlebar::*;
+use crate::updater;
+use rune::{
+    Color, Cursor, Cx, Edge, El, HelpKey, Icon, Spring, SpringPair, Transition, col, el, row, text,
+};
+use rune_kit::{
+    ControlSize, DialogMetrics, IconButton, IconButtonVariant, Kit, MarkdownStyle, TextAreaMetrics,
+};
+
+pub(crate) const PROSE_MAX_WIDTH: f32 = 760.0;
+pub(crate) const GUTTER_WIDTH: f32 = 68.0;
+pub(crate) const COLUMN_MAX_WIDTH: f32 = PROSE_MAX_WIDTH + GUTTER_WIDTH;
+
+pub(crate) const APP_ICON_LIGHT_PNG: &[u8] = include_bytes!("../../assets/icon-light.png");
+pub(crate) const APP_ICON_DARK_PNG: &[u8] = include_bytes!("../../assets/icon-dark.png");
+
+pub(crate) static MARKDOWN_MARK: Icon = Icon {
+    name: "mdx-mark",
+    view: 64.0,
+    body: concat!(
+        r#"<path d="M 19.8 3.0 H 54.4 C 57.5 3.0 58.0 4.9 55.7 7.2 L 18.2 44.7 C 15.8 47.1 12.8 47.1 10.0 45.2 L 5.0 41.8 C 3.4 40.7 3.0 39.0 3.0 36.8 V 22.8 C 3.0 16.0 10.5 6.8 19.8 3.0 Z" fill="currentColor"/>"#,
+        r#"<path d="M 39.1 29.8 V 54.5 C 39.1 58.6 36.2 61.0 32.0 61.0 H 9.5 C 6.6 61.0 6.1 59.2 8.2 57.1 L 36.6 28.7 C 37.9 27.4 39.1 28.0 39.1 29.8 Z" fill="currentColor"/>"#,
+        r#"<path d="M 42.1 25.0 C 42.1 22.2 44.0 19.4 46.8 17.8 C 48.6 16.8 50.8 17.2 52.8 18.6 L 58.8 22.8 C 60.2 23.8 61.0 25.4 61.0 27.6 V 38.5 C 61.0 47.8 52.6 57.0 44.8 60.3 C 43.1 61.0 42.1 60.1 42.1 58.3 Z" fill="currentColor"/>"#,
+    ),
+};
+
+pub(crate) static SOURCE_CODE_ICON: Icon = Icon {
+    name: "mdx-source-code",
+    view: 24.0,
+    body: r#"<path d="M8 8L3.5 12L8 16M16 8L20.5 12L16 16M13.5 5.5L10.5 18.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub(crate) static PREVIEW_EYE_ICON: Icon = Icon {
+    name: "mdx-preview-eye",
+    view: 24.0,
+    body: concat!(
+        r#"<path d="M2 12s3.8-6.5 10-6.5S22 12 22 12s-3.8 6.5-10 6.5S2 12 2 12Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#,
+        r#"<circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="1.8"/>"#,
+    ),
+};
+
+pub(crate) static GRIP_ICON: Icon = Icon {
+    name: "mdx-grip-dots",
+    view: 16.0,
+    body: concat!(
+        r#"<circle cx="5.5" cy="3.5" r="1.15" fill="currentColor"/>"#,
+        r#"<circle cx="10.5" cy="3.5" r="1.15" fill="currentColor"/>"#,
+        r#"<circle cx="5.5" cy="8" r="1.15" fill="currentColor"/>"#,
+        r#"<circle cx="10.5" cy="8" r="1.15" fill="currentColor"/>"#,
+        r#"<circle cx="5.5" cy="12.5" r="1.15" fill="currentColor"/>"#,
+        r#"<circle cx="10.5" cy="12.5" r="1.15" fill="currentColor"/>"#,
+    ),
+};
+
+pub(crate) fn shortcut_label(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("⌘{key}")
+    } else {
+        format!("Ctrl+{key}")
+    }
+}
+
+pub(crate) fn shortcut_help_keys(key: &'static str) -> [HelpKey; 2] {
+    if cfg!(target_os = "macos") {
+        [HelpKey::cmd(), HelpKey::text(key)]
+    } else {
+        [HelpKey::text("Ctrl"), HelpKey::text(key)]
+    }
+}
+
+pub(crate) fn vertical_rule(k: &Kit) -> El {
+    el().w(1.0).h_full().fill(k.c.border_muted)
+}
+
+pub(crate) fn horizontal_rule(k: &Kit) -> El {
+    el().h(1.0).w_full().fill(k.c.border_muted)
+}
+
+pub(crate) fn markdown_style(k: &Kit, width: f32) -> MarkdownStyle {
+    let hairline = k.alpha(k.c.text_base, if k.dark { 0.18 } else { 0.09 });
+    let soft_fill = k.alpha(k.c.text_base, if k.dark { 0.075 } else { 0.04 });
+    let code_fill = k.alpha(k.c.text_base, if k.dark { 0.09 } else { 0.032 });
+    let thumb = k.alpha(k.c.text_base, if k.dark { 0.30 } else { 0.28 });
+    let thumb_hover = k.alpha(k.c.text_base, if k.dark { 0.48 } else { 0.46 });
+    MarkdownStyle::from_kit(k)
+        .text_width(width)
+        .prose_width(760.0)
+        .prose_center(true)
+        .table_full_width(true)
+        .table_outline(Some(hairline))
+        .table_rules(hairline)
+        .table_header_rule(hairline)
+        .table_header_fill(soft_fill)
+        .table_cell_padding(12.0, 7.0)
+        .table_row_hover(Some(k.c.hover))
+        .table_scroll_bar(thumb, thumb_hover)
+        .inline_code_bg(k.alpha(k.c.text_base, if k.dark { 0.12 } else { 0.06 }))
+        .inline_code_pad(4.0)
+        .code_block(code_fill, hairline)
+        .code_block_padding(14.0, 12.0)
+        .paragraph_margin(0.0, 14.0)
+        .heading_margin(1, 12.0, 16.0)
+        .heading_margin(2, 30.0, 12.0)
+        .list_margin(4.0, 14.0)
+        .quote_margin(12.0, 18.0)
+        .code_margin(12.0, 22.0)
+}
+
+pub(crate) fn document_area(
+    s: &State,
+    document: &OpenDocument,
+    tab_id: u64,
+    lang: Language,
+    k: &Kit,
+    cx: &Cx<State>,
+) -> El {
+    let [body_w, body_h] = cx.layout_size("document-body").unwrap_or([
+        DEFAULT_WINDOW_WIDTH,
+        DEFAULT_WINDOW_HEIGHT - TITLEBAR_HEIGHT - 1.0,
+    ]);
+    let outline_w = clamp_outline_width(s.outline_width, body_w);
+    let dragging_outline = s.outline_drag.is_some();
+    let drawer_spring = if dragging_outline || cx.is_reduced_motion() {
+        Spring::NONE
+    } else {
+        OUTLINE_DRAWER_SPRING
+    };
+    let slot_w = if document.outline_open {
+        outline_w + OUTLINE_DIVIDER_WIDTH
+    } else {
+        0.0
+    };
+    let pane_w = (body_w - slot_w).max(OUTLINE_MIN_CONTENT_WIDTH);
+    let height = (body_h - 66.0).max(160.0);
+
+    let mut outline_slot = el()
+        .key("outline-slot")
+        .w(slot_w)
+        .h_full()
+        .clip_soft(0.0)
+        .motion(drawer_spring);
+    if document.outline_open {
+        let drawer_transition = if dragging_outline || cx.is_reduced_motion() {
+            Transition::none()
+        } else {
+            Transition::move_edge(Edge::Leading)
+                .fade_last(0.15)
+                .springs(SpringPair {
+                    enter: drawer_spring,
+                    exit: drawer_spring,
+                })
+        };
+        outline_slot = outline_slot.child(
+            row()
+                .key("outline-drawer")
+                .pin(Some(0.0), Some(0.0), None, Some(0.0))
+                .w(outline_w + OUTLINE_DIVIDER_WIDTH)
+                .h_full()
+                .motion(drawer_spring)
+                .transition(drawer_transition)
+                .child(outline_panel(
+                    &document.cached_headings,
+                    document.active_heading_key(),
+                    tab_id,
+                    document.structure_rev,
+                    outline_w,
+                    lang,
+                    k,
+                ))
+                .child(vertical_rule(k).key("outline-divider")),
+        );
+    }
+
+    let mut body = row()
+        .key("document-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(outline_slot)
+        .child(match document.mode {
+            DocumentMode::Preview => {
+                preview_content(document, tab_id, lang, k, pane_w, drawer_spring)
+            }
+            DocumentMode::Source => source_content(document, lang, k, height, drawer_spring),
+        });
+    if document.outline_open {
+        body = body.child(outline_resize_handle(
+            outline_w,
+            body_w,
+            dragging_outline,
+            drawer_spring,
+            lang,
+            k,
+        ));
+    } else if document.mode == DocumentMode::Preview
+        && !document.cached_headings.is_empty()
+        && pane_w >= 960.0
+    {
+        body = body.child(outline_minimap(
+            &document.cached_headings,
+            document.active_heading_key(),
+            s.outline_minimap_open,
+            body_h,
+            cx.is_reduced_motion(),
+            lang,
+            k,
+        ));
+    }
+    body = body
+        .child(outline_toggle(document, lang, k))
+        .child(mode_toggle(document, lang, k));
+    if dragging_outline {
+        body = body.child(
+            el().key("outline-drag-shield")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .hit()
+                .cursor(Cursor::ResizeColumn)
+                .fill(Color::TRANSPARENT)
+                .a11y_hidden()
+                .transition(Transition::none()),
+        );
+    }
+    body
+}
+
+pub(crate) fn error_bar(message: &str, lang: Language, k: &Kit) -> El {
+    let t = strings(lang);
+    row()
+        .key("error-bar")
+        .w_full()
+        .h(32.0)
+        .pl(14.0)
+        .pr(6.0)
+        .gap(8.0)
+        .center_y()
+        .justify_between()
+        .fill(k.c.danger.bg)
+        .child(
+            text(message.to_owned())
+                .font(k.ty.small)
+                .color(k.c.danger.fg)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(
+            IconButton::new(k.glyph.close)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .label(t.update_cancel)
+                .on_press(|s: &mut State| s.error = None)
+                .build(k)
+                .key("error-bar-close"),
+        )
+}
+
+pub(crate) fn kit(dark: bool) -> Kit {
+    let mut k = Kit::neutral(dark);
+    if !dark {
+        k.c.page = k.c.bg_base;
+    }
+    k.metrics.dialog = Some(DialogMetrics {
+        radius: 12.0,
+        ..DialogMetrics::kit(&k)
+    });
+    k.metrics.text_area = Some(TextAreaMetrics {
+        style: k.ty.mono,
+        padding: 12.0,
+    });
+    k
+}
+
+pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let dark = s.appearance.theme.is_dark(cx.system_dark());
+    let k = kit(dark);
+    cx.caption_color(k.c.icon_muted);
+    let insets = cx.chrome_insets();
+    let mut root = col()
+        .key("app")
+        .w_full()
+        .h_full()
+        .fill(k.c.page)
+        .child(tab_bar(s, insets, &k, cx))
+        .child(horizontal_rule(&k));
+    if let Some(error) = &s.error {
+        root = root
+            .child(error_bar(error, s.appearance.language, &k))
+            .child(horizontal_rule(&k));
+    }
+    let content = if let Some(document) = s.active_document() {
+        document_area(
+            s,
+            document,
+            s.active_tab().id,
+            s.appearance.language,
+            &k,
+            cx,
+        )
+    } else {
+        empty_state(s, &k)
+    };
+    let base = root
+        .child(content)
+        .child(settings_button(s, &k))
+        .on_drop_hover(|s: &mut State, over, _| s.drag_over = over)
+        .on_drop_files(|s: &mut State, files, _| {
+            s.drag_over = false;
+            if s.active_document().is_some()
+                && files.iter().all(|p| is_image_path(p))
+                && !files.is_empty()
+            {
+                let doc_path = s
+                    .active_document()
+                    .and_then(|d| d.path().map(ToOwned::to_owned));
+                let md = files
+                    .iter()
+                    .map(|p| markdown_image_for_path(p, doc_path.as_deref()))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if let Some(doc) = s.active_document_mut() {
+                    if let Some(fid) = doc.focused_block {
+                        let snap = doc.snapshot_block_for_history(fid);
+                        if let Some(block) = doc.blocks.materialize_by_id_mut(fid) {
+                            match block {
+                                EditorBlock::Rich { edit, .. } => {
+                                    edit.insert(&md);
+                                    doc.bump_block_rev(fid);
+                                    doc.refresh_single_block_metadata(fid);
+                                    doc.mark_blocks_modified();
+                                    doc.record_block_history(snap, false);
+                                }
+                                EditorBlock::Table { table, .. } => {
+                                    let (ar, ac) = table.active_cell;
+                                    if let Some(cell) = table.cell_mut(ar, ac) {
+                                        cell.insert(&md);
+                                        doc.bump_block_rev(fid);
+                                        doc.refresh_single_block_metadata(fid);
+                                        doc.mark_blocks_modified();
+                                        doc.record_block_history(snap, false);
+                                    }
+                                }
+                                EditorBlock::Code { .. }
+                                | EditorBlock::Rule { .. }
+                                | EditorBlock::Html { .. } => {}
+                            }
+                        }
+                    } else if doc.mode == DocumentMode::Source {
+                        doc.ensure_source_snapshot();
+                        doc.edit.insert(&md);
+                        doc.commit_source_snapshot();
+                    } else {
+                        let pos = doc.blocks.len();
+                        let tok = doc.begin_splice_history(pos, pos);
+                        let new_id = doc.alloc_block_id();
+                        doc.blocks.push_block(EditorBlock::Rich {
+                            id: new_id,
+                            kind: RichBlockKind::Paragraph,
+                            edit: new_rich_edit(md, Vec::new()),
+                        });
+                        doc.refresh_block_metadata();
+                        doc.mark_blocks_modified();
+                        doc.finish_splice_history(tok, pos + 1);
+                    }
+                    doc.copied_block = None;
+                }
+                return;
+            }
+            if let Some(path) = files.first() {
+                load_file(s, path);
+            }
+        })
+        .on_paste(|s: &mut State, text, tx| {
+            if let Some(doc) = s.active_document_mut()
+                && doc.mode == DocumentMode::Preview
+                && doc.selection.is_some()
+            {
+                doc.replace_selection_with_text(text, tx);
+            }
+        });
+    let mut overlays = Vec::new();
+    format_toolbar_overlay(s, &k, cx, &mut overlays);
+    table_toolbar_overlay(s, &k, &mut overlays);
+    slash_menu_overlay(s, &k, &mut overlays);
+    block_menu_overlay(s, &k, &mut overlays);
+    code_lang_picker_overlay(s, &k, &mut overlays);
+    tab_context_menu_overlay(s, &k, &mut overlays);
+    let viewport = cx
+        .layout_size("app")
+        .unwrap_or([DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT]);
+    settings_dialog(s, &k, cx.system_dark(), viewport, &mut overlays);
+    unsaved_confirm_dialog(s, &k, &mut overlays);
+    updater::update_dialog(s, &k, viewport, &mut overlays);
+    rune_kit::root(base, overlays)
+}

@@ -1,0 +1,308 @@
+use crate::app::*;
+use crate::i18n::strings;
+use crate::ui::*;
+use rune::{Color, Cursor, El, Icon, TextStyle, col, el, icon, row, text};
+use rune_kit::{Kit, glyphs};
+
+pub(crate) fn empty_surface_tokens(k: &Kit) -> (Color, Color, Color) {
+    let text = k.c.text_base;
+    let hairline = k.alpha(text, if k.dark { 0.14 } else { 0.09 });
+    let btn_bg = if k.dark { k.c.layer_01 } else { k.c.bg_base };
+    let hover_border = k.alpha(text, if k.dark { 0.24 } else { 0.16 });
+    (hairline, btn_bg, hover_border)
+}
+
+pub(crate) struct EmptyPrimaryTokens {
+    pub(crate) fill: Color,
+    pub(crate) hover: Color,
+    pub(crate) pressed: Color,
+    pub(crate) ink: Color,
+    pub(crate) icon: Color,
+    pub(crate) kbd_fill: Color,
+    pub(crate) kbd_border: Color,
+    pub(crate) kbd_ink: Color,
+}
+
+pub(crate) fn empty_primary_tokens(k: &Kit) -> EmptyPrimaryTokens {
+    if k.dark {
+        EmptyPrimaryTokens {
+            fill: rune::oklch(0.875, 0.005, 265.0),
+            hover: k.alpha(k.c.white, 0.35),
+            pressed: k.alpha(k.c.black, 0.10),
+            ink: k.c.page,
+            icon: k.c.page,
+            kbd_fill: k.alpha(k.c.black, 0.08),
+            kbd_border: k.alpha(k.c.black, 0.14),
+            kbd_ink: k.alpha(k.c.page, 0.76),
+        }
+    } else {
+        EmptyPrimaryTokens {
+            fill: k.c.bg_contrast,
+            hover: k.alpha(k.c.white, 0.10),
+            pressed: k.alpha(k.c.black, 0.20),
+            ink: k.c.text_contrast,
+            icon: k.c.text_contrast,
+            kbd_fill: k.alpha(k.c.white, 0.12),
+            kbd_border: k.alpha(k.c.white, 0.16),
+            kbd_ink: k.alpha(k.c.text_contrast, 0.78),
+        }
+    }
+}
+
+pub(crate) fn empty_shortcut_badge(shortcut: String, fill: Color, border: Color, ink: Color) -> El {
+    row()
+        .h(20.0)
+        .px(5.0)
+        .center()
+        .radius(4.0)
+        .fill(fill)
+        .border(0.5, border)
+        .a11y_hidden()
+        .child(
+            text(shortcut)
+                .font(TextStyle::new(11.0, 500.0).lh(12.0))
+                .color(ink),
+        )
+}
+
+pub(crate) fn empty_secondary_button(
+    k: &Kit,
+    key: &str,
+    glyph: &'static Icon,
+    label: &str,
+    shortcut_text: Option<String>,
+    on_press: fn(&mut State),
+) -> El {
+    let c = &k.c;
+    let (hairline, soft_surface, hover_border) = empty_surface_tokens(k);
+    let mut btn = row()
+        .key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .h(38.0)
+        .px(14.0)
+        .center_y()
+        .justify_between()
+        .gap(8.0)
+        .radius(8.0)
+        .fill(soft_surface)
+        .border(1.0, hairline)
+        .hover(c.hover)
+        .press(c.pressed)
+        .hover_border(hover_border)
+        .press_border(hover_border)
+        .on_press(on_press)
+        .child(
+            row()
+                .center_y()
+                .gap(8.0)
+                .min_w(0.0)
+                .a11y_hidden()
+                .child(icon(glyph, 14.0).color(c.icon_muted))
+                .child(
+                    text(label.to_owned())
+                        .font(k.ty.ui_compact)
+                        .color(c.text_base)
+                        .truncate(),
+                ),
+        );
+    if let Some(sc) = shortcut_text {
+        let kbd_fill = k.alpha(c.text_base, if k.dark { 0.07 } else { 0.045 });
+        let kbd_border = k.alpha(c.text_base, if k.dark { 0.12 } else { 0.09 });
+        btn = btn.shortcut_hint(sc.clone()).child(empty_shortcut_badge(
+            sc,
+            kbd_fill,
+            kbd_border,
+            c.text_muted,
+        ));
+    }
+    k.focus_ring(btn, 2.0, 2.0)
+}
+
+pub(crate) fn empty_state(s: &State, k: &Kit) -> El {
+    let t = strings(s.appearance.language);
+    let c = &k.c;
+
+    let foreground = if s.drag_over {
+        col().w_full().grow(1.0).min_h(0.0).center().px(24.0).child(
+            col()
+                .key("drop-indicator")
+                .w(320.0)
+                .h(156.0)
+                .center()
+                .gap(10.0)
+                .radius(12.0)
+                .fill(k.alpha(c.border_focus, if k.dark { 0.12 } else { 0.06 }))
+                .border(1.5, c.border_focus)
+                .child(icon(&glyphs::FILE_TEXT, 22.0).color(c.icon_accent))
+                .child(text(t.drop_to_open).font(k.ty.ui_medium).color(c.text_base)),
+        )
+    } else {
+        let primary = empty_primary_tokens(k);
+        let open_shortcut = shortcut_label("O");
+        let open_btn = row()
+            .key("open-button")
+            .role("button")
+            .label(t.open_file)
+            .shortcut_hint(open_shortcut.clone())
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .w_full()
+            .h(40.0)
+            .px(14.0)
+            .center_y()
+            .justify_between()
+            .gap(8.0)
+            .radius(8.0)
+            .fill(primary.fill)
+            .hover(primary.hover)
+            .press(primary.pressed)
+            .on_press_tx(request_open_file)
+            .child(
+                row()
+                    .center_y()
+                    .gap(8.0)
+                    .min_w(0.0)
+                    .a11y_hidden()
+                    .child(icon(&glyphs::FOLDER_OPEN, 15.0).color(primary.icon))
+                    .child(
+                        text(t.open_file)
+                            .font(k.ty.ui_medium)
+                            .color(primary.ink)
+                            .truncate(),
+                    ),
+            )
+            .child(empty_shortcut_badge(
+                open_shortcut,
+                primary.kbd_fill,
+                primary.kbd_border,
+                primary.kbd_ink,
+            ));
+        let open_btn = k.focus_ring(open_btn, 2.0, 2.0);
+
+        let new_btn = empty_secondary_button(
+            k,
+            "new-document",
+            &glyphs::PLUS,
+            t.new_document,
+            Some(shortcut_label("N")),
+            open_blank_document,
+        );
+
+        let action_group = col()
+            .key("empty-actions")
+            .w(260.0)
+            .gap(8.0)
+            .child(open_btn)
+            .child(new_btn);
+
+        let hero_logo = row()
+            .key("empty-logo")
+            .w(96.0)
+            .h(96.0)
+            .center()
+            .a11y_hidden()
+            .child(icon(&MARKDOWN_MARK, 96.0).color(c.text_base));
+
+        let hero_group = col()
+            .key("empty-hero")
+            .items_center()
+            .gap(28.0)
+            .child(hero_logo)
+            .child(action_group);
+
+        let top_spacer = el().w_full().h(0.0).grow(1.0).min_h(0.0);
+        let mut bottom_slot = col()
+            .w_full()
+            .h(0.0)
+            .grow(1.18)
+            .min_h(0.0)
+            .items_center()
+            .px(24.0);
+
+        if !s.recent.is_empty() {
+            let mut recent_list = col()
+                .key("recent-files")
+                .w(320.0)
+                .pt(24.0)
+                .gap(6.0)
+                .child(horizontal_rule(k))
+                .child(
+                    row().w_full().pt(6.0).px(8.0).child(
+                        text(t.recent_files)
+                            .font(k.ty.small_medium)
+                            .color(c.text_faint),
+                    ),
+                );
+            for (index, path) in s.recent.iter().enumerate() {
+                let name = file_name(path);
+                let parent = parent_name(path);
+                let target = path.clone();
+                let mut item_row = row()
+                    .key(format!("recent-{index}"))
+                    .role("button")
+                    .label(name.clone())
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .h(34.0)
+                    .px(8.0)
+                    .center_y()
+                    .justify_between()
+                    .gap(12.0)
+                    .radius(6.0)
+                    .hover(c.hover)
+                    .press(c.pressed)
+                    .on_press(move |s: &mut State| load_file(s, &target))
+                    .child(
+                        row()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .center_y()
+                            .gap(8.0)
+                            .a11y_hidden()
+                            .child(icon(&glyphs::FILE_TEXT, 14.0).color(c.icon_muted))
+                            .child(
+                                text(name)
+                                    .font(k.ty.ui_compact)
+                                    .color(c.text_base)
+                                    .truncate(),
+                            ),
+                    );
+                if let Some(dir) = parent {
+                    item_row = item_row.child(
+                        text(dir)
+                            .font(k.ty.small)
+                            .color(c.text_faint)
+                            .max_w(140.0)
+                            .truncate()
+                            .a11y_hidden(),
+                    );
+                }
+                recent_list = recent_list.child(k.focus_ring(item_row, 2.0, 2.0));
+            }
+            bottom_slot = bottom_slot.child(recent_list);
+        }
+
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .items_center()
+            .child(top_spacer)
+            .child(hero_group)
+            .child(bottom_slot)
+    };
+
+    col()
+        .key("empty-state")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .fill(c.page)
+        .clip_soft(0.0)
+        .child(foreground)
+}

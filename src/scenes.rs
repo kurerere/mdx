@@ -1,0 +1,301 @@
+use std::path::PathBuf;
+
+use crate::app::*;
+use crate::document::*;
+use crate::i18n::Language;
+use crate::rich_md::{EditorBlock, RichBlockKind, new_rich_edit};
+use crate::settings::{self, SettingsDialogState, Theme};
+use crate::updater;
+
+pub(crate) fn scene_release_info() -> updater::ReleaseInfo {
+    updater::ReleaseInfo {
+        version: "0.2.0".to_owned(),
+        tag: "v0.2.0".to_owned(),
+        notes: concat!(
+            "- Lazy block store with content-fingerprint dirty tracking\n",
+            "- Native Mermaid diagram rendering and live preview\n",
+            "- Smooth incremental updates in the titlebar"
+        )
+        .to_owned(),
+        html_url: "https://github.com/kurerere/mdx/releases/tag/v0.2.0".to_owned(),
+        asset_name: "mdx-v0.2.0-windows-x86_64.zip".to_owned(),
+        download_url:
+            "https://github.com/kurerere/mdx/releases/download/v0.2.0/mdx-v0.2.0-windows-x86_64.zip"
+                .to_owned(),
+        asset_size: Some(12_480_000),
+        checksum_url: None,
+    }
+}
+
+pub(crate) fn set_scene_downloading(s: &mut State, progress: f32) {
+    let rel = scene_release_info();
+    let total = rel.asset_size.unwrap_or(12_480_000);
+    let downloaded = ((total as f64) * f64::from(progress)).round() as u64;
+    s.updater.phase = updater::UpdatePhase::Downloading {
+        release: rel,
+        downloaded,
+        total: Some(total),
+    };
+    s.updater.display_progress = progress;
+    s.updater.target_progress = progress;
+}
+
+pub(crate) fn set_scene_ready(s: &mut State) {
+    s.updater.phase = updater::UpdatePhase::ReadyToRestart {
+        release: scene_release_info(),
+        staged_binary: PathBuf::from("staged-mdx"),
+        staging_dir: PathBuf::from("mdx-staging"),
+    };
+    s.updater.display_progress = 1.0;
+    s.updater.target_progress = 1.0;
+}
+
+fn load_scene_doc(s: &mut State) {
+    let fixture_path = PathBuf::from("README.md");
+    let md = std::fs::read_to_string(&fixture_path).unwrap_or_else(|_| {
+        concat!(
+            "# Document Title\n\n",
+            "Sample scene body paragraph for layout inspection.\n\n",
+            "| Key | Value |\n",
+            "|:--|:--|\n",
+            "| `alpha` | `1` |\n\n",
+            "```rust\n",
+            "fn main() {}\n",
+            "```\n",
+        )
+        .to_owned()
+    });
+    s.tabs = vec![Tab::document(1, OpenDocument::file(md, fixture_path))];
+    s.active = 0;
+    s.next_tab_id = 2;
+}
+
+pub(crate) type SceneEntry = (&'static str, fn(&mut State));
+
+pub(crate) fn app_scenes() -> &'static [SceneEntry] {
+    &[
+        ("light", |s| {
+            load_scene_doc(s);
+            s.appearance.theme = Theme::Light;
+        }),
+        ("dark", |s| {
+            load_scene_doc(s);
+            s.appearance.theme = Theme::Dark;
+        }),
+        ("en", |s| {
+            load_scene_doc(s);
+            s.appearance.language = Language::En;
+        }),
+        ("settings", |s| {
+            s.settings = Some(SettingsDialogState::default());
+        }),
+        ("settings-en", |s| {
+            s.appearance.language = Language::En;
+            s.settings = Some(SettingsDialogState::default());
+        }),
+        ("settings-dark", |s| {
+            s.appearance.theme = Theme::Dark;
+            s.settings = Some(SettingsDialogState::default());
+        }),
+        ("settings-general", |s| {
+            s.open_settings();
+            if let Some(dialog) = &mut s.settings {
+                dialog.section = settings::SettingsSection::General;
+            }
+        }),
+        ("outline", |s| {
+            load_scene_doc(s);
+            if let Some(document) = s.active_document_mut() {
+                document.outline_open = true;
+            }
+        }),
+        ("source", |s| {
+            load_scene_doc(s);
+            if let Some(document) = s.active_document_mut() {
+                document.switch_to_source();
+            }
+        }),
+        ("blank", State::reset_to_empty),
+        ("blank-dark", |s| {
+            s.reset_to_empty();
+            s.appearance.theme = Theme::Dark;
+        }),
+        ("blank-recent", |s| {
+            s.reset_to_empty();
+            s.recent = vec![PathBuf::from("README.md"), PathBuf::from("AGENTS.md")];
+        }),
+        ("multi-tab", |s| {
+            let first = OpenDocument::file(
+                "# First Document\n\nPreview content.\n".to_owned(),
+                PathBuf::from("AGENTS.md"),
+            );
+            let second = OpenDocument::file(
+                "# Second Document\n\nPreview content.\n".to_owned(),
+                PathBuf::from("README.md"),
+            );
+            s.tabs = vec![
+                Tab::document(1, first),
+                Tab::document(2, second),
+                Tab::empty(3),
+            ];
+            s.active = 1;
+            s.next_tab_id = 4;
+        }),
+        ("preview-edit", |s| {
+            load_scene_doc(s);
+            if let Some(document) = s.active_document_mut()
+                && let Some(id) = document.blocks.id_at(1)
+            {
+                document.focus_rich_block(id, Some(12));
+            }
+        }),
+        ("preview-format-bar", |s| {
+            load_scene_doc(s);
+            if let Some(document) = s.active_document_mut()
+                && let Some(EditorBlock::Rich { id, edit, .. }) = document.blocks.materialize_mut(1)
+            {
+                let block_id = *id;
+                let end = 12.min(edit.text.len());
+                edit.set_selection(0, end);
+                edit.focused = true;
+                document.focused_block = Some(block_id);
+            }
+        }),
+        ("preview-table-edit", |s| {
+            load_scene_doc(s);
+            if let Some(document) = s.active_document_mut()
+                && let Some(tid) = document.blocks.first_table_id()
+                && let Some(EditorBlock::Table { table, .. }) =
+                    document.blocks.materialize_by_id_mut(tid)
+            {
+                table.focus_cell(tid, 1, 0);
+                document.focused_block = Some(tid);
+            }
+        }),
+        ("preview-code-edit", |s| {
+            load_scene_doc(s);
+            if let Some(document) = s.active_document_mut()
+                && let Some(cid) = document.blocks.first_code_id()
+                && let Some(EditorBlock::Code { edit, .. }) =
+                    document.blocks.materialize_by_id_mut(cid)
+            {
+                edit.focused = true;
+                document.active_code_block = Some(cid);
+                document.focused_block = Some(cid);
+            }
+        }),
+        ("preview-slash", |s| {
+            load_scene_doc(s);
+            if let Some(document) = s.active_document_mut() {
+                let new_id = document.alloc_block_id();
+                let mut edit = new_rich_edit("/", Vec::new());
+                edit.set_caret(1);
+                edit.focused = true;
+                let pos = 2.min(document.blocks.len());
+                document.blocks.insert_block(
+                    pos,
+                    EditorBlock::Rich {
+                        id: new_id,
+                        kind: RichBlockKind::Paragraph,
+                        edit,
+                    },
+                );
+                document.focused_block = Some(new_id);
+            }
+        }),
+        ("preview-block-menu", |s| {
+            load_scene_doc(s);
+            if let Some(document) = s.active_document_mut() {
+                document.block_menu = Some(1);
+            }
+        }),
+        ("wide-table", |s| {
+            let md = concat!(
+                "## 附录 B: 源码索引\n\n",
+                "| 文件 | 关键函数 | 说明 |\n",
+                "|:--|:--|:--|\n",
+                "| `crates/runtime/src/storage/page_cache.rs` | `mmap()` | MAP_SHARED -> MAP_PRIVATE 映射检查与权限校验 |\n",
+                "| `crates/runtime/src/storage/page_cache.rs:369` | `msync()` | MS_INVALIDATE -> 触发页面缓存失效与磁盘回写 |\n",
+                "| `crates/runtime/src/memory/region_map.rs:190` | `fill_mapped_page()` | 缺页时从文件 pread 读取数据填充物理页面 |\n",
+                "| `crates/runtime/src/memory/region_map.rs:117` | `sync_mapped_region()` | iInval=1 时调用 InvalidateRegionHook 清理映射 |\n",
+                "| `crates/runtime/src/memory/allocator.rs:97` | `invalidate_region_hook()` | 释放物理页，下次访问重新触发缺页异常加载 |\n",
+                "| `crates/runtime/src/io/block_device.rs:191` | `device_pwrite()` | 纯文件驱动写，不经 VMM 映射区域缓存同步 |\n",
+                "| `crates/runtime/src/memory/fault_handler.rs:774` | `handle_shared_fault()` | SHARED 缺页处理与写时回填逻辑 |\n\n",
+                "```rust\n",
+                "let very_long_unbroken_pipeline_call = runtime_manager.prepare_memory_mapped_file_descriptor_with_invalidate_hook(\"crates/runtime/src/memory/region_map.rs\", 190, true, false);\n",
+                "```\n\n",
+                "https://example.invalid/crates/runtime/src/storage/page_cache.rs/very/long/unbroken/path/segment/without/spaces/to/verify/wrapping\n"
+            );
+            let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("wide-table.md"));
+            if let Some(tid) = doc.blocks.first_table_id()
+                && let Some(EditorBlock::Table { table, .. }) =
+                    doc.blocks.materialize_by_id_mut(tid)
+            {
+                table.focus_cell(tid, 1, 0);
+                doc.focused_block = Some(tid);
+            }
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        }),
+        ("update-available", |s| {
+            s.reset_to_empty();
+            s.updater.set_available(scene_release_info());
+        }),
+        ("update-available-dark", |s| {
+            s.reset_to_empty();
+            s.appearance.theme = Theme::Dark;
+            s.updater.set_available(scene_release_info());
+        }),
+        ("update-confirm", |s| {
+            load_scene_doc(s);
+            s.updater.set_available(scene_release_info());
+            s.updater.dialog = Some(updater::UpdateDialogKind::ConfirmUpdate);
+        }),
+        ("update-downloading", |s| {
+            s.reset_to_empty();
+            set_scene_downloading(s, 0.44);
+        }),
+        ("update-downloading-dark", |s| {
+            s.reset_to_empty();
+            s.appearance.theme = Theme::Dark;
+            set_scene_downloading(s, 0.44);
+        }),
+        ("update-ready", |s| {
+            s.reset_to_empty();
+            set_scene_ready(s);
+        }),
+        ("update-ready-dark", |s| {
+            s.reset_to_empty();
+            s.appearance.theme = Theme::Dark;
+            set_scene_ready(s);
+        }),
+        ("update-restart", |s| {
+            load_scene_doc(s);
+            set_scene_ready(s);
+            s.updater.dialog = Some(updater::UpdateDialogKind::ConfirmRestart);
+        }),
+        ("update-changelog", |s| {
+            load_scene_doc(s);
+            let rel = scene_release_info();
+            s.updater.changelog = Some(updater::PendingChangelog {
+                from_version: Some("0.1.2".to_owned()),
+                version: rel.version,
+                tag: rel.tag,
+                notes: rel.notes,
+                html_url: rel.html_url,
+            });
+        }),
+        ("update-changelog-dark", |s| {
+            load_scene_doc(s);
+            s.appearance.theme = Theme::Dark;
+            let rel = scene_release_info();
+            s.updater.changelog = Some(updater::PendingChangelog {
+                from_version: Some("0.1.2".to_owned()),
+                version: rel.version,
+                tag: rel.tag,
+                notes: rel.notes,
+                html_url: rel.html_url,
+            });
+        }),
+    ]
+}

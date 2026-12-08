@@ -1289,10 +1289,12 @@ impl BlockStore {
         }
     }
 
+    #[cfg(any(debug_assertions, test, feature = "dev-scenes"))]
     pub(crate) fn first_code_id(&self) -> Option<u64> {
         self.slots.iter().find(|s| s.is_code()).map(BlockSlot::id)
     }
 
+    #[cfg(any(debug_assertions, test, feature = "dev-scenes"))]
     pub(crate) fn first_table_id(&self) -> Option<u64> {
         self.slots
             .iter()

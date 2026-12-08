@@ -1,0 +1,6443 @@
+#[cfg(test)]
+pub(crate) const TEST_SAMPLE: &str = r#"# Rune Markdown Preview
+
+一个贴近 Claude Desktop 阅读体验的 Markdown 预览器。拖入 `.md` 文件，或从源码模式继续编辑。
+
+## 环境变量
+
+| 环境变量 | 默认值 | 适用范围 | 说明 |
+|:--|:--|:--|:--|
+| `APP_DATA_DIR` | `/var/lib/app` | Core | 数据根目录 |
+| `APP_GRPC_LISTEN` | `0.0.0:1113` | Core | gRPC 监听地址 |
+| `APP_STREAM_LISTEN` | `0.0.0:1114` | Core | 流式 Exec 监听地址 |
+| `APP_LOG_MAX_SIZE` | `5m` | Core | 单个日志文件轮转大小 |
+| `APP_RPC_PORT` | `1112` | RPC | RPC 监听端口 |
+
+## 格式
+
+段落支持 **强调**、*斜体*、`inline code` 和 [链接](https://github.com/anomalyco/rune)。
+
+- 左侧大纲定位章节
+- 代码块带语言标签、复制和折叠
+- 表格、任务列表和引用直接渲染
+
+## 代码
+
+```rust
+fn main() {
+    let document = markdown::load("README.md");
+    for block in document.blocks() {
+        render(block);
+    }
+}
+
+fn render(block: Block) {
+    match block.kind() {
+        BlockKind::Heading => render_heading(block),
+        BlockKind::Table => render_table(block),
+        BlockKind::Code => render_code(block),
+        _ => render_text(block),
+    }
+}
+```
+
+> 拖放 Markdown 文件到窗口任意位置即可打开。
+"#;
+
+mod suite {
+    use super::TEST_SAMPLE;
+    use crate::app::{State, *};
+    use crate::doc_store::*;
+    use crate::document::*;
+
+    use crate::i18n::*;
+    use crate::input::*;
+
+    use crate::rich_md::*;
+    use crate::scenes::scene_release_info;
+
+    use crate::settings::Theme;
+    use crate::slash::*;
+
+    use crate::ui::outline::*;
+
+    use crate::ui::*;
+
+    use crate::{default_editor, selection, settings, table, updater};
+
+    use rune::{
+        ChromeInsets, CloseResponse, Color, Cursor, Env, Key, KeyEvent, Mods, QuitResponse,
+        Runtime, TextStyle, Titlebar, TitlebarAction, Tx, WindowPlacement,
+    };
+    use rune_kit::shell::TabReorder;
+
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    fn runtime() -> Runtime<State> {
+        settings::register_bundled_fonts();
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut state = State::default();
+        state.open_document_in_tab(OpenDocument::file(
+            TEST_SAMPLE.to_owned(),
+            PathBuf::from("README.md"),
+        ));
+        let mut rt = Runtime::new(state, view, DEFAULT_WINDOW_SIZE, env);
+        rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn default_startup_opens_empty_state_without_sample_document() {
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(State::default(), view, DEFAULT_WINDOW_SIZE, env);
+        rt.frame(0.0);
+
+        assert!(rt.state.active_document().is_none());
+        assert!(rt.find("empty-state").is_some());
+        assert!(rt.find("open-button").is_some());
+        assert!(rt.find("new-document").is_some());
+        assert!(rt.find("open-sample").is_none());
+
+        let elements = rt.elements();
+        assert!(
+            !elements
+                .iter()
+                .any(|e| e.key.as_deref() == Some("empty-watermark")),
+            "empty-watermark must be removed"
+        );
+        let rect_of = |key: &str| {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .rect
+        };
+        let state_rect = rect_of("empty-state");
+        let _hero_rect = rect_of("empty-hero");
+        let logo_rect = rect_of("empty-logo");
+        let actions_rect = rect_of("empty-actions");
+        let open_rect = rect_of("open-button");
+        let new_rect = rect_of("new-document");
+
+        let cx = |r: [f32; 4]| r[0] + r[2] * 0.5;
+        assert!(
+            (95.0..=97.0).contains(&logo_rect[2]) && (95.0..=97.0).contains(&logo_rect[3]),
+            "empty-logo must be 96x96 pt, got {:?}",
+            logo_rect
+        );
+        assert!(
+            (cx(logo_rect) - cx(state_rect)).abs() <= 1.0,
+            "logo center x {} must match empty-state center x {}",
+            cx(logo_rect),
+            cx(state_rect)
+        );
+        assert!(
+            (cx(actions_rect) - cx(state_rect)).abs() <= 1.0,
+            "actions center x {} must match empty-state center x {}",
+            cx(actions_rect),
+            cx(state_rect)
+        );
+        assert!(
+            logo_rect[1] + logo_rect[3] + 20.0 <= actions_rect[1],
+            "logo {:?} must sit cleanly above actions {:?}",
+            logo_rect,
+            actions_rect
+        );
+        assert!(
+            (258.0..=262.0).contains(&open_rect[2]) && (258.0..=262.0).contains(&new_rect[2]),
+            "empty buttons must be 260 pt wide: open={}, new={}",
+            open_rect[2],
+            new_rect[2]
+        );
+    }
+
+    fn click(rt: &mut Runtime<State>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    fn dispatch_key(rt: &mut Runtime<State>, ev: KeyEvent) -> bool {
+        let mut captured = false;
+        rt.update_if(|s, tx| {
+            captured = handle_key(s, &ev, tx);
+            captured
+        });
+        if !captured {
+            rt.key(ev);
+        }
+        rt.frame(1.0 / 60.0);
+        captured
+    }
+
+    fn element_info(rt: &Runtime<State>, key: &str) -> rune::ElementInfo {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key:?}"))
+    }
+
+    fn colors_close(a: Color, b: Color) -> bool {
+        (a.r - b.r).abs() < 0.01
+            && (a.g - b.g).abs() < 0.01
+            && (a.b - b.b).abs() < 0.01
+            && (a.a - b.a).abs() < 0.01
+    }
+
+    fn assert_in_viewport(info: &rune::ElementInfo, vp: (f32, f32)) {
+        let label = info.key.as_deref().unwrap_or(info.role);
+        assert!(
+            info.visible[2] > 0.0 && info.visible[3] > 0.0,
+            "{label} must have non-empty visible rect, got {:?}",
+            info.visible
+        );
+        assert!(
+            info.visible[0] >= -0.5
+                && info.visible[1] >= -0.5
+                && info.visible[0] + info.visible[2] <= vp.0 + 0.5
+                && info.visible[1] + info.visible[3] <= vp.1 + 0.5,
+            "{label} visible {:?} escaped viewport {vp:?}",
+            info.visible
+        );
+    }
+
+    fn open_document(s: &State) -> &OpenDocument {
+        s.active_document().expect("a document is open")
+    }
+
+    fn open_document_mut(s: &mut State) -> &mut OpenDocument {
+        s.active_document_mut().expect("a document is open")
+    }
+
+    fn active_tab_key(s: &State) -> String {
+        format!("t-{}", s.active_tab().key_id())
+    }
+
+    fn close_active_tab_button(rt: &mut Runtime<State>) {
+        let tab_key = active_tab_key(&rt.state);
+        let tab_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(tab_key.as_str()))
+            .unwrap_or_else(|| panic!("missing {tab_key}"))
+            .rect;
+        let close_label = strings(rt.state.appearance.language).close_tab;
+        let btn = rt
+            .elements()
+            .into_iter()
+            .find(|e| {
+                e.role == "button"
+                    && e.label.as_deref() == Some(close_label)
+                    && e.rect[0] >= tab_rect[0]
+                    && e.rect[0] + e.rect[2] <= tab_rect[0] + tab_rect[2] + 0.5
+            })
+            .expect("active tab close button mounted");
+        let x = btn.rect[0] + btn.rect[2] * 0.5;
+        let y = btn.rect[1] + btn.rect[3] * 0.5;
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    fn temp_markdown(name: &str, contents: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("mdx-{name}-{}.md", std::process::id()));
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    #[test]
+    fn the_document_viewer_is_mounted() {
+        let rt = runtime();
+        assert!(rt.find("tab-strip").is_some());
+        assert!(rt.find(&active_tab_key(&rt.state)).is_some());
+        assert!(rt.find("new-tab-button").is_some());
+        assert!(rt.find("settings-button").is_some());
+        assert!(rt.find("outline-toggle").is_some());
+        assert!(rt.find("mode-toggle").is_some());
+        assert!(rt.find("theme-switch").is_none());
+        assert!(rt.find("document-toolbar").is_none());
+        assert!(rt.find("markdown-preview").is_some());
+        assert!(rt.find("open-button").is_none());
+    }
+
+    #[test]
+    fn source_mode_edits_the_same_document_shown_in_preview() {
+        let mut rt = runtime();
+        click(&mut rt, "mode-toggle");
+        assert!(rt.find("source-editor").is_some());
+
+        rt.update(|s, _| open_document_mut(s).edit.focused = true);
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Text("## Added live".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        click(&mut rt, "mode-toggle");
+
+        assert!(open_document(&rt.state).edit.text.is_empty());
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .ends_with("## Added live")
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|t| t.contains("Added live"))),
+            "the inserted heading reached the rendered preview"
+        );
+    }
+
+    #[test]
+    fn the_outline_lists_headings_outside_code_fences() {
+        let source = "# One\n\n```md\n# Not a heading\n```\n\n## Two ##\n";
+        let found = headings(source);
+        assert_eq!(
+            found
+                .iter()
+                .map(|h| (h.level, h.text.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(1, "One"), (2, "Two")]
+        );
+
+        let mut rt = runtime();
+        click(&mut rt, "outline-toggle");
+        assert!(rt.find("outline-panel").is_some());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("环境变量")),
+            "the sample heading is visible in the outline"
+        );
+    }
+
+    #[test]
+    fn code_blocks_copy_and_expand() {
+        let mut rt = runtime();
+        assert!(rt.find("copy-code-0").is_some());
+        assert!(rt.find("expand-code-0").is_some());
+
+        rt.update(|_, tx| tx.scroll_key_to("copy-code-0", 120.0));
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "copy-code-0");
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("已复制")),
+            "copying a block gives visible feedback"
+        );
+
+        let collapsed = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("code-frame-0"))
+            .unwrap()
+            .rect[3];
+        let first_code_id = open_document(&rt.state).blocks.first_code_id().unwrap();
+        click(&mut rt, "expand-code-0");
+        assert!(
+            open_document(&rt.state)
+                .expanded_code
+                .contains(&first_code_id)
+        );
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let expanded = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("code-frame-0"))
+            .unwrap()
+            .rect[3];
+        assert!(
+            expanded > collapsed + 50.0,
+            "expanded height {expanded} should exceed collapsed height {collapsed}"
+        );
+    }
+
+    #[test]
+    fn the_outline_shortcut_returns_from_source_to_preview() {
+        let mut rt = runtime();
+        click(&mut rt, "mode-toggle");
+        assert!(rt.find("source-editor").is_some());
+        click(&mut rt, "outline-toggle");
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Preview);
+        assert!(open_document(&rt.state).outline_open);
+        assert!(rt.find("outline-panel").is_some());
+        assert!(rt.find("markdown-preview").is_some());
+    }
+
+    #[test]
+    fn the_tab_close_control_works_from_the_keyboard() {
+        let mut rt = runtime();
+        let tab_key = active_tab_key(&rt.state);
+        rt.update(move |_, tx| tx.focus(tab_key, true));
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Text(" ".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.find("empty-state").is_some());
+        assert!(rt.state.active_document().is_none());
+    }
+
+    #[test]
+    fn closing_the_tab_shows_the_empty_state_and_opening_restores_the_document() {
+        let path = temp_markdown("reopen", "# Reopened\n");
+        let mut rt = runtime();
+        close_active_tab_button(&mut rt);
+
+        assert!(rt.state.active_document().is_none());
+        assert!(rt.find("mode-toggle").is_none());
+        assert!(rt.find("outline-toggle").is_none());
+        assert!(rt.find("markdown-preview").is_none());
+        assert!(rt.find("empty-toolbar").is_none());
+        assert!(rt.find("empty-state").is_some());
+        assert!(rt.find("open-button").is_some());
+        assert!(rt.find("new-document").is_some());
+        assert!(rt.find("open-sample").is_none());
+        assert!(rt.find("theme-switch").is_none());
+        assert!(rt.find("document-toolbar").is_none());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("打开文件")),
+            "the empty state offers one labelled open action"
+        );
+
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(rt.find("empty-state").is_none());
+        assert!(rt.state.active_document().is_some());
+        assert!(rt.find("markdown-preview").is_some());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|t| t.contains("Reopened"))),
+            "the reopened document is rendered"
+        );
+    }
+
+    #[test]
+    fn the_empty_state_open_target_is_large_and_keyboard_operable() {
+        let path = temp_markdown("empty-open", "# Opened from the empty state\n");
+        let mut rt = runtime();
+        close_active_tab_button(&mut rt);
+
+        let target = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("open-button"))
+            .expect("the empty state open target is mounted");
+        assert_eq!(target.role, "button");
+        assert_eq!(target.label.as_deref(), Some("打开文件"));
+        assert!(target.focusable);
+        assert!(
+            (250.0..=270.0).contains(&target.rect[2]),
+            "open target width {} stays in the intended range",
+            target.rect[2]
+        );
+        assert!(
+            (38.0..=44.0).contains(&target.rect[3]),
+            "open target height {} stays in the intended range",
+            target.rect[3]
+        );
+        assert!(rt.find("new-document").is_some());
+        assert!(rt.find("open-sample").is_none());
+
+        rt.update(|_, tx| tx.focus("open-button", true));
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Text(" ".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.file_dialog().is_some(),
+            "keyboard activation requests the open-file dialog"
+        );
+
+        rt.resolve_file_dialog(Some(path.clone())).unwrap();
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+        assert!(rt.find("empty-state").is_none());
+        assert!(rt.find("markdown-preview").is_some());
+    }
+
+    #[test]
+    fn new_document_from_empty_state_clears_errors() {
+        let mut rt = runtime();
+        close_active_tab_button(&mut rt);
+        rt.update(|s, _| s.error = Some("之前的错误".into()));
+        rt.frame(0.0);
+        assert!(rt.find("error-bar").is_some());
+
+        click(&mut rt, "new-document");
+
+        assert_eq!(open_document(&rt.state).edit.text, "");
+        assert_eq!(open_document(&rt.state).path(), None);
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+        assert_eq!(rt.state.error, None);
+        assert!(rt.find("error-bar").is_none());
+        assert!(rt.find("empty-state").is_none());
+        assert!(rt.find("source-editor").is_some());
+    }
+
+    #[test]
+    fn file_dialog_errors_are_shown_in_the_error_bar() {
+        let mut rt = runtime();
+        close_active_tab_button(&mut rt);
+
+        rt.update(|s, _| {
+            open_dialog_result(s, Err(rune::FileDialogError("dialog unavailable".into())));
+        });
+        rt.frame(0.0);
+
+        assert!(rt.find("error-bar").is_some());
+        assert!(
+            rt.elements().iter().any(|e| e
+                .text
+                .as_deref()
+                .is_some_and(|t| t.contains("无法打开文件对话框"))),
+            "the dialog failure is visible"
+        );
+        assert!(rt.find("empty-state").is_some());
+        assert!(rt.state.active_document().is_none());
+    }
+
+    #[test]
+    fn a_failed_open_in_the_empty_state_shows_an_error_without_a_document() {
+        let path =
+            std::env::temp_dir().join(format!("mdx-empty-missing-{}.md", std::process::id()));
+        let mut rt = runtime();
+        close_active_tab_button(&mut rt);
+
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+
+        assert!(rt.find("error-bar").is_some());
+        assert!(rt.find("empty-state").is_some());
+        assert!(rt.state.active_document().is_none());
+        assert!(rt.find("markdown-preview").is_none());
+    }
+
+    #[test]
+    fn source_copy_and_expansion_state_do_not_leak_into_the_next_document() {
+        let mut fixture = String::from("# Reopened\n\n```rust\n");
+        for i in 0..15 {
+            fixture.push_str(&format!("println!(\"{i}\");\n"));
+        }
+        fixture.push_str("```\n");
+        let path = temp_markdown("state-reset", &fixture);
+
+        let mut rt = runtime();
+        rt.update(|_, tx| tx.scroll_key_to("copy-code-0", 120.0));
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "copy-code-0");
+        click(&mut rt, "expand-code-0");
+        click(&mut rt, "mode-toggle");
+        assert!(rt.find("source-editor").is_some());
+
+        close_active_tab_button(&mut rt);
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(rt.find("source-editor").is_none());
+        assert!(rt.find("markdown-preview").is_some());
+        assert!(rt.find("expand-code-0").is_some());
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|t| t.starts_with("展开 "))),
+            "the reopened document starts with its code block collapsed"
+        );
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("已复制")),
+            "the reopened document does not keep copy feedback"
+        );
+    }
+
+    #[test]
+    fn outline_state_does_not_leak_into_the_next_document() {
+        let path = temp_markdown("outline-reset", "# Reopened\n");
+        let mut rt = runtime();
+        click(&mut rt, "outline-toggle");
+        assert!(rt.find("outline-panel").is_some());
+
+        close_active_tab_button(&mut rt);
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(rt.find("markdown-preview").is_some());
+        assert!(rt.find("outline-toggle").is_some());
+        assert!(rt.find("outline-panel").is_none());
+    }
+
+    #[test]
+    fn dropping_a_file_on_the_empty_state_opens_it() {
+        let path = temp_markdown("empty-drop", "# Dropped\n");
+        let mut rt = runtime();
+        close_active_tab_button(&mut rt);
+        assert!(rt.find("empty-state").is_some());
+
+        rt.drop_files(vec![path.clone()], Some((500.0, 360.0)));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(rt.find("empty-state").is_none());
+        assert!(rt.state.active_document().is_some());
+        assert!(rt.find("markdown-preview").is_some());
+    }
+
+    #[test]
+    fn clicking_the_empty_state_open_button_requests_the_file_dialog() {
+        let path = temp_markdown("empty-click-open", "# Clicked open\n");
+        let mut rt = runtime();
+        close_active_tab_button(&mut rt);
+        assert!(rt.find("empty-state").is_some());
+
+        click(&mut rt, "open-button");
+        assert!(
+            rt.file_dialog().is_some(),
+            "clicking the empty state open button requests the file dialog"
+        );
+
+        rt.resolve_file_dialog(Some(path.clone())).unwrap();
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+        assert!(rt.find("empty-state").is_none());
+        assert!(rt.find("markdown-preview").is_some());
+    }
+
+    #[test]
+    fn open_button_only_appears_in_empty_tabs() {
+        let mut rt = runtime();
+        assert!(rt.find("open-button").is_none());
+
+        click(&mut rt, "new-tab-button");
+        assert!(rt.find("empty-state").is_some());
+        assert!(
+            rt.find("open-button").is_some(),
+            "new empty tab shows open-button"
+        );
+
+        click(&mut rt, "open-button");
+        assert!(
+            rt.file_dialog().is_some(),
+            "clicking open-button in a new empty tab requests the file dialog"
+        );
+        rt.resolve_file_dialog(None).unwrap();
+        rt.frame(0.0);
+        assert!(rt.find("empty-state").is_some());
+    }
+
+    #[test]
+    fn new_document_opens_an_untitled_source_editor() {
+        let mut rt = runtime();
+        close_active_tab_button(&mut rt);
+        click(&mut rt, "new-document");
+
+        let document = open_document(&rt.state);
+        assert_eq!(document.title(Language::Zh), "未命名.md");
+        assert_eq!(document.mode, DocumentMode::Source);
+        assert_eq!(document.path(), None);
+        assert!(rt.find("source-editor").is_some());
+        assert!(rt.find("empty-state").is_none());
+    }
+
+    #[test]
+    fn recent_files_appear_in_empty_state_and_reopen_on_click() {
+        let path = temp_markdown("recent-open", "# Recent doc\n");
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        close_active_tab_button(&mut rt);
+        close_active_tab_button(&mut rt);
+
+        assert!(rt.find("recent-files").is_some());
+        assert!(rt.find("recent-0").is_some());
+
+        click(&mut rt, "recent-0");
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(rt.find("empty-state").is_none());
+        assert_eq!(open_document(&rt.state).path(), Some(path.as_path()));
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|t| t.contains("Recent doc"))),
+            "clicking a recent row reopens that file"
+        );
+    }
+
+    #[test]
+    fn shortcuts_open_new_and_close_documents() {
+        let mut rt = runtime();
+        let cmd_mods = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+
+        rt.update(|s, tx| {
+            let ev = KeyEvent {
+                key: Key::Text("w".into()),
+                mods: cmd_mods,
+            };
+            assert!(handle_key(s, &ev, tx));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("empty-state").is_some());
+
+        rt.update(|s, tx| {
+            let ev = KeyEvent {
+                key: Key::Text("n".into()),
+                mods: cmd_mods,
+            };
+            assert!(handle_key(s, &ev, tx));
+        });
+        rt.frame(0.0);
+        assert_eq!(open_document(&rt.state).title(Language::Zh), "未命名.md");
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+
+        rt.update(|s, tx| {
+            let ev = KeyEvent {
+                key: Key::Text("o".into()),
+                mods: cmd_mods,
+            };
+            assert!(handle_key(s, &ev, tx));
+        });
+        rt.frame(0.0);
+        assert!(rt.file_dialog().is_some());
+        rt.resolve_file_dialog(None).unwrap();
+    }
+
+    #[test]
+    fn load_file_replaces_the_document_and_records_the_source() {
+        let path = std::env::temp_dir().join(format!("mdx-load-{}.md", std::process::id()));
+        std::fs::write(&path, "# Loaded\n").unwrap();
+        let mut s = State::default();
+        load_file(&mut s, &path);
+        std::fs::remove_file(&path).unwrap();
+
+        let document = open_document(&s);
+        assert_eq!(document.markdown_text(), "# Loaded\n");
+        assert_eq!(document.path(), Some(path.as_path()));
+        assert_eq!(s.error, None);
+        assert_eq!(document.mode, DocumentMode::Preview);
+    }
+
+    #[test]
+    fn load_file_errors_are_kept_without_losing_the_document() {
+        let path = std::env::temp_dir().join(format!("mdx-missing-{}.md", std::process::id()));
+        let mut s = State::default();
+        open_blank_document(&mut s);
+        let before = open_document(&s).markdown_text();
+        load_file(&mut s, &path);
+        let document = open_document(&s);
+        assert_eq!(document.markdown_text(), before);
+        assert_eq!(document.path(), None);
+        assert!(s.error.as_deref().is_some_and(|e| e.contains("无法读取")));
+    }
+
+    #[test]
+    fn heading_keys_use_rendered_text_and_survive_insertions() {
+        let first = headings("# Intro\n\n## Target **Section** with `code`\n");
+        let second = headings(
+            "# Intro\n\nInserted paragraphs before the target.\n\n## Target **Section** with `code`\n",
+        );
+        assert_eq!(first[1].text, "Target Section with code");
+        assert_eq!(first[1].key, second[1].key);
+        assert_ne!(first[1].offset, second[1].offset);
+
+        let repeated = headings("# Same\n\n# Same\n");
+        assert_ne!(repeated[0].key, repeated[1].key);
+    }
+
+    #[test]
+    fn fenced_code_does_not_create_outline_entries() {
+        let source = "# Real\n\n````md\n# hidden\n```\n# still hidden\n````\n\n~~~~\n## hidden too\n~~~~\n\n## Visible\n";
+        assert_eq!(
+            headings(source)
+                .iter()
+                .map(|h| h.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Real", "Visible"]
+        );
+    }
+
+    #[test]
+    fn setext_headings_use_rendered_inline_text() {
+        let found = headings(concat!(
+            "Title *em*\n=====\n\n",
+            "Multi **bold**\nline `code`\n-----\n\n",
+            "Hard break  \nline\n=====\n"
+        ));
+        assert_eq!(
+            found
+                .iter()
+                .map(|h| (h.level, h.text.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (1, "Title em"),
+                (2, "Multi bold line code"),
+                (1, "Hard break\nline")
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_and_empty_headings_are_not_outline_entries() {
+        let source = "# Root\n\n#\n\n> # Quote\n> Quote setext\n> ============\n\n- # List\n\n  ## Indented list\n\n## After\n";
+        assert_eq!(
+            headings(source)
+                .iter()
+                .map(|h| (h.level, h.text.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(1, "Root"), (2, "After")]
+        );
+    }
+
+    fn assert_outline_row_scrolls(target_block: &str) {
+        let mut document = String::from("# Top\n\n");
+        for i in 0..80 {
+            document.push_str(&format!(
+                "Filler paragraph {i} with enough words to take vertical space.\n\n"
+            ));
+        }
+        document.push_str(target_block);
+        for i in 0..40 {
+            document.push_str(&format!(
+                "Trailing paragraph {i} keeps enough content below the target.\n\n"
+            ));
+        }
+        let heading = headings(&document)
+            .into_iter()
+            .find(|h| h.text == "Target Section")
+            .unwrap();
+
+        let mut rt = runtime();
+        rt.update(move |s, _| {
+            let doc = open_document_mut(s);
+            doc.blocks = BlockStore::from_markdown(document, &mut doc.next_block_id);
+            doc.refresh_block_metadata();
+        });
+        rt.frame(0.0);
+        click(&mut rt, "outline-toggle");
+        click(&mut rt, &format!("outline-row-{}", heading.key));
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let y = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(heading.key.as_str()))
+            .unwrap_or_else(|| panic!("heading key {} is not mounted", heading.key))
+            .rect[1];
+        assert!(y < 180.0, "target heading should move near the top, y={y}");
+    }
+
+    #[test]
+    fn clicking_an_outline_row_scrolls_to_its_heading() {
+        assert_outline_row_scrolls("  ## Target **Section**\n\n");
+    }
+
+    #[test]
+    fn clicking_a_setext_outline_row_scrolls_to_its_heading() {
+        assert_outline_row_scrolls("Target **Section**\n-----\n\n");
+    }
+
+    #[test]
+    fn settings_dialog_opens_from_button_and_shortcut_and_closes() {
+        let mut rt = runtime();
+        assert!(rt.find("settings-panel").is_none());
+
+        click(&mut rt, "settings-button");
+        assert!(rt.find("settings-panel").is_some());
+        assert!(rt.find("settings-nav-appearance").is_some());
+        assert!(rt.find("theme-card-light").is_some());
+        assert!(rt.find("theme-card-dark").is_some());
+        assert!(rt.find("theme-system").is_some());
+        assert!(rt.find("code-font-picker-trigger").is_some());
+        assert!(rt.find("base-font-picker-trigger").is_some());
+
+        click(&mut rt, "settings-close");
+        assert!(rt.find("settings-panel").is_none());
+
+        let cmd_mods = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        rt.update(|s, tx| {
+            let ev = KeyEvent {
+                key: Key::Text(",".into()),
+                mods: cmd_mods,
+            };
+            assert!(handle_key(s, &ev, tx));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("settings-panel").is_some());
+
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("settings-panel").is_none());
+
+        close_active_tab_button(&mut rt);
+        assert!(rt.find("empty-state").is_some());
+        click(&mut rt, "settings-button");
+        assert!(rt.find("settings-panel").is_some());
+
+        rt.update(|s, tx| {
+            let ev = KeyEvent {
+                key: Key::Text(",".into()),
+                mods: cmd_mods,
+            };
+            assert!(handle_key(s, &ev, tx));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("settings-panel").is_none());
+    }
+
+    struct StubDefaultEditor {
+        status: std::sync::Mutex<default_editor::DefaultEditorStatus>,
+        result: std::sync::Mutex<Result<default_editor::SetDefaultOutcome, String>>,
+    }
+
+    struct StubDefaultEditorBackend(Arc<StubDefaultEditor>);
+
+    impl StubDefaultEditor {
+        fn new(
+            status: default_editor::DefaultEditorStatus,
+            result: Result<default_editor::SetDefaultOutcome, String>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                status: std::sync::Mutex::new(status),
+                result: std::sync::Mutex::new(result),
+            })
+        }
+    }
+
+    impl default_editor::DefaultEditorBackend for StubDefaultEditorBackend {
+        fn status(&self) -> default_editor::DefaultEditorStatus {
+            *self.0.status.lock().unwrap()
+        }
+
+        fn set_as_default(&self) -> Result<default_editor::SetDefaultOutcome, String> {
+            let res = self.0.result.lock().unwrap().clone();
+            if matches!(res, Ok(default_editor::SetDefaultOutcome::SetImmediately)) {
+                *self.0.status.lock().unwrap() = default_editor::DefaultEditorStatus::Default;
+            }
+            res
+        }
+    }
+
+    #[test]
+    fn settings_general_section_switches_and_sets_default_md_editor_immediately() {
+        let stub = StubDefaultEditor::new(
+            default_editor::DefaultEditorStatus::NotDefault,
+            Ok(default_editor::SetDefaultOutcome::SetImmediately),
+        );
+        for (vp, scale) in [(DEFAULT_WINDOW_SIZE, 1.0), (MIN_WINDOW_SIZE, 1.25)] {
+            let env = Env {
+                system_dark: false,
+                scale,
+            };
+            let mut rt = Runtime::new(State::default(), view, vp, env);
+            rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
+            let backend_stub = Arc::clone(&stub);
+            *backend_stub.status.lock().unwrap() = default_editor::DefaultEditorStatus::NotDefault;
+            rt.update(move |s, _| {
+                s.default_editor_backend = Arc::new(StubDefaultEditorBackend(backend_stub));
+            });
+            rt.frame(0.0);
+
+            click(&mut rt, "settings-button");
+            assert!(rt.find("settings-nav-general").is_some());
+            click(&mut rt, "settings-nav-general");
+            assert!(rt.find("setting-default-editor").is_some());
+            let btn = element_info(&rt, "set-default-md-editor");
+            assert_in_viewport(&btn, vp);
+            for el in rt.elements() {
+                if el.path.contains("settings-panel") && !el.truncate && el.text.is_some() {
+                    assert!(
+                        !el.text_cut,
+                        "general settings text {:?} unexpectedly cut at {vp:?}@{scale}",
+                        el.text
+                    );
+                }
+            }
+
+            click(&mut rt, "set-default-md-editor");
+            assert!(rt.find("set-default-md-editor").is_none());
+            assert!(rt.find("default-md-editor-status").is_some());
+            assert!(rt.find("default-md-editor-feedback").is_none());
+            let status_has_zh = rt.elements().into_iter().any(|el| {
+                el.path.contains("default-md-editor-status")
+                    && el.text.as_deref() == Some("已是默认")
+            });
+            assert!(status_has_zh, "expected ZH active default status text");
+
+            rt.update(|s, _| s.appearance.language = Language::En);
+            rt.frame(0.0);
+            let status_has_en = rt.elements().into_iter().any(|el| {
+                el.path.contains("default-md-editor-status")
+                    && el.text.as_deref() == Some("Default")
+            });
+            assert!(status_has_en, "expected EN active default status text");
+        }
+    }
+
+    #[test]
+    fn settings_default_md_editor_opens_system_settings_and_refreshes_on_focus() {
+        let stub = StubDefaultEditor::new(
+            default_editor::DefaultEditorStatus::NotDefault,
+            Ok(default_editor::SetDefaultOutcome::OpenedSystemSettings),
+        );
+        let mut rt = runtime();
+        let backend_stub = Arc::clone(&stub);
+        rt.update(move |s, _| {
+            s.default_editor_backend = Arc::new(StubDefaultEditorBackend(backend_stub));
+        });
+        rt.frame(0.0);
+
+        click(&mut rt, "settings-button");
+        click(&mut rt, "settings-nav-general");
+        click(&mut rt, "set-default-md-editor");
+
+        assert!(rt.find("set-default-md-editor").is_some());
+        let feedback = element_info(&rt, "default-md-editor-feedback");
+        assert_eq!(
+            feedback.text.as_deref(),
+            Some(strings(Language::Zh).default_md_editor_opened_settings)
+        );
+
+        *stub.status.lock().unwrap() = default_editor::DefaultEditorStatus::Default;
+        rt.update(|s, _| s.refresh_default_editor_status());
+        rt.frame(0.0);
+
+        assert!(rt.find("set-default-md-editor").is_none());
+        assert!(rt.find("default-md-editor-status").is_some());
+        assert!(rt.find("default-md-editor-feedback").is_none());
+    }
+
+    #[test]
+    fn settings_default_md_editor_handles_error_and_unsupported_states() {
+        let stub = StubDefaultEditor::new(
+            default_editor::DefaultEditorStatus::NotDefault,
+            Err("access denied".to_owned()),
+        );
+        let mut rt = runtime();
+        let backend_stub = Arc::clone(&stub);
+        rt.update(move |s, _| {
+            s.default_editor_backend = Arc::new(StubDefaultEditorBackend(backend_stub));
+        });
+        rt.frame(0.0);
+
+        click(&mut rt, "settings-button");
+        click(&mut rt, "settings-nav-general");
+        click(&mut rt, "set-default-md-editor");
+
+        assert!(rt.find("set-default-md-editor").is_some());
+        let feedback = element_info(&rt, "default-md-editor-feedback");
+        assert_eq!(
+            feedback.text.as_deref(),
+            Some("无法设为默认编辑器：access denied")
+        );
+
+        *stub.status.lock().unwrap() = default_editor::DefaultEditorStatus::Unsupported;
+        rt.update(|s, _| s.refresh_default_editor_status());
+        rt.frame(0.0);
+
+        assert!(rt.find("set-default-md-editor").is_none());
+        let status = element_info(&rt, "default-md-editor-status");
+        assert_eq!(
+            status.text.as_deref(),
+            Some(strings(Language::Zh).default_md_editor_unsupported)
+        );
+    }
+
+    #[test]
+    fn settings_switches_light_dark_and_system_themes() {
+        for system_dark in [true, false] {
+            let env = Env {
+                system_dark,
+                scale: 2.0,
+            };
+            let mut rt = Runtime::new(State::default(), view, DEFAULT_WINDOW_SIZE, env);
+            rt.frame(0.0);
+
+            click(&mut rt, "settings-button");
+            let k_light = kit(false);
+            assert_eq!(rt.state.appearance.theme, Theme::Light);
+            assert!(rt.find("theme-card-light-check").is_some());
+            assert!(rt.find("theme-card-dark-check").is_none());
+            assert!(
+                element_info(&rt, "theme-card-light")
+                    .border_color
+                    .is_some_and(|c| colors_close(c, k_light.c.border_focus)),
+                "light card must use focus border when Light is selected"
+            );
+            assert!(
+                element_info(&rt, "theme-card-dark")
+                    .border_color
+                    .is_some_and(|c| colors_close(c, k_light.c.border_base)),
+                "dark card must use base border when Light is selected"
+            );
+
+            click(&mut rt, "theme-card-dark");
+            let k_dark = kit(true);
+            assert_eq!(rt.state.appearance.theme, Theme::Dark);
+            assert!(rt.find("theme-card-light-check").is_none());
+            assert!(rt.find("theme-card-dark-check").is_some());
+            assert!(
+                element_info(&rt, "theme-card-dark")
+                    .border_color
+                    .is_some_and(|c| colors_close(c, k_dark.c.border_focus)),
+                "dark card must use focus border when Dark is selected"
+            );
+            assert!(
+                element_info(&rt, "theme-card-light")
+                    .border_color
+                    .is_some_and(|c| colors_close(c, k_dark.c.border_base)),
+                "light card must use base border when Dark is selected"
+            );
+
+            click(&mut rt, "theme-card-light");
+            let k_explicit_light = kit(false);
+            assert_eq!(rt.state.appearance.theme, Theme::Light);
+            assert!(rt.find("theme-card-light-check").is_some());
+            assert!(rt.find("theme-card-dark-check").is_none());
+            assert!(
+                element_info(&rt, "theme-card-light")
+                    .border_color
+                    .is_some_and(|c| colors_close(c, k_explicit_light.c.border_focus))
+            );
+            assert!(
+                element_info(&rt, "theme-card-dark")
+                    .border_color
+                    .is_some_and(|c| colors_close(c, k_explicit_light.c.border_base))
+            );
+
+            click(&mut rt, "theme-system");
+            let k_sys = kit(system_dark);
+            assert_eq!(rt.state.appearance.theme, Theme::System);
+            assert!(rt.state.appearance.theme.is_dark(true));
+            assert!(!rt.state.appearance.theme.is_dark(false));
+            assert!(rt.find("theme-card-light-check").is_none());
+            assert!(rt.find("theme-card-dark-check").is_none());
+            assert!(
+                element_info(&rt, "theme-card-light")
+                    .border_color
+                    .is_some_and(|c| colors_close(c, k_sys.c.border_base)),
+                "light card must not show focus border in System mode"
+            );
+            assert!(
+                element_info(&rt, "theme-card-dark")
+                    .border_color
+                    .is_some_and(|c| colors_close(c, k_sys.c.border_base)),
+                "dark card must not show focus border in System mode"
+            );
+
+            click(&mut rt, "theme-system");
+            if system_dark {
+                assert_eq!(rt.state.appearance.theme, Theme::Dark);
+                assert!(rt.find("theme-card-light-check").is_none());
+                assert!(rt.find("theme-card-dark-check").is_some());
+            } else {
+                assert_eq!(rt.state.appearance.theme, Theme::Light);
+                assert!(rt.find("theme-card-light-check").is_some());
+                assert!(rt.find("theme-card-dark-check").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn key_capture_dispatch_routes_shortcuts_and_focused_input_consistently() {
+        let mut rt = runtime();
+        let cmd_mods = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text(",".into()),
+                mods: cmd_mods,
+            },
+        ));
+        assert!(rt.find("settings-panel").is_some());
+
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        assert!(rt.find("settings-panel").is_none());
+
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("/".into()),
+                mods: cmd_mods,
+            },
+        ));
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+        assert!(rt.find("source-editor").is_some());
+
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("/".into()),
+                mods: cmd_mods,
+            },
+        ));
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Preview);
+
+        let para_id = open_document(&rt.state).blocks.id_at(1).unwrap();
+        click(&mut rt, &format!("rich-block-{para_id}"));
+        let before_len = open_document(&rt.state)
+            .blocks
+            .with_block(1, open_document(&rt.state).focused_block, |b| match b {
+                EditorBlock::Rich { edit, .. } => edit.text.len(),
+                _ => 0,
+            })
+            .unwrap();
+        assert!(!dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("Z".into()),
+                mods: Mods::default(),
+            },
+        ));
+        let after_len = open_document(&rt.state)
+            .blocks
+            .with_block(1, open_document(&rt.state).focused_block, |b| match b {
+                EditorBlock::Rich { edit, .. } => edit.text.len(),
+                _ => 0,
+            })
+            .unwrap();
+        assert_eq!(after_len, before_len + 1);
+
+        assert!(!dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        ));
+        assert!(open_document(&rt.state).focused_block.is_none());
+    }
+
+    #[test]
+    fn core_scenes_satisfy_theme_contrast_and_viewport_invariants() {
+        for (vp, scale) in [
+            (DEFAULT_WINDOW_SIZE, 2.0),
+            (MIN_WINDOW_SIZE, 1.0),
+            ((960.0, 640.0), 1.25),
+        ] {
+            let env = Env {
+                system_dark: false,
+                scale,
+            };
+            let mut rt = Runtime::new(State::default(), view, vp, env);
+            rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
+            rt.frame(0.0);
+
+            assert_in_viewport(&element_info(&rt, "settings-button"), vp);
+            assert_in_viewport(&element_info(&rt, "new-tab-button"), vp);
+            assert_in_viewport(&element_info(&rt, "open-button"), vp);
+            assert_in_viewport(&element_info(&rt, "new-document"), vp);
+            for el in rt.elements() {
+                if !el.truncate && el.text.is_some() {
+                    assert!(
+                        !el.text_cut,
+                        "empty state text {:?} unexpectedly cut at {vp:?}@{scale}",
+                        el.text
+                    );
+                }
+            }
+
+            rt.update(|s, _| {
+                s.open_document_in_tab(OpenDocument::file(
+                    TEST_SAMPLE.to_owned(),
+                    PathBuf::from("README.md"),
+                ));
+            });
+            rt.frame(0.0);
+            let light_page_fill = element_info(&rt, "content-pane").fill;
+            assert!(colors_close(light_page_fill, kit(false).c.page));
+            assert_in_viewport(&element_info(&rt, "settings-button"), vp);
+            assert_in_viewport(&element_info(&rt, "mode-toggle"), vp);
+            assert_in_viewport(&element_info(&rt, "outline-toggle"), vp);
+
+            rt.update(|s, _| s.appearance.theme = Theme::Dark);
+            for _ in 0..30 {
+                rt.frame(1.0 / 60.0);
+            }
+            let dark_page_fill = element_info(&rt, "content-pane").fill;
+            assert!(colors_close(dark_page_fill, kit(true).c.page));
+            assert!(
+                !colors_close(light_page_fill, dark_page_fill),
+                "dark theme must change page background fill"
+            );
+            let para_id = open_document(&rt.state).blocks.id_at(1).unwrap();
+            let para_info = element_info(&rt, &format!("rich-block-{para_id}"));
+            if let Some(tc) = para_info.text_color {
+                assert!(
+                    !colors_close(tc, dark_page_fill),
+                    "dark mode paragraph text color must contrast with page fill"
+                );
+            }
+
+            click(&mut rt, "outline-toggle");
+            assert_in_viewport(&element_info(&rt, "outline-panel"), vp);
+            assert_in_viewport(&element_info(&rt, "mode-toggle"), vp);
+
+            click(&mut rt, "mode-toggle");
+            assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+            assert_in_viewport(&element_info(&rt, "source-editor"), vp);
+
+            click(&mut rt, "settings-button");
+            let settings_panel = element_info(&rt, "settings-panel");
+            assert_in_viewport(&settings_panel, vp);
+            assert!(colors_close(settings_panel.fill, kit(true).c.bg_base));
+            for el in rt.elements() {
+                if el.path.contains("settings-panel") && !el.truncate && el.text.is_some() {
+                    assert!(
+                        !el.text_cut,
+                        "settings text {:?} unexpectedly cut at {vp:?}@{scale}",
+                        el.text
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn settings_font_pickers_update_font_families_and_escape_closes_picker_first() {
+        let mut rt = runtime();
+        click(&mut rt, "settings-button");
+
+        click(&mut rt, "code-font-picker-trigger");
+        assert!(
+            rt.state
+                .settings
+                .as_ref()
+                .expect("settings open")
+                .code_font_picker
+                .is_open()
+        );
+
+        let first_code_font = rune::text::installed_families()
+            .iter()
+            .find(|f| f.monospace() && !f.name().trim().is_empty())
+            .or_else(|| {
+                rune::text::installed_families()
+                    .iter()
+                    .find(|f| !f.name().trim().is_empty())
+            })
+            .map(|f| f.name().to_owned());
+
+        if let Some(font_name) = first_code_font {
+            let opt_key = format!("code-font-picker-option-{font_name}");
+            assert!(
+                rt.find(&opt_key).is_some(),
+                "expected option {opt_key} to be mounted in open code font picker"
+            );
+            click(&mut rt, &opt_key);
+            assert_eq!(
+                rt.state.appearance.code_font.as_deref(),
+                Some(font_name.as_str())
+            );
+            assert!(rt.text.families().1.contains(&font_name));
+        }
+
+        click(&mut rt, "code-font-picker-trigger");
+        let bundled_code_key = format!("code-font-picker-option-{}", settings::BUNDLED_CODE_FONT);
+        assert!(
+            rt.find(&bundled_code_key).is_some(),
+            "expected bundled code font option {bundled_code_key} to be mounted"
+        );
+        click(&mut rt, &bundled_code_key);
+        assert_eq!(
+            rt.state.appearance.code_font.as_deref(),
+            Some(settings::BUNDLED_CODE_FONT)
+        );
+        assert!(rt.text.families().1.contains(settings::BUNDLED_CODE_FONT));
+
+        let first_base_font = rune::text::installed_families()
+            .iter()
+            .find(|f| !f.monospace() && !f.name().trim().is_empty())
+            .or_else(|| {
+                rune::text::installed_families()
+                    .iter()
+                    .find(|f| !f.name().trim().is_empty())
+            })
+            .map(|f| f.name().to_owned());
+
+        click(&mut rt, "base-font-picker-trigger");
+        assert!(
+            rt.state
+                .settings
+                .as_ref()
+                .expect("settings open")
+                .base_font_picker
+                .is_open()
+        );
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            !rt.state
+                .settings
+                .as_ref()
+                .expect("settings remain open after closing picker")
+                .base_font_picker
+                .is_open()
+        );
+        assert!(rt.find("settings-panel").is_some());
+
+        click(&mut rt, "base-font-picker-trigger");
+        let bundled_base_key = format!(
+            "base-font-picker-option-{}",
+            settings::BUNDLED_BASE_LATIN_FONT
+        );
+        assert!(
+            rt.find(&bundled_base_key).is_some(),
+            "expected bundled base font option {bundled_base_key} to be mounted"
+        );
+        click(&mut rt, &bundled_base_key);
+        assert_eq!(
+            rt.state.appearance.base_font.as_deref(),
+            Some(settings::BUNDLED_BASE_LATIN_FONT)
+        );
+        assert!(
+            rt.text
+                .families()
+                .0
+                .contains(settings::BUNDLED_BASE_LATIN_FONT)
+        );
+
+        if let Some(font_name) = first_base_font {
+            click(&mut rt, "base-font-picker-trigger");
+            let opt_key = format!("base-font-picker-option-{font_name}");
+            assert!(
+                rt.find(&opt_key).is_some(),
+                "expected option {opt_key} to be mounted in open base font picker"
+            );
+            click(&mut rt, &opt_key);
+            assert_eq!(
+                rt.state.appearance.base_font.as_deref(),
+                Some(font_name.as_str())
+            );
+            assert!(rt.text.families().0.contains(&font_name));
+        }
+
+        click(&mut rt, "base-font-picker-trigger");
+        click(&mut rt, "base-font-picker-option-");
+        assert_eq!(rt.state.appearance.base_font, None);
+
+        click(&mut rt, "code-font-picker-trigger");
+        click(&mut rt, "code-font-picker-option-");
+        assert_eq!(rt.state.appearance.code_font, None);
+        assert_eq!(
+            rt.text.families(),
+            (settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT)
+        );
+
+        rt.update(|_, tx| {
+            tx.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
+        });
+        rt.frame(0.0);
+    }
+
+    #[test]
+    fn bundled_default_font_stack_shapes_and_measures_latin_cjk_and_code() {
+        settings::register_bundled_fonts();
+        let mut text = rune::text::TextSystem::new(
+            &[],
+            (settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT),
+        );
+
+        assert_eq!(
+            text.resolved_family(rune::Family::Sans).as_deref(),
+            Some(settings::BUNDLED_BASE_LATIN_FONT)
+        );
+        assert_eq!(
+            text.resolved_family(rune::Family::Mono).as_deref(),
+            Some(settings::BUNDLED_CODE_FONT)
+        );
+
+        let sans_style = TextStyle::new(14.0, 400.0);
+        let mono_style = TextStyle::new(12.5, 400.0).family(rune::Family::Mono);
+
+        let latin_layout = text.layout_live("Hello macOS", sans_style, 2.0);
+        let cjk_layout = text.layout_live("你好鸿蒙字体", sans_style, 2.0);
+        let code_layout = text.layout_live("let x = 42;", mono_style, 2.0);
+
+        assert_eq!(
+            rune::text::resolved_family_of(&rune::text::TextLayout::Single(latin_layout))
+                .as_deref(),
+            Some(settings::BUNDLED_BASE_LATIN_FONT)
+        );
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        assert!(
+            rune::text::resolved_family_of(&rune::text::TextLayout::Single(cjk_layout)).is_some(),
+            "expected system CJK fallback font on Windows/macOS"
+        );
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let _ = cjk_layout;
+        assert_eq!(
+            rune::text::resolved_family_of(&rune::text::TextLayout::Single(code_layout)).as_deref(),
+            Some(settings::BUNDLED_CODE_FONT)
+        );
+
+        let (latin_w, latin_h, cjk_w, cjk_h, code_w, code_h) = rune::text::lend(&mut text, || {
+            let (lw, lh) = rune::text::measure("Hello macOS", &[], sans_style, None);
+            let (cw, ch) = rune::text::measure("你好鸿蒙字体", &[], sans_style, None);
+            let (mw, mh) = rune::text::measure("let x = 42;", &[], mono_style, None);
+            (lw, lh, cw, ch, mw, mh)
+        });
+        assert!(latin_w > 0.0 && latin_h > 0.0);
+        assert!(cjk_w > 0.0 && cjk_h > 0.0);
+        assert!(code_w > 0.0 && code_h > 0.0);
+    }
+
+    #[test]
+    fn settings_font_picker_closes_on_outside_clicks_without_leaking_or_closing_dialog() {
+        let mut rt = runtime();
+        click(&mut rt, "settings-button");
+        click(&mut rt, "theme-card-dark");
+        assert_eq!(rt.state.appearance.theme, Theme::Dark);
+
+        // 1. Clicking inside the dialog outside the open picker closes only the picker
+        //    and does not activate the underlying control.
+        click(&mut rt, "code-font-picker-trigger");
+        assert!(
+            rt.state
+                .settings
+                .as_ref()
+                .expect("settings open")
+                .code_font_picker
+                .is_open()
+        );
+        click(&mut rt, "theme-card-light");
+        assert!(
+            !rt.state
+                .settings
+                .as_ref()
+                .expect("settings remain open")
+                .code_font_picker
+                .is_open()
+        );
+        assert!(rt.find("settings-panel").is_some());
+        assert_eq!(
+            rt.state.appearance.theme,
+            Theme::Dark,
+            "outside click must not pass through to theme-card-light"
+        );
+
+        // 2. Clicking the other font trigger while one picker is open closes the first
+        //    without opening both simultaneously.
+        click(&mut rt, "code-font-picker-trigger");
+        assert!(
+            rt.state
+                .settings
+                .as_ref()
+                .expect("settings open")
+                .code_font_picker
+                .is_open()
+        );
+        click(&mut rt, "base-font-picker-trigger");
+        let dialog = rt.state.settings.as_ref().expect("settings remain open");
+        assert!(!dialog.code_font_picker.is_open());
+        assert!(!dialog.base_font_picker.is_open());
+
+        // 3. Clicking the outer window backdrop closes only the open picker first,
+        //    then a second outer click closes the settings dialog.
+        click(&mut rt, "code-font-picker-trigger");
+        assert!(
+            rt.state
+                .settings
+                .as_ref()
+                .expect("settings open")
+                .code_font_picker
+                .is_open()
+        );
+        rt.pointer_down(10.0, 10.0);
+        rt.pointer_up(10.0, 10.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            !rt.state
+                .settings
+                .as_ref()
+                .expect("settings remain open after first backdrop click")
+                .code_font_picker
+                .is_open()
+        );
+        assert!(rt.find("settings-panel").is_some());
+
+        rt.pointer_down(10.0, 10.0);
+        rt.pointer_up(10.0, 10.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("settings-panel").is_none());
+    }
+
+    #[test]
+    fn settings_modal_font_picker_supports_typing_filter_and_selection() {
+        let mut rt = runtime();
+        click(&mut rt, "settings-button");
+        click(&mut rt, "code-font-picker-trigger");
+
+        let target_font = rune::text::installed_families()
+            .iter()
+            .find(|f| f.monospace() && !f.name().trim().is_empty())
+            .or_else(|| {
+                rune::text::installed_families()
+                    .iter()
+                    .find(|f| !f.name().trim().is_empty())
+            })
+            .map(|f| f.name().to_owned());
+
+        if let Some(font_name) = target_font {
+            let prefix: String = font_name.chars().take(4).collect();
+            rt.key(KeyEvent {
+                key: Key::Text(prefix),
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+
+            let opt_key = format!("code-font-picker-option-{font_name}");
+            assert!(
+                rt.find(&opt_key).is_some(),
+                "filtered option {opt_key} should be mounted"
+            );
+            click(&mut rt, &opt_key);
+            assert_eq!(
+                rt.state.appearance.code_font.as_deref(),
+                Some(font_name.as_str())
+            );
+            assert!(rt.text.families().1.contains(&font_name));
+        }
+
+        rt.update(|s, tx| {
+            s.appearance.code_font = None;
+            s.appearance.base_font = None;
+            tx.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
+        });
+        rt.frame(0.0);
+    }
+
+    #[test]
+    fn outline_toggle_floats_without_reserving_a_sidebar_column() {
+        let mut rt = runtime();
+        assert!(rt.find("outline-rail").is_none());
+
+        let pane_closed = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("content-pane"))
+            .expect("content-pane mounted")
+            .rect;
+        assert_eq!(pane_closed[0], 0.0);
+        assert_eq!(pane_closed[2], DEFAULT_WINDOW_WIDTH);
+
+        let toggle_closed = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("outline-toggle"))
+            .expect("outline-toggle mounted")
+            .rect;
+
+        click(&mut rt, "outline-toggle");
+        assert!(rt.find("outline-panel").is_some());
+
+        let toggle_open = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("outline-toggle"))
+            .expect("outline-toggle remains mounted")
+            .rect;
+        assert_eq!(
+            (toggle_open[0], toggle_open[1]),
+            (toggle_closed[0], toggle_closed[1])
+        );
+    }
+
+    #[test]
+    fn merged_titlebar_and_tab_bar_share_one_row_and_clear_window_controls() {
+        let mut rt = runtime();
+        let caption_width = Titlebar::CAPTION_BUTTON_WIDTH * 3.0;
+        let mut insets = ChromeInsets::default();
+        insets.trailing = caption_width;
+        insets.height = TITLEBAR_HEIGHT;
+        rt.set_chrome_insets(insets);
+        rt.frame(0.0);
+
+        let bar = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("tab-bar"))
+            .expect("tab-bar mounted")
+            .rect;
+        assert_eq!(bar[1], 0.0);
+        assert_eq!(bar[3], TITLEBAR_HEIGHT);
+
+        let tab_key = active_tab_key(&rt.state);
+        let tab = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(tab_key.as_str()))
+            .expect("active tab mounted")
+            .rect;
+        assert!(tab[1] >= 0.0 && tab[1] + tab[3] <= TITLEBAR_HEIGHT);
+
+        let new_tab = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("new-tab-button"))
+            .expect("new-tab-button mounted")
+            .rect;
+        assert!(new_tab[1] >= 0.0 && new_tab[1] + new_tab[3] <= TITLEBAR_HEIGHT);
+        assert!(new_tab[0] + new_tab[2] <= DEFAULT_WINDOW_WIDTH - caption_width);
+
+        let drag_x = (new_tab[0] + new_tab[2] + (DEFAULT_WINDOW_WIDTH - caption_width)) * 0.5;
+        let drag_y = TITLEBAR_HEIGHT * 0.5;
+        rt.pointer_down(drag_x, drag_y);
+        rt.pointer_move(drag_x + 12.0, drag_y);
+        rt.pointer_up(drag_x + 12.0, drag_y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.take_titlebar_action(), Some(TitlebarAction::Drag));
+
+        let tab_text_x = tab[0] + 16.0;
+        let tab_text_y = tab[1] + tab[3] * 0.5;
+        rt.pointer_down(tab_text_x, tab_text_y);
+        rt.pointer_up(tab_text_x, tab_text_y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.take_titlebar_action(), None);
+        assert!(rt.find(&tab_key).is_some());
+
+        close_active_tab_button(&mut rt);
+        assert_eq!(rt.take_titlebar_action(), None);
+        assert!(rt.find("empty-state").is_some());
+        assert!(rt.find("theme-switch").is_none());
+
+        let empty_new_tab = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("new-tab-button"))
+            .expect("missing new-tab-button in empty state")
+            .rect;
+        let empty_drag_x =
+            (empty_new_tab[0] + empty_new_tab[2] + (DEFAULT_WINDOW_WIDTH - caption_width)) * 0.5;
+        let empty_drag_y = TITLEBAR_HEIGHT * 0.5;
+        rt.pointer_down(empty_drag_x, empty_drag_y);
+        rt.pointer_move(empty_drag_x + 12.0, empty_drag_y);
+        rt.pointer_up(empty_drag_x + 12.0, empty_drag_y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.take_titlebar_action(), Some(TitlebarAction::Drag));
+    }
+
+    #[test]
+    fn mode_toggle_floats_at_top_right_with_tooltip_and_toggles_source() {
+        let mut rt = runtime();
+        let preview_toggle = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("mode-toggle"))
+            .expect("mode-toggle mounted in preview");
+        assert_eq!(preview_toggle.role, "button");
+        assert_eq!(preview_toggle.label.as_deref(), Some("源码"));
+        assert!(
+            preview_toggle
+                .help
+                .as_deref()
+                .is_some_and(|h| h.contains("源码"))
+        );
+        assert_eq!(
+            preview_toggle.rect,
+            [DEFAULT_WINDOW_WIDTH - 46.0, 49.0, 32.0, 32.0]
+        );
+
+        click(&mut rt, "mode-toggle");
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+        assert!(rt.find("source-editor").is_some());
+
+        let source_toggle = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("mode-toggle"))
+            .expect("mode-toggle mounted in source");
+        assert_eq!(source_toggle.label.as_deref(), Some("预览"));
+        assert!(
+            source_toggle
+                .help
+                .as_deref()
+                .is_some_and(|h| h.contains("预览"))
+        );
+        assert_eq!(
+            source_toggle.rect,
+            [DEFAULT_WINDOW_WIDTH - 46.0, 49.0, 32.0, 32.0]
+        );
+
+        let cmd_mods = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        rt.update(|s, tx| {
+            let ev = KeyEvent {
+                key: Key::Text("/".into()),
+                mods: cmd_mods,
+            };
+            assert!(handle_key(s, &ev, tx));
+        });
+        rt.frame(0.0);
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Preview);
+        assert!(rt.find("markdown-preview").is_some());
+    }
+
+    #[test]
+    fn settings_gear_floats_at_bottom_left_in_document_and_empty_states() {
+        let mut rt = runtime();
+        let assert_bottom_left = |rt: &Runtime<State>| {
+            let gear = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("settings-button"))
+                .expect("settings-button mounted")
+                .rect;
+            assert_eq!(gear, [10.0, DEFAULT_WINDOW_HEIGHT - 42.0, 32.0, 32.0]);
+        };
+
+        assert_bottom_left(&rt);
+        click(&mut rt, "outline-toggle");
+        assert!(rt.find("outline-panel").is_some());
+        assert_bottom_left(&rt);
+
+        close_active_tab_button(&mut rt);
+        assert!(rt.find("empty-state").is_some());
+        assert_bottom_left(&rt);
+
+        click(&mut rt, "settings-button");
+        assert!(rt.find("settings-panel").is_some());
+        click(&mut rt, "settings-button");
+        assert!(rt.find("settings-panel").is_none());
+    }
+
+    #[test]
+    fn tabs_support_new_switch_open_dedup_reorder_and_close() {
+        let path_a = temp_markdown("tabs-a", "# Alpha\n");
+        let path_b = temp_markdown("tabs-b", "# Beta\n");
+        let mut rt = runtime();
+
+        assert_eq!(rt.state.tabs.len(), 1);
+        assert!(rt.find("open-button").is_none());
+
+        click(&mut rt, "new-tab-button");
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.state.tabs.len(), 2);
+        assert_eq!(rt.state.active, 1);
+        assert!(rt.find("empty-state").is_some());
+        assert!(rt.find("open-button").is_some());
+        let sample_key = format!("t-{}", rt.state.tabs[0].key_id());
+        assert!(rt.find(&sample_key).is_some());
+
+        rt.update(|s, _| load_file(s, &path_a));
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.state.tabs.len(), 2);
+        assert_eq!(open_document(&rt.state).path(), Some(path_a.as_path()));
+        assert!(rt.find("open-button").is_none());
+
+        click(&mut rt, &sample_key);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.state.active, 0);
+        click(&mut rt, "mode-toggle");
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+
+        let key_a = format!("t-{}", rt.state.tabs[1].key_id());
+        click(&mut rt, &key_a);
+        assert_eq!(rt.state.active, 1);
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Preview);
+
+        rt.update(|s, _| load_file(s, &path_b));
+        rt.frame(0.0);
+        assert_eq!(rt.state.tabs.len(), 3);
+        assert_eq!(rt.state.active, 2);
+        assert_eq!(open_document(&rt.state).path(), Some(path_b.as_path()));
+
+        rt.update(|s, _| load_file(s, &path_a));
+        rt.frame(0.0);
+        assert_eq!(rt.state.tabs.len(), 3);
+        assert_eq!(rt.state.active, 1);
+        assert_eq!(open_document(&rt.state).path(), Some(path_a.as_path()));
+
+        rt.update(|s, _| {
+            s.reorder_tab(TabReorder {
+                id: s.tabs[1].key_id(),
+                from: 1,
+                to: 0,
+            });
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.active, 0);
+        assert_eq!(open_document(&rt.state).path(), Some(path_a.as_path()));
+
+        close_active_tab_button(&mut rt);
+        assert_eq!(rt.state.tabs.len(), 2);
+        assert_eq!(rt.state.active, 0);
+
+        close_active_tab_button(&mut rt);
+        assert_eq!(rt.state.tabs.len(), 1);
+        close_active_tab_button(&mut rt);
+        assert_eq!(rt.state.tabs.len(), 1);
+        assert!(rt.state.tabs[0].is_empty());
+        assert!(rt.find("open-button").is_some());
+
+        let has_close_in_only_empty = rt
+            .elements()
+            .into_iter()
+            .any(|e| e.role == "button" && e.label.as_deref() == Some("关闭标签页"));
+        assert!(!has_close_in_only_empty);
+
+        std::fs::remove_file(&path_a).unwrap();
+        std::fs::remove_file(&path_b).unwrap();
+    }
+
+    #[test]
+    fn tab_shortcuts_create_cycle_jump_and_close_tabs() {
+        let path_b = temp_markdown("shortcut-tabs-b", "# Second\n");
+        let mut rt = runtime();
+        let cmd_mods = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        let ctrl_mods = Mods {
+            ctrl: true,
+            ..Mods::default()
+        };
+        let ctrl_shift_mods = Mods {
+            ctrl: true,
+            shift: true,
+            ..Mods::default()
+        };
+
+        rt.update(|s, tx| {
+            let ev = KeyEvent {
+                key: Key::Text("t".into()),
+                mods: cmd_mods,
+            };
+            assert!(handle_key(s, &ev, tx));
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.tabs.len(), 2);
+        assert_eq!(rt.state.active, 1);
+
+        rt.update(|s, _| load_file(s, &path_b));
+        rt.frame(0.0);
+        std::fs::remove_file(&path_b).unwrap();
+
+        rt.update(|s, tx| {
+            let ev = KeyEvent {
+                key: Key::Text("1".into()),
+                mods: cmd_mods,
+            };
+            assert!(handle_key(s, &ev, tx));
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.active, 0);
+
+        rt.update(|s, tx| {
+            let ev = KeyEvent {
+                key: Key::Text("9".into()),
+                mods: cmd_mods,
+            };
+            assert!(handle_key(s, &ev, tx));
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.active, 1);
+
+        rt.update(|s, tx| {
+            let ev = KeyEvent {
+                key: Key::Tab,
+                mods: ctrl_mods,
+            };
+            assert!(handle_key(s, &ev, tx));
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.active, 0);
+
+        rt.update(|s, tx| {
+            let ev = KeyEvent {
+                key: Key::Tab,
+                mods: ctrl_shift_mods,
+            };
+            assert!(handle_key(s, &ev, tx));
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.active, 1);
+
+        rt.update(|s, tx| {
+            let ev = KeyEvent {
+                key: Key::Text("w".into()),
+                mods: cmd_mods,
+            };
+            assert!(handle_key(s, &ev, tx));
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.tabs.len(), 1);
+    }
+
+    #[test]
+    fn clicking_a_preview_block_edits_directly_without_modal_or_raw_markdown() {
+        let mut rt = runtime();
+        assert!(!open_document(&rt.state).is_dirty());
+        assert!(rt.find("active-block-input").is_none());
+
+        let para_id = open_document(&rt.state).blocks.id_at(1).unwrap();
+        let para_key = format!("rich-block-{para_id}");
+        click(&mut rt, &para_key);
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        rt.key(KeyEvent {
+            key: Key::Text("（已就地编辑）".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(open_document(&rt.state).is_dirty());
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("继续编辑。（已就地编辑）")
+        );
+
+        let doc = open_document(&rt.state);
+        let fmt_para = (0..doc.blocks.len())
+            .find_map(|i| {
+                doc.blocks.with_block(i, None, |b| {
+                    b.rich_edit()
+                        .filter(|e| e.text.contains("段落支持"))
+                        .map(|e| e.text.clone())
+                })?
+            })
+            .expect("formatted paragraph");
+        assert!(!fmt_para.contains("**"));
+        assert!(!fmt_para.contains("`inline code`"));
+    }
+
+    #[test]
+    fn clicking_a_code_block_opens_inline_code_editor_and_preserves_fences() {
+        let mut rt = runtime();
+        let (code_idx, code_id) = {
+            let doc = open_document(&rt.state);
+            (0..doc.blocks.len())
+                .find(|&i| doc.blocks.is_code_at(i))
+                .map(|i| (i, doc.blocks.id_at(i).unwrap()))
+                .expect("sample has code block")
+        };
+        let block_key = format!("preview-block-{code_idx}");
+        rt.update(|_, tx| tx.scroll_key_to(block_key.clone(), 140.0));
+        rt.frame(1.0 / 60.0);
+
+        click(&mut rt, &format!("code-block-{code_id}"));
+        assert!(rt.find(&format!("code-editor-{code_id}")).is_some());
+        assert!(rt.find("finish-code-edit").is_some());
+
+        rt.key(KeyEvent {
+            key: Key::Text("\n// inline edited".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        click(&mut rt, "finish-code-edit");
+
+        assert!(rt.find(&format!("code-editor-{code_id}")).is_none());
+        let text = open_document(&rt.state).markdown_text();
+        assert!(text.contains("```rust\n"));
+        assert!(text.contains("// inline edited\n```"));
+    }
+
+    #[test]
+    fn clicking_a_task_checkbox_toggles_markdown_source_directly() {
+        let path = temp_markdown(
+            "task-toggle",
+            "# Tasks\n\n- [ ] First task\n- [x] Done task\n",
+        );
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(!open_document(&rt.state).is_dirty());
+        let task_id = {
+            let doc = open_document(&rt.state);
+            (0..doc.blocks.len())
+                .find_map(|i| {
+                    doc.blocks.with_block(i, None, |b| match b {
+                        EditorBlock::Rich {
+                            id,
+                            kind: RichBlockKind::Task { checked: false, .. },
+                            ..
+                        } => Some(*id),
+                        _ => None,
+                    })?
+                })
+                .expect("unchecked task")
+        };
+        click(&mut rt, &format!("task-check-{task_id}"));
+
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("- [x] First task")
+        );
+        assert!(open_document(&rt.state).is_dirty());
+    }
+
+    #[test]
+    fn ctrl_s_saves_file_and_clears_dirty_indicator_and_prompts_for_untitled() {
+        let path = temp_markdown("save-test", "# Original\n\nBody text.\n");
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+
+        let body_id = open_document(&rt.state).blocks.id_at(1).unwrap();
+        click(&mut rt, &format!("rich-block-{body_id}"));
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        rt.key(KeyEvent {
+            key: Key::Text(" Updated".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(open_document(&rt.state).is_dirty());
+        let cmd_mods = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        rt.update(|s, tx| {
+            let ev = KeyEvent {
+                key: Key::Text("s".into()),
+                mods: cmd_mods,
+            };
+            assert!(handle_key(s, &ev, tx));
+        });
+        rt.frame(0.0);
+
+        assert!(!open_document(&rt.state).is_dirty());
+        let disk = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(disk, "# Original\n\nBody text. Updated\n");
+        std::fs::remove_file(&path).unwrap();
+
+        click(&mut rt, "new-tab-button");
+        click(&mut rt, "new-document");
+        rt.update(|s, tx| {
+            let ev = KeyEvent {
+                key: Key::Text("s".into()),
+                mods: cmd_mods,
+            };
+            assert!(handle_key(s, &ev, tx));
+        });
+        rt.frame(0.0);
+        assert!(rt.file_dialog().is_some());
+        rt.resolve_file_dialog(None).unwrap();
+    }
+
+    #[test]
+    fn clicking_append_area_adds_new_paragraph_in_preview() {
+        let path = temp_markdown("append-test", "# Title\n\nExisting.\n");
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        click(&mut rt, "append-block-area");
+        rt.key(KeyEvent {
+            key: Key::Text("Appended line".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("Appended line")
+        );
+    }
+
+    #[test]
+    fn slash_menu_filters_navigates_and_converts_block_types() {
+        let path = temp_markdown("slash-test", "# Top\n\nBody.\n");
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        click(&mut rt, "block-add-0");
+        rt.key(KeyEvent {
+            key: Key::Text("/".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("slash-menu").is_some());
+        assert!(rt.find("slash-item-h1").is_some());
+
+        rt.key(KeyEvent {
+            key: Key::Text("code".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("slash-item-code").is_some());
+        assert!(rt.find("slash-item-h1").is_none());
+
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("slash-menu").is_none());
+        let code_id = open_document(&rt.state)
+            .blocks
+            .first_code_id()
+            .expect("converted to code");
+        assert!(rt.find(&format!("code-editor-{code_id}")).is_some());
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("```\n```")
+        );
+
+        click(&mut rt, "block-add-0");
+        rt.key(KeyEvent {
+            key: Key::Text("/h2".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("slash-menu").is_none());
+        let ok = open_document(&rt.state)
+            .blocks
+            .with_block(1, None, |heading| {
+                matches!(
+                    heading,
+                    EditorBlock::Rich {
+                        kind: RichBlockKind::Heading(2),
+                        edit,
+                        ..
+                    } if edit.text.is_empty()
+                )
+            })
+            .unwrap_or(false);
+        assert!(ok);
+    }
+
+    #[test]
+    fn input_rules_and_cross_block_enter_backspace_tab_flow_work_like_feishu() {
+        let path = temp_markdown("feishu-flow", "# Top\n");
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        click(&mut rt, "block-add-0");
+        rt.key(KeyEvent {
+            key: Key::Text("[] Watch".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(
+            open_document(&rt.state)
+                .blocks
+                .with_block(1, None, |b| matches!(
+                    b,
+                    EditorBlock::Rich {
+                        kind: RichBlockKind::Task { level: 0, checked: false },
+                        edit,
+                        ..
+                    } if edit.text == "Watch"
+                ))
+                .unwrap_or(false)
+        );
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("- [ ] Watch")
+        );
+
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(
+            open_document(&rt.state)
+                .blocks
+                .with_block(1, None, |b| matches!(
+                    b,
+                    EditorBlock::Rich {
+                        kind: RichBlockKind::Task { level: 1, .. },
+                        ..
+                    }
+                ))
+                .unwrap_or(false)
+        );
+
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(open_document(&rt.state).blocks.len(), 3);
+        assert!(
+            open_document(&rt.state)
+                .blocks
+                .with_block(2, None, |b| matches!(
+                    b,
+                    EditorBlock::Rich {
+                        kind: RichBlockKind::Task {
+                            level: 1,
+                            checked: false
+                        },
+                        ..
+                    }
+                ))
+                .unwrap_or(false)
+        );
+
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(
+            open_document(&rt.state)
+                .blocks
+                .with_block(2, None, |b| matches!(
+                    b,
+                    EditorBlock::Rich {
+                        kind: RichBlockKind::Paragraph,
+                        ..
+                    }
+                ))
+                .unwrap_or(false)
+        );
+
+        rt.key(KeyEvent {
+            key: Key::Text("`fmt`".into()),
+            mods: Mods::default(),
+        });
+        rt.key(KeyEvent {
+            key: Key::Text(" **bold**".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            open_document(&rt.state)
+                .blocks
+                .with_block(2, None, |b| b.rich_edit().unwrap().text.clone())
+                .unwrap(),
+            "fmt bold"
+        );
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("`fmt` **bold**")
+        );
+
+        click(&mut rt, "block-add-2");
+        rt.key(KeyEvent {
+            key: Key::Text("```rust".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("```rust\n```")
+        );
+    }
+
+    #[test]
+    fn block_add_button_inserts_new_paragraph_below_and_focuses_it() {
+        let path = temp_markdown("block-add", "# First\n\nLast.\n");
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        click(&mut rt, "block-add-0");
+        rt.key(KeyEvent {
+            key: Key::Text("Middle".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+
+        assert_eq!(
+            open_document(&rt.state).markdown_text(),
+            "# First\n\nMiddle\n\nLast.\n"
+        );
+    }
+
+    #[test]
+    fn block_handle_menu_converts_moves_duplicates_and_deletes_blocks() {
+        let path = temp_markdown("block-menu-ops", "# First\n\nSecond.\n");
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        click(&mut rt, "block-drag-1");
+        assert!(rt.find("block-menu").is_some());
+        click(&mut rt, "block-convert-h2");
+        assert_eq!(
+            open_document(&rt.state).markdown_text(),
+            "# First\n\n## Second.\n"
+        );
+
+        click(&mut rt, "block-drag-1");
+        click(&mut rt, "block-menu-up");
+        assert!(rt.find("block-menu").is_none());
+        assert_eq!(
+            open_document(&rt.state).markdown_text(),
+            "## Second.\n\n# First\n"
+        );
+
+        click(&mut rt, "block-drag-0");
+        click(&mut rt, "block-menu-duplicate");
+        assert_eq!(
+            open_document(&rt.state).markdown_text(),
+            "## Second.\n\n## Second.\n\n# First\n"
+        );
+
+        click(&mut rt, "block-drag-0");
+        click(&mut rt, "block-menu-delete");
+        assert_eq!(
+            open_document(&rt.state).markdown_text(),
+            "## Second.\n\n# First\n"
+        );
+    }
+
+    #[test]
+    fn dragging_block_handle_reorders_blocks_losslessly() {
+        let path = temp_markdown("block-drag-reorder", "# First\n\nSecond.\n\nThird.\n");
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        let (x, y) = rt.find("block-drag-0").expect("block-drag-0 mounted");
+        let b1_y = rt
+            .find("preview-block-1")
+            .expect("preview-block-1 mounted")
+            .1;
+        let b2_y = rt
+            .find("preview-block-2")
+            .expect("preview-block-2 mounted")
+            .1;
+        let drop_y = b2_y + 12.0;
+
+        rt.pointer_down(x, y);
+        rt.pointer_move(x, (y + b1_y) * 0.5);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(x, drop_y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("block-drop-indicator").is_some());
+        rt.pointer_up(x, drop_y);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert!(rt.find("block-drop-indicator").is_none());
+        assert_eq!(
+            open_document(&rt.state).markdown_text(),
+            "Second.\n\nThird.\n\n# First\n"
+        );
+    }
+
+    #[test]
+    fn format_toolbar_mounts_on_selection_with_block_picker_marks_and_link_popover() {
+        let mut rt = runtime();
+        let para_id = open_document(&rt.state).blocks.id_at(1).unwrap();
+        click(&mut rt, &format!("rich-block-{para_id}"));
+        assert!(rt.find("format-toolbar").is_none());
+
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(1) else {
+                panic!("expected rich block");
+            };
+            let pos = edit.text.find("Claude Desktop").unwrap();
+            edit.set_selection(pos, pos + "Claude Desktop".len());
+            edit.focused = true;
+            doc.focused_block = Some(para_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("format-toolbar").is_some());
+        assert!(rt.find("format-block-type").is_some());
+
+        click(&mut rt, "format-bold");
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("**Claude Desktop**")
+        );
+        assert!(rt.find("format-toolbar").is_some());
+
+        click(&mut rt, "format-bold");
+        assert!(
+            !open_document(&rt.state)
+                .markdown_text()
+                .contains("**Claude Desktop**")
+        );
+
+        rt.key(KeyEvent {
+            key: Key::Command('i'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("*Claude Desktop*")
+        );
+
+        rt.key(KeyEvent {
+            key: Key::Command('e'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("*`Claude Desktop`*")
+        );
+
+        rt.key(KeyEvent {
+            key: Key::Command('x'),
+            mods: Mods {
+                cmd: true,
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("*~~`Claude Desktop`~~*")
+        );
+
+        click(&mut rt, "format-block-type");
+        assert!(rt.find("format-block-menu").is_some());
+        click(&mut rt, "format-block-h2");
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("## 一个贴近 *~~`Claude Desktop`~~*")
+        );
+
+        click(&mut rt, "format-link");
+        assert!(rt.find("link-popover").is_some());
+        rt.key(KeyEvent {
+            key: Key::Text("https://feishu.cn".into()),
+            mods: Mods::default(),
+        });
+        click(&mut rt, "link-apply");
+        assert!(rt.find("link-popover").is_none());
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("[*~~`Claude Desktop`~~*](https://feishu.cn)")
+        );
+    }
+
+    #[test]
+    fn smart_paste_converts_url_to_rich_link_and_local_images_in_preview_editor() {
+        let dir = std::env::temp_dir().join("mdx_smart_paste_test");
+        let _ = std::fs::create_dir_all(dir.join("assets"));
+        let doc_path = dir.join("note.md");
+        let img_path = dir.join("assets").join("shot.png");
+        std::fs::write(&doc_path, "Read the guide.\n").unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &doc_path));
+        rt.frame(0.0);
+        let _ = std::fs::remove_file(&doc_path);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let block_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        click(&mut rt, &format!("rich-block-{block_id}"));
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(0) else {
+                panic!("expected rich block");
+            };
+            let pos = edit.text.find("guide").unwrap();
+            edit.set_selection(pos, pos + "guide".len());
+            edit.focused = true;
+            doc.focused_block = Some(block_id);
+        });
+        rt.frame(1.0 / 60.0);
+
+        rt.paste("https://example.com/docs");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state).markdown_text(),
+            "Read the [guide](https://example.com/docs).\n"
+        );
+
+        rt.paste_content(rune::ClipboardContent::new("").with_files([img_path]));
+        rt.frame(1.0 / 60.0);
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("![shot](assets/shot.png)")
+        );
+    }
+
+    #[test]
+    fn inline_rich_table_renders_directly_shows_floating_toolbar_on_focus_and_supports_slash_table()
+    {
+        let mut rt = runtime();
+        let table_id = open_document(&rt.state)
+            .blocks
+            .first_table_id()
+            .expect("sample has table");
+        assert!(rt.find(&format!("rich-table-{table_id}")).is_some());
+        assert!(rt.find("table-toolbar").is_none());
+
+        click(&mut rt, &table::cell_key(table_id, 1, 1));
+        assert!(rt.find("table-toolbar").is_some());
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        rt.key(KeyEvent {
+            key: Key::Text("-dev".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("`/var/lib/app-dev`")
+        );
+
+        click(&mut rt, "table-add-row");
+        assert!(rt.find(&table::cell_key(table_id, 6, 0)).is_some());
+
+        click(&mut rt, "table-add-col");
+        assert!(rt.find(&table::cell_key(table_id, 0, 4)).is_some());
+
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("table-toolbar").is_some());
+
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("table-toolbar").is_none());
+
+        click(&mut rt, "block-add-0");
+        for ch in ["/t", "a", "b", "l", "e"] {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: Mods::default(),
+            });
+        }
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("table-toolbar").is_some());
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("| 列 1 | 列 2 |")
+        );
+    }
+
+    #[test]
+    fn code_block_language_picker_changes_language_in_preview_and_editor() {
+        let mut rt = runtime();
+        let (code_idx, code_id) = {
+            let doc = open_document(&rt.state);
+            (0..doc.blocks.len())
+                .find(|&i| doc.blocks.is_code_at(i))
+                .map(|i| (i, doc.blocks.id_at(i).unwrap()))
+                .expect("sample has code block")
+        };
+        rt.update(|_, tx| tx.scroll_key_to(format!("preview-block-{code_idx}"), 140.0));
+        rt.frame(1.0 / 60.0);
+
+        click(&mut rt, &format!("code-lang-{code_id}"));
+        assert!(rt.find("code-lang-picker").is_some());
+        assert!(rt.find(&format!("code-editor-{code_id}")).is_none());
+
+        for ch in ["g", "o"] {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: Mods::default(),
+            });
+        }
+        rt.frame(0.0);
+        click(&mut rt, "code-lang-opt-go");
+        assert!(rt.find("code-lang-picker").is_none());
+        assert!(rt.find(&format!("code-editor-{code_id}")).is_none());
+        assert!(open_document(&rt.state).markdown_text().contains("```go\n"));
+        assert!(open_document(&rt.state).is_dirty());
+
+        click(&mut rt, &format!("code-block-{code_id}"));
+        assert!(rt.find(&format!("code-editor-{code_id}")).is_some());
+        click(&mut rt, &format!("code-lang-{code_id}"));
+        assert!(rt.find("code-lang-picker").is_some());
+
+        for ch in ["p", "y", "t", "h", "o", "n"] {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: Mods::default(),
+            });
+        }
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("code-lang-picker").is_none());
+        assert!(rt.find(&format!("code-editor-{code_id}")).is_some());
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("```python\n")
+        );
+
+        click(&mut rt, &format!("code-lang-{code_id}"));
+        assert!(rt.find("code-lang-picker").is_some());
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("code-lang-picker").is_none());
+        assert!(rt.find(&format!("code-editor-{code_id}")).is_some());
+
+        click(&mut rt, &format!("code-lang-{code_id}"));
+        click(&mut rt, "code-lang-opt-plain");
+        assert!(rt.find("code-lang-picker").is_none());
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("```\nfn main()")
+        );
+    }
+
+    #[test]
+    fn code_block_language_picker_supports_custom_language() {
+        let path = temp_markdown("code-lang-custom", "```\nDISPLAY 'HI'.\n```\n");
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        let code_id = open_document(&rt.state)
+            .blocks
+            .first_code_id()
+            .expect("has code block");
+        click(&mut rt, &format!("code-lang-{code_id}"));
+        assert!(rt.find("code-lang-picker").is_some());
+
+        for ch in ["c", "o", "b", "o", "l"] {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: Mods::default(),
+            });
+        }
+        rt.frame(0.0);
+        assert!(rt.find("code-lang-opt-custom").is_some());
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("code-lang-picker").is_none());
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .starts_with("```cobol\nDISPLAY 'HI'.\n")
+        );
+    }
+
+    #[test]
+    fn tab_context_menu_closes_other_left_and_right_tabs_with_active_index_invariants() {
+        let path_a = temp_markdown("ctx-a", "# Alpha\n");
+        let path_b = temp_markdown("ctx-b", "# Beta\n");
+        let path_c = temp_markdown("ctx-c", "# Gamma\n");
+        let mut rt = runtime();
+
+        rt.update(|s, _| load_file(s, &path_a));
+        rt.update(|s, _| load_file(s, &path_b));
+        rt.update(|s, _| load_file(s, &path_c));
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        std::fs::remove_file(&path_a).unwrap();
+        std::fs::remove_file(&path_b).unwrap();
+        std::fs::remove_file(&path_c).unwrap();
+        assert_eq!(rt.state.tabs.len(), 4);
+        assert_eq!(rt.state.active, 3);
+
+        // Middle tab (index 1) has both left and right enabled.
+        let tab1_key = format!("t-{}", rt.state.tabs[1].key_id());
+        let (x, y) = rt.find(&tab1_key).expect("tab1 mounted");
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find("tab-context-menu").is_some());
+        assert!(rt.find("tab-ctx-close").is_some());
+        assert!(rt.find("tab-ctx-close-others").is_some());
+        assert!(rt.find("tab-ctx-close-left").is_some());
+        assert!(rt.find("tab-ctx-close-right").is_some());
+
+        // Close tabs to the left of index 1 -> removes index 0, active shifts from 3 to 2.
+        click(&mut rt, "tab-ctx-close-left");
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find("tab-context-menu").is_none());
+        assert_eq!(rt.state.tabs.len(), 3);
+        assert_eq!(rt.state.active, 2);
+        assert_eq!(open_document(&rt.state).path(), Some(path_c.as_path()));
+
+        // Close tabs to the right of index 1 -> removes index 2, active clamps to 1.
+        let tab1_key = format!("t-{}", rt.state.tabs[1].key_id());
+        let (x, y) = rt.find(&tab1_key).expect("tab1 mounted");
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        click(&mut rt, "tab-ctx-close-right");
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.state.tabs.len(), 2);
+        assert_eq!(rt.state.active, 1);
+        assert_eq!(open_document(&rt.state).path(), Some(path_b.as_path()));
+
+        // Right-click tab 0 (first tab): left is disabled, clicking disabled item is a no-op.
+        let tab0_key = format!("t-{}", rt.state.tabs[0].key_id());
+        let (x0, y0) = rt.find(&tab0_key).expect("tab0 mounted");
+        rt.secondary_down(x0, y0);
+        rt.secondary_up(x0, y0);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        click(&mut rt, "tab-ctx-close-left");
+        assert_eq!(rt.state.tabs.len(), 2);
+
+        // Close other tabs from tab 0 -> only tab 0 remains and becomes active.
+        let (x0, y0) = rt.find(&tab0_key).expect("tab0 mounted");
+        rt.secondary_down(x0, y0);
+        rt.secondary_up(x0, y0);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        click(&mut rt, "tab-ctx-close-others");
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.state.tabs.len(), 1);
+        assert_eq!(rt.state.active, 0);
+        assert_eq!(open_document(&rt.state).path(), Some(path_a.as_path()));
+
+        // Escape closes context menu.
+        let (x0, y0) = rt.find(&tab0_key).expect("tab0 mounted");
+        rt.secondary_down(x0, y0);
+        rt.secondary_up(x0, y0);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find("tab-context-menu").is_some());
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("tab-context-menu").is_none());
+    }
+
+    #[test]
+    fn switching_language_updates_settings_chrome_empty_state_and_menus() {
+        let mut rt = runtime();
+        click(&mut rt, "settings-button");
+        assert!(rt.find("lang-zh").is_some());
+        assert!(rt.find("lang-en").is_some());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("语言")),
+            "default language is Chinese"
+        );
+
+        click(&mut rt, "lang-en");
+        assert_eq!(rt.state.appearance.language, Language::En);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Language")),
+            "settings switches to English"
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Appearance")),
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Default")),
+        );
+
+        click(&mut rt, "settings-close");
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Copy")),
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|t| t.starts_with("Expand "))),
+        );
+
+        // Right-click tab in English mode
+        let tab_key = active_tab_key(&rt.state);
+        let (tx, ty) = rt.find(&tab_key).expect("tab mounted");
+        rt.secondary_down(tx, ty);
+        rt.secondary_up(tx, ty);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Close Other Tabs")),
+        );
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Empty state in English mode
+        close_active_tab_button(&mut rt);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Open File")),
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("New Document")),
+        );
+        assert!(rt.find("open-sample").is_none());
+
+        // Switch back to Chinese
+        click(&mut rt, "settings-button");
+        click(&mut rt, "lang-zh");
+        assert_eq!(rt.state.appearance.language, Language::Zh);
+        click(&mut rt, "settings-close");
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("打开文件")),
+        );
+    }
+
+    #[test]
+    fn collapsed_code_block_renders_preview_slice_while_preserving_full_copy_and_expand() {
+        let mut md = String::from("# Code Slice Test\n\n```rust\n");
+        for i in 0..60 {
+            md.push_str(&format!("let line_{i:02} = {i};\n"));
+        }
+        md.push_str("```\n");
+        let path = temp_markdown("code-slice", &md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("展开 60 行")),
+            "expand button displays true line count"
+        );
+        let joined_collapsed: String = rt
+            .elements()
+            .iter()
+            .filter_map(|e| e.text.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined_collapsed.contains("line_00"));
+        assert!(
+            !joined_collapsed.contains("line_59"),
+            "collapsed preview only parses leading lines"
+        );
+
+        click(&mut rt, "copy-code-0");
+        assert!(
+            rt.copy_request
+                .as_ref()
+                .is_some_and(|w| w.content().text().contains("line_59")),
+            "copying collapsed code block copies full unclipped source"
+        );
+
+        click(&mut rt, "expand-code-0");
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+        let joined_expanded: String = rt
+            .elements()
+            .iter()
+            .filter_map(|e| e.text.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined_expanded.contains("line_59"),
+            "expanding code block mounts full source"
+        );
+    }
+
+    #[test]
+    fn virtualized_large_document_mounts_bounded_elements_and_supports_outline_jump_and_table_edit()
+    {
+        let mut md = String::from("# Top Heading\n\n");
+        for i in 0..75 {
+            md.push_str(&format!(
+                "Paragraph number {i} with some prose content for height.\n\n"
+            ));
+        }
+        md.push_str(concat!(
+            "## Bottom Section\n\n",
+            "| Col A | Col B |\n",
+            "|:--|:--|\n",
+            "| val1 | val2 |\n",
+        ));
+        let path = temp_markdown("virtual-doc", &md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let total_blocks = open_document(&rt.state).blocks.len();
+        assert!(total_blocks > 75);
+        let mounted_blocks = rt
+            .elements()
+            .iter()
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("preview-block-"))
+            })
+            .count();
+        assert!(
+            mounted_blocks < total_blocks,
+            "virtual_rows mounted {mounted_blocks} of {total_blocks} blocks"
+        );
+
+        let bottom_key = open_document(&rt.state)
+            .cached_headings
+            .iter()
+            .find(|h| h.text == "Bottom Section")
+            .expect("bottom heading cached")
+            .key
+            .clone();
+        assert!(
+            rt.find(&bottom_key).is_none(),
+            "offscreen bottom heading should not be mounted initially"
+        );
+
+        click(&mut rt, "outline-toggle");
+        click(&mut rt, &format!("outline-row-{bottom_key}"));
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.find(&bottom_key).is_some(),
+            "outline jump scrolls to and mounts offscreen virtual heading"
+        );
+
+        let table_id = open_document(&rt.state)
+            .blocks
+            .first_table_id()
+            .expect("trailing table present");
+        let cell = table::cell_key(table_id, 1, 0);
+        assert!(rt.find(&cell).is_some());
+        click(&mut rt, &cell);
+        assert!(rt.find("table-toolbar").is_some());
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        rt.key(KeyEvent {
+            key: Key::Text("X".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).is_dirty());
+        assert!(open_document(&rt.state).markdown_text().contains("val1X"));
+    }
+
+    #[test]
+    fn toggling_outline_preserves_prose_width_and_avoids_reflow() {
+        let mut rt = runtime();
+        let w_closed = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("preview-block-0"))
+            .expect("preview-block-0 mounted")
+            .rect[2];
+        assert!(
+            (w_closed - 760.0).abs() < 0.5,
+            "expected 760px prose width, got {w_closed}"
+        );
+
+        click(&mut rt, "outline-toggle");
+        assert!(rt.find("outline-panel").is_some());
+        assert!(rt.find("outline-divider").is_some());
+        let w_open = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("preview-block-0"))
+            .expect("preview-block-0 mounted with outline open")
+            .rect[2];
+        assert!(
+            (w_open - w_closed).abs() < 0.5,
+            "opening outline must keep prose width steady: closed={w_closed}, open={w_open}"
+        );
+
+        click(&mut rt, "outline-toggle");
+        assert!(rt.find("outline-panel").is_none());
+        let w_after_close = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("preview-block-0"))
+            .expect("preview-block-0 mounted after outline close")
+            .rect[2];
+        assert!(
+            (w_after_close - w_closed).abs() < 0.5,
+            "closing outline must keep prose width steady: closed={w_closed}, after={w_after_close}"
+        );
+    }
+
+    #[test]
+    fn wide_table_columns_align_without_overlap_and_mount_horizontal_scrollbar() {
+        let md = concat!(
+            "## 附录 B: 源码索引\n\n",
+            "| 文件 | 关键函数 | 说明 |\n",
+            "|:--|:--|:--|\n",
+            "| `crates/runtime/src/storage/page_cache.rs` | `mmap()` | MAP_SHARED -> MAP_PRIVATE 映射检查与权限校验 |\n",
+            "| `crates/runtime/src/storage/page_cache.rs:369` | `msync()` | MS_INVALIDATE -> 触发页面缓存失效与磁盘回写 |\n",
+            "| `crates/runtime/src/memory/region_map.rs:190` | `fill_mapped_page()` | 缺页时从文件 pread 读取数据填充物理页面 |\n",
+            "| `crates/runtime/src/memory/region_map.rs:117` | `sync_mapped_region()` | iInval=1 时调用 InvalidateRegionHook 清理映射 |\n",
+            "| `crates/runtime/src/memory/allocator.rs:97` | `invalidate_region_hook()` | 释放物理页，下次访问重新触发缺页异常加载 |\n",
+            "| `crates/runtime/src/io/block_device.rs:191` | `device_pwrite()` | 纯文件驱动写，不经 VMM 映射区域缓存同步 |\n",
+            "| `crates/runtime/src/memory/fault_handler.rs:774` | `handle_shared_fault()` | SHARED 缺页处理与写时回填逻辑 |\n",
+        );
+        let path = temp_markdown("wide-table", md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let tid = open_document(&rt.state)
+            .blocks
+            .first_table_id()
+            .expect("wide table block exists");
+
+        let elements = rt.elements();
+        let rect_of = |key: &str| -> [f32; 4] {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing element {key}"))
+                .rect
+        };
+
+        for r in 1..=7 {
+            for c in 0..3 {
+                let h = rect_of(&format!("table-{tid}-wrap-0-{c}"));
+                let b = rect_of(&format!("table-{tid}-wrap-{r}-{c}"));
+                assert!(
+                    (h[0] - b[0]).abs() < 0.5 && (h[2] - b[2]).abs() < 0.5,
+                    "row {r} col {c} should match header column bounds: header={h:?}, body={b:?}"
+                );
+            }
+            let c0 = rect_of(&format!("table-{tid}-wrap-{r}-0"));
+            let c1 = rect_of(&format!("table-{tid}-wrap-{r}-1"));
+            let c2 = rect_of(&format!("table-{tid}-wrap-{r}-2"));
+            assert!(
+                c0[0] + c0[2] <= c1[0] + 0.5,
+                "row {r} col 0 overlaps col 1: c0={c0:?}, c1={c1:?}"
+            );
+            assert!(
+                c1[0] + c1[2] <= c2[0] + 0.5,
+                "row {r} col 1 overlaps col 2: c1={c1:?}, c2={c2:?}"
+            );
+
+            for c in 0..3 {
+                let wrap = rect_of(&format!("table-{tid}-wrap-{r}-{c}"));
+                let cell = rect_of(&format!("table-{tid}-cell-{r}-{c}"));
+                assert!(
+                    cell[0] + cell[2] <= wrap[0] + wrap[2] + 0.5,
+                    "row {r} col {c} text overflows wrapper: cell={cell:?}, wrap={wrap:?}"
+                );
+            }
+        }
+
+        let grid = rect_of(&format!("table-grid-{tid}"));
+        let scroll = rect_of(&format!("table-scroll-{tid}"));
+        assert!(
+            grid[2] > scroll[2] + 0.5,
+            "wide table grid ({}) should overflow horizontal viewport ({})",
+            grid[2],
+            scroll[2]
+        );
+        assert!(
+            rt.find("scroll-bar").is_some(),
+            "wide table must mount a horizontal scroll bar"
+        );
+
+        let before_c2 = rect_of(&format!("table-{tid}-wrap-1-2"))[0];
+        let scroll_key = format!("table-scroll-{tid}");
+        rt.update(move |_, tx| tx.scroll_to_x(scroll_key, 200.0));
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        let after_c2 = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(&format!("table-{tid}-wrap-1-2")))
+            .expect("cell wrap after scroll")
+            .rect[0];
+        assert!(
+            after_c2 < before_c2 - 50.0,
+            "horizontal scroll should shift col 2 left: before={before_c2}, after={after_c2}"
+        );
+    }
+
+    #[test]
+    fn narrow_table_fills_width_without_horizontal_overflow() {
+        let md = "| A | B |\n|:--|:--|\n| 1 | 2 |\n";
+        let path = temp_markdown("narrow-table", md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let tid = open_document(&rt.state)
+            .blocks
+            .first_table_id()
+            .expect("narrow table block exists");
+
+        let elements = rt.elements();
+        let grid = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(&format!("table-grid-{tid}")))
+            .expect("table-grid")
+            .rect;
+        let scroll = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(&format!("table-scroll-{tid}")))
+            .expect("table-scroll")
+            .rect;
+        assert!(
+            grid[2] <= scroll[2] + 0.5,
+            "narrow table grid ({}) should not overflow scroll viewport ({})",
+            grid[2],
+            scroll[2]
+        );
+    }
+
+    #[test]
+    fn long_unbroken_token_in_paragraph_and_table_wraps_inside_bounds() {
+        let token = "x".repeat(120);
+        let md = format!(
+            "https://example.invalid/{token}\n\n| Key | Value |\n|:--|:--|\n| `{token}` | ok |\n"
+        );
+        let path = temp_markdown("long-tokens", &md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let (para_id, table_id) = {
+            let doc = open_document(&rt.state);
+            let pid = doc.blocks.id_at(0).unwrap();
+            let tid = doc.blocks.id_at(1).unwrap();
+            (pid, tid)
+        };
+        let elements = rt.elements();
+        let para_rect = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(&format!("rich-block-{para_id}")))
+            .expect("paragraph block")
+            .rect;
+        assert!(
+            para_rect[2] <= 760.5,
+            "unbroken URL paragraph width {} must stay inside 760pt prose column",
+            para_rect[2]
+        );
+
+        let wrap0 = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(&format!("table-{table_id}-wrap-1-0")))
+            .expect("wrap-1-0")
+            .rect;
+        let wrap1 = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(&format!("table-{table_id}-wrap-1-1")))
+            .expect("wrap-1-1")
+            .rect;
+        let cell0 = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(&format!("table-{table_id}-cell-1-0")))
+            .expect("cell-1-0")
+            .rect;
+        assert!(
+            cell0[0] + cell0[2] <= wrap0[0] + wrap0[2] + 0.5
+                && wrap0[0] + wrap0[2] <= wrap1[0] + 0.5,
+            "long unbroken token in col 0 must wrap within col 0: cell0={cell0:?}, wrap0={wrap0:?}, wrap1={wrap1:?}"
+        );
+    }
+
+    #[test]
+    fn wide_preview_code_block_wraps_without_horizontal_scrollbar_and_clicks_to_edit() {
+        let long_line = format!("let x = \"{}\";", "a".repeat(160));
+        let md = format!("```rust\n{long_line}\n```\n");
+        let path = temp_markdown("wide-code", &md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let code_id = open_document(&rt.state)
+            .blocks
+            .first_code_id()
+            .expect("code block exists");
+        let card_key = format!("code-block-{code_id}");
+        let card_rect = element_rect(&mut rt, &card_key);
+        assert!(
+            rt.find("scroll-x").is_none(),
+            "wrapped preview code block must not mount horizontal scroll viewport"
+        );
+        let code_rect = element_rect(&mut rt, "code");
+        assert!(
+            code_rect[2] <= card_rect[2] + 0.5,
+            "preview code rect {code_rect:?} must fit inside card rect {card_rect:?}"
+        );
+
+        click(&mut rt, &card_key);
+        assert!(
+            rt.find(&format!("code-editor-{code_id}")).is_some(),
+            "clicking wide code block still opens code editor"
+        );
+    }
+
+    #[test]
+    fn unfocused_rich_blocks_avoid_textbox_overhead_until_clicked() {
+        let mut rt = runtime();
+        let initial_textboxes = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.role == "textbox")
+            .count();
+        assert_eq!(
+            initial_textboxes, 0,
+            "unfocused rich/table blocks must not mount live text_input widgets"
+        );
+
+        let para_id = open_document(&rt.state).blocks.id_at(1).unwrap();
+        click(&mut rt, &format!("rich-block-{para_id}"));
+        let focused_textboxes = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.role == "textbox")
+            .count();
+        assert_eq!(
+            focused_textboxes, 1,
+            "clicking a rich block promotes only that block to a live textbox"
+        );
+        rt.key(KeyEvent {
+            key: Key::Text("!".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).markdown_text().contains('!'));
+    }
+
+    #[test]
+    fn cached_row_heights_reflect_block_types() {
+        let mut big_code = String::from("```rust\n");
+        for i in 0..30 {
+            big_code.push_str(&format!("let x_{i} = {i};\n"));
+        }
+        big_code.push_str("```\n\n");
+        let md = format!(
+            concat!(
+                "# Heading\n\n",
+                "Short paragraph.\n\n",
+                "{code}",
+                "| Col A | Col B |\n",
+                "|:--|:--|\n",
+                "| row 1 a | row 1 b |\n",
+                "| row 2 a | row 2 b |\n",
+                "| row 3 a | row 3 b |\n",
+            ),
+            code = big_code
+        );
+        let doc = OpenDocument::file(md, PathBuf::from("heights.md"));
+        assert_eq!(doc.cached_row_heights.len(), doc.blocks.len());
+        assert!(doc.cached_row_heights[0] > 20.0);
+        assert!(doc.cached_row_heights[1] > 20.0);
+        assert!(
+            doc.cached_row_heights[2] > 180.0,
+            "collapsed code block estimate should exceed 180 pt, got {}",
+            doc.cached_row_heights[2]
+        );
+        assert!(
+            doc.cached_row_heights[3] > 120.0,
+            "4-row table estimate should exceed 120 pt, got {}",
+            doc.cached_row_heights[3]
+        );
+    }
+
+    #[test]
+    fn brand_icons_and_app_icon_pngs_are_valid() {
+        const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+        assert!(APP_ICON_LIGHT_PNG.starts_with(PNG_MAGIC));
+        assert!(APP_ICON_DARK_PNG.starts_with(PNG_MAGIC));
+        assert_eq!(MARKDOWN_MARK.view_box(), Some([0.0, 0.0, 64.0, 64.0]));
+    }
+
+    #[test]
+    fn outline_sidebar_drawer_animates_smoothly_on_open_and_close() {
+        let mut rt = runtime();
+        let (tx, ty) = rt.find("outline-toggle").expect("outline-toggle mounted");
+
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let target_w = OUTLINE_PANEL_WIDTH + OUTLINE_DIVIDER_WIDTH;
+        let (slot_mid, _) = rt
+            .presented("outline-slot")
+            .expect("outline-slot presented mid-open");
+        let (pane_mid, _) = rt
+            .presented("content-pane")
+            .expect("content-pane presented mid-open");
+        assert!(
+            slot_mid[2] > 1.0 && slot_mid[2] < target_w - 1.0,
+            "expected outline-slot mid-open width between 1 and {target_w}, got {}",
+            slot_mid[2]
+        );
+        assert!(
+            (pane_mid[0] - slot_mid[2]).abs() < 1.0,
+            "content-pane x {} must track outline-slot width {} without gaps",
+            pane_mid[0],
+            slot_mid[2]
+        );
+
+        for _ in 0..40 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (slot_open, _) = rt
+            .presented("outline-slot")
+            .expect("outline-slot settled open");
+        let (panel_open, _) = rt
+            .presented("outline-panel")
+            .expect("outline-panel settled open");
+        assert!(
+            (slot_open[2] - target_w).abs() < 0.5,
+            "expected settled outline-slot width {target_w}, got {}",
+            slot_open[2]
+        );
+        assert!(
+            (panel_open[2] - OUTLINE_PANEL_WIDTH).abs() < 0.5,
+            "expected settled outline-panel width {OUTLINE_PANEL_WIDTH}, got {}",
+            panel_open[2]
+        );
+
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.find("outline-panel").is_none(),
+            "outline-panel should exit immediately after close toggle"
+        );
+
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (slot_close_mid, _) = rt
+            .presented("outline-slot")
+            .expect("outline-slot presented mid-close");
+        assert!(
+            slot_close_mid[2] > 1.0 && slot_close_mid[2] < target_w - 1.0,
+            "expected outline-slot mid-close width between 1 and {target_w}, got {}",
+            slot_close_mid[2]
+        );
+
+        for _ in 0..40 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (slot_closed, _) = rt
+            .presented("outline-slot")
+            .expect("outline-slot settled closed");
+        assert!(
+            slot_closed[2] < 0.5,
+            "expected settled outline-slot width 0, got {}",
+            slot_closed[2]
+        );
+    }
+
+    #[test]
+    fn outline_divider_hover_highlights_blue_and_drag_resizes_sidebar() {
+        let mut rt = runtime();
+        click(&mut rt, "outline-toggle");
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let (hx, hy) = rt
+            .find("outline-resize-handle")
+            .expect("outline-resize-handle mounted");
+        rt.pointer_move(hx, hy);
+        for _ in 0..12 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.cursor(), Cursor::ResizeColumn);
+        let (_, hovered_opacity) = rt
+            .presented("outline-resize-indicator")
+            .expect("outline-resize-indicator presented on hover");
+        assert!(
+            hovered_opacity > 0.9,
+            "expected hovered indicator opacity > 0.9, got {hovered_opacity}"
+        );
+
+        rt.pointer_move(hx + 120.0, hy);
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (_, idle_opacity) = rt
+            .presented("outline-resize-indicator")
+            .expect("outline-resize-indicator presented after unhover");
+        assert!(
+            idle_opacity < 0.1,
+            "expected unhovered indicator opacity < 0.1, got {idle_opacity}"
+        );
+
+        let (hx, hy) = rt
+            .find("outline-resize-handle")
+            .expect("outline-resize-handle mounted");
+        rt.pointer_move(hx, hy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_down(hx, hy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(hx + 80.0, hy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(hx + 80.0, hy);
+        rt.frame(1.0 / 60.0);
+
+        let (panel_rect, _) = rt
+            .presented("outline-panel")
+            .expect("outline-panel resized");
+        let (pane_rect, _) = rt.presented("content-pane").expect("content-pane shifted");
+        assert!(
+            (panel_rect[2] - 316.0).abs() < 0.5,
+            "expected resized outline width 316.0, got {}",
+            panel_rect[2]
+        );
+        assert!(
+            (pane_rect[0] - 317.0).abs() < 0.5,
+            "expected content-pane x 317.0, got {}",
+            pane_rect[0]
+        );
+
+        let (hx, hy) = rt.find("outline-resize-handle").unwrap();
+        rt.pointer_move(hx, hy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_down(hx, hy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(hx - 300.0, hy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(hx - 300.0, hy);
+        rt.frame(1.0 / 60.0);
+        let (min_panel, _) = rt.presented("outline-panel").unwrap();
+        assert!(
+            (min_panel[2] - OUTLINE_MIN_WIDTH).abs() < 0.5,
+            "expected clamped min outline width {OUTLINE_MIN_WIDTH}, got {}",
+            min_panel[2]
+        );
+
+        let (hx, hy) = rt.find("outline-resize-handle").unwrap();
+        rt.pointer_move(hx, hy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_down(hx, hy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(hx + 500.0, hy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(hx + 500.0, hy);
+        rt.frame(1.0 / 60.0);
+        let (max_panel, _) = rt.presented("outline-panel").unwrap();
+        let (max_pane, _) = rt.presented("content-pane").unwrap();
+        assert!(
+            (max_panel[2] - OUTLINE_MAX_WIDTH).abs() < 0.5,
+            "expected clamped max outline width {OUTLINE_MAX_WIDTH}, got {}",
+            max_panel[2]
+        );
+        assert!(
+            max_pane[2] >= OUTLINE_MIN_CONTENT_WIDTH - 0.5,
+            "expected content-pane width >= {OUTLINE_MIN_CONTENT_WIDTH}, got {}",
+            max_pane[2]
+        );
+
+        let before_escape_w = max_panel[2];
+        let (hx, hy) = rt.find("outline-resize-handle").unwrap();
+        rt.pointer_move(hx, hy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_down(hx, hy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(hx - 100.0, hy);
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(hx - 100.0, hy);
+        rt.frame(1.0 / 60.0);
+        let (after_escape, _) = rt.presented("outline-panel").unwrap();
+        assert!(
+            (after_escape[2] - before_escape_w).abs() < 0.5,
+            "expected Escape to cancel drag and restore {before_escape_w}, got {}",
+            after_escape[2]
+        );
+
+        let (hx, hy) = rt.find("outline-resize-handle").unwrap();
+        rt.pointer_move(hx, hy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        for _ in 0..45 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (reset_panel, _) = rt.presented("outline-panel").unwrap();
+        assert!(
+            (reset_panel[2] - OUTLINE_PANEL_WIDTH).abs() < 0.5,
+            "expected double-click to reset outline width to {OUTLINE_PANEL_WIDTH}, got {}",
+            reset_panel[2]
+        );
+    }
+
+    #[test]
+    fn outline_minimap_expands_on_hover_jumps_to_heading_and_hides_when_sidebar_opens() {
+        let mut md = String::from("# Top Heading\n\nIntro paragraph.\n\n## Section One\n\n");
+        for i in 0..15 {
+            md.push_str(&format!(
+                "Paragraph one-{i} with enough text for scrolling.\n\n"
+            ));
+        }
+        md.push_str("## Target Section\n\n");
+        for i in 0..20 {
+            md.push_str(&format!("Trailing paragraph two-{i} below target.\n\n"));
+        }
+        md.push_str("### Subsection Detail\n\nFinal detail paragraph.\n");
+
+        let path = temp_markdown("outline-minimap", &md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let headings = open_document(&rt.state).cached_headings.clone();
+        assert_eq!(headings.len(), 4);
+
+        assert!(rt.find("outline-minimap").is_some());
+        assert!(rt.find("outline-minimap-card").is_none());
+        for h in &headings {
+            assert!(
+                rt.find(&format!("minimap-dash-{}", h.key)).is_some(),
+                "missing minimap dash for {}",
+                h.text
+            );
+        }
+        assert_eq!(
+            open_document(&rt.state).active_heading_key(),
+            Some(headings[0].key.as_str())
+        );
+
+        let (mx, my) = rt.find("outline-minimap").expect("outline-minimap center");
+        rt.pointer_move(mx, my);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.find("outline-minimap-card").is_some(),
+            "hovering outline-minimap should expand floating card"
+        );
+        for h in &headings {
+            assert!(
+                rt.find(&format!("minimap-row-{}", h.key)).is_some(),
+                "missing minimap row for {}",
+                h.text
+            );
+        }
+
+        let target_key = headings[2].key.clone();
+        click(&mut rt, &format!("minimap-row-{target_key}"));
+        assert_eq!(
+            open_document(&rt.state).active_heading_key(),
+            Some(target_key.as_str())
+        );
+
+        rt.pointer_move(900.0, 400.0);
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.find("outline-minimap-card").is_none(),
+            "moving pointer away should collapse minimap card"
+        );
+        assert!(rt.find("outline-minimap").is_some());
+
+        click(&mut rt, "outline-toggle");
+        assert!(rt.find("outline-panel").is_some());
+        assert!(
+            rt.find("outline-minimap-anchor").is_none(),
+            "minimap should hide while sidebar drawer is open"
+        );
+
+        click(&mut rt, "outline-toggle");
+        assert!(rt.find("outline-minimap-anchor").is_some());
+        assert!(rt.find("outline-minimap").is_some());
+    }
+
+    #[test]
+    fn dual_mode_single_source_of_truth_and_fingerprint_dirty_tracking() {
+        let initial = "# Heading\n\nInitial paragraph.\n";
+        let path = temp_markdown("single-source", initial);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+
+        {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.mode, DocumentMode::Preview);
+            assert!(doc.edit.text.is_empty());
+            assert!(!doc.blocks.is_empty());
+            assert!(!doc.is_dirty());
+        }
+
+        click(&mut rt, "mode-toggle");
+        {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.mode, DocumentMode::Source);
+            assert_eq!(doc.edit.text, initial);
+            assert!(doc.blocks.is_empty());
+            assert!(!doc.is_dirty());
+        }
+
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.edit.text.push_str("\nExtra line\n");
+            doc.update_dirty_flag();
+        });
+        assert!(open_document(&rt.state).is_dirty());
+
+        click(&mut rt, "mode-toggle");
+        {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.mode, DocumentMode::Preview);
+            assert!(doc.edit.text.is_empty());
+            assert!(doc.is_dirty());
+            assert!(doc.markdown_text().contains("Extra line"));
+        }
+
+        let last_idx = open_document(&rt.state).blocks.len() - 1;
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.delete_editor_block(last_idx);
+        });
+        assert!(!open_document(&rt.state).is_dirty());
+
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(1) {
+                edit.text.push_str(" Saved.");
+            }
+            doc.mark_blocks_modified();
+        });
+        assert!(open_document(&rt.state).is_dirty());
+
+        rt.update(|s, _| write_document_to_path(s, path.clone()));
+        assert!(!open_document(&rt.state).is_dirty());
+        let saved_disk = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(saved_disk.contains("Initial paragraph. Saved."));
+    }
+
+    #[test]
+    fn large_document_initial_mount_keeps_materialized_blocks_bounded() {
+        let mut md = String::from("# Big Doc\n\n");
+        for i in 0..420 {
+            md.push_str(&format!("Paragraph item {i} in a very long document.\n\n"));
+        }
+        let path = temp_markdown("lazy-large-doc", &md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let doc = open_document(&rt.state);
+        assert!(doc.blocks.len() > 400);
+        assert!(
+            doc.blocks.materialized_count() < 80,
+            "initial viewport should materialize far fewer than 80 blocks, got {}",
+            doc.blocks.materialized_count()
+        );
+    }
+
+    #[test]
+    fn mermaid_diagrams_render_edit_live_preview_handle_errors_and_switch_via_slash_and_picker() {
+        let md = concat!(
+            "# Diagrams\n\n",
+            "```mermaid\n",
+            "flowchart LR\n",
+            "    A[Client] --> B[Server]\n",
+            "```\n\n",
+            "```mermaid\n",
+            "kanban\n",
+            "    col[Invalid]\n",
+            "```\n",
+        );
+        let path = temp_markdown("mermaid-suite", md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let (valid_id, invalid_id) = {
+            let doc = open_document(&rt.state);
+            (
+                doc.blocks.id_at(1).expect("valid mermaid block"),
+                doc.blocks.id_at(2).expect("invalid mermaid block"),
+            )
+        };
+        assert!(rt.find(&format!("mermaid-diagram-{valid_id}")).is_some());
+        assert!(rt.find(&format!("mermaid-error-{invalid_id}")).is_some());
+        assert!(rt.find("edit-code-0").is_some());
+        assert!(rt.find("expand-code-0").is_none());
+
+        rt.update(|s, _| s.appearance.theme = Theme::Dark);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find(&format!("mermaid-diagram-{valid_id}")).is_some());
+        rt.update(|s, _| s.appearance.theme = Theme::Light);
+        rt.frame(1.0 / 60.0);
+
+        click(&mut rt, "edit-code-0");
+        assert!(rt.find(&format!("code-editor-{valid_id}")).is_some());
+        assert!(
+            rt.find(&format!("mermaid-live-preview-{valid_id}"))
+                .is_some()
+        );
+        assert!(rt.find(&format!("mermaid-diagram-{valid_id}")).is_some());
+
+        rt.key(KeyEvent {
+            key: Key::Text("\n    B --> C[DB]".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find(&format!("mermaid-diagram-{valid_id}")).is_some());
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("B --> C[DB]")
+        );
+
+        click(&mut rt, "finish-code-edit");
+        assert!(rt.find(&format!("code-editor-{valid_id}")).is_none());
+        assert!(rt.find(&format!("mermaid-diagram-{valid_id}")).is_some());
+
+        click(&mut rt, &format!("code-lang-{valid_id}"));
+        for ch in ["r", "u", "s", "t"] {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: Mods::default(),
+            });
+        }
+        rt.frame(0.0);
+        click(&mut rt, "code-lang-opt-rust");
+        assert!(rt.find(&format!("mermaid-diagram-{valid_id}")).is_none());
+
+        click(&mut rt, &format!("code-lang-{valid_id}"));
+        for ch in ["m", "m", "d"] {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: Mods::default(),
+            });
+        }
+        rt.frame(0.0);
+        click(&mut rt, "code-lang-opt-mermaid");
+        assert!(rt.find(&format!("mermaid-diagram-{valid_id}")).is_some());
+
+        click(&mut rt, "block-add-0");
+        for ch in ["/", "m", "e", "r", "m", "a", "i", "d"] {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: Mods::default(),
+            });
+        }
+        rt.frame(0.0);
+        assert!(rt.find("slash-item-mermaid").is_some());
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+
+        let inserted_id = open_document(&rt.state).blocks.id_at(1).unwrap();
+        assert!(rt.find(&format!("code-editor-{inserted_id}")).is_some());
+        assert!(
+            rt.find(&format!("mermaid-live-preview-{inserted_id}"))
+                .is_some()
+        );
+        assert!(rt.find(&format!("mermaid-diagram-{inserted_id}")).is_some());
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("```mermaid\nflowchart LR")
+        );
+    }
+
+    #[test]
+    fn updater_indicator_and_dialogs_transition_across_all_phases() {
+        let mut rt = runtime();
+        assert!(rt.find("update-indicator").is_none());
+
+        let release = scene_release_info();
+        rt.update(|s, tx| {
+            tx.animated();
+            s.updater.set_available(release.clone());
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.find("update-indicator").is_some());
+        assert!(rt.find("update-glyph-available").is_some());
+
+        click(&mut rt, "update-indicator");
+        assert!(rt.find("update-dialog").is_some());
+        assert!(rt.find("update-confirm-start").is_some());
+
+        click(&mut rt, "update-confirm-start");
+        assert!(rt.find("update-dialog").is_none());
+        assert!(matches!(
+            rt.state.updater.phase,
+            updater::UpdatePhase::Downloading { .. }
+        ));
+        assert!(rt.find("update-glyph-progress").is_some());
+
+        rt.update(|s, tx| {
+            tx.animated();
+            s.updater.set_downloading_for_test(release.clone(), 0.44);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("update-glyph-progress").is_some());
+
+        click(&mut rt, "update-indicator");
+        assert!(rt.find("update-dialog").is_some());
+        assert!(rt.find("update-dialog-progress-bar").is_some());
+        click(&mut rt, "update-download-hide");
+        assert!(rt.find("update-dialog").is_none());
+
+        rt.update(|s, tx| {
+            tx.animated();
+            s.updater.set_ready_for_test(release.clone());
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("update-glyph-ready").is_some());
+        assert!(rt.find("update-indicator").is_some());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|el| el.key.as_deref() == Some("update-indicator"))
+        );
+
+        // Edit active doc so content fingerprint diverges and restart prompt shows unsaved warning.
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(1) {
+                    edit.insert(" dirty");
+                }
+                doc.mark_blocks_modified();
+            }
+        });
+        rt.frame(0.0);
+
+        click(&mut rt, "update-indicator");
+        assert!(rt.find("update-dialog").is_some());
+        assert!(rt.find("update-confirm-restart").is_some());
+        assert!(rt.find("update-unsaved-warning").is_some());
+
+        click(&mut rt, "update-restart-later");
+        assert!(rt.find("update-dialog").is_none());
+        assert!(rt.find("update-glyph-ready").is_some());
+    }
+
+    #[test]
+    fn typing_hash_then_numbered_list_creates_heading_list_and_continues_on_enter() {
+        let path = temp_markdown("heading-list-flow", "# Doc\n");
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        click(&mut rt, "block-add-0");
+        for ch in ["#", "#", " ", "1", ".", " ", "First"] {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: Mods::default(),
+            });
+        }
+        rt.frame(0.0);
+        assert_eq!(
+            open_document(&rt.state).markdown_text(),
+            "# Doc\n\n1. ## First\n"
+        );
+
+        // Tab indents while preserving heading level and refreshing numbering.
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(
+            open_document(&rt.state)
+                .blocks
+                .with_block(1, None, |b| matches!(
+                    b,
+                    EditorBlock::Rich {
+                        kind: RichBlockKind::Numbered {
+                            level: 1,
+                            heading: Some(2)
+                        },
+                        ..
+                    }
+                ))
+                .unwrap_or(false)
+        );
+
+        // Shift+Tab back to level 0, then Enter continues with another H2 numbered item.
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.key(KeyEvent {
+            key: Key::Text("Second".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            open_document(&rt.state).markdown_text(),
+            "# Doc\n\n1. ## First\n2. ## Second\n"
+        );
+
+        // Backspace at offset 0 strips list container first (leaving Heading(2)), then reverts to Paragraph.
+        rt.key(KeyEvent {
+            key: Key::Home,
+            mods: Mods::default(),
+        });
+        rt.key(KeyEvent {
+            key: Key::Backspace,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(
+            open_document(&rt.state)
+                .blocks
+                .with_block(2, None, |b| matches!(
+                    b,
+                    EditorBlock::Rich {
+                        kind: RichBlockKind::Heading(2),
+                        ..
+                    }
+                ))
+                .unwrap_or(false)
+        );
+        rt.key(KeyEvent {
+            key: Key::Backspace,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(
+            open_document(&rt.state)
+                .blocks
+                .with_block(2, None, |b| matches!(
+                    b,
+                    EditorBlock::Rich {
+                        kind: RichBlockKind::Paragraph,
+                        ..
+                    }
+                ))
+                .unwrap_or(false)
+        );
+    }
+
+    #[test]
+    fn block_menu_uses_compact_widths_and_escape_works_on_empty_slash_and_dirty_reopen_keeps_edits()
+    {
+        let path = temp_markdown(
+            "compact-menu-and-guard",
+            "# Top\n\nBody.\n\n```rust\nlet x = 1;\n```\n",
+        );
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+
+        // Rich block menu: 156px compact width with 2x4 conversion grid.
+        click(&mut rt, "block-drag-1");
+        let rich_menu = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("block-menu"))
+            .expect("rich block-menu mounted");
+        assert!(
+            (rich_menu.rect[2] - 156.0).abs() < 1.0,
+            "expected ~156px rich block menu, got {}",
+            rich_menu.rect[2]
+        );
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("block-menu").is_none());
+
+        // Code block menu: 140px compact width without conversion grid.
+        click(&mut rt, "block-drag-2");
+        let code_menu = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("block-menu"))
+            .expect("code block-menu mounted");
+        assert!(
+            (code_menu.rect[2] - 140.0).abs() < 1.0,
+            "expected ~140px code block menu, got {}",
+            code_menu.rect[2]
+        );
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+
+        // Slash query with zero matching commands still dismisses cleanly on Escape without blurring.
+        click(&mut rt, "block-add-0");
+        rt.key(KeyEvent {
+            key: Key::Text("/dev/container".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("slash-menu").is_some());
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("slash-menu").is_none());
+        assert!(open_document(&rt.state).focused_block.is_some());
+
+        // Re-opening an already open dirty file switches to it instead of overwriting unsaved edits.
+        let edited_md = open_document(&rt.state).markdown_text();
+        assert!(edited_md.contains("/dev/container"));
+        rt.update(|s, _| s.new_empty_tab());
+        rt.frame(0.0);
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("/dev/container")
+        );
+        std::fs::remove_file(&path).unwrap();
+
+        // Global shortcuts accept Key::Command (the variant Rune emits on native desktops).
+        let cmd_mods = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        rt.update(|s, tx| {
+            assert!(handle_key(
+                s,
+                &KeyEvent {
+                    key: Key::Command('/'),
+                    mods: cmd_mods
+                },
+                tx
+            ));
+        });
+        rt.frame(0.0);
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+
+        rt.update(|s, tx| {
+            assert!(handle_key(
+                s,
+                &KeyEvent {
+                    key: Key::Command(','),
+                    mods: cmd_mods
+                },
+                tx
+            ));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("settings-panel").is_some());
+    }
+
+    #[test]
+    fn cancelled_block_drag_does_not_reorder_blocks() {
+        let path = temp_markdown("cancel-drag", "# First\n\nSecond.\n\nThird.\n");
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        let (x, y) = rt.find("block-drag-0").expect("block-drag-0 mounted");
+        let b2_y = rt.find("preview-block-2").expect("preview-block-2").1;
+        rt.pointer_down(x, y);
+        rt.pointer_move(x, b2_y + 12.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("block-drop-indicator").is_some());
+
+        // Pressing Escape mid-drag cancels the pointer gesture; blocks must remain unchanged.
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("block-drop-indicator").is_none());
+        assert_eq!(
+            open_document(&rt.state).markdown_text(),
+            "# First\n\nSecond.\n\nThird.\n"
+        );
+    }
+
+    #[test]
+    fn typing_in_table_cell_keeps_other_columns_locked_without_squeezing_left() {
+        let md = concat!(
+            "## 环境\n\n",
+            "| 项 | 值 |\n",
+            "|:--|:--|\n",
+            "| 平台 | Linux / ARM64 |\n",
+            "| CPU | Cortex-A55, ARMv8-A, 4 核, 最高 2.0GHz, 当前 1.8GHz |\n",
+        );
+        let path = temp_markdown("table-col-lock", md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        rt.frame(0.0);
+
+        let tid = open_document(&rt.state)
+            .blocks
+            .first_table_id()
+            .expect("table exists");
+        let left_key = format!("table-{tid}-wrap-2-0");
+        let left_before = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(left_key.as_str()))
+            .expect("left wrap mounted")
+            .rect;
+
+        click(&mut rt, &table::cell_key(tid, 2, 1));
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        rt.key(KeyEvent {
+            key: Key::Text("dddddddddddd".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+
+        let left_after = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(left_key.as_str()))
+            .expect("left wrap still mounted")
+            .rect;
+        assert!(
+            (left_after[2] - left_before[2]).abs() < 0.01,
+            "left column width squeezed from {} to {}",
+            left_before[2],
+            left_after[2]
+        );
+    }
+
+    #[test]
+    fn activating_h3_minimap_row_does_not_shift_its_text_left() {
+        let md = "# Root\n\n## Section\n\n### Subsection A\n\n### Subsection B\n";
+        let path = temp_markdown("minimap-h3-align", md);
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            load_file(s, &path);
+            s.outline_minimap_open = true;
+        });
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let h2_key = open_document(&rt.state).cached_headings[1].key.clone();
+        let h3_key = open_document(&rt.state).cached_headings[2].key.clone();
+        let inside = |row_rect: [f32; 4], elem_rect: [f32; 4]| {
+            elem_rect[0] >= row_rect[0]
+                && elem_rect[0] < row_rect[0] + row_rect[2]
+                && elem_rect[1] >= row_rect[1]
+                && elem_rect[1] < row_rect[1] + row_rect[3]
+        };
+
+        let elems_before = rt.elements();
+        let h2_row_rect = elems_before
+            .iter()
+            .find(|e| e.key.as_deref() == Some(format!("minimap-row-{h2_key}").as_str()))
+            .expect("H2 minimap row mounted")
+            .rect;
+        let h3_row_rect = elems_before
+            .iter()
+            .find(|e| e.key.as_deref() == Some(format!("minimap-row-{h3_key}").as_str()))
+            .expect("H3 minimap row mounted")
+            .rect;
+        let h2_text_x = elems_before
+            .iter()
+            .find(|e| e.text.as_deref() == Some("Section") && inside(h2_row_rect, e.rect))
+            .expect("H2 minimap text mounted")
+            .rect[0];
+        let h3_before_x = elems_before
+            .iter()
+            .find(|e| e.text.as_deref() == Some("Subsection A") && inside(h3_row_rect, e.rect))
+            .expect("H3 minimap text mounted")
+            .rect[0];
+        assert!(
+            h3_before_x > h2_text_x + 5.0,
+            "expected H3 text ({h3_before_x}) indented past H2 text ({h2_text_x})"
+        );
+
+        click(&mut rt, &format!("minimap-row-{h3_key}"));
+
+        let elems_after = rt.elements();
+        let h3_row_after = elems_after
+            .iter()
+            .find(|e| e.key.as_deref() == Some(format!("minimap-row-{h3_key}").as_str()))
+            .expect("H3 minimap row still mounted")
+            .rect;
+        let h3_after_x = elems_after
+            .iter()
+            .find(|e| e.text.as_deref() == Some("Subsection A") && inside(h3_row_after, e.rect))
+            .expect("H3 minimap text still mounted")
+            .rect[0];
+        assert!(
+            (h3_after_x - h3_before_x).abs() < 0.01,
+            "H3 minimap text jumped horizontally from {h3_before_x} to {h3_after_x}"
+        );
+    }
+
+    #[test]
+    fn clicking_unfocused_rich_block_places_caret_at_clicked_position() {
+        let md = "1. `msync(MS_INVALIDATE)` **按源码应该丢掉已装入的物理页，但在这台设备上返回 0、实际什么都没做。**\n";
+        let path = temp_markdown("click-rich-caret", md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        rt.frame(0.0);
+
+        let id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        let key = format!("rich-block-{id}");
+        let rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key.as_str()))
+            .expect("unfocused rich block mounted")
+            .rect;
+
+        let click_x = rect[0] + rect[2] * 0.42;
+        let click_y = rect[1] + rect[3] * 0.5;
+        rt.pointer_down(click_x, click_y);
+        rt.pointer_up(click_x, click_y);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let doc = open_document(&rt.state);
+        assert_eq!(doc.focused_block, Some(id));
+        let edit = doc
+            .blocks
+            .with_block_by_id(id, doc.focused_block, |b| {
+                b.rich_edit().expect("rich edit").clone()
+            })
+            .unwrap();
+        assert_eq!(edit.anchor, edit.focus);
+        let caret = edit.focus;
+        let min_pos = "msync(MS_INVALIDATE) ".len();
+        let max_pos = edit.text.find("但在这台设备上").unwrap();
+        assert!(
+            caret > min_pos && caret < max_pos,
+            "expected caret strictly in the clicked middle region ({min_pos}..{max_pos}), got {caret} in {:?}",
+            edit.text
+        );
+
+        rt.key(KeyEvent {
+            key: Key::Text("X".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+
+        let doc_after = open_document(&rt.state);
+        let text_after = doc_after
+            .blocks
+            .with_block_by_id(id, doc_after.focused_block, |b| {
+                b.rich_edit().expect("rich edit").text.clone()
+            })
+            .unwrap();
+        assert_eq!(
+            text_after.find('X'),
+            Some(caret),
+            "expected typed char inserted at clicked caret {caret}, got {:?}",
+            text_after
+        );
+    }
+
+    #[test]
+    fn clicking_wrapped_unfocused_rich_block_distinguishes_lines() {
+        let md = "This is a deliberately long paragraph containing many words so that it wraps cleanly onto at least two full lines and keeps plenty of horizontal content across the entire second line too.\n";
+        let path = temp_markdown("click-wrapped-caret", md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        rt.frame(0.0);
+
+        let id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        let key = format!("rich-block-{id}");
+        let rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key.as_str()))
+            .expect("unfocused wrapped block mounted")
+            .rect;
+        assert!(
+            rect[3] >= 40.0,
+            "expected wrapped multi-line height, got {}",
+            rect[3]
+        );
+
+        rt.pointer_down(rect[0] + rect[2] * 0.5, rect[1] + 10.0);
+        rt.pointer_up(rect[0] + rect[2] * 0.5, rect[1] + 10.0);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let caret_line1 = {
+            let doc = open_document(&rt.state);
+            doc.blocks
+                .with_block_by_id(id, doc.focused_block, |b| {
+                    b.rich_edit().expect("rich edit").focus
+                })
+                .unwrap()
+        };
+
+        rt.update(|s, tx| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.clear_editor_focus();
+            }
+            tx.blur();
+        });
+        rt.frame(1.0 / 60.0);
+
+        let rect2 = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key.as_str()))
+            .expect("unfocused wrapped block remounted")
+            .rect;
+        rt.pointer_down(rect2[0] + rect2[2] * 0.35, rect2[1] + rect2[3] - 10.0);
+        rt.pointer_up(rect2[0] + rect2[2] * 0.35, rect2[1] + rect2[3] - 10.0);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let (caret_line2, text_len) = {
+            let doc = open_document(&rt.state);
+            doc.blocks
+                .with_block_by_id(id, doc.focused_block, |b| {
+                    let e = b.rich_edit().expect("rich edit");
+                    (e.focus, e.text.len())
+                })
+                .unwrap()
+        };
+
+        assert!(
+            0 < caret_line1 && caret_line1 < caret_line2 && caret_line2 < text_len,
+            "expected 0 < {caret_line1} < {caret_line2} < {text_len}"
+        );
+    }
+
+    #[test]
+    fn clicking_unfocused_table_cell_places_caret_at_clicked_position() {
+        let md = "| Item | Value |\n| --- | --- |\n| CPU | Cortex-A55, ARMv8-A, 4 cores, max 2.0GHz, current 1.8GHz |\n";
+        let path = temp_markdown("click-table-caret", md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        rt.frame(0.0);
+
+        let tid = open_document(&rt.state).blocks.id_at(0).unwrap();
+        let cell_key = table::cell_key(tid, 1, 1);
+        let rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(cell_key.as_str()))
+            .expect("unfocused table cell mounted")
+            .rect;
+
+        rt.pointer_down(rect[0] + rect[2] * 0.25, rect[1] + rect[3] * 0.5);
+        rt.pointer_up(rect[0] + rect[2] * 0.25, rect[1] + rect[3] * 0.5);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let doc = open_document(&rt.state);
+        let (caret, len) = doc
+            .blocks
+            .with_block_by_id(tid, doc.focused_block, |b| {
+                let EditorBlock::Table { table, .. } = b else {
+                    panic!("expected table block");
+                };
+                let cell = table.cell(1, 1).expect("target cell");
+                (cell.focus, cell.text.len())
+            })
+            .unwrap();
+        assert!(
+            0 < caret && caret < len,
+            "expected table caret strictly inside cell (0..{len}), got {caret}"
+        );
+    }
+
+    fn element_rect(rt: &mut Runtime<State>, key: &str) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("expected element {key:?} mounted"))
+            .rect
+    }
+
+    fn send_key(rt: &mut Runtime<State>, ev: KeyEvent) {
+        let mut handled = false;
+        rt.update(|s, tx| handled = handle_key(s, &ev, tx));
+        if !handled {
+            rt.key(ev);
+        }
+    }
+
+    #[test]
+    fn dragging_from_focused_block_into_following_blocks_creates_multi_block_selection_and_copies()
+    {
+        let md = "First paragraph here.\n\nSecond paragraph here.\n\nThird paragraph here.\n";
+        let path = temp_markdown("drag-focused-multi", md);
+        let mut rt = runtime();
+        let cb = rune::clipboard::memory();
+        rt.use_clipboard(&cb);
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        rt.frame(0.0);
+
+        let (id0, id1, id2) = {
+            let doc = open_document(&rt.state);
+            (
+                doc.blocks.id_at(0).unwrap(),
+                doc.blocks.id_at(1).unwrap(),
+                doc.blocks.id_at(2).unwrap(),
+            )
+        };
+        let r0 = element_rect(&mut rt, &format!("rich-block-{id0}"));
+        rt.pointer_down(r0[0] + 60.0, r0[1] + r0[3] * 0.5);
+        rt.pointer_up(r0[0] + 60.0, r0[1] + r0[3] * 0.5);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(open_document(&rt.state).focused_block, Some(id0));
+
+        let r0 = element_rect(&mut rt, &format!("rich-block-{id0}"));
+        let r1 = element_rect(&mut rt, &format!("rich-block-{id1}"));
+        let r2 = element_rect(&mut rt, &format!("rich-block-{id2}"));
+        rt.pointer_down(r0[0] + 60.0, r0[1] + r0[3] * 0.5);
+        rt.pointer_move(r1[0] + 60.0, r1[1] + r1[3] * 0.5);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(r2[0] + 60.0, r2[1] + r2[3] * 0.5);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(r2[0] + 60.0, r2[1] + r2[3] * 0.5);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let expected = {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.focused_block, None);
+            let sel = doc
+                .selection
+                .and_then(|s| s.blocks_sel())
+                .expect("expected block selection after cross-block drag");
+            let ((start_idx, start_pt), (end_idx, end_pt)) = sel.ordered(&doc.blocks).unwrap();
+            assert_eq!((start_idx, end_idx), (0, 2));
+            let len0 = doc
+                .blocks
+                .with_block(0, doc.focused_block, |b| b.rich_edit().unwrap().text.len())
+                .unwrap();
+            let len2 = doc
+                .blocks
+                .with_block(2, doc.focused_block, |b| b.rich_edit().unwrap().text.len())
+                .unwrap();
+            assert!(0 < start_pt.offset && start_pt.offset < len0);
+            assert!(0 < end_pt.offset && end_pt.offset < len2);
+            selection::extract_selected_markdown(&doc.blocks, sel).unwrap()
+        };
+
+        send_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("c".into()),
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            },
+        );
+        rt.frame(1.0 / 60.0);
+
+        assert!(expected.contains("Second paragraph here."));
+        let copied = cb.text();
+        assert_eq!(
+            copied.as_deref().map(String::as_str),
+            Some(expected.as_str())
+        );
+    }
+
+    #[test]
+    fn dragging_from_unfocused_block_across_multiple_blocks_selects_and_deletes_merging_edges() {
+        let md = "Alpha prefix trailing.\n\nMiddle block to delete.\n\nLeading third suffix.\n";
+        let path = temp_markdown("drag-unfocused-delete", md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        rt.frame(0.0);
+
+        let (id0, id1, id2) = {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.focused_block, None);
+            (
+                doc.blocks.id_at(0).unwrap(),
+                doc.blocks.id_at(1).unwrap(),
+                doc.blocks.id_at(2).unwrap(),
+            )
+        };
+        let r0 = element_rect(&mut rt, &format!("rich-block-{id0}"));
+        let r1 = element_rect(&mut rt, &format!("rich-block-{id1}"));
+        let r2 = element_rect(&mut rt, &format!("rich-block-{id2}"));
+
+        rt.pointer_down(r0[0] + 60.0, r0[1] + r0[3] * 0.5);
+        rt.pointer_move(r1[0] + 60.0, r1[1] + r1[3] * 0.5);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(r2[0] + 60.0, r2[1] + r2[3] * 0.5);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(r2[0] + 60.0, r2[1] + r2[3] * 0.5);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let (expected_prefix, expected_suffix) = {
+            let doc = open_document(&rt.state);
+            let sel = doc
+                .selection
+                .and_then(|s| s.blocks_sel())
+                .expect("expected block selection across 3 blocks");
+            let ((start_idx, start_pt), (end_idx, end_pt)) = sel.ordered(&doc.blocks).unwrap();
+            assert_eq!((start_idx, end_idx), (0, 2));
+            let t0 = doc
+                .blocks
+                .with_block(0, doc.focused_block, |b| {
+                    b.rich_edit().unwrap().text.clone()
+                })
+                .unwrap();
+            let t2 = doc
+                .blocks
+                .with_block(2, doc.focused_block, |b| {
+                    b.rich_edit().unwrap().text.clone()
+                })
+                .unwrap();
+            (
+                t0[..start_pt.offset].to_owned(),
+                t2[end_pt.offset..].to_owned(),
+            )
+        };
+
+        send_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Backspace,
+                mods: Mods::default(),
+            },
+        );
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let doc = open_document(&rt.state);
+        assert_eq!(doc.selection, None);
+        assert_eq!(doc.blocks.len(), 1);
+        assert_eq!(doc.focused_block, Some(id0));
+        let edit = doc
+            .blocks
+            .with_block(0, doc.focused_block, |b| b.rich_edit().unwrap().clone())
+            .unwrap();
+        assert_eq!(edit.text, format!("{expected_prefix}{expected_suffix}"));
+        assert_eq!(edit.anchor, expected_prefix.len());
+        assert_eq!(edit.focus, expected_prefix.len());
+    }
+
+    #[test]
+    fn dragging_within_unfocused_block_selects_text_on_first_gesture() {
+        let md = "Drag across this unfocused single paragraph.\n";
+        let path = temp_markdown("drag-within-unfocused", md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        rt.frame(0.0);
+
+        let id0 = open_document(&rt.state).blocks.id_at(0).unwrap();
+        let r0 = element_rect(&mut rt, &format!("rich-block-{id0}"));
+
+        rt.pointer_down(r0[0] + 40.0, r0[1] + r0[3] * 0.5);
+        rt.pointer_move(r0[0] + 160.0, r0[1] + r0[3] * 0.5);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(r0[0] + 160.0, r0[1] + r0[3] * 0.5);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let doc = open_document(&rt.state);
+        assert_eq!(doc.selection, None);
+        assert_eq!(doc.focused_block, Some(id0));
+        let edit = doc
+            .blocks
+            .with_block(0, doc.focused_block, |b| b.rich_edit().unwrap().clone())
+            .unwrap();
+        assert!(
+            edit.anchor < edit.focus,
+            "expected non-empty selection, got {}..{}",
+            edit.anchor,
+            edit.focus
+        );
+    }
+
+    #[test]
+    fn shift_click_and_ctrl_a_select_across_multiple_blocks() {
+        let md = "First block text.\n\nSecond block text.\n\nThird block text.\n";
+        let path = temp_markdown("shift-click-ctrl-a", md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        rt.frame(0.0);
+
+        let (id0, id2) = {
+            let doc = open_document(&rt.state);
+            (doc.blocks.id_at(0).unwrap(), doc.blocks.id_at(2).unwrap())
+        };
+        let r0 = element_rect(&mut rt, &format!("rich-block-{id0}"));
+        rt.pointer_down(r0[0] + 40.0, r0[1] + r0[3] * 0.5);
+        rt.pointer_up(r0[0] + 40.0, r0[1] + r0[3] * 0.5);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(open_document(&rt.state).focused_block, Some(id0));
+
+        let r2 = element_rect(&mut rt, &format!("rich-block-{id2}"));
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods {
+            shift: true,
+            ..Mods::default()
+        }));
+        rt.pointer_down(r2[0] + 60.0, r2[1] + r2[3] * 0.5);
+        rt.pointer_up(r2[0] + 60.0, r2[1] + r2[3] * 0.5);
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        {
+            let doc = open_document(&rt.state);
+            let sel = doc
+                .selection
+                .and_then(|s| s.blocks_sel())
+                .expect("Shift+Click should create cross-block selection");
+            let ((start_idx, _), (end_idx, _)) = sel.ordered(&doc.blocks).unwrap();
+            assert_eq!((start_idx, end_idx), (0, 2));
+        }
+
+        // Clear and test double Cmd/Ctrl+A: first selects Block 0, second selects all blocks.
+        send_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        rt.frame(1.0 / 60.0);
+        let r0 = element_rect(&mut rt, &format!("rich-block-{id0}"));
+        rt.pointer_down(r0[0] + 40.0, r0[1] + r0[3] * 0.5);
+        rt.pointer_up(r0[0] + 40.0, r0[1] + r0[3] * 0.5);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        let select_all = KeyEvent {
+            key: Key::Command('a'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        };
+        send_key(&mut rt, select_all.clone());
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).selection, None);
+        send_key(&mut rt, select_all);
+        rt.frame(1.0 / 60.0);
+
+        {
+            let doc = open_document(&rt.state);
+            let sel = doc
+                .selection
+                .and_then(|s| s.blocks_sel())
+                .expect("second Cmd/Ctrl+A should select all blocks");
+            let ((start_idx, start_pt), (end_idx, end_pt)) = sel.ordered(&doc.blocks).unwrap();
+            let len2 = doc
+                .blocks
+                .with_block(2, doc.focused_block, |b| b.rich_edit().unwrap().text.len())
+                .unwrap();
+            assert_eq!((start_idx, start_pt.offset), (0, 0));
+            assert_eq!((end_idx, end_pt.offset), (2, len2));
+        }
+
+        send_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("Replaced".into()),
+                mods: Mods::default(),
+            },
+        );
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let doc = open_document(&rt.state);
+        assert_eq!(doc.selection, None);
+        assert_eq!(doc.blocks.len(), 1);
+        assert_eq!(doc.blocks.to_markdown().trim_end(), "Replaced");
+    }
+
+    #[test]
+    fn focusing_rich_block_preserves_pixel_alignment_without_shift() {
+        let md = "3. `msync(MS_INVALIDATE)` **按源码应该丢掉已装入的物理页，但在这台设备上返回 0、实际什么都没做。**\n";
+        let path = temp_markdown("focus-pixel-alignment", md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        rt.frame(0.0);
+
+        let id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        let key = format!("rich-block-{id}");
+        let rect_before = element_rect(&mut rt, &key);
+
+        rt.pointer_down(
+            rect_before[0] + rect_before[2] * 0.42,
+            rect_before[1] + rect_before[3] * 0.5,
+        );
+        rt.pointer_up(
+            rect_before[0] + rect_before[2] * 0.42,
+            rect_before[1] + rect_before[3] * 0.5,
+        );
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert_eq!(open_document(&rt.state).focused_block, Some(id));
+        let rect_after = element_rect(&mut rt, &key);
+        for i in 0..4 {
+            assert!(
+                (rect_before[i] - rect_after[i]).abs() < 0.01,
+                "expected rect[{i}] unchanged on focus: before={rect_before:?}, after={rect_after:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn code_blocks_wrap_long_lines_in_preview_and_inline_editor_with_aligned_gutter() {
+        let line1 = "func test() bool {";
+        let line2 = "    fmt.Printf(\"  [INFO] mmap immediately reflects new data (no bug on this platform) - extra padding to guarantee soft wrap\\n\")";
+        let line3 = format!("    url := \"https://example.com/{}\"", "a".repeat(120));
+        let line4 = "    return true";
+        let body = format!("{line1}\n{line2}\n{line3}\n{line4}");
+        let md = format!("```go\n{body}\n```\n");
+        let path = temp_markdown("code-block-wrap", &md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let code_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        let card_key = format!("code-block-{code_id}");
+        let card_rect = element_rect(&mut rt, &card_key);
+        assert!(
+            rt.find("scroll-x").is_none(),
+            "wrapped preview code block must not create horizontal scroll viewport"
+        );
+        let code_rect = element_rect(&mut rt, "code");
+        assert!(
+            code_rect[2] <= card_rect[2] + 0.5,
+            "preview code rect {code_rect:?} must fit inside card rect {card_rect:?}"
+        );
+        assert!(
+            code_rect[3] >= 6.0 * 20.0 - 0.5,
+            "4 logical lines with 2 long lines must wrap to >= 6 visual rows, got height {}",
+            code_rect[3]
+        );
+
+        click(&mut rt, &card_key);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let editor_key = format!("code-editor-{code_id}");
+        assert!(rt.find(&editor_key).is_some());
+        assert!(
+            rt.find("scroll-x").is_none(),
+            "wrapped inline code editor must not create horizontal scroll viewport"
+        );
+        let card_edit_rect = element_rect(&mut rt, &card_key);
+        let input_rect = element_rect(&mut rt, "input");
+        assert!(
+            input_rect[2] <= card_edit_rect[2] + 0.5,
+            "editor input {input_rect:?} must fit inside card {card_edit_rect:?}"
+        );
+
+        let gutter_text = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("gutter-numbers"))
+            .and_then(|e| e.text)
+            .expect("gutter-numbers mounted");
+        assert!(
+            gutter_text.contains("\n\n"),
+            "expected continuation blank lines in wrapped gutter, got {gutter_text:?}"
+        );
+        assert!(
+            gutter_text.ends_with("\n4"),
+            "expected gutter to end with line 4, got {gutter_text:?}"
+        );
+
+        let line2_off = line1.len() + 1;
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            if let Some(edit) = find_code_block_mut(&mut doc.blocks, code_id) {
+                edit.set_caret(line2_off);
+            }
+            doc.bump_block_rev(code_id);
+        });
+        for _ in 0..2 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let active_line2 = element_rect(&mut rt, "active-line");
+        let gutter_active_line2 = element_rect(&mut rt, "gutter-active-line");
+        assert!(
+            (gutter_active_line2[1] - active_line2[1]).abs() < 0.5
+                && (gutter_active_line2[3] - active_line2[3]).abs() < 0.5,
+            "gutter active band {gutter_active_line2:?} must match code active band {active_line2:?}"
+        );
+        assert!(
+            active_line2[3] >= 2.0 * 20.0 - 0.5,
+            "wrapped line 2 active band must span >= 2 visual rows, got {:?}",
+            active_line2
+        );
+
+        let line4_off = body.rfind("return true").unwrap();
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            if let Some(edit) = find_code_block_mut(&mut doc.blocks, code_id) {
+                edit.set_caret(line4_off);
+            }
+            doc.bump_block_rev(code_id);
+        });
+        for _ in 0..2 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let active_line4 = element_rect(&mut rt, "active-line");
+        assert!(
+            (active_line4[3] - 20.0).abs() < 0.5,
+            "unwrapped line 4 active band must be 1 visual row tall, got {:?}",
+            active_line4
+        );
+        assert!(
+            active_line4[1] >= active_line2[1] + active_line2[3] + 20.0 - 0.5,
+            "line 4 active band {active_line4:?} must sit below wrapped line 2 {active_line2:?} and wrapped line 3"
+        );
+
+        click(&mut rt, "finish-code-edit");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find(&editor_key).is_none());
+        assert!(rt.find("scroll-x").is_none());
+    }
+
+    #[test]
+    fn dragging_across_table_and_into_table_top_row_selects_and_copies_markdown_and_html() {
+        let md = concat!(
+            "Intro paragraph.\n\n",
+            "| Item | Value |\n",
+            "|:--|:--|\n",
+            "| CPU | Cortex-A55 |\n",
+            "| RAM | 4GB |\n",
+            "| FS | ext4 |\n\n",
+            "Outro paragraph.\n"
+        );
+        let path = temp_markdown("drag-across-table", md);
+        let mut rt = runtime();
+        let cb = rune::clipboard::memory();
+        rt.use_clipboard(&cb);
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let (id0, id_tbl, id2) = {
+            let doc = open_document(&rt.state);
+            (
+                doc.blocks.id_at(0).unwrap(),
+                doc.blocks.id_at(1).unwrap(),
+                doc.blocks.id_at(2).unwrap(),
+            )
+        };
+        let r0 = element_rect(&mut rt, &format!("rich-block-{id0}"));
+        let r_tbl = element_rect(&mut rt, &format!("rich-table-{id_tbl}"));
+        let r2 = element_rect(&mut rt, &format!("rich-block-{id2}"));
+
+        // Case 1: drag from Block 0 across the entire Table into Block 2.
+        rt.pointer_down(r0[0] + 20.0, r0[1] + r0[3] * 0.5);
+        rt.pointer_move(r_tbl[0] + 40.0, r_tbl[1] + r_tbl[3] * 0.5);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(r2[0] + 40.0, r2[1] + r2[3] * 0.5);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(r2[0] + 40.0, r2[1] + r2[3] * 0.5);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        {
+            let doc = open_document(&rt.state);
+            let sel = doc
+                .selection
+                .expect("expected cross-block selection spanning table");
+            assert!(matches!(sel, selection::PreviewSelection::Blocks(_)));
+            assert_eq!(
+                sel.table_visual_for(&doc.blocks, 1, id_tbl),
+                selection::TableVisualSelection::WholeBlock
+            );
+        }
+
+        send_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("c".into()),
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            },
+        );
+        rt.frame(1.0 / 60.0);
+
+        let copied_md = cb.text().expect("copied markdown across table");
+        assert!(copied_md.contains("| Item | Value |"), "got {copied_md:?}");
+        assert!(copied_md.contains("| FS | ext4 |"), "got {copied_md:?}");
+        let copied_html = cb.content().and_then(|c| c.html().map(str::to_owned));
+        assert!(
+            copied_html
+                .as_deref()
+                .is_some_and(|h| h.contains("<table>") && h.contains("<td>ext4</td>")),
+            "expected semantic HTML table, got {copied_html:?}"
+        );
+
+        // Case 2: drag from Block 0 and stop strictly in the top row (well above vertical midpoint).
+        send_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        rt.frame(1.0 / 60.0);
+
+        let r0 = element_rect(&mut rt, &format!("rich-block-{id0}"));
+        let r_tbl = element_rect(&mut rt, &format!("rich-table-{id_tbl}"));
+        let top_row_y = r_tbl[1] + 10.0;
+        assert!(top_row_y < r_tbl[1] + r_tbl[3] * 0.25);
+
+        rt.pointer_down(r0[0] + 20.0, r0[1] + r0[3] * 0.5);
+        rt.pointer_move(r_tbl[0] + 40.0, top_row_y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(r_tbl[0] + 40.0, top_row_y);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        {
+            let doc = open_document(&rt.state);
+            let sel = doc
+                .selection
+                .expect("stopping inside top row of table must still select it");
+            assert_eq!(
+                sel.table_visual_for(&doc.blocks, 1, id_tbl),
+                selection::TableVisualSelection::WholeBlock
+            );
+        }
+
+        send_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("c".into()),
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            },
+        );
+        rt.frame(1.0 / 60.0);
+
+        let top_copied = cb.text().expect("copied markdown when ending in top row");
+        assert!(
+            top_copied.contains("| Item | Value |"),
+            "got {top_copied:?}"
+        );
+        assert!(top_copied.contains("| FS | ext4 |"), "got {top_copied:?}");
+    }
+
+    #[test]
+    fn dragging_across_table_cells_selects_subtable_copies_and_clears() {
+        let md = "| H1 | H2 |\n|:--|:--|\n| **a** | `b` |\n| c | d |\n";
+        let path = temp_markdown("drag-table-cells", md);
+        let mut rt = runtime();
+        let cb = rune::clipboard::memory();
+        rt.use_clipboard(&cb);
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let tid = open_document(&rt.state).blocks.id_at(0).unwrap();
+        let w00 = element_rect(&mut rt, &format!("table-{tid}-wrap-0-0"));
+        let w11 = element_rect(&mut rt, &format!("table-{tid}-wrap-1-1"));
+
+        rt.pointer_down(w00[0] + w00[2] * 0.5, w00[1] + w00[3] * 0.5);
+        rt.pointer_move(w11[0] + w11[2] * 0.5, w11[1] + w11[3] * 0.5);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(w11[0] + w11[2] * 0.5, w11[1] + w11[3] * 0.5);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        {
+            let doc = open_document(&rt.state);
+            assert_eq!(
+                doc.selection,
+                Some(selection::PreviewSelection::TableCells(
+                    selection::TableCellSelection {
+                        block_id: tid,
+                        anchor: (0, 0),
+                        focus: (1, 1),
+                    }
+                ))
+            );
+        }
+
+        send_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("c".into()),
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            },
+        );
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(
+            cb.text().as_deref().map(String::as_str),
+            Some("| H1 | H2 |\n|:--|:--|\n| **a** | `b` |")
+        );
+        let html = cb.content().and_then(|c| c.html().map(str::to_owned));
+        assert!(
+            html.as_deref().is_some_and(|h| h.contains(
+                "<table><thead><tr><th>H1</th><th>H2</th></tr></thead><tbody><tr><td><strong>a</strong></td><td><code>b</code></td></tr></tbody></table>"
+            )),
+            "unexpected subtable html: {html:?}"
+        );
+
+        send_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Backspace,
+                mods: Mods::default(),
+            },
+        );
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let doc = open_document(&rt.state);
+        assert_eq!(doc.selection, None);
+        assert_eq!(doc.blocks.len(), 1);
+        doc.blocks.with_block(0, doc.focused_block, |b| {
+            let EditorBlock::Table { table, .. } = b else {
+                panic!("table block must remain");
+            };
+            assert_eq!(table.cell(0, 0).unwrap().text, "");
+            assert_eq!(table.cell(1, 1).unwrap().text, "");
+            assert_eq!(table.cell(2, 0).unwrap().text, "c");
+            assert_eq!(table.cell(2, 1).unwrap().text, "d");
+        });
+    }
+
+    #[test]
+    fn dragging_out_of_table_into_adjacent_blocks_upgrades_to_multi_block_selection() {
+        let md = "| H1 | H2 |\n|:--|:--|\n| a | b |\n\nParagraph below table.\n";
+        let path = temp_markdown("drag-out-of-table", md);
+        let mut rt = runtime();
+        let cb = rune::clipboard::memory();
+        rt.use_clipboard(&cb);
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let (tid, pid) = {
+            let doc = open_document(&rt.state);
+            (doc.blocks.id_at(0).unwrap(), doc.blocks.id_at(1).unwrap())
+        };
+        let w00 = element_rect(&mut rt, &format!("table-{tid}-wrap-0-0"));
+        let r_para = element_rect(&mut rt, &format!("rich-block-{pid}"));
+
+        rt.pointer_down(w00[0] + w00[2] * 0.5, w00[1] + w00[3] * 0.5);
+        rt.pointer_move(r_para[0] + 50.0, r_para[1] + r_para[3] * 0.5);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(r_para[0] + 50.0, r_para[1] + r_para[3] * 0.5);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        {
+            let doc = open_document(&rt.state);
+            let sel = doc
+                .selection
+                .and_then(|s| s.blocks_sel())
+                .expect("dragging out of table should upgrade to Blocks selection");
+            let ((start_idx, _), (end_idx, _)) = sel.ordered(&doc.blocks).unwrap();
+            assert_eq!((start_idx, end_idx), (0, 1));
+            assert!(sel.covers_non_rich(&doc.blocks, 0));
+        }
+
+        send_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("c".into()),
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            },
+        );
+        rt.frame(1.0 / 60.0);
+
+        let copied = cb.text().expect("copied table + paragraph");
+        assert!(copied.contains("| H1 | H2 |"), "got {copied:?}");
+        assert!(copied.contains("Par"), "got {copied:?}");
+    }
+
+    #[test]
+    fn table_copy_button_and_three_stage_ctrl_a_work() {
+        let md = "Intro.\n\n| H1 | H2 |\n|:--|:--|\n| alpha | beta |\n\nOutro.\n";
+        let path = temp_markdown("table-copy-3stage", md);
+        let mut rt = runtime();
+        let cb = rune::clipboard::memory();
+        rt.use_clipboard(&cb);
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let tid = open_document(&rt.state).blocks.id_at(1).unwrap();
+        click(&mut rt, &table::cell_key(tid, 1, 0));
+        click(&mut rt, "table-copy");
+        rt.frame(1.0 / 60.0);
+
+        let copied = cb.text().expect("table-copy clipboard text");
+        assert!(copied.contains("| H1 | H2 |"), "got {copied:?}");
+        assert!(copied.contains("| alpha | beta |"), "got {copied:?}");
+        let html = cb.content().and_then(|c| c.html().map(str::to_owned));
+        assert!(html.as_deref().is_some_and(|h| h.contains("<table>")));
+
+        // Re-focus cell (1, 0) and press Cmd/Ctrl+A 3 times: cell -> whole table -> whole doc.
+        click(&mut rt, &table::cell_key(tid, 1, 0));
+        let select_all = KeyEvent {
+            key: Key::Command('a'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        };
+        // 1st press: inside cell only.
+        send_key(&mut rt, select_all.clone());
+        rt.frame(1.0 / 60.0);
+        {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.selection, None);
+            assert_eq!(doc.focused_block, Some(tid));
+            doc.blocks.with_block(1, doc.focused_block, |b| {
+                let EditorBlock::Table { table, .. } = b else {
+                    panic!("expected table");
+                };
+                assert_eq!(table.cell(1, 0).unwrap().range(), (0, "alpha".len()));
+            });
+        }
+
+        // 2nd press: whole table.
+        send_key(&mut rt, select_all.clone());
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state).selection,
+            Some(selection::PreviewSelection::TableCells(
+                selection::TableCellSelection {
+                    block_id: tid,
+                    anchor: (0, 0),
+                    focus: (1, 1),
+                }
+            ))
+        );
+
+        // 3rd press: whole document.
+        send_key(&mut rt, select_all);
+        rt.frame(1.0 / 60.0);
+        let doc = open_document(&rt.state);
+        let sel = doc
+            .selection
+            .and_then(|s| s.blocks_sel())
+            .expect("3rd Cmd/Ctrl+A must select whole document");
+        let ((start_idx, start_pt), (end_idx, end_pt)) = sel.ordered(&doc.blocks).unwrap();
+        assert_eq!((start_idx, start_pt.offset), (0, 0));
+        assert_eq!((end_idx, end_pt.offset), (2, "Outro.".len()));
+    }
+
+    #[test]
+    fn single_rich_block_and_block_menu_copy_preserve_markdown_syntax() {
+        let md = "Prefix **bold** and `code` suffix.\n\n| K | V |\n|:--|:--|\n| 1 | 2 |\n";
+        let path = temp_markdown("single-and-menu-copy", md);
+        let mut rt = runtime();
+        let cb = rune::clipboard::memory();
+        rt.use_clipboard(&cb);
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let id0 = open_document(&rt.state).blocks.id_at(0).unwrap();
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.focus_rich_block(id0, None);
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(id0) {
+                let start = "Prefix ".len();
+                let end = "Prefix bold and code".len();
+                edit.set_selection(start, end);
+                edit.focused = true;
+            }
+            doc.bump_block_rev(id0);
+            tx.focus(format!("rich-block-{id0}"), false);
+        });
+        for _ in 0..2 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        rt.key(KeyEvent {
+            key: Key::Command('c'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(
+            cb.text().as_deref().map(String::as_str),
+            Some("**bold** and `code`")
+        );
+        let rich_html = cb.content().and_then(|c| c.html().map(str::to_owned));
+        assert!(
+            rich_html.as_deref().is_some_and(
+                |h| h.contains("<strong>bold</strong>") && h.contains("<code>code</code>")
+            ),
+            "expected semantic inline html, got {rich_html:?}"
+        );
+
+        // Open block menu on the table (block 1) and click "Copy Markdown".
+        click(&mut rt, "block-drag-1");
+        assert!(rt.find("block-menu-copy").is_some());
+        click(&mut rt, "block-menu-copy");
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(
+            cb.text().as_deref().map(String::as_str),
+            Some("| K | V |\n|:--|:--|\n| 1 | 2 |")
+        );
+        let tbl_html = cb.content().and_then(|c| c.html().map(str::to_owned));
+        assert!(
+            tbl_html.as_deref().is_some_and(|h| h.contains("<table>")),
+            "expected table html from block-menu-copy, got {tbl_html:?}"
+        );
+    }
+
+    #[test]
+    fn dragging_from_code_block_into_paragraph_creates_multi_block_selection() {
+        let md = "```rust\nlet x = 1;\n```\n\nParagraph after code.\n";
+        let path = temp_markdown("drag-from-code", md);
+        let mut rt = runtime();
+        let cb = rune::clipboard::memory();
+        rt.use_clipboard(&cb);
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let (cid, pid) = {
+            let doc = open_document(&rt.state);
+            (doc.blocks.id_at(0).unwrap(), doc.blocks.id_at(1).unwrap())
+        };
+        let r_code = element_rect(&mut rt, &format!("code-block-{cid}"));
+        let r_para = element_rect(&mut rt, &format!("rich-block-{pid}"));
+
+        rt.pointer_down(r_code[0] + 40.0, r_code[1] + r_code[3] * 0.5);
+        rt.pointer_move(r_para[0] + 80.0, r_para[1] + r_para[3] * 0.5);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(r_para[0] + 80.0, r_para[1] + r_para[3] * 0.5);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.active_code_block, None);
+            let sel = doc
+                .selection
+                .and_then(|s| s.blocks_sel())
+                .expect("dragging from code block into paragraph must create Blocks selection");
+            let ((start_idx, _), (end_idx, _)) = sel.ordered(&doc.blocks).unwrap();
+            assert_eq!((start_idx, end_idx), (0, 1));
+            assert!(sel.covers_non_rich(&doc.blocks, 0));
+        }
+
+        send_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("c".into()),
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            },
+        );
+        rt.frame(1.0 / 60.0);
+
+        let copied = cb.text().expect("copied fenced code + paragraph");
+        assert!(
+            copied.contains("```rust\nlet x = 1;\n```"),
+            "got {copied:?}"
+        );
+        assert!(copied.contains("Paragraph"), "got {copied:?}");
+        let html = cb.content().and_then(|c| c.html().map(str::to_owned));
+        assert!(
+            html.as_deref()
+                .is_some_and(|h| h.contains("<pre><code class=\"language-rust\">let x = 1;")),
+            "expected pre/code html, got {html:?}"
+        );
+    }
+
+    #[test]
+    fn p0_config_persists_theme_language_fonts_outline_width_and_recent_across_restart() {
+        let dir = std::env::temp_dir().join(format!("mdx-state-cfg-{}", std::process::id()));
+        let cfg_path = dir.join("config.json");
+        let doc_path = temp_markdown("persist-recent", "# Persisted\n");
+
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(State::default(), view, DEFAULT_WINDOW_SIZE, env);
+        rt.update(|s, tx| {
+            s.load_config(cfg_path.clone(), Some(tx));
+            load_file(s, &doc_path);
+        });
+        rt.frame(0.0);
+
+        click(&mut rt, "settings-button");
+        click(&mut rt, "theme-card-dark");
+        click(&mut rt, "lang-en");
+        click(&mut rt, "settings-close");
+
+        click(&mut rt, "outline-toggle");
+        let (hx, hy) = rt.find("outline-resize-handle").expect("resize handle");
+        rt.pointer_down(hx, hy);
+        rt.pointer_move(hx + 64.0, hy);
+        rt.pointer_up(hx + 64.0, hy);
+        rt.frame(1.0 / 60.0);
+        let expected_outline_w = rt.state.outline_width;
+
+        let mut restored = State::default();
+        restored.load_config(cfg_path.clone(), None);
+        assert_eq!(restored.appearance.theme, Theme::Dark);
+        assert_eq!(restored.appearance.language, Language::En);
+        assert_eq!(restored.outline_width, expected_outline_w);
+        assert_eq!(restored.recent, vec![doc_path.clone()]);
+
+        let _ = std::fs::remove_file(&doc_path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p0_closing_dirty_tab_or_window_prompts_and_handles_cancel_discard_save() {
+        let path = temp_markdown("dirty-close", "Initial\n");
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+
+        // Make the loaded file tab dirty.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.switch_to_source();
+            doc.edit.text.push_str("Updated line\n");
+            doc.update_dirty_flag();
+            assert!(doc.is_dirty());
+        });
+        rt.frame(0.0);
+
+        // 1. Cmd+W on dirty tab shows confirmation and Cancel preserves edits.
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("w".into()),
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            },
+        ));
+        assert!(rt.find("unsaved-confirm-cancel").is_some());
+        assert!(rt.find("unsaved-confirm-discard").is_some());
+        assert!(rt.find("unsaved-confirm-save").is_some());
+
+        click(&mut rt, "unsaved-confirm-cancel");
+        assert!(rt.find("unsaved-confirm-cancel").is_none());
+        assert_eq!(rt.state.tabs.len(), 2);
+        assert!(open_document(&rt.state).is_dirty());
+
+        // 2. Window close / quit requests defer when dirty, close when clean.
+        let mut close_resp = CloseResponse::Close;
+        let mut quit_resp = QuitResponse::Quit;
+        rt.update(|s, tx| {
+            close_resp = handle_close_request(s, tx);
+        });
+        assert_eq!(close_resp, CloseResponse::Defer);
+        rt.frame(0.0);
+        assert!(rt.find("unsaved-confirm-save").is_some());
+
+        // 3. Save saves dirty file to disk and proceeds; closing remaining clean tab works.
+        click(&mut rt, "unsaved-confirm-cancel");
+        rt.update(|s, tx| {
+            quit_resp = handle_quit_request(s, tx);
+        });
+        assert_eq!(quit_resp, QuitResponse::Defer);
+        rt.frame(0.0);
+        click(&mut rt, "unsaved-confirm-cancel");
+
+        close_active_tab_button(&mut rt);
+        assert!(rt.find("unsaved-confirm-save").is_some());
+        click(&mut rt, "unsaved-confirm-save");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "Initial\nUpdated line\n"
+        );
+        assert_eq!(rt.state.tabs.len(), 1);
+        assert!(!rt.state.has_unsaved_documents());
+
+        rt.update(|s, tx| {
+            close_resp = handle_close_request(s, tx);
+            quit_resp = handle_quit_request(s, tx);
+        });
+        assert_eq!(close_resp, CloseResponse::Close);
+        assert_eq!(quit_resp, QuitResponse::Quit);
+
+        // 4. Discard closes a dirty untitled document without saving.
+        click(&mut rt, "new-tab-button");
+        click(&mut rt, "new-document");
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.edit.insert("Scratch");
+            doc.update_dirty_flag();
+        });
+        rt.frame(0.0);
+        close_active_tab_button(&mut rt);
+        assert!(rt.find("unsaved-confirm-discard").is_some());
+        click(&mut rt, "unsaved-confirm-discard");
+        assert_eq!(rt.state.tabs.len(), 1);
+        assert!(!rt.state.has_unsaved_documents());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn p0_open_initial_paths_opens_multiple_cli_files_without_empty_tab() {
+        let p1 = temp_markdown("cli-one", "# One\n");
+        let p2 = temp_markdown("cli-two", "# Two\n");
+        let mut s = State::default();
+        open_initial_paths(
+            &mut s,
+            &[PathBuf::from("--nonexistent-flag"), p1.clone(), p2.clone()],
+        );
+        assert_eq!(s.tabs.len(), 2);
+        assert_eq!(
+            s.tabs[0].as_document().and_then(OpenDocument::path),
+            Some(p1.as_path())
+        );
+        assert_eq!(
+            s.tabs[1].as_document().and_then(OpenDocument::path),
+            Some(p2.as_path())
+        );
+        let _ = std::fs::remove_file(&p1);
+        let _ = std::fs::remove_file(&p2);
+    }
+
+    #[test]
+    fn p0_save_as_binds_target_tab_deduplicates_open_tabs_and_preserves_file_on_write_error() {
+        let out_a = std::env::temp_dir().join(format!("mdx-save-a-{}.md", std::process::id()));
+        let path_b = temp_markdown("save-b", "Content B\n");
+        let _ = std::fs::remove_file(&out_a);
+
+        let mut rt = runtime();
+        close_active_tab_button(&mut rt);
+
+        // Tab A: untitled document with content A.
+        click(&mut rt, "new-document");
+        let tab_a_id = rt.state.active_tab().key_id();
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.edit.insert("Content A\n");
+            doc.update_dirty_flag();
+        });
+
+        // Tab B: loaded file with content B.
+        rt.update(|s, _| load_file(s, &path_b));
+        let tab_b_id = rt.state.active_tab().key_id();
+        rt.frame(0.0);
+
+        // Switch back to Tab A and trigger Save As.
+        rt.update(|s, tx| {
+            s.select_tab_by_id(&tab_a_id);
+            request_save_as(s, tx);
+        });
+        assert!(rt.file_dialog().is_some());
+
+        // Switch to Tab B while Save As dialog is open!
+        rt.update(|s, _| s.select_tab_by_id(&tab_b_id));
+        assert_eq!(rt.state.active_tab().key_id(), tab_b_id);
+
+        rt.resolve_file_dialog(Some(out_a.clone())).unwrap();
+        rt.frame(0.0);
+
+        // Must have written Tab A's content, not Tab B's.
+        assert_eq!(std::fs::read_to_string(&out_a).unwrap(), "Content A\n");
+        assert_eq!(open_document(&rt.state).path(), Some(path_b.as_path()));
+
+        // Saving Tab A over already-open path_b deduplicates Tab B.
+        rt.update(|s, tx| {
+            s.select_tab_by_id(&tab_a_id);
+            request_save_as(s, tx);
+        });
+        rt.resolve_file_dialog(Some(path_b.clone())).unwrap();
+        rt.frame(0.0);
+        assert_eq!(rt.state.tabs.len(), 1);
+        assert_eq!(std::fs::read_to_string(&path_b).unwrap(), "Content A\n");
+
+        // Failing atomic write preserves existing file contents.
+        let bad_target = path_b.join("cannot-create-inside-file.md");
+        rt.update(|s, _| {
+            let tab_id = s.active_tab().id;
+            assert!(!write_document_to_path_for_tab(s, tab_id, bad_target));
+            assert!(s.error.is_some());
+        });
+        assert_eq!(std::fs::read_to_string(&path_b).unwrap(), "Content A\n");
+
+        let _ = std::fs::remove_file(&out_a);
+        let _ = std::fs::remove_file(&path_b);
+    }
+
+    #[test]
+    fn p0_window_size_and_maximized_persist_debounced_and_restore_on_startup() {
+        let dir = std::env::temp_dir().join(format!("mdx-win-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(State::default(), view, DEFAULT_WINDOW_SIZE, env);
+        rt.update(|s, tx| s.load_config(cfg_path.clone(), Some(tx)));
+        rt.frame(0.0);
+
+        // Initial default size sync should not schedule a write.
+        rt.update(|s, tx| {
+            let changed = handle_window_placement(
+                s,
+                WindowPlacement {
+                    content_size: (2560, 1600),
+                    scale: 2.0,
+                    ..Default::default()
+                },
+                tx,
+            );
+            assert!(!changed);
+        });
+        assert_eq!(rt.state.window_size, Some(DEFAULT_WINDOW_SIZE));
+        assert!(rt.state.window_config_save_at.is_none());
+        assert!(settings::load_config_from(&cfg_path).is_none());
+
+        // Dragging resize across multiple frames within 0.5s debounces disk writes.
+        rt.frame(0.2);
+        rt.update(|s, tx| {
+            assert!(!handle_window_placement(
+                s,
+                WindowPlacement {
+                    content_size: (2100, 1350), // scale 1.5 -> (1400, 900)
+                    scale: 1.5,
+                    ..Default::default()
+                },
+                tx,
+            ));
+        });
+        assert_eq!(rt.state.window_size, Some((1400.0, 900.0)));
+        assert!(rt.state.window_config_save_at.is_some());
+
+        rt.frame(0.3);
+        rt.update(|s, tx| {
+            poll_app(s, tx.clock(), tx);
+        });
+        assert!(rt.state.window_config_save_at.is_some());
+        assert!(settings::load_config_from(&cfg_path).is_none());
+
+        // Another resize resets the debounce timer.
+        rt.update(|s, tx| {
+            assert!(!handle_window_placement(
+                s,
+                WindowPlacement {
+                    content_size: (3000, 1900), // scale 2.0 -> (1500, 950)
+                    scale: 2.0,
+                    ..Default::default()
+                },
+                tx,
+            ));
+        });
+        rt.frame(0.3);
+        rt.update(|s, tx| {
+            poll_app(s, tx.clock(), tx);
+        });
+        assert!(settings::load_config_from(&cfg_path).is_none());
+
+        // Advancing past debounce flushes to disk.
+        rt.frame(0.25);
+        rt.update(|s, tx| {
+            poll_app(s, tx.clock(), tx);
+        });
+        assert!(rt.state.window_config_save_at.is_none());
+        let saved = settings::load_config_from(&cfg_path).expect("debounced config saved");
+        assert_eq!(saved.window_width, Some(1500.0));
+        assert_eq!(saved.window_height, Some(950.0));
+        assert!(!saved.window_maximized);
+        assert_eq!(
+            startup_window_config(Some(&saved)),
+            ((1500.0, 950.0), false)
+        );
+
+        // Maximizing without OS restore rect keeps the last normal window size.
+        rt.update(|s, tx| {
+            handle_window_placement(
+                s,
+                WindowPlacement {
+                    content_size: (3840, 2100),
+                    scale: 2.0,
+                    maximized: true,
+                    restore: None,
+                    ..Default::default()
+                },
+                tx,
+            );
+        });
+        assert_eq!(rt.state.window_size, Some((1500.0, 950.0)));
+        assert!(rt.state.window_maximized);
+
+        // Maximizing with Windows restore rect adopts its logical restored size.
+        rt.update(|s, tx| {
+            handle_window_placement(
+                s,
+                WindowPlacement {
+                    content_size: (3840, 2100),
+                    scale: 2.0,
+                    maximized: true,
+                    restore: Some(((100, 100), (2640, 1720))),
+                    ..Default::default()
+                },
+                tx,
+            );
+        });
+        assert_eq!(rt.state.window_size, Some((1320.0, 860.0)));
+        assert!(rt.state.window_maximized);
+
+        // Minimizing (0x0) or entering full screen must not clobber saved bounds or maximized flag.
+        rt.update(|s, tx| {
+            handle_window_placement(
+                s,
+                WindowPlacement {
+                    content_size: (0, 0),
+                    scale: 2.0,
+                    minimized: true,
+                    maximized: false,
+                    ..Default::default()
+                },
+                tx,
+            );
+            handle_window_placement(
+                s,
+                WindowPlacement {
+                    content_size: (3840, 2160),
+                    scale: 2.0,
+                    full_screen: true,
+                    maximized: false,
+                    ..Default::default()
+                },
+                tx,
+            );
+        });
+        assert_eq!(rt.state.window_size, Some((1320.0, 860.0)));
+        assert!(rt.state.window_maximized);
+
+        rt.frame(0.55);
+        rt.update(|s, tx| {
+            poll_app(s, tx.clock(), tx);
+        });
+        let saved_max = settings::load_config_from(&cfg_path).expect("maximized config saved");
+        assert_eq!(
+            startup_window_config(Some(&saved_max)),
+            ((1320.0, 860.0), true)
+        );
+
+        // Restoring back to a normal window clears window_maximized.
+        rt.update(|s, tx| {
+            handle_window_placement(
+                s,
+                WindowPlacement {
+                    content_size: (2400, 1500),
+                    scale: 2.0,
+                    maximized: false,
+                    ..Default::default()
+                },
+                tx,
+            );
+        });
+        assert_eq!(rt.state.window_size, Some((1200.0, 750.0)));
+        assert!(!rt.state.window_maximized);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wayland_geometry_samples_and_window_size_sanitization() {
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(State::default(), view, DEFAULT_WINDOW_SIZE, env);
+        rt.frame(0.0);
+
+        rt.update(|s, tx| {
+            s.config_path = Some(std::env::temp_dir().join("mdx-unused-wayland-test.json"));
+            s.record_window_geometry_sample((1366, 768), 1.0, false, false, tx);
+            assert_eq!(s.window_size, Some((1366.0, 768.0)));
+            assert!(!s.window_maximized);
+
+            // Maximizing preserves normal logical size and records maximized state.
+            s.record_window_geometry_sample((2560, 1440), 1.0, true, false, tx);
+            assert_eq!(s.window_size, Some((1366.0, 768.0)));
+            assert!(s.window_maximized);
+
+            // Full screen and zero sizes are ignored.
+            s.record_window_geometry_sample((2560, 1440), 1.0, false, true, tx);
+            s.record_window_geometry_sample((0, 0), 1.0, false, false, tx);
+            assert_eq!(s.window_size, Some((1366.0, 768.0)));
+            assert!(s.window_maximized);
+        });
+
+        assert_eq!(sanitize_window_size(None, Some(800.0)), None);
+        assert_eq!(sanitize_window_size(Some(1000.0), None), None);
+        assert_eq!(sanitize_window_size(Some(-10.0), Some(800.0)), None);
+        assert_eq!(sanitize_window_size(Some(0.0), Some(800.0)), None);
+        assert_eq!(sanitize_window_size(Some(f32::NAN), Some(800.0)), None);
+        assert_eq!(
+            sanitize_window_size(Some(1000.0), Some(f32::INFINITY)),
+            None
+        );
+        assert_eq!(
+            sanitize_window_size(Some(300.0), Some(200.0)),
+            Some(MIN_WINDOW_SIZE)
+        );
+        assert_eq!(
+            sanitize_window_size(Some(25_000.0), Some(30_000.0)),
+            Some(MAX_WINDOW_SIZE)
+        );
+
+        let invalid_cfg = settings::PersistedConfig {
+            window_width: Some(-100.0),
+            window_height: Some(700.0),
+            window_maximized: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            startup_window_config(Some(&invalid_cfg)),
+            (DEFAULT_WINDOW_SIZE, true)
+        );
+        assert_eq!(startup_window_config(None), (DEFAULT_WINDOW_SIZE, false));
+    }
+
+    #[test]
+    fn p0_upgrade_changelog_dialog_shows_once_fits_viewports_and_dismisses() {
+        let dir = std::env::temp_dir().join(format!("mdx-changelog-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+
+        let pending = updater::PendingChangelog {
+            from_version: Some("0.1.2".to_owned()),
+            version: "0.2.0".to_owned(),
+            tag: "v0.2.0".to_owned(),
+            notes: "## What's New\n\n- Remember window size\n- Show changelog after upgrade\n\n```rust\nprintln!(\"hello\");\n```".to_owned(),
+            html_url: "https://github.com/kurerere/mdx/releases/tag/v0.2.0".to_owned(),
+        };
+        let initial_cfg = settings::PersistedConfig {
+            last_seen_version: Some("0.1.2".to_owned()),
+            pending_changelog: Some(pending.clone()),
+            ..Default::default()
+        };
+        settings::save_config_to(&cfg_path, &initial_cfg).expect("save initial config");
+
+        for vp in [DEFAULT_WINDOW_SIZE, MIN_WINDOW_SIZE] {
+            let mut state = State::default();
+            state.load_config(cfg_path.clone(), None);
+            let mut rt = Runtime::new(
+                state,
+                view,
+                vp,
+                Env {
+                    system_dark: false,
+                    scale: 2.0,
+                },
+            );
+            rt.update(|s, tx| {
+                if vp == DEFAULT_WINDOW_SIZE {
+                    match s.consume_startup_changelog("0.2.0") {
+                        updater::StartupChangelogAction::ShowImmediate(changelog) => {
+                            s.updater.show_changelog(changelog, tx);
+                        }
+                        other => panic!("expected ShowImmediate, got {other:?}"),
+                    }
+                } else {
+                    s.updater.show_changelog(pending.clone(), tx);
+                }
+            });
+            rt.frame(1.0 / 60.0);
+
+            let dialog = element_info(&rt, "changelog-dialog");
+            assert_in_viewport(&dialog, vp);
+            assert!(rt.find("changelog-notes").is_some());
+            assert!(rt.find("changelog-open-release").is_some());
+            assert!(rt.find("changelog-dismiss").is_some());
+
+            // Shortcuts must be suppressed while changelog dialog is open.
+            rt.update(|s, tx| {
+                let intercepted = handle_key(
+                    s,
+                    &KeyEvent {
+                        key: Key::Text(",".into()),
+                        mods: Mods {
+                            cmd: true,
+                            ..Mods::default()
+                        },
+                    },
+                    tx,
+                );
+                assert!(!intercepted);
+                assert!(s.settings.is_none());
+            });
+
+            click(&mut rt, "changelog-dismiss");
+            rt.frame(1.0 / 60.0);
+            assert!(rt.find("changelog-dialog").is_none());
+            assert!(!rt.state.updater.has_open_dialog());
+        }
+
+        // Persisted state should have cleared pending_changelog and updated last_seen_version.
+        let reloaded_cfg = settings::load_config_from(&cfg_path).expect("reload config");
+        assert_eq!(reloaded_cfg.last_seen_version.as_deref(), Some("0.2.0"));
+        assert_eq!(reloaded_cfg.pending_changelog, None);
+
+        // Next launch on the same version must not show changelog again.
+        let mut second_launch = State::default();
+        second_launch.load_config(cfg_path.clone(), None);
+        assert_eq!(
+            second_launch.consume_startup_changelog("0.2.0"),
+            updater::StartupChangelogAction::None
+        );
+
+        // External upgrade (without pending_changelog) returns FetchRemoteTag and respects active dialogs.
+        let ext_cfg = settings::PersistedConfig {
+            last_seen_version: Some("0.1.2".to_owned()),
+            pending_changelog: None,
+            ..Default::default()
+        };
+        settings::save_config_to(&cfg_path, &ext_cfg).expect("save external upgrade config");
+        let mut rt_ext = Runtime::new(
+            State::default(),
+            view,
+            DEFAULT_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 2.0,
+            },
+        );
+        rt_ext.update(|s, tx| {
+            s.load_config(cfg_path.clone(), Some(tx));
+            assert_eq!(
+                s.consume_startup_changelog("0.2.0"),
+                updater::StartupChangelogAction::FetchRemoteTag {
+                    from_version: "0.1.2".to_owned(),
+                    version: "0.2.0".to_owned(),
+                    tag: "v0.2.0".to_owned(),
+                }
+            );
+            // Does not override an already open updater dialog.
+            s.updater.set_available(scene_release_info());
+            s.updater.dialog = Some(updater::UpdateDialogKind::ConfirmUpdate);
+            s.updater.show_changelog_if_idle(pending.clone(), tx);
+            assert!(s.updater.changelog.is_none());
+
+            // Shows when idle.
+            s.updater.dialog = None;
+            s.updater.show_changelog_if_idle(pending.clone(), tx);
+            assert_eq!(s.updater.changelog, Some(pending.clone()));
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_document_hot_paths_use_prefix_offsets_incremental_heading_and_deferred_dirty() {
+        let mut md = String::new();
+        for i in 0..250 {
+            md.push_str(&format!("# Heading {i}\n\nParagraph body {i} line.\n\n"));
+        }
+        let mut doc = OpenDocument::file(md, PathBuf::from("large.md"));
+        assert_eq!(doc.blocks.len(), 500);
+        assert_eq!(doc.cached_row_offsets.len(), 501);
+        let mut expected_sum = 0.0f32;
+        for (i, h) in doc.cached_row_heights.iter().enumerate() {
+            assert!((doc.cached_row_offsets[i] - expected_sum).abs() < 0.001);
+            expected_sum += *h;
+        }
+        assert!((doc.cached_row_offsets[500] - expected_sum).abs() < 0.001);
+
+        let target_id = doc.blocks.id_at(100).unwrap();
+        let initial_struct_rev = doc.structure_rev;
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(target_id) {
+            edit.text.push_str(" Updated");
+        }
+        doc.bump_block_rev(target_id);
+        doc.refresh_single_block_metadata(target_id);
+        doc.mark_blocks_modified();
+
+        assert!(doc.is_dirty());
+        assert!(doc.dirty_reconcile_pending);
+        assert!(doc.structure_rev > initial_struct_rev);
+        assert_eq!(doc.cached_headings[50].text, "Heading 50 Updated");
+
+        doc.canvas_y = TITLEBAR_HEIGHT - doc.cached_row_offsets[100] - 10.0;
+        assert!(doc.update_active_heading_from_scroll());
+        assert_eq!(
+            doc.active_heading.as_deref(),
+            Some(doc.cached_headings[50].key.as_str())
+        );
+
+        let mut st = State {
+            tabs: vec![Tab::document(1, doc)],
+            active: 0,
+            ..Default::default()
+        };
+        let mut tx = Tx::default();
+        poll_app(&mut st, 1.0, &mut tx);
+        assert!(open_document(&st).dirty_reconcile_pending);
+        poll_app(&mut st, 1.0 + DIRTY_RECONCILE_DEBOUNCE_SECS + 0.05, &mut tx);
+        assert!(!open_document(&st).dirty_reconcile_pending);
+        assert!(open_document(&st).is_dirty());
+    }
+
+    #[test]
+    fn document_undo_and_redo_work_across_typing_splits_selections_slash_tables_and_source() {
+        let initial = "# Title\n\nFirst para\n\nSecond para\n\n| A | B |\n|:--|:--|\n| 1 | 2 |\n";
+        let path = temp_markdown("undo-redo", initial);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        rt.frame(0.0);
+
+        let send_undo = |rt: &mut Runtime<State>| {
+            dispatch_key(
+                rt,
+                KeyEvent {
+                    key: Key::Text("z".into()),
+                    mods: Mods {
+                        cmd: true,
+                        ..Mods::default()
+                    },
+                },
+            );
+        };
+        let send_redo = |rt: &mut Runtime<State>| {
+            dispatch_key(
+                rt,
+                KeyEvent {
+                    key: Key::Text("z".into()),
+                    mods: Mods {
+                        cmd: true,
+                        shift: true,
+                        ..Mods::default()
+                    },
+                },
+            );
+        };
+
+        // 1. Typing burst in rich block -> undo -> redo -> undo clears dirty flag!
+        let p1_id = open_document(&rt.state).blocks.id_at(1).unwrap();
+        click(&mut rt, &format!("rich-block-{p1_id}"));
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        for ch in ["!", "?"] {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(open_document(&rt.state).is_dirty());
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("First para!?")
+        );
+
+        send_undo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), initial);
+        assert!(!open_document(&rt.state).is_dirty());
+
+        send_redo(&mut rt);
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("First para!?")
+        );
+        assert!(open_document(&rt.state).is_dirty());
+
+        // 2. Enter split -> undo restores block count & content -> redo splits again.
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).blocks.len(), 5);
+        send_undo(&mut rt);
+        assert_eq!(open_document(&rt.state).blocks.len(), 4);
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("First para!?")
+        );
+
+        // 3. Multi-block selection delete -> undo -> redo.
+        let p2_id = open_document(&rt.state).blocks.id_at(2).unwrap();
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.selection = Some(selection::PreviewSelection::Blocks(
+                selection::MultiBlockSelection {
+                    anchor: selection::DocPoint {
+                        block_id: p1_id,
+                        offset: 6,
+                    },
+                    focus: selection::DocPoint {
+                        block_id: p2_id,
+                        offset: 6,
+                    },
+                },
+            ));
+            doc.delete_selection(tx);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).blocks.len(), 3);
+        send_undo(&mut rt);
+        assert_eq!(open_document(&rt.state).blocks.len(), 4);
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("Second para")
+        );
+
+        // 4. Move, duplicate, delete, slash command -> undo restores cleanly.
+        let before_struct = open_document(&rt.state).markdown_text();
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.move_block_slot(1, 3);
+            doc.duplicate_editor_block(1);
+            doc.delete_editor_block(2);
+            let id = doc.blocks.id_at(1).unwrap();
+            doc.apply_slash_command(id, SlashCommand::Heading2, Language::En, tx);
+        });
+        assert_ne!(open_document(&rt.state).markdown_text(), before_struct);
+        for _ in 0..4 {
+            send_undo(&mut rt);
+        }
+        assert_eq!(open_document(&rt.state).markdown_text(), before_struct);
+
+        // 5. Table cell edit & add row -> undo -> redo.
+        let tid = open_document(&rt.state).blocks.first_table_id().unwrap();
+        click(&mut rt, &table::cell_key(tid, 1, 0));
+        rt.key(KeyEvent {
+            key: Key::Text("9".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "table-add-row");
+        assert!(open_document(&rt.state).markdown_text().contains("|  |  |"));
+        send_undo(&mut rt);
+        assert!(!open_document(&rt.state).markdown_text().contains("|  |  |"));
+        send_undo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), before_struct);
+        send_undo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), initial);
+        assert!(!open_document(&rt.state).is_dirty());
+
+        // 6. Source mode undo / redo.
+        click(&mut rt, "mode-toggle");
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.ensure_source_snapshot();
+            doc.edit.text.push_str("\nAppended line\n");
+            doc.commit_source_snapshot();
+        });
+        assert!(open_document(&rt.state).is_dirty());
+        send_undo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), initial);
+        assert!(!open_document(&rt.state).is_dirty());
+        send_redo(&mut rt);
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("Appended line")
+        );
+    }
+
+    #[test]
+    fn crlf_line_endings_survive_preview_edits_and_atomic_save() {
+        let crlf_initial = "# Title\r\n\r\nFirst line.\r\n\r\nSecond line.\r\n";
+        let path = temp_markdown("crlf-save", crlf_initial);
+        std::fs::write(&path, crlf_initial).unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        assert_eq!(open_document(&rt.state).line_ending, LineEnding::CrLf);
+        assert!(!open_document(&rt.state).is_dirty());
+
+        let first_id = open_document(&rt.state).blocks.id_at(1).unwrap();
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(first_id)
+            {
+                edit.text.push_str(" Edited.");
+            }
+            doc.bump_block_rev(first_id);
+            doc.mark_blocks_modified();
+        });
+        assert!(open_document(&rt.state).is_dirty());
+
+        rt.update(|s, _| write_document_to_path(s, path.clone()));
+        assert!(!open_document(&rt.state).is_dirty());
+
+        let saved_bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let saved_text = String::from_utf8(saved_bytes).unwrap();
+        assert_eq!(
+            saved_text,
+            "# Title\r\n\r\nFirst line. Edited.\r\n\r\nSecond line.\r\n"
+        );
+        for (idx, b) in saved_text.as_bytes().iter().enumerate() {
+            if *b == b'\n' {
+                assert!(idx > 0 && saved_text.as_bytes()[idx - 1] == b'\r');
+            }
+        }
+    }
+}
