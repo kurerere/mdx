@@ -20,25 +20,33 @@ use crate::i18n::{Language, error_set_default_editor, strings};
 use crate::{State, horizontal_rule, kit, vertical_rule};
 
 pub const BUNDLED_BASE_LATIN_FONT: &str = "Inter";
-pub const BUNDLED_CJK_FONT: &str = "HarmonyOS Sans SC";
 pub const BUNDLED_CODE_FONT: &str = "Geist Mono";
 
-pub const DEFAULT_BASE_FONT: &str = "Inter, \"HarmonyOS Sans SC\"";
-pub const DEFAULT_CODE_FONT: &str = "\"Geist Mono\", \"HarmonyOS Sans SC\", ui-monospace";
+#[cfg(target_os = "windows")]
+pub const DEFAULT_BASE_FONT: &str = "Inter, \"Microsoft YaHei UI\", \"Segoe UI\", sans-serif";
+#[cfg(target_os = "windows")]
+pub const DEFAULT_CODE_FONT: &str = "\"Geist Mono\", \"Microsoft YaHei UI\", ui-monospace";
 
-const BUNDLED_FONT_BYTES: &[&[u8]] = &[
-    include_bytes!("../assets/fonts/HarmonyOS_Sans_SC_Regular.ttf"),
-    include_bytes!("../assets/fonts/HarmonyOS_Sans_SC_Medium.ttf"),
-    include_bytes!("../assets/fonts/HarmonyOS_Sans_SC_Bold.ttf"),
-    include_bytes!("../assets/fonts/GeistMono[wght].ttf"),
-];
+#[cfg(target_os = "macos")]
+pub const DEFAULT_BASE_FONT: &str = "Inter, \"PingFang SC\", \"Hiragino Sans GB\", sans-serif";
+#[cfg(target_os = "macos")]
+pub const DEFAULT_CODE_FONT: &str = "\"Geist Mono\", \"PingFang SC\", ui-monospace";
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+pub const DEFAULT_BASE_FONT: &str =
+    "Inter, \"Noto Sans CJK SC\", \"Source Han Sans SC\", sans-serif";
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+pub const DEFAULT_CODE_FONT: &str = "\"Geist Mono\", \"Noto Sans CJK SC\", ui-monospace";
+
+const BUNDLED_FONT_BYTES: &[&[u8]] = &[include_bytes!("../assets/fonts/GeistMono[wght].ttf")];
 
 static BUNDLED_FONTS_REGISTERED: Once = Once::new();
 
-/// Registers the bundled fonts (`HarmonyOS Sans SC` and `Geist Mono`) once per process.
+/// Registers the bundled monospace font (`Geist Mono`) once per process.
 ///
 /// `Inter` stays supplied by `rune`'s built-in font collection so `AppSpec::fonts` can remain
-/// empty and multi-window runtimes keep using `SharedDefaultFonts`.
+/// empty and multi-window runtimes keep using `SharedDefaultFonts`. CJK text falls back to
+/// platform-native system fonts.
 pub fn register_bundled_fonts() {
     BUNDLED_FONTS_REGISTERED.call_once(|| {
         for bytes in BUNDLED_FONT_BYTES {
@@ -266,10 +274,6 @@ struct BundledFamilyEntry {
 const BUNDLED_FAMILY_ENTRIES: &[BundledFamilyEntry] = &[
     BundledFamilyEntry {
         name: BUNDLED_BASE_LATIN_FONT,
-        monospace: false,
-    },
-    BundledFamilyEntry {
-        name: BUNDLED_CJK_FONT,
         monospace: false,
     },
     BundledFamilyEntry {
@@ -962,7 +966,6 @@ mod tests {
             );
             registered.extend(families);
         }
-        assert!(registered.iter().any(|name| name == BUNDLED_CJK_FONT));
         assert!(registered.iter().any(|name| name == BUNDLED_CODE_FONT));
     }
 
@@ -971,34 +974,32 @@ mod tests {
         let base_zh = build_base_font_options(&[], Language::Zh);
         assert_eq!(base_zh[0].id, "");
         assert_eq!(base_zh[1].id, BUNDLED_BASE_LATIN_FONT);
-        assert_eq!(base_zh[2].id, BUNDLED_CJK_FONT);
-        assert_eq!(base_zh[3].id, BUNDLED_CODE_FONT);
+        assert_eq!(base_zh[2].id, BUNDLED_CODE_FONT);
 
         let code_en = build_code_font_options(&[], Language::En);
         assert_eq!(code_en[0].id, "");
         assert_eq!(code_en[1].id, BUNDLED_CODE_FONT);
         assert_eq!(code_en[1].detail, "Monospace");
         assert_eq!(code_en[2].id, BUNDLED_BASE_LATIN_FONT);
-        assert_eq!(code_en[3].id, BUNDLED_CJK_FONT);
 
         let duplicated: Vec<InstalledFamily> = installed_families()
             .iter()
             .filter(|f| {
-                f.name().eq_ignore_ascii_case(BUNDLED_CJK_FONT)
+                f.name().eq_ignore_ascii_case(BUNDLED_BASE_LATIN_FONT)
                     || f.name().eq_ignore_ascii_case(BUNDLED_CODE_FONT)
             })
             .cloned()
             .collect();
         let deduped = build_code_font_options(&duplicated, Language::Zh);
-        let cjk_count = deduped
+        let latin_count = deduped
             .iter()
-            .filter(|opt| opt.id.eq_ignore_ascii_case(BUNDLED_CJK_FONT))
+            .filter(|opt| opt.id.eq_ignore_ascii_case(BUNDLED_BASE_LATIN_FONT))
             .count();
         let code_count = deduped
             .iter()
             .filter(|opt| opt.id.eq_ignore_ascii_case(BUNDLED_CODE_FONT))
             .count();
-        assert_eq!(cjk_count, 1);
+        assert_eq!(latin_count, 1);
         assert_eq!(code_count, 1);
     }
 

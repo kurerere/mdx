@@ -9577,7 +9577,10 @@ mod tests {
         assert!(rt.find("settings-panel").is_some());
 
         click(&mut rt, "base-font-picker-trigger");
-        let bundled_base_key = format!("base-font-picker-option-{}", settings::BUNDLED_CJK_FONT);
+        let bundled_base_key = format!(
+            "base-font-picker-option-{}",
+            settings::BUNDLED_BASE_LATIN_FONT
+        );
         assert!(
             rt.find(&bundled_base_key).is_some(),
             "expected bundled base font option {bundled_base_key} to be mounted"
@@ -9585,9 +9588,14 @@ mod tests {
         click(&mut rt, &bundled_base_key);
         assert_eq!(
             rt.state.appearance.base_font.as_deref(),
-            Some(settings::BUNDLED_CJK_FONT)
+            Some(settings::BUNDLED_BASE_LATIN_FONT)
         );
-        assert!(rt.text.families().0.contains(settings::BUNDLED_CJK_FONT));
+        assert!(
+            rt.text
+                .families()
+                .0
+                .contains(settings::BUNDLED_BASE_LATIN_FONT)
+        );
 
         if let Some(font_name) = first_base_font {
             click(&mut rt, "base-font-picker-trigger");
@@ -9651,10 +9659,13 @@ mod tests {
                 .as_deref(),
             Some(settings::BUNDLED_BASE_LATIN_FONT)
         );
-        assert_eq!(
-            rune::text::resolved_family_of(&rune::text::TextLayout::Single(cjk_layout)).as_deref(),
-            Some(settings::BUNDLED_CJK_FONT)
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        assert!(
+            rune::text::resolved_family_of(&rune::text::TextLayout::Single(cjk_layout)).is_some(),
+            "expected system CJK fallback font on Windows/macOS"
         );
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let _ = cjk_layout;
         assert_eq!(
             rune::text::resolved_family_of(&rune::text::TextLayout::Single(code_layout)).as_deref(),
             Some(settings::BUNDLED_CODE_FONT)
