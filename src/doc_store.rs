@@ -359,13 +359,6 @@ impl BlockSlot {
         matches!(self.kind_tag(), BlockKindTag::Rule)
     }
 
-    fn is_heading(&self) -> bool {
-        match self.kind_tag() {
-            BlockKindTag::Rich(kind) => !kind.is_quote() && kind.heading_level().is_some(),
-            _ => false,
-        }
-    }
-
     fn heading_info<'a>(&'a self, raw_source: &'a str) -> Option<(u64, usize, &'a str)> {
         let _ = raw_source;
         match self {
@@ -447,6 +440,7 @@ pub(crate) struct BlockStore {
     raw_source: Arc<str>,
     ref_defs: String,
     slots: Vec<BlockSlot>,
+    id_to_index: HashMap<u64, usize>,
     live_cache: RefCell<LazyBlockCache>,
     touched: bool,
 }
@@ -457,6 +451,7 @@ impl BlockStore {
             raw_source: Arc::from(""),
             ref_defs: String::new(),
             slots: Vec::new(),
+            id_to_index: HashMap::new(),
             live_cache: RefCell::new(LazyBlockCache::default()),
             touched: false,
         }
@@ -1152,12 +1147,23 @@ impl BlockStore {
         }
 
         let ref_defs = extract_link_ref_defs(src, &covered_ranges);
+        let mut id_to_index = HashMap::with_capacity(slots.len());
+        for (idx, slot) in slots.iter().enumerate() {
+            id_to_index.insert(slot.id(), idx);
+        }
         Self {
             raw_source,
             ref_defs,
             slots,
+            id_to_index,
             live_cache: RefCell::new(LazyBlockCache::default()),
             touched: false,
+        }
+    }
+
+    fn reindex_from(&mut self, start: usize) {
+        for (idx, slot) in self.slots.iter().enumerate().skip(start) {
+            self.id_to_index.insert(slot.id(), idx);
         }
     }
 
@@ -1165,6 +1171,7 @@ impl BlockStore {
         self.raw_source = Arc::from("");
         self.ref_defs.clear();
         self.slots.clear();
+        self.id_to_index.clear();
         self.live_cache.borrow_mut().clear();
         self.touched = false;
     }
@@ -1182,17 +1189,11 @@ impl BlockStore {
     }
 
     pub(crate) fn position_by_id(&self, block_id: u64) -> Option<usize> {
-        self.slots.iter().position(|s| s.id() == block_id)
+        self.id_to_index.get(&block_id).copied()
     }
 
-    pub(crate) fn live_ids(&self) -> std::collections::HashSet<u64> {
-        self.slots.iter().map(BlockSlot::id).collect()
-    }
-
-    pub(crate) fn is_heading_by_id(&self, block_id: u64) -> bool {
-        self.slots
-            .iter()
-            .any(|s| s.id() == block_id && s.is_heading())
+    pub(crate) fn contains_id(&self, block_id: u64) -> bool {
+        self.id_to_index.contains_key(&block_id)
     }
 
     pub(crate) fn is_code_at(&self, idx: usize) -> bool {
@@ -1409,18 +1410,25 @@ impl BlockStore {
     pub(crate) fn insert_block(&mut self, idx: usize, block: EditorBlock) {
         let pos = idx.min(self.slots.len());
         self.slots.insert(pos, BlockSlot::Edited(Box::new(block)));
+        self.reindex_from(pos);
         self.touched = true;
     }
 
     pub(crate) fn push_block(&mut self, block: EditorBlock) {
+        let pos = self.slots.len();
+        let id = block.id();
         self.slots.push(BlockSlot::Edited(Box::new(block)));
+        self.id_to_index.insert(id, pos);
         self.touched = true;
     }
 
     pub(crate) fn replace_block(&mut self, idx: usize, block: EditorBlock) -> Option<u64> {
         let old_id = self.slots.get(idx)?.id();
+        let new_id = block.id();
         self.live_cache.borrow_mut().entries.remove(&old_id);
+        self.id_to_index.remove(&old_id);
         self.slots[idx] = BlockSlot::Edited(Box::new(block));
+        self.id_to_index.insert(new_id, idx);
         self.touched = true;
         Some(old_id)
     }
@@ -1431,6 +1439,8 @@ impl BlockStore {
         }
         let id = self.slots.remove(idx).id();
         self.live_cache.borrow_mut().entries.remove(&id);
+        self.id_to_index.remove(&id);
+        self.reindex_from(idx);
         self.touched = true;
         Some(id)
     }
@@ -1440,6 +1450,9 @@ impl BlockStore {
             return None;
         }
         let slot = self.slots.remove(idx);
+        let id = slot.id();
+        self.id_to_index.remove(&id);
+        self.reindex_from(idx);
         self.touched = true;
         match slot {
             BlockSlot::Edited(block) => Some(*block),
@@ -1459,6 +1472,7 @@ impl BlockStore {
     pub(crate) fn move_block(&mut self, from: usize, dest: usize) {
         let item = self.slots.remove(from);
         self.slots.insert(dest, item);
+        self.reindex_from(from.min(dest));
         self.touched = true;
     }
 
@@ -1479,6 +1493,7 @@ impl BlockStore {
             }),
         };
         self.slots.insert(idx + 1, copy);
+        self.reindex_from(idx + 1);
         self.touched = true;
         true
     }
@@ -2128,5 +2143,63 @@ mod tests {
                 .as_deref(),
             Some("Press <kbd>Ctrl</kbd>")
         );
+    }
+
+    #[test]
+    fn id_to_index_stays_consistent_across_all_mutations() {
+        let mut next_id = 1u64;
+        let mut store = BlockStore::from_markdown(
+            "# H1\n\nPara A\n\nPara B\n\nPara C\n".to_owned(),
+            &mut next_id,
+        );
+        let assert_consistent = |s: &BlockStore| {
+            assert_eq!(s.id_to_index.len(), s.len());
+            for idx in 0..s.len() {
+                let id = s.id_at(idx).unwrap();
+                assert_eq!(s.position_by_id(id), Some(idx));
+            }
+        };
+        assert_consistent(&store);
+
+        let inserted_id = next_id;
+        next_id += 1;
+        store.insert_block(
+            1,
+            EditorBlock::Rich {
+                id: inserted_id,
+                kind: RichBlockKind::Paragraph,
+                edit: new_rich_edit("Inserted", Vec::new()),
+            },
+        );
+        assert_consistent(&store);
+
+        let pushed_id = next_id;
+        next_id += 1;
+        store.push_block(EditorBlock::Rule { id: pushed_id });
+        assert_consistent(&store);
+
+        let dup_id = next_id;
+        next_id += 1;
+        assert!(store.duplicate_block(1, dup_id));
+        assert_consistent(&store);
+
+        store.move_block(1, 4);
+        assert_consistent(&store);
+
+        let rep_id = next_id;
+        let old = store
+            .replace_block(2, EditorBlock::Rule { id: rep_id })
+            .unwrap();
+        assert_eq!(store.position_by_id(old), None);
+        assert_consistent(&store);
+
+        let removed = store.remove_block(2).unwrap();
+        assert_eq!(removed, rep_id);
+        assert_eq!(store.position_by_id(removed), None);
+        assert_consistent(&store);
+
+        let taken = store.remove_block_taking(0).unwrap();
+        assert_eq!(store.position_by_id(taken.id()), None);
+        assert_consistent(&store);
     }
 }

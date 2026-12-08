@@ -79,6 +79,9 @@ pub(crate) const DEFAULT_WINDOW_SIZE: (f32, f32) = (DEFAULT_WINDOW_WIDTH, DEFAUL
 const MIN_WINDOW_SIZE: (f32, f32) = (640.0, 480.0);
 const MAX_WINDOW_SIZE: (f32, f32) = (16_384.0, 16_384.0);
 const WINDOW_CONFIG_SAVE_DEBOUNCE_SECS: f64 = 0.5;
+const INLINE_FINGERPRINT_MAX_BLOCKS: usize = 64;
+const INLINE_FINGERPRINT_MAX_BYTES: usize = 8 * 1024;
+const DIRTY_RECONCILE_DEBOUNCE_SECS: f64 = 0.35;
 
 fn sanitize_window_size(width: Option<f32>, height: Option<f32>) -> Option<(f32, f32)> {
     let (w, h) = (width?, height?);
@@ -256,7 +259,12 @@ pub(crate) struct OpenDocument {
     cached_ordered_nums: Vec<Option<usize>>,
     cached_code_indices: Vec<Option<usize>>,
     cached_row_heights: Vec<f32>,
+    cached_row_offsets: Vec<f32>,
     cached_dirty: bool,
+    edit_rev: u64,
+    saved_rev: Option<u64>,
+    dirty_reconcile_pending: bool,
+    dirty_reconcile_at: Option<f64>,
 }
 
 impl OpenDocument {
@@ -315,7 +323,12 @@ impl OpenDocument {
             cached_ordered_nums: Vec::new(),
             cached_code_indices: Vec::new(),
             cached_row_heights: Vec::new(),
+            cached_row_offsets: Vec::new(),
             cached_dirty: false,
+            edit_rev: 0,
+            saved_rev: Some(0),
+            dirty_reconcile_pending: false,
+            dirty_reconcile_at: None,
         };
         if doc.mode == DocumentMode::Preview {
             doc.refresh_block_metadata();
@@ -332,8 +345,71 @@ impl OpenDocument {
     pub(crate) fn bump_block_rev(&mut self, block_id: u64) {
         let rev = self.block_revs.entry(block_id).or_insert(0);
         *rev = rev.wrapping_add(1);
-        if self.blocks.is_heading_by_id(block_id) {
+    }
+
+    pub(crate) fn refresh_single_block_metadata(&mut self, block_id: u64) {
+        let Some(idx) = self.blocks.position_by_id(block_id) else {
+            return;
+        };
+        if self.cached_row_heights.len() != self.blocks.len()
+            || self.cached_row_offsets.len() != self.blocks.len() + 1
+            || self.cached_row_keys.len() != self.blocks.len()
+        {
             self.refresh_block_metadata();
+            return;
+        }
+
+        let new_h = self.blocks.estimate_slot_height(idx, false);
+        let delta = new_h - self.cached_row_heights[idx];
+        if delta != 0.0 {
+            self.cached_row_heights[idx] = new_h;
+            for off in &mut self.cached_row_offsets[idx + 1..] {
+                *off += delta;
+            }
+        }
+
+        let heading_now = self
+            .blocks
+            .heading_info_at(idx)
+            .map(|(_, lvl, txt)| (lvl, txt.to_owned()));
+        let existing_h_pos = self
+            .cached_headings
+            .iter()
+            .position(|h| h.block_id == block_id);
+
+        match (existing_h_pos, heading_now) {
+            (Some(h_pos), Some((level, new_text))) => {
+                let old_level = self.cached_headings[h_pos].level;
+                if old_level != level {
+                    self.refresh_block_metadata();
+                    return;
+                }
+                let old_digest = fnv1a(&self.cached_headings[h_pos].text);
+                let new_digest = fnv1a(&new_text);
+                let had_collision = self.cached_headings.iter().enumerate().any(|(i, h)| {
+                    i != h_pos && h.level == old_level && fnv1a(&h.text) == old_digest
+                });
+                let has_collision =
+                    self.cached_headings.iter().enumerate().any(|(i, h)| {
+                        i != h_pos && h.level == level && fnv1a(&h.text) == new_digest
+                    });
+                if had_collision || has_collision {
+                    self.refresh_block_metadata();
+                    return;
+                }
+                let key = format!("h{level}-{new_digest:016x}-0");
+                let key_changed = self.cached_row_keys[idx] != key;
+                self.cached_headings[h_pos].text = new_text;
+                self.cached_headings[h_pos].key = key.clone();
+                self.cached_row_keys[idx] = key;
+                if key_changed {
+                    self.structure_rev = self.structure_rev.wrapping_add(1);
+                }
+            }
+            (None, None) => {}
+            _ => {
+                self.refresh_block_metadata();
+            }
         }
     }
 
@@ -375,22 +451,31 @@ impl OpenDocument {
 
         let ordered_nums = self.blocks.compute_ordered_numbers();
         let row_heights = self.blocks.all_row_heights();
+        let mut row_offsets = Vec::with_capacity(row_heights.len() + 1);
+        row_offsets.push(0.0);
+        let mut acc = 0.0f32;
+        for &h in &row_heights {
+            acc += h;
+            row_offsets.push(acc);
+        }
         let keys_changed = self.cached_row_keys != row_keys;
         self.cached_headings = headings;
         self.cached_row_keys = row_keys;
         self.cached_ordered_nums = ordered_nums;
         self.cached_code_indices = code_indices;
         self.cached_row_heights = row_heights;
+        self.cached_row_offsets = row_offsets;
         if keys_changed {
             self.structure_rev = self.structure_rev.wrapping_add(1);
-            let live_ids = self.blocks.live_ids();
-            self.block_revs.retain(|id, _| live_ids.contains(id));
-            self.block_rects.retain(|id, _| live_ids.contains(id));
+            self.block_revs.retain(|id, _| self.blocks.contains_id(*id));
+            self.block_rects
+                .retain(|id, _| self.blocks.contains_id(*id));
             self.rich_field_doc_rects
-                .retain(|id, _| live_ids.contains(id));
+                .retain(|id, _| self.blocks.contains_id(*id));
             self.table_cell_doc_rects
-                .retain(|(id, _, _), _| live_ids.contains(id));
-            self.block_doc_y.retain(|id, _| live_ids.contains(id));
+                .retain(|(id, _, _), _| self.blocks.contains_id(*id));
+            self.block_doc_y
+                .retain(|id, _| self.blocks.contains_id(*id));
         }
     }
 
@@ -418,9 +503,10 @@ impl OpenDocument {
                 .copied()
                 .unwrap_or_else(|| {
                     48.0 + self
-                        .cached_row_heights
-                        .get(..h.block_index)
-                        .map_or(0.0, |slice| slice.iter().sum())
+                        .cached_row_offsets
+                        .get(h.block_index)
+                        .copied()
+                        .unwrap_or(0.0)
                 });
             if y <= reading_doc_y {
                 chosen = h;
@@ -437,12 +523,47 @@ impl OpenDocument {
         }
     }
 
-    pub(crate) fn update_dirty_flag(&mut self) {
+    fn is_small_document_for_inline_fingerprint(&self) -> bool {
+        match self.mode {
+            DocumentMode::Source => self.edit.text.len() <= INLINE_FINGERPRINT_MAX_BYTES,
+            DocumentMode::Preview => self.blocks.len() <= INLINE_FINGERPRINT_MAX_BLOCKS,
+        }
+    }
+
+    pub(crate) fn reconcile_dirty_flag(&mut self) {
         let cur_fp = match self.mode {
             DocumentMode::Source => ContentFingerprint::of_str(&self.edit.text),
             DocumentMode::Preview => self.blocks.content_fingerprint(),
         };
-        self.cached_dirty = cur_fp != self.saved_fingerprint;
+        let dirty = cur_fp != self.saved_fingerprint;
+        self.cached_dirty = dirty;
+        if !dirty {
+            self.saved_rev = Some(self.edit_rev);
+        } else if self.saved_rev == Some(self.edit_rev) {
+            self.saved_rev = None;
+        }
+        self.dirty_reconcile_pending = false;
+        self.dirty_reconcile_at = None;
+    }
+
+    fn refresh_dirty_after_edit(&mut self) {
+        if self.saved_rev == Some(self.edit_rev) {
+            self.cached_dirty = false;
+            self.dirty_reconcile_pending = false;
+            self.dirty_reconcile_at = None;
+            return;
+        }
+        if self.is_small_document_for_inline_fingerprint() {
+            self.reconcile_dirty_flag();
+        } else {
+            self.cached_dirty = true;
+            self.dirty_reconcile_pending = true;
+            self.dirty_reconcile_at = None;
+        }
+    }
+
+    pub(crate) fn update_dirty_flag(&mut self) {
+        self.reconcile_dirty_flag();
     }
 
     fn is_dirty(&self) -> bool {
@@ -490,7 +611,14 @@ impl OpenDocument {
     pub(crate) fn mark_blocks_modified(&mut self) {
         self.blocks.mark_touched();
         self.copied_block = None;
-        self.update_dirty_flag();
+        self.edit_rev = self.edit_rev.wrapping_add(1);
+        self.refresh_dirty_after_edit();
+    }
+
+    pub(crate) fn mark_source_modified(&mut self) {
+        self.copied_block = None;
+        self.edit_rev = self.edit_rev.wrapping_add(1);
+        self.refresh_dirty_after_edit();
     }
 
     pub(crate) fn clear_editor_focus(&mut self) {
@@ -2196,6 +2324,38 @@ impl State {
         }
     }
 
+    fn poll_dirty_reconciles(&mut self, now: f64, tx: &mut Tx) {
+        for tab in &mut self.tabs {
+            let Some(doc) = tab.as_document_mut() else {
+                continue;
+            };
+            if !doc.dirty_reconcile_pending {
+                continue;
+            }
+            match doc.dirty_reconcile_at {
+                None => {
+                    let due = now + DIRTY_RECONCILE_DEBOUNCE_SECS;
+                    doc.dirty_reconcile_at = Some(due);
+                    tx.wake_at(due);
+                }
+                Some(due) if now >= due => {
+                    doc.reconcile_dirty_flag();
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    pub(crate) fn reconcile_all_dirty_flags(&mut self) {
+        for tab in &mut self.tabs {
+            if let Some(doc) = tab.as_document_mut()
+                && doc.dirty_reconcile_pending
+            {
+                doc.reconcile_dirty_flag();
+            }
+        }
+    }
+
     fn dirty_tabs_for(&self, action: UnsavedConfirmAction) -> Vec<u64> {
         let affected = self.affected_tab_ids(action);
         self.tabs
@@ -2208,6 +2368,7 @@ impl State {
     }
 
     fn request_close_tab_by_id(&mut self, id: &str) {
+        self.reconcile_all_dirty_flags();
         let Some(tab) = self.tabs.iter().find(|t| t.key_id() == id) else {
             return;
         };
@@ -2222,6 +2383,7 @@ impl State {
     }
 
     fn request_close_other_tabs(&mut self, id: &str) {
+        self.reconcile_all_dirty_flags();
         let Some(tab) = self.tabs.iter().find(|t| t.key_id() == id) else {
             return;
         };
@@ -2236,6 +2398,7 @@ impl State {
     }
 
     fn request_close_tabs_to_left(&mut self, id: &str) {
+        self.reconcile_all_dirty_flags();
         let Some(tab) = self.tabs.iter().find(|t| t.key_id() == id) else {
             return;
         };
@@ -2250,6 +2413,7 @@ impl State {
     }
 
     fn request_close_tabs_to_right(&mut self, id: &str) {
+        self.reconcile_all_dirty_flags();
         let Some(tab) = self.tabs.iter().find(|t| t.key_id() == id) else {
             return;
         };
@@ -2544,8 +2708,11 @@ fn write_document_to_path_for_tab(s: &mut State, tab_id: u64, path: PathBuf) -> 
         Ok(fp) => {
             if let Some(doc) = s.tabs[tab_idx].as_document_mut() {
                 doc.saved_fingerprint = fp;
+                doc.saved_rev = Some(doc.edit_rev);
                 doc.origin = DocumentOrigin::File(path.clone());
                 doc.cached_dirty = false;
+                doc.dirty_reconcile_pending = false;
+                doc.dirty_reconcile_at = None;
             }
             let active_id = s.tabs[s.active].id;
             let mut i = 0usize;
@@ -2721,6 +2888,7 @@ fn continue_pending_save_and_close(s: &mut State, action: UnsavedConfirmAction, 
 }
 
 fn handle_close_request(s: &mut State, _tx: &mut Tx) -> CloseResponse {
+    s.reconcile_all_dirty_flags();
     if s.has_unsaved_documents() {
         s.tab_context_menu = None;
         s.settings = None;
@@ -2733,6 +2901,7 @@ fn handle_close_request(s: &mut State, _tx: &mut Tx) -> CloseResponse {
 }
 
 fn handle_quit_request(s: &mut State, _tx: &mut Tx) -> QuitResponse {
+    s.reconcile_all_dirty_flags();
     if s.has_unsaved_documents() {
         s.tab_context_menu = None;
         s.settings = None;
@@ -4155,6 +4324,7 @@ fn render_code_editor_card(
         .on_change(move |s: &mut State, _| {
             if let Some(doc) = s.active_document_mut() {
                 doc.bump_block_rev(block_id);
+                doc.refresh_single_block_metadata(block_id);
                 doc.mark_blocks_modified();
             }
         })
@@ -4579,17 +4749,14 @@ fn rich_block_widget(
                 if let Some(doc) = s.active_document_mut() {
                     doc.slash_dismissed_block = None;
                     doc.format_block_picker = false;
-                    let mut refresh_meta = false;
+                    let mut full_refresh = false;
                     if let Some((_, kind, edit)) = find_rich_block_mut(&mut doc.blocks, block_id) {
                         let prev_kind = *kind;
                         if !apply_block_input_rule(kind, edit) {
                             apply_inline_input_rule(edit);
                         }
-                        if *kind != prev_kind
-                            || kind.heading_level().is_some()
-                            || kind.is_numbered()
-                        {
-                            refresh_meta = true;
+                        if *kind != prev_kind || kind.is_numbered() {
+                            full_refresh = true;
                         }
                         if let Some(rest) = edit.text.strip_prefix('/')
                             && !rest.contains('\n')
@@ -4605,8 +4772,10 @@ fn rich_block_widget(
                         }
                     }
                     doc.bump_block_rev(block_id);
-                    if refresh_meta {
+                    if full_refresh {
                         doc.refresh_block_metadata();
+                    } else {
+                        doc.refresh_single_block_metadata(block_id);
                     }
                     doc.mark_blocks_modified();
                 }
@@ -4628,19 +4797,19 @@ fn rich_block_widget(
                 match outcome {
                     SmartPasteOutcome::NotHandled => false,
                     SmartPasteOutcome::Applied => {
-                        let mut refresh_meta = false;
+                        let mut full_refresh = false;
                         if let Some((_, kind, edit)) =
                             find_rich_block_mut(&mut doc.blocks, block_id)
                         {
                             let prev_kind = *kind;
                             apply_block_input_rule(kind, edit);
-                            refresh_meta = *kind != prev_kind
-                                || kind.heading_level().is_some()
-                                || kind.is_numbered();
+                            full_refresh = *kind != prev_kind || kind.is_numbered();
                         }
                         doc.bump_block_rev(block_id);
-                        if refresh_meta {
+                        if full_refresh {
                             doc.refresh_block_metadata();
+                        } else {
+                            doc.refresh_single_block_metadata(block_id);
                         }
                         doc.mark_blocks_modified();
                         s.error = None;
@@ -6385,8 +6554,7 @@ fn source_content(
                         })
                         .on_change(|s: &mut State, _| {
                             if let Some(document) = s.active_document_mut() {
-                                document.copied_block = None;
-                                document.update_dirty_flag();
+                                document.mark_source_modified();
                             }
                         })
                         .build(k)
@@ -6917,6 +7085,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             EditorBlock::Rich { edit, .. } => {
                                 edit.insert(&md);
                                 doc.bump_block_rev(fid);
+                                doc.refresh_single_block_metadata(fid);
                                 doc.mark_blocks_modified();
                             }
                             EditorBlock::Table { table, .. } => {
@@ -6924,6 +7093,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 if let Some(cell) = table.cell_mut(ar, ac) {
                                     cell.insert(&md);
                                     doc.bump_block_rev(fid);
+                                    doc.refresh_single_block_metadata(fid);
                                     doc.mark_blocks_modified();
                                 }
                             }
@@ -6995,6 +7165,7 @@ fn handle_window_geometry(s: &mut State, geometry: WindowGeometry, tx: &mut Tx) 
 
 fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.poll_window_config_save(now);
+    s.poll_dirty_reconciles(now, tx);
     s.updater.poll(now, tx)
 }
 
@@ -13540,5 +13711,55 @@ mod tests {
         });
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_document_hot_paths_use_prefix_offsets_incremental_heading_and_deferred_dirty() {
+        let mut md = String::new();
+        for i in 0..250 {
+            md.push_str(&format!("# Heading {i}\n\nParagraph body {i} line.\n\n"));
+        }
+        let mut doc = OpenDocument::file(md, PathBuf::from("large.md"));
+        assert_eq!(doc.blocks.len(), 500);
+        assert_eq!(doc.cached_row_offsets.len(), 501);
+        let mut expected_sum = 0.0f32;
+        for (i, h) in doc.cached_row_heights.iter().enumerate() {
+            assert!((doc.cached_row_offsets[i] - expected_sum).abs() < 0.001);
+            expected_sum += *h;
+        }
+        assert!((doc.cached_row_offsets[500] - expected_sum).abs() < 0.001);
+
+        let target_id = doc.blocks.id_at(100).unwrap();
+        let initial_struct_rev = doc.structure_rev;
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(target_id) {
+            edit.text.push_str(" Updated");
+        }
+        doc.bump_block_rev(target_id);
+        doc.refresh_single_block_metadata(target_id);
+        doc.mark_blocks_modified();
+
+        assert!(doc.is_dirty());
+        assert!(doc.dirty_reconcile_pending);
+        assert!(doc.structure_rev > initial_struct_rev);
+        assert_eq!(doc.cached_headings[50].text, "Heading 50 Updated");
+
+        doc.canvas_y = TITLEBAR_HEIGHT - doc.cached_row_offsets[100] - 10.0;
+        assert!(doc.update_active_heading_from_scroll());
+        assert_eq!(
+            doc.active_heading.as_deref(),
+            Some(doc.cached_headings[50].key.as_str())
+        );
+
+        let mut st = State {
+            tabs: vec![Tab::document(1, doc)],
+            active: 0,
+            ..Default::default()
+        };
+        let mut tx = Tx::default();
+        poll_app(&mut st, 1.0, &mut tx);
+        assert!(open_document(&st).dirty_reconcile_pending);
+        poll_app(&mut st, 1.0 + DIRTY_RECONCILE_DEBOUNCE_SECS + 0.05, &mut tx);
+        assert!(!open_document(&st).dirty_reconcile_pending);
+        assert!(open_document(&st).is_dirty());
     }
 }
