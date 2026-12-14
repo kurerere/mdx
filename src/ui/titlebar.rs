@@ -7,9 +7,10 @@ use crate::settings::SETTINGS_ICON;
 use crate::shortcuts::ShortcutAction;
 use crate::ui::*;
 use crate::updater;
+use crate::windows::{handle_tab_tear_move, handle_tab_tear_out};
 use rune::{ChromeInsets, Cursor, Cx, El, Side, Tx, col, icon, row, text};
 use rune_kit::shell::{
-    TabItem, TabItemStatus, TabOrientation, TabOverflow, TabStrip, WindowTitlebar,
+    TabItem, TabItemStatus, TabOrientation, TabOverflow, TabStrip, TearOutSpec, WindowTitlebar,
 };
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
@@ -71,12 +72,18 @@ pub(crate) fn unsaved_confirm_dialog(s: &State, k: &Kit, overlays: &mut Vec<El>)
         return;
     }
     let dirty_ids = s.dirty_tabs_for(action);
-    let names: Vec<String> = s
-        .tabs
-        .iter()
-        .filter(|tab| dirty_ids.contains(&tab.id))
-        .map(|tab| tab.title(lang))
-        .collect();
+    let names: Vec<String> = if matches!(action, UnsavedConfirmAction::QuitApp) {
+        dirty_ids
+            .iter()
+            .filter_map(|&id| s.tab_title_any_window(id, lang))
+            .collect()
+    } else {
+        s.tabs
+            .iter()
+            .filter(|tab| dirty_ids.contains(&tab.id))
+            .map(|tab| tab.title(lang))
+            .collect()
+    };
     let desc = i18n::unsaved_confirm_description(lang, &names);
 
     let footer = row()
@@ -133,7 +140,13 @@ pub(crate) fn unsaved_confirm_dialog(s: &State, k: &Kit, overlays: &mut Vec<El>)
         .build(k, overlays);
 }
 
-pub(crate) fn tab_bar(s: &State, insets: ChromeInsets, k: &Kit, cx: &Cx<State>) -> El {
+pub(crate) fn tab_bar(
+    s: &State,
+    insets: ChromeInsets,
+    k: &Kit,
+    cx: &Cx<State>,
+    overlays: &mut Vec<El>,
+) -> El {
     let lang = s.appearance.language;
     let t = strings(lang);
     let c = &k.c;
@@ -182,12 +195,18 @@ pub(crate) fn tab_bar(s: &State, insets: ChromeInsets, k: &Kit, cx: &Cx<State>) 
         .build(k)
         .key("new-tab-button")
         .no_window_drag();
+    let can_tear_out = s.tabs.len() > 1 || s.has_other_open_window();
+    let tear_spec = can_tear_out.then(|| TearOutSpec {
+        lone: s.has_other_open_window(),
+        ..TearOutSpec::default()
+    });
     let strip = TabStrip::new("tab-strip", TabOrientation::Horizontal)
         .fill(c.page)
         .viewport_width(cx.layout_size("tab-strip").map(|[w, _]| w))
         .overflow(TabOverflow::HORIZONTAL_DEFAULT)
         .active(Some(active_id.as_str()))
         .drag_state(&s.tab_drag, |s: &mut State| &mut s.tab_drag)
+        .tear_out(tear_spec)
         .words(tab_words(lang))
         .close_tab_stop(true)
         .hover_none(true)
@@ -196,7 +215,9 @@ pub(crate) fn tab_bar(s: &State, insets: ChromeInsets, k: &Kit, cx: &Cx<State>) 
         .on_select(|s: &mut State, id, _| s.select_tab_by_id(id))
         .on_close(|s: &mut State, id, _| s.request_close_tab_by_id(id))
         .on_reorder(|s: &mut State, r, _| s.reorder_tab(r))
-        .build(k);
+        .on_tear_move(handle_tab_tear_move)
+        .on_tear_out(handle_tab_tear_out)
+        .build_layered(k, overlays);
 
     let mut titlebar = WindowTitlebar::from_insets(insets)
         .key("tab-bar")
@@ -208,7 +229,10 @@ pub(crate) fn tab_bar(s: &State, insets: ChromeInsets, k: &Kit, cx: &Cx<State>) 
     if let Some(indicator) = updater::update_indicator(s, k) {
         titlebar = titlebar.trailing(indicator);
     }
-    titlebar.build(k)
+    titlebar.build(k).on_layout_tx(|s: &mut State, rect, tx| {
+        s.record_tab_bar_rect(rect);
+        tx.live_only();
+    })
 }
 
 pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {

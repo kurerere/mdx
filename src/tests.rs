@@ -63,11 +63,12 @@ mod suite {
 
     use crate::ui::*;
 
-    use crate::{default_editor, selection, settings, table, updater};
+    use crate::{default_editor, selection, settings, table, updater, windows};
 
     use rune::{
-        ChromeInsets, CloseResponse, Color, Cursor, Env, Key, KeyEvent, Mods, PaintCommand,
-        QuitResponse, Runtime, TextStyle, Titlebar, TitlebarAction, Tx, WindowPlacement,
+        App, AppSpec, ChromeInsets, CloseResponse, Color, Cursor, Env, Key, KeyEvent, LaunchArgs,
+        Mods, PaintCommand, QuitReason, QuitResponse, Runtime, Shell, TextStyle, Titlebar,
+        TitlebarAction, Tx, WindowPlacement,
     };
     use rune_kit::shell::TabReorder;
 
@@ -7258,5 +7259,324 @@ mod suite {
             })
             .expect("quote border paint command");
         assert_eq!(widths, [0.0, 0.0, 0.0, 3.0]);
+    }
+
+    fn multi_window_runtime() -> Runtime<State> {
+        settings::register_bundled_fonts();
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let app = App::new(AppSpec {
+            scenes: &[],
+            families: (settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT),
+            min_size: Some(MIN_WINDOW_SIZE),
+            poll: Some(poll_app),
+            ..AppSpec::new("mdx", DEFAULT_WINDOW_SIZE, State::default, view)
+        })
+        .titlebar(Titlebar::new(TITLEBAR_HEIGHT))
+        .turn_scope_with_key(windows::enter_window_turn, windows::leave_window_turn)
+        .on_key_capture(crate::input::handle_key)
+        .on_focus(windows::handle_window_focus)
+        .on_placement(handle_window_placement)
+        .on_close_request(handle_close_request)
+        .on_quit_request(handle_quit_request)
+        .on_close(windows::handle_window_close);
+        let mut rt = app.headless_runtime(DEFAULT_WINDOW_SIZE, env);
+        rt.set_window_pixels(Some((0, 0)));
+        rt.update(|s, tx| {
+            handle_window_placement(
+                s,
+                WindowPlacement {
+                    position: (0, 0),
+                    content_position: (0, 0),
+                    content_size: (DEFAULT_WINDOW_WIDTH as u32, DEFAULT_WINDOW_HEIGHT as u32),
+                    scale: 1.0,
+                    ..Default::default()
+                },
+                tx,
+            );
+        });
+        rt.frame(0.0);
+        rt
+    }
+
+    fn tear_tab_to_desktop(rt: &mut Runtime<State>, tab_key: &str, dy: f32) {
+        let rect = element_info(rt, tab_key).rect;
+        let (x, y) = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_move(x, y + 10.0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(x, y + dy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(x, y + dy);
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn tab_tear_out_opens_secondary_window_and_preserves_unsaved_edits() {
+        let mut rt = multi_window_runtime();
+        let path_a = temp_markdown("mw-tear-a", "# Alpha\n");
+        let path_b = temp_markdown("mw-tear-b", "# Beta\n");
+
+        rt.update(|s, _| {
+            load_file(s, &path_a);
+            load_file(s, &path_b);
+            let doc_b = open_document_mut(s);
+            doc_b.switch_to_source();
+            doc_b.edit.insert("\nEdited in beta");
+            doc_b.update_dirty_flag();
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.tabs.len(), 2);
+        let tab_b_key = active_tab_key(&rt.state);
+
+        tear_tab_to_desktop(&mut rt, &tab_b_key, 120.0);
+
+        assert_eq!(rt.shared_window_keys(), vec!["win-2"]);
+        assert_eq!(rt.state.tabs.len(), 1);
+        assert_eq!(
+            rt.state.tabs[0].as_document().and_then(OpenDocument::path),
+            Some(path_a.as_path())
+        );
+
+        let (sec_tabs, sec_dirty, sec_text) = rt
+            .with_window("win-2", |w| {
+                w.frame(0.0);
+                let mut res = None;
+                w.update(|s, _| {
+                    let doc = open_document(s);
+                    res = Some((s.tabs.len(), doc.is_dirty(), doc.markdown_text()));
+                });
+                res.unwrap()
+            })
+            .expect("win-2 open");
+        assert_eq!(sec_tabs, 1);
+        assert!(sec_dirty);
+        assert!(sec_text.contains("Edited in beta"));
+
+        let _ = std::fs::remove_file(&path_a);
+        let _ = std::fs::remove_file(&path_b);
+    }
+
+    #[test]
+    fn dragging_sole_tab_onto_another_window_tab_bar_merges_and_closes_source_window() {
+        let mut rt = multi_window_runtime();
+        let path_a = temp_markdown("mw-merge-a", "# A\n");
+        let path_b = temp_markdown("mw-merge-b", "# B\n");
+
+        rt.update(|s, _| {
+            load_file(s, &path_a);
+            load_file(s, &path_b);
+        });
+        rt.frame(0.0);
+        let tab_b_key = active_tab_key(&rt.state);
+
+        tear_tab_to_desktop(&mut rt, &tab_b_key, 120.0);
+        assert_eq!(rt.shared_window_keys(), vec!["win-2"]);
+
+        rt.with_window("win-2", |w| {
+            w.set_window_pixels(Some((2000, 0)));
+            w.update(|s, tx| {
+                handle_window_placement(
+                    s,
+                    WindowPlacement {
+                        position: (2000, 0),
+                        content_position: (2000, 0),
+                        content_size: (DEFAULT_WINDOW_WIDTH as u32, DEFAULT_WINDOW_HEIGHT as u32),
+                        scale: 1.0,
+                        ..Default::default()
+                    },
+                    tx,
+                );
+            });
+            w.frame(0.0);
+        })
+        .expect("win-2 setup");
+
+        rt.frame(0.0);
+
+        // Drag sole tab from win-2 (at x=2000) onto main window's tab bar at screen (120, 18).
+        rt.with_window("win-2", |w| {
+            let rect = element_info(w, &tab_b_key).rect;
+            let (sx, sy) = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+            w.pointer_move(sx, sy);
+            w.pointer_down(sx, sy);
+            w.pointer_move(sx, sy + 60.0);
+            w.frame(1.0 / 60.0);
+            w.pointer_move(-1880.0, 18.0);
+            w.frame(1.0 / 60.0);
+        })
+        .expect("win-2 drag move");
+
+        rt.frame(1.0 / 60.0);
+
+        rt.with_window("win-2", |w| {
+            w.pointer_up(-1880.0, 18.0);
+            w.frame(1.0 / 60.0);
+        })
+        .expect("win-2 drag drop");
+
+        assert!(rt.shared_window_keys().is_empty());
+        assert!(!rt.state.is_window_open("win-2"));
+        assert_eq!(rt.state.tabs.len(), 2);
+        assert!(rt.state.tabs.iter().any(|t| {
+            t.as_document()
+                .and_then(OpenDocument::path)
+                .is_some_and(|p| p == path_b.as_path())
+        }));
+        assert_ne!(rt.take_shell_request(), Some(Shell::Quit));
+
+        let _ = std::fs::remove_file(&path_a);
+        let _ = std::fs::remove_file(&path_b);
+    }
+
+    #[test]
+    fn closing_primary_window_while_secondary_is_open_keeps_app_alive_and_closing_last_quits() {
+        let mut rt = multi_window_runtime();
+        let path_a = temp_markdown("mw-close-a", "# A\n");
+        let path_b = temp_markdown("mw-close-b", "# B\n");
+
+        rt.update(|s, _| {
+            load_file(s, &path_a);
+            load_file(s, &path_b);
+        });
+        rt.frame(0.0);
+        let tab_b_key = active_tab_key(&rt.state);
+        tear_tab_to_desktop(&mut rt, &tab_b_key, 120.0);
+        assert_eq!(rt.shared_window_keys(), vec!["win-2"]);
+
+        let close_resp = rt.request_close();
+        assert_eq!(close_resp, CloseResponse::Close);
+        assert!(!rt.state.is_window_open(windows::PRIMARY_WINDOW_KEY));
+        assert_eq!(rt.shared_window_keys(), vec!["win-2"]);
+        assert_eq!(rt.take_shell_request(), None);
+
+        assert!(rt.request_close_window("win-2"));
+        assert!(rt.shared_window_keys().is_empty());
+        assert_eq!(rt.state.open_window_count(), 0);
+        assert_eq!(rt.take_shell_request(), Some(Shell::Quit));
+
+        let _ = std::fs::remove_file(&path_a);
+        let _ = std::fs::remove_file(&path_b);
+    }
+
+    #[test]
+    fn quit_request_detects_dirty_tab_in_secondary_window() {
+        let mut rt = multi_window_runtime();
+        let path_a = temp_markdown("mw-quit-a", "# A\n");
+        let path_b = temp_markdown("mw-quit-b", "# B\n");
+
+        rt.update(|s, _| {
+            load_file(s, &path_a);
+            load_file(s, &path_b);
+        });
+        rt.frame(0.0);
+        let tab_b_key = active_tab_key(&rt.state);
+        tear_tab_to_desktop(&mut rt, &tab_b_key, 120.0);
+
+        rt.with_window("win-2", |w| {
+            w.update(|s, _| {
+                let doc = open_document_mut(s);
+                doc.switch_to_source();
+                doc.edit.insert("\nUnsaved in secondary");
+                doc.update_dirty_flag();
+            });
+        })
+        .expect("win-2 edit");
+
+        assert_eq!(rt.request_quit(QuitReason::User), QuitResponse::Defer);
+        rt.frame(0.0);
+        assert!(rt.find("unsaved-confirm-save").is_some());
+
+        // Close primary cleanly while secondary remains dirty, then quit again:
+        // prompt moves to the open secondary window.
+        click(&mut rt, "unsaved-confirm-cancel");
+        assert_eq!(rt.request_close(), CloseResponse::Close);
+        assert_eq!(rt.request_quit(QuitReason::User), QuitResponse::Defer);
+        let has_prompt_in_secondary = rt
+            .with_window("win-2", |w| {
+                w.frame(0.0);
+                w.find("unsaved-confirm-discard").is_some()
+            })
+            .expect("win-2 prompt");
+        assert!(has_prompt_in_secondary);
+
+        rt.with_window("win-2", |w| {
+            click(w, "unsaved-confirm-discard");
+        })
+        .expect("win-2 discard");
+        assert_eq!(rt.take_shell_request(), Some(Shell::Quit));
+
+        let _ = std::fs::remove_file(&path_a);
+        let _ = std::fs::remove_file(&path_b);
+    }
+
+    #[test]
+    fn single_instance_open_args_opens_new_tabs_and_deduplicates_across_windows() {
+        let mut rt = multi_window_runtime();
+        let dir = std::env::temp_dir().join(format!("mdx-open-args-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p1 = dir.join("one.md");
+        let p2 = dir.join("two.md");
+        let p3 = dir.join("three.md");
+        std::fs::write(&p1, "# One\n").unwrap();
+        std::fs::write(&p2, "# Two\n").unwrap();
+        std::fs::write(&p3, "# Three\n").unwrap();
+
+        rt.update(|s, _| {
+            load_file(s, &p1);
+            load_file(s, &p2);
+        });
+        rt.frame(0.0);
+        let tab_2_key = active_tab_key(&rt.state);
+        tear_tab_to_desktop(&mut rt, &tab_2_key, 120.0);
+        assert_eq!(rt.shared_window_keys(), vec!["win-2"]);
+
+        // Make primary the most recently focused window.
+        rt.window_focus(true);
+        rt.frame(0.0);
+
+        // Open flags, URL scheme, already-open relative path (in win-2), and new file p3.
+        let launch = LaunchArgs::new(
+            vec![
+                "--flag".into(),
+                "mdx://open/something".into(),
+                "two.md".into(),
+                p3.as_os_str().to_os_string(),
+            ],
+            Some(dir.clone()),
+        );
+        rt.update(|s, tx| {
+            windows::handle_open_args(s, launch, tx);
+        });
+        rt.frame(0.0);
+
+        assert_eq!(rt.state.tabs.len(), 2);
+        assert_eq!(
+            rt.state.active_document().and_then(OpenDocument::path),
+            Some(p3.as_path())
+        );
+        let win2_tabs = rt
+            .with_window("win-2", |w| {
+                let mut count = 0;
+                w.update(|s, _| count = s.tabs.len());
+                count
+            })
+            .expect("win-2 open");
+        assert_eq!(win2_tabs, 1);
+
+        // Sending only two.md focuses win-2 without opening a duplicate in main.
+        let launch_dup = LaunchArgs::new(vec!["two.md".into()], Some(dir.clone()));
+        rt.update(|s, tx| {
+            windows::handle_open_args(s, launch_dup, tx);
+        });
+        rt.frame(0.0);
+
+        assert_eq!(rt.state.tabs.len(), 2);
+        assert_eq!(rt.focused_window_key(), Some("win-2"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

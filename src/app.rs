@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
@@ -12,6 +13,9 @@ use crate::i18n::{
 use crate::settings::{self, AppearanceSettings, SettingsDialogState};
 use crate::shortcuts::ShortcutConfig;
 use crate::ui::outline::*;
+use crate::windows::{
+    PRIMARY_WINDOW_KEY, TabTearSession, WindowMeta, WindowSlot, initial_window_meta,
+};
 use crate::{default_editor, updater};
 #[cfg(all(unix, not(target_os = "macos")))]
 use rune::WindowGeometry;
@@ -177,6 +181,14 @@ pub(crate) struct State {
     pub(crate) updater: updater::UpdaterState,
     pub(crate) drag_over: bool,
     pub(crate) error: Option<String>,
+    pub(crate) loaded_window: String,
+    pub(crate) other_windows: BTreeMap<String, WindowSlot>,
+    pub(crate) window_meta: BTreeMap<String, WindowMeta>,
+    pub(crate) pending_remove_windows: Vec<String>,
+    pub(crate) next_window_id: u64,
+    pub(crate) next_focus_seq: u64,
+    pub(crate) tab_tear: Option<TabTearSession>,
+    pub(crate) primary_handle: Option<rune::AppHandle<State>>,
 }
 
 impl Default for State {
@@ -206,6 +218,14 @@ impl Default for State {
             updater: updater::UpdaterState::default(),
             drag_over: false,
             error: None,
+            loaded_window: PRIMARY_WINDOW_KEY.to_owned(),
+            other_windows: BTreeMap::new(),
+            window_meta: initial_window_meta(),
+            pending_remove_windows: Vec::new(),
+            next_window_id: 2,
+            next_focus_seq: 2,
+            tab_tear: None,
+            primary_handle: None,
         }
     }
 }
@@ -355,6 +375,7 @@ impl State {
     }
 
     pub(crate) fn record_window_placement(&mut self, placement: WindowPlacement, tx: &mut Tx) {
+        self.record_window_meta_placement(placement);
         if placement.minimized || placement.full_screen {
             return;
         }
@@ -625,6 +646,30 @@ impl State {
                 Some(_) => {}
             }
         }
+        for (key, slot) in &mut self.other_windows {
+            if !self.window_meta.get(key).is_some_and(|m| m.open) {
+                continue;
+            }
+            for tab in &mut slot.tabs {
+                let Some(doc) = tab.as_document_mut() else {
+                    continue;
+                };
+                if !doc.dirty_reconcile_pending {
+                    continue;
+                }
+                match doc.dirty_reconcile_at {
+                    None => {
+                        let due = now + DIRTY_RECONCILE_DEBOUNCE_SECS;
+                        doc.dirty_reconcile_at = Some(due);
+                        tx.wake_at(due);
+                    }
+                    Some(due) if now >= due => {
+                        doc.reconcile_dirty_flag();
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
     }
 
     pub(crate) fn reconcile_all_dirty_flags(&mut self) {
@@ -635,9 +680,44 @@ impl State {
                 doc.reconcile_dirty_flag();
             }
         }
+        for (key, slot) in &mut self.other_windows {
+            if !self.window_meta.get(key).is_some_and(|m| m.open) {
+                continue;
+            }
+            for tab in &mut slot.tabs {
+                if let Some(doc) = tab.as_document_mut()
+                    && doc.dirty_reconcile_pending
+                {
+                    doc.reconcile_dirty_flag();
+                }
+            }
+        }
     }
 
     pub(crate) fn dirty_tabs_for(&self, action: UnsavedConfirmAction) -> Vec<u64> {
+        if matches!(action, UnsavedConfirmAction::QuitApp) {
+            let mut ids = Vec::new();
+            if self.is_window_open(&self.loaded_window) {
+                ids.extend(
+                    self.tabs
+                        .iter()
+                        .filter(|t| t.as_document().is_some_and(OpenDocument::is_dirty))
+                        .map(|t| t.id),
+                );
+            }
+            for (key, slot) in &self.other_windows {
+                if !self.is_window_open(key) {
+                    continue;
+                }
+                ids.extend(
+                    slot.tabs
+                        .iter()
+                        .filter(|t| t.as_document().is_some_and(OpenDocument::is_dirty))
+                        .map(|t| t.id),
+                );
+            }
+            return ids;
+        }
         let affected = self.affected_tab_ids(action);
         self.tabs
             .iter()
@@ -752,7 +832,7 @@ impl State {
             && let Some(idx) = self.tabs.iter().position(|t| {
                 matches!(
                     &t.content,
-                    TabContent::Document(d) if matches!(&d.origin, DocumentOrigin::File(p) if p == path)
+                    TabContent::Document(d) if matches!(&d.origin, DocumentOrigin::File(p) if crate::windows::paths_match(p, path))
                 )
             })
         {
@@ -856,6 +936,15 @@ pub(crate) fn open_blank_document(s: &mut State) {
 }
 
 pub(crate) fn write_document_to_path_for_tab(s: &mut State, tab_id: u64, path: PathBuf) -> bool {
+    let Some(win_key) = s.find_window_for_tab(tab_id) else {
+        return false;
+    };
+    s.with_window_slot(&win_key, |s| {
+        write_document_to_path_for_tab_loaded(s, tab_id, path)
+    })
+}
+
+fn write_document_to_path_for_tab_loaded(s: &mut State, tab_id: u64, path: PathBuf) -> bool {
     static NEXT_SAVE_TMP: AtomicU64 = AtomicU64::new(1);
     let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id) else {
         return false;
@@ -992,11 +1081,7 @@ pub(crate) fn request_save_as_for_tab(s: &mut State, tab_id: u64, tx: &mut Tx) {
     s.error = None;
     let lang = s.appearance.language;
     let t = strings(lang);
-    let doc_ref = s
-        .tabs
-        .iter()
-        .find(|t| t.id == tab_id)
-        .and_then(Tab::as_document);
+    let doc_ref = s.find_tab_any_window(tab_id).and_then(Tab::as_document);
     let default_name = doc_ref
         .map(|doc| doc.title(lang))
         .unwrap_or_else(|| t.untitled_doc.to_owned());
@@ -1060,6 +1145,8 @@ pub(crate) fn execute_close_action_force(s: &mut State, action: UnsavedConfirmAc
             tx.close_window();
         }
         UnsavedConfirmAction::QuitApp => {
+            s.unsaved_confirm = None;
+            s.pending_after_save = None;
             s.persist_config();
             tx.quit();
         }
@@ -1132,9 +1219,7 @@ pub(crate) fn continue_pending_save_and_close(
     let dirty_ids = s.dirty_tabs_for(action);
     for tid in dirty_ids {
         let path = s
-            .tabs
-            .iter()
-            .find(|t| t.id == tid)
+            .find_tab_any_window(tid)
             .and_then(Tab::as_document)
             .and_then(OpenDocument::path)
             .map(Path::to_path_buf);
@@ -1148,9 +1233,13 @@ pub(crate) fn continue_pending_save_and_close(
 
     let remaining = s.dirty_tabs_for(action);
     if let Some(&first_untitled_id) = remaining.first() {
-        if let Some(idx) = s.tabs.iter().position(|t| t.id == first_untitled_id) {
-            s.commit_active_document_block();
-            s.active = idx;
+        if let Some(win_key) = s.find_window_for_tab(first_untitled_id) {
+            s.with_window_slot(&win_key, |s| {
+                if let Some(idx) = s.tabs.iter().position(|t| t.id == first_untitled_id) {
+                    s.commit_active_document_block();
+                    s.active = idx;
+                }
+            });
         }
         s.pending_after_save = Some(action);
         request_save_as_for_tab(s, first_untitled_id, tx);
@@ -1172,12 +1261,24 @@ pub(crate) fn handle_close_request(s: &mut State, _tx: &mut Tx) -> CloseResponse
     }
 }
 
-pub(crate) fn handle_quit_request(s: &mut State, _tx: &mut Tx) -> QuitResponse {
+pub(crate) fn handle_quit_request(s: &mut State, tx: &mut Tx) -> QuitResponse {
     s.reconcile_all_dirty_flags();
-    if s.has_unsaved_documents() {
-        s.tab_context_menu = None;
-        s.settings = None;
-        s.unsaved_confirm = Some(UnsavedConfirmAction::QuitApp);
+    if !s.dirty_tabs_for(UnsavedConfirmAction::QuitApp).is_empty() {
+        let current_key = s.loaded_window.clone();
+        if s.is_window_open(&current_key) {
+            s.tab_context_menu = None;
+            s.settings = None;
+            s.unsaved_confirm = Some(UnsavedConfirmAction::QuitApp);
+        } else {
+            let target = s.most_recent_open_window().unwrap_or(current_key);
+            s.with_window_slot(&target, |s| {
+                s.tab_context_menu = None;
+                s.settings = None;
+                s.unsaved_confirm = Some(UnsavedConfirmAction::QuitApp);
+            });
+            s.note_window_focus(&target);
+            tx.focus_window(target);
+        }
         QuitResponse::Defer
     } else {
         s.persist_config();
@@ -1209,5 +1310,6 @@ pub(crate) fn handle_window_geometry(s: &mut State, geometry: WindowGeometry, tx
 pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.poll_window_config_save(now);
     s.poll_dirty_reconciles(now, tx);
+    s.poll_stale_tab_tear();
     s.updater.poll(now, tx)
 }

@@ -297,12 +297,13 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = kit(dark);
     cx.caption_color(k.c.icon_muted);
     let insets = cx.chrome_insets();
+    let mut overlays = Vec::new();
     let mut root = col()
         .key("app")
         .w_full()
         .h_full()
         .fill(k.c.page)
-        .child(tab_bar(s, insets, &k, cx))
+        .child(tab_bar(s, insets, &k, cx, &mut overlays))
         .child(horizontal_rule(&k));
     if let Some(error) = &s.error {
         root = root
@@ -399,7 +400,6 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 doc.replace_selection_with_text(text, tx);
             }
         });
-    let mut overlays = Vec::new();
     format_toolbar_overlay(s, &k, cx, &mut overlays);
     table_toolbar_overlay(s, &k, &mut overlays);
     slash_menu_overlay(s, &k, &mut overlays);

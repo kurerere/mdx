@@ -1589,6 +1589,7 @@ fn apply_update_and_relaunch(
 fn spawn_updated_executable(target_exe: &Path) -> Result<(), String> {
     use std::process::{Command, Stdio};
 
+    rune::release_instance();
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let pid = std::process::id().to_string();
     let mut cmd = Command::new(target_exe);

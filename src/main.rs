@@ -26,6 +26,7 @@ mod table;
 mod tests;
 mod ui;
 mod updater;
+mod windows;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -65,6 +66,9 @@ fn main() {
     });
 
     let headless = is_headless_cli();
+    if !headless && !rune::single_instance(windows::SINGLE_INSTANCE_ID) {
+        return;
+    }
     let startup_config = if !headless {
         settings::default_config_path().map(|path| {
             let loaded = settings::load_config_from(&path);
@@ -91,18 +95,17 @@ fn main() {
     .centered()
     .maximized(initial_window_maximized)
     .titlebar(Titlebar::new(TITLEBAR_HEIGHT))
+    .turn_scope_with_key(windows::enter_window_turn, windows::leave_window_turn)
     .on_key_capture(input::handle_key)
-    .on_open_files(|s, paths, _| open_initial_paths(s, paths))
-    .on_focus(|s, focused, _| {
-        if focused {
-            s.refresh_default_editor_status();
-        }
-    })
+    .on_focus(windows::handle_window_focus)
     .on_placement(handle_window_placement)
     .on_close_request(handle_close_request)
     .on_quit_request(handle_quit_request)
-    .on_close(|s, _| s.persist_config())
-    .on_quit(|s, _| s.persist_config());
+    .on_close(windows::handle_window_close)
+    .on_quit(|s, _| {
+        s.persist_config();
+        rune::release_instance();
+    });
 
     #[cfg(all(unix, not(target_os = "macos")))]
     if !headless && is_wayland_session() {
@@ -119,12 +122,29 @@ fn main() {
 
     if !headless {
         let handle = app.handle();
+        let window_app_handle = handle.clone();
+        app = app
+            .keep_running()
+            .on_open_files(windows::handle_open_files)
+            .on_open_args(windows::handle_open_args)
+            .on_reopen(windows::handle_reopen)
+            .on_window(move |win_handle| {
+                let key = win_handle.key().to_owned();
+                let wh = win_handle.clone();
+                window_app_handle.update(move |s, _| {
+                    if key == windows::PRIMARY_WINDOW_KEY || s.window_meta.contains_key(&key) {
+                        s.window_meta.entry(key).or_default().handle = Some(wh);
+                    }
+                });
+            });
         let bind_handle = handle.clone();
+        let primary_handle = handle.clone();
         let fetch_handle = handle.clone();
         let current_exe = std::env::current_exe().ok();
         let initial_paths: Vec<PathBuf> = rune::extra_args().iter().map(PathBuf::from).collect();
         handle.update(move |s, tx| {
             s.default_editor_backend = Arc::new(default_editor::SystemDefaultEditorBackend);
+            s.primary_handle = Some(primary_handle);
             s.updater.bind_runtime(bind_handle, current_exe);
             settings::apply_fonts(&s.appearance, tx);
             let current_ver = updater::current_app_version();
