@@ -66,8 +66,8 @@ mod suite {
     use crate::{default_editor, selection, settings, table, updater};
 
     use rune::{
-        ChromeInsets, CloseResponse, Color, Cursor, Env, Key, KeyEvent, Mods, QuitResponse,
-        Runtime, TextStyle, Titlebar, TitlebarAction, Tx, WindowPlacement,
+        ChromeInsets, CloseResponse, Color, Cursor, Env, Key, KeyEvent, Mods, PaintCommand,
+        QuitResponse, Runtime, TextStyle, Titlebar, TitlebarAction, Tx, WindowPlacement,
     };
     use rune_kit::shell::TabReorder;
 
@@ -7217,5 +7217,46 @@ mod suite {
         assert!(rt.state.shortcuts.is_all_default());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blockquote_renders_left_border_instead_of_top_border() {
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut state = State::default();
+        state.open_document_in_tab(OpenDocument::file(
+            "> 接口定义\n> `Datagram /transfer/status/report` (Normal Datagram)\n\n> 请求参数\n"
+                .to_owned(),
+            PathBuf::from("quote.md"),
+        ));
+        let mut rt = Runtime::new(state, view, DEFAULT_WINDOW_SIZE, env);
+        let out = rt.frame_snapshot(0.0);
+
+        let quote_id = open_document(&rt.state)
+            .blocks
+            .id_at(0)
+            .expect("quote block");
+        let quote_key = format!("rich-quote-{quote_id}");
+        let quote_idx = rt
+            .elements()
+            .iter()
+            .position(|e| e.key.as_deref() == Some(quote_key.as_str()))
+            .expect("quote element");
+        let widths = out
+            .snapshot
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                PaintCommand::Border {
+                    element_index,
+                    widths,
+                    ..
+                } if *element_index == Some(quote_idx) => Some(*widths),
+                _ => None,
+            })
+            .expect("quote border paint command");
+        assert_eq!(widths, [0.0, 0.0, 0.0, 3.0]);
     }
 }

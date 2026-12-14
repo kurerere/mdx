@@ -784,9 +784,10 @@ fn wrap_rich_container(
 
     match kind {
         RichBlockKind::Quote { .. } => col()
+            .key(format!("rich-quote-{block_id}"))
             .w_full()
             .border_sides(
-                [3.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 3.0],
                 k.alpha(c.text_base, if k.dark { 0.28 } else { 0.18 }),
             )
             .pl(14.0)
