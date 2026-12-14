@@ -160,7 +160,7 @@ pub(crate) fn empty_state(s: &State, k: &Kit) -> El {
             .fill(primary.fill)
             .hover(primary.hover)
             .press(primary.pressed)
-            .on_press_tx(request_open_file)
+            .on_press(request_open_file)
             .child(
                 row()
                     .center_y()

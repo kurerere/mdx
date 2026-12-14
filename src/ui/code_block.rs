@@ -7,7 +7,7 @@ use crate::i18n::{Language, expand_lines, strings};
 use crate::mermaid;
 use crate::table::subtle_scrollbar_style;
 use crate::ui::markdown_style;
-use rune::{Color, Cursor, Drag, El, Key, TextEdit, TextStyle, col, el, row};
+use rune::{Color, Cursor, Drag, El, Key, TextEdit, TextStyle, Tx, col, el, row};
 use rune_kit::{
     Button, ButtonVariant, CodeEditor, CodeFrame, CodeView, ControlSize, Kit, Markdown,
 };
@@ -67,7 +67,7 @@ pub(crate) fn wrap_code_frame(
     let copy = Button::new(copy_label)
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut State, tx| {
+        .on_press(move |s: &mut State, tx: &mut Tx| {
             tx.copy(&source);
             if let Some(document) = s.active_document_mut() {
                 document.copied_block = Some(block_id);
@@ -81,7 +81,7 @@ pub(crate) fn wrap_code_frame(
         let edit_btn = Button::new(t.edit)
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut State, tx| {
+            .on_press(move |s: &mut State, tx: &mut Tx| {
                 if let Some(doc) = s.active_document_mut() {
                     doc.selection = None;
                     doc.selection_drag = None;
@@ -313,7 +313,7 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
                 doc.atomic_drag_start(block_id, d, tx);
             }
         })
-        .on_press_tx(move |s: &mut State, tx| {
+        .on_press(move |s: &mut State, tx: &mut Tx| {
             if let Some(doc) = s.active_document_mut() {
                 doc.selection = None;
                 doc.selection_drag = None;
@@ -352,7 +352,7 @@ pub(crate) fn render_code_editor_card(
     let copy_btn = Button::new(copy_label)
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut State, tx| {
+        .on_press(move |s: &mut State, tx: &mut Tx| {
             tx.copy(&copy_source);
             if let Some(document) = s.active_document_mut() {
                 document.copied_block = Some(block_id);

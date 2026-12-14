@@ -5,7 +5,7 @@ use crate::document::*;
 use crate::i18n::{Language, jump_to_heading, strings};
 use rune::{
     Color, Cursor, Curve, Easing, El, Orientation, Phase, ScrollSpec, Spring, SpringPair,
-    Transition, Vec2, col, el, memo, row, text,
+    Transition, Tx, Vec2, col, el, memo, row, text,
 };
 use rune_kit::{Kit, ScrollBar};
 
@@ -94,7 +94,7 @@ pub(crate) fn outline_panel(
                         .fill(active_fill)
                         .hover(c.hover)
                         .press(c.pressed)
-                        .on_press_tx(move |s: &mut State, tx| {
+                        .on_press(move |s: &mut State, tx: &mut Tx| {
                             if let Some(doc) = s.active_document_mut() {
                                 doc.active_heading = Some(key_for_state.clone());
                             }
@@ -282,7 +282,7 @@ pub(crate) fn outline_minimap(
                     .radius(6.0)
                     .hover(c.hover)
                     .press(c.pressed)
-                    .on_press_tx(move |s: &mut State, tx| {
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
                         if let Some(doc) = s.active_document_mut() {
                             doc.active_heading = Some(key_for_state.clone());
                         }

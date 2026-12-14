@@ -406,7 +406,7 @@ fn bar_icon_button(
             .cursor(Cursor::Pointer)
             .hover(c.hover)
             .press(c.pressed)
-            .on_press_tx(on_press);
+            .on_press(on_press);
     }
     btn
 }
@@ -434,7 +434,7 @@ fn option_toggle_button(
         .cursor(Cursor::Pointer)
         .hover(c.hover)
         .press(c.pressed)
-        .on_press_tx(on_press)
+        .on_press(on_press)
         .child(content);
     if active {
         btn = btn.fill(active_bg).border(1.0, active_border);
@@ -474,7 +474,7 @@ fn action_pill_button(
             .cursor(Cursor::Pointer)
             .hover(c.hover)
             .press(c.pressed)
-            .on_press_tx(on_press);
+            .on_press(on_press);
     }
     btn
 }

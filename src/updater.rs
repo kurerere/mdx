@@ -1938,7 +1938,7 @@ pub fn update_indicator(s: &State, k: &Kit) -> Option<El> {
                     exit: Spring::new(0.18, 0.0),
                 }),
         )
-        .on_press_tx(|s: &mut State, tx| s.updater.open_indicator_dialog(tx))
+        .on_press(|s: &mut State, tx: &mut Tx| s.updater.open_indicator_dialog(tx))
         .child(inner);
 
     Some(k.focus_ring(button, 2.0, 2.0))
@@ -2073,7 +2073,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                     Button::new(t.changelog_view_release)
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Regular)
-                        .on_press_tx(move |_: &mut State, tx| {
+                        .on_press(move |_: &mut State, tx: &mut Tx| {
                             let _ = tx.open_url(&release_url);
                         })
                         .build(k)
@@ -2084,7 +2084,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                 Button::new(t.changelog_dismiss)
                     .variant(ButtonVariant::Contrast)
                     .control_size(ControlSize::Regular)
-                    .on_press_tx(|s: &mut State, tx| s.updater.close_changelog(tx))
+                    .on_press(|s: &mut State, tx: &mut Tx| s.updater.close_changelog(tx))
                     .build(k)
                     .key("changelog-dismiss"),
             );
@@ -2128,7 +2128,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                     Button::new(t.update_later)
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Regular)
-                        .on_press_tx(|s: &mut State, tx| s.updater.close_dialog(tx))
+                        .on_press(|s: &mut State, tx: &mut Tx| s.updater.close_dialog(tx))
                         .build(k)
                         .key("update-confirm-later"),
                 )
@@ -2136,7 +2136,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                     Button::new(t.update_now)
                         .variant(ButtonVariant::Contrast)
                         .control_size(ControlSize::Regular)
-                        .on_press_tx(|s: &mut State, tx| s.updater.start_download(tx))
+                        .on_press(|s: &mut State, tx: &mut Tx| s.updater.start_download(tx))
                         .build(k)
                         .key("update-confirm-start"),
                 );
@@ -2206,7 +2206,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                     Button::new(t.update_cancel)
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Regular)
-                        .on_press_tx(|s: &mut State, tx| s.updater.cancel_download(tx))
+                        .on_press(|s: &mut State, tx: &mut Tx| s.updater.cancel_download(tx))
                         .build(k)
                         .key("update-download-cancel"),
                 )
@@ -2214,7 +2214,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                     Button::new(t.update_hide)
                         .variant(ButtonVariant::Contrast)
                         .control_size(ControlSize::Regular)
-                        .on_press_tx(|s: &mut State, tx| s.updater.close_dialog(tx))
+                        .on_press(|s: &mut State, tx: &mut Tx| s.updater.close_dialog(tx))
                         .build(k)
                         .key("update-download-hide"),
                 );
@@ -2272,7 +2272,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                     Button::new(t.update_later)
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Regular)
-                        .on_press_tx(|s: &mut State, tx| s.updater.close_dialog(tx))
+                        .on_press(|s: &mut State, tx: &mut Tx| s.updater.close_dialog(tx))
                         .build(k)
                         .key("update-restart-later"),
                 )
@@ -2280,7 +2280,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                     Button::new(t.update_restart_now)
                         .variant(ButtonVariant::Contrast)
                         .control_size(ControlSize::Regular)
-                        .on_press_tx(confirm_restart)
+                        .on_press(confirm_restart)
                         .build(k)
                         .key("update-confirm-restart"),
                 );
@@ -2317,7 +2317,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                     Button::new(t.update_open_release)
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Regular)
-                        .on_press_tx(move |_: &mut State, tx| {
+                        .on_press(move |_: &mut State, tx: &mut Tx| {
                             let _ = tx.open_url(&release_url);
                         })
                         .build(k)
@@ -2327,7 +2327,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                     Button::new(t.update_later)
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Regular)
-                        .on_press_tx(|s: &mut State, tx| s.updater.close_dialog(tx))
+                        .on_press(|s: &mut State, tx: &mut Tx| s.updater.close_dialog(tx))
                         .build(k)
                         .key("update-error-close"),
                 )
@@ -2335,7 +2335,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                     Button::new(t.update_retry)
                         .variant(ButtonVariant::Contrast)
                         .control_size(ControlSize::Regular)
-                        .on_press_tx(|s: &mut State, tx| s.updater.start_download(tx))
+                        .on_press(|s: &mut State, tx: &mut Tx| s.updater.start_download(tx))
                         .build(k)
                         .key("update-error-retry"),
                 );

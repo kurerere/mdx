@@ -1,4 +1,4 @@
-use rune::{Align, Cursor, El, Icon, ScrollSpec, Side, TextStyle, col, el, icon, row, text};
+use rune::{Align, Cursor, El, Icon, ScrollSpec, Side, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, ScrollBar};
 
 use crate::State;
@@ -223,7 +223,7 @@ pub(crate) fn slash_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                 .hover(c.hover)
                 .press(c.pressed)
                 .cursor(Cursor::Pointer)
-                .on_press_tx(move |s: &mut State, tx| {
+                .on_press(move |s: &mut State, tx: &mut Tx| {
                     let lang = s.appearance.language;
                     if let Some(doc) = s.active_document_mut() {
                         doc.apply_slash_command(focused_id, cmd, lang, tx);
@@ -409,7 +409,7 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
             .radius(6.0)
             .hover(c.hover)
             .press(c.pressed)
-            .on_press_tx(move |s: &mut State, tx| on_press(s, tx))
+            .on_press(move |s: &mut State, tx: &mut Tx| on_press(s, tx))
             .child(icon(glyph, 14.0).color(ic).a11y_hidden())
             .child(text(label).font(k.ty.ui_compact).color(fg).a11y_hidden())
     };
@@ -448,7 +448,7 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                     .hover(c.hover)
                     .press(c.pressed)
                     .cursor(Cursor::Pointer)
-                    .on_press_tx(move |s: &mut State, tx| {
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
                         if let Some(doc) = s.active_document_mut() {
                             let snap = doc.snapshot_block_for_history(block_id);
                             if let Some(EditorBlock::Rich { kind, edit, .. }) =

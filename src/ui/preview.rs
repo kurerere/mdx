@@ -1045,7 +1045,7 @@ pub(crate) fn render_block_with_gutter(
         .hover(c.hover)
         .press(c.pressed)
         .cursor(Cursor::Pointer)
-        .on_press_tx(move |s: &mut State, tx| {
+        .on_press(move |s: &mut State, tx: &mut Tx| {
             if let Some(doc) = s.active_document_mut()
                 && let Some(pos) = doc.blocks.position_by_id(block_id)
             {
@@ -1290,7 +1290,7 @@ pub(crate) fn markdown_document(
                     .min_h(220.0)
                     .py(8.0)
                     .cursor(Cursor::Text)
-                    .on_press_tx(|s: &mut State, tx| {
+                    .on_press(|s: &mut State, tx: &mut Tx| {
                         if let Some(doc) = s.active_document_mut() {
                             doc.append_new_block(tx);
                         }
@@ -1364,7 +1364,7 @@ pub(crate) fn markdown_document(
                                 .min_h(96.0)
                                 .fill(Color::TRANSPARENT)
                                 .cursor(Cursor::Text)
-                                .on_press_tx(|s: &mut State, tx| {
+                                .on_press(|s: &mut State, tx: &mut Tx| {
                                     if let Some(doc) = s.active_document_mut() {
                                         doc.append_new_block(tx);
                                     }
@@ -2128,7 +2128,7 @@ pub(crate) fn preview_content(
                         .pl(24.0)
                         .pr(24.0 + extra_right)
                         .py(48.0)
-                        .on_press_tx(|s: &mut State, tx| {
+                        .on_press(|s: &mut State, tx: &mut Tx| {
                             if let Some(doc) = s.active_document_mut()
                                 && doc.selection.is_some()
                             {

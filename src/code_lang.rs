@@ -656,7 +656,7 @@ pub(crate) fn code_lang_trigger(
         .cursor(Cursor::Pointer)
         .hover(hover_bg)
         .press(c.pressed)
-        .on_press_tx(move |s: &mut State, tx| {
+        .on_press(move |s: &mut State, tx: &mut Tx| {
             let mut reopen_editor = None;
             let mut opened = false;
             if let Some(doc) = s.active_document_mut() {
@@ -845,7 +845,7 @@ pub(crate) fn code_lang_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
             .cursor(Cursor::Pointer)
             .hover(c.hover)
             .press(c.pressed)
-            .on_press_tx(move |s: &mut State, tx| {
+            .on_press(move |s: &mut State, tx: &mut Tx| {
                 apply_code_language(s, block_id, &lang_id, tx);
             })
             .child(

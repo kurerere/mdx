@@ -9,7 +9,7 @@ use rune::text::{InstalledFamily, installed_families};
 use rune::{
     Color, Cursor, El, Family, Icon, ScrollSpec, TextStyle, Tx, col, icon, rich, row, text,
 };
-use rune_kit::syntax::{SyntaxTheme, highlight};
+use rune_kit::syntax::{Highlighter, SyntaxTheme};
 use rune_kit::{
     Button, ButtonVariant, Combobox, ComboboxOption, ComboboxState, ControlSize, Dialog,
     IconButton, IconButtonVariant, Keybind, KeybindVariant, Kit, Placement, ScrollBar, glyphs,
@@ -387,7 +387,7 @@ fn theme_card(
 
     let mut code_lines = col().w_full().gap(1.0);
     for (idx, line) in snippet.iter().enumerate() {
-        let highlights = highlight(Some("rust"), line);
+        let highlights = Highlighter::builtin().highlight(Some("rust"), line);
         let spans = syntax.spans(&highlights, 0);
         code_lines = code_lines.child(
             row()

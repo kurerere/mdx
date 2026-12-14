@@ -34,6 +34,7 @@ pub struct Strings {
     pub tab_attention: &'static str,
     pub tab_unread: &'static str,
     pub tab_failed: &'static str,
+    pub tab_saved: &'static str,
 
     pub settings: &'static str,
     pub close_settings: &'static str,
@@ -208,6 +209,7 @@ pub static ZH: Strings = Strings {
     tab_attention: "有未保存修改",
     tab_unread: "未读",
     tab_failed: "错误",
+    tab_saved: "已保存",
 
     settings: "设置",
     close_settings: "关闭设置",
@@ -382,6 +384,7 @@ pub static EN: Strings = Strings {
     tab_attention: "Unsaved changes",
     tab_unread: "Unread",
     tab_failed: "Failed",
+    tab_saved: "Saved",
 
     settings: "Settings",
     close_settings: "Close Settings",
@@ -700,5 +703,6 @@ pub fn tab_words(lang: Language) -> TabWords {
         attention: t.tab_attention,
         unread: t.tab_unread,
         failed: t.tab_failed,
+        saved: t.tab_saved,
     }
 }

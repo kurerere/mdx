@@ -724,7 +724,7 @@ fn table_toolbar_button(
             .hover(c.hover)
             .press(c.pressed)
             .cursor(Cursor::Pointer)
-            .on_press_tx(on_press);
+            .on_press(on_press);
     }
     btn
 }

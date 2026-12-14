@@ -7,7 +7,7 @@ use crate::settings::SETTINGS_ICON;
 use crate::shortcuts::ShortcutAction;
 use crate::ui::*;
 use crate::updater;
-use rune::{ChromeInsets, Cursor, Cx, El, Side, col, icon, row, text};
+use rune::{ChromeInsets, Cursor, Cx, El, Side, Tx, col, icon, row, text};
 use rune_kit::shell::{
     TabItem, TabItemStatus, TabOrientation, TabOverflow, TabStrip, WindowTitlebar,
 };
@@ -48,7 +48,7 @@ pub(crate) fn unsaved_confirm_dialog(s: &State, k: &Kit, overlays: &mut Vec<El>)
                 Button::new(t.reload_confirm_action)
                     .variant(ButtonVariant::Contrast)
                     .control_size(ControlSize::Regular)
-                    .on_press_tx(move |s: &mut State, tx| {
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
                         s.unsaved_confirm = None;
                         s.pending_after_save = None;
                         reload_tab_from_disk_force(s, tab_id, tx);
@@ -97,7 +97,7 @@ pub(crate) fn unsaved_confirm_dialog(s: &State, k: &Kit, overlays: &mut Vec<El>)
             Button::new(t.unsaved_discard)
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Regular)
-                .on_press_tx(|s: &mut State, tx| {
+                .on_press(|s: &mut State, tx: &mut Tx| {
                     if let Some(action) = s.unsaved_confirm.take() {
                         s.pending_after_save = None;
                         execute_close_action_force(s, action, tx);
@@ -110,7 +110,7 @@ pub(crate) fn unsaved_confirm_dialog(s: &State, k: &Kit, overlays: &mut Vec<El>)
             Button::new(t.unsaved_save)
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Regular)
-                .on_press_tx(|s: &mut State, tx| {
+                .on_press(|s: &mut State, tx: &mut Tx| {
                     if let Some(action) = s.unsaved_confirm.take() {
                         continue_pending_save_and_close(s, action, tx);
                     }
@@ -421,7 +421,7 @@ fn rail_icon_button(
         .cursor(Cursor::Pointer)
         .hover(c.hover)
         .press(c.pressed)
-        .on_press_tx(on_press);
+        .on_press(on_press);
     k.focus_ring(button, 2.0, 2.0)
 }
 
@@ -533,7 +533,7 @@ pub(crate) fn outline_toggle(document: &OpenDocument, lang: Language, k: &Kit) -
         .fill(fill)
         .hover(c.hover)
         .press(c.pressed)
-        .on_press_tx(|s: &mut State, tx| {
+        .on_press(|s: &mut State, tx: &mut Tx| {
             s.outline_drag = None;
             s.outline_minimap_open = false;
             if let Some(document) = s.active_document_mut() {

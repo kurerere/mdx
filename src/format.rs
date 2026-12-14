@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rune::{
     Align, ClipboardContent, Cursor, Cx, El, Icon, Key, KeyEvent, Mark, Side, TextEdit, TextStyle,
-    col, el, icon, row, text, text_input,
+    Tx, col, el, icon, row, text, text_input,
 };
 use rune_kit::Kit;
 
@@ -581,7 +581,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             .hover(c.hover)
             .press(c.pressed)
             .cursor(Cursor::Pointer)
-            .on_press_tx(move |s: &mut State, tx| {
+            .on_press(move |s: &mut State, tx: &mut Tx| {
                 if let Some(doc) = s.active_document_mut() {
                     doc.format_block_picker = !doc.format_block_picker;
                     doc.link_popover = None;
@@ -667,7 +667,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             .hover(c.hover)
             .press(c.pressed)
             .cursor(Cursor::Pointer)
-            .on_press_tx(move |s: &mut State, tx| {
+            .on_press(move |s: &mut State, tx: &mut Tx| {
                 let Some(doc) = s.active_document_mut() else {
                     return;
                 };
@@ -738,7 +738,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                     .hover(c.hover)
                     .press(c.pressed)
                     .cursor(Cursor::Pointer)
-                    .on_press_tx(move |s: &mut State, tx| {
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
                         if let Some(doc) = s.active_document_mut() {
                             let snap = doc.snapshot_block_for_history(block_id);
                             if let Some(EditorBlock::Rich { kind, edit, .. }) =
@@ -825,7 +825,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             .hover(c.hover)
             .press(c.pressed)
             .cursor(Cursor::Pointer)
-            .on_press_tx(|s: &mut State, tx| {
+            .on_press(|s: &mut State, tx: &mut Tx| {
                 if let Some(doc) = s.active_document_mut() {
                     doc.apply_link_popover(tx);
                 }
@@ -848,7 +848,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             .hover(c.hover)
             .press(c.pressed)
             .cursor(Cursor::Pointer)
-            .on_press_tx(|s: &mut State, tx| {
+            .on_press(|s: &mut State, tx: &mut Tx| {
                 if let Some(doc) = s.active_document_mut() {
                     doc.remove_link_popover(tx);
                 }
