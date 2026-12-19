@@ -7579,4 +7579,421 @@ mod suite {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn focus_and_press(rt: &mut Runtime<State>, key: &str, press_key: Key) {
+        rt.update(|_, tx| tx.focus(key, true));
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: press_key,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn accessible_custom_buttons_support_keyboard_focus_activation_and_disabled_state() {
+        // 1. Task checkbox: focusable and toggles via Enter and Space.
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.open_document_in_tab(OpenDocument::file(
+                "- [ ] Ship keyboard focus\n\nAlpha beta alpha.\n".into(),
+                PathBuf::from("tasks.md"),
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+        let task_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        let task_key = format!("task-check-{task_id}");
+        assert!(element_info(&rt, &task_key).focusable);
+        assert_eq!(element_info(&rt, &task_key).role, "button");
+
+        focus_and_press(&mut rt, &task_key, Key::Enter);
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("- [x] Ship keyboard focus")
+        );
+        focus_and_press(&mut rt, &task_key, Key::Text(" ".into()));
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("- [ ] Ship keyboard focus")
+        );
+
+        // 2. Format toolbar, block picker, and link popover buttons.
+        let para_id = open_document(&rt.state).blocks.id_at(1).unwrap();
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(1) else {
+                panic!("expected rich block");
+            };
+            let pos = edit.text.find("beta").unwrap();
+            edit.set_selection(pos, pos + "beta".len());
+            edit.focused = true;
+            doc.focused_block = Some(para_id);
+        });
+        rt.frame(1.0 / 60.0);
+        for key in [
+            "format-block-type",
+            "format-bold",
+            "format-italic",
+            "format-strike",
+            "format-code",
+            "format-link",
+        ] {
+            let info = element_info(&rt, key);
+            assert!(info.focusable, "{key} should be focusable");
+            assert_eq!(info.role, "button");
+        }
+        focus_and_press(&mut rt, "format-bold", Key::Enter);
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("**beta**")
+        );
+        focus_and_press(&mut rt, "format-block-type", Key::Text(" ".into()));
+        assert!(rt.find("format-block-menu").is_some());
+        assert!(element_info(&rt, "format-block-h2").focusable);
+        focus_and_press(&mut rt, "format-block-h2", Key::Enter);
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("## Alpha **beta** alpha.")
+        );
+
+        focus_and_press(&mut rt, "format-link", Key::Enter);
+        assert!(rt.find("link-popover").is_some());
+        assert!(element_info(&rt, "link-apply").focusable);
+        rt.key(KeyEvent {
+            key: Key::Text("https://example.com".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        focus_and_press(&mut rt, "link-apply", Key::Enter);
+        assert!(rt.find("link-popover").is_none());
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("[**beta**](https://example.com)")
+        );
+
+        // Re-select the linked text and re-open link popover to verify link-remove.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(1) else {
+                panic!("expected rich block");
+            };
+            let pos = edit.text.find("beta").unwrap();
+            edit.set_selection(pos, pos + "beta".len());
+            edit.focused = true;
+            doc.focused_block = Some(para_id);
+        });
+        rt.frame(1.0 / 60.0);
+        focus_and_press(&mut rt, "format-link", Key::Text(" ".into()));
+        assert!(rt.find("link-popover").is_some());
+        assert!(element_info(&rt, "link-remove").focusable);
+        focus_and_press(&mut rt, "link-remove", Key::Text(" ".into()));
+        assert!(rt.find("link-popover").is_none());
+        assert!(
+            !open_document(&rt.state)
+                .markdown_text()
+                .contains("https://example.com")
+        );
+
+        // 3. Find & replace bar buttons: disabled state vs enabled keyboard activation.
+        rt.update(|s, tx| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.open_find_replace(true, tx);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        for key in [
+            "find-toggle-replace",
+            "find-case-toggle",
+            "find-word-toggle",
+            "find-close",
+        ] {
+            assert!(
+                element_info(&rt, key).focusable,
+                "{key} should be focusable"
+            );
+        }
+        // With empty query (no matches), prev/next/replace buttons must be disabled and non-focusable.
+        for key in [
+            "find-prev",
+            "find-next",
+            "find-replace-one",
+            "find-replace-all",
+        ] {
+            assert!(
+                !element_info(&rt, key).focusable,
+                "disabled {key} must stay out of Tab order"
+            );
+        }
+        let before_disabled_replace = open_document(&rt.state).markdown_text();
+        focus_and_press(&mut rt, "find-replace-all", Key::Enter);
+        assert_eq!(
+            open_document(&rt.state).markdown_text(),
+            before_disabled_replace
+        );
+
+        // Toggle case option via keyboard.
+        assert!(!open_document(&rt.state).find_replace.case_sensitive);
+        focus_and_press(&mut rt, "find-case-toggle", Key::Text(" ".into()));
+        assert!(open_document(&rt.state).find_replace.case_sensitive);
+        focus_and_press(&mut rt, "find-case-toggle", Key::Enter);
+        assert!(!open_document(&rt.state).find_replace.case_sensitive);
+
+        // Enter a matching query and replacement so prev/next/replace become focusable and activatable.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.find_replace.query.text = "alpha".into();
+            doc.find_replace.replacement.text = "gamma".into();
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+        for key in [
+            "find-prev",
+            "find-next",
+            "find-replace-one",
+            "find-replace-all",
+        ] {
+            assert!(
+                element_info(&rt, key).focusable,
+                "enabled {key} should be focusable"
+            );
+        }
+        focus_and_press(&mut rt, "find-next", Key::Enter);
+        focus_and_press(&mut rt, "find-replace-one", Key::Text(" ".into()));
+        assert!(open_document(&rt.state).markdown_text().contains("gamma"));
+        focus_and_press(&mut rt, "find-close", Key::Enter);
+        assert!(!open_document(&rt.state).find_replace_open());
+
+        // 4. Slash menu items: focusable and keyboard-activatable.
+        let mut rt_slash = runtime();
+        click(&mut rt_slash, "block-add-0");
+        rt_slash.key(KeyEvent {
+            key: Key::Text("/".into()),
+            mods: Mods::default(),
+        });
+        rt_slash.frame(1.0 / 60.0);
+        assert!(rt_slash.find("slash-item-h1").is_some());
+        assert!(element_info(&rt_slash, "slash-item-h1").focusable);
+        focus_and_press(&mut rt_slash, "slash-item-h1", Key::Enter);
+        assert!(rt_slash.find("slash-item-h1").is_none());
+
+        // 5. Code language picker options: focusable and keyboard-activatable.
+        let mut rt_code = runtime();
+        let (code_idx, code_id) = {
+            let doc = open_document(&rt_code.state);
+            (0..doc.blocks.len())
+                .find(|&i| doc.blocks.is_code_at(i))
+                .map(|i| (i, doc.blocks.id_at(i).unwrap()))
+                .expect("sample has code block")
+        };
+        rt_code.update(|_, tx| tx.scroll_key_to(format!("preview-block-{code_idx}"), 140.0));
+        rt_code.frame(1.0 / 60.0);
+        click(&mut rt_code, &format!("code-lang-{code_id}"));
+        assert!(rt_code.find("code-lang-opt-go").is_some());
+        assert!(element_info(&rt_code, "code-lang-opt-go").focusable);
+        focus_and_press(&mut rt_code, "code-lang-opt-go", Key::Text(" ".into()));
+        assert!(rt_code.find("code-lang-picker").is_none());
+        assert!(
+            open_document(&rt_code.state)
+                .markdown_text()
+                .contains("```go\n")
+        );
+
+        // 6. Table toolbar buttons: enabled focusable/activatable, disabled non-focusable.
+        let mut rt_tbl = runtime();
+        rt_tbl.update(|s, _| {
+            s.open_document_in_tab(OpenDocument::file(
+                "| H1 |\n|:--|\n| R1 |\n".into(),
+                PathBuf::from("mini-table.md"),
+            ));
+        });
+        rt_tbl.frame(1.0 / 60.0);
+        let table_id = open_document(&rt_tbl.state).blocks.id_at(0).unwrap();
+        click(&mut rt_tbl, &table::cell_key(table_id, 0, 0));
+        assert!(rt_tbl.find("table-toolbar").is_some());
+        // Minimal 2-row, 1-col table disables delete row and delete col.
+        assert!(!element_info(&rt_tbl, "table-del-row").focusable);
+        assert!(!element_info(&rt_tbl, "table-del-col").focusable);
+        for key in [
+            "table-add-row",
+            "table-add-col",
+            "table-align-col",
+            "table-copy",
+        ] {
+            assert!(
+                element_info(&rt_tbl, key).focusable,
+                "{key} should be focusable"
+            );
+        }
+        // Disabled delete row ignores keyboard activation.
+        focus_and_press(&mut rt_tbl, "table-del-row", Key::Enter);
+        assert!(rt_tbl.find(&table::cell_key(table_id, 1, 0)).is_some());
+
+        // Add row and column via keyboard, enabling delete buttons.
+        focus_and_press(&mut rt_tbl, "table-add-row", Key::Enter);
+        assert!(rt_tbl.find(&table::cell_key(table_id, 2, 0)).is_some());
+        focus_and_press(&mut rt_tbl, "table-add-col", Key::Text(" ".into()));
+        assert!(rt_tbl.find(&table::cell_key(table_id, 0, 1)).is_some());
+        assert!(element_info(&rt_tbl, "table-del-row").focusable);
+        assert!(element_info(&rt_tbl, "table-del-col").focusable);
+    }
+
+    #[test]
+    fn unfocused_editor_surfaces_support_keyboard_focus_and_activation() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.open_document_in_tab(OpenDocument::file(
+                "# Title\n\nParagraph text.\n\n```rust\nlet x = 1;\n```\n\n| A | B |\n|:--|:--|\n| 1 | 2 |\n"
+                    .into(),
+                PathBuf::from("surfaces.md"),
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let (para_id, code_id, table_id) = {
+            let doc = open_document(&rt.state);
+            (
+                doc.blocks.id_at(1).unwrap(),
+                doc.blocks.id_at(2).unwrap(),
+                doc.blocks.id_at(3).unwrap(),
+            )
+        };
+
+        // 1. Unfocused rich block: focusable, enters edit mode on Enter & Space, exits on Escape.
+        let rich_key = format!("rich-block-{para_id}");
+        assert!(element_info(&rt, &rich_key).focusable);
+        focus_and_press(&mut rt, &rich_key, Key::Enter);
+        assert_eq!(open_document(&rt.state).focused_block, Some(para_id));
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        assert_eq!(open_document(&rt.state).focused_block, None);
+
+        focus_and_press(&mut rt, &rich_key, Key::Text(" ".into()));
+        assert_eq!(open_document(&rt.state).focused_block, Some(para_id));
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        assert_eq!(open_document(&rt.state).focused_block, None);
+
+        // 2. Unfocused code block: focusable, enters code editor on Enter & Space.
+        let code_key = format!("code-block-{code_id}");
+        assert!(element_info(&rt, &code_key).focusable);
+        focus_and_press(&mut rt, &code_key, Key::Enter);
+        assert_eq!(open_document(&rt.state).active_code_block, Some(code_id));
+        assert!(rt.find(&format!("code-editor-{code_id}")).is_some());
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        assert_eq!(open_document(&rt.state).active_code_block, None);
+
+        focus_and_press(&mut rt, &code_key, Key::Text(" ".into()));
+        assert_eq!(open_document(&rt.state).active_code_block, Some(code_id));
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        assert_eq!(open_document(&rt.state).active_code_block, None);
+
+        // 3. Unfocused table cell: focusable, enters cell edit mode on Enter & Space.
+        let cell_key = table::cell_key(table_id, 1, 1);
+        assert!(element_info(&rt, &cell_key).focusable);
+        focus_and_press(&mut rt, &cell_key, Key::Enter);
+        assert_eq!(open_document(&rt.state).focused_block, Some(table_id));
+        assert!(rt.find("table-toolbar").is_some());
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        assert_eq!(open_document(&rt.state).focused_block, None);
+
+        focus_and_press(&mut rt, &cell_key, Key::Text(" ".into()));
+        assert_eq!(open_document(&rt.state).focused_block, Some(table_id));
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        assert_eq!(open_document(&rt.state).focused_block, None);
+
+        // 4. append-block-area: focusable, appends a new block on Enter.
+        let before_len = open_document(&rt.state).blocks.len();
+        assert!(element_info(&rt, "append-block-area").focusable);
+        focus_and_press(&mut rt, "append-block-area", Key::Enter);
+        assert_eq!(open_document(&rt.state).blocks.len(), before_len + 1);
+        assert!(open_document(&rt.state).focused_block.is_some());
+    }
+
+    #[test]
+    fn updater_release_notes_scroller_accepts_keyboard_focus_and_scrolls() {
+        let mut rt = runtime();
+        let long_notes = (1..=60)
+            .map(|i| format!("- Release change item #{i}: detailed description of keyboard accessibility improvements."))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let changelog = updater::PendingChangelog {
+            from_version: Some("0.1.9".into()),
+            version: "0.2.0".into(),
+            tag: "v0.2.0".into(),
+            notes: long_notes,
+            html_url: "https://github.com/kurerere/mdx/releases/tag/v0.2.0".into(),
+        };
+        rt.update(|s, tx| {
+            s.updater.show_changelog(changelog, tx);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let scroller_key = "changelog-notes-scroll";
+        let scroller = element_info(&rt, scroller_key);
+        assert!(
+            scroller.focusable,
+            "release notes scroller must be focusable"
+        );
+
+        let (_, max_y) = rt
+            .scroll_max_f64(scroller_key)
+            .expect("changelog-notes-scroll should have scroll metrics");
+        assert!(max_y > 0.0, "long release notes should overflow vertically");
+        let (_, start_y) = rt.scroll_offset_f64(scroller_key).unwrap_or((0.0, 0.0));
+        assert_eq!(start_y, 0.0);
+
+        rt.update(|_, tx| tx.focus(scroller_key, true));
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::PageDown,
+            mods: Mods::default(),
+        });
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (_, after_page_down) = rt.scroll_offset_f64(scroller_key).unwrap_or((0.0, 0.0));
+        assert!(
+            after_page_down > start_y,
+            "PageDown should scroll focused release notes container (start={start_y}, after={after_page_down})"
+        );
+    }
 }
