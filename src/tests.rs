@@ -967,6 +967,14 @@ mod suite {
         }
     }
 
+    fn settle_default_editor(rt: &mut Runtime<State>) {
+        rt.state.flush_default_editor_for_test();
+        rt.update(|s, tx| {
+            poll_app(s, tx.clock(), tx);
+        });
+        rt.frame(0.0);
+    }
+
     #[test]
     fn settings_general_section_switches_and_sets_default_md_editor_immediately() {
         let stub = StubDefaultEditor::new(
@@ -990,6 +998,7 @@ mod suite {
             click(&mut rt, "settings-button");
             assert!(rt.find("settings-nav-general").is_some());
             click(&mut rt, "settings-nav-general");
+            settle_default_editor(&mut rt);
             assert!(rt.find("setting-default-editor").is_some());
             let btn = element_info(&rt, "set-default-md-editor");
             assert_in_viewport(&btn, vp);
@@ -1004,6 +1013,7 @@ mod suite {
             }
 
             click(&mut rt, "set-default-md-editor");
+            settle_default_editor(&mut rt);
             assert!(rt.find("set-default-md-editor").is_none());
             assert!(rt.find("default-md-editor-status").is_some());
             assert!(rt.find("default-md-editor-feedback").is_none());
@@ -1038,7 +1048,9 @@ mod suite {
 
         click(&mut rt, "settings-button");
         click(&mut rt, "settings-nav-general");
+        settle_default_editor(&mut rt);
         click(&mut rt, "set-default-md-editor");
+        settle_default_editor(&mut rt);
 
         assert!(rt.find("set-default-md-editor").is_some());
         let feedback = element_info(&rt, "default-md-editor-feedback");
@@ -1049,7 +1061,7 @@ mod suite {
 
         *stub.status.lock().unwrap() = default_editor::DefaultEditorStatus::Default;
         rt.update(|s, _| s.refresh_default_editor_status());
-        rt.frame(0.0);
+        settle_default_editor(&mut rt);
 
         assert!(rt.find("set-default-md-editor").is_none());
         assert!(rt.find("default-md-editor-status").is_some());
@@ -1071,7 +1083,9 @@ mod suite {
 
         click(&mut rt, "settings-button");
         click(&mut rt, "settings-nav-general");
+        settle_default_editor(&mut rt);
         click(&mut rt, "set-default-md-editor");
+        settle_default_editor(&mut rt);
 
         assert!(rt.find("set-default-md-editor").is_some());
         let feedback = element_info(&rt, "default-md-editor-feedback");
@@ -1082,13 +1096,245 @@ mod suite {
 
         *stub.status.lock().unwrap() = default_editor::DefaultEditorStatus::Unsupported;
         rt.update(|s, _| s.refresh_default_editor_status());
-        rt.frame(0.0);
+        settle_default_editor(&mut rt);
 
         assert!(rt.find("set-default-md-editor").is_none());
         let status = element_info(&rt, "default-md-editor-status");
         assert_eq!(
             status.text.as_deref(),
             Some(strings(Language::Zh).default_md_editor_unsupported)
+        );
+    }
+
+    struct Gate {
+        state: std::sync::Mutex<GateState>,
+        cvar: std::sync::Condvar,
+    }
+
+    struct GateState {
+        blocked: bool,
+        permits: usize,
+        entered: usize,
+    }
+
+    impl Gate {
+        fn new(blocked: bool) -> Self {
+            Self {
+                state: std::sync::Mutex::new(GateState {
+                    blocked,
+                    permits: 0,
+                    entered: 0,
+                }),
+                cvar: std::sync::Condvar::new(),
+            }
+        }
+
+        fn set_blocked(&self, blocked: bool) {
+            let mut st = self.state.lock().unwrap();
+            st.blocked = blocked;
+            self.cvar.notify_all();
+        }
+
+        fn release_one(&self) {
+            let mut st = self.state.lock().unwrap();
+            st.permits += 1;
+            self.cvar.notify_all();
+        }
+
+        fn pass(&self) {
+            let mut st = self.state.lock().unwrap();
+            st.entered += 1;
+            self.cvar.notify_all();
+            while st.blocked && st.permits == 0 {
+                st = self.cvar.wait(st).unwrap();
+            }
+            if st.blocked && st.permits > 0 {
+                st.permits -= 1;
+            }
+        }
+
+        fn wait_entered(&self, target: usize) {
+            let mut st = self.state.lock().unwrap();
+            while st.entered < target {
+                st = self.cvar.wait(st).unwrap();
+            }
+        }
+    }
+
+    struct GatedDefaultEditor {
+        status_queue:
+            std::sync::Mutex<std::collections::VecDeque<default_editor::DefaultEditorStatus>>,
+        default_status: std::sync::Mutex<default_editor::DefaultEditorStatus>,
+        set_result: std::sync::Mutex<Result<default_editor::SetDefaultOutcome, String>>,
+        status_gate: Gate,
+        set_gate: Gate,
+        status_calls: std::sync::atomic::AtomicUsize,
+        set_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    struct GatedDefaultEditorBackend(Arc<GatedDefaultEditor>);
+
+    impl default_editor::DefaultEditorBackend for GatedDefaultEditorBackend {
+        fn status(&self) -> default_editor::DefaultEditorStatus {
+            self.0
+                .status_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let value = self
+                .0
+                .status_queue
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| *self.0.default_status.lock().unwrap());
+            self.0.status_gate.pass();
+            value
+        }
+
+        fn set_as_default(&self) -> Result<default_editor::SetDefaultOutcome, String> {
+            self.0
+                .set_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.0.set_gate.pass();
+            let res = self.0.set_result.lock().unwrap().clone();
+            if matches!(res, Ok(default_editor::SetDefaultOutcome::SetImmediately)) {
+                *self.0.default_status.lock().unwrap() =
+                    default_editor::DefaultEditorStatus::Default;
+            }
+            res
+        }
+    }
+
+    #[test]
+    fn settings_default_md_editor_offloads_status_and_set_as_default_without_blocking() {
+        let gated = Arc::new(GatedDefaultEditor {
+            status_queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            default_status: std::sync::Mutex::new(default_editor::DefaultEditorStatus::NotDefault),
+            set_result: std::sync::Mutex::new(Ok(
+                default_editor::SetDefaultOutcome::SetImmediately,
+            )),
+            status_gate: Gate::new(true),
+            set_gate: Gate::new(true),
+            status_calls: std::sync::atomic::AtomicUsize::new(0),
+            set_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut rt = runtime();
+        let backend_gated = Arc::clone(&gated);
+        rt.update(move |s, _| {
+            s.default_editor_backend = Arc::new(GatedDefaultEditorBackend(backend_gated));
+        });
+        rt.frame(0.0);
+
+        // Opening settings must return immediately even while status() is blocked.
+        click(&mut rt, "settings-button");
+        click(&mut rt, "settings-nav-general");
+        gated.status_gate.wait_entered(1);
+        assert!(rt.find("set-default-md-editor").is_none());
+        let loading = element_info(&rt, "default-md-editor-status");
+        assert_eq!(
+            loading.text.as_deref(),
+            Some(strings(Language::Zh).default_md_editor_checking)
+        );
+
+        // Releasing status() and polling transitions to the actionable button.
+        gated.status_gate.set_blocked(false);
+        settle_default_editor(&mut rt);
+        assert!(rt.find("set-default-md-editor").is_some());
+
+        // Clicking Set as Default must not block and must prevent duplicate concurrent calls.
+        click(&mut rt, "set-default-md-editor");
+        gated.set_gate.wait_entered(1);
+        assert!(rt.state.default_editor_worker.is_setting());
+        let setting_has_label = rt.elements().into_iter().any(|el| {
+            el.path.contains("set-default-md-editor")
+                && el.text.as_deref() == Some(strings(Language::Zh).setting_default_md_editor)
+        });
+        assert!(setting_has_label, "expected in-flight setting label");
+
+        // Duplicate clicks and focus refreshes while setting must be ignored.
+        rt.update(|s, _| {
+            s.set_as_default_md_editor();
+            s.refresh_default_editor_status();
+        });
+        assert_eq!(gated.set_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        gated.set_gate.set_blocked(false);
+        settle_default_editor(&mut rt);
+        assert_eq!(gated.set_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(rt.find("set-default-md-editor").is_none());
+        let status_has_zh = rt.elements().into_iter().any(|el| {
+            el.path.contains("default-md-editor-status") && el.text.as_deref() == Some("已是默认")
+        });
+        assert!(status_has_zh, "expected ZH active default status text");
+    }
+
+    #[test]
+    fn settings_default_md_editor_ignores_stale_responses_and_preserves_status_while_refreshing() {
+        let gated = Arc::new(GatedDefaultEditor {
+            status_queue: std::sync::Mutex::new(std::collections::VecDeque::from([
+                default_editor::DefaultEditorStatus::NotDefault,
+                default_editor::DefaultEditorStatus::Unsupported,
+                default_editor::DefaultEditorStatus::Default,
+            ])),
+            default_status: std::sync::Mutex::new(default_editor::DefaultEditorStatus::Default),
+            set_result: std::sync::Mutex::new(Ok(default_editor::SetDefaultOutcome::Unsupported)),
+            status_gate: Gate::new(false),
+            set_gate: Gate::new(false),
+            status_calls: std::sync::atomic::AtomicUsize::new(0),
+            set_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut rt = runtime();
+        let backend_gated = Arc::clone(&gated);
+        rt.update(move |s, _| {
+            s.default_editor_backend = Arc::new(GatedDefaultEditorBackend(backend_gated));
+        });
+        rt.frame(0.0);
+
+        click(&mut rt, "settings-button");
+        click(&mut rt, "settings-nav-general");
+        settle_default_editor(&mut rt);
+        assert!(rt.find("set-default-md-editor").is_some());
+
+        // Block the next status refresh; last known status (NotDefault) stays visible.
+        gated.status_gate.set_blocked(true);
+        rt.update(|s, _| s.refresh_default_editor_status());
+        gated.status_gate.wait_entered(2);
+        rt.frame(0.0);
+        assert!(
+            rt.find("set-default-md-editor").is_some(),
+            "last known status should remain visible while refreshing"
+        );
+
+        // Issue a newer refresh while the earlier one is still in flight.
+        rt.update(|s, _| s.refresh_default_editor_status());
+
+        // Release only the stale request (call 2 -> Unsupported); call 3 remains blocked.
+        // Once call 3 enters status(), call 2's response is already queued in resp_rx.
+        gated.status_gate.release_one();
+        gated.status_gate.wait_entered(3);
+        let mut stale_applied = false;
+        rt.update(|s, tx| {
+            stale_applied = poll_app(s, tx.clock(), tx);
+        });
+        rt.frame(0.0);
+        assert!(
+            !stale_applied,
+            "stale response from superseded generation must be ignored"
+        );
+        assert!(
+            rt.find("set-default-md-editor").is_some(),
+            "stale Unsupported response must not overwrite last known NotDefault status"
+        );
+
+        // Now release call 3 (Default) and settle; latest generation wins.
+        gated.status_gate.set_blocked(false);
+        settle_default_editor(&mut rt);
+        assert!(rt.find("set-default-md-editor").is_none());
+        let status_has_zh = rt.elements().into_iter().any(|el| {
+            el.path.contains("default-md-editor-status") && el.text.as_deref() == Some("已是默认")
+        });
+        assert!(
+            status_has_zh,
+            "expected latest generation (Default) to win over stale Unsupported response"
         );
     }
 
@@ -1358,6 +1604,8 @@ mod suite {
         click(&mut rt, "settings-button");
 
         click(&mut rt, "code-font-picker-trigger");
+        settings::wait_for_system_fonts();
+        rt.frame(1.0 / 60.0);
         assert!(
             rt.state
                 .settings
@@ -1629,6 +1877,8 @@ mod suite {
         let mut rt = runtime();
         click(&mut rt, "settings-button");
         click(&mut rt, "code-font-picker-trigger");
+        settings::wait_for_system_fonts();
+        rt.frame(1.0 / 60.0);
 
         let target_font = rune::text::installed_families()
             .iter()
@@ -1667,6 +1917,38 @@ mod suite {
             tx.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
         });
         rt.frame(0.0);
+    }
+
+    #[test]
+    fn settings_dialog_only_builds_active_section_widgets() {
+        let mut rt = runtime();
+        click(&mut rt, "settings-button");
+
+        // Appearance is active initially.
+        assert!(rt.find("theme-card-light").is_some());
+        assert!(rt.find("theme-card-dark").is_some());
+        assert!(rt.find("code-font-picker-trigger").is_some());
+        assert!(rt.find("base-font-picker-trigger").is_some());
+
+        // Switching to General unmounts Appearance widgets and mounts General widgets.
+        click(&mut rt, "settings-nav-general");
+        assert!(rt.find("setting-default-editor").is_some());
+        assert!(rt.find("theme-card-light").is_none());
+        assert!(rt.find("theme-card-dark").is_none());
+        assert!(rt.find("code-font-picker-trigger").is_none());
+        assert!(rt.find("base-font-picker-trigger").is_none());
+
+        // Switching to Shortcuts keeps Appearance widgets unmounted.
+        click(&mut rt, "settings-nav-shortcuts");
+        assert!(rt.find("shortcuts-reset-all").is_some());
+        assert!(rt.find("theme-card-light").is_none());
+        assert!(rt.find("code-font-picker-trigger").is_none());
+
+        // Switching back to Appearance remounts them cleanly.
+        click(&mut rt, "settings-nav-appearance");
+        assert!(rt.find("theme-card-light").is_some());
+        assert!(rt.find("code-font-picker-trigger").is_some());
+        assert!(rt.find("base-font-picker-trigger").is_some());
     }
 
     #[test]
@@ -6897,6 +7179,280 @@ mod suite {
     }
 
     #[test]
+    fn async_dirty_reconcile_preview_and_source_lf_and_crlf() {
+        for (line_sep, expected_ending) in [("\n", LineEnding::Lf), ("\r\n", LineEnding::CrLf)] {
+            // 1. Large Preview document (> 64 blocks): edit then manually revert back to saved.
+            let mut md = String::new();
+            for i in 0..80 {
+                if i > 0 {
+                    md.push_str(line_sep);
+                    md.push_str(line_sep);
+                }
+                md.push_str(&format!("# Heading {i}"));
+            }
+            md.push_str(line_sep);
+            let mut doc = OpenDocument::file(md, PathBuf::from("large-preview.md"));
+            assert_eq!(doc.line_ending, expected_ending);
+            assert!(!doc.is_dirty());
+
+            let target_id = doc.blocks.id_at(10).unwrap();
+            if let Some(EditorBlock::Rich { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(target_id)
+            {
+                edit.text.push_str(" extra");
+            }
+            doc.mark_blocks_modified();
+            assert!(doc.is_dirty());
+            assert!(doc.dirty_reconcile_pending);
+
+            // Manually revert the text without undo so saved_rev != Some(edit_rev).
+            if let Some(EditorBlock::Rich { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(target_id)
+            {
+                edit.text.truncate(edit.text.len() - " extra".len());
+            }
+            doc.mark_blocks_modified();
+            assert!(doc.is_dirty());
+            assert!(doc.dirty_reconcile_pending);
+
+            let mut st = State {
+                tabs: vec![Tab::document(1, doc)],
+                active: 0,
+                ..Default::default()
+            };
+            let mut tx = Tx::default();
+            poll_app(&mut st, 1.0, &mut tx);
+            assert!(open_document(&st).dirty_reconcile_pending);
+
+            // Debounce expires -> dispatched to background worker.
+            poll_app(&mut st, 1.0 + DIRTY_RECONCILE_DEBOUNCE_SECS + 0.05, &mut tx);
+            assert!(!open_document(&st).dirty_reconcile_pending);
+            assert!(st.dirty_worker.has_worker());
+
+            // Wait for worker completion and poll to apply result.
+            st.dirty_worker.flush();
+            let flipped = poll_app(&mut st, 1.0 + DIRTY_RECONCILE_DEBOUNCE_SECS + 0.1, &mut tx);
+            assert!(
+                flipped,
+                "dirty flag should flip back to false for {expected_ending:?}"
+            );
+            assert!(!open_document(&st).is_dirty());
+            assert_eq!(
+                open_document(&st).saved_rev,
+                Some(open_document(&st).edit_rev)
+            );
+            assert!(open_document(&st).dirty_reconcile_in_flight.is_none());
+
+            // 2. Large Source document (> 8 KiB): edit, stay dirty, then revert and become clean.
+            let mut src = String::new();
+            for i in 0..400 {
+                src.push_str(&format!(
+                    "Line {i:03} with enough content to exceed 8 KiB.{line_sep}"
+                ));
+            }
+            assert!(src.len() > INLINE_FINGERPRINT_MAX_BYTES);
+            let mut sdoc = OpenDocument::file(src, PathBuf::from("large-source.md"));
+            sdoc.switch_to_source();
+            assert_eq!(sdoc.line_ending, expected_ending);
+            assert!(!sdoc.is_dirty());
+
+            sdoc.edit.text.push_str("modified");
+            sdoc.mark_source_modified();
+            assert!(sdoc.is_dirty());
+            assert!(sdoc.dirty_reconcile_pending);
+
+            let mut st2 = State {
+                tabs: vec![Tab::document(2, sdoc)],
+                active: 0,
+                ..Default::default()
+            };
+            let mut tx2 = Tx::default();
+            poll_app(&mut st2, 2.0, &mut tx2);
+            poll_app(
+                &mut st2,
+                2.0 + DIRTY_RECONCILE_DEBOUNCE_SECS + 0.05,
+                &mut tx2,
+            );
+            st2.dirty_worker.flush();
+            let flipped_dirty = poll_app(
+                &mut st2,
+                2.0 + DIRTY_RECONCILE_DEBOUNCE_SECS + 0.1,
+                &mut tx2,
+            );
+            assert!(!flipped_dirty, "still dirty, so no flip");
+            assert!(open_document(&st2).is_dirty());
+
+            // Now revert source edit manually.
+            {
+                let d = open_document_mut(&mut st2);
+                let len = d.edit.text.len();
+                d.edit.text.truncate(len - "modified".len());
+                d.mark_source_modified();
+            }
+            poll_app(&mut st2, 3.0, &mut tx2);
+            poll_app(
+                &mut st2,
+                3.0 + DIRTY_RECONCILE_DEBOUNCE_SECS + 0.05,
+                &mut tx2,
+            );
+            st2.dirty_worker.flush();
+            let flipped_clean = poll_app(
+                &mut st2,
+                3.0 + DIRTY_RECONCILE_DEBOUNCE_SECS + 0.1,
+                &mut tx2,
+            );
+            assert!(flipped_clean);
+            assert!(!open_document(&st2).is_dirty());
+            assert_eq!(
+                open_document(&st2).saved_rev,
+                Some(open_document(&st2).edit_rev)
+            );
+        }
+    }
+
+    #[test]
+    fn async_dirty_reconcile_undo_back_to_saved_and_sync_close_check() {
+        let mut md = String::new();
+        for i in 0..80 {
+            if i > 0 {
+                md.push_str("\n\n");
+            }
+            md.push_str(&format!("# Heading {i}"));
+        }
+        md.push('\n');
+        let mut doc = OpenDocument::file(md, PathBuf::from("large-undo.md"));
+        let target_id = doc.blocks.id_at(5).unwrap();
+        doc.ensure_edit_snapshot(target_id, None);
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(target_id) {
+            edit.text.push_str(" Changed");
+        }
+        doc.mark_blocks_modified();
+        doc.commit_edit_snapshot(target_id, None, false);
+        assert!(doc.is_dirty());
+        assert!(doc.dirty_reconcile_pending);
+
+        // Undo back to saved clears dirty immediately without needing async worker.
+        let mut tx = Tx::default();
+        assert!(doc.apply_undo(&mut tx));
+        assert!(!doc.is_dirty());
+        assert!(!doc.dirty_reconcile_pending);
+        assert!(doc.dirty_reconcile_in_flight.is_none());
+
+        // Redo marks dirty again.
+        assert!(doc.apply_redo(&mut tx));
+        assert!(doc.is_dirty());
+        assert!(doc.dirty_reconcile_pending);
+
+        // Revert manually, dispatch async reconcile, then immediately invoke
+        // reconcile_all_dirty_flags() before draining worker results to verify
+        // close/quit confirmation (`dirty_tabs_for`) is synchronously accurate.
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(target_id) {
+            edit.text.truncate(edit.text.len() - " Changed".len());
+        }
+        doc.mark_blocks_modified();
+        let mut st = State {
+            tabs: vec![Tab::document(1, doc)],
+            active: 0,
+            ..Default::default()
+        };
+        poll_app(&mut st, 1.0, &mut tx);
+        poll_app(&mut st, 1.0 + DIRTY_RECONCILE_DEBOUNCE_SECS + 0.05, &mut tx);
+        // Even if the async job is in-flight, reconcile_all_dirty_flags resolves accurately.
+        st.reconcile_all_dirty_flags();
+        assert!(
+            st.dirty_tabs_for(UnsavedConfirmAction::CloseTab(1))
+                .is_empty()
+        );
+        assert!(!open_document(&st).is_dirty());
+        assert!(!open_document(&st).needs_dirty_reconcile());
+    }
+
+    #[test]
+    fn async_dirty_reconcile_discards_stale_results_and_coalesces_worker() {
+        let mut md = String::new();
+        for i in 0..80 {
+            if i > 0 {
+                md.push_str("\n\n");
+            }
+            md.push_str(&format!("Paragraph {i}"));
+        }
+        md.push('\n');
+        let mut doc = OpenDocument::file(md, PathBuf::from("stale.md"));
+        let target_id = doc.blocks.id_at(0).unwrap();
+
+        // Edit then revert so the dispatched snapshot matches saved_fingerprint.
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(target_id) {
+            edit.text.push_str(" tmp");
+        }
+        doc.mark_blocks_modified();
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(target_id) {
+            edit.text.truncate(edit.text.len() - " tmp".len());
+        }
+        doc.mark_blocks_modified();
+
+        let mut st = State {
+            tabs: vec![Tab::document(1, doc)],
+            active: 0,
+            ..Default::default()
+        };
+        let mut tx = Tx::default();
+        poll_app(&mut st, 1.0, &mut tx);
+        // Dispatch snapshot for edit_rev = 2 (which is actually clean).
+        poll_app(&mut st, 1.0 + DIRTY_RECONCILE_DEBOUNCE_SECS + 0.05, &mut tx);
+        let (dispatched_rev, dispatched_gen) = open_document(&st)
+            .dirty_reconcile_in_flight
+            .expect("job should be in flight");
+        st.dirty_worker.flush();
+
+        // Before applying the completed result, a newer edit arrives!
+        {
+            let d = open_document_mut(&mut st);
+            if let Some(EditorBlock::Rich { edit, .. }) = d.blocks.materialize_by_id_mut(target_id)
+            {
+                edit.text.push_str(" newer");
+            }
+            d.mark_blocks_modified();
+        }
+        assert!(open_document(&st).edit_rev > dispatched_rev);
+
+        // Applying the stale completed result must be discarded and keep doc dirty.
+        assert!(!st.apply_completed_dirty_reconciles());
+        assert!(open_document(&st).is_dirty());
+        assert!(open_document(&st).dirty_reconcile_pending);
+
+        // Generation guard: even if a stale result somehow arrives with the same edit_rev
+        // but an older generation (e.g. after undo + different edit), it must be discarded.
+        {
+            let d = open_document_mut(&mut st);
+            let cur_rev = d.edit_rev;
+            let saved_fp = d.saved_fingerprint;
+            assert!(!d.apply_dirty_fingerprint(cur_rev, dispatched_gen, saved_fp));
+            assert!(d.is_dirty());
+        }
+
+        // Bounded/coalesced worker: enqueueing many rapid jobs for the same tab uses a single worker.
+        let before_completed = st.dirty_worker.jobs_completed();
+        for i in 0..20u64 {
+            st.dirty_worker.enqueue(DirtyReconcileJob {
+                tab_id: 999,
+                edit_rev: i + 1,
+                generation: i + 1,
+                snapshot: FingerprintSnapshot::Source {
+                    text: format!("snapshot {i}"),
+                    line_ending: LineEnding::Lf,
+                },
+                wake_handle: None,
+            });
+        }
+        st.dirty_worker.flush();
+        assert!(st.dirty_worker.has_worker());
+        assert!(st.dirty_worker.jobs_completed() > before_completed);
+        let results = st.dirty_worker.drain_completed();
+        assert!(!results.is_empty());
+        assert_eq!(results.last().unwrap().edit_rev, 20);
+    }
+
+    #[test]
     fn document_undo_and_redo_work_across_typing_splits_selections_slash_tables_and_source() {
         let initial = "# Title\n\nFirst para\n\nSecond para\n\n| A | B |\n|:--|:--|\n| 1 | 2 |\n";
         let path = temp_markdown("undo-redo", initial);
@@ -10142,5 +10698,166 @@ let c = 3;
         assert_eq!(loaded.pending_changelog, Some(pending));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scroll_spy_handles_empty_headings() {
+        let mut doc = OpenDocument::file(
+            "Just a paragraph without any headings.\n".to_owned(),
+            PathBuf::from("no-headings.md"),
+        );
+        assert!(doc.cached_headings.is_empty());
+        assert!(!doc.update_active_heading_from_scroll());
+        assert_eq!(doc.active_heading, None);
+
+        doc.active_heading = Some("stale-heading".to_owned());
+        assert!(doc.update_active_heading_from_scroll());
+        assert_eq!(doc.active_heading, None);
+        assert!(!doc.update_active_heading_from_scroll());
+    }
+
+    #[test]
+    fn scroll_spy_binary_search_boundaries_and_idempotency() {
+        let md = "# Zero\n\nPara 0.\n\n## One\n\nPara 1.\n\n## Two\n\nPara 2.\n\n### Three\n\nPara 3.\n\n# Four\n\nPara 4.\n";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("scroll-spy-bounds.md"));
+        assert_eq!(doc.cached_headings.len(), 5);
+
+        let set_reading_y = |doc: &mut OpenDocument, reading_doc_y: f32| {
+            doc.canvas_y =
+                (TITLEBAR_HEIGHT + crate::ui::outline::OUTLINE_SCROLL_SPY_OFFSET) - reading_doc_y;
+        };
+        let est_ys: Vec<f32> = doc
+            .cached_headings
+            .iter()
+            .map(|h| 48.0 + doc.cached_row_offsets[h.block_index])
+            .collect();
+
+        // Scroll above first heading -> selects heading 0.
+        set_reading_y(&mut doc, est_ys[0] - 200.0);
+        assert!(doc.update_active_heading_from_scroll());
+        assert_eq!(
+            doc.active_heading.as_deref(),
+            Some(doc.cached_headings[0].key.as_str())
+        );
+        // Repeated call at the same scroll position is a no-op.
+        assert!(!doc.update_active_heading_from_scroll());
+
+        // Just before heading 1 -> still heading 0.
+        set_reading_y(&mut doc, est_ys[1] - 0.5);
+        assert!(!doc.update_active_heading_from_scroll());
+        assert_eq!(
+            doc.active_heading.as_deref(),
+            Some(doc.cached_headings[0].key.as_str())
+        );
+
+        // Exact boundary of heading 1 -> switches to heading 1.
+        set_reading_y(&mut doc, est_ys[1]);
+        assert!(doc.update_active_heading_from_scroll());
+        assert_eq!(
+            doc.active_heading.as_deref(),
+            Some(doc.cached_headings[1].key.as_str())
+        );
+        assert!(!doc.update_active_heading_from_scroll());
+
+        // Midpoint between heading 2 and heading 3 -> heading 2.
+        let mid_2_3 = (est_ys[2] + est_ys[3]) * 0.5;
+        set_reading_y(&mut doc, mid_2_3);
+        assert!(doc.update_active_heading_from_scroll());
+        assert_eq!(
+            doc.active_heading.as_deref(),
+            Some(doc.cached_headings[2].key.as_str())
+        );
+
+        // Far below last heading -> selects last heading (4).
+        set_reading_y(&mut doc, est_ys[4] + 5000.0);
+        assert!(doc.update_active_heading_from_scroll());
+        assert_eq!(
+            doc.active_heading.as_deref(),
+            Some(doc.cached_headings[4].key.as_str())
+        );
+        assert!(!doc.update_active_heading_from_scroll());
+
+        // Scroll back above first heading -> returns to heading 0.
+        set_reading_y(&mut doc, -100.0);
+        assert!(doc.update_active_heading_from_scroll());
+        assert_eq!(
+            doc.active_heading.as_deref(),
+            Some(doc.cached_headings[0].key.as_str())
+        );
+    }
+
+    #[test]
+    fn scroll_spy_binary_search_mixed_measured_and_estimated_offsets() {
+        let mut md = String::new();
+        for i in 0..10 {
+            md.push_str(&format!(
+                "# Section {i}\n\nParagraph content for section {i}.\n\n"
+            ));
+        }
+        let mut doc = OpenDocument::file(md, PathBuf::from("scroll-spy-mixed.md"));
+        assert_eq!(doc.cached_headings.len(), 10);
+
+        // Populate measured `block_doc_y` for the middle window of headings (3..7),
+        // leaving headings 0..3 and 7..10 to fall back to `48.0 + cached_row_offsets[block_index]`.
+        for i in 3..7 {
+            let h = &doc.cached_headings[i];
+            let est = 48.0 + doc.cached_row_offsets[h.block_index];
+            doc.block_doc_y.insert(h.block_id, est + 12.0);
+        }
+
+        let resolved_ys: Vec<f32> = doc
+            .cached_headings
+            .iter()
+            .map(|h| {
+                doc.block_doc_y
+                    .get(&h.block_id)
+                    .copied()
+                    .unwrap_or_else(|| 48.0 + doc.cached_row_offsets[h.block_index])
+            })
+            .collect();
+        // Verify our mixed test fixture is monotonically ordered.
+        assert!(resolved_ys.windows(2).all(|w| w[0] < w[1]));
+
+        let set_reading_y = |doc: &mut OpenDocument, reading_doc_y: f32| {
+            doc.canvas_y =
+                (TITLEBAR_HEIGHT + crate::ui::outline::OUTLINE_SCROLL_SPY_OFFSET) - reading_doc_y;
+        };
+
+        for (i, &y) in resolved_ys.iter().enumerate() {
+            // Just before heading i: expects max(0, i - 1).
+            let expected_before = i.saturating_sub(1);
+            set_reading_y(&mut doc, y - 1.0);
+            doc.update_active_heading_from_scroll();
+            assert_eq!(
+                doc.active_heading.as_deref(),
+                Some(doc.cached_headings[expected_before].key.as_str()),
+                "before heading {i} (y={y})"
+            );
+
+            // At heading i: expects i.
+            set_reading_y(&mut doc, y);
+            doc.update_active_heading_from_scroll();
+            assert_eq!(
+                doc.active_heading.as_deref(),
+                Some(doc.cached_headings[i].key.as_str()),
+                "at heading {i} (y={y})"
+            );
+            assert!(
+                !doc.update_active_heading_from_scroll(),
+                "repeat call at heading {i} should report unchanged"
+            );
+
+            // Just after heading i: still expects i.
+            set_reading_y(&mut doc, y + 1.0);
+            assert!(
+                !doc.update_active_heading_from_scroll(),
+                "1px past heading {i} should keep heading {i}"
+            );
+            assert_eq!(
+                doc.active_heading.as_deref(),
+                Some(doc.cached_headings[i].key.as_str()),
+                "after heading {i} (y={y})"
+            );
+        }
     }
 }

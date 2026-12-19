@@ -1,6 +1,8 @@
+use std::collections::HashSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -119,7 +121,9 @@ pub enum DefaultEditorFeedback {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DefaultEditorUiState {
-    pub status: DefaultEditorStatus,
+    pub status: Option<DefaultEditorStatus>,
+    pub checking: bool,
+    pub setting: bool,
     pub feedback: Option<DefaultEditorFeedback>,
 }
 
@@ -435,27 +439,24 @@ const BUNDLED_FAMILY_ENTRIES: &[BundledFamilyEntry] = &[
     },
 ];
 
-fn build_font_options(
-    families: &[InstalledFamily],
+fn build_font_options_from<'a>(
+    families: impl IntoIterator<Item = (&'a str, bool)>,
     lang: Language,
     mono_first: bool,
 ) -> Vec<ComboboxOption> {
     let t = strings(lang);
+    let families = families.into_iter();
+    let (lower, _) = families.size_hint();
     let mut options = vec![ComboboxOption::new("", t.font_default)];
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::with_capacity(BUNDLED_FAMILY_ENTRIES.len() + lower);
     let mut mono = Vec::new();
     let mut proportional = Vec::new();
 
     let mut push_family = |name: &str, is_mono: bool| {
         let name = name.trim();
-        if name.is_empty()
-            || seen
-                .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(name))
-        {
+        if name.is_empty() || !seen.insert(name.to_ascii_lowercase()) {
             return;
         }
-        seen.push(name.to_owned());
         let opt = if mono_first && is_mono {
             ComboboxOption::new(name, name).detail(t.font_monospace)
         } else {
@@ -471,8 +472,8 @@ fn build_font_options(
     for entry in BUNDLED_FAMILY_ENTRIES {
         push_family(entry.name, entry.monospace);
     }
-    for family in families {
-        push_family(family.name(), family.monospace());
+    for (name, is_mono) in families {
+        push_family(name, is_mono);
     }
 
     if mono_first {
@@ -485,6 +486,20 @@ fn build_font_options(
     options
 }
 
+fn build_font_options(
+    families: &[InstalledFamily],
+    lang: Language,
+    mono_first: bool,
+) -> Vec<ComboboxOption> {
+    build_font_options_from(
+        families
+            .iter()
+            .map(|family| (family.name(), family.monospace())),
+        lang,
+        mono_first,
+    )
+}
+
 fn build_code_font_options(families: &[InstalledFamily], lang: Language) -> Vec<ComboboxOption> {
     build_font_options(families, lang, true)
 }
@@ -493,14 +508,212 @@ fn build_base_font_options(families: &[InstalledFamily], lang: Language) -> Vec<
     build_font_options(families, lang, false)
 }
 
+struct LoadedFontOptions {
+    code: [Vec<ComboboxOption>; 2],
+    base: [Vec<ComboboxOption>; 2],
+}
+
+fn build_loaded_font_options<'a>(
+    families: impl IntoIterator<Item = (&'a str, bool)> + Clone,
+) -> LoadedFontOptions {
+    LoadedFontOptions {
+        code: [
+            build_font_options_from(families.clone(), Language::Zh, true),
+            build_font_options_from(families.clone(), Language::En, true),
+        ],
+        base: [
+            build_font_options_from(families.clone(), Language::Zh, false),
+            build_font_options_from(families, Language::En, false),
+        ],
+    }
+}
+
+fn load_system_font_options() -> LoadedFontOptions {
+    let families = installed_families();
+    build_loaded_font_options(
+        families
+            .iter()
+            .map(|family| (family.name(), family.monospace())),
+    )
+}
+
+type FontWakeCallback = Box<dyn FnOnce() + Send>;
+
+#[derive(Default)]
+struct FontCatalogState {
+    started: bool,
+    loaded: bool,
+    #[cfg(test)]
+    notified: bool,
+    waker: Option<FontWakeCallback>,
+}
+
+struct FontCatalog {
+    bundled_code: [OnceLock<Vec<ComboboxOption>>; 2],
+    bundled_base: [OnceLock<Vec<ComboboxOption>>; 2],
+    loaded: OnceLock<LoadedFontOptions>,
+    state: Mutex<FontCatalogState>,
+    #[cfg(test)]
+    ready_cvar: Condvar,
+}
+
+impl FontCatalog {
+    fn new() -> Self {
+        Self {
+            bundled_code: [OnceLock::new(), OnceLock::new()],
+            bundled_base: [OnceLock::new(), OnceLock::new()],
+            loaded: OnceLock::new(),
+            state: Mutex::new(FontCatalogState::default()),
+            #[cfg(test)]
+            ready_cvar: Condvar::new(),
+        }
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.loaded.get().is_some()
+    }
+
+    fn ensure_loading<F>(self: &Arc<Self>, wake: Option<FontWakeCallback>, loader: F)
+    where
+        F: FnOnce() -> LoadedFontOptions + Send + 'static,
+    {
+        if self.is_loaded() {
+            return;
+        }
+        let should_spawn = {
+            let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.loaded {
+                return;
+            }
+            if inner.waker.is_none()
+                && let Some(wake) = wake
+            {
+                inner.waker = Some(wake);
+            }
+            if inner.started {
+                false
+            } else {
+                inner.started = true;
+                true
+            }
+        };
+        if !should_spawn {
+            return;
+        }
+        let catalog = Arc::clone(self);
+        if std::thread::Builder::new()
+            .name("mdx-font-loader".to_owned())
+            .spawn(move || {
+                let options = loader();
+                catalog.finish_loading(options);
+            })
+            .is_err()
+        {
+            let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            inner.started = false;
+        }
+    }
+
+    fn finish_loading(&self, options: LoadedFontOptions) {
+        let _ = self.loaded.set(options);
+        let waker = {
+            let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            inner.loaded = true;
+            inner.waker.take()
+        };
+        if let Some(wake) = waker {
+            wake();
+        }
+        #[cfg(test)]
+        {
+            let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            inner.notified = true;
+            self.ready_cvar.notify_all();
+        }
+    }
+
+    fn code_options(&self, lang: Language) -> &[ComboboxOption] {
+        if let Some(loaded) = self.loaded.get() {
+            return &loaded.code[lang.index()];
+        }
+        self.bundled_code[lang.index()].get_or_init(|| build_code_font_options(&[], lang))
+    }
+
+    fn base_options(&self, lang: Language) -> &[ComboboxOption] {
+        if let Some(loaded) = self.loaded.get() {
+            return &loaded.base[lang.index()];
+        }
+        self.bundled_base[lang.index()].get_or_init(|| build_base_font_options(&[], lang))
+    }
+
+    #[cfg(test)]
+    fn wait_until_loaded(&self) {
+        let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !inner.notified {
+            inner = self
+                .ready_cvar
+                .wait(inner)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+fn global_font_catalog() -> &'static Arc<FontCatalog> {
+    static CATALOG: OnceLock<Arc<FontCatalog>> = OnceLock::new();
+    CATALOG.get_or_init(|| Arc::new(FontCatalog::new()))
+}
+
+fn make_font_wake(handle: rune::AppHandle<State>) -> FontWakeCallback {
+    Box::new(move || {
+        handle.update_if(|s, tx| {
+            let settings_open = s.settings.is_some()
+                || s.other_windows
+                    .values()
+                    .any(|window| window.settings.is_some());
+            if settings_open {
+                tx.wake_after(Duration::ZERO);
+            }
+            settings_open
+        });
+    })
+}
+
+pub(crate) fn preload_system_fonts(handle: Option<rune::AppHandle<State>>) {
+    let catalog = global_font_catalog();
+    if catalog.is_loaded() {
+        return;
+    }
+    catalog.ensure_loading(handle.map(make_font_wake), load_system_font_options);
+}
+
+fn ensure_system_fonts_loading(handle: Option<&rune::AppHandle<State>>) {
+    let catalog = global_font_catalog();
+    if catalog.is_loaded() {
+        return;
+    }
+    catalog.ensure_loading(
+        handle.cloned().map(make_font_wake),
+        load_system_font_options,
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn wait_for_system_fonts() {
+    let catalog = global_font_catalog();
+    catalog.ensure_loading(None, load_system_font_options);
+    catalog.wait_until_loaded();
+}
+
 fn code_font_options(lang: Language) -> &'static [ComboboxOption] {
-    static OPTIONS: [OnceLock<Vec<ComboboxOption>>; 2] = [OnceLock::new(), OnceLock::new()];
-    OPTIONS[lang.index()].get_or_init(|| build_code_font_options(installed_families(), lang))
+    let catalog = global_font_catalog();
+    catalog.ensure_loading(None, load_system_font_options);
+    catalog.code_options(lang)
 }
 
 fn base_font_options(lang: Language) -> &'static [ComboboxOption] {
-    static OPTIONS: [OnceLock<Vec<ComboboxOption>>; 2] = [OnceLock::new(), OnceLock::new()];
-    OPTIONS[lang.index()].get_or_init(|| build_base_font_options(installed_families(), lang))
+    let catalog = global_font_catalog();
+    catalog.ensure_loading(None, load_system_font_options);
+    catalog.base_options(lang)
 }
 
 fn theme_card(
@@ -658,135 +871,6 @@ pub fn settings_dialog(
     let t = strings(lang);
     let mut code_picker_overlays = Vec::new();
     let mut base_picker_overlays = Vec::new();
-    let is_system = s.appearance.theme == Theme::System;
-
-    let system_toggle = Button::new(t.follow_system)
-        .variant(if is_system {
-            ButtonVariant::Contrast
-        } else {
-            ButtonVariant::Outline
-        })
-        .control_size(ControlSize::Small)
-        .on_press(move |s: &mut State| {
-            s.appearance.theme = if s.appearance.theme == Theme::System {
-                if system_dark {
-                    Theme::Dark
-                } else {
-                    Theme::Light
-                }
-            } else {
-                Theme::System
-            };
-            s.persist_config();
-        })
-        .build(k)
-        .key("theme-system");
-
-    let theme_cards = row()
-        .w_full()
-        .gap(14.0)
-        .child(theme_card(
-            k,
-            "theme-card-light",
-            t.theme_light,
-            t.markdown_preview_sample,
-            s.appearance.theme,
-            Theme::Light,
-        ))
-        .child(theme_card(
-            k,
-            "theme-card-dark",
-            t.theme_dark,
-            t.markdown_preview_sample,
-            s.appearance.theme,
-            Theme::Dark,
-        ));
-
-    let lang_zh = Button::new(t.lang_zh)
-        .variant(if lang == Language::Zh {
-            ButtonVariant::Contrast
-        } else {
-            ButtonVariant::Outline
-        })
-        .control_size(ControlSize::Small)
-        .on_press(|s: &mut State| {
-            s.appearance.language = Language::Zh;
-            s.persist_config();
-        })
-        .build(k)
-        .key("lang-zh");
-
-    let lang_en = Button::new(t.lang_en)
-        .variant(if lang == Language::En {
-            ButtonVariant::Contrast
-        } else {
-            ButtonVariant::Outline
-        })
-        .control_size(ControlSize::Small)
-        .on_press(|s: &mut State| {
-            s.appearance.language = Language::En;
-            s.persist_config();
-        })
-        .build(k)
-        .key("lang-en");
-
-    let code_font_picker = Combobox::new(
-        "code-font-picker",
-        &dialog.code_font_picker,
-        code_font_options(lang),
-        |s: &mut State| {
-            &mut s
-                .settings
-                .as_mut()
-                .expect("settings dialog is open")
-                .code_font_picker
-        },
-    )
-    .label(t.code_font)
-    .current(Some(s.appearance.code_font.as_deref().unwrap_or("")))
-    .current_label(Some(
-        s.appearance.code_font.as_deref().unwrap_or(t.font_default),
-    ))
-    .search_placeholder(t.search_fonts)
-    .empty_message(t.no_fonts_found)
-    .width(240.0)
-    .max_height(220.0)
-    .placement(Placement::BottomEnd)
-    .on_choose(|s, id, tx| {
-        s.appearance.code_font = (!id.is_empty()).then(|| id.to_owned());
-        apply_fonts(&s.appearance, tx);
-        s.persist_config();
-    })
-    .build(k, &mut code_picker_overlays);
-
-    let base_font_picker = Combobox::new(
-        "base-font-picker",
-        &dialog.base_font_picker,
-        base_font_options(lang),
-        |s: &mut State| {
-            &mut s
-                .settings
-                .as_mut()
-                .expect("settings dialog is open")
-                .base_font_picker
-        },
-    )
-    .label(t.base_font)
-    .current(Some(s.appearance.base_font.as_deref().unwrap_or("")))
-    .current_label(Some(
-        s.appearance.base_font.as_deref().unwrap_or(t.font_default),
-    ))
-    .search_placeholder(t.search_fonts)
-    .empty_message(t.no_fonts_found)
-    .width(240.0)
-    .max_height(220.0)
-    .placement(Placement::BottomEnd)
-    .on_choose(|s, id, tx| {
-        s.appearance.base_font = (!id.is_empty()).then(|| id.to_owned());
-        apply_fonts(&s.appearance, tx);
-        s.persist_config();
-    })
-    .build(k, &mut base_picker_overlays);
 
     let header = row()
         .w_full()
@@ -919,88 +1003,234 @@ pub fn settings_dialog(
         ));
 
     let section_body = match dialog.section {
-        SettingsSection::Appearance => col()
-            .w_full()
-            .px(28.0)
-            .py(22.0)
-            .gap(20.0)
-            .child(
-                text(t.appearance)
-                    .font(TextStyle {
-                        size: 15.0,
-                        weight: 600.0,
-                        ..k.ty.ui_medium
-                    })
-                    .color(k.c.text_base),
+        SettingsSection::Appearance => {
+            ensure_system_fonts_loading(s.primary_handle.as_ref());
+            let is_system = s.appearance.theme == Theme::System;
+
+            let system_toggle = Button::new(t.follow_system)
+                .variant(if is_system {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut State| {
+                    s.appearance.theme = if s.appearance.theme == Theme::System {
+                        if system_dark {
+                            Theme::Dark
+                        } else {
+                            Theme::Light
+                        }
+                    } else {
+                        Theme::System
+                    };
+                    s.persist_config();
+                })
+                .build(k)
+                .key("theme-system");
+
+            let theme_cards = row()
+                .w_full()
+                .gap(14.0)
+                .child(theme_card(
+                    k,
+                    "theme-card-light",
+                    t.theme_light,
+                    t.markdown_preview_sample,
+                    s.appearance.theme,
+                    Theme::Light,
+                ))
+                .child(theme_card(
+                    k,
+                    "theme-card-dark",
+                    t.theme_dark,
+                    t.markdown_preview_sample,
+                    s.appearance.theme,
+                    Theme::Dark,
+                ));
+
+            let lang_zh = Button::new(t.lang_zh)
+                .variant(if lang == Language::Zh {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| {
+                    s.appearance.language = Language::Zh;
+                    s.persist_config();
+                })
+                .build(k)
+                .key("lang-zh");
+
+            let lang_en = Button::new(t.lang_en)
+                .variant(if lang == Language::En {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| {
+                    s.appearance.language = Language::En;
+                    s.persist_config();
+                })
+                .build(k)
+                .key("lang-en");
+
+            let code_font_picker = Combobox::new(
+                "code-font-picker",
+                &dialog.code_font_picker,
+                code_font_options(lang),
+                |s: &mut State| {
+                    &mut s
+                        .settings
+                        .as_mut()
+                        .expect("settings dialog is open")
+                        .code_font_picker
+                },
             )
-            .child(
-                col()
-                    .w_full()
-                    .gap(12.0)
-                    .child(
-                        row()
-                            .w_full()
-                            .center_y()
-                            .justify_between()
-                            .child(text(t.theme).font(k.ty.ui_medium).color(k.c.text_base))
-                            .child(system_toggle),
-                    )
-                    .child(theme_cards),
+            .label(t.code_font)
+            .current(Some(s.appearance.code_font.as_deref().unwrap_or("")))
+            .current_label(Some(
+                s.appearance.code_font.as_deref().unwrap_or(t.font_default),
+            ))
+            .search_placeholder(t.search_fonts)
+            .empty_message(t.no_fonts_found)
+            .width(240.0)
+            .max_height(220.0)
+            .placement(Placement::BottomEnd)
+            .on_choose(|s, id, tx| {
+                s.appearance.code_font = (!id.is_empty()).then(|| id.to_owned());
+                apply_fonts(&s.appearance, tx);
+                s.persist_config();
+            })
+            .build(k, &mut code_picker_overlays);
+
+            let base_font_picker = Combobox::new(
+                "base-font-picker",
+                &dialog.base_font_picker,
+                base_font_options(lang),
+                |s: &mut State| {
+                    &mut s
+                        .settings
+                        .as_mut()
+                        .expect("settings dialog is open")
+                        .base_font_picker
+                },
             )
-            .child(horizontal_rule(k))
-            .child(
-                row()
-                    .key("setting-language")
-                    .w_full()
-                    .center_y()
-                    .justify_between()
-                    .gap(16.0)
-                    .child(text(t.language).font(k.ty.ui_medium).color(k.c.text_base))
-                    .child(row().center_y().gap(8.0).child(lang_zh).child(lang_en)),
-            )
-            .child(horizontal_rule(k))
-            .child(
-                row()
-                    .key("setting-code-font")
-                    .w_full()
-                    .center_y()
-                    .justify_between()
-                    .gap(16.0)
-                    .child(text(t.code_font).font(k.ty.ui_medium).color(k.c.text_base))
-                    .child(code_font_picker),
-            )
-            .child(
-                row()
-                    .key("setting-base-font")
-                    .w_full()
-                    .center_y()
-                    .justify_between()
-                    .gap(16.0)
-                    .child(text(t.base_font).font(k.ty.ui_medium).color(k.c.text_base))
-                    .child(base_font_picker),
-            ),
+            .label(t.base_font)
+            .current(Some(s.appearance.base_font.as_deref().unwrap_or("")))
+            .current_label(Some(
+                s.appearance.base_font.as_deref().unwrap_or(t.font_default),
+            ))
+            .search_placeholder(t.search_fonts)
+            .empty_message(t.no_fonts_found)
+            .width(240.0)
+            .max_height(220.0)
+            .placement(Placement::BottomEnd)
+            .on_choose(|s, id, tx| {
+                s.appearance.base_font = (!id.is_empty()).then(|| id.to_owned());
+                apply_fonts(&s.appearance, tx);
+                s.persist_config();
+            })
+            .build(k, &mut base_picker_overlays);
+
+            col()
+                .w_full()
+                .px(28.0)
+                .py(22.0)
+                .gap(20.0)
+                .child(
+                    text(t.appearance)
+                        .font(TextStyle {
+                            size: 15.0,
+                            weight: 600.0,
+                            ..k.ty.ui_medium
+                        })
+                        .color(k.c.text_base),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .gap(12.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .center_y()
+                                .justify_between()
+                                .child(text(t.theme).font(k.ty.ui_medium).color(k.c.text_base))
+                                .child(system_toggle),
+                        )
+                        .child(theme_cards),
+                )
+                .child(horizontal_rule(k))
+                .child(
+                    row()
+                        .key("setting-language")
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .gap(16.0)
+                        .child(text(t.language).font(k.ty.ui_medium).color(k.c.text_base))
+                        .child(row().center_y().gap(8.0).child(lang_zh).child(lang_en)),
+                )
+                .child(horizontal_rule(k))
+                .child(
+                    row()
+                        .key("setting-code-font")
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .gap(16.0)
+                        .child(text(t.code_font).font(k.ty.ui_medium).color(k.c.text_base))
+                        .child(code_font_picker),
+                )
+                .child(
+                    row()
+                        .key("setting-base-font")
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .gap(16.0)
+                        .child(text(t.base_font).font(k.ty.ui_medium).color(k.c.text_base))
+                        .child(base_font_picker),
+                )
+        }
         SettingsSection::General => {
-            let default_control = match dialog.default_editor.status {
-                DefaultEditorStatus::Default => row()
-                    .key("default-md-editor-status")
-                    .center_y()
-                    .gap(6.0)
-                    .child(icon(k.glyph.check, 13.0).color(k.c.text_accent))
-                    .child(
-                        text(t.default_md_editor_active)
-                            .font(k.ty.ui_compact)
-                            .color(k.c.text_muted),
-                    ),
-                DefaultEditorStatus::NotDefault => Button::new(t.set_default_md_editor)
+            let default_control = if dialog.default_editor.setting {
+                Button::new(t.setting_default_md_editor)
                     .variant(ButtonVariant::Contrast)
                     .control_size(ControlSize::Small)
-                    .on_press(|s: &mut State| s.set_as_default_md_editor())
+                    .disabled(true)
                     .build(k)
-                    .key("set-default-md-editor"),
-                DefaultEditorStatus::Unsupported => text(t.default_md_editor_unsupported)
-                    .key("default-md-editor-status")
-                    .font(k.ty.ui_compact)
-                    .color(k.c.text_faint),
+                    .key("set-default-md-editor")
+            } else {
+                match dialog.default_editor.status {
+                    None => text(t.default_md_editor_checking)
+                        .key("default-md-editor-status")
+                        .font(k.ty.ui_compact)
+                        .color(k.c.text_faint),
+                    Some(DefaultEditorStatus::Default) => row()
+                        .key("default-md-editor-status")
+                        .center_y()
+                        .gap(6.0)
+                        .child(icon(k.glyph.check, 13.0).color(k.c.text_accent))
+                        .child(
+                            text(t.default_md_editor_active)
+                                .font(k.ty.ui_compact)
+                                .color(k.c.text_muted),
+                        ),
+                    Some(DefaultEditorStatus::NotDefault) => Button::new(t.set_default_md_editor)
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut State| s.set_as_default_md_editor())
+                        .build(k)
+                        .key("set-default-md-editor"),
+                    Some(DefaultEditorStatus::Unsupported) => text(t.default_md_editor_unsupported)
+                        .key("default-md-editor-status")
+                        .font(k.ty.ui_compact)
+                        .color(k.c.text_faint),
+                }
             };
             let mut default_group = col().w_full().gap(8.0).child(
                 row()
@@ -1353,6 +1583,175 @@ mod tests {
             .count();
         assert_eq!(latin_count, 1);
         assert_eq!(code_count, 1);
+    }
+
+    #[test]
+    fn build_font_options_deduplicates_ascii_case_insensitively_in_linear_time() {
+        let synthetic = [
+            ("  ", false),
+            ("", true),
+            ("inter", false),
+            ("  INTER  ", true),
+            ("geist mono", false),
+            ("Fira Code", true),
+            ("fira code", false),
+            ("  FIRA CODE ", true),
+            ("Noto Sans", false),
+            ("noto sans", true),
+            ("JetBrains Mono", true),
+        ];
+
+        let code_opts = build_font_options_from(synthetic, Language::En, true);
+        let code_ids: Vec<&str> = code_opts.iter().map(|opt| opt.id.as_str()).collect();
+        assert_eq!(
+            code_ids,
+            vec![
+                "",
+                BUNDLED_CODE_FONT,
+                "Fira Code",
+                "JetBrains Mono",
+                BUNDLED_BASE_LATIN_FONT,
+                "Noto Sans",
+            ]
+        );
+        assert_eq!(code_opts[1].detail, "Monospace");
+        assert_eq!(code_opts[2].detail, "Monospace");
+        assert_eq!(code_opts[3].detail, "Monospace");
+        assert_eq!(code_opts[4].detail, "");
+        assert_eq!(code_opts[5].detail, "");
+
+        let base_opts = build_font_options_from(synthetic, Language::Zh, false);
+        let base_ids: Vec<&str> = base_opts.iter().map(|opt| opt.id.as_str()).collect();
+        assert_eq!(
+            base_ids,
+            vec![
+                "",
+                BUNDLED_BASE_LATIN_FONT,
+                "Noto Sans",
+                BUNDLED_CODE_FONT,
+                "Fira Code",
+                "JetBrains Mono",
+            ]
+        );
+        assert!(base_opts.iter().all(|opt| opt.detail.is_empty()));
+
+        let many: Vec<(String, bool)> = (0..1_000)
+            .flat_map(|i| {
+                [
+                    (format!("Font Family {i:04}"), i % 2 == 0),
+                    (format!("font family {i:04}"), i % 2 == 1),
+                ]
+            })
+            .collect();
+        let deduped_many = build_font_options_from(
+            many.iter().map(|(name, mono)| (name.as_str(), *mono)),
+            Language::En,
+            true,
+        );
+        // 1 default + 2 bundled + 1000 unique synthetic families
+        assert_eq!(deduped_many.len(), 1_003);
+    }
+
+    #[test]
+    fn font_catalog_returns_bundled_immediately_and_wakes_ui_when_loaded() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let catalog = Arc::new(FontCatalog::new());
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let loader_calls = Arc::new(AtomicUsize::new(0));
+        let wake_calls = Arc::new(AtomicUsize::new(0));
+
+        let gate_bg = Arc::clone(&gate);
+        let loader_calls_bg = Arc::clone(&loader_calls);
+        let wake_calls_cb = Arc::clone(&wake_calls);
+
+        catalog.ensure_loading(
+            Some(Box::new(move || {
+                wake_calls_cb.fetch_add(1, Ordering::SeqCst);
+            })),
+            move || {
+                loader_calls_bg.fetch_add(1, Ordering::SeqCst);
+                let (lock, cvar) = &*gate_bg;
+                let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*open {
+                    open = cvar.wait(open).unwrap_or_else(|e| e.into_inner());
+                }
+                build_loaded_font_options([("Fira Code", true), ("Noto Sans", false)])
+            },
+        );
+
+        // Repeated calls while loading must not spawn a second loader.
+        let loader_calls_second = Arc::clone(&loader_calls);
+        catalog.ensure_loading(None, move || {
+            loader_calls_second.fetch_add(1, Ordering::SeqCst);
+            build_loaded_font_options(std::iter::empty())
+        });
+
+        // Before background enumeration finishes, bundled options are returned immediately.
+        assert!(!catalog.is_loaded());
+        let bundled_code: Vec<&str> = catalog
+            .code_options(Language::En)
+            .iter()
+            .map(|opt| opt.id.as_str())
+            .collect();
+        assert_eq!(
+            bundled_code,
+            vec!["", BUNDLED_CODE_FONT, BUNDLED_BASE_LATIN_FONT]
+        );
+        let bundled_base: Vec<&str> = catalog
+            .base_options(Language::Zh)
+            .iter()
+            .map(|opt| opt.id.as_str())
+            .collect();
+        assert_eq!(
+            bundled_base,
+            vec!["", BUNDLED_BASE_LATIN_FONT, BUNDLED_CODE_FONT]
+        );
+        assert_eq!(wake_calls.load(Ordering::SeqCst), 0);
+
+        // Release the background loader and wait for completion.
+        {
+            let (lock, cvar) = &*gate;
+            let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *open = true;
+            cvar.notify_all();
+        }
+        catalog.wait_until_loaded();
+
+        assert!(catalog.is_loaded());
+        assert_eq!(loader_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(wake_calls.load(Ordering::SeqCst), 1);
+
+        let full_code: Vec<&str> = catalog
+            .code_options(Language::En)
+            .iter()
+            .map(|opt| opt.id.as_str())
+            .collect();
+        assert_eq!(
+            full_code,
+            vec![
+                "",
+                BUNDLED_CODE_FONT,
+                "Fira Code",
+                BUNDLED_BASE_LATIN_FONT,
+                "Noto Sans",
+            ]
+        );
+        let full_base: Vec<&str> = catalog
+            .base_options(Language::Zh)
+            .iter()
+            .map(|opt| opt.id.as_str())
+            .collect();
+        assert_eq!(
+            full_base,
+            vec![
+                "",
+                BUNDLED_BASE_LATIN_FONT,
+                "Noto Sans",
+                BUNDLED_CODE_FONT,
+                "Fira Code",
+            ]
+        );
     }
 
     #[test]
