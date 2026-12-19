@@ -7579,4 +7579,272 @@ mod suite {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn numbered_list_typing_coalesces_undo_and_skips_full_metadata_refresh() {
+        let initial = "1. First item\n2. Second item\n3. Third item\n";
+        let path = temp_markdown("numbered-coalesce", initial);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        rt.frame(0.0);
+
+        let send_undo = |rt: &mut Runtime<State>| {
+            dispatch_key(
+                rt,
+                KeyEvent {
+                    key: Key::Text("z".into()),
+                    mods: Mods {
+                        cmd: true,
+                        ..Mods::default()
+                    },
+                },
+            );
+        };
+
+        let first_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        let initial_nums = open_document(&rt.state).cached_ordered_nums.clone();
+        assert_eq!(initial_nums, vec![Some(1), Some(2), Some(3)]);
+
+        click(&mut rt, &format!("rich-block-{first_id}"));
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+
+        let nums_ptr_before = open_document(&rt.state).cached_ordered_nums.as_ptr();
+        let keys_ptr_before = open_document(&rt.state).cached_row_keys.as_ptr();
+
+        for ch in [" ", "a", "b", "c"] {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+        }
+
+        let doc = open_document(&rt.state);
+        assert_eq!(doc.history.undo_len(), 1);
+        assert_eq!(doc.cached_ordered_nums, initial_nums);
+        assert_eq!(doc.cached_ordered_nums.as_ptr(), nums_ptr_before);
+        assert_eq!(doc.cached_row_keys.as_ptr(), keys_ptr_before);
+        assert_eq!(
+            doc.markdown_text(),
+            "1. First item abc\n2. Second item\n3. Third item\n"
+        );
+
+        send_undo(&mut rt);
+        let doc = open_document(&rt.state);
+        assert_eq!(doc.markdown_text(), initial);
+        assert_eq!(doc.cached_ordered_nums, initial_nums);
+        assert!(!doc.is_dirty());
+    }
+
+    #[test]
+    fn converting_paragraph_to_numbered_list_refreshes_ordered_numbers() {
+        let initial = "Intro\n\n1. Next item\n2. Last item\n";
+        let path = temp_markdown("numbered-convert", initial);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        rt.frame(0.0);
+
+        assert_eq!(
+            open_document(&rt.state).cached_ordered_nums,
+            vec![None, Some(1), Some(2)]
+        );
+
+        let intro_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        click(&mut rt, &format!("rich-block-{intro_id}"));
+        rt.key(KeyEvent {
+            key: Key::Home,
+            mods: Mods::default(),
+        });
+
+        for ch in ["1", ".", " "] {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+        }
+
+        let doc = open_document(&rt.state);
+        assert_eq!(doc.cached_ordered_nums, vec![Some(1), Some(2), Some(3)]);
+        assert_eq!(
+            doc.markdown_text(),
+            "1. Intro\n2. Next item\n3. Last item\n"
+        );
+    }
+
+    #[test]
+    fn editing_numbered_heading_updates_headings_and_row_keys_without_full_refresh() {
+        let initial = "1. ## Alpha\n2. Beta\n";
+        let path = temp_markdown("numbered-heading", initial);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        rt.frame(0.0);
+
+        let first_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        assert_eq!(
+            open_document(&rt.state).blocks.with_block(0, None, |b| {
+                match b {
+                    EditorBlock::Rich { kind, .. } => Some(*kind),
+                    _ => None,
+                }
+            }),
+            Some(Some(RichBlockKind::Numbered {
+                level: 0,
+                heading: Some(2),
+            }))
+        );
+        let initial_nums = open_document(&rt.state).cached_ordered_nums.clone();
+        assert_eq!(initial_nums, vec![Some(1), Some(2)]);
+        let initial_key = open_document(&rt.state).cached_row_keys[0].clone();
+
+        click(&mut rt, &format!("rich-block-{first_id}"));
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        let nums_ptr_before = open_document(&rt.state).cached_ordered_nums.as_ptr();
+
+        for ch in ["!", "?"] {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+        }
+
+        let doc = open_document(&rt.state);
+        assert_eq!(doc.history.undo_len(), 1);
+        assert_eq!(doc.cached_ordered_nums, initial_nums);
+        assert_eq!(doc.cached_ordered_nums.as_ptr(), nums_ptr_before);
+        assert_eq!(doc.cached_headings.len(), 1);
+        assert_eq!(doc.cached_headings[0].level, 2);
+        assert_eq!(doc.cached_headings[0].text, "Alpha!?");
+        assert_eq!(doc.cached_row_keys[0], doc.cached_headings[0].key);
+        assert_ne!(doc.cached_row_keys[0], initial_key);
+    }
+
+    #[test]
+    fn pasting_into_numbered_list_skips_full_refresh_and_undoes_as_single_step() {
+        let initial = "1. First\n2. Second\n";
+        let path = temp_markdown("numbered-paste", initial);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        rt.frame(0.0);
+
+        let send_undo = |rt: &mut Runtime<State>| {
+            dispatch_key(
+                rt,
+                KeyEvent {
+                    key: Key::Text("z".into()),
+                    mods: Mods {
+                        cmd: true,
+                        ..Mods::default()
+                    },
+                },
+            );
+        };
+
+        let first_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        let initial_nums = open_document(&rt.state).cached_ordered_nums.clone();
+        assert_eq!(initial_nums, vec![Some(1), Some(2)]);
+
+        click(&mut rt, &format!("rich-block-{first_id}"));
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+
+        // Plain-text paste into an existing numbered list item.
+        let nums_ptr_before = open_document(&rt.state).cached_ordered_nums.as_ptr();
+        rt.paste(" pasted");
+        rt.frame(1.0 / 60.0);
+
+        let doc = open_document(&rt.state);
+        assert_eq!(doc.cached_ordered_nums, initial_nums);
+        assert_eq!(doc.cached_ordered_nums.as_ptr(), nums_ptr_before);
+        assert_eq!(doc.markdown_text(), "1. First pasted\n2. Second\n");
+        assert_eq!(doc.history.undo_len(), 1);
+
+        send_undo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), initial);
+        assert_eq!(open_document(&rt.state).cached_ordered_nums, initial_nums);
+
+        // Smart paste (HTML) exercises the SmartPasteOutcome::Applied branch in on_input_paste
+        // and must not trigger a full metadata refresh or coalesce with prior typing.
+        rt.key(KeyEvent {
+            key: Key::Text(" ".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).history.undo_len(), 1);
+
+        let nums_ptr_before_smart = open_document(&rt.state).cached_ordered_nums.as_ptr();
+        rt.paste_content(rune::ClipboardContent::new("bold").with_html("<strong>bold</strong>"));
+        rt.frame(1.0 / 60.0);
+
+        let doc = open_document(&rt.state);
+        assert_eq!(doc.cached_ordered_nums, initial_nums);
+        assert_eq!(doc.cached_ordered_nums.as_ptr(), nums_ptr_before_smart);
+        assert_eq!(doc.markdown_text(), "1. First **bold**\n2. Second\n");
+        assert!(doc.history.undo_len() >= 2);
+    }
+
+    #[test]
+    fn numbered_list_single_block_metadata_refresh_outperforms_full_refresh_on_large_doc() {
+        let mut md = String::new();
+        for i in 0..1000 {
+            md.push_str(&format!("# Heading {i}\n\n1. Numbered item {i} body.\n\n"));
+        }
+
+        let measure = |use_full_refresh: bool| -> (std::time::Duration, std::time::Duration) {
+            let mut doc = OpenDocument::file(md.clone(), PathBuf::from("large_numbered.md"));
+            assert_eq!(doc.blocks.len(), 2000);
+            let target_id = doc.blocks.id_at(1001).unwrap();
+            let mut samples = Vec::with_capacity(200);
+            for i in 0..200 {
+                if let Some(EditorBlock::Rich { edit, .. }) =
+                    doc.blocks.materialize_by_id_mut(target_id)
+                {
+                    // Keep line count stable by alternating a single character edit.
+                    if i % 2 == 0 {
+                        edit.text.push('x');
+                    } else {
+                        edit.text.pop();
+                    }
+                }
+                doc.bump_block_rev(target_id);
+                let start = std::time::Instant::now();
+                if use_full_refresh {
+                    doc.refresh_block_metadata();
+                } else {
+                    doc.refresh_single_block_metadata(target_id);
+                }
+                samples.push(start.elapsed());
+                doc.mark_blocks_modified();
+            }
+            samples.sort_unstable();
+            let median = samples[samples.len() / 2];
+            let p95 = samples[(samples.len() * 95) / 100];
+            (median, p95)
+        };
+
+        let (full_median, full_p95) = measure(true);
+        let (single_median, single_p95) = measure(false);
+        eprintln!(
+            "2000-block numbered-list metadata refresh (200 edits): \
+             full median={full_median:?} p95={full_p95:?} | \
+             single median={single_median:?} p95={single_p95:?}"
+        );
+        assert!(
+            single_median < full_median,
+            "expected single-block refresh ({single_median:?}) to be faster than full refresh ({full_median:?})"
+        );
+    }
 }
