@@ -489,6 +489,10 @@ impl State {
         self.config_writer.enqueue(path, cfg);
     }
 
+    pub(crate) fn config_flush_handle(&self) -> settings::ConfigFlushHandle {
+        self.config_writer.flush_handle()
+    }
+
     pub(crate) fn flush_config_sync(&mut self) {
         self.persist_config();
         self.config_writer.flush();
@@ -1680,6 +1684,6 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let dirty_changed = s.poll_dirty_reconciles(now, tx);
     s.poll_stale_tab_tear();
     let default_editor_changed = s.poll_default_editor(tx);
-    let updater_changed = s.updater.poll(now, tx);
+    let updater_changed = updater::poll_updater(s, now, tx);
     dirty_changed || default_editor_changed || updater_changed
 }

@@ -153,6 +153,7 @@ pub struct Strings {
     pub update_cancel: &'static str,
     pub update_hide: &'static str,
     pub update_restart_now: &'static str,
+    pub update_restarting: &'static str,
     pub update_retry: &'static str,
     pub update_open_release: &'static str,
     pub update_unsaved_warning: &'static str,
@@ -330,6 +331,7 @@ pub static ZH: Strings = Strings {
     update_cancel: "取消",
     update_hide: "后台下载",
     update_restart_now: "立即重启",
+    update_restarting: "正在重启…",
     update_retry: "重试",
     update_open_release: "打开发布页",
     update_unsaved_warning: "当前有未保存的文档，建议先保存后再重启。",
@@ -507,6 +509,7 @@ pub static EN: Strings = Strings {
     update_cancel: "Cancel",
     update_hide: "Hide",
     update_restart_now: "Restart Now",
+    update_restarting: "Restarting…",
     update_retry: "Retry",
     update_open_release: "Open Release",
     update_unsaved_warning: "You have unsaved documents. Save them before restarting.",
@@ -654,6 +657,20 @@ pub fn update_restart_prompt(lang: Language, version: &str) -> String {
     match lang {
         Language::Zh => format!("v{version} 已下载完成，是否立即重启以应用更新？"),
         Language::En => format!("v{version} is ready. Restart now to apply the update?"),
+    }
+}
+
+pub fn update_restarting_tooltip(lang: Language, version: &str) -> String {
+    match lang {
+        Language::Zh => format!("正在重启以应用 v{version}…"),
+        Language::En => format!("Restarting to apply v{version}…"),
+    }
+}
+
+pub fn update_restarting_prompt(lang: Language, version: &str) -> String {
+    match lang {
+        Language::Zh => format!("正在应用 v{version} 并重启，请稍候…"),
+        Language::En => format!("Applying v{version} and restarting…"),
     }
 }
 

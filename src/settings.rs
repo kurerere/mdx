@@ -240,6 +240,21 @@ impl Default for ConfigWriter {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct ConfigFlushHandle {
+    shared: Arc<(Mutex<ConfigWriterInner>, Condvar)>,
+}
+
+impl ConfigFlushHandle {
+    pub(crate) fn flush(&self) {
+        let (lock, cvar) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while inner.pending.is_some() || inner.in_flight {
+            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
 impl ConfigWriter {
     pub(crate) fn new() -> Self {
         Self {
@@ -290,15 +305,17 @@ impl ConfigWriter {
         }
     }
 
+    pub(crate) fn flush_handle(&self) -> ConfigFlushHandle {
+        ConfigFlushHandle {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
     pub(crate) fn flush(&self) {
         if self.worker.is_none() {
             return;
         }
-        let (lock, cvar) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while inner.pending.is_some() || inner.in_flight {
-            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-        }
+        self.flush_handle().flush();
     }
 
     #[cfg(test)]

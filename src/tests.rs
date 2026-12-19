@@ -4917,6 +4917,127 @@ mod suite {
     }
 
     #[test]
+    fn updater_confirm_restart_ui_shows_restarting_state_blocks_duplicates_and_quits_on_success() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let mut rt = runtime();
+        let release = scene_release_info();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (gate_tx, gate_rx) = mpsc::channel::<Result<(), String>>();
+        let gate_rx = Arc::new(Mutex::new(gate_rx));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+        let gate_rx_clone = Arc::clone(&gate_rx);
+
+        rt.update(|s, tx| {
+            tx.animated();
+            s.updater.set_ready_for_test(release.clone());
+            s.updater
+                .set_current_exe_for_test(PathBuf::from("/tmp/fake-mdx"));
+            s.updater.set_restart_runner_for_test(move |_, _, _, _| {
+                calls_clone.fetch_add(1, Ordering::SeqCst);
+                let _ = started_tx.send(());
+                gate_rx_clone
+                    .lock()
+                    .unwrap()
+                    .recv()
+                    .unwrap_or_else(|_| Err("gate closed".to_owned()))
+            });
+        });
+        rt.frame(1.0 / 60.0);
+
+        click(&mut rt, "update-indicator");
+        assert!(rt.find("update-confirm-restart").is_some());
+
+        click(&mut rt, "update-confirm-restart");
+        assert!(matches!(
+            rt.state.updater.phase,
+            updater::UpdatePhase::Restarting { .. }
+        ));
+        assert!(!rt.quitted());
+        assert!(rt.take_shell_request().is_none());
+        assert!(rt.find("update-glyph-restarting").is_some());
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("restart worker should start");
+
+        // Clicking confirm or later while restarting must not trigger a second apply or close dialog.
+        click(&mut rt, "update-confirm-restart");
+        click(&mut rt, "update-restart-later");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            rt.state.updater.dialog,
+            Some(updater::UpdateDialogKind::ConfirmRestart)
+        );
+
+        gate_tx.send(Ok(())).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut quit_requested = false;
+        while Instant::now() < deadline && !quit_requested {
+            rt.update(|s, tx| {
+                updater::poll_updater(s, 1.0, tx);
+            });
+            if rt.take_shell_request().is_some() {
+                quit_requested = true;
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        assert!(quit_requested, "successful restart must request clean exit");
+        assert_eq!(rt.state.updater.dialog, None);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn updater_confirm_restart_ui_surfaces_error_without_quitting_on_failure() {
+        use std::time::{Duration, Instant};
+
+        let mut rt = runtime();
+        let release = scene_release_info();
+        rt.update(|s, tx| {
+            tx.animated();
+            s.updater.set_ready_for_test(release.clone());
+            s.updater
+                .set_current_exe_for_test(PathBuf::from("/tmp/fake-mdx"));
+            s.updater
+                .set_restart_runner_for_test(|_, _, _, _| Err("permission denied".to_owned()));
+        });
+        rt.frame(1.0 / 60.0);
+
+        click(&mut rt, "update-indicator");
+        click(&mut rt, "update-confirm-restart");
+        assert!(matches!(
+            rt.state.updater.phase,
+            updater::UpdatePhase::Restarting { .. }
+        ));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline
+            && !matches!(rt.state.updater.phase, updater::UpdatePhase::Failed { .. })
+        {
+            rt.update(|s, tx| {
+                updater::poll_updater(s, 1.0, tx);
+            });
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        rt.frame(1.0 / 60.0);
+
+        assert!(
+            rt.take_shell_request().is_none(),
+            "failed restart must not quit the app"
+        );
+        assert_eq!(
+            rt.state.updater.dialog,
+            Some(updater::UpdateDialogKind::Error)
+        );
+        assert!(rt.find("update-error-retry").is_some());
+    }
+
+    #[test]
     fn typing_hash_then_numbered_list_creates_heading_list_and_continues_on_enter() {
         let path = temp_markdown("heading-list-flow", "# Doc\n");
         let mut rt = runtime();

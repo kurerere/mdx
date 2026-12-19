@@ -3,8 +3,8 @@ use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rune::{
@@ -20,7 +20,8 @@ use sha2::{Digest, Sha256};
 use crate::State;
 use crate::i18n::{
     changelog_updated_title, strings, update_available_tooltip, update_downloading_tooltip,
-    update_ready_tooltip, update_restart_prompt,
+    update_ready_tooltip, update_restart_prompt, update_restarting_prompt,
+    update_restarting_tooltip,
 };
 use crate::table::subtle_scrollbar_style;
 
@@ -89,6 +90,9 @@ pub enum UpdatePhase {
         staged_binary: PathBuf,
         staging_dir: PathBuf,
     },
+    Restarting {
+        release: ReleaseInfo,
+    },
     Failed {
         release: ReleaseInfo,
         message: String,
@@ -103,6 +107,7 @@ impl UpdatePhase {
             | Self::Downloading { release: r, .. }
             | Self::Installing { release: r }
             | Self::ReadyToRestart { release: r, .. }
+            | Self::Restarting { release: r }
             | Self::Failed { release: r, .. } => Some(r),
         }
     }
@@ -186,6 +191,15 @@ pub fn resolve_startup_changelog(
     StartupChangelogAction::None
 }
 
+struct PendingRestart {
+    release: ReleaseInfo,
+    prev_pending_changelog: Option<PendingChangelog>,
+    rx: mpsc::Receiver<Result<(), String>>,
+}
+
+#[cfg(test)]
+type RestartRunner = Arc<dyn Fn(&Path, &Path, &Path, &str) -> Result<(), String> + Send + Sync>;
+
 #[derive(Default)]
 pub struct UpdaterState {
     pub phase: UpdatePhase,
@@ -197,8 +211,11 @@ pub struct UpdaterState {
     last_clock: Option<f64>,
     cancel_flag: Option<Arc<AtomicBool>>,
     staging_lock: Option<File>,
+    pending_restart: Option<PendingRestart>,
     app_handle: Option<AppHandle<State>>,
     current_exe: Option<PathBuf>,
+    #[cfg(test)]
+    restart_runner: Option<RestartRunner>,
 }
 
 impl UpdaterState {
@@ -233,7 +250,9 @@ impl UpdaterState {
             UpdatePhase::Downloading { .. } | UpdatePhase::Installing { .. } => {
                 UpdateDialogKind::Downloading
             }
-            UpdatePhase::ReadyToRestart { .. } => UpdateDialogKind::ConfirmRestart,
+            UpdatePhase::ReadyToRestart { .. } | UpdatePhase::Restarting { .. } => {
+                UpdateDialogKind::ConfirmRestart
+            }
             UpdatePhase::Failed { .. } => UpdateDialogKind::Error,
         };
         tx.animated();
@@ -267,6 +286,9 @@ impl UpdaterState {
     }
 
     pub fn start_download(&mut self, tx: &mut Tx) {
+        if matches!(self.phase, UpdatePhase::Restarting { .. }) {
+            return;
+        }
         let Some(release) = self.phase.release().cloned() else {
             return;
         };
@@ -428,6 +450,9 @@ impl UpdaterState {
     }
 
     pub fn cancel_download(&mut self, tx: &mut Tx) {
+        if matches!(self.phase, UpdatePhase::Restarting { .. }) {
+            return;
+        }
         if let Some(flag) = &self.cancel_flag {
             flag.store(true, Ordering::Relaxed);
         }
@@ -446,7 +471,9 @@ impl UpdaterState {
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         let active = matches!(
             self.phase,
-            UpdatePhase::Downloading { .. } | UpdatePhase::Installing { .. }
+            UpdatePhase::Downloading { .. }
+                | UpdatePhase::Installing { .. }
+                | UpdatePhase::Restarting { .. }
         );
         if !active {
             self.last_clock = None;
@@ -472,7 +499,9 @@ impl UpdaterState {
                 tx.wake_after(Duration::ZERO);
                 true
             }
-            UpdatePhase::Downloading { total: None, .. } | UpdatePhase::Installing { .. } => {
+            UpdatePhase::Downloading { total: None, .. }
+            | UpdatePhase::Installing { .. }
+            | UpdatePhase::Restarting { .. } => {
                 self.indeterminate_phase =
                     (self.indeterminate_phase + dt * 4.2) % std::f32::consts::TAU;
                 if matches!(self.phase, UpdatePhase::Installing { .. }) {
@@ -514,6 +543,29 @@ impl UpdaterState {
         self.display_progress = 1.0;
         self.target_progress = 1.0;
     }
+
+    #[cfg(test)]
+    pub fn set_restart_runner_for_test<F>(&mut self, runner: F)
+    where
+        F: Fn(&Path, &Path, &Path, &str) -> Result<(), String> + Send + Sync + 'static,
+    {
+        self.restart_runner = Some(Arc::new(runner));
+    }
+
+    #[cfg(test)]
+    pub fn set_current_exe_for_test(&mut self, exe: PathBuf) {
+        self.current_exe = Some(exe);
+    }
+
+    #[cfg(test)]
+    pub fn set_staging_lock_for_test(&mut self, lock: File) {
+        self.staging_lock = Some(lock);
+    }
+
+    #[cfg(test)]
+    pub fn has_staging_lock_for_test(&self) -> bool {
+        self.staging_lock.is_some()
+    }
 }
 
 pub fn confirm_restart(s: &mut State, tx: &mut Tx) {
@@ -533,6 +585,7 @@ pub fn confirm_restart(s: &mut State, tx: &mut Tx) {
     {
         Some(path) => path,
         None => {
+            s.updater.staging_lock = None;
             s.updater.phase = UpdatePhase::Failed {
                 release,
                 message: "Unable to resolve current executable path".to_owned(),
@@ -551,27 +604,118 @@ pub fn confirm_restart(s: &mut State, tx: &mut Tx) {
         html_url: release.html_url.clone(),
     };
     let prev_pending = s.pending_changelog.replace(pending);
-    s.flush_config_sync();
+    s.persist_config();
+    let config_flush = s.config_flush_handle();
 
-    if !is_windows_installer_payload(&staged_binary) {
-        // Release the staging dir lock before apply_update_and_relaunch deletes staging_dir.
-        s.updater.staging_lock = None;
+    let worker_staging_lock = if !is_windows_installer_payload(&staged_binary) {
+        // Move the staging dir lock onto the worker so it remains held while config flushes
+        // and is released right before apply_update_and_relaunch deletes staging_dir.
+        s.updater.staging_lock.take()
+    } else {
+        None
+    };
+
+    let (result_tx, result_rx) = mpsc::channel();
+    let handle = s.updater.app_handle.clone();
+    let version = release.version.clone();
+    #[cfg(test)]
+    let restart_runner = s.updater.restart_runner.clone();
+
+    let spawn_res = std::thread::Builder::new()
+        .name("mdx-update-restart".to_owned())
+        .spawn(move || {
+            config_flush.flush();
+            drop(worker_staging_lock);
+
+            #[cfg(test)]
+            let result = match restart_runner {
+                Some(runner) => runner(&target_exe, &staged_binary, &staging_dir, &version),
+                None => {
+                    apply_update_and_relaunch(&target_exe, &staged_binary, &staging_dir, &version)
+                }
+            };
+            #[cfg(not(test))]
+            let result =
+                apply_update_and_relaunch(&target_exe, &staged_binary, &staging_dir, &version);
+
+            let _ = result_tx.send(result);
+            if let Some(handle) = handle {
+                handle.update(|s, tx| {
+                    finish_pending_restart(s, tx);
+                });
+            }
+        });
+
+    match spawn_res {
+        Ok(_) => {
+            s.updater.pending_restart = Some(PendingRestart {
+                release: release.clone(),
+                prev_pending_changelog: prev_pending,
+                rx: result_rx,
+            });
+            s.updater.last_clock = Some(tx.clock());
+            s.updater.indeterminate_phase = 0.0;
+            s.updater.phase = UpdatePhase::Restarting { release };
+            tx.animated();
+            tx.wake_after(Duration::ZERO);
+        }
+        Err(e) => {
+            s.updater.staging_lock = None;
+            s.pending_changelog = prev_pending;
+            s.persist_config();
+            s.updater.phase = UpdatePhase::Failed {
+                release,
+                message: format!("Failed to start update restart thread: {e}"),
+            };
+            s.updater.dialog = Some(UpdateDialogKind::Error);
+            tx.animated();
+        }
     }
+}
 
-    match apply_update_and_relaunch(&target_exe, &staged_binary, &staging_dir, &release.version) {
+pub fn finish_pending_restart(s: &mut State, tx: &mut Tx) -> bool {
+    let outcome = {
+        let Some(pending) = s.updater.pending_restart.as_ref() else {
+            return false;
+        };
+        match pending.rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("Update restart worker exited unexpectedly".to_owned())
+            }
+        }
+    };
+    let Some(pending) = s.updater.pending_restart.take() else {
+        return false;
+    };
+    match outcome {
         Ok(()) => {
             s.updater.dialog = None;
             tx.quit();
         }
         Err(message) => {
             s.updater.staging_lock = None;
-            s.pending_changelog = prev_pending;
+            s.pending_changelog = pending.prev_pending_changelog;
             s.persist_config();
-            s.updater.phase = UpdatePhase::Failed { release, message };
+            s.updater.last_clock = None;
+            s.updater.display_progress = 0.0;
+            s.updater.target_progress = 0.0;
+            s.updater.phase = UpdatePhase::Failed {
+                release: pending.release,
+                message,
+            };
             s.updater.dialog = Some(UpdateDialogKind::Error);
             tx.animated();
         }
     }
+    true
+}
+
+pub fn poll_updater(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let finished = finish_pending_restart(s, tx);
+    let animating = s.updater.poll(now, tx);
+    finished || animating
 }
 
 pub fn current_app_version() -> String {
@@ -2028,6 +2172,7 @@ pub fn update_indicator(s: &State, k: &Kit) -> Option<El> {
             update_downloading_tooltip(lang, pct)
         }
         UpdatePhase::ReadyToRestart { .. } => update_ready_tooltip(lang, &release.version),
+        UpdatePhase::Restarting { .. } => update_restarting_tooltip(lang, &release.version),
         UpdatePhase::Failed { .. } => t.update_failed_title.to_owned(),
     };
 
@@ -2130,6 +2275,25 @@ pub fn update_indicator(s: &State, k: &Kit) -> Option<El> {
                     }),
             )
             .child(icon(&UPDATE_CHECK_ICON, 14.0).color(fg).a11y_hidden()),
+        UpdatePhase::Restarting { .. } => {
+            let track = k.alpha(fg, if k.dark { 0.24 } else { 0.18 });
+            let shape = progress_ring_shape(None, s.updater.indeterminate_phase, 26.0, track, fg);
+            row()
+                .key("update-glyph-restarting")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .center()
+                .shape(shape)
+                .transition(
+                    Transition::scale(0.84)
+                        .combined(Transition::opacity())
+                        .springs(SpringPair {
+                            enter: Spring::new(0.22, 0.04),
+                            exit: Spring::new(0.14, 0.0),
+                        }),
+                )
+        }
     };
 
     let button = row()
@@ -2459,17 +2623,25 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                 .build(k, overlays);
         }
         UpdateDialogKind::ConfirmRestart => {
+            let restarting = matches!(s.updater.phase, UpdatePhase::Restarting { .. });
+            let description = if restarting {
+                update_restarting_prompt(lang, &release.version)
+            } else {
+                update_restart_prompt(lang, &release.version)
+            };
             let mut dialog = Dialog::new("update", t.update_ready_title)
                 .open(true)
                 .width(412.0)
                 .fit()
-                .description(update_restart_prompt(lang, &release.version))
+                .description(description)
                 .close_label(t.update_later)
                 .on_close(|s: &mut State| {
-                    s.updater.dialog = None;
+                    if !matches!(s.updater.phase, UpdatePhase::Restarting { .. }) {
+                        s.updater.dialog = None;
+                    }
                 });
 
-            if s.has_unsaved_documents() {
+            if !restarting && s.has_unsaved_documents() {
                 dialog = dialog.child(
                     col().w_full().px(16.0).pb(14.0).child(
                         row()
@@ -2498,17 +2670,23 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                     Button::new(t.update_later)
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Regular)
+                        .disabled(restarting)
                         .on_press(|s: &mut State, tx: &mut Tx| s.updater.close_dialog(tx))
                         .build(k)
                         .key("update-restart-later"),
                 )
                 .child(
-                    Button::new(t.update_restart_now)
-                        .variant(ButtonVariant::Contrast)
-                        .control_size(ControlSize::Regular)
-                        .on_press(confirm_restart)
-                        .build(k)
-                        .key("update-confirm-restart"),
+                    Button::new(if restarting {
+                        t.update_restarting
+                    } else {
+                        t.update_restart_now
+                    })
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Regular)
+                    .disabled(restarting)
+                    .on_press(confirm_restart)
+                    .build(k)
+                    .key("update-confirm-restart"),
                 );
 
             dialog.footer(footer).build(k, overlays);
@@ -3426,5 +3604,271 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn wait_for_restart_completion(state: &mut State) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut now = 1.0;
+        while Instant::now() < deadline {
+            let mut tx = Tx::default();
+            if finish_pending_restart(state, &mut tx) {
+                return true;
+            }
+            let _ = poll_updater(state, now, &mut tx);
+            now += 1.0 / 60.0;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    fn test_release_info() -> ReleaseInfo {
+        ReleaseInfo {
+            version: "0.2.0".to_owned(),
+            tag: "v0.2.0".to_owned(),
+            notes: "New release notes".to_owned(),
+            html_url: "https://github.com/kurerere/mdx/releases/tag/v0.2.0".to_owned(),
+            asset_name: "mdx-v0.2.0-linux-x86_64.tar.gz".to_owned(),
+            download_url: "https://example.test/mdx.tar.gz".to_owned(),
+            asset_size: Some(1024),
+            checksum_url: None,
+        }
+    }
+
+    #[test]
+    fn confirm_restart_dispatches_off_thread_and_prevents_duplicate_triggers() {
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicUsize;
+
+        let main_thread_id = std::thread::current().id();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (gate_tx, gate_rx) = mpsc::channel::<Result<(), String>>();
+        let gate_rx = Arc::new(Mutex::new(gate_rx));
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let mut state = State::default();
+        let release = test_release_info();
+        state.updater.set_ready_for_test(release.clone());
+        state.updater.dialog = Some(UpdateDialogKind::ConfirmRestart);
+        state
+            .updater
+            .set_current_exe_for_test(PathBuf::from("/tmp/fake-mdx"));
+
+        let calls_clone = Arc::clone(&calls);
+        let gate_rx_clone = Arc::clone(&gate_rx);
+        state
+            .updater
+            .set_restart_runner_for_test(move |_, _, _, _| {
+                calls_clone.fetch_add(1, Ordering::SeqCst);
+                let _ = started_tx.send(std::thread::current().id());
+                gate_rx_clone
+                    .lock()
+                    .unwrap()
+                    .recv()
+                    .unwrap_or_else(|_| Err("gate closed".to_owned()))
+            });
+
+        let mut tx = Tx::default();
+        confirm_restart(&mut state, &mut tx);
+
+        // Must return immediately while the worker is still blocked.
+        assert_eq!(
+            state.updater.phase,
+            UpdatePhase::Restarting {
+                release: release.clone()
+            }
+        );
+        let worker_thread_id = started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker thread should start");
+        assert_ne!(
+            worker_thread_id, main_thread_id,
+            "restart work must run off the UI thread"
+        );
+
+        // Duplicate confirm_restart / download / cancel calls while Restarting are ignored.
+        confirm_restart(&mut state, &mut tx);
+        state.updater.start_download(&mut tx);
+        state.updater.cancel_download(&mut tx);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            state.updater.phase,
+            UpdatePhase::Restarting {
+                release: release.clone()
+            }
+        );
+
+        // Polling while restarting keeps the indeterminate spinner animating.
+        let mut poll_tx = Tx::default();
+        assert!(poll_updater(&mut state, 1.0, &mut poll_tx));
+        assert!(state.updater.indeterminate_phase > 0.0);
+
+        // Unblock worker with success and verify completion handoff.
+        gate_tx.send(Ok(())).unwrap();
+        assert!(
+            wait_for_restart_completion(&mut state),
+            "restart completion should be observed"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(state.updater.dialog, None);
+    }
+
+    #[test]
+    fn confirm_restart_flushes_pending_changelog_and_releases_staging_lock_before_apply() {
+        let root = std::env::temp_dir().join(format!(
+            "mdx-restart-flush-test-{}-{}",
+            std::process::id(),
+            generate_staging_random_suffix()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let cfg_path = root.join("config.json");
+        let staging_dir = root.join("staging");
+        fs::create_dir_all(&staging_dir).unwrap();
+        let lock_file = acquire_staging_lock(&staging_dir).expect("acquire staging lock");
+        let lock_path = staging_dir.join(STAGING_LOCK_FILE);
+
+        let mut state = State::default();
+        state.apply_loaded_config(cfg_path.clone(), None, None);
+        let release = test_release_info();
+        state.updater.phase = UpdatePhase::ReadyToRestart {
+            release: release.clone(),
+            staged_binary: staging_dir.join("mdx"),
+            staging_dir: staging_dir.clone(),
+        };
+        state.updater.dialog = Some(UpdateDialogKind::ConfirmRestart);
+        state.updater.set_current_exe_for_test(root.join("mdx"));
+        state.updater.set_staging_lock_for_test(lock_file);
+
+        let cfg_path_check = cfg_path.clone();
+        let lock_path_check = lock_path.clone();
+        let expected_version = release.version.clone();
+        state
+            .updater
+            .set_restart_runner_for_test(move |_, _, _, _| {
+                let loaded = crate::settings::load_config_from(&cfg_path_check)
+                    .ok_or_else(|| "config was not flushed before apply".to_owned())?;
+                let pending = loaded
+                    .pending_changelog
+                    .ok_or_else(|| "pending_changelog missing on disk".to_owned())?;
+                if pending.version != expected_version {
+                    return Err(format!("unexpected pending version: {}", pending.version));
+                }
+                // Non-installer staging lock must have been released before apply runs.
+                let probe = open_existing_lock_nofollow(&lock_path_check)
+                    .map_err(|e| format!("open lock failed: {e}"))?;
+                probe
+                    .try_lock()
+                    .map_err(|e| format!("staging lock still held during apply: {e}"))?;
+                Ok(())
+            });
+
+        let mut tx = Tx::default();
+        confirm_restart(&mut state, &mut tx);
+        assert!(
+            wait_for_restart_completion(&mut state),
+            "restart should complete"
+        );
+        assert!(
+            !matches!(state.updater.phase, UpdatePhase::Failed { .. }),
+            "expected success, got {:?}",
+            state.updater.phase
+        );
+        assert_eq!(state.updater.dialog, None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn confirm_restart_failure_restores_pending_changelog_and_surfaces_error() {
+        let root = std::env::temp_dir().join(format!(
+            "mdx-restart-fail-test-{}-{}",
+            std::process::id(),
+            generate_staging_random_suffix()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let cfg_path = root.join("config.json");
+        let staging_dir = root.join("staging");
+        fs::create_dir_all(&staging_dir).unwrap();
+        let lock_file = acquire_staging_lock(&staging_dir).expect("acquire staging lock");
+
+        let prev_pending = PendingChangelog {
+            from_version: Some("0.1.0".to_owned()),
+            version: "0.1.5".to_owned(),
+            tag: "v0.1.5".to_owned(),
+            notes: "Previous notes".to_owned(),
+            html_url: String::new(),
+        };
+        let initial_cfg = crate::settings::PersistedConfig {
+            pending_changelog: Some(prev_pending.clone()),
+            ..Default::default()
+        };
+        crate::settings::save_config_to(&cfg_path, &initial_cfg).unwrap();
+
+        let mut state = State::default();
+        state.apply_loaded_config(cfg_path.clone(), Some(initial_cfg), None);
+        let release = test_release_info();
+        state.updater.phase = UpdatePhase::ReadyToRestart {
+            release: release.clone(),
+            staged_binary: staging_dir.join("mdx-v0.2.0-windows-x86_64-setup.exe"),
+            staging_dir: staging_dir.clone(),
+        };
+        state.updater.dialog = Some(UpdateDialogKind::ConfirmRestart);
+        state.updater.set_current_exe_for_test(root.join("mdx.exe"));
+        state.updater.set_staging_lock_for_test(lock_file);
+        state
+            .updater
+            .set_restart_runner_for_test(|_, _, _, _| Err("disk full".to_owned()));
+
+        let mut tx = Tx::default();
+        confirm_restart(&mut state, &mut tx);
+        // Installer payload keeps staging lock alive while in flight.
+        assert!(state.updater.has_staging_lock_for_test());
+        assert!(
+            wait_for_restart_completion(&mut state),
+            "failure should complete"
+        );
+
+        assert_eq!(
+            state.updater.phase,
+            UpdatePhase::Failed {
+                release,
+                message: "disk full".to_owned(),
+            }
+        );
+        assert_eq!(state.updater.dialog, Some(UpdateDialogKind::Error));
+        assert_eq!(state.pending_changelog, Some(prev_pending.clone()));
+        assert!(!state.updater.has_staging_lock_for_test());
+
+        state.flush_config_sync();
+        let reloaded = crate::settings::load_config_from(&cfg_path).expect("reload config");
+        assert_eq!(reloaded.pending_changelog, Some(prev_pending));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn confirm_restart_recovers_if_worker_panics() {
+        let mut state = State::default();
+        let release = test_release_info();
+        state.updater.set_ready_for_test(release.clone());
+        state.updater.dialog = Some(UpdateDialogKind::ConfirmRestart);
+        state
+            .updater
+            .set_current_exe_for_test(PathBuf::from("/tmp/fake-mdx"));
+        state
+            .updater
+            .set_restart_runner_for_test(|_, _, _, _| panic!("simulated worker panic"));
+
+        let mut tx = Tx::default();
+        confirm_restart(&mut state, &mut tx);
+        assert!(
+            wait_for_restart_completion(&mut state),
+            "disconnected worker should be detected"
+        );
+        assert!(matches!(
+            state.updater.phase,
+            UpdatePhase::Failed { ref release, ref message }
+            if release.version == "0.2.0" && message.contains("exited unexpectedly")
+        ));
+        assert_eq!(state.updater.dialog, Some(UpdateDialogKind::Error));
     }
 }
