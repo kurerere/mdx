@@ -103,7 +103,7 @@ fn main() {
     .on_quit_request(handle_quit_request)
     .on_close(windows::handle_window_close)
     .on_quit(|s, _| {
-        s.persist_config();
+        s.flush_config_sync();
         rune::release_instance();
     });
 

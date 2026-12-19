@@ -5632,6 +5632,7 @@ mod suite {
         rt.pointer_up(hx + 64.0, hy);
         rt.frame(1.0 / 60.0);
         let expected_outline_w = rt.state.outline_width;
+        rt.state.flush_config_sync();
 
         let mut restored = State::default();
         restored.load_config(cfg_path.clone(), None);
@@ -5899,6 +5900,7 @@ mod suite {
             poll_app(s, tx.clock(), tx);
         });
         assert!(rt.state.window_config_save_at.is_none());
+        rt.state.flush_config_sync();
         let saved = settings::load_config_from(&cfg_path).expect("debounced config saved");
         assert_eq!(saved.window_width, Some(1500.0));
         assert_eq!(saved.window_height, Some(950.0));
@@ -5974,6 +5976,7 @@ mod suite {
         rt.update(|s, tx| {
             poll_app(s, tx.clock(), tx);
         });
+        rt.state.flush_config_sync();
         let saved_max = settings::load_config_from(&cfg_path).expect("maximized config saved");
         assert_eq!(
             startup_window_config(Some(&saved_max)),
@@ -7179,6 +7182,7 @@ mod suite {
         );
 
         // Verify persisted config loads back with custom Reload = f5.
+        rt.state.flush_config_sync();
         let mut reloaded_state = State::default();
         reloaded_state.load_config(cfg_path.clone(), None);
         assert_eq!(
@@ -7846,5 +7850,352 @@ mod suite {
             single_median < full_median,
             "expected single-block refresh ({single_median:?}) to be faster than full refresh ({full_median:?})"
         );
+    }
+
+    #[test]
+    fn benchmark_source_mode_large_document_history() {
+        let line = "# Section Heading\n\nLorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor.\n\n";
+        let mut fixture = String::with_capacity(2 * 1024 * 1024 + 1024);
+        while fixture.len() < 2 * 1024 * 1024 {
+            fixture.push_str(line);
+        }
+
+        // 1. 500 sequential keystroke cycles (ensure_source_snapshot, 1-byte insert, commit_source_snapshot).
+        let mut doc = OpenDocument::new(fixture.clone(), DocumentOrigin::Untitled);
+        let end_pos = doc.edit.text.len();
+        doc.edit.set_caret(end_pos);
+        doc.ensure_source_snapshot();
+        let t0 = std::time::Instant::now();
+        for _ in 0..500 {
+            doc.ensure_source_snapshot();
+            doc.edit.insert("a");
+            doc.commit_source_snapshot();
+        }
+        let keystroke_elapsed = t0.elapsed();
+
+        // 2. 50 undo/redo cycles on 50 non-coalesced edits.
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let mut d = OpenDocument::new(fixture.clone(), DocumentOrigin::Untitled);
+            let pos = d.edit.text.len();
+            d.edit.set_caret(pos);
+            for i in 0..50 {
+                d.ensure_source_snapshot();
+                d.edit.insert(if i % 2 == 0 { "x" } else { "y" });
+                d.commit_source_snapshot_with_coalesce(false);
+            }
+            *open_document_mut(s) = d;
+        });
+        let t1 = std::time::Instant::now();
+        rt.update(|s, tx| {
+            let d = open_document_mut(s);
+            for _ in 0..50 {
+                assert!(d.apply_undo(tx));
+            }
+            for _ in 0..50 {
+                assert!(d.apply_redo(tx));
+            }
+        });
+        let undo_redo_elapsed = t1.elapsed();
+
+        // 3. Retained bytes across 200 non-coalesced SourceText entries.
+        let mut mem_doc = OpenDocument::new(fixture, DocumentOrigin::Untitled);
+        let pos = mem_doc.edit.text.len();
+        mem_doc.edit.set_caret(pos);
+        for _ in 0..crate::history::MAX_HISTORY_ENTRIES {
+            mem_doc.ensure_source_snapshot();
+            mem_doc.edit.insert("z");
+            mem_doc.commit_source_snapshot_with_coalesce(false);
+        }
+        let retained_bytes = mem_doc.history.source_text_heap_bytes();
+        eprintln!(
+            "BENCHMARK 2MB: 500_keystrokes={:?}, 50_undo_redo={:?}, 200_entries_bytes={}",
+            keystroke_elapsed, undo_redo_elapsed, retained_bytes
+        );
+        assert!(
+            retained_bytes < 1024 * 1024,
+            "expected < 1 MB retained across 200 edits on 2 MB doc, got {retained_bytes} bytes"
+        );
+    }
+
+    #[test]
+    fn source_mode_delta_history_preserves_text_caret_and_dirty_across_all_edit_paths() {
+        let initial = "# Café 🌍\r\n\r\nfoo bar foo\r\n";
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let doc = OpenDocument::new(initial.to_owned(), DocumentOrigin::Untitled);
+            *open_document_mut(s) = doc;
+        });
+
+        // 1. Coalesced typing burst + UTF-8 + backspace, with caret tracking.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            let pos = doc.edit.text.find("bar").unwrap();
+            doc.edit.set_caret(pos);
+            doc.ensure_source_snapshot();
+            // Redundant ensure_source_snapshot at same rev updates caret without clobbering snapshot.
+            doc.ensure_source_snapshot();
+            doc.edit.insert("你");
+            doc.commit_source_snapshot();
+            doc.ensure_source_snapshot();
+            doc.edit.insert("好");
+            doc.commit_source_snapshot();
+            doc.ensure_source_snapshot();
+            let focus = doc.edit.focus;
+            let prev = doc.edit.text.floor_char_boundary(focus - 1);
+            doc.edit.set_selection(prev, focus);
+            doc.edit.insert("");
+            doc.commit_source_snapshot();
+        });
+        let after_typing = open_document(&rt.state).markdown_text();
+        assert_eq!(after_typing, "# Café 🌍\r\n\r\nfoo 你bar foo\r\n");
+        assert!(open_document(&rt.state).is_dirty());
+        assert_eq!(open_document(&rt.state).history.undo_len(), 1);
+
+        // 2. Source-mode replace_current_match.
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.open_find_replace(true, tx);
+            doc.find_replace.query = rune::TextEdit::new("foo");
+            doc.find_replace.replacement = rune::TextEdit::new("baz");
+            doc.sync_find_matches();
+            assert!(doc.replace_current_match(tx));
+        });
+        let after_replace_one = open_document(&rt.state).markdown_text();
+        assert_eq!(after_replace_one, "# Café 🌍\r\n\r\nbaz 你bar foo\r\n");
+        assert_eq!(open_document(&rt.state).history.undo_len(), 2);
+
+        // 3. Source-mode replace_all_matches.
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.find_replace.query = rune::TextEdit::new("o");
+            doc.find_replace.replacement = rune::TextEdit::new("0");
+            doc.sync_find_matches();
+            let replaced = doc.replace_all_matches(tx);
+            assert_eq!(replaced, 2);
+        });
+        let after_replace_all = open_document(&rt.state).markdown_text();
+        assert_eq!(after_replace_all, "# Café 🌍\r\n\r\nbaz 你bar f00\r\n");
+        assert_eq!(open_document(&rt.state).history.undo_len(), 3);
+
+        // 4. Source-mode image drop path (ensure_source_snapshot + insert + commit_source_snapshot).
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            let end = doc.edit.text.len();
+            doc.edit.set_caret(end);
+            doc.ensure_source_snapshot();
+            doc.edit.insert("![img](pic.png)");
+            doc.commit_source_snapshot();
+        });
+        let after_drop = open_document(&rt.state).markdown_text();
+        assert_eq!(
+            after_drop,
+            "# Café 🌍\r\n\r\nbaz 你bar f00\r\n![img](pic.png)"
+        );
+        assert_eq!(open_document(&rt.state).history.undo_len(), 4);
+
+        let undo = |rt: &mut Runtime<State>| {
+            rt.update(|s, tx| assert!(open_document_mut(s).apply_undo(tx)));
+        };
+        let redo = |rt: &mut Runtime<State>| {
+            rt.update(|s, tx| assert!(open_document_mut(s).apply_redo(tx)));
+        };
+
+        // Undo all 4 steps and verify exact text, caret, and dirty state.
+        undo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), after_replace_all);
+        assert_eq!(open_document(&rt.state).edit.focus, after_replace_all.len());
+
+        undo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), after_replace_one);
+
+        undo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), after_typing);
+
+        undo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), initial);
+        assert_eq!(
+            open_document(&rt.state).edit.focus,
+            initial.find("bar").unwrap()
+        );
+        assert!(!open_document(&rt.state).is_dirty());
+
+        // Redo all 4 steps and verify byte-identical restoration.
+        redo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), after_typing);
+        assert!(open_document(&rt.state).is_dirty());
+
+        redo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), after_replace_one);
+
+        redo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), after_replace_all);
+
+        redo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), after_drop);
+        assert_eq!(open_document(&rt.state).edit.focus, after_drop.len());
+    }
+
+    #[test]
+    fn config_writer_coalesces_rapid_burst_and_persists_final_snapshot() {
+        let dir = std::env::temp_dir().join(format!("mdx-cfg-coalesce-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+
+        let mut state = State::default();
+        state.load_config(cfg_path.clone(), None);
+        assert!(!state.config_writer.has_worker());
+
+        for i in 0..20 {
+            state.outline_width = 200.0 + i as f32;
+            state.persist_config();
+        }
+        state.flush_config_sync();
+
+        let loaded = settings::load_config_from(&cfg_path).expect("final snapshot persisted");
+        assert_eq!(loaded.outline_width, 219.0);
+        assert!(
+            state.config_write_count() >= 1 && state.config_write_count() < 20,
+            "expected coalescing (<20 writes), got {}",
+            state.config_write_count()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_config_deduplicates_unchanged_snapshots_and_shutdown_sequence() {
+        let dir = std::env::temp_dir().join(format!("mdx-cfg-dedup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+
+        // Calling persist_config twice with identical state writes to disk only once.
+        let mut state = State::default();
+        state.load_config(cfg_path.clone(), None);
+        state.appearance.theme = Theme::Dark;
+        state.persist_config();
+        state.persist_config();
+        state.flush_config_sync();
+        assert_eq!(state.config_write_count(), 1);
+        let saved = settings::load_config_from(&cfg_path).expect("saved dark theme");
+        assert_eq!(saved.theme, Theme::Dark);
+
+        // Loading an unchanged config and running close/quit handlers performs 0 disk writes.
+        let mut loaded_state = State::default();
+        loaded_state.load_config(cfg_path.clone(), None);
+        let mut rt = Runtime::new(
+            loaded_state,
+            view,
+            DEFAULT_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            assert_eq!(handle_close_request(s, tx), rune::CloseResponse::Close);
+            assert_eq!(handle_quit_request(s, tx), rune::QuitResponse::Quit);
+            execute_close_action_force(s, UnsavedConfirmAction::CloseWindow, tx);
+            execute_close_action_force(s, UnsavedConfirmAction::QuitApp, tx);
+            windows::handle_window_close(s, tx);
+            s.flush_config_sync();
+        });
+        assert_eq!(rt.state.config_write_count(), 0);
+        assert!(!rt.state.config_writer.has_worker());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_initial_paths_batches_multi_file_config_write() {
+        let dir = std::env::temp_dir().join(format!("mdx-cfg-batch-init-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let cfg_path = dir.join("config.json");
+
+        let mut files = Vec::new();
+        for i in 0..10 {
+            let p = dir.join(format!("doc-{i}.md"));
+            std::fs::write(&p, format!("# Doc {i}\n")).expect("write temp doc");
+            files.push(p);
+        }
+
+        let mut state = State::default();
+        state.load_config(cfg_path.clone(), None);
+        open_initial_paths(&mut state, &files);
+        state.flush_config_sync();
+
+        assert_eq!(state.config_write_count(), 1);
+        let expected_recent: Vec<PathBuf> = files.iter().rev().take(5).cloned().collect();
+        assert_eq!(state.recent, expected_recent);
+        let loaded = settings::load_config_from(&cfg_path).expect("batched config saved");
+        assert_eq!(loaded.recent, expected_recent);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_external_paths_batches_multi_file_config_write() {
+        let dir = std::env::temp_dir().join(format!("mdx-cfg-batch-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let cfg_path = dir.join("config.json");
+
+        let mut files = Vec::new();
+        for i in 0..6 {
+            let p = dir.join(format!("ext-{i}.md"));
+            std::fs::write(&p, format!("# Ext {i}\n")).expect("write temp doc");
+            files.push(p);
+        }
+
+        let mut state = State::default();
+        state.load_config(cfg_path.clone(), None);
+        let mut rt = Runtime::new(
+            state,
+            view,
+            DEFAULT_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            windows::open_external_paths(s, &files, tx);
+            s.flush_config_sync();
+        });
+
+        assert_eq!(rt.state.config_write_count(), 1);
+        let expected_recent: Vec<PathBuf> = files.iter().rev().take(5).cloned().collect();
+        let loaded = settings::load_config_from(&cfg_path).expect("batched external config saved");
+        assert_eq!(loaded.recent, expected_recent);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_config_sync_persists_pending_changelog_for_relaunch() {
+        let dir = std::env::temp_dir().join(format!("mdx-cfg-relaunch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+
+        let mut state = State::default();
+        state.load_config(cfg_path.clone(), None);
+        let pending = updater::PendingChangelog {
+            from_version: Some("0.1.8".to_owned()),
+            version: "0.1.9".to_owned(),
+            tag: "v0.1.9".to_owned(),
+            notes: "Release notes".to_owned(),
+            html_url: "https://github.com/kurerere/mdx/releases/tag/v0.1.9".to_owned(),
+        };
+        state.pending_changelog = Some(pending.clone());
+        state.flush_config_sync();
+
+        assert_eq!(state.config_write_count(), 1);
+        let loaded = settings::load_config_from(&cfg_path).expect("relaunch config flushed");
+        assert_eq!(loaded.pending_changelog, Some(pending));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
