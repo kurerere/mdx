@@ -2,8 +2,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use rune::{
-    Cursor, El, Icon, Key, TextEdit, TextHighlight, TextStyle, Tx, col, el, icon, row, text,
-    text_input,
+    El, Icon, Key, TextEdit, TextHighlight, TextStyle, Tx, col, el, icon, row, text, text_input,
 };
 use rune_kit::{Kit, glyphs};
 
@@ -486,8 +485,6 @@ fn bar_icon_button(
     let fg = if enabled { c.icon_muted } else { c.text_faint };
     let mut btn = row()
         .key(key)
-        .role("button")
-        .label(label)
         .help(label)
         .w(24.0)
         .h(24.0)
@@ -495,13 +492,9 @@ fn bar_icon_button(
         .radius(6.0)
         .child(icon(glyph, glyph_size).color(fg).a11y_hidden());
     if enabled {
-        btn = btn
-            .cursor(Cursor::Pointer)
-            .hover(c.hover)
-            .press(c.pressed)
-            .on_press(on_press);
+        btn = btn.hover(c.hover).press(c.pressed);
     }
-    btn
+    crate::ui::accessible_button(btn, label, enabled, k, on_press)
 }
 
 fn option_toggle_button(
@@ -517,22 +510,18 @@ fn option_toggle_button(
     let active_border = k.alpha(c.border_focus, if k.dark { 0.65 } else { 0.55 });
     let mut btn = row()
         .key(key)
-        .role("button")
-        .label(label)
         .help(label)
         .w(22.0)
         .h(22.0)
         .center()
         .radius(5.0)
-        .cursor(Cursor::Pointer)
         .hover(c.hover)
         .press(c.pressed)
-        .on_press(on_press)
         .child(content);
     if active {
         btn = btn.fill(active_bg).border(1.0, active_border);
     }
-    btn
+    crate::ui::accessible_button(btn, label, true, k, on_press)
 }
 
 fn action_pill_button(
@@ -548,8 +537,6 @@ fn action_pill_button(
     let ink = if enabled { c.text_base } else { c.text_faint };
     let mut btn = row()
         .key(key)
-        .role("button")
-        .label(tooltip)
         .help(tooltip)
         .h(24.0)
         .px(8.0)
@@ -563,13 +550,9 @@ fn action_pill_button(
                 .a11y_hidden(),
         );
     if enabled {
-        btn = btn
-            .cursor(Cursor::Pointer)
-            .hover(c.hover)
-            .press(c.pressed)
-            .on_press(on_press);
+        btn = btn.hover(c.hover).press(c.pressed);
     }
-    btn
+    crate::ui::accessible_button(btn, tooltip, enabled, k, on_press)
 }
 
 pub(crate) fn find_replace_bar(document: &OpenDocument, lang: Language, k: &Kit) -> El {

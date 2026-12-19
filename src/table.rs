@@ -991,8 +991,6 @@ fn table_toolbar_button(
     let ink = if enabled { c.text_base } else { c.text_faint };
     let mut btn = row()
         .key(key)
-        .role("button")
-        .label(label)
         .h(24.0)
         .px(8.0)
         .center()
@@ -1005,13 +1003,9 @@ fn table_toolbar_button(
                 .a11y_hidden(),
         );
     if enabled {
-        btn = btn
-            .hover(c.hover)
-            .press(c.pressed)
-            .cursor(Cursor::Pointer)
-            .on_press(on_press);
+        btn = btn.hover(c.hover).press(c.pressed);
     }
-    btn
+    crate::ui::accessible_button(btn, label, enabled, k, on_press)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1063,13 +1057,45 @@ fn table_cell_widget(
         if !hls.is_empty() {
             display = display.text_highlights(hls);
         }
-        return col()
+        let cell_el = col()
             .key(cell_key(block_id, r, c_idx))
             .label(table_cell_label(lang, r + 1, c_idx + 1))
             .w_full()
             .min_h(21.0)
             .justify_center()
             .cursor(Cursor::Text)
+            .focusable(true)
+            .press_on_return()
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                if tx.mods().shift {
+                    return;
+                }
+                if let Some(doc) = s.active_document_mut() {
+                    if doc.selection.is_some() {
+                        return;
+                    }
+                    if doc.focused_block == Some(block_id)
+                        && doc
+                            .blocks
+                            .with_block_by_id(block_id, doc.focused_block, |b| match b {
+                                EditorBlock::Table { table, .. } => table.active_cell == (r, c_idx),
+                                _ => false,
+                            })
+                            .unwrap_or(false)
+                    {
+                        return;
+                    }
+                    doc.selection = None;
+                    doc.selection_drag = None;
+                    doc.clear_editor_focus();
+                    doc.focused_block = Some(block_id);
+                    if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
+                        let key = table.focus_cell(block_id, r, c_idx);
+                        doc.bump_block_rev(block_id);
+                        tx.focus(key, false);
+                    }
+                }
+            })
             .on_drag(move |s: &mut State, d: &mut Drag, tx| {
                 if d.phase != Phase::Down || d.touch() {
                     return;
@@ -1177,6 +1203,7 @@ fn table_cell_widget(
                 tx.focus(cell_key(block_id, r, c_idx), false);
             })
             .child(display);
+        return k.focus_ring(cell_el, 2.0, 2.0);
     }
     let mut field = text_input(cell, style)
         .key(cell_key(block_id, r, c_idx))

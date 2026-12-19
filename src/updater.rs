@@ -1999,17 +1999,23 @@ fn render_release_notes(
         })
         .build(k);
 
-    let scroller = col()
-        .w_full()
-        .max_h(max_height)
-        .padding(12.0)
-        .radius(8.0)
-        .fill(k.c.layer_02)
-        .border(0.5, k.c.border_muted)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(md);
+    let scroller = k.focus_ring(
+        col()
+            .key(format!("{key}-scroll"))
+            .w_full()
+            .max_h(max_height)
+            .padding(12.0)
+            .radius(8.0)
+            .fill(k.c.layer_02)
+            .border(0.5, k.c.border_muted)
+            .focusable(true)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(md),
+        2.0,
+        2.0,
+    );
 
     col()
         .key(key)

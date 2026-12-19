@@ -834,20 +834,14 @@ pub(crate) fn code_lang_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
         let row_key = option_key(choice);
         let mut item = row()
             .key(row_key)
-            .role("button")
-            .label(choice.label.clone())
             .w_full()
             .h(28.0)
             .px(8.0)
             .center_y()
             .justify_between()
             .radius(6.0)
-            .cursor(Cursor::Pointer)
             .hover(c.hover)
             .press(c.pressed)
-            .on_press(move |s: &mut State, tx: &mut Tx| {
-                apply_code_language(s, block_id, &lang_id, tx);
-            })
             .child(
                 text(choice.label.clone())
                     .font(k.ty.ui_compact)
@@ -865,6 +859,15 @@ pub(crate) fn code_lang_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
         if is_current {
             item = item.child(icon(k.glyph.check, 12.0).color(c.text_accent).a11y_hidden());
         }
+        let item = crate::ui::accessible_button(
+            item,
+            choice.label.clone(),
+            true,
+            k,
+            move |s: &mut State, tx: &mut Tx| {
+                apply_code_language(s, block_id, &lang_id, tx);
+            },
+        );
         list = list.child(item);
     }
 
