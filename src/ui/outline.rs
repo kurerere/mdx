@@ -78,7 +78,7 @@ pub(crate) fn outline_panel(
                 } else {
                     Color::TRANSPARENT
                 };
-                list = list.child(
+                list = list.child(crate::ui::focusable_button_ring(
                     row()
                         .key(row_key)
                         .role("button")
@@ -114,7 +114,8 @@ pub(crate) fn outline_panel(
                                 })
                                 .truncate(),
                         ),
-                );
+                    &panel_kit,
+                ));
             }
             list
         },
@@ -298,7 +299,7 @@ pub(crate) fn outline_minimap(
                         row().w(slot_w)
                     };
 
-                    rows = rows.child(
+                    rows = rows.child(crate::ui::focusable_button_ring(
                         row()
                             .key(row_key)
                             .role("button")
@@ -332,7 +333,8 @@ pub(crate) fn outline_minimap(
                                     .grow(1.0)
                                     .min_w(0.0),
                             ),
-                    );
+                        &minimap_kit,
+                    ));
                 }
                 rows
             },

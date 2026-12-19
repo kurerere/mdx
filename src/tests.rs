@@ -8484,6 +8484,201 @@ let c = 3;
         }
     }
 
+    #[test]
+    fn shared_focus_helpers_return_expected_colors_and_gutter_visibility() {
+        for dark in [false, true] {
+            let k = kit(dark);
+            let hairline = k.alpha(k.c.text_base, if dark { 0.16 } else { 0.10 });
+            assert!(colors_close(
+                focus_border_color(true, hairline, &k),
+                k.c.border_focus
+            ));
+            assert!(colors_close(
+                focus_border_color(false, hairline, &k),
+                hairline
+            ));
+        }
+
+        assert!(gutter_focus_visibility(Some(7), None, 7));
+        assert!(gutter_focus_visibility(None, Some(7), 7));
+        assert!(gutter_focus_visibility(Some(3), Some(7), 7));
+        assert!(!gutter_focus_visibility(Some(3), Some(5), 7));
+        assert!(!gutter_focus_visibility(None, None, 7));
+    }
+
+    #[test]
+    fn popover_text_inputs_switch_border_color_on_focus_and_blur() {
+        let mut rt = runtime();
+        let k = kit(false);
+        let hairline = k.alpha(k.c.text_base, 0.10);
+
+        // 1. Link popover (`link-url-input`): focus -> border_focus, blur -> hairline.
+        let para_id = open_document(&rt.state)
+            .blocks
+            .id_at(1)
+            .expect("paragraph block");
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active doc");
+            doc.focus_rich_block(para_id, None);
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(para_id)
+            {
+                edit.set_selection(0, 6);
+            }
+        });
+        rt.frame(0.0);
+        click(&mut rt, "format-link");
+
+        let link_info = element_info(&rt, "link-url-input");
+        assert!(
+            link_info
+                .border_color
+                .is_some_and(|c| colors_close(c, k.c.border_focus)),
+            "focused link-url-input must use border_focus, got {:?} (expected {:?}, focused={})",
+            link_info.border_color,
+            k.c.border_focus,
+            open_document(&rt.state)
+                .link_popover
+                .as_ref()
+                .map(|lp| lp.url_edit.focused)
+                .unwrap_or(false)
+        );
+
+        rt.update(|_, tx| tx.focus("settings-button", true));
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            !open_document(&rt.state)
+                .link_popover
+                .as_ref()
+                .expect("link popover still open")
+                .url_edit
+                .focused
+        );
+        assert!(
+            element_info(&rt, "link-url-input")
+                .border_color
+                .is_some_and(|c| colors_close(c, hairline)),
+            "blurred link-url-input must revert to hairline border"
+        );
+
+        rt.update(|_, tx| tx.focus("link-url-input", true));
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            element_info(&rt, "link-url-input")
+                .border_color
+                .is_some_and(|c| colors_close(c, k.c.border_focus)),
+            "refocused link-url-input must use border_focus"
+        );
+
+        // 2. Code language picker (`code-lang-search`): mounting modal focuses input via
+        // `on_focus_change`, updating `query.focused` from false -> true and using `border_focus`.
+        let code_id = (0..open_document(&rt.state).blocks.len())
+            .find_map(|i| {
+                let doc = open_document(&rt.state);
+                let id = doc.blocks.id_at(i)?;
+                doc.blocks.with_block(i, doc.focused_block, |b| {
+                    matches!(b, EditorBlock::Code { .. }).then_some(id)
+                })?
+            })
+            .expect("code block");
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().expect("active doc");
+            doc.link_popover = None;
+            let mut picker = crate::code_lang::CodeLangPickerState::new(code_id);
+            picker.query.focused = false;
+            doc.code_lang_picker = Some(picker);
+            tx.blur();
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            open_document(&rt.state)
+                .code_lang_picker
+                .as_ref()
+                .expect("code lang picker still open")
+                .query
+                .focused,
+            "focusing code-lang-search must set query.focused via on_focus_change"
+        );
+        assert!(
+            element_info(&rt, "code-lang-search")
+                .border_color
+                .is_some_and(|c| colors_close(c, k.c.border_focus)),
+            "focused code-lang-search must use border_focus"
+        );
+    }
+
+    #[test]
+    fn gutter_handle_keyboard_focus_reveals_unfocused_block_handles() {
+        let mut rt = runtime();
+        let block1_id = open_document(&rt.state)
+            .blocks
+            .id_at(1)
+            .expect("second block");
+        assert_eq!(open_document(&rt.state).focused_block, None);
+        assert_eq!(open_document(&rt.state).focused_gutter_block, None);
+
+        let (_, initial_opacity) = rt.presented("block-add-1").expect("block-add-1 presented");
+        assert!(
+            initial_opacity < 0.05,
+            "unfocused block gutter handle should start hidden, got opacity {initial_opacity}"
+        );
+
+        rt.update(|_, tx| tx.focus("block-add-1", true));
+        rt.frame(0.0);
+        assert_eq!(
+            open_document(&rt.state).focused_gutter_block,
+            Some(block1_id)
+        );
+        let (_, add_focused_opacity) = rt
+            .presented("block-add-1")
+            .expect("block-add-1 presented while focused");
+        assert!(
+            add_focused_opacity > 0.95,
+            "focused block-add handle should raise gutter opacity to 1.0, got {add_focused_opacity}"
+        );
+
+        // Tab from block-add-1 to block-drag-1 on the same block must keep handles visible.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Tab,
+                mods: Mods::NONE,
+            },
+        );
+        rt.frame(0.0);
+        assert_eq!(
+            open_document(&rt.state).focused_gutter_block,
+            Some(block1_id),
+            "moving focus from block-add to block-drag on the same block must keep focused_gutter_block set"
+        );
+        let (_, drag_focused_opacity) = rt
+            .presented("block-drag-1")
+            .expect("block-drag-1 presented while focused");
+        assert!(
+            drag_focused_opacity > 0.95,
+            "focused block-drag handle should keep gutter opacity at 1.0, got {drag_focused_opacity}"
+        );
+
+        // Moving focus outside the gutter clears focused_gutter_block and hides the handle again.
+        rt.update(|_, tx| tx.focus("settings-button", true));
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(open_document(&rt.state).focused_gutter_block, None);
+        let (_, blurred_opacity) = rt
+            .presented("block-add-1")
+            .expect("block-add-1 presented after blur");
+        assert!(
+            blurred_opacity < 0.05,
+            "gutter handle should hide again after blur, got {blurred_opacity}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn write_document_to_path_ignores_temp_symlinks_and_preserves_target_symlink_and_mode() {
@@ -8958,6 +9153,100 @@ let c = 3;
             after_page_down > start_y,
             "PageDown should scroll focused release notes container (start={start_y}, after={after_page_down})"
         );
+    }
+
+    #[test]
+    fn active_table_cell_renders_focus_border_in_light_and_dark_themes_without_shifting_geometry() {
+        for dark in [false, true] {
+            settings::register_bundled_fonts();
+            let env = Env {
+                system_dark: dark,
+                scale: 2.0,
+            };
+            let mut state = State::default();
+            state.appearance.theme = if dark { Theme::Dark } else { Theme::Light };
+            state.open_document_in_tab(OpenDocument::file(
+                TEST_SAMPLE.to_owned(),
+                PathBuf::from("README.md"),
+            ));
+            let mut rt = Runtime::new(state, view, DEFAULT_WINDOW_SIZE, env);
+            rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
+            rt.frame(0.0);
+
+            let table_id = (0..open_document(&rt.state).blocks.len())
+                .find_map(|i| {
+                    let doc = open_document(&rt.state);
+                    let id = doc.blocks.id_at(i)?;
+                    doc.blocks.with_block(i, doc.focused_block, |b| {
+                        matches!(b, EditorBlock::Table { .. }).then_some(id)
+                    })?
+                })
+                .expect("table block");
+            let active_wrap_key = format!("table-{table_id}-wrap-1-0");
+            let sibling_wrap_key = format!("table-{table_id}-wrap-1-1");
+            let unfocused_rect = element_info(&rt, &active_wrap_key).rect;
+
+            rt.update(|s, tx| {
+                let doc = s.active_document_mut().expect("active doc");
+                if let Some(EditorBlock::Table { table, .. }) =
+                    doc.blocks.materialize_by_id_mut(table_id)
+                {
+                    table.active_cell = (1, 0);
+                    if let Some(cell) = table.cell_mut(1, 0) {
+                        cell.focused = true;
+                    }
+                }
+                doc.focused_block = Some(table_id);
+                tx.focus(format!("table-{table_id}-cell-1-0"), false);
+            });
+            for _ in 0..30 {
+                rt.frame(1.0 / 60.0);
+            }
+            let out = rt.frame_snapshot(0.0);
+
+            let k = kit(dark);
+            let active_info = element_info(&rt, &active_wrap_key);
+            assert!(
+                active_info
+                    .border_color
+                    .is_some_and(|c| colors_close(c, k.c.border_focus)),
+                "active table cell must draw border_focus (dark={dark}), got {:?} (expected {:?}, focused_block={:?})",
+                active_info.border_color,
+                k.c.border_focus,
+                open_document(&rt.state).focused_block
+            );
+            assert!(
+                (active_info.rect[2] - unfocused_rect[2]).abs() <= 0.5,
+                "active table cell border must not shift column width (dark={dark}): before={}, after={}",
+                unfocused_rect[2],
+                active_info.rect[2]
+            );
+
+            let active_idx = rt
+                .elements()
+                .iter()
+                .position(|e| e.key.as_deref() == Some(active_wrap_key.as_str()))
+                .expect("active wrap element index");
+            let border_widths = out
+                .snapshot
+                .commands
+                .iter()
+                .find_map(|cmd| match cmd {
+                    PaintCommand::Border {
+                        element_index,
+                        widths,
+                        ..
+                    } if *element_index == Some(active_idx) => Some(*widths),
+                    _ => None,
+                })
+                .expect("active table cell border paint command");
+            assert_eq!(border_widths, [1.5, 1.5, 1.5, 1.5]);
+
+            assert!(
+                element_info(&rt, &sibling_wrap_key).border_color.is_none(),
+                "inactive sibling table cell must not draw focus border (dark={dark})"
+            );
+        }
     }
 
     #[test]
