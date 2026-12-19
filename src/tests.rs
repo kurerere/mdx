@@ -1604,6 +1604,8 @@ mod suite {
         click(&mut rt, "settings-button");
 
         click(&mut rt, "code-font-picker-trigger");
+        settings::wait_for_system_fonts();
+        rt.frame(1.0 / 60.0);
         assert!(
             rt.state
                 .settings
@@ -1875,6 +1877,8 @@ mod suite {
         let mut rt = runtime();
         click(&mut rt, "settings-button");
         click(&mut rt, "code-font-picker-trigger");
+        settings::wait_for_system_fonts();
+        rt.frame(1.0 / 60.0);
 
         let target_font = rune::text::installed_families()
             .iter()
@@ -1913,6 +1917,38 @@ mod suite {
             tx.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
         });
         rt.frame(0.0);
+    }
+
+    #[test]
+    fn settings_dialog_only_builds_active_section_widgets() {
+        let mut rt = runtime();
+        click(&mut rt, "settings-button");
+
+        // Appearance is active initially.
+        assert!(rt.find("theme-card-light").is_some());
+        assert!(rt.find("theme-card-dark").is_some());
+        assert!(rt.find("code-font-picker-trigger").is_some());
+        assert!(rt.find("base-font-picker-trigger").is_some());
+
+        // Switching to General unmounts Appearance widgets and mounts General widgets.
+        click(&mut rt, "settings-nav-general");
+        assert!(rt.find("setting-default-editor").is_some());
+        assert!(rt.find("theme-card-light").is_none());
+        assert!(rt.find("theme-card-dark").is_none());
+        assert!(rt.find("code-font-picker-trigger").is_none());
+        assert!(rt.find("base-font-picker-trigger").is_none());
+
+        // Switching to Shortcuts keeps Appearance widgets unmounted.
+        click(&mut rt, "settings-nav-shortcuts");
+        assert!(rt.find("shortcuts-reset-all").is_some());
+        assert!(rt.find("theme-card-light").is_none());
+        assert!(rt.find("code-font-picker-trigger").is_none());
+
+        // Switching back to Appearance remounts them cleanly.
+        click(&mut rt, "settings-nav-appearance");
+        assert!(rt.find("theme-card-light").is_some());
+        assert!(rt.find("code-font-picker-trigger").is_some());
+        assert!(rt.find("base-font-picker-trigger").is_some());
     }
 
     #[test]
