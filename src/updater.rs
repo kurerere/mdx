@@ -1010,12 +1010,19 @@ fn create_staging_dir_with(
     pid: u32,
     mut next_suffix: impl FnMut() -> String,
 ) -> Result<PathBuf, String> {
-    let mut builder = DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
+    let builder = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = DirBuilder::new();
+            builder.mode(0o700);
+            builder
+        }
+        #[cfg(not(unix))]
+        {
+            DirBuilder::new()
+        }
+    };
 
     for _ in 0..MAX_STAGING_DIR_ATTEMPTS {
         let suffix = next_suffix();
