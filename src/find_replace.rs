@@ -274,110 +274,234 @@ fn passes_whole_word(haystack: &str, start: usize, end: usize) -> bool {
     left_ok && right_ok
 }
 
-pub(crate) fn find_matches_in_str(
-    haystack: &str,
-    query: &str,
+#[derive(Clone, Debug)]
+pub(crate) struct PreparedQuery<'a> {
+    query: &'a str,
+    query_lower: String,
+    query_is_ascii: bool,
     case_sensitive: bool,
     whole_word: bool,
-) -> Vec<Range<usize>> {
-    if query.is_empty() || haystack.is_empty() {
-        return Vec::new();
-    }
+}
 
-    let mut matches = Vec::new();
-    if case_sensitive {
-        for (s, part) in haystack.match_indices(query) {
-            let e = s + part.len();
-            if !whole_word || passes_whole_word(haystack, s, e) {
-                matches.push(s..e);
-            }
-        }
-        return matches;
-    }
-
-    if haystack.is_ascii() && query.is_ascii() {
-        let hay_lower = haystack.to_ascii_lowercase();
-        let q_lower = query.to_ascii_lowercase();
-        let mut pos = 0usize;
-        while let Some(rel) = hay_lower[pos..].find(&q_lower) {
-            let s = pos + rel;
-            let e = s + q_lower.len();
-            if !whole_word || passes_whole_word(haystack, s, e) {
-                matches.push(s..e);
-            }
-            pos = e;
-        }
-        return matches;
-    }
-
-    let q_lower = query.to_lowercase();
-    if q_lower.is_empty() {
-        return matches;
-    }
-
-    let mut hay_lower = String::with_capacity(haystack.len());
-    let mut lower_starts = vec![None; haystack.len() + 1];
-    let mut lower_ends = vec![None; haystack.len() + 1];
-    for (orig_start, ch) in haystack.char_indices() {
-        let orig_end = orig_start + ch.len_utf8();
-        let l_start = hay_lower.len();
-        for lc in ch.to_lowercase() {
-            hay_lower.push(lc);
-        }
-        let l_end = hay_lower.len();
-        if l_start >= lower_starts.len() {
-            lower_starts.resize(l_start + 1, None);
-        }
-        if l_end >= lower_ends.len() {
-            lower_ends.resize(l_end + 1, None);
-        }
-        lower_starts[l_start] = Some(orig_start);
-        lower_ends[l_end] = Some(orig_end);
-    }
-
-    let mut pos = 0usize;
-    while pos < hay_lower.len() {
-        let Some(rel) = hay_lower[pos..].find(&q_lower) else {
-            break;
-        };
-        let m_start = pos + rel;
-        let m_end = m_start + q_lower.len();
-        if let (Some(orig_s), Some(orig_e)) = (
-            lower_starts.get(m_start).copied().flatten(),
-            lower_ends.get(m_end).copied().flatten(),
-        ) {
-            if !whole_word || passes_whole_word(haystack, orig_s, orig_e) {
-                matches.push(orig_s..orig_e);
-            }
-            pos = m_end;
+impl<'a> PreparedQuery<'a> {
+    pub(crate) fn new(query: &'a str, case_sensitive: bool, whole_word: bool) -> Self {
+        let query_is_ascii = query.is_ascii();
+        let query_lower = if case_sensitive || query.is_empty() {
+            String::new()
+        } else if query_is_ascii {
+            query.to_ascii_lowercase()
         } else {
+            query.to_lowercase()
+        };
+        Self {
+            query,
+            query_lower,
+            query_is_ascii,
+            case_sensitive,
+            whole_word,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.query.is_empty() || (!self.case_sensitive && self.query_lower.is_empty())
+    }
+
+    pub(crate) fn find_matches(&self, haystack: &str) -> Vec<Range<usize>> {
+        if self.is_empty() || haystack.is_empty() {
+            return Vec::new();
+        }
+
+        let mut matches = Vec::new();
+        if self.case_sensitive {
+            for (s, part) in haystack.match_indices(self.query) {
+                let e = s + part.len();
+                if !self.whole_word || passes_whole_word(haystack, s, e) {
+                    matches.push(s..e);
+                }
+            }
+            return matches;
+        }
+
+        if haystack.is_ascii() && self.query_is_ascii {
+            let hay_bytes = haystack.as_bytes();
+            let q_bytes = self.query_lower.as_bytes();
+            let q_len = q_bytes.len();
+            if hay_bytes.len() >= q_len {
+                let first = q_bytes[0];
+                let mut pos = 0usize;
+                let max_start = hay_bytes.len() - q_len;
+                while pos <= max_start {
+                    if hay_bytes[pos].to_ascii_lowercase() == first
+                        && hay_bytes[pos..pos + q_len].eq_ignore_ascii_case(q_bytes)
+                    {
+                        let e = pos + q_len;
+                        if !self.whole_word || passes_whole_word(haystack, pos, e) {
+                            matches.push(pos..e);
+                        }
+                        pos = e;
+                    } else {
+                        pos += 1;
+                    }
+                }
+            }
+            return matches;
+        }
+
+        let mut hay_lower = String::with_capacity(haystack.len());
+        for ch in haystack.chars() {
+            for lc in ch.to_lowercase() {
+                hay_lower.push(lc);
+            }
+        }
+        if !hay_lower.contains(&self.query_lower) {
+            return matches;
+        }
+
+        let mut lower_starts = vec![None; hay_lower.len() + 1];
+        let mut lower_ends = vec![None; hay_lower.len() + 1];
+        let mut l_cursor = 0usize;
+        for (orig_start, ch) in haystack.char_indices() {
+            let orig_end = orig_start + ch.len_utf8();
+            let l_start = l_cursor;
+            for lc in ch.to_lowercase() {
+                l_cursor += lc.len_utf8();
+            }
+            let l_end = l_cursor;
+            lower_starts[l_start] = Some(orig_start);
+            lower_ends[l_end] = Some(orig_end);
+        }
+
+        let mut pos = 0usize;
+        while pos < hay_lower.len() {
+            let Some(rel) = hay_lower[pos..].find(&self.query_lower) else {
+                break;
+            };
+            let m_start = pos + rel;
+            let m_end = m_start + self.query_lower.len();
+            if let (Some(orig_s), Some(orig_e)) = (
+                lower_starts.get(m_start).copied().flatten(),
+                lower_ends.get(m_end).copied().flatten(),
+            ) {
+                if !self.whole_word || passes_whole_word(haystack, orig_s, orig_e) {
+                    matches.push(orig_s..orig_e);
+                }
+                pos = m_end;
+            } else {
+                let step = hay_lower[m_start..]
+                    .chars()
+                    .next()
+                    .map_or(1, char::len_utf8);
+                pos = m_start + step;
+            }
+        }
+        matches
+    }
+
+    pub(crate) fn contains_match(&self, haystack: &str) -> bool {
+        if self.is_empty() || haystack.is_empty() {
+            return false;
+        }
+
+        if self.case_sensitive {
+            return haystack.contains(self.query);
+        }
+
+        if haystack.is_ascii() && self.query_is_ascii {
+            let hay_bytes = haystack.as_bytes();
+            let q_bytes = self.query_lower.as_bytes();
+            let q_len = q_bytes.len();
+            if hay_bytes.len() < q_len {
+                return false;
+            }
+            let first = q_bytes[0];
+            let max_start = hay_bytes.len() - q_len;
+            for pos in 0..=max_start {
+                if hay_bytes[pos].to_ascii_lowercase() == first
+                    && hay_bytes[pos..pos + q_len].eq_ignore_ascii_case(q_bytes)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        let mut hay_lower = String::with_capacity(haystack.len());
+        for ch in haystack.chars() {
+            for lc in ch.to_lowercase() {
+                hay_lower.push(lc);
+            }
+        }
+        if !hay_lower.contains(&self.query_lower) {
+            return false;
+        }
+
+        let mut lower_starts = vec![false; hay_lower.len() + 1];
+        let mut lower_ends = vec![false; hay_lower.len() + 1];
+        let mut l_cursor = 0usize;
+        for ch in haystack.chars() {
+            let l_start = l_cursor;
+            for lc in ch.to_lowercase() {
+                l_cursor += lc.len_utf8();
+            }
+            lower_starts[l_start] = true;
+            lower_ends[l_cursor] = true;
+        }
+
+        let mut pos = 0usize;
+        while pos < hay_lower.len() {
+            let Some(rel) = hay_lower[pos..].find(&self.query_lower) else {
+                return false;
+            };
+            let m_start = pos + rel;
+            let m_end = m_start + self.query_lower.len();
+            if lower_starts.get(m_start).copied().unwrap_or(false)
+                && lower_ends.get(m_end).copied().unwrap_or(false)
+            {
+                return true;
+            }
             let step = hay_lower[m_start..]
                 .chars()
                 .next()
                 .map_or(1, char::len_utf8);
             pos = m_start + step;
         }
+        false
     }
-    matches
+
+    pub(crate) fn raw_slice_might_match(&self, raw: &str, allow_inline_fallback: bool) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        if allow_inline_fallback
+            && raw
+                .bytes()
+                .any(|b| matches!(b, b'*' | b'_' | b'`' | b'[' | b'~' | b'\\' | b'&' | b'<'))
+        {
+            return true;
+        }
+        self.contains_match(raw)
+    }
 }
 
+#[allow(dead_code)]
+pub(crate) fn find_matches_in_str(
+    haystack: &str,
+    query: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+) -> Vec<Range<usize>> {
+    PreparedQuery::new(query, case_sensitive, whole_word).find_matches(haystack)
+}
+
+#[allow(dead_code)]
 pub(crate) fn raw_slice_might_match(
     raw: &str,
     query: &str,
     case_sensitive: bool,
     allow_inline_fallback: bool,
 ) -> bool {
-    if query.is_empty() {
-        return false;
-    }
-    if allow_inline_fallback
-        && raw
-            .bytes()
-            .any(|b| matches!(b, b'*' | b'_' | b'`' | b'[' | b'~' | b'\\' | b'&' | b'<'))
-    {
-        return true;
-    }
-    !find_matches_in_str(raw, query, case_sensitive, false).is_empty()
+    PreparedQuery::new(query, case_sensitive, false)
+        .raw_slice_might_match(raw, allow_inline_fallback)
 }
 
 fn bar_icon_button(
@@ -887,5 +1011,42 @@ mod tests {
         assert!(!raw_slice_might_match("plain text", "foobar", false, true));
         assert!(raw_slice_might_match("Plain Text", "text", false, false));
         assert!(!raw_slice_might_match("Plain Text", "text", true, false));
+    }
+
+    #[test]
+    fn prepared_query_matches_find_matches_in_str_across_unicode_and_modes() {
+        let cases = [
+            ("Hello hello HELLO", "hello"),
+            ("foo foobar bar_foo foo", "foo"),
+            ("aaaa", "aa"),
+            ("中文搜索与替换，再次搜索", "搜索"),
+            ("AİB i C", "İ"),
+            ("AİB i C", "i"),
+            ("AİB C", "i"),
+            ("Markdown **bold** text", "markdown"),
+            ("", "query"),
+            ("non-empty", ""),
+        ];
+        for (haystack, query) in cases {
+            for case_sensitive in [false, true] {
+                for whole_word in [false, true] {
+                    let prepared = PreparedQuery::new(query, case_sensitive, whole_word);
+                    let expected = find_matches_in_str(haystack, query, case_sensitive, whole_word);
+                    assert_eq!(
+                        prepared.find_matches(haystack),
+                        expected,
+                        "mismatch for haystack={haystack:?} query={query:?} cs={case_sensitive} ww={whole_word}"
+                    );
+                }
+                let prepared_prefilter = PreparedQuery::new(query, case_sensitive, false);
+                let expected_contains =
+                    !find_matches_in_str(haystack, query, case_sensitive, false).is_empty();
+                assert_eq!(
+                    prepared_prefilter.contains_match(haystack),
+                    expected_contains,
+                    "contains_match mismatch for haystack={haystack:?} query={query:?} cs={case_sensitive}"
+                );
+            }
+        }
     }
 }

@@ -314,7 +314,7 @@ fn rich_focused_field(
                 } else {
                     doc.refresh_single_block_metadata(block_id);
                 }
-                doc.mark_blocks_modified();
+                doc.mark_block_modified(block_id);
                 doc.commit_edit_snapshot(block_id, None, !full_refresh);
             }
         })
@@ -348,7 +348,7 @@ fn rich_focused_field(
                     } else {
                         doc.refresh_single_block_metadata(block_id);
                     }
-                    doc.mark_blocks_modified();
+                    doc.mark_block_modified(block_id);
                     doc.commit_edit_snapshot(block_id, None, false);
                     s.error = None;
                     true

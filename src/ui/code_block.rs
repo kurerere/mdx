@@ -406,7 +406,7 @@ pub(crate) fn render_code_editor_card(
             if let Some(doc) = s.active_document_mut() {
                 doc.bump_block_rev(block_id);
                 doc.refresh_single_block_metadata(block_id);
-                doc.mark_blocks_modified();
+                doc.mark_block_modified(block_id);
                 doc.commit_edit_snapshot(block_id, None, true);
             }
         })
