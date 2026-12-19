@@ -121,7 +121,9 @@ pub enum DefaultEditorFeedback {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DefaultEditorUiState {
-    pub status: DefaultEditorStatus,
+    pub status: Option<DefaultEditorStatus>,
+    pub checking: bool,
+    pub setting: bool,
     pub feedback: Option<DefaultEditorFeedback>,
 }
 
@@ -524,6 +526,8 @@ type FontWakeCallback = Box<dyn FnOnce() + Send>;
 struct FontCatalogState {
     started: bool,
     loaded: bool,
+    #[cfg(test)]
+    notified: bool,
     waker: Option<FontWakeCallback>,
 }
 
@@ -598,12 +602,16 @@ impl FontCatalog {
         let waker = {
             let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
             inner.loaded = true;
-            #[cfg(test)]
-            self.ready_cvar.notify_all();
             inner.waker.take()
         };
         if let Some(wake) = waker {
             wake();
+        }
+        #[cfg(test)]
+        {
+            let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            inner.notified = true;
+            self.ready_cvar.notify_all();
         }
     }
 
@@ -623,11 +631,8 @@ impl FontCatalog {
 
     #[cfg(test)]
     fn wait_until_loaded(&self) {
-        if self.is_loaded() {
-            return;
-        }
         let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        while !inner.loaded {
+        while !inner.notified {
             inner = self
                 .ready_cvar
                 .wait(inner)
@@ -1175,27 +1180,40 @@ pub fn settings_dialog(
                 )
         }
         SettingsSection::General => {
-            let default_control = match dialog.default_editor.status {
-                DefaultEditorStatus::Default => row()
-                    .key("default-md-editor-status")
-                    .center_y()
-                    .gap(6.0)
-                    .child(icon(k.glyph.check, 13.0).color(k.c.text_accent))
-                    .child(
-                        text(t.default_md_editor_active)
-                            .font(k.ty.ui_compact)
-                            .color(k.c.text_muted),
-                    ),
-                DefaultEditorStatus::NotDefault => Button::new(t.set_default_md_editor)
+            let default_control = if dialog.default_editor.setting {
+                Button::new(t.setting_default_md_editor)
                     .variant(ButtonVariant::Contrast)
                     .control_size(ControlSize::Small)
-                    .on_press(|s: &mut State| s.set_as_default_md_editor())
+                    .disabled(true)
                     .build(k)
-                    .key("set-default-md-editor"),
-                DefaultEditorStatus::Unsupported => text(t.default_md_editor_unsupported)
-                    .key("default-md-editor-status")
-                    .font(k.ty.ui_compact)
-                    .color(k.c.text_faint),
+                    .key("set-default-md-editor")
+            } else {
+                match dialog.default_editor.status {
+                    None => text(t.default_md_editor_checking)
+                        .key("default-md-editor-status")
+                        .font(k.ty.ui_compact)
+                        .color(k.c.text_faint),
+                    Some(DefaultEditorStatus::Default) => row()
+                        .key("default-md-editor-status")
+                        .center_y()
+                        .gap(6.0)
+                        .child(icon(k.glyph.check, 13.0).color(k.c.text_accent))
+                        .child(
+                            text(t.default_md_editor_active)
+                                .font(k.ty.ui_compact)
+                                .color(k.c.text_muted),
+                        ),
+                    Some(DefaultEditorStatus::NotDefault) => Button::new(t.set_default_md_editor)
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut State| s.set_as_default_md_editor())
+                        .build(k)
+                        .key("set-default-md-editor"),
+                    Some(DefaultEditorStatus::Unsupported) => text(t.default_md_editor_unsupported)
+                        .key("default-md-editor-status")
+                        .font(k.ty.ui_compact)
+                        .color(k.c.text_faint),
+                }
             };
             let mut default_group = col().w_full().gap(8.0).child(
                 row()
