@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -1121,6 +1121,47 @@ impl OpenDocument {
         }
     }
 
+    pub(crate) fn cleanup_removed_blocks(&mut self, removed_ids: &[u64]) {
+        if removed_ids.is_empty() {
+            return;
+        }
+        if self.expanded_code.is_empty() {
+            if let Some(id) = self.focused_block
+                && removed_ids.contains(&id)
+            {
+                self.focused_block = None;
+            }
+            if let Some(id) = self.active_code_block
+                && removed_ids.contains(&id)
+            {
+                self.active_code_block = None;
+            }
+            if let Some(id) = self.copied_block
+                && removed_ids.contains(&id)
+            {
+                self.copied_block = None;
+            }
+            return;
+        }
+        let removed_set: HashSet<u64> = removed_ids.iter().copied().collect();
+        if let Some(id) = self.focused_block
+            && removed_set.contains(&id)
+        {
+            self.focused_block = None;
+        }
+        if let Some(id) = self.active_code_block
+            && removed_set.contains(&id)
+        {
+            self.active_code_block = None;
+        }
+        self.expanded_code.retain(|id| !removed_set.contains(id));
+        if let Some(id) = self.copied_block
+            && removed_set.contains(&id)
+        {
+            self.copied_block = None;
+        }
+    }
+
     pub(crate) fn rich_field_window_rect(&self, block_id: u64) -> Option<[f32; 4]> {
         self.rich_field_doc_rects
             .get(&block_id)
@@ -1621,11 +1662,8 @@ impl OpenDocument {
         };
         let hi = if remove_end { end_idx } else { end_idx - 1 };
         if lo <= hi {
-            for i in (lo..=hi).rev() {
-                if let Some(removed_id) = self.blocks.remove_block(i) {
-                    self.cleanup_removed_block(removed_id);
-                }
-            }
+            let removed_ids = self.blocks.splice_blocks(lo, hi - lo + 1, Vec::new());
+            self.cleanup_removed_blocks(&removed_ids);
         }
 
         if let Some((start_id, mut merged)) = start_prefix {
@@ -1780,32 +1818,26 @@ impl OpenDocument {
             *edit = first;
         }
         self.bump_block_rev(target_id);
-        let mut insert_at = idx + 1;
+        let mut new_blocks = Vec::with_capacity(lines.len() + 1);
         for mid_line in lines {
             let new_id = self.alloc_block_id();
-            self.blocks.insert_block(
-                insert_at,
-                EditorBlock::Rich {
-                    id: new_id,
-                    kind: RichBlockKind::Paragraph,
-                    edit: new_rich_edit(mid_line, Vec::new()),
-                },
-            );
-            insert_at += 1;
+            new_blocks.push(EditorBlock::Rich {
+                id: new_id,
+                kind: RichBlockKind::Paragraph,
+                edit: new_rich_edit(mid_line, Vec::new()),
+            });
         }
         let end_id = self.alloc_block_id();
         let mut end_edit = new_rich_edit(last_line, Vec::new());
         merge_rich_edits(&mut end_edit, &right);
         let end_pos = last_line.len();
         end_edit.set_caret(end_pos);
-        self.blocks.insert_block(
-            insert_at,
-            EditorBlock::Rich {
-                id: end_id,
-                kind: RichBlockKind::Paragraph,
-                edit: end_edit,
-            },
-        );
+        new_blocks.push(EditorBlock::Rich {
+            id: end_id,
+            kind: RichBlockKind::Paragraph,
+            edit: end_edit,
+        });
+        self.blocks.splice_blocks(idx + 1, 0, new_blocks);
         self.focus_rich_block(end_id, Some(end_pos));
         self.clear_layout_caches();
         self.refresh_block_metadata();
