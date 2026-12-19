@@ -439,6 +439,7 @@ impl State {
 
     pub(crate) fn open_settings(&mut self) {
         self.commit_active_document_block();
+        settings::preload_system_fonts(self.primary_handle.clone());
         let status = self.default_editor_backend.status();
         self.settings = Some(SettingsDialogState {
             default_editor: settings::DefaultEditorUiState {
