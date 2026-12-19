@@ -211,8 +211,6 @@ pub(crate) fn slash_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
             let badge_bg = k.alpha(c.text_base, if k.dark { 0.08 } else { 0.05 });
             let mut item = row()
                 .key(format!("slash-item-{}", cmd.id()))
-                .role("button")
-                .label(cmd_label)
                 .w_full()
                 .h(34.0)
                 .px(8.0)
@@ -222,13 +220,6 @@ pub(crate) fn slash_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                 .fill(row_bg)
                 .hover(c.hover)
                 .press(c.pressed)
-                .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut State, tx: &mut Tx| {
-                    let lang = s.appearance.language;
-                    if let Some(doc) = s.active_document_mut() {
-                        doc.apply_slash_command(focused_id, cmd, lang, tx);
-                    }
-                })
                 .child(
                     row()
                         .center_y()
@@ -256,6 +247,18 @@ pub(crate) fn slash_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                         .a11y_hidden(),
                 );
             }
+            let item = crate::ui::accessible_button(
+                item,
+                cmd_label,
+                true,
+                k,
+                move |s: &mut State, tx: &mut Tx| {
+                    let lang = s.appearance.language;
+                    if let Some(doc) = s.active_document_mut() {
+                        doc.apply_slash_command(focused_id, cmd, lang, tx);
+                    }
+                },
+            );
             list = list.child(item);
         }
     }

@@ -296,7 +296,7 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
         let code_view = render_code_source_view(display_body, language, prose_w, find_ranges, k);
         wrap_code_frame(code_view, language, meta, k)
     };
-    col()
+    let wrapper = col()
         .key(format!("code-block-{block_id}"))
         .w_full()
         .cursor(if is_mermaid {
@@ -304,12 +304,17 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
         } else {
             Cursor::Text
         })
+        .focusable(true)
+        .press_on_return()
         .on_drag(move |s: &mut State, d: &mut Drag, tx| {
             if let Some(doc) = s.active_document_mut() {
                 doc.atomic_drag_start(block_id, d, tx);
             }
         })
         .on_press(move |s: &mut State, tx: &mut Tx| {
+            if tx.mods().shift {
+                return;
+            }
             if let Some(doc) = s.active_document_mut() {
                 doc.selection = None;
                 doc.selection_drag = None;
@@ -322,7 +327,8 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
                 tx.focus(format!("code-editor-{block_id}/input"), false);
             }
         })
-        .child(inner)
+        .child(inner);
+    k.focus_ring(wrapper, 2.0, 2.0)
 }
 
 #[allow(clippy::too_many_arguments)]

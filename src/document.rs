@@ -2377,8 +2377,7 @@ impl OpenDocument {
         self.find_replace.open = false;
         self.find_replace.query.focused = false;
         self.find_replace.replacement.focused = false;
-        self.find_replace.matches.clear();
-        self.find_replace.current = 0;
+        self.find_replace.clear_matches();
         self.find_replace.bump_rev();
         if self.mode == DocumentMode::Source {
             tx.focus("source-editor", false);
@@ -2425,12 +2424,7 @@ impl OpenDocument {
                 }
             }
         }
-        self.find_replace.current = if matches.is_empty() {
-            0
-        } else {
-            self.find_replace.current.min(matches.len() - 1)
-        };
-        self.find_replace.matches = matches;
+        self.find_replace.set_matches(matches);
         self.find_replace.bump_rev();
     }
 
@@ -2445,8 +2439,7 @@ impl OpenDocument {
             self.find_replace.whole_word,
         );
         if prepared.is_empty() {
-            self.find_replace.matches.clear();
-            self.find_replace.current = 0;
+            self.find_replace.clear_matches();
             self.find_replace.bump_rev();
             return;
         }
@@ -2471,23 +2464,8 @@ impl OpenDocument {
             |block| collect_block_matches(block_index, block, &prepared, &mut block_matches),
         );
 
-        let start = self
-            .find_replace
-            .matches
-            .partition_point(|m| m.block_index().is_some_and(|bi| bi < block_index));
-        let end = self
-            .find_replace
-            .matches
-            .partition_point(|m| m.block_index().is_some_and(|bi| bi <= block_index));
-        self.find_replace.matches.splice(start..end, block_matches);
-
-        self.find_replace.current = if self.find_replace.matches.is_empty() {
-            0
-        } else {
-            self.find_replace
-                .current
-                .min(self.find_replace.matches.len() - 1)
-        };
+        self.find_replace
+            .splice_block_matches(block_id, block_index, block_matches);
         self.find_replace.bump_rev();
     }
 

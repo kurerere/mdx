@@ -3,8 +3,8 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rune::{
-    Align, ClipboardContent, Cursor, Cx, El, Icon, Key, KeyEvent, Mark, Side, TextEdit, TextStyle,
-    Tx, col, el, icon, row, text, text_input,
+    Align, ClipboardContent, Cx, El, Icon, Key, KeyEvent, Mark, Side, TextEdit, TextStyle, Tx, col,
+    el, icon, row, text, text_input,
 };
 use rune_kit::Kit;
 
@@ -566,43 +566,45 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
 
     if let Some(kind) = rich_kind {
         let badge = kind.badge();
-        let type_btn = row()
-            .key("format-block-type")
-            .role("button")
-            .label(t.change_block_type)
-            .help(t.turn_into)
-            .h(26.0)
-            .px(7.0)
-            .gap(3.0)
-            .center_y()
-            .radius(6.0)
-            .fill(if doc.format_block_picker {
-                c.layer_02
-            } else {
-                rune::Color::TRANSPARENT
-            })
-            .hover(c.hover)
-            .press(c.pressed)
-            .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut State, tx: &mut Tx| {
+        let type_btn = crate::ui::accessible_button(
+            row()
+                .key("format-block-type")
+                .help(t.turn_into)
+                .h(26.0)
+                .px(7.0)
+                .gap(3.0)
+                .center_y()
+                .radius(6.0)
+                .fill(if doc.format_block_picker {
+                    c.layer_02
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .hover(c.hover)
+                .press(c.pressed)
+                .child(
+                    text(badge)
+                        .font(TextStyle::new(12.0, 600.0).lh(14.0))
+                        .color(c.text_base)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text("▾")
+                        .font(TextStyle::new(10.0, 500.0).lh(12.0))
+                        .color(c.text_faint)
+                        .a11y_hidden(),
+                ),
+            t.change_block_type,
+            true,
+            k,
+            move |s: &mut State, tx: &mut Tx| {
                 if let Some(doc) = s.active_document_mut() {
                     doc.format_block_picker = !doc.format_block_picker;
                     doc.link_popover = None;
                     tx.focus(target_widget_key(block_id, None), false);
                 }
-            })
-            .child(
-                text(badge)
-                    .font(TextStyle::new(12.0, 600.0).lh(14.0))
-                    .color(c.text_base)
-                    .a11y_hidden(),
-            )
-            .child(
-                text("▾")
-                    .font(TextStyle::new(10.0, 500.0).lh(12.0))
-                    .color(c.text_faint)
-                    .a11y_hidden(),
-            );
+            },
+        );
         bar = bar
             .child(type_btn)
             .child(el().w(1.0).h(16.0).mx(2.0).fill(divider_color));
@@ -657,20 +659,22 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
         } else {
             c.icon_muted
         };
-        let btn = row()
-            .key(key)
-            .role("button")
-            .label(label)
-            .help(format_shortcut_hint(fmt, lang))
-            .w(28.0)
-            .h(26.0)
-            .center()
-            .radius(6.0)
-            .fill(bg)
-            .hover(c.hover)
-            .press(c.pressed)
-            .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut State, tx: &mut Tx| {
+        let btn = crate::ui::accessible_button(
+            row()
+                .key(key)
+                .help(format_shortcut_hint(fmt, lang))
+                .w(28.0)
+                .h(26.0)
+                .center()
+                .radius(6.0)
+                .fill(bg)
+                .hover(c.hover)
+                .press(c.pressed)
+                .child(icon(glyph, 14.0).color(fg).a11y_hidden()),
+            label,
+            true,
+            k,
+            move |s: &mut State, tx: &mut Tx| {
                 let Some(doc) = s.active_document_mut() else {
                     return;
                 };
@@ -695,8 +699,8 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                     doc.record_block_history(snap, false);
                     tx.focus(target_widget_key(block_id, table_cell), false);
                 }
-            })
-            .child(icon(glyph, 14.0).color(fg).a11y_hidden());
+            },
+        );
         bar = bar.child(btn);
     }
 
@@ -722,11 +726,9 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
         for &(id_suffix, badge, target_kind) in BLOCK_TYPE_CHOICES {
             let label = block_type_choice_label(id_suffix, lang);
             let is_cur = rich_kind.is_some_and(|k| k.same_family(target_kind));
-            picker = picker.child(
+            picker = picker.child(crate::ui::accessible_button(
                 row()
                     .key(format!("format-block-{id_suffix}"))
-                    .role("button")
-                    .label(label)
                     .w_full()
                     .h(28.0)
                     .px(8.0)
@@ -740,24 +742,6 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                     })
                     .hover(c.hover)
                     .press(c.pressed)
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut State, tx: &mut Tx| {
-                        if let Some(doc) = s.active_document_mut() {
-                            let snap = doc.snapshot_block_for_history(block_id);
-                            if let Some(EditorBlock::Rich { kind, edit, .. }) =
-                                doc.blocks.materialize_by_id_mut(block_id)
-                            {
-                                *kind = kind.convert_preserving(target_kind);
-                                edit.focused = true;
-                            }
-                            doc.format_block_picker = false;
-                            doc.bump_block_rev(block_id);
-                            doc.refresh_block_metadata();
-                            doc.mark_blocks_modified();
-                            doc.record_block_history(snap, false);
-                            tx.focus(target_widget_key(block_id, None), false);
-                        }
-                    })
                     .child(
                         text(badge)
                             .font(TextStyle::new(11.0, 600.0).lh(14.0))
@@ -770,7 +754,27 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                             .color(c.text_base)
                             .a11y_hidden(),
                     ),
-            );
+                label,
+                true,
+                k,
+                move |s: &mut State, tx: &mut Tx| {
+                    if let Some(doc) = s.active_document_mut() {
+                        let snap = doc.snapshot_block_for_history(block_id);
+                        if let Some(EditorBlock::Rich { kind, edit, .. }) =
+                            doc.blocks.materialize_by_id_mut(block_id)
+                        {
+                            *kind = kind.convert_preserving(target_kind);
+                            edit.focused = true;
+                        }
+                        doc.format_block_picker = false;
+                        doc.bump_block_rev(block_id);
+                        doc.refresh_block_metadata();
+                        doc.mark_blocks_modified();
+                        doc.record_block_history(snap, false);
+                        tx.focus(target_widget_key(block_id, None), false);
+                    }
+                },
+            ));
         }
         stack = stack.child(k.elevate(picker, &k.elevation.overlay));
     }
@@ -816,52 +820,56 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                 }
             });
 
-        let apply_btn = row()
-            .key("link-apply")
-            .role("button")
-            .label(t.apply)
-            .h(26.0)
-            .px(9.0)
-            .center()
-            .radius(6.0)
-            .fill(k.alpha(c.border_focus, if k.dark { 0.22 } else { 0.14 }))
-            .hover(c.hover)
-            .press(c.pressed)
-            .cursor(Cursor::Pointer)
-            .on_press(|s: &mut State, tx: &mut Tx| {
+        let apply_btn = crate::ui::accessible_button(
+            row()
+                .key("link-apply")
+                .h(26.0)
+                .px(9.0)
+                .center()
+                .radius(6.0)
+                .fill(k.alpha(c.border_focus, if k.dark { 0.22 } else { 0.14 }))
+                .hover(c.hover)
+                .press(c.pressed)
+                .child(
+                    text(t.apply)
+                        .font(TextStyle::new(12.0, 600.0).lh(14.0))
+                        .color(c.text_base)
+                        .a11y_hidden(),
+                ),
+            t.apply,
+            true,
+            k,
+            |s: &mut State, tx: &mut Tx| {
                 if let Some(doc) = s.active_document_mut() {
                     doc.apply_link_popover(tx);
                 }
-            })
-            .child(
-                text(t.apply)
-                    .font(TextStyle::new(12.0, 600.0).lh(14.0))
-                    .color(c.text_base)
-                    .a11y_hidden(),
-            );
+            },
+        );
 
-        let remove_btn = row()
-            .key("link-remove")
-            .role("button")
-            .label(t.remove)
-            .h(26.0)
-            .px(8.0)
-            .center()
-            .radius(6.0)
-            .hover(c.hover)
-            .press(c.pressed)
-            .cursor(Cursor::Pointer)
-            .on_press(|s: &mut State, tx: &mut Tx| {
+        let remove_btn = crate::ui::accessible_button(
+            row()
+                .key("link-remove")
+                .h(26.0)
+                .px(8.0)
+                .center()
+                .radius(6.0)
+                .hover(c.hover)
+                .press(c.pressed)
+                .child(
+                    text(t.remove)
+                        .font(k.ty.ui_compact)
+                        .color(c.text_muted)
+                        .a11y_hidden(),
+                ),
+            t.remove,
+            true,
+            k,
+            |s: &mut State, tx: &mut Tx| {
                 if let Some(doc) = s.active_document_mut() {
                     doc.remove_link_popover(tx);
                 }
-            })
-            .child(
-                text(t.remove)
-                    .font(k.ty.ui_compact)
-                    .color(c.text_muted)
-                    .a11y_hidden(),
-            );
+            },
+        );
 
         let pop_card = row()
             .key("link-popover")
