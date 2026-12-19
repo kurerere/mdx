@@ -1047,27 +1047,39 @@ pub(crate) fn render_block_with_gutter(
     let t = strings(lang);
     let c = &k.c;
 
-    let add_btn = row()
-        .key(format!("block-add-{block_idx}"))
-        .role("button")
-        .label(t.insert_block_below)
-        .help(t.insert_block_below)
-        .focusable(true)
-        .w(20.0)
-        .h(22.0)
-        .center()
-        .radius(5.0)
-        .hover(c.hover)
-        .press(c.pressed)
-        .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut State, tx: &mut Tx| {
-            if let Some(doc) = s.active_document_mut()
-                && let Some(pos) = doc.blocks.position_by_id(block_id)
-            {
-                doc.insert_paragraph_at(pos + 1, tx);
-            }
-        })
-        .child(icon(&glyphs::PLUS, 12.0).color(c.icon_muted).a11y_hidden());
+    let add_btn = crate::ui::focusable_button_ring(
+        row()
+            .key(format!("block-add-{block_idx}"))
+            .role("button")
+            .label(t.insert_block_below)
+            .help(t.insert_block_below)
+            .focusable(true)
+            .w(20.0)
+            .h(22.0)
+            .center()
+            .radius(5.0)
+            .hover(c.hover)
+            .press(c.pressed)
+            .cursor(Cursor::Pointer)
+            .on_focus_change(move |s: &mut State, focused, _| {
+                if let Some(doc) = s.active_document_mut() {
+                    if focused {
+                        doc.focused_gutter_block = Some(block_id);
+                    } else if doc.focused_gutter_block == Some(block_id) {
+                        doc.focused_gutter_block = None;
+                    }
+                }
+            })
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                if let Some(doc) = s.active_document_mut()
+                    && let Some(pos) = doc.blocks.position_by_id(block_id)
+                {
+                    doc.insert_paragraph_at(pos + 1, tx);
+                }
+            })
+            .child(icon(&glyphs::PLUS, 12.0).color(c.icon_muted).a11y_hidden()),
+        k,
+    );
 
     let pill_border = k.alpha(c.text_base, if k.dark { 0.14 } else { 0.08 });
     let pill_bg = if menu_open {
@@ -1075,120 +1087,132 @@ pub(crate) fn render_block_with_gutter(
     } else {
         k.alpha(c.text_base, if k.dark { 0.06 } else { 0.035 })
     };
-    let drag_btn = row()
-        .key(format!("block-drag-{block_idx}"))
-        .role("button")
-        .label(t.block_actions_and_drag)
-        .help(t.block_drag_help)
-        .focusable(true)
-        .h(22.0)
-        .px(4.0)
-        .gap(2.0)
-        .center_y()
-        .radius(5.0)
-        .fill(pill_bg)
-        .border(0.5, pill_border)
-        .hover(c.hover)
-        .press(c.pressed)
-        .cursor(Cursor::Grab)
-        .on_key(move |s: &mut State, ev, _| {
-            let activate = ev.key == Key::Enter || matches!(&ev.key, Key::Text(t) if t == " ");
-            if !activate {
-                return false;
-            }
-            if let Some(doc) = s.active_document_mut()
-                && let Some(pos) = doc.blocks.position_by_id(block_id)
-            {
-                doc.block_menu = if doc.block_menu == Some(pos) {
-                    None
-                } else {
-                    doc.code_lang_picker = None;
-                    doc.link_popover = None;
-                    doc.format_block_picker = false;
-                    Some(pos)
+    let drag_btn = crate::ui::focusable_button_ring(
+        row()
+            .key(format!("block-drag-{block_idx}"))
+            .role("button")
+            .label(t.block_actions_and_drag)
+            .help(t.block_drag_help)
+            .focusable(true)
+            .h(22.0)
+            .px(4.0)
+            .gap(2.0)
+            .center_y()
+            .radius(5.0)
+            .fill(pill_bg)
+            .border(0.5, pill_border)
+            .hover(c.hover)
+            .press(c.pressed)
+            .cursor(Cursor::Grab)
+            .on_focus_change(move |s: &mut State, focused, _| {
+                if let Some(doc) = s.active_document_mut() {
+                    if focused {
+                        doc.focused_gutter_block = Some(block_id);
+                    } else if doc.focused_gutter_block == Some(block_id) {
+                        doc.focused_gutter_block = None;
+                    }
+                }
+            })
+            .on_key(move |s: &mut State, ev, _| {
+                let activate = ev.key == Key::Enter || matches!(&ev.key, Key::Text(t) if t == " ");
+                if !activate {
+                    return false;
+                }
+                if let Some(doc) = s.active_document_mut()
+                    && let Some(pos) = doc.blocks.position_by_id(block_id)
+                {
+                    doc.block_menu = if doc.block_menu == Some(pos) {
+                        None
+                    } else {
+                        doc.code_lang_picker = None;
+                        doc.link_popover = None;
+                        doc.format_block_picker = false;
+                        Some(pos)
+                    };
+                    return true;
+                }
+                false
+            })
+            .on_drag(move |s: &mut State, d, tx| {
+                let Some(doc) = s.active_document_mut() else {
+                    return;
                 };
-                return true;
-            }
-            false
-        })
-        .on_drag(move |s: &mut State, d, tx| {
-            let Some(doc) = s.active_document_mut() else {
-                return;
-            };
-            let Some(pos) = doc.blocks.position_by_id(block_id) else {
-                return;
-            };
-            match d.phase {
-                Phase::Down => {
-                    let win_y = doc
-                        .block_rects
-                        .get(&block_id)
-                        .map_or(d.start_y, |r| r[1] + handle_top_offset + d.start_y);
-                    doc.block_drag = Some(BlockDragState {
-                        from: pos,
-                        origin_y: win_y,
-                        target_slot: pos,
-                        moved: false,
-                    });
-                    tx.live_only();
-                }
-                Phase::Move => {
-                    let Some(drag) = doc.block_drag.as_ref() else {
-                        return;
-                    };
-                    let moved = drag.moved || d.dy.abs() > 4.0;
-                    let pointer_y = drag.origin_y + d.dy;
-                    let target_slot = if moved {
-                        compute_target_slot(
-                            &doc.blocks,
-                            &doc.block_rects,
-                            &doc.block_doc_y,
-                            &doc.cached_row_heights,
-                            doc.canvas_y,
-                            pointer_y,
-                        )
-                    } else {
-                        drag.target_slot
-                    };
-                    if let Some(drag) = &mut doc.block_drag {
-                        drag.moved = moved;
-                        drag.target_slot = target_slot;
+                let Some(pos) = doc.blocks.position_by_id(block_id) else {
+                    return;
+                };
+                match d.phase {
+                    Phase::Down => {
+                        let win_y = doc
+                            .block_rects
+                            .get(&block_id)
+                            .map_or(d.start_y, |r| r[1] + handle_top_offset + d.start_y);
+                        doc.block_drag = Some(BlockDragState {
+                            from: pos,
+                            origin_y: win_y,
+                            target_slot: pos,
+                            moved: false,
+                        });
+                        tx.live_only();
                     }
-                    if moved {
-                        doc.block_menu = None;
-                    }
-                }
-                Phase::Up => {
-                    let Some(drag) = doc.block_drag.take() else {
-                        return;
-                    };
-                    if d.cancelled() {
-                        tx.instant();
-                        return;
-                    }
-                    if drag.moved {
-                        doc.move_block_slot(drag.from, drag.target_slot);
-                        tx.instant();
-                    } else {
-                        doc.block_menu = if doc.block_menu == Some(pos) {
-                            None
-                        } else {
-                            doc.code_lang_picker = None;
-                            doc.link_popover = None;
-                            doc.format_block_picker = false;
-                            Some(pos)
+                    Phase::Move => {
+                        let Some(drag) = doc.block_drag.as_ref() else {
+                            return;
                         };
+                        let moved = drag.moved || d.dy.abs() > 4.0;
+                        let pointer_y = drag.origin_y + d.dy;
+                        let target_slot = if moved {
+                            compute_target_slot(
+                                &doc.blocks,
+                                &doc.block_rects,
+                                &doc.block_doc_y,
+                                &doc.cached_row_heights,
+                                doc.canvas_y,
+                                pointer_y,
+                            )
+                        } else {
+                            drag.target_slot
+                        };
+                        if let Some(drag) = &mut doc.block_drag {
+                            drag.moved = moved;
+                            drag.target_slot = target_slot;
+                        }
+                        if moved {
+                            doc.block_menu = None;
+                        }
+                    }
+                    Phase::Up => {
+                        let Some(drag) = doc.block_drag.take() else {
+                            return;
+                        };
+                        if d.cancelled() {
+                            tx.instant();
+                            return;
+                        }
+                        if drag.moved {
+                            doc.move_block_slot(drag.from, drag.target_slot);
+                            tx.instant();
+                        } else {
+                            doc.block_menu = if doc.block_menu == Some(pos) {
+                                None
+                            } else {
+                                doc.code_lang_picker = None;
+                                doc.link_popover = None;
+                                doc.format_block_picker = false;
+                                Some(pos)
+                            };
+                        }
                     }
                 }
-            }
-        })
-        .child(
-            text(badge)
-                .font(TextStyle::new(10.0, 600.0).lh(12.0))
-                .color(c.text_muted)
-                .a11y_hidden(),
-        )
-        .child(icon(&GRIP_ICON, 11.0).color(c.icon_muted).a11y_hidden());
+            })
+            .child(
+                text(badge)
+                    .font(TextStyle::new(10.0, 600.0).lh(12.0))
+                    .color(c.text_muted)
+                    .a11y_hidden(),
+            )
+            .child(icon(&GRIP_ICON, 11.0).color(c.icon_muted).a11y_hidden()),
+        k,
+    );
 
     let mut gutter = row()
         .key("gutter")
@@ -1292,7 +1316,7 @@ pub(crate) fn markdown_document(
             .key("markdown-preview")
             .w_full()
             .instant_changes()
-            .child(
+            .child(crate::ui::focusable_button_ring(
                 col()
                     .key("empty-doc-block")
                     .role("button")
@@ -1315,7 +1339,8 @@ pub(crate) fn markdown_document(
                             .font(k.ty.body)
                             .color(k.c.text_faint),
                     ),
-            );
+                k,
+            ));
     }
 
     let prose_key = prose_w as u32;
@@ -1411,6 +1436,12 @@ pub(crate) fn markdown_document(
                 let ordered_num = doc.cached_ordered_nums.get(idx).copied().flatten();
                 let code_idx = doc.cached_code_indices.get(idx).copied().flatten();
                 let focused_here = doc.focused_block == Some(block_id);
+                let gutter_focused_here = doc.focused_gutter_block == Some(block_id);
+                let always_show_handles = crate::ui::gutter_focus_visibility(
+                    doc.focused_block,
+                    doc.focused_gutter_block,
+                    block_id,
+                );
                 let active_code_here = doc.active_code_block == Some(block_id);
                 let expanded_here = doc.expanded_code.contains(&block_id);
                 let copied_here = doc.copied_block == Some(block_id);
@@ -1501,7 +1532,8 @@ pub(crate) fn markdown_document(
                             | (u16::from(dragging_this) << 6)
                             | (u16::from(dragging_moved) << 7)
                             | (u16::from(drop_here) << 8)
-                            | (u16::from(dark) << 9);
+                            | (u16::from(dark) << 9)
+                            | (u16::from(gutter_focused_here) << 10);
                         let version = RowVersion {
                             idx,
                             total,
@@ -1666,7 +1698,7 @@ pub(crate) fn markdown_document(
                                     badge: block.badge(),
                                     top_gap,
                                     handle_top_offset: block_handle_top_offset(block),
-                                    always_show_handles: focused_here,
+                                    always_show_handles,
                                     menu_open: menu_open_here,
                                     dragging_this,
                                     dragging_moved,

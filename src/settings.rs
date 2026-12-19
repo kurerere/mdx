@@ -803,7 +803,7 @@ pub fn settings_dialog(
         .px(10.0)
         .py(12.0)
         .gap(4.0)
-        .child(
+        .child(crate::ui::focusable_button_ring(
             row()
                 .key("settings-nav-appearance")
                 .role("button")
@@ -832,8 +832,9 @@ pub fn settings_dialog(
                 })
                 .child(icon(&APPEARANCE_ICON, 15.0).color(k.c.text_base))
                 .child(text(t.appearance).font(k.ty.ui_medium).color(k.c.text_base)),
-        )
-        .child(
+            k,
+        ))
+        .child(crate::ui::focusable_button_ring(
             row()
                 .key("settings-nav-general")
                 .role("button")
@@ -864,8 +865,9 @@ pub fn settings_dialog(
                 })
                 .child(icon(&GENERAL_ICON, 15.0).color(k.c.text_base))
                 .child(text(t.general).font(k.ty.ui_medium).color(k.c.text_base)),
-        )
-        .child(
+            k,
+        ))
+        .child(crate::ui::focusable_button_ring(
             row()
                 .key("settings-nav-shortcuts")
                 .role("button")
@@ -896,7 +898,8 @@ pub fn settings_dialog(
                 })
                 .child(icon(&glyphs::KEYBOARD, 15.0).color(k.c.text_base))
                 .child(text(t.shortcuts).font(k.ty.ui_medium).color(k.c.text_base)),
-        );
+            k,
+        ));
 
     let section_body = match dialog.section {
         SettingsSection::Appearance => col()
