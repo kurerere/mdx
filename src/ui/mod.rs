@@ -356,6 +356,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                                     let (ar, ac) = table.active_cell;
                                     if let Some(cell) = table.cell_mut(ar, ac) {
                                         cell.insert(&md);
+                                        table.mark_cell_dirty(ar, ac);
                                         doc.bump_block_rev(fid);
                                         doc.refresh_single_block_metadata(fid);
                                         doc.mark_blocks_modified();
