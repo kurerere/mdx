@@ -242,19 +242,15 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
             render_code_source_view(body, language, prose_w, find_ranges, k)
         } else {
             let max_diagram_w = (prose_w.min(760.0) - 2.0).max(240.0);
-            match mermaid::render_mermaid_drawing(block_id, body, max_diagram_w, k) {
-                Ok(diagram) => diagram,
-                Err(err_msg) => col()
-                    .w_full()
-                    .child(mermaid::render_mermaid_error_banner(block_id, &err_msg, k))
-                    .child(render_code_source_view(
-                        body,
-                        language,
-                        prose_w,
-                        find_ranges,
-                        k,
-                    )),
-            }
+            mermaid::render_mermaid_memo(
+                format!("mermaid-card-{block_id}"),
+                block_id,
+                body,
+                max_diagram_w,
+                k,
+                find_ranges,
+                Some(|| render_code_source_view(body, language, prose_w, find_ranges, k)),
+            )
         };
         wrap_code_frame(card_content, language, meta, k)
     } else if language.is_some_and(|l| l.eq_ignore_ascii_case("diff")) && find_ranges.is_empty() {
@@ -300,7 +296,7 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
         let code_view = render_code_source_view(display_body, language, prose_w, find_ranges, k);
         wrap_code_frame(code_view, language, meta, k)
     };
-    col()
+    let wrapper = col()
         .key(format!("code-block-{block_id}"))
         .w_full()
         .cursor(if is_mermaid {
@@ -308,12 +304,17 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
         } else {
             Cursor::Text
         })
+        .focusable(true)
+        .press_on_return()
         .on_drag(move |s: &mut State, d: &mut Drag, tx| {
             if let Some(doc) = s.active_document_mut() {
                 doc.atomic_drag_start(block_id, d, tx);
             }
         })
         .on_press(move |s: &mut State, tx: &mut Tx| {
+            if tx.mods().shift {
+                return;
+            }
             if let Some(doc) = s.active_document_mut() {
                 doc.selection = None;
                 doc.selection_drag = None;
@@ -326,7 +327,8 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
                 tx.focus(format!("code-editor-{block_id}/input"), false);
             }
         })
-        .child(inner)
+        .child(inner);
+    k.focus_ring(wrapper, 2.0, 2.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -406,7 +408,7 @@ pub(crate) fn render_code_editor_card(
             if let Some(doc) = s.active_document_mut() {
                 doc.bump_block_rev(block_id);
                 doc.refresh_single_block_metadata(block_id);
-                doc.mark_blocks_modified();
+                doc.mark_block_modified(block_id);
                 doc.commit_edit_snapshot(block_id, None, true);
             }
         })
@@ -447,17 +449,18 @@ pub(crate) fn render_code_editor_card(
 
     if is_mermaid && !edit.text.trim().is_empty() {
         let max_diagram_w = (prose_w.min(760.0) - 2.0).max(240.0);
-        let live_content =
-            match mermaid::render_mermaid_drawing(block_id, &edit.text, max_diagram_w, k) {
-                Ok(diagram) => diagram,
-                Err(err_msg) => mermaid::render_mermaid_error_banner(block_id, &err_msg, k),
-            };
-        card = card.child(el().w_full().h(0.5).fill(hairline)).child(
-            col()
-                .key(format!("mermaid-live-preview-{block_id}"))
-                .w_full()
-                .child(live_content),
+        let live_preview = mermaid::render_mermaid_memo(
+            format!("mermaid-live-preview-{block_id}"),
+            block_id,
+            &edit.text,
+            max_diagram_w,
+            k,
+            (),
+            None::<fn() -> El>,
         );
+        card = card
+            .child(el().w_full().h(0.5).fill(hairline))
+            .child(live_preview);
     }
 
     card

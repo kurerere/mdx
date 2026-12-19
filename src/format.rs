@@ -1,10 +1,12 @@
+use std::fs::OpenOptions;
+use std::io::Write as _;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rune::{
-    Align, ClipboardContent, Cursor, Cx, El, Icon, Key, KeyEvent, Mark, Side, TextEdit, TextStyle,
-    Tx, col, el, icon, row, text, text_input,
+    Align, ClipboardContent, Cx, El, Icon, Key, KeyEvent, Mark, Side, TextEdit, TextStyle, Tx, col,
+    el, icon, row, text, text_input,
 };
 use rune_kit::Kit;
 
@@ -266,29 +268,55 @@ pub(crate) fn parse_local_image_text(raw: &str) -> Option<PathBuf> {
 }
 
 pub(crate) fn save_pasted_png(png: &[u8], doc_path: &Path) -> std::io::Result<PathBuf> {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    save_pasted_png_with_millis(png, doc_path, millis)
+}
+
+fn save_pasted_png_with_millis(
+    png: &[u8],
+    doc_path: &Path,
+    millis: u128,
+) -> std::io::Result<PathBuf> {
+    const MAX_PASTE_ATTEMPTS: usize = 10_000;
+
     let dir = doc_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
         .join("assets");
     std::fs::create_dir_all(&dir)?;
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
-    let mut seq = 0usize;
-    loop {
+
+    for seq in 0..MAX_PASTE_ATTEMPTS {
         let name = if seq == 0 {
             format!("paste-{millis}.png")
         } else {
             format!("paste-{millis}-{seq}.png")
         };
         let target = dir.join(name);
-        if !target.exists() {
-            std::fs::write(&target, png)?;
-            return Ok(target);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(png) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&target);
+                    return Err(err);
+                }
+                return Ok(target);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
         }
-        seq += 1;
     }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate unique pasted image filename",
+    ))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -414,7 +442,10 @@ pub(crate) fn rich_target_edit_mut(
     let block = blocks.materialize_by_id_mut(block_id)?;
     match (block, table_cell) {
         (EditorBlock::Rich { edit, .. }, None) => Some(edit),
-        (EditorBlock::Table { table, .. }, Some((r, c))) => table.cell_mut(r, c),
+        (EditorBlock::Table { table, .. }, Some((r, c))) => {
+            table.mark_cell_dirty(r, c);
+            table.cell_mut(r, c)
+        }
         _ => None,
     }
 }
@@ -563,43 +594,45 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
 
     if let Some(kind) = rich_kind {
         let badge = kind.badge();
-        let type_btn = row()
-            .key("format-block-type")
-            .role("button")
-            .label(t.change_block_type)
-            .help(t.turn_into)
-            .h(26.0)
-            .px(7.0)
-            .gap(3.0)
-            .center_y()
-            .radius(6.0)
-            .fill(if doc.format_block_picker {
-                c.layer_02
-            } else {
-                rune::Color::TRANSPARENT
-            })
-            .hover(c.hover)
-            .press(c.pressed)
-            .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut State, tx: &mut Tx| {
+        let type_btn = crate::ui::accessible_button(
+            row()
+                .key("format-block-type")
+                .help(t.turn_into)
+                .h(26.0)
+                .px(7.0)
+                .gap(3.0)
+                .center_y()
+                .radius(6.0)
+                .fill(if doc.format_block_picker {
+                    c.layer_02
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .hover(c.hover)
+                .press(c.pressed)
+                .child(
+                    text(badge)
+                        .font(TextStyle::new(12.0, 600.0).lh(14.0))
+                        .color(c.text_base)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text("▾")
+                        .font(TextStyle::new(10.0, 500.0).lh(12.0))
+                        .color(c.text_faint)
+                        .a11y_hidden(),
+                ),
+            t.change_block_type,
+            true,
+            k,
+            move |s: &mut State, tx: &mut Tx| {
                 if let Some(doc) = s.active_document_mut() {
                     doc.format_block_picker = !doc.format_block_picker;
                     doc.link_popover = None;
                     tx.focus(target_widget_key(block_id, None), false);
                 }
-            })
-            .child(
-                text(badge)
-                    .font(TextStyle::new(12.0, 600.0).lh(14.0))
-                    .color(c.text_base)
-                    .a11y_hidden(),
-            )
-            .child(
-                text("▾")
-                    .font(TextStyle::new(10.0, 500.0).lh(12.0))
-                    .color(c.text_faint)
-                    .a11y_hidden(),
-            );
+            },
+        );
         bar = bar
             .child(type_btn)
             .child(el().w(1.0).h(16.0).mx(2.0).fill(divider_color));
@@ -654,20 +687,22 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
         } else {
             c.icon_muted
         };
-        let btn = row()
-            .key(key)
-            .role("button")
-            .label(label)
-            .help(format_shortcut_hint(fmt, lang))
-            .w(28.0)
-            .h(26.0)
-            .center()
-            .radius(6.0)
-            .fill(bg)
-            .hover(c.hover)
-            .press(c.pressed)
-            .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut State, tx: &mut Tx| {
+        let btn = crate::ui::accessible_button(
+            row()
+                .key(key)
+                .help(format_shortcut_hint(fmt, lang))
+                .w(28.0)
+                .h(26.0)
+                .center()
+                .radius(6.0)
+                .fill(bg)
+                .hover(c.hover)
+                .press(c.pressed)
+                .child(icon(glyph, 14.0).color(fg).a11y_hidden()),
+            label,
+            true,
+            k,
+            move |s: &mut State, tx: &mut Tx| {
                 let Some(doc) = s.active_document_mut() else {
                     return;
                 };
@@ -692,8 +727,8 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                     doc.record_block_history(snap, false);
                     tx.focus(target_widget_key(block_id, table_cell), false);
                 }
-            })
-            .child(icon(glyph, 14.0).color(fg).a11y_hidden());
+            },
+        );
         bar = bar.child(btn);
     }
 
@@ -719,11 +754,9 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
         for &(id_suffix, badge, target_kind) in BLOCK_TYPE_CHOICES {
             let label = block_type_choice_label(id_suffix, lang);
             let is_cur = rich_kind.is_some_and(|k| k.same_family(target_kind));
-            picker = picker.child(
+            picker = picker.child(crate::ui::accessible_button(
                 row()
                     .key(format!("format-block-{id_suffix}"))
-                    .role("button")
-                    .label(label)
                     .w_full()
                     .h(28.0)
                     .px(8.0)
@@ -737,24 +770,6 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                     })
                     .hover(c.hover)
                     .press(c.pressed)
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut State, tx: &mut Tx| {
-                        if let Some(doc) = s.active_document_mut() {
-                            let snap = doc.snapshot_block_for_history(block_id);
-                            if let Some(EditorBlock::Rich { kind, edit, .. }) =
-                                doc.blocks.materialize_by_id_mut(block_id)
-                            {
-                                *kind = kind.convert_preserving(target_kind);
-                                edit.focused = true;
-                            }
-                            doc.format_block_picker = false;
-                            doc.bump_block_rev(block_id);
-                            doc.refresh_block_metadata();
-                            doc.mark_blocks_modified();
-                            doc.record_block_history(snap, false);
-                            tx.focus(target_widget_key(block_id, None), false);
-                        }
-                    })
                     .child(
                         text(badge)
                             .font(TextStyle::new(11.0, 600.0).lh(14.0))
@@ -767,7 +782,27 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                             .color(c.text_base)
                             .a11y_hidden(),
                     ),
-            );
+                label,
+                true,
+                k,
+                move |s: &mut State, tx: &mut Tx| {
+                    if let Some(doc) = s.active_document_mut() {
+                        let snap = doc.snapshot_block_for_history(block_id);
+                        if let Some(EditorBlock::Rich { kind, edit, .. }) =
+                            doc.blocks.materialize_by_id_mut(block_id)
+                        {
+                            *kind = kind.convert_preserving(target_kind);
+                            edit.focused = true;
+                        }
+                        doc.format_block_picker = false;
+                        doc.bump_block_rev(block_id);
+                        doc.refresh_block_metadata();
+                        doc.mark_blocks_modified();
+                        doc.record_block_history(snap, false);
+                        tx.focus(target_widget_key(block_id, None), false);
+                    }
+                },
+            ));
         }
         stack = stack.child(k.elevate(picker, &k.elevation.overlay));
     }
@@ -823,52 +858,56 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                 }
             });
 
-        let apply_btn = row()
-            .key("link-apply")
-            .role("button")
-            .label(t.apply)
-            .h(26.0)
-            .px(9.0)
-            .center()
-            .radius(6.0)
-            .fill(k.alpha(c.border_focus, if k.dark { 0.22 } else { 0.14 }))
-            .hover(c.hover)
-            .press(c.pressed)
-            .cursor(Cursor::Pointer)
-            .on_press(|s: &mut State, tx: &mut Tx| {
+        let apply_btn = crate::ui::accessible_button(
+            row()
+                .key("link-apply")
+                .h(26.0)
+                .px(9.0)
+                .center()
+                .radius(6.0)
+                .fill(k.alpha(c.border_focus, if k.dark { 0.22 } else { 0.14 }))
+                .hover(c.hover)
+                .press(c.pressed)
+                .child(
+                    text(t.apply)
+                        .font(TextStyle::new(12.0, 600.0).lh(14.0))
+                        .color(c.text_base)
+                        .a11y_hidden(),
+                ),
+            t.apply,
+            true,
+            k,
+            |s: &mut State, tx: &mut Tx| {
                 if let Some(doc) = s.active_document_mut() {
                     doc.apply_link_popover(tx);
                 }
-            })
-            .child(
-                text(t.apply)
-                    .font(TextStyle::new(12.0, 600.0).lh(14.0))
-                    .color(c.text_base)
-                    .a11y_hidden(),
-            );
+            },
+        );
 
-        let remove_btn = row()
-            .key("link-remove")
-            .role("button")
-            .label(t.remove)
-            .h(26.0)
-            .px(8.0)
-            .center()
-            .radius(6.0)
-            .hover(c.hover)
-            .press(c.pressed)
-            .cursor(Cursor::Pointer)
-            .on_press(|s: &mut State, tx: &mut Tx| {
+        let remove_btn = crate::ui::accessible_button(
+            row()
+                .key("link-remove")
+                .h(26.0)
+                .px(8.0)
+                .center()
+                .radius(6.0)
+                .hover(c.hover)
+                .press(c.pressed)
+                .child(
+                    text(t.remove)
+                        .font(k.ty.ui_compact)
+                        .color(c.text_muted)
+                        .a11y_hidden(),
+                ),
+            t.remove,
+            true,
+            k,
+            |s: &mut State, tx: &mut Tx| {
                 if let Some(doc) = s.active_document_mut() {
                     doc.remove_link_popover(tx);
                 }
-            })
-            .child(
-                text(t.remove)
-                    .font(k.ty.ui_compact)
-                    .color(c.text_muted)
-                    .a11y_hidden(),
-            );
+            },
+        );
 
         let pop_card = row()
             .key("link-popover")
@@ -1017,5 +1056,55 @@ mod tests {
         );
         assert_eq!(outcome, SmartPasteOutcome::Applied);
         assert_eq!(edit.text, "![logo](img/logo.svg)");
+    }
+
+    #[test]
+    fn save_pasted_png_skips_existing_regular_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc_path = dir.path().join("note.md");
+        let assets = dir.path().join("assets");
+        std::fs::create_dir_all(&assets).expect("create assets");
+        let existing = assets.join("paste-999.png");
+        std::fs::write(&existing, b"existing").expect("seed existing image");
+
+        let saved = save_pasted_png_with_millis(b"new-png", &doc_path, 999).expect("save png");
+        assert_eq!(saved, assets.join("paste-999-1.png"));
+        assert_eq!(
+            std::fs::read(&existing).expect("read existing"),
+            b"existing"
+        );
+        assert_eq!(std::fs::read(&saved).expect("read saved"), b"new-png");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_pasted_png_skips_dangling_and_live_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc_path = dir.path().join("note.md");
+        let assets = dir.path().join("assets");
+        std::fs::create_dir_all(&assets).expect("create assets");
+
+        let canary_missing = dir.path().join("canary-missing.png");
+        symlink(&canary_missing, assets.join("paste-123456.png")).expect("plant dangling symlink");
+
+        let canary_existing = dir.path().join("canary-existing.png");
+        std::fs::write(&canary_existing, b"do-not-overwrite").expect("seed canary");
+        symlink(&canary_existing, assets.join("paste-123456-1.png")).expect("plant live symlink");
+
+        let saved =
+            save_pasted_png_with_millis(b"pasted-bytes", &doc_path, 123_456).expect("save png");
+        assert_eq!(saved, assets.join("paste-123456-2.png"));
+        assert_eq!(std::fs::read(&saved).expect("read saved"), b"pasted-bytes");
+        assert!(
+            !canary_missing.exists(),
+            "dangling symlink target must not be created"
+        );
+        assert_eq!(
+            std::fs::read(&canary_existing).expect("read canary"),
+            b"do-not-overwrite",
+            "live symlink target must not be overwritten"
+        );
     }
 }

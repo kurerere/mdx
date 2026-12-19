@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use crate::app::{TITLEBAR_HEIGHT, file_name};
 use crate::blocks::{self, FenceKind};
 use crate::code_lang::CodeLangPickerState;
-use crate::doc_store::{BlockStore, ContentFingerprint, LineEnding, fingerprint_str_with_ending};
-use crate::find_replace::{
-    FindReplaceState, MatchLocation, find_matches_in_str, raw_slice_might_match,
+use crate::doc_store::{
+    BlockStore, ContentFingerprint, LineEnding, SearchableBlock, fingerprint_str_with_ending,
 };
+use crate::find_replace::{FindReplaceState, MatchLocation, PreparedQuery};
 use crate::format::{LinkPopoverState, rich_target_edit_mut, selection_range};
 use crate::hit_test::{hit_test_rich_edit, rich_text_style};
 use crate::i18n::{Language, strings};
@@ -69,6 +69,12 @@ pub(crate) struct BlockDragState {
     pub(crate) moved: bool,
 }
 
+pub(crate) struct SourceSnapshot {
+    pub(crate) text: String,
+    pub(crate) caret: usize,
+    pub(crate) rev: u64,
+}
+
 pub(crate) struct OpenDocument {
     pub(crate) edit: TextEdit,
     pub(crate) saved_fingerprint: ContentFingerprint,
@@ -114,7 +120,7 @@ pub(crate) struct OpenDocument {
     pub(crate) dirty_reconcile_at: Option<f64>,
     pub(crate) history: history::DocumentHistory,
     pub(crate) pending_edit_snapshot: Option<(u64, EditorBlock, history::FocusAnchor)>,
-    pub(crate) pending_source_snapshot: Option<(String, usize)>,
+    pub(crate) pending_source_snapshot: Option<SourceSnapshot>,
     pub(crate) find_replace: FindReplaceState,
 }
 
@@ -675,11 +681,15 @@ impl OpenDocument {
     pub(crate) fn ensure_source_snapshot(&mut self) {
         let caret = self.edit.focus.min(self.edit.text.len());
         match &mut self.pending_source_snapshot {
-            Some((prev_text, prev_caret)) if *prev_text == self.edit.text => {
-                *prev_caret = caret;
+            Some(prev) if prev.rev == self.edit_rev => {
+                prev.caret = caret;
             }
             slot => {
-                *slot = Some((self.edit.text.clone(), caret));
+                *slot = Some(SourceSnapshot {
+                    text: self.edit.text.clone(),
+                    caret,
+                    rev: self.edit_rev,
+                });
             }
         }
     }
@@ -691,27 +701,42 @@ impl OpenDocument {
     pub(crate) fn commit_source_snapshot_with_coalesce(&mut self, coalesce: bool) {
         let before_rev = self.edit_rev;
         self.mark_source_modified();
-        let after = self.edit.text.clone();
-        let after_caret = self.edit.focus.min(after.len());
-        if let Some((before, before_caret)) = self.pending_source_snapshot.take()
-            && before != after
-        {
-            self.history.push(history::HistoryEntry {
-                before_rev,
-                after_rev: self.edit_rev,
-                op: history::HistoryOp::SourceText {
-                    before,
-                    after: after.clone(),
-                },
-                before_focus: Some(history::FocusAnchor::Source {
-                    caret: before_caret,
-                }),
-                after_focus: Some(history::FocusAnchor::Source { caret: after_caret }),
-                coalesce_key: coalesce.then_some(u64::MAX),
-                timestamp_ms: now_ms(),
-            });
+        let after_caret = self.edit.focus.min(self.edit.text.len());
+        match &mut self.pending_source_snapshot {
+            Some(prev) if prev.rev == before_rev => {
+                let before_caret = prev.caret;
+                let (start, removed, inserted) =
+                    history::diff_source_text(&prev.text, &self.edit.text);
+                if !removed.is_empty() || !inserted.is_empty() {
+                    prev.text
+                        .replace_range(start..start + removed.len(), &inserted);
+                    self.history.push(history::HistoryEntry {
+                        before_rev,
+                        after_rev: self.edit_rev,
+                        op: history::HistoryOp::SourceText {
+                            start,
+                            removed,
+                            inserted,
+                        },
+                        before_focus: Some(history::FocusAnchor::Source {
+                            caret: before_caret,
+                        }),
+                        after_focus: Some(history::FocusAnchor::Source { caret: after_caret }),
+                        coalesce_key: coalesce.then_some(u64::MAX),
+                        timestamp_ms: now_ms(),
+                    });
+                }
+                prev.caret = after_caret;
+                prev.rev = self.edit_rev;
+            }
+            slot => {
+                *slot = Some(SourceSnapshot {
+                    text: self.edit.text.clone(),
+                    caret: after_caret,
+                    rev: self.edit_rev,
+                });
+            }
         }
-        self.pending_source_snapshot = Some((after, after_caret));
     }
 
     pub(crate) fn restore_focus_anchor(
@@ -780,7 +805,11 @@ impl OpenDocument {
         let Some(entry) = self.history.pop_undo() else {
             return false;
         };
-        match (self.mode, entry.op) {
+        let before_rev = entry.before_rev;
+        let before_focus = entry.before_focus;
+        let mut bumped_block_ids = Vec::new();
+        let mut synced_source_snapshot = false;
+        match (self.mode, &entry.op) {
             (
                 DocumentMode::Preview,
                 history::HistoryOp::SpliceBlocks {
@@ -789,34 +818,76 @@ impl OpenDocument {
                     after,
                 },
             ) => {
-                self.blocks.splice_blocks(index, after.len(), before);
+                self.blocks
+                    .splice_blocks(*index, after.len(), before.clone());
             }
             (DocumentMode::Preview, history::HistoryOp::PatchBlocks { patches }) => {
                 for (idx, before, _) in patches {
                     let bid = before.id();
-                    self.blocks.replace_block(idx, before);
-                    self.bump_block_rev(bid);
+                    self.blocks.replace_block(*idx, before.clone());
+                    bumped_block_ids.push(bid);
                 }
             }
             (DocumentMode::Preview, history::HistoryOp::MoveBlock { from, to }) => {
-                self.blocks.move_block(to, from);
+                self.blocks.move_block(*to, *from);
             }
-            (DocumentMode::Source, history::HistoryOp::SourceText { before, .. }) => {
-                self.edit = TextEdit::new(before);
+            (
+                DocumentMode::Source,
+                history::HistoryOp::SourceText {
+                    start,
+                    removed,
+                    inserted,
+                },
+            ) => {
+                let end = start.saturating_add(inserted.len());
+                let old_len = self.edit.text.len();
+                if end > old_len
+                    || !self.edit.text.is_char_boundary(*start)
+                    || !self.edit.text.is_char_boundary(end)
+                {
+                    return false;
+                }
+                self.edit.text.replace_range(*start..end, removed);
+                let clamped = self
+                    .edit
+                    .text
+                    .floor_char_boundary(self.edit.focus.min(self.edit.text.len()));
+                self.edit.set_caret(clamped);
+                if let Some(snap) = &mut self.pending_source_snapshot {
+                    if snap.rev == self.edit_rev
+                        && snap.text.len() == old_len
+                        && snap.text.is_char_boundary(*start)
+                        && snap.text.is_char_boundary(end)
+                    {
+                        snap.text.replace_range(*start..end, removed);
+                        snap.rev = before_rev;
+                        synced_source_snapshot = true;
+                    } else {
+                        self.pending_source_snapshot = None;
+                    }
+                }
             }
             _ => return false,
+        }
+        for bid in bumped_block_ids {
+            self.bump_block_rev(bid);
         }
         self.selection = None;
         self.selection_drag = None;
         self.copied_block = None;
         self.pending_edit_snapshot = None;
-        self.pending_source_snapshot = None;
-        self.edit_rev = entry.before_rev;
+        if !synced_source_snapshot {
+            self.pending_source_snapshot = None;
+        }
+        self.edit_rev = before_rev;
         if self.mode == DocumentMode::Preview {
             self.clear_layout_caches();
             self.refresh_block_metadata();
         }
-        self.restore_focus_anchor(entry.before_focus, tx);
+        self.restore_focus_anchor(before_focus, tx);
+        if synced_source_snapshot && let Some(snap) = &mut self.pending_source_snapshot {
+            snap.caret = self.edit.focus.min(self.edit.text.len());
+        }
         self.refresh_dirty_after_edit();
         self.sync_find_matches();
         true
@@ -826,7 +897,11 @@ impl OpenDocument {
         let Some(entry) = self.history.pop_redo() else {
             return false;
         };
-        match (self.mode, entry.op) {
+        let after_rev = entry.after_rev;
+        let after_focus = entry.after_focus;
+        let mut bumped_block_ids = Vec::new();
+        let mut synced_source_snapshot = false;
+        match (self.mode, &entry.op) {
             (
                 DocumentMode::Preview,
                 history::HistoryOp::SpliceBlocks {
@@ -835,34 +910,76 @@ impl OpenDocument {
                     after,
                 },
             ) => {
-                self.blocks.splice_blocks(index, before.len(), after);
+                self.blocks
+                    .splice_blocks(*index, before.len(), after.clone());
             }
             (DocumentMode::Preview, history::HistoryOp::PatchBlocks { patches }) => {
                 for (idx, _, after) in patches {
                     let bid = after.id();
-                    self.blocks.replace_block(idx, after);
-                    self.bump_block_rev(bid);
+                    self.blocks.replace_block(*idx, after.clone());
+                    bumped_block_ids.push(bid);
                 }
             }
             (DocumentMode::Preview, history::HistoryOp::MoveBlock { from, to }) => {
-                self.blocks.move_block(from, to);
+                self.blocks.move_block(*from, *to);
             }
-            (DocumentMode::Source, history::HistoryOp::SourceText { after, .. }) => {
-                self.edit = TextEdit::new(after);
+            (
+                DocumentMode::Source,
+                history::HistoryOp::SourceText {
+                    start,
+                    removed,
+                    inserted,
+                },
+            ) => {
+                let end = start.saturating_add(removed.len());
+                let old_len = self.edit.text.len();
+                if end > old_len
+                    || !self.edit.text.is_char_boundary(*start)
+                    || !self.edit.text.is_char_boundary(end)
+                {
+                    return false;
+                }
+                self.edit.text.replace_range(*start..end, inserted);
+                let clamped = self
+                    .edit
+                    .text
+                    .floor_char_boundary(self.edit.focus.min(self.edit.text.len()));
+                self.edit.set_caret(clamped);
+                if let Some(snap) = &mut self.pending_source_snapshot {
+                    if snap.rev == self.edit_rev
+                        && snap.text.len() == old_len
+                        && snap.text.is_char_boundary(*start)
+                        && snap.text.is_char_boundary(end)
+                    {
+                        snap.text.replace_range(*start..end, inserted);
+                        snap.rev = after_rev;
+                        synced_source_snapshot = true;
+                    } else {
+                        self.pending_source_snapshot = None;
+                    }
+                }
             }
             _ => return false,
+        }
+        for bid in bumped_block_ids {
+            self.bump_block_rev(bid);
         }
         self.selection = None;
         self.selection_drag = None;
         self.copied_block = None;
         self.pending_edit_snapshot = None;
-        self.pending_source_snapshot = None;
-        self.edit_rev = entry.after_rev;
+        if !synced_source_snapshot {
+            self.pending_source_snapshot = None;
+        }
+        self.edit_rev = after_rev;
         if self.mode == DocumentMode::Preview {
             self.clear_layout_caches();
             self.refresh_block_metadata();
         }
-        self.restore_focus_anchor(entry.after_focus, tx);
+        self.restore_focus_anchor(after_focus, tx);
+        if synced_source_snapshot && let Some(snap) = &mut self.pending_source_snapshot {
+            snap.caret = self.edit.focus.min(self.edit.text.len());
+        }
         self.refresh_dirty_after_edit();
         self.sync_find_matches();
         true
@@ -908,6 +1025,14 @@ impl OpenDocument {
         self.edit_rev = self.edit_rev.wrapping_add(1);
         self.refresh_dirty_after_edit();
         self.sync_find_matches();
+    }
+
+    pub(crate) fn mark_block_modified(&mut self, block_id: u64) {
+        self.blocks.mark_touched();
+        self.copied_block = None;
+        self.edit_rev = self.edit_rev.wrapping_add(1);
+        self.refresh_dirty_after_edit();
+        self.sync_find_matches_for_block(block_id);
     }
 
     pub(crate) fn mark_source_modified(&mut self) {
@@ -1392,6 +1517,7 @@ impl OpenDocument {
                             for c in min_c..=max_c {
                                 if let Some(cell) = table.cell_mut(r, c) {
                                     *cell = table::new_cell_edit("", false);
+                                    table.mark_cell_dirty(r, c);
                                 }
                             }
                         }
@@ -1581,6 +1707,7 @@ impl OpenDocument {
                         cell.set_caret(0);
                         cell.insert(&normalized.replace('\n', " "));
                         cell.focused = true;
+                        table.mark_cell_dirty(min_r, min_c);
                     }
                     self.bump_block_rev(cell_sel.block_id);
                     self.refresh_block_metadata();
@@ -2256,8 +2383,7 @@ impl OpenDocument {
         self.find_replace.open = false;
         self.find_replace.query.focused = false;
         self.find_replace.replacement.focused = false;
-        self.find_replace.matches.clear();
-        self.find_replace.current = 0;
+        self.find_replace.clear_matches();
         self.find_replace.bump_rev();
         if self.mode == DocumentMode::Source {
             tx.focus("source-editor", false);
@@ -2272,114 +2398,80 @@ impl OpenDocument {
         }
     }
 
+    pub(crate) fn sync_find_matches_for_block(&mut self, block_id: u64) {
+        if self.find_replace.open {
+            self.refresh_find_matches_for_block(block_id);
+        }
+    }
+
     pub(crate) fn refresh_find_matches(&mut self) {
-        let query = &self.find_replace.query.text;
-        let case_sensitive = self.find_replace.case_sensitive;
-        let whole_word = self.find_replace.whole_word;
+        let prepared = PreparedQuery::new(
+            &self.find_replace.query.text,
+            self.find_replace.case_sensitive,
+            self.find_replace.whole_word,
+        );
         let mut matches = Vec::new();
-        if !query.is_empty() {
+        if !prepared.is_empty() {
             match self.mode {
                 DocumentMode::Source => {
-                    for range in
-                        find_matches_in_str(&self.edit.text, query, case_sensitive, whole_word)
-                    {
+                    for range in prepared.find_matches(&self.edit.text) {
                         matches.push(MatchLocation::Source { range });
                     }
                 }
                 DocumentMode::Preview => {
                     self.blocks.for_each_searchable_block(
                         |raw, allow_inline_fallback| {
-                            raw_slice_might_match(raw, query, case_sensitive, allow_inline_fallback)
+                            prepared.raw_slice_might_match(raw, allow_inline_fallback)
                         },
-                        |block_index, block| match block {
-                            EditorBlock::Rich { id, edit, .. } => {
-                                for range in find_matches_in_str(
-                                    &edit.text,
-                                    query,
-                                    case_sensitive,
-                                    whole_word,
-                                ) {
-                                    matches.push(MatchLocation::Rich {
-                                        block_id: *id,
-                                        block_index,
-                                        range,
-                                    });
-                                }
-                            }
-                            EditorBlock::Code { id, edit, .. } => {
-                                for range in find_matches_in_str(
-                                    &edit.text,
-                                    query,
-                                    case_sensitive,
-                                    whole_word,
-                                ) {
-                                    matches.push(MatchLocation::Code {
-                                        block_id: *id,
-                                        block_index,
-                                        range,
-                                    });
-                                }
-                            }
-                            EditorBlock::Table { id, table } => {
-                                for (c_idx, cell) in table.headers.iter().enumerate() {
-                                    for range in find_matches_in_str(
-                                        &cell.text,
-                                        query,
-                                        case_sensitive,
-                                        whole_word,
-                                    ) {
-                                        matches.push(MatchLocation::TableCell {
-                                            block_id: *id,
-                                            block_index,
-                                            row: 0,
-                                            col: c_idx,
-                                            range,
-                                        });
-                                    }
-                                }
-                                for (body_idx, row_cells) in table.rows.iter().enumerate() {
-                                    let r = body_idx + 1;
-                                    for (c_idx, cell) in row_cells.iter().enumerate() {
-                                        for range in find_matches_in_str(
-                                            &cell.text,
-                                            query,
-                                            case_sensitive,
-                                            whole_word,
-                                        ) {
-                                            matches.push(MatchLocation::TableCell {
-                                                block_id: *id,
-                                                block_index,
-                                                row: r,
-                                                col: c_idx,
-                                                range,
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                            EditorBlock::Html { id, raw } => {
-                                for range in
-                                    find_matches_in_str(raw, query, case_sensitive, whole_word)
-                                {
-                                    matches.push(MatchLocation::Html {
-                                        block_id: *id,
-                                        block_index,
-                                        range,
-                                    });
-                                }
-                            }
-                            EditorBlock::Rule { .. } => {}
+                        |block_index, block| {
+                            collect_block_matches(block_index, block, &prepared, &mut matches);
                         },
                     );
                 }
             }
         }
-        self.find_replace.current = if matches.is_empty() {
-            0
-        } else {
-            self.find_replace.current.min(matches.len() - 1)
+        self.find_replace.set_matches(matches);
+        self.find_replace.bump_rev();
+    }
+
+    pub(crate) fn refresh_find_matches_for_block(&mut self, block_id: u64) {
+        if self.mode != DocumentMode::Preview {
+            self.refresh_find_matches();
+            return;
+        }
+        let prepared = PreparedQuery::new(
+            &self.find_replace.query.text,
+            self.find_replace.case_sensitive,
+            self.find_replace.whole_word,
+        );
+        if prepared.is_empty() {
+            self.find_replace.clear_matches();
+            self.find_replace.bump_rev();
+            return;
+        }
+        let Some(block_index) = self.blocks.position_by_id(block_id) else {
+            self.refresh_find_matches();
+            return;
         };
-        self.find_replace.matches = matches;
+        if self
+            .find_replace
+            .matches
+            .first()
+            .is_some_and(|m| m.block_index().is_none())
+        {
+            self.refresh_find_matches();
+            return;
+        }
+
+        let mut block_matches = Vec::new();
+        self.blocks.visit_searchable_block(
+            block_index,
+            |raw, allow_inline_fallback| prepared.raw_slice_might_match(raw, allow_inline_fallback),
+            |block| collect_block_matches(block_index, block, &prepared, &mut block_matches),
+        );
+
+        self.find_replace
+            .splice_block_matches(block_id, block_index, block_matches);
         self.find_replace.bump_rev();
     }
 
@@ -2530,7 +2622,7 @@ impl OpenDocument {
                 }
                 self.bump_block_rev(block_id);
                 self.refresh_single_block_metadata(block_id);
-                self.mark_blocks_modified();
+                self.mark_block_modified(block_id);
                 self.record_block_history(snap, false);
                 let min_next = range.start + rep_len;
                 self.find_replace.current = self
@@ -2574,9 +2666,10 @@ impl OpenDocument {
                 }
                 cell.set_selection(range.start, range.end);
                 cell.insert(&replacement);
+                table.mark_cell_dirty(row, col);
                 self.bump_block_rev(block_id);
                 self.refresh_single_block_metadata(block_id);
-                self.mark_blocks_modified();
+                self.mark_block_modified(block_id);
                 self.record_block_history(snap, false);
                 let min_next = range.start + rep_len;
                 self.find_replace.current = self
@@ -2613,32 +2706,36 @@ impl OpenDocument {
 
         match self.mode {
             DocumentMode::Source => {
-                let before = self.edit.text.clone();
                 let before_rev = self.edit_rev;
                 let before_focus = self.current_focus_anchor();
-                let mut out = String::with_capacity(before.len());
+                let mut out = String::with_capacity(self.edit.text.len());
                 let mut cursor = 0usize;
                 for loc in &self.find_replace.matches {
                     if let MatchLocation::Source { range } = loc
                         && range.start >= cursor
-                        && range.end <= before.len()
-                        && before.is_char_boundary(range.start)
-                        && before.is_char_boundary(range.end)
+                        && range.end <= self.edit.text.len()
+                        && self.edit.text.is_char_boundary(range.start)
+                        && self.edit.text.is_char_boundary(range.end)
                     {
-                        out.push_str(&before[cursor..range.start]);
+                        out.push_str(&self.edit.text[cursor..range.start]);
                         out.push_str(&replacement);
                         cursor = range.end;
                     }
                 }
-                out.push_str(&before[cursor..]);
-                if out != before {
-                    self.edit = TextEdit::new(out.clone());
+                out.push_str(&self.edit.text[cursor..]);
+                let (start, removed, inserted) = history::diff_source_text(&self.edit.text, &out);
+                if !removed.is_empty() || !inserted.is_empty() {
+                    self.edit = TextEdit::new(out);
                     self.pending_source_snapshot = None;
                     self.mark_source_modified();
                     self.history.push(history::HistoryEntry {
                         before_rev,
                         after_rev: self.edit_rev,
-                        op: history::HistoryOp::SourceText { before, after: out },
+                        op: history::HistoryOp::SourceText {
+                            start,
+                            removed,
+                            inserted,
+                        },
                         before_focus,
                         after_focus: self.current_focus_anchor(),
                         coalesce_key: None,
@@ -2734,6 +2831,7 @@ impl OpenDocument {
                         }
                         (EditorBlock::Table { table, .. }, BlockBatch::Table(cells)) => {
                             for ((r, c), ranges) in cells {
+                                let mut cell_changed = false;
                                 if let Some(cell) = table.cell_mut(r, c) {
                                     for range in ranges.into_iter().rev() {
                                         if range.end <= cell.text.len()
@@ -2742,9 +2840,13 @@ impl OpenDocument {
                                         {
                                             cell.set_selection(range.start, range.end);
                                             cell.insert(&replacement);
+                                            cell_changed = true;
                                             changed = true;
                                         }
                                     }
+                                }
+                                if cell_changed {
+                                    table.mark_cell_dirty(r, c);
                                 }
                             }
                         }
@@ -2951,5 +3053,55 @@ pub(crate) fn find_code_block_mut(blocks: &mut BlockStore, block_id: u64) -> Opt
     match blocks.materialize_by_id_mut(block_id)? {
         EditorBlock::Code { edit, .. } => Some(edit),
         _ => None,
+    }
+}
+
+fn collect_block_matches(
+    block_index: usize,
+    block: SearchableBlock<'_>,
+    prepared: &PreparedQuery<'_>,
+    out: &mut Vec<MatchLocation>,
+) {
+    match block {
+        SearchableBlock::Rich { id, text } => {
+            for range in prepared.find_matches(text) {
+                out.push(MatchLocation::Rich {
+                    block_id: id,
+                    block_index,
+                    range,
+                });
+            }
+        }
+        SearchableBlock::Code { id, text } => {
+            for range in prepared.find_matches(text) {
+                out.push(MatchLocation::Code {
+                    block_id: id,
+                    block_index,
+                    range,
+                });
+            }
+        }
+        SearchableBlock::Table { id, table } => {
+            table.for_each_cell(|row, col, cell_text| {
+                for range in prepared.find_matches(cell_text) {
+                    out.push(MatchLocation::TableCell {
+                        block_id: id,
+                        block_index,
+                        row,
+                        col,
+                        range,
+                    });
+                }
+            });
+        }
+        SearchableBlock::Html { id, text } => {
+            for range in prepared.find_matches(text) {
+                out.push(MatchLocation::Html {
+                    block_id: id,
+                    block_index,
+                    range,
+                });
+            }
+        }
     }
 }
