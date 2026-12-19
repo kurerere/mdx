@@ -2369,8 +2369,7 @@ impl OpenDocument {
         self.find_replace.open = false;
         self.find_replace.query.focused = false;
         self.find_replace.replacement.focused = false;
-        self.find_replace.matches.clear();
-        self.find_replace.current = 0;
+        self.find_replace.clear_matches();
         self.find_replace.bump_rev();
         if self.mode == DocumentMode::Source {
             tx.focus("source-editor", false);
@@ -2487,12 +2486,7 @@ impl OpenDocument {
                 }
             }
         }
-        self.find_replace.current = if matches.is_empty() {
-            0
-        } else {
-            self.find_replace.current.min(matches.len() - 1)
-        };
-        self.find_replace.matches = matches;
+        self.find_replace.set_matches(matches);
         self.find_replace.bump_rev();
     }
 

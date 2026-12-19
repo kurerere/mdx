@@ -1453,9 +1453,6 @@ pub(crate) fn markdown_document(
                                     .and_then(|sel| sel.blocks_sel())
                                     .is_some_and(|sel| sel.covers_non_rich(&doc.blocks, idx));
                         let find_sig = doc.find_replace.block_find_sig(block_id);
-                        let find_linear = doc.find_replace.rich_or_code_ranges_for(block_id);
-                        let find_table = doc.find_replace.table_ranges_for(block_id);
-                        let html_active_match = doc.find_replace.html_is_active_match(block_id);
                         #[derive(Hash)]
                         struct RowVersion<E> {
                             idx: usize,
@@ -1502,19 +1499,23 @@ pub(crate) fn markdown_document(
                         let row_key = format!("doc-row-{doc_tab_id}-{block_id}");
                         let build_row = || {
                             let inner = match block {
-                                EditorBlock::Rich { kind, edit, .. } => rich_block_widget(
-                                    doc_tab_id,
-                                    block_id,
-                                    *kind,
-                                    edit,
-                                    ordered_num,
-                                    rich_style,
-                                    focused_here,
-                                    sel_range,
-                                    &find_linear,
-                                    lang,
-                                    &row_kit,
-                                ),
+                                EditorBlock::Rich { kind, edit, .. } => {
+                                    let find_linear =
+                                        doc.find_replace.rich_or_code_ranges_for(block_id);
+                                    rich_block_widget(
+                                        doc_tab_id,
+                                        block_id,
+                                        *kind,
+                                        edit,
+                                        ordered_num,
+                                        rich_style,
+                                        focused_here,
+                                        sel_range,
+                                        &find_linear,
+                                        lang,
+                                        &row_kit,
+                                    )
+                                }
                                 EditorBlock::Code {
                                     language,
                                     fence,
@@ -1535,6 +1536,8 @@ pub(crate) fn markdown_document(
                                             lang,
                                         )
                                     } else {
+                                        let find_linear =
+                                            doc.find_replace.rich_or_code_ranges_for(block_id);
                                         render_code_card(
                                             CodeCardSpec {
                                                 block_id,
@@ -1553,19 +1556,22 @@ pub(crate) fn markdown_document(
                                         )
                                     }
                                 }
-                                EditorBlock::Table { table, .. } => render_table_block(
-                                    doc_tab_id,
-                                    block_id,
-                                    block_rev,
-                                    table,
-                                    rich_style,
-                                    focused_here,
-                                    table_sel,
-                                    &find_table,
-                                    prose_w,
-                                    lang,
-                                    &row_kit,
-                                ),
+                                EditorBlock::Table { table, .. } => {
+                                    let find_table = doc.find_replace.table_ranges_for(block_id);
+                                    render_table_block(
+                                        doc_tab_id,
+                                        block_id,
+                                        block_rev,
+                                        table,
+                                        rich_style,
+                                        focused_here,
+                                        table_sel,
+                                        &find_table,
+                                        prose_w,
+                                        lang,
+                                        &row_kit,
+                                    )
+                                }
                                 EditorBlock::Rule { .. } => col()
                                     .key(format!("rich-rule-{block_id}"))
                                     .w_full()
@@ -1594,7 +1600,7 @@ pub(crate) fn markdown_document(
                                                 .style(style)
                                                 .build(&row_kit),
                                         );
-                                    if html_active_match {
+                                    if doc.find_replace.html_is_active_match(block_id) {
                                         let active_fill = rune::oklch(0.76, 0.17, 65.0).alpha(0.14);
                                         let active_border =
                                             rune::oklch(0.76, 0.17, 65.0).alpha(0.60);

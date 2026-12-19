@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
@@ -1477,6 +1478,25 @@ fn table_cell_widget(
         })
 }
 
+pub(crate) type CellFindRange = (usize, usize, bool);
+pub(crate) type TableCellFindRanges = HashMap<(usize, usize), Vec<CellFindRange>>;
+
+pub(crate) fn group_table_find_ranges(
+    find_ranges: &[(usize, usize, usize, usize, bool)],
+) -> TableCellFindRanges {
+    if find_ranges.is_empty() {
+        return HashMap::new();
+    }
+    let mut grouped: TableCellFindRanges = HashMap::with_capacity(find_ranges.len());
+    for &(row, col, start, end, active) in find_ranges {
+        grouped
+            .entry((row, col))
+            .or_default()
+            .push((start, end, active));
+    }
+    grouped
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_table_block(
     doc_tab_id: u64,
@@ -1574,6 +1594,8 @@ pub(crate) fn render_table_block(
         }
     };
 
+    let cell_ranges = group_table_find_ranges(find_ranges);
+
     let row_find_sig = |row_matches: &[(usize, usize, usize, bool)]| -> u64 {
         if row_matches.is_empty() {
             return 0;
@@ -1597,12 +1619,10 @@ pub(crate) fn render_table_block(
                             c_idx: usize,
                             cell: &TextEdit,
                             is_header: bool,
-                            sel_bounds: Option<(usize, usize)>,
-                            row_matches: &[(usize, usize, usize, bool)]|
+                            sel_bounds: Option<(usize, usize)>|
      -> El {
         #[cfg(test)]
         RENDER_CELL_WRAP_CALLS.with(|c| c.set(c.get() + 1));
-
         let is_active = focused_in_table && table.active_cell == (r, c_idx);
         let col_align = table
             .alignments
@@ -1618,15 +1638,7 @@ pub(crate) fn render_table_block(
         } else {
             rune::Color::TRANSPARENT
         };
-        let cell_find_ranges: Vec<(usize, usize, bool)> = if row_matches.is_empty() {
-            Vec::new()
-        } else {
-            row_matches
-                .iter()
-                .filter(|(mc, _, _, _)| *mc == c_idx)
-                .map(|(_, a, b, active)| (*a, *b, *active))
-                .collect()
-        };
+        let cell_find_ranges = cell_ranges.get(&(r, c_idx)).map_or(&[][..], Vec::as_slice);
         col()
             .key(format!("table-{block_id}-wrap-{r}-{c_idx}"))
             .w(col_widths[c_idx])
@@ -1657,7 +1669,7 @@ pub(crate) fn render_table_block(
                 is_active,
                 col_align,
                 rich_style,
-                &cell_find_ranges,
+                cell_find_ranges,
                 lang,
                 k,
             ))
@@ -1683,14 +1695,7 @@ pub(crate) fn render_table_block(
     let header_row = memo(format!("table-{block_id}-row-0"), header_version, || {
         let mut header_row = row().w(grid_w).items_stretch().fill(header_bg);
         for (c_idx, cell) in table.headers.iter().enumerate() {
-            header_row = header_row.child(render_cell_wrap(
-                0,
-                c_idx,
-                cell,
-                true,
-                header_sel,
-                header_matches,
-            ));
+            header_row = header_row.child(render_cell_wrap(0, c_idx, cell, true, header_sel));
             if c_idx + 1 < cols {
                 header_row = header_row.child(el().w(DIVIDER_W).fill(hairline));
             }
@@ -1720,14 +1725,7 @@ pub(crate) fn render_table_block(
         let data_row = memo(format!("table-{block_id}-row-{r}"), row_version, || {
             let mut data_row = row().w(grid_w).items_stretch();
             for (c_idx, cell) in row_cells.iter().enumerate() {
-                data_row = data_row.child(render_cell_wrap(
-                    r,
-                    c_idx,
-                    cell,
-                    false,
-                    sel_bounds,
-                    row_matches,
-                ));
+                data_row = data_row.child(render_cell_wrap(r, c_idx, cell, false, sel_bounds));
                 if c_idx + 1 < cols {
                     data_row = data_row.child(el().w(DIVIDER_W).fill(hairline));
                 }
@@ -2138,6 +2136,28 @@ mod tests {
         let parsed_q = parse_gfm_table(quoted).expect("quoted GFM table");
         assert_eq!(parsed_q.col_count(), 2);
         assert_eq!(parsed_q.rows[0][0].text, "1");
+    }
+
+    #[test]
+    fn group_table_find_ranges_returns_exact_cell_slices_and_empty_for_non_matching() {
+        assert!(group_table_find_ranges(&[]).is_empty());
+
+        let find_ranges = vec![
+            (0, 1, 0, 3, false),
+            (0, 1, 7, 10, true),
+            (2, 0, 2, 5, false),
+        ];
+        let grouped = group_table_find_ranges(&find_ranges);
+
+        let header_c1 = grouped.get(&(0, 1)).map_or(&[][..], Vec::as_slice);
+        assert_eq!(header_c1, &[(0, 3, false), (7, 10, true)]);
+
+        let body_r2_c0 = grouped.get(&(2, 0)).map_or(&[][..], Vec::as_slice);
+        assert_eq!(body_r2_c0, &[(2, 5, false)]);
+
+        // Non-matching cells resolve to empty slices.
+        assert_eq!(grouped.get(&(0, 0)).map_or(&[][..], Vec::as_slice), &[][..]);
+        assert_eq!(grouped.get(&(1, 1)).map_or(&[][..], Vec::as_slice), &[][..]);
     }
 
     fn isolate_test_fonts() -> rune::text::FamiliesGuard {
