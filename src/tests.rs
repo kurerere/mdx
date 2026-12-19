@@ -10022,4 +10022,165 @@ let c = 3;
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn scroll_spy_handles_empty_headings() {
+        let mut doc = OpenDocument::file(
+            "Just a paragraph without any headings.\n".to_owned(),
+            PathBuf::from("no-headings.md"),
+        );
+        assert!(doc.cached_headings.is_empty());
+        assert!(!doc.update_active_heading_from_scroll());
+        assert_eq!(doc.active_heading, None);
+
+        doc.active_heading = Some("stale-heading".to_owned());
+        assert!(doc.update_active_heading_from_scroll());
+        assert_eq!(doc.active_heading, None);
+        assert!(!doc.update_active_heading_from_scroll());
+    }
+
+    #[test]
+    fn scroll_spy_binary_search_boundaries_and_idempotency() {
+        let md = "# Zero\n\nPara 0.\n\n## One\n\nPara 1.\n\n## Two\n\nPara 2.\n\n### Three\n\nPara 3.\n\n# Four\n\nPara 4.\n";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("scroll-spy-bounds.md"));
+        assert_eq!(doc.cached_headings.len(), 5);
+
+        let set_reading_y = |doc: &mut OpenDocument, reading_doc_y: f32| {
+            doc.canvas_y =
+                (TITLEBAR_HEIGHT + crate::ui::outline::OUTLINE_SCROLL_SPY_OFFSET) - reading_doc_y;
+        };
+        let est_ys: Vec<f32> = doc
+            .cached_headings
+            .iter()
+            .map(|h| 48.0 + doc.cached_row_offsets[h.block_index])
+            .collect();
+
+        // Scroll above first heading -> selects heading 0.
+        set_reading_y(&mut doc, est_ys[0] - 200.0);
+        assert!(doc.update_active_heading_from_scroll());
+        assert_eq!(
+            doc.active_heading.as_deref(),
+            Some(doc.cached_headings[0].key.as_str())
+        );
+        // Repeated call at the same scroll position is a no-op.
+        assert!(!doc.update_active_heading_from_scroll());
+
+        // Just before heading 1 -> still heading 0.
+        set_reading_y(&mut doc, est_ys[1] - 0.5);
+        assert!(!doc.update_active_heading_from_scroll());
+        assert_eq!(
+            doc.active_heading.as_deref(),
+            Some(doc.cached_headings[0].key.as_str())
+        );
+
+        // Exact boundary of heading 1 -> switches to heading 1.
+        set_reading_y(&mut doc, est_ys[1]);
+        assert!(doc.update_active_heading_from_scroll());
+        assert_eq!(
+            doc.active_heading.as_deref(),
+            Some(doc.cached_headings[1].key.as_str())
+        );
+        assert!(!doc.update_active_heading_from_scroll());
+
+        // Midpoint between heading 2 and heading 3 -> heading 2.
+        let mid_2_3 = (est_ys[2] + est_ys[3]) * 0.5;
+        set_reading_y(&mut doc, mid_2_3);
+        assert!(doc.update_active_heading_from_scroll());
+        assert_eq!(
+            doc.active_heading.as_deref(),
+            Some(doc.cached_headings[2].key.as_str())
+        );
+
+        // Far below last heading -> selects last heading (4).
+        set_reading_y(&mut doc, est_ys[4] + 5000.0);
+        assert!(doc.update_active_heading_from_scroll());
+        assert_eq!(
+            doc.active_heading.as_deref(),
+            Some(doc.cached_headings[4].key.as_str())
+        );
+        assert!(!doc.update_active_heading_from_scroll());
+
+        // Scroll back above first heading -> returns to heading 0.
+        set_reading_y(&mut doc, -100.0);
+        assert!(doc.update_active_heading_from_scroll());
+        assert_eq!(
+            doc.active_heading.as_deref(),
+            Some(doc.cached_headings[0].key.as_str())
+        );
+    }
+
+    #[test]
+    fn scroll_spy_binary_search_mixed_measured_and_estimated_offsets() {
+        let mut md = String::new();
+        for i in 0..10 {
+            md.push_str(&format!(
+                "# Section {i}\n\nParagraph content for section {i}.\n\n"
+            ));
+        }
+        let mut doc = OpenDocument::file(md, PathBuf::from("scroll-spy-mixed.md"));
+        assert_eq!(doc.cached_headings.len(), 10);
+
+        // Populate measured `block_doc_y` for the middle window of headings (3..7),
+        // leaving headings 0..3 and 7..10 to fall back to `48.0 + cached_row_offsets[block_index]`.
+        for i in 3..7 {
+            let h = &doc.cached_headings[i];
+            let est = 48.0 + doc.cached_row_offsets[h.block_index];
+            doc.block_doc_y.insert(h.block_id, est + 12.0);
+        }
+
+        let resolved_ys: Vec<f32> = doc
+            .cached_headings
+            .iter()
+            .map(|h| {
+                doc.block_doc_y
+                    .get(&h.block_id)
+                    .copied()
+                    .unwrap_or_else(|| 48.0 + doc.cached_row_offsets[h.block_index])
+            })
+            .collect();
+        // Verify our mixed test fixture is monotonically ordered.
+        assert!(resolved_ys.windows(2).all(|w| w[0] < w[1]));
+
+        let set_reading_y = |doc: &mut OpenDocument, reading_doc_y: f32| {
+            doc.canvas_y =
+                (TITLEBAR_HEIGHT + crate::ui::outline::OUTLINE_SCROLL_SPY_OFFSET) - reading_doc_y;
+        };
+
+        for (i, &y) in resolved_ys.iter().enumerate() {
+            // Just before heading i: expects max(0, i - 1).
+            let expected_before = i.saturating_sub(1);
+            set_reading_y(&mut doc, y - 1.0);
+            doc.update_active_heading_from_scroll();
+            assert_eq!(
+                doc.active_heading.as_deref(),
+                Some(doc.cached_headings[expected_before].key.as_str()),
+                "before heading {i} (y={y})"
+            );
+
+            // At heading i: expects i.
+            set_reading_y(&mut doc, y);
+            doc.update_active_heading_from_scroll();
+            assert_eq!(
+                doc.active_heading.as_deref(),
+                Some(doc.cached_headings[i].key.as_str()),
+                "at heading {i} (y={y})"
+            );
+            assert!(
+                !doc.update_active_heading_from_scroll(),
+                "repeat call at heading {i} should report unchanged"
+            );
+
+            // Just after heading i: still expects i.
+            set_reading_y(&mut doc, y + 1.0);
+            assert!(
+                !doc.update_active_heading_from_scroll(),
+                "1px past heading {i} should keep heading {i}"
+            );
+            assert_eq!(
+                doc.active_heading.as_deref(),
+                Some(doc.cached_headings[i].key.as_str()),
+                "after heading {i} (y={y})"
+            );
+        }
+    }
 }

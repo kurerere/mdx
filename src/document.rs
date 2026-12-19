@@ -359,10 +359,8 @@ impl OpenDocument {
             return changed;
         }
         let reading_doc_y = (TITLEBAR_HEIGHT + OUTLINE_SCROLL_SPY_OFFSET) - self.canvas_y;
-        let mut chosen = &self.cached_headings[0];
-        for h in &self.cached_headings {
-            let y = self
-                .block_doc_y
+        let heading_doc_y = |h: &Heading| {
+            self.block_doc_y
                 .get(&h.block_id)
                 .copied()
                 .unwrap_or_else(|| {
@@ -371,19 +369,17 @@ impl OpenDocument {
                         .get(h.block_index)
                         .copied()
                         .unwrap_or(0.0)
-                });
-            if y <= reading_doc_y {
-                chosen = h;
-            } else {
-                break;
-            }
-        }
-        let next = Some(chosen.key.clone());
-        if self.active_heading != next {
-            self.active_heading = next;
-            true
-        } else {
+                })
+        };
+        let split = self
+            .cached_headings
+            .partition_point(|h| heading_doc_y(h) <= reading_doc_y);
+        let chosen = &self.cached_headings[split.saturating_sub(1)];
+        if self.active_heading.as_deref() == Some(chosen.key.as_str()) {
             false
+        } else {
+            self.active_heading = Some(chosen.key.clone());
+            true
         }
     }
 
