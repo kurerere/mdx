@@ -181,6 +181,8 @@ pub(crate) struct State {
     pub(crate) shortcuts: ShortcutConfig,
     pub(crate) settings: Option<SettingsDialogState>,
     pub(crate) default_editor_backend: Arc<dyn default_editor::DefaultEditorBackend>,
+    pub(crate) default_editor_worker: default_editor::DefaultEditorWorker,
+    pub(crate) default_editor_last_status: Option<default_editor::DefaultEditorStatus>,
     pub(crate) updater: updater::UpdaterState,
     pub(crate) drag_over: bool,
     pub(crate) error: Option<String>,
@@ -415,6 +417,8 @@ impl Default for State {
             shortcuts: ShortcutConfig::default(),
             settings: None,
             default_editor_backend: Arc::new(default_editor::NoopDefaultEditorBackend),
+            default_editor_worker: default_editor::DefaultEditorWorker::new(),
+            default_editor_last_status: None,
             updater: updater::UpdaterState::default(),
             drag_over: false,
             error: None,
@@ -636,60 +640,124 @@ impl State {
         }
     }
 
+    fn default_editor_wake(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        self.primary_handle.clone().map(|handle| {
+            Box::new(move || {
+                handle.update(|s, tx| {
+                    s.poll_default_editor(tx);
+                });
+            }) as Box<dyn FnOnce() + Send>
+        })
+    }
+
     pub(crate) fn open_settings(&mut self) {
         self.commit_active_document_block();
-        let status = self.default_editor_backend.status();
+        let setting = self.default_editor_worker.is_setting();
         self.settings = Some(SettingsDialogState {
             default_editor: settings::DefaultEditorUiState {
-                status,
+                status: self.default_editor_last_status,
+                checking: !setting,
+                setting,
                 feedback: None,
             },
             ..SettingsDialogState::default()
         });
+        if !setting {
+            let wake = self.default_editor_wake();
+            self.default_editor_worker.submit(
+                default_editor::DefaultEditorRequestKind::CheckStatus,
+                Arc::clone(&self.default_editor_backend),
+                wake,
+            );
+        }
     }
 
     pub(crate) fn refresh_default_editor_status(&mut self) {
+        if self.default_editor_worker.is_setting() {
+            return;
+        }
         let Some(dialog) = &mut self.settings else {
             return;
         };
-        let status = self.default_editor_backend.status();
-        dialog.default_editor.status = status;
-        if status == default_editor::DefaultEditorStatus::Default {
-            dialog.default_editor.feedback = None;
-        }
+        dialog.default_editor.checking = true;
+        let wake = self.default_editor_wake();
+        self.default_editor_worker.submit(
+            default_editor::DefaultEditorRequestKind::CheckStatus,
+            Arc::clone(&self.default_editor_backend),
+            wake,
+        );
     }
 
     pub(crate) fn set_as_default_md_editor(&mut self) {
-        let outcome = self.default_editor_backend.set_as_default();
-        let refreshed_status = match &outcome {
-            Ok(default_editor::SetDefaultOutcome::SetImmediately) => {
-                Some(default_editor::DefaultEditorStatus::Default)
-            }
-            Ok(default_editor::SetDefaultOutcome::Unsupported) => {
-                Some(default_editor::DefaultEditorStatus::Unsupported)
-            }
-            Ok(default_editor::SetDefaultOutcome::OpenedSystemSettings) | Err(_) => {
-                Some(self.default_editor_backend.status())
-            }
-        };
-        let Some(dialog) = &mut self.settings else {
+        if self.default_editor_worker.is_setting() {
             return;
-        };
-        if let Some(status) = refreshed_status {
-            dialog.default_editor.status = status;
         }
-        dialog.default_editor.feedback = match outcome {
-            Ok(default_editor::SetDefaultOutcome::SetImmediately)
-            | Ok(default_editor::SetDefaultOutcome::Unsupported) => None,
-            Ok(default_editor::SetDefaultOutcome::OpenedSystemSettings) => {
-                if dialog.default_editor.status == default_editor::DefaultEditorStatus::Default {
-                    None
-                } else {
-                    Some(settings::DefaultEditorFeedback::OpenedSystemSettings)
+        if let Some(dialog) = &mut self.settings {
+            dialog.default_editor.setting = true;
+            dialog.default_editor.checking = false;
+            dialog.default_editor.feedback = None;
+        }
+        let wake = self.default_editor_wake();
+        self.default_editor_worker.submit(
+            default_editor::DefaultEditorRequestKind::SetAsDefault,
+            Arc::clone(&self.default_editor_backend),
+            wake,
+        );
+    }
+
+    pub(crate) fn poll_default_editor(&mut self, tx: &mut Tx) -> bool {
+        let mut changed = false;
+        while let Some(resp) = self.default_editor_worker.try_recv() {
+            if resp.generation != self.default_editor_worker.latest_generation() {
+                continue;
+            }
+            match resp.kind {
+                default_editor::DefaultEditorResponseKind::Status(status) => {
+                    self.default_editor_last_status = Some(status);
+                    if let Some(dialog) = &mut self.settings {
+                        dialog.default_editor.status = Some(status);
+                        dialog.default_editor.checking = false;
+                        dialog.default_editor.setting = false;
+                        if status == default_editor::DefaultEditorStatus::Default {
+                            dialog.default_editor.feedback = None;
+                        }
+                    }
+                    changed = true;
+                }
+                default_editor::DefaultEditorResponseKind::SetResult { outcome, status } => {
+                    self.default_editor_last_status = Some(status);
+                    if let Some(dialog) = &mut self.settings {
+                        dialog.default_editor.status = Some(status);
+                        dialog.default_editor.checking = false;
+                        dialog.default_editor.setting = false;
+                        dialog.default_editor.feedback = match outcome {
+                            Ok(default_editor::SetDefaultOutcome::SetImmediately)
+                            | Ok(default_editor::SetDefaultOutcome::Unsupported) => None,
+                            Ok(default_editor::SetDefaultOutcome::OpenedSystemSettings) => {
+                                if status == default_editor::DefaultEditorStatus::Default {
+                                    None
+                                } else {
+                                    Some(settings::DefaultEditorFeedback::OpenedSystemSettings)
+                                }
+                            }
+                            Err(err) => Some(settings::DefaultEditorFeedback::Failed(err)),
+                        };
+                    }
+                    changed = true;
                 }
             }
-            Err(err) => Some(settings::DefaultEditorFeedback::Failed(err)),
-        };
+        }
+        if changed {
+            tx.animated();
+        } else if self.default_editor_worker.is_in_flight() && self.primary_handle.is_none() {
+            tx.wake_after(Duration::from_millis(16));
+        }
+        changed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush_default_editor_for_test(&self) {
+        self.default_editor_worker.flush_for_test();
     }
 
     #[cfg(any(debug_assertions, test, feature = "dev-scenes"))]
@@ -1610,6 +1678,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.poll_window_config_save(now);
     let dirty_changed = s.poll_dirty_reconciles(now, tx);
     s.poll_stale_tab_tear();
+    let default_editor_changed = s.poll_default_editor(tx);
     let updater_changed = s.updater.poll(now, tx);
-    dirty_changed || updater_changed
+    dirty_changed || default_editor_changed || updater_changed
 }

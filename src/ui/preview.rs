@@ -41,7 +41,9 @@ fn record_rich_field_layout(
     }
     if let Some(doc) = s.active_document_mut() {
         let doc_rect = [rect[0], rect[1] - doc.canvas_y, rect[2], rect[3]];
-        doc.rich_field_doc_rects.insert(block_id, doc_rect);
+        if doc.rich_field_doc_rects.get(&block_id).copied() != Some(doc_rect) {
+            doc.rich_field_doc_rects.insert(block_id, doc_rect);
+        }
     }
     tx.live_only();
 }
@@ -1015,6 +1017,7 @@ pub(crate) struct GutterBlockSpec {
     pub(crate) doc_tab_id: u64,
     pub(crate) block_id: u64,
     pub(crate) block_idx: usize,
+    pub(crate) is_heading: bool,
     pub(crate) badge: &'static str,
     pub(crate) top_gap: f32,
     pub(crate) handle_top_offset: f32,
@@ -1035,6 +1038,7 @@ pub(crate) fn render_block_with_gutter(
         doc_tab_id,
         block_id,
         block_idx,
+        is_heading,
         badge,
         top_gap,
         handle_top_offset,
@@ -1238,9 +1242,18 @@ pub(crate) fn render_block_with_gutter(
                 return;
             }
             let changed = s.active_document_mut().is_some_and(|doc| {
-                doc.block_rects.insert(block_id, rect);
-                doc.block_doc_y.insert(block_id, rect[1] - doc.canvas_y);
-                doc.update_active_heading_from_scroll()
+                if doc.block_rects.get(&block_id).copied() != Some(rect) {
+                    doc.block_rects.insert(block_id, rect);
+                }
+                let doc_y = rect[1] - doc.canvas_y;
+                let doc_y_changed = doc
+                    .block_doc_y
+                    .get(&block_id)
+                    .is_none_or(|prev| (*prev - doc_y).abs() > 0.5);
+                if doc_y_changed {
+                    doc.block_doc_y.insert(block_id, doc_y);
+                }
+                is_heading && doc_y_changed && doc.update_active_heading_from_scroll()
             });
             if !changed {
                 tx.live_only();
@@ -1523,6 +1536,10 @@ pub(crate) fn markdown_document(
                             prose_key: u32,
                             lang: Language,
                         }
+                        let is_heading = matches!(
+                            block,
+                            EditorBlock::Rich { kind, .. } if kind.heading_level().is_some()
+                        );
                         let flags = u16::from(focused_here)
                             | (u16::from(active_code_here) << 1)
                             | (u16::from(expanded_here) << 2)
@@ -1533,7 +1550,8 @@ pub(crate) fn markdown_document(
                             | (u16::from(dragging_moved) << 7)
                             | (u16::from(drop_here) << 8)
                             | (u16::from(dark) << 9)
-                            | (u16::from(gutter_focused_here) << 10);
+                            | (u16::from(gutter_focused_here) << 10)
+                            | (u16::from(is_heading) << 11);
                         let version = RowVersion {
                             idx,
                             total,
@@ -1695,6 +1713,7 @@ pub(crate) fn markdown_document(
                                     doc_tab_id,
                                     block_id,
                                     block_idx: idx,
+                                    is_heading,
                                     badge: block.badge(),
                                     top_gap,
                                     handle_top_offset: block_handle_top_offset(block),
