@@ -217,6 +217,8 @@ pub(crate) fn document_area(
         body = body.child(outline_minimap(
             &document.cached_headings,
             document.active_heading_key(),
+            tab_id,
+            document.structure_rev,
             s.outline_minimap_open,
             body_h,
             cx.is_reduced_motion(),
