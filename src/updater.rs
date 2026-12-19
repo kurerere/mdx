@@ -1,9 +1,11 @@
-use std::fs::{self, File, TryLockError};
-use std::io::{BufWriter, Read, Write};
+use std::collections::hash_map::RandomState;
+use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
+use std::hash::{BuildHasher, Hasher};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rune::{
     AppHandle, Color, Cursor, Curve, Easing, El, Family, LineCap, MotionIntent, ScrollSpec, Shape,
@@ -33,6 +35,7 @@ const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(33);
 const CHECKSUM_ASSET_NAME: &str = "SHA256SUMS.txt";
 const STAGING_LOCK_FILE: &str = ".lock";
 const ORPHAN_STAGING_MAX_AGE: Duration = Duration::from_secs(600);
+const MAX_STAGING_DIR_ATTEMPTS: usize = 32;
 #[cfg(target_os = "windows")]
 pub const WINDOWS_INNO_UNINSTALL_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{8E6B3C7A-4F2D-4A91-9B5E-7C1D2E3F4A5B}_is1";
 
@@ -961,13 +964,86 @@ pub(crate) fn verify_sha256_manifest_with(
     Ok(())
 }
 
+fn fallback_random_suffix() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let pid = std::process::id();
+
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u64(seq);
+    h1.write_u128(nanos);
+    h1.write_u32(pid);
+
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u128(nanos);
+    h2.write_u64(seq.wrapping_add(1));
+    h2.write_u32(pid);
+
+    format!("{:016x}{:016x}", h1.finish(), h2.finish())
+}
+
+fn generate_staging_random_suffix() -> String {
+    #[cfg(unix)]
+    {
+        let mut bytes = [0u8; 16];
+        if File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut bytes))
+            .is_ok()
+        {
+            let mut hex = String::with_capacity(bytes.len() * 2);
+            for byte in bytes {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex, "{byte:02x}");
+            }
+            return hex;
+        }
+    }
+    fallback_random_suffix()
+}
+
+fn create_staging_dir_with(
+    temp_root: &Path,
+    version: &str,
+    pid: u32,
+    mut next_suffix: impl FnMut() -> String,
+) -> Result<PathBuf, String> {
+    let mut builder = DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+
+    for _ in 0..MAX_STAGING_DIR_ATTEMPTS {
+        let suffix = next_suffix();
+        let dir = temp_root.join(format!("mdx-update-{version}-{pid}-{suffix}"));
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Failed creating staging directory: {e}")),
+        }
+    }
+
+    Err("Failed creating unique staging directory after multiple attempts".to_owned())
+}
+
+fn create_staging_dir_in(temp_root: &Path, version: &str, pid: u32) -> Result<PathBuf, String> {
+    create_staging_dir_with(temp_root, version, pid, generate_staging_random_suffix)
+}
+
 fn acquire_staging_lock(staging_dir: &Path) -> Result<File, String> {
     let lock_path = staging_dir.join(STAGING_LOCK_FILE);
-    let file = File::options()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts
         .open(&lock_path)
         .map_err(|e| format!("Failed creating staging lock: {e}"))?;
     file.try_lock().map_err(|e| match e {
@@ -999,16 +1075,8 @@ fn download_and_stage_update(
         ));
     }
 
-    let staging_dir = std::env::temp_dir().join(format!(
-        "mdx-update-{}-{}",
-        release.version,
-        std::process::id()
-    ));
-    if staging_dir.exists() {
-        let _ = fs::remove_dir_all(&staging_dir);
-    }
-    fs::create_dir_all(&staging_dir)
-        .map_err(|e| format!("Failed creating staging directory: {e}"))?;
+    let staging_dir =
+        create_staging_dir_in(&std::env::temp_dir(), &release.version, std::process::id())?;
     let lock_file = match acquire_staging_lock(&staging_dir) {
         Ok(lock) => lock,
         Err(err) => {
@@ -1039,7 +1107,15 @@ fn download_and_stage_update(
             .and_then(|s| s.parse::<u64>().ok());
         let total = header_total.or(release.asset_size);
 
-        let file = File::create(&archive_path)
+        let mut archive_opts = OpenOptions::new();
+        archive_opts.create_new(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            archive_opts.mode(0o600);
+        }
+        let file = archive_opts
+            .open(&archive_path)
             .map_err(|e| format!("Failed creating archive file: {e}"))?;
         let mut writer = BufWriter::new(file);
         let mut hasher = Sha256::new();
@@ -1067,7 +1143,9 @@ fn download_and_stage_update(
         writer
             .flush()
             .map_err(|e| format!("Failed flushing archive: {e}"))?;
-        drop(writer);
+        let mut archive_file = writer
+            .into_inner()
+            .map_err(|e| format!("Failed finalizing archive writer: {}", e.error()))?;
 
         if cancel.load(Ordering::Relaxed) {
             return Err("Update cancelled".to_owned());
@@ -1095,13 +1173,18 @@ fn download_and_stage_update(
         )?;
 
         if cfg!(windows) && is_windows_installer_payload(&archive_path) {
+            drop(archive_file);
             ensure_executable_metadata(&archive_path)?;
             return Ok(archive_path);
         }
 
+        archive_file
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| format!("Failed rewinding archive: {e}"))?;
+
         if cfg!(target_os = "macos") && macos_bundle_update {
             let staged_bundle = staging_dir.join("mdx.app");
-            extract_macos_app_bundle(&archive_path, &staged_bundle)?;
+            extract_macos_app_bundle_from_file(archive_file, &staged_bundle)?;
             let _ = fs::remove_file(&archive_path);
             return Ok(staged_bundle);
         }
@@ -1112,7 +1195,12 @@ fn download_and_stage_update(
             "staged-mdx"
         };
         let staged_path = staging_dir.join(staged_name);
-        extract_binary_from_archive(&archive_path, &staged_path, cfg!(windows))?;
+        extract_binary_from_archive_file(
+            archive_file,
+            &release.asset_name,
+            &staged_path,
+            cfg!(windows),
+        )?;
         let _ = fs::remove_file(&archive_path);
         Ok(staged_path)
     })();
@@ -1127,22 +1215,32 @@ fn download_and_stage_update(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn extract_binary_from_archive(
     archive_path: &Path,
     dest_path: &Path,
     windows_binary: bool,
 ) -> Result<(), String> {
-    let target_name = if windows_binary { "mdx.exe" } else { "mdx" };
-    let file_name = archive_path
+    let archive_name = archive_path
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+        .unwrap_or_default();
+    let file = File::open(archive_path).map_err(|e| format!("Open archive failed: {e}"))?;
+    extract_binary_from_archive_file(file, archive_name, dest_path, windows_binary)
+}
+
+fn extract_binary_from_archive_file(
+    archive_file: File,
+    archive_name: &str,
+    dest_path: &Path,
+    windows_binary: bool,
+) -> Result<(), String> {
+    let target_name = if windows_binary { "mdx.exe" } else { "mdx" };
+    let file_name = archive_name.to_ascii_lowercase();
 
     if file_name.ends_with(".zip") {
-        let file = File::open(archive_path).map_err(|e| format!("Open zip failed: {e}"))?;
         let mut archive =
-            zip::ZipArchive::new(file).map_err(|e| format!("Read zip failed: {e}"))?;
+            zip::ZipArchive::new(archive_file).map_err(|e| format!("Read zip failed: {e}"))?;
         for idx in 0..archive.len() {
             let mut entry = archive
                 .by_index(idx)
@@ -1166,8 +1264,7 @@ pub fn extract_binary_from_archive(
         }
         Err(format!("Binary `{target_name}` not found in zip archive"))
     } else if file_name.ends_with(".tar.gz") || file_name.ends_with(".tgz") {
-        let file = File::open(archive_path).map_err(|e| format!("Open tar.gz failed: {e}"))?;
-        let gz = flate2::read::GzDecoder::new(file);
+        let gz = flate2::read::GzDecoder::new(archive_file);
         let mut archive = tar::Archive::new(gz);
         let entries = archive
             .entries()
@@ -1195,10 +1292,7 @@ pub fn extract_binary_from_archive(
             "Binary `{target_name}` not found in tar.gz archive"
         ))
     } else {
-        Err(format!(
-            "Unsupported archive format: {}",
-            archive_path.display()
-        ))
+        Err(format!("Unsupported archive format: {archive_name}"))
     }
 }
 
@@ -1246,10 +1340,17 @@ fn safe_bundle_rel_path(path: &Path) -> Option<PathBuf> {
     (!rel.as_os_str().is_empty()).then_some(rel)
 }
 
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn extract_macos_app_bundle(archive_path: &Path, dest_app_dir: &Path) -> Result<(), String> {
     let file = File::open(archive_path).map_err(|e| format!("Open tar.gz failed: {e}"))?;
-    let gz = flate2::read::GzDecoder::new(file);
+    extract_macos_app_bundle_from_file(file, dest_app_dir)
+}
+
+fn extract_macos_app_bundle_from_file(
+    archive_file: File,
+    dest_app_dir: &Path,
+) -> Result<(), String> {
+    let gz = flate2::read::GzDecoder::new(archive_file);
     let mut archive = tar::Archive::new(gz);
     let entries = archive
         .entries()
@@ -1636,44 +1737,150 @@ fn spawn_updated_executable(target_exe: &Path) -> Result<(), String> {
 }
 
 fn is_staging_dir_for_pid(dir_name: &str, pid: u32) -> bool {
-    let suffix = format!("-{pid}");
-    dir_name.ends_with(&suffix)
+    let Some(rest) = dir_name.strip_prefix("mdx-update-") else {
+        return false;
+    };
+    let Some((prefix, last)) = rest.rsplit_once('-') else {
+        return false;
+    };
+    if last.parse::<u32>().ok() == Some(pid) {
+        return true;
+    }
+    if !last.is_empty() && last.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return prefix
+            .rsplit_once('-')
+            .and_then(|(_, maybe_pid)| maybe_pid.parse::<u32>().ok())
+            == Some(pid);
+    }
+    false
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn current_effective_uid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: `geteuid` is a thread-safe POSIX syscall taking no arguments and always succeeding.
+    unsafe { geteuid() }
+}
+
+fn open_existing_lock_nofollow(lock_path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        const O_NOFOLLOW: i32 = 0x0100;
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86", target_arch = "x86_64", target_arch = "riscv64")
+        ))]
+        const O_NOFOLLOW: i32 = 0o400000;
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        const O_NOFOLLOW: i32 = 0o100000;
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            all(
+                target_os = "linux",
+                any(
+                    target_arch = "x86",
+                    target_arch = "x86_64",
+                    target_arch = "riscv64",
+                    target_arch = "aarch64",
+                    target_arch = "arm"
+                )
+            )
+        )))]
+        const O_NOFOLLOW: i32 = 0;
+
+        if O_NOFOLLOW != 0 {
+            opts.custom_flags(O_NOFOLLOW);
+        }
+    }
+    opts.open(lock_path)
 }
 
 fn cleanup_staging_dirs_in(temp_root: &Path, current_pid: u32, now: SystemTime) {
     let Ok(entries) = fs::read_dir(temp_root) else {
         return;
     };
+    #[cfg(unix)]
+    let current_uid = current_effective_uid();
     for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() || !file_type.is_dir() {
+            continue;
+        }
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !path.is_dir() || !name.starts_with("mdx-update-") {
+        if !name.starts_with("mdx-update-") {
             continue;
         }
         if is_staging_dir_for_pid(name, current_pid) {
             continue;
         }
-        let lock_path = path.join(STAGING_LOCK_FILE);
-        if lock_path.is_file() {
-            let Ok(lock_file) = File::options().read(true).write(true).open(&lock_path) else {
-                continue;
-            };
-            if lock_file.try_lock().is_err() {
-                continue;
-            }
-            drop(lock_file);
-            let _ = fs::remove_dir_all(path);
+        let Ok(dir_meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
             continue;
         }
-        let is_stale = fs::metadata(&path)
-            .and_then(|m| m.modified())
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if dir_meta.uid() != current_uid {
+                continue;
+            }
+        }
+        let lock_path = path.join(STAGING_LOCK_FILE);
+        match fs::symlink_metadata(&lock_path) {
+            Ok(lock_meta) => {
+                if lock_meta.file_type().is_symlink() || !lock_meta.file_type().is_file() {
+                    continue;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if lock_meta.uid() != current_uid {
+                        continue;
+                    }
+                }
+                let Ok(lock_file) = open_existing_lock_nofollow(&lock_path) else {
+                    continue;
+                };
+                if lock_file.try_lock().is_err() {
+                    continue;
+                }
+                drop(lock_file);
+                let _ = fs::remove_dir_all(&path);
+                continue;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => continue,
+        }
+        let is_stale = dir_meta
+            .modified()
             .ok()
             .and_then(|modified| now.duration_since(modified).ok())
             .is_some_and(|age| age >= ORPHAN_STAGING_MAX_AGE);
         if is_stale {
-            let _ = fs::remove_dir_all(path);
+            let _ = fs::remove_dir_all(&path);
         }
     }
 }
@@ -2932,5 +3139,197 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn create_staging_dir_sets_owner_only_mode_and_retries_on_collision() {
+        let root = std::env::temp_dir().join(format!(
+            "mdx-staging-dir-test-{}-{}",
+            std::process::id(),
+            generate_staging_random_suffix()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let created = create_staging_dir_in(&root, "0.2.0", 4242).expect("create staging dir");
+        assert!(created.is_dir());
+        let name = created.file_name().and_then(|n| n.to_str()).unwrap();
+        assert!(name.starts_with("mdx-update-0.2.0-4242-"));
+        assert!(is_staging_dir_for_pid(name, 4242));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::symlink_metadata(&created).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "staging dir must be owner-only 0700");
+        }
+
+        // Pre-create a colliding directory and verify helper retries instead of reusing it.
+        let colliding = root.join("mdx-update-0.2.0-4242-aaaa");
+        fs::create_dir(&colliding).unwrap();
+        let sentinel = colliding.join("preexisting.txt");
+        fs::write(&sentinel, b"do-not-reuse").unwrap();
+
+        let mut suffixes = ["aaaa", "bbbb"].into_iter();
+        let retried =
+            create_staging_dir_with(&root, "0.2.0", 4242, || suffixes.next().unwrap().to_owned())
+                .expect("should retry past colliding directory");
+        assert_eq!(retried, root.join("mdx-update-0.2.0-4242-bbbb"));
+        assert!(
+            sentinel.is_file(),
+            "colliding directory must remain untouched"
+        );
+
+        // Exhausting all attempts on collisions returns an error.
+        let exhausted = create_staging_dir_with(&root, "0.2.0", 4242, || "aaaa".to_owned());
+        assert!(exhausted.is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn is_staging_dir_for_pid_matches_legacy_and_randomized_names() {
+        assert!(is_staging_dir_for_pid("mdx-update-0.2.0-4242", 4242));
+        assert!(!is_staging_dir_for_pid("mdx-update-0.2.0-4242", 242));
+        assert!(!is_staging_dir_for_pid("mdx-update-0.2.0-9001", 4242));
+        assert!(is_staging_dir_for_pid(
+            "mdx-update-0.2.0-4242-0123456789abcdef0123456789abcdef",
+            4242
+        ));
+        assert!(!is_staging_dir_for_pid(
+            "mdx-update-0.2.0-9001-0123456789abcdef0123456789abcdef",
+            4242
+        ));
+        assert!(!is_staging_dir_for_pid("other-dir-4242", 4242));
+    }
+
+    #[test]
+    fn acquire_staging_lock_rejects_existing_file_and_symlink() {
+        let root = std::env::temp_dir().join(format!(
+            "mdx-lock-test-{}-{}",
+            std::process::id(),
+            generate_staging_random_suffix()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let dir_with_file = root.join("existing-file");
+        fs::create_dir(&dir_with_file).unwrap();
+        fs::write(dir_with_file.join(STAGING_LOCK_FILE), b"existing").unwrap();
+        assert!(acquire_staging_lock(&dir_with_file).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let victim = root.join("victim.txt");
+            fs::write(&victim, b"untouched").unwrap();
+            let dir_with_symlink = root.join("symlink-lock");
+            fs::create_dir(&dir_with_symlink).unwrap();
+            symlink(&victim, dir_with_symlink.join(STAGING_LOCK_FILE)).unwrap();
+            assert!(acquire_staging_lock(&dir_with_symlink).is_err());
+            assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extract_binary_from_archive_file_uses_open_rewound_handle() {
+        let root = std::env::temp_dir().join(format!(
+            "mdx-handle-extract-test-{}-{}",
+            std::process::id(),
+            generate_staging_random_suffix()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let archive_path = root.join("mdx-v0.2.0-linux-x86_64.tar.gz");
+        let mut archive_file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&archive_path)
+            .unwrap();
+        {
+            let gz =
+                flate2::write::GzEncoder::new(&mut archive_file, flate2::Compression::default());
+            let mut tar = tar::Builder::new(gz);
+            let payload = b"verified-handle-payload";
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(payload.len() as u64);
+            hdr.set_mode(0o755);
+            hdr.set_cksum();
+            tar.append_data(&mut hdr, "mdx", &payload[..]).unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        archive_file.seek(SeekFrom::Start(0)).unwrap();
+
+        // On Unix, replace the path on disk with a different file to prove extraction
+        // reads exclusively from the already-open file descriptor.
+        #[cfg(unix)]
+        {
+            fs::remove_file(&archive_path).unwrap();
+            fs::write(&archive_path, b"tampered-on-disk").unwrap();
+        }
+
+        let dest = root.join("staged-mdx");
+        extract_binary_from_archive_file(
+            archive_file,
+            "mdx-v0.2.0-linux-x86_64.tar.gz",
+            &dest,
+            false,
+        )
+        .expect("extract from open handle");
+        assert_eq!(fs::read(&dest).unwrap(), b"verified-handle-payload");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_staging_dirs_skips_symlinks_for_dir_and_lock_file() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "mdx-symlink-clean-test-{}-{}",
+            std::process::id(),
+            generate_staging_random_suffix()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let victim_dir = root.join("victim-dir");
+        fs::create_dir(&victim_dir).unwrap();
+        let victim_dir_file = victim_dir.join("keep.txt");
+        fs::write(&victim_dir_file, b"keep-dir").unwrap();
+
+        let symlinked_staging = root.join("mdx-update-0.2.0-9001-deadbeef");
+        symlink(&victim_dir, &symlinked_staging).unwrap();
+
+        let victim_file = root.join("victim-file.txt");
+        fs::write(&victim_file, b"keep-file").unwrap();
+
+        let dir_with_symlink_lock = root.join("mdx-update-0.2.0-9002-cafebabe");
+        fs::create_dir(&dir_with_symlink_lock).unwrap();
+        symlink(&victim_file, dir_with_symlink_lock.join(STAGING_LOCK_FILE)).unwrap();
+
+        let future = SystemTime::now() + ORPHAN_STAGING_MAX_AGE + Duration::from_secs(60);
+        cleanup_staging_dirs_in(&root, 4242, future);
+
+        assert!(
+            victim_dir_file.is_file(),
+            "symlinked staging dir target must not be deleted"
+        );
+        assert!(
+            fs::symlink_metadata(&symlinked_staging).is_ok(),
+            "symlinked staging dir entry must be skipped"
+        );
+        assert_eq!(
+            fs::read(&victim_file).unwrap(),
+            b"keep-file",
+            "symlinked .lock target must not be opened or modified"
+        );
+        assert!(
+            dir_with_symlink_lock.is_dir(),
+            "staging dir with symlinked .lock must be skipped"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
