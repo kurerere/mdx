@@ -1342,59 +1342,33 @@ impl OpenDocument {
         rich_style: RichStyle,
         k: &Kit,
     ) -> Option<selection::DocPoint> {
-        let mut mounted: Vec<(usize, u64, [f32; 4])> = Vec::new();
-        for &block_id in self.block_rects.keys() {
-            if let Some(idx) = self.blocks.position_by_id(block_id)
-                && let Some(rect) = self.block_window_rect(block_id)
-            {
-                mounted.push((idx, block_id, rect));
+        let mut scan = HitBlockScan::default();
+        for (&block_id, r) in &self.block_rects {
+            if let Some(idx) = self.blocks.position_by_id(block_id) {
+                let rect = if self.blocks.is_rich_at(idx)
+                    && let Some(rich_rect) = self.rich_field_window_rect(block_id)
+                {
+                    rich_rect
+                } else {
+                    let y = self
+                        .block_doc_y
+                        .get(&block_id)
+                        .map_or(r[1], |doc_y| *doc_y + self.canvas_y);
+                    [r[0], y, r[2], r[3]]
+                };
+                scan.visit(idx, block_id, rect, wy);
             }
         }
-        if mounted.is_empty() {
+        if scan.is_empty() {
             for &block_id in self.rich_field_doc_rects.keys() {
                 if let Some(idx) = self.blocks.position_by_id(block_id)
                     && let Some(rect) = self.rich_field_window_rect(block_id)
                 {
-                    mounted.push((idx, block_id, rect));
+                    scan.visit(idx, block_id, rect, wy);
                 }
             }
         }
-        if mounted.is_empty() {
-            return None;
-        }
-        mounted.sort_unstable_by_key(|(idx, _, _)| *idx);
-
-        let first = mounted[0];
-        let last = *mounted.last()?;
-        let (target_idx, target_id, target_rect, edge_hint) = if wy <= first.2[1] {
-            (first.0, first.1, first.2, Some(false))
-        } else if wy >= last.2[1] + last.2[3] {
-            (last.0, last.1, last.2, Some(true))
-        } else {
-            let mut chosen = None;
-            for i in 0..mounted.len() {
-                let cur = mounted[i];
-                let r = cur.2;
-                if wy >= r[1] && wy <= r[1] + r[3] {
-                    chosen = Some((cur.0, cur.1, r, None));
-                    break;
-                }
-                if i + 1 < mounted.len() {
-                    let next = mounted[i + 1];
-                    let prev_bottom = r[1] + r[3];
-                    let next_top = next.2[1];
-                    if wy > prev_bottom && wy < next_top {
-                        if wy < (prev_bottom + next_top) * 0.5 {
-                            chosen = Some((cur.0, cur.1, r, Some(true)));
-                        } else {
-                            chosen = Some((next.0, next.1, next.2, Some(false)));
-                        }
-                        break;
-                    }
-                }
-            }
-            chosen.unwrap_or((last.0, last.1, last.2, Some(true)))
-        };
+        let (target_idx, target_id, target_rect, edge_hint) = scan.finish(wy)?;
 
         self.blocks
             .with_block(target_idx, self.focused_block, |block| match block {
@@ -3134,6 +3108,312 @@ fn collect_block_matches(
                     range,
                 });
             }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct HitBlockCandidate {
+    idx: usize,
+    id: u64,
+    rect: [f32; 4],
+}
+
+#[derive(Default)]
+struct HitBlockScan {
+    first: Option<HitBlockCandidate>,
+    last: Option<HitBlockCandidate>,
+    containing: Option<HitBlockCandidate>,
+    above: Option<HitBlockCandidate>,
+    below: Option<HitBlockCandidate>,
+}
+
+impl HitBlockScan {
+    fn is_empty(&self) -> bool {
+        self.first.is_none()
+    }
+
+    fn visit(&mut self, idx: usize, id: u64, rect: [f32; 4], wy: f32) {
+        let cand = HitBlockCandidate { idx, id, rect };
+        if self.first.is_none_or(|f| idx < f.idx) {
+            self.first = Some(cand);
+        }
+        if self.last.is_none_or(|l| idx > l.idx) {
+            self.last = Some(cand);
+        }
+        let top = rect[1];
+        let bottom = rect[1] + rect[3];
+        if wy >= top && wy <= bottom {
+            if self.containing.is_none_or(|c| idx < c.idx) {
+                self.containing = Some(cand);
+            }
+        } else if wy > bottom {
+            if self.above.is_none_or(|a| idx > a.idx) {
+                self.above = Some(cand);
+            }
+        } else if wy < top && self.below.is_none_or(|b| idx < b.idx) {
+            self.below = Some(cand);
+        }
+    }
+
+    fn finish(self, wy: f32) -> Option<(usize, u64, [f32; 4], Option<bool>)> {
+        let first = self.first?;
+        let last = self.last?;
+        if wy <= first.rect[1] {
+            return Some((first.idx, first.id, first.rect, Some(false)));
+        }
+        if wy >= last.rect[1] + last.rect[3] {
+            return Some((last.idx, last.id, last.rect, Some(true)));
+        }
+        if let Some(c) = self.containing {
+            return Some((c.idx, c.id, c.rect, None));
+        }
+        if let (Some(prev), Some(next)) = (self.above, self.below) {
+            let prev_bottom = prev.rect[1] + prev.rect[3];
+            let next_top = next.rect[1];
+            if wy < (prev_bottom + next_top) * 0.5 {
+                return Some((prev.idx, prev.id, prev.rect, Some(true)));
+            }
+            return Some((next.idx, next.id, next.rect, Some(false)));
+        }
+        Some((last.idx, last.id, last.rect, Some(true)))
+    }
+}
+
+#[cfg(test)]
+mod hit_test_doc_point_tests {
+    use super::*;
+    use crate::hit_test::rich_style_for_kit;
+    use crate::settings;
+
+    fn reference_hit_test_doc_point(
+        doc: &OpenDocument,
+        wx: f32,
+        wy: f32,
+        sans: &str,
+        mono: &str,
+        rich_style: RichStyle,
+        k: &Kit,
+    ) -> Option<selection::DocPoint> {
+        let mut mounted: Vec<(usize, u64, [f32; 4])> = Vec::new();
+        for &block_id in doc.block_rects.keys() {
+            if let Some(idx) = doc.blocks.position_by_id(block_id)
+                && let Some(rect) = doc.block_window_rect(block_id)
+            {
+                mounted.push((idx, block_id, rect));
+            }
+        }
+        if mounted.is_empty() {
+            for &block_id in doc.rich_field_doc_rects.keys() {
+                if let Some(idx) = doc.blocks.position_by_id(block_id)
+                    && let Some(rect) = doc.rich_field_window_rect(block_id)
+                {
+                    mounted.push((idx, block_id, rect));
+                }
+            }
+        }
+        if mounted.is_empty() {
+            return None;
+        }
+        mounted.sort_unstable_by_key(|(idx, _, _)| *idx);
+
+        let first = mounted[0];
+        let last = *mounted.last()?;
+        let (target_idx, target_id, target_rect, edge_hint) = if wy <= first.2[1] {
+            (first.0, first.1, first.2, Some(false))
+        } else if wy >= last.2[1] + last.2[3] {
+            (last.0, last.1, last.2, Some(true))
+        } else {
+            let mut chosen = None;
+            for i in 0..mounted.len() {
+                let cur = mounted[i];
+                let r = cur.2;
+                if wy >= r[1] && wy <= r[1] + r[3] {
+                    chosen = Some((cur.0, cur.1, r, None));
+                    break;
+                }
+                if i + 1 < mounted.len() {
+                    let next = mounted[i + 1];
+                    let prev_bottom = r[1] + r[3];
+                    let next_top = next.2[1];
+                    if wy > prev_bottom && wy < next_top {
+                        if wy < (prev_bottom + next_top) * 0.5 {
+                            chosen = Some((cur.0, cur.1, r, Some(true)));
+                        } else {
+                            chosen = Some((next.0, next.1, next.2, Some(false)));
+                        }
+                        break;
+                    }
+                }
+            }
+            chosen.unwrap_or((last.0, last.1, last.2, Some(true)))
+        };
+
+        doc.blocks
+            .with_block(target_idx, doc.focused_block, |block| match block {
+                EditorBlock::Rich { kind, edit, .. } => {
+                    let r = doc.rich_field_window_rect(target_id).unwrap_or(target_rect);
+                    let offset = match edge_hint {
+                        Some(false) => 0,
+                        Some(true) => edit.text.len(),
+                        None if wy <= r[1] => 0,
+                        None if wy >= r[1] + r[3] => edit.text.len(),
+                        None => hit_test_rich_edit(
+                            edit,
+                            rich_text_style(*kind, k),
+                            rich_style,
+                            Align::Start,
+                            false,
+                            sans,
+                            mono,
+                            r[2],
+                            r[3],
+                            wx - r[0],
+                            wy - r[1],
+                        ),
+                    };
+                    selection::DocPoint {
+                        block_id: target_id,
+                        offset,
+                    }
+                }
+                _ => {
+                    let offset = match edge_hint {
+                        Some(false) => 0,
+                        Some(true) => usize::MAX,
+                        None => 1,
+                    };
+                    selection::DocPoint {
+                        block_id: target_id,
+                        offset,
+                    }
+                }
+            })
+    }
+
+    #[test]
+    fn hit_test_doc_point_matches_reference_across_blocks_gaps_and_edges() {
+        settings::register_bundled_fonts();
+        let source = "# Heading One\n\nFirst paragraph with some text.\n\n```rust\nlet x = 1;\n```\n\nFinal paragraph here.\n";
+        let mut doc = OpenDocument::new(
+            source.to_string(),
+            DocumentOrigin::File(std::path::PathBuf::from("test.md")),
+        );
+        let k = Kit::neutral(false);
+        let rich_style = rich_style_for_kit(&k);
+        let (sans, mono) = settings::AppearanceSettings::default().font_families();
+
+        // Empty rects returns None.
+        assert_eq!(
+            doc.hit_test_doc_point(40.0, 50.0, &sans, &mono, rich_style, &k),
+            None
+        );
+
+        assert!(doc.blocks.len() >= 4);
+        let id0 = doc.blocks.id_at(0).unwrap();
+        let id1 = doc.blocks.id_at(1).unwrap();
+        let id2 = doc.blocks.id_at(2).unwrap();
+        let id3 = doc.blocks.id_at(3).unwrap();
+
+        // Mount blocks with deliberate gaps: [20..56], [70..95], [115..165], [165..190] (touching last two).
+        doc.block_rects.insert(id0, [10.0, 20.0, 400.0, 36.0]);
+        doc.block_rects.insert(id1, [10.0, 70.0, 400.0, 25.0]);
+        doc.block_rects.insert(id2, [10.0, 115.0, 400.0, 50.0]);
+        doc.block_rects.insert(id3, [10.0, 165.0, 400.0, 25.0]);
+
+        let sample_ys = [
+            -10.0, // above first
+            20.0,  // exact top of first
+            35.0,  // inside first (heading)
+            56.0,  // exact bottom of first
+            60.0,  // gap between 0 & 1, above midpoint (63.0)
+            62.9,  // gap just above midpoint
+            63.0,  // exact midpoint -> next block start
+            65.0,  // gap below midpoint
+            70.0,  // exact top of second
+            82.0,  // inside second (paragraph)
+            95.0,  // exact bottom of second
+            100.0, // gap between 1 & 2, above midpoint (105.0)
+            105.0, // exact midpoint -> code block start
+            110.0, // gap below midpoint -> code block start
+            140.0, // inside third (code block)
+            165.0, // exact boundary of touching blocks 2 & 3 (tie-break -> earlier block)
+            175.0, // inside fourth (final paragraph)
+            190.0, // exact bottom of last
+            250.0, // below last
+        ];
+
+        for &wy in &sample_ys {
+            for &wx in &[0.0, 45.0, 120.0, 500.0] {
+                let expected =
+                    reference_hit_test_doc_point(&doc, wx, wy, &sans, &mono, rich_style, &k);
+                let actual = doc.hit_test_doc_point(wx, wy, &sans, &mono, rich_style, &k);
+                assert_eq!(actual, expected, "mismatch at ({wx}, {wy})");
+            }
+        }
+
+        // Verify key semantic cases explicitly.
+        // Above first -> first block start (offset 0)
+        assert_eq!(
+            doc.hit_test_doc_point(50.0, 5.0, &sans, &mono, rich_style, &k),
+            Some(selection::DocPoint {
+                block_id: id0,
+                offset: 0,
+            })
+        );
+        // Gap above midpoint -> previous block end
+        let p0_len = doc
+            .blocks
+            .with_block(0, None, |b| b.rich_edit().unwrap().text.len())
+            .unwrap();
+        assert_eq!(
+            doc.hit_test_doc_point(50.0, 60.0, &sans, &mono, rich_style, &k),
+            Some(selection::DocPoint {
+                block_id: id0,
+                offset: p0_len,
+            })
+        );
+        // Gap at/below midpoint -> next block start
+        assert_eq!(
+            doc.hit_test_doc_point(50.0, 63.0, &sans, &mono, rich_style, &k),
+            Some(selection::DocPoint {
+                block_id: id1,
+                offset: 0,
+            })
+        );
+        // Touching boundary between block 2 and 3 -> earlier block (id2, non-rich -> offset 1)
+        assert_eq!(
+            doc.hit_test_doc_point(50.0, 165.0, &sans, &mono, rich_style, &k),
+            Some(selection::DocPoint {
+                block_id: id2,
+                offset: 1,
+            })
+        );
+        // Below last -> last block end
+        let p3_len = doc
+            .blocks
+            .with_block(3, None, |b| b.rich_edit().unwrap().text.len())
+            .unwrap();
+        assert_eq!(
+            doc.hit_test_doc_point(50.0, 240.0, &sans, &mono, rich_style, &k),
+            Some(selection::DocPoint {
+                block_id: id3,
+                offset: p3_len,
+            })
+        );
+
+        // Fallback to rich_field_doc_rects when block_rects is empty.
+        doc.block_rects.clear();
+        doc.canvas_y = 10.0;
+        doc.rich_field_doc_rects
+            .insert(id0, [10.0, 10.0, 400.0, 36.0]);
+        doc.rich_field_doc_rects
+            .insert(id1, [10.0, 60.0, 400.0, 25.0]);
+        for &wy in &[5.0, 35.0, 60.0, 63.0, 82.0, 120.0] {
+            let expected =
+                reference_hit_test_doc_point(&doc, 60.0, wy, &sans, &mono, rich_style, &k);
+            let actual = doc.hit_test_doc_point(60.0, wy, &sans, &mono, rich_style, &k);
+            assert_eq!(actual, expected, "fallback mismatch at wy={wy}");
         }
     }
 }
