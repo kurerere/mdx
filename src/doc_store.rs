@@ -1,4 +1,6 @@
 use std::borrow::Cow;
+#[cfg(test)]
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
@@ -16,7 +18,7 @@ use crate::rich_md::{
     markdown_options, new_rich_edit, parse_inline_markdown_with_refs, trim_trailing_line_breaks,
     write_editor_block_markdown,
 };
-use crate::table::{parse_gfm_table, scan_gfm_table_metrics};
+use crate::table::{TableEditState, parse_gfm_table, scan_gfm_table_metrics};
 use crate::{COLLAPSE_LINE_COUNT, COLLAPSED_CODE_HEIGHT};
 
 pub(crate) const MAX_CACHED_LIVE_BLOCKS: usize = 192;
@@ -483,13 +485,133 @@ impl LazyBlockCache {
     }
 }
 
+#[derive(Clone, Debug)]
+enum CachedSearchText {
+    Rich(String),
+    Code(String),
+    Table {
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
+    Html(String),
+}
+
+impl CachedSearchText {
+    fn from_editor_block(block: EditorBlock) -> Option<Self> {
+        match block {
+            EditorBlock::Rich { mut edit, .. } => Some(Self::Rich(std::mem::take(&mut edit.text))),
+            EditorBlock::Code { mut edit, .. } => Some(Self::Code(std::mem::take(&mut edit.text))),
+            EditorBlock::Table { mut table, .. } => Some(Self::Table {
+                headers: table
+                    .headers
+                    .iter_mut()
+                    .map(|c| std::mem::take(&mut c.text))
+                    .collect(),
+                rows: table
+                    .rows
+                    .iter_mut()
+                    .map(|row| {
+                        row.iter_mut()
+                            .map(|c| std::mem::take(&mut c.text))
+                            .collect()
+                    })
+                    .collect(),
+            }),
+            EditorBlock::Html { raw, .. } => Some(Self::Html(raw)),
+            EditorBlock::Rule { .. } => None,
+        }
+    }
+
+    fn as_searchable(&self, id: u64) -> SearchableBlock<'_> {
+        match self {
+            Self::Rich(text) => SearchableBlock::Rich { id, text },
+            Self::Code(text) => SearchableBlock::Code { id, text },
+            Self::Table { headers, rows } => SearchableBlock::Table {
+                id,
+                table: SearchableTable::Cached { headers, rows },
+            },
+            Self::Html(text) => SearchableBlock::Html { id, text },
+        }
+    }
+}
+
+pub(crate) enum SearchableTable<'a> {
+    Live(&'a TableEditState),
+    Cached {
+        headers: &'a [String],
+        rows: &'a [Vec<String>],
+    },
+}
+
+impl SearchableTable<'_> {
+    pub(crate) fn for_each_cell(&self, mut f: impl FnMut(usize, usize, &str)) {
+        match self {
+            Self::Live(table) => {
+                for (c_idx, cell) in table.headers.iter().enumerate() {
+                    f(0, c_idx, &cell.text);
+                }
+                for (body_idx, row_cells) in table.rows.iter().enumerate() {
+                    let r = body_idx + 1;
+                    for (c_idx, cell) in row_cells.iter().enumerate() {
+                        f(r, c_idx, &cell.text);
+                    }
+                }
+            }
+            Self::Cached { headers, rows } => {
+                for (c_idx, cell) in headers.iter().enumerate() {
+                    f(0, c_idx, cell);
+                }
+                for (body_idx, row_cells) in rows.iter().enumerate() {
+                    let r = body_idx + 1;
+                    for (c_idx, cell) in row_cells.iter().enumerate() {
+                        f(r, c_idx, cell);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) enum SearchableBlock<'a> {
+    Rich { id: u64, text: &'a str },
+    Code { id: u64, text: &'a str },
+    Table { id: u64, table: SearchableTable<'a> },
+    Html { id: u64, text: &'a str },
+}
+
+impl<'a> SearchableBlock<'a> {
+    fn from_editor_block(block: &'a EditorBlock) -> Option<Self> {
+        match block {
+            EditorBlock::Rich { id, edit, .. } => Some(Self::Rich {
+                id: *id,
+                text: &edit.text,
+            }),
+            EditorBlock::Code { id, edit, .. } => Some(Self::Code {
+                id: *id,
+                text: &edit.text,
+            }),
+            EditorBlock::Table { id, table } => Some(Self::Table {
+                id: *id,
+                table: SearchableTable::Live(table),
+            }),
+            EditorBlock::Html { id, raw } => Some(Self::Html { id: *id, text: raw }),
+            EditorBlock::Rule { .. } => None,
+        }
+    }
+}
+
 pub(crate) struct BlockStore {
     raw_source: Arc<str>,
     ref_defs: String,
     slots: Vec<BlockSlot>,
     id_to_index: HashMap<u64, usize>,
     live_cache: RefCell<LazyBlockCache>,
+    search_cache: RefCell<HashMap<u64, CachedSearchText>>,
     touched: bool,
+    #[cfg(test)]
+    raw_materializations: Cell<usize>,
+    #[cfg(test)]
+    searchable_block_visits: Cell<usize>,
 }
 
 impl BlockStore {
@@ -500,7 +622,12 @@ impl BlockStore {
             slots: Vec::new(),
             id_to_index: HashMap::new(),
             live_cache: RefCell::new(LazyBlockCache::default()),
+            search_cache: RefCell::new(HashMap::new()),
             touched: false,
+            #[cfg(test)]
+            raw_materializations: Cell::new(0),
+            #[cfg(test)]
+            searchable_block_visits: Cell::new(0),
         }
     }
 
@@ -1204,7 +1331,12 @@ impl BlockStore {
             slots,
             id_to_index,
             live_cache: RefCell::new(LazyBlockCache::default()),
+            search_cache: RefCell::new(HashMap::new()),
             touched: false,
+            #[cfg(test)]
+            raw_materializations: Cell::new(0),
+            #[cfg(test)]
+            searchable_block_visits: Cell::new(0),
         }
     }
 
@@ -1220,7 +1352,38 @@ impl BlockStore {
         self.slots.clear();
         self.id_to_index.clear();
         self.live_cache.borrow_mut().clear();
+        self.search_cache.borrow_mut().clear();
         self.touched = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn raw_materialization_count(&self) -> usize {
+        self.raw_materializations.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_raw_materialization_count(&self) {
+        self.raw_materializations.set(0);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn searchable_block_visit_count(&self) -> usize {
+        self.searchable_block_visits.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_searchable_block_visit_count(&self) {
+        self.searchable_block_visits.set(0);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn search_cache_len(&self) -> usize {
+        self.search_cache.borrow().len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn search_cache_contains(&self, block_id: u64) -> bool {
+        self.search_cache.borrow().contains_key(&block_id)
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -1423,33 +1586,66 @@ impl BlockStore {
         }
     }
 
-    pub(crate) fn for_each_searchable_block(
+    pub(crate) fn visit_searchable_block(
         &self,
+        idx: usize,
         should_inspect_raw: impl Fn(&str, bool) -> bool,
-        mut visit: impl FnMut(usize, &EditorBlock),
+        visit: impl FnOnce(SearchableBlock<'_>),
     ) {
-        for (idx, slot) in self.slots.iter().enumerate() {
-            match slot {
-                BlockSlot::Edited(block) => visit(idx, block),
-                BlockSlot::Raw(meta) => {
-                    if matches!(meta.summary, RawBlockSummary::Rule) {
-                        continue;
+        let Some(slot) = self.slots.get(idx) else {
+            return;
+        };
+        #[cfg(test)]
+        self.searchable_block_visits
+            .set(self.searchable_block_visits.get() + 1);
+        match slot {
+            BlockSlot::Edited(block) => {
+                if let Some(sb) = SearchableBlock::from_editor_block(block) {
+                    visit(sb);
+                }
+            }
+            BlockSlot::Raw(meta) => {
+                if matches!(meta.summary, RawBlockSummary::Rule) {
+                    return;
+                }
+                if let Some(cached) = self.live_cache.borrow().entries.get(&meta.id) {
+                    if let Some(sb) = SearchableBlock::from_editor_block(&cached.block) {
+                        visit(sb);
                     }
-                    if let Some(cached) = self.live_cache.borrow().entries.get(&meta.id) {
-                        visit(idx, &cached.block);
-                        continue;
-                    }
-                    let raw = self.raw_source.get(meta.block_range.clone()).unwrap_or("");
-                    let allow_inline_fallback = matches!(
-                        meta.summary,
-                        RawBlockSummary::Rich { .. } | RawBlockSummary::Table
-                    );
-                    if should_inspect_raw(raw, allow_inline_fallback) {
-                        let block = materialize_raw_block(meta, &self.raw_source, &self.ref_defs);
-                        visit(idx, &block);
+                    return;
+                }
+                if let Some(cached) = self.search_cache.borrow().get(&meta.id) {
+                    visit(cached.as_searchable(meta.id));
+                    return;
+                }
+                let raw = self.raw_source.get(meta.block_range.clone()).unwrap_or("");
+                let allow_inline_fallback = matches!(
+                    meta.summary,
+                    RawBlockSummary::Rich { .. } | RawBlockSummary::Table
+                );
+                if should_inspect_raw(raw, allow_inline_fallback) {
+                    #[cfg(test)]
+                    self.raw_materializations
+                        .set(self.raw_materializations.get() + 1);
+                    let block = materialize_raw_block(meta, &self.raw_source, &self.ref_defs);
+                    if let Some(cached) = CachedSearchText::from_editor_block(block) {
+                        self.search_cache.borrow_mut().insert(meta.id, cached);
+                        if let Some(entry) = self.search_cache.borrow().get(&meta.id) {
+                            visit(entry.as_searchable(meta.id));
+                        }
                     }
                 }
             }
+        }
+    }
+
+    pub(crate) fn for_each_searchable_block(
+        &self,
+        should_inspect_raw: impl Fn(&str, bool) -> bool,
+        mut visit: impl FnMut(usize, SearchableBlock<'_>),
+    ) {
+        for idx in 0..self.slots.len() {
+            self.visit_searchable_block(idx, &should_inspect_raw, |block| visit(idx, block));
         }
     }
 
@@ -1466,6 +1662,7 @@ impl BlockStore {
     pub(crate) fn materialize_mut(&mut self, idx: usize) -> Option<&mut EditorBlock> {
         let slot = self.slots.get_mut(idx)?;
         if let BlockSlot::Raw(meta) = slot {
+            self.search_cache.borrow_mut().remove(&meta.id);
             let block = self
                 .live_cache
                 .borrow_mut()
@@ -1508,9 +1705,11 @@ impl BlockStore {
         let end = pos.saturating_add(remove_count).min(self.slots.len());
         {
             let mut cache = self.live_cache.borrow_mut();
+            let mut search_cache = self.search_cache.borrow_mut();
             for slot in self.slots.drain(pos..end) {
                 let id = slot.id();
                 cache.entries.remove(&id);
+                search_cache.remove(&id);
                 self.id_to_index.remove(&id);
             }
         }
@@ -1542,6 +1741,11 @@ impl BlockStore {
         let old_id = self.slots.get(idx)?.id();
         let new_id = block.id();
         self.live_cache.borrow_mut().entries.remove(&old_id);
+        {
+            let mut search_cache = self.search_cache.borrow_mut();
+            search_cache.remove(&old_id);
+            search_cache.remove(&new_id);
+        }
         self.id_to_index.remove(&old_id);
         self.slots[idx] = BlockSlot::Edited(Box::new(block));
         self.id_to_index.insert(new_id, idx);
@@ -1555,6 +1759,7 @@ impl BlockStore {
         }
         let id = self.slots.remove(idx).id();
         self.live_cache.borrow_mut().entries.remove(&id);
+        self.search_cache.borrow_mut().remove(&id);
         self.id_to_index.remove(&id);
         self.reindex_from(idx);
         self.touched = true;
@@ -1567,6 +1772,7 @@ impl BlockStore {
         }
         let slot = self.slots.remove(idx);
         let id = slot.id();
+        self.search_cache.borrow_mut().remove(&id);
         self.id_to_index.remove(&id);
         self.reindex_from(idx);
         self.touched = true;
@@ -2384,5 +2590,90 @@ mod tests {
         let taken = store.remove_block_taking(0).unwrap();
         assert_eq!(store.position_by_id(taken.id()), None);
         assert_consistent(&store);
+    }
+
+    #[test]
+    fn search_cache_avoids_rematerializing_raw_blocks_and_invalidates_on_mutation() {
+        let mut md = String::new();
+        for i in 0..300 {
+            md.push_str(&format!(
+                "Paragraph {i} with **bold** and [ref link][docs] mentioning markdown.\n\n"
+            ));
+        }
+        md.push_str("[docs]: https://example.com/docs\n");
+
+        let mut next_id = 1;
+        let mut store = BlockStore::from_markdown(md, &mut next_id);
+        assert_eq!(store.len(), 300);
+
+        let q1 = crate::find_replace::PreparedQuery::new("mark", false, false);
+        let mut hits1 = 0usize;
+        store.for_each_searchable_block(
+            |raw, allow| q1.raw_slice_might_match(raw, allow),
+            |_, block| {
+                if let SearchableBlock::Rich { text, .. } = block {
+                    hits1 += q1.find_matches(text).len();
+                }
+            },
+        );
+        assert_eq!(hits1, 300);
+        assert_eq!(store.raw_materialization_count(), 300);
+        assert_eq!(store.search_cache_len(), 300);
+
+        // Second search must reuse the plain-text search cache with zero new materializations.
+        store.reset_raw_materialization_count();
+        let q2 = crate::find_replace::PreparedQuery::new("markdown", false, false);
+        let mut hits2 = 0usize;
+        store.for_each_searchable_block(
+            |raw, allow| q2.raw_slice_might_match(raw, allow),
+            |_, block| {
+                if let SearchableBlock::Rich { text, .. } = block {
+                    hits2 += q2.find_matches(text).len();
+                }
+            },
+        );
+        assert_eq!(hits2, 300);
+        assert_eq!(store.raw_materialization_count(), 0);
+
+        // Editing a block via materialize_mut invalidates its search cache entry.
+        let edited_id = store.id_at(10).unwrap();
+        assert!(store.search_cache_contains(edited_id));
+        if let Some(EditorBlock::Rich { edit, .. }) = store.materialize_mut(10) {
+            edit.text = "updated content without query".to_owned();
+        }
+        assert!(!store.search_cache_contains(edited_id));
+
+        // Replacing a block invalidates its search cache entry.
+        let replaced_id = store.id_at(20).unwrap();
+        assert!(store.search_cache_contains(replaced_id));
+        let new_id = next_id;
+        store.replace_block(
+            20,
+            EditorBlock::Rich {
+                id: new_id,
+                kind: RichBlockKind::Paragraph,
+                edit: new_rich_edit("replacement markdown markdown", Vec::new()),
+            },
+        );
+        assert!(!store.search_cache_contains(replaced_id));
+
+        // Searching again reflects both mutations without re-materializing unchanged blocks.
+        store.reset_raw_materialization_count();
+        let mut hits3 = 0usize;
+        store.for_each_searchable_block(
+            |raw, allow| q2.raw_slice_might_match(raw, allow),
+            |_, block| {
+                if let SearchableBlock::Rich { text, .. } = block {
+                    hits3 += q2.find_matches(text).len();
+                }
+            },
+        );
+        // 300 - 1 (edited) - 1 (replaced) + 2 (new replacement has 2 matches) = 300
+        assert_eq!(hits3, 300);
+        assert_eq!(store.raw_materialization_count(), 0);
+
+        // Clearing the store clears the search cache.
+        store.clear();
+        assert_eq!(store.search_cache_len(), 0);
     }
 }

@@ -244,6 +244,27 @@ fn push_escaped_attr(out: &mut String, raw: &str) {
     }
 }
 
+fn sanitize_html_link_href(url: &str) -> Option<&str> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    let prefix = match trimmed.find(['/', '?', '#']) {
+        Some(idx) => &trimmed[..idx],
+        None => trimmed,
+    };
+    if let Some(colon_idx) = prefix.find(':') {
+        let scheme = &prefix[..colon_idx];
+        if !(scheme.eq_ignore_ascii_case("http")
+            || scheme.eq_ignore_ascii_case("https")
+            || scheme.eq_ignore_ascii_case("mailto"))
+        {
+            return None;
+        }
+    }
+    Some(trimmed)
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct HtmlSpanFlags<'a> {
     link: Option<&'a str>,
@@ -314,7 +335,7 @@ pub(crate) fn inline_edit_to_html(edit: &TextEdit) -> String {
         for m in marks {
             if m.start <= s && m.end >= e {
                 match &m.mark {
-                    Mark::Link(url) => next.link = Some(url.as_str()),
+                    Mark::Link(url) => next.link = sanitize_html_link_href(url.as_str()),
                     Mark::Bold => next.bold = true,
                     Mark::Italic => next.italic = true,
                     Mark::Strike => next.strike = true,
@@ -505,7 +526,13 @@ fn editor_block_to_html(block: &EditorBlock) -> String {
             table_slice_html(table, 0, table.total_rows() - 1, 0, table.col_count() - 1)
         }
         EditorBlock::Rule { .. } => "<hr>".to_owned(),
-        EditorBlock::Html { raw, .. } => raw.clone(),
+        EditorBlock::Html { raw, .. } => {
+            let mut out = String::with_capacity(raw.len() + 24);
+            out.push_str("<pre><code>");
+            push_escaped_html(&mut out, raw);
+            out.push_str("</code></pre>");
+            out
+        }
     }
 }
 
@@ -885,5 +912,181 @@ mod tests {
         assert_eq!(sub_clip.text(), "| **a** | `b` |\n|:--|:--|\n| c | d |");
         let sub_html = sub_clip.html().unwrap();
         assert!(sub_html.contains("<table><tbody><tr><td><strong>a</strong></td><td><code>b</code></td></tr><tr><td>c</td><td>d</td></tr></tbody></table>"));
+    }
+
+    #[test]
+    fn inline_edit_to_html_blocks_disallowed_link_schemes_and_keeps_tags_balanced() {
+        let disallowed = [
+            "javascript:alert(1)",
+            "JaVaScRiPt:alert(1)",
+            "  javascript:alert(1)  ",
+            "java\tscript:alert(1)",
+            "java\nscript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "DATA:text/html,hi",
+            "vbscript:msgbox(1)",
+            "file:///etc/passwd",
+            "   ",
+            "",
+            ":missing-scheme",
+        ];
+
+        for url in disallowed {
+            let edit = new_rich_edit(
+                "click <here>",
+                vec![
+                    MarkRange::new(0..12, Mark::Link(url.to_owned())),
+                    MarkRange::new(0..5, Mark::Bold),
+                ],
+            );
+            let html = inline_edit_to_html(&edit);
+            assert!(
+                !html.contains("<a "),
+                "disallowed URL {url:?} emitted anchor tag: {html}"
+            );
+            assert!(
+                !html.contains("</a>"),
+                "disallowed URL {url:?} emitted unbalanced closing anchor: {html}"
+            );
+            assert_eq!(html, "<strong>click</strong> &lt;here&gt;");
+        }
+
+        // Adjacent valid and disallowed links must keep <a> and nested marks balanced.
+        let mixed = new_rich_edit(
+            "safe bad ok",
+            vec![
+                MarkRange::new(0..4, Mark::Link("https://example.com".to_owned())),
+                MarkRange::new(5..8, Mark::Link("javascript:alert(1)".to_owned())),
+                MarkRange::new(5..8, Mark::Bold),
+                MarkRange::new(9..11, Mark::Link("mailto:hi@example.com".to_owned())),
+            ],
+        );
+        assert_eq!(
+            inline_edit_to_html(&mixed),
+            "<a href=\"https://example.com\">safe</a> <strong>bad</strong> <a href=\"mailto:hi@example.com\">ok</a>"
+        );
+    }
+
+    #[test]
+    fn inline_edit_to_html_allows_safe_schemes_and_relative_links() {
+        let allowed = [
+            (
+                "https://example.com/a?x=1&y=2",
+                "https://example.com/a?x=1&amp;y=2",
+            ),
+            ("  HTTPS://example.com/path  ", "HTTPS://example.com/path"),
+            ("http://example.com", "http://example.com"),
+            ("mailto:user@example.com", "mailto:user@example.com"),
+            ("MAILTO:user@example.com", "MAILTO:user@example.com"),
+            ("/docs/guide", "/docs/guide"),
+            ("./dir/a:b", "./dir/a:b"),
+            ("../dir/a:b", "../dir/a:b"),
+            ("#section:1", "#section:1"),
+            ("?q=a:b", "?q=a:b"),
+            ("page.md", "page.md"),
+        ];
+
+        for (raw_url, expected_href) in allowed {
+            let edit = new_rich_edit(
+                "link",
+                vec![MarkRange::new(0..4, Mark::Link(raw_url.to_owned()))],
+            );
+            let html = inline_edit_to_html(&edit);
+            assert_eq!(
+                html,
+                format!("<a href=\"{expected_href}\">link</a>"),
+                "allowed URL {raw_url:?} failed"
+            );
+        }
+    }
+
+    #[test]
+    fn editor_block_and_extract_block_clipboard_escape_raw_html_blocks() {
+        let raw_html = "<div>\n<script>alert(\"xss\")</script>\n</div>";
+        let block = EditorBlock::Html {
+            id: 1,
+            raw: raw_html.to_owned(),
+        };
+
+        let html = editor_block_to_html(&block);
+        assert_eq!(
+            html,
+            "<pre><code>&lt;div&gt;<br>&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;<br>&lt;/div&gt;</code></pre>"
+        );
+        assert!(!html.contains("<script>"));
+
+        let clip = extract_block_clipboard(&block);
+        assert_eq!(clip.text(), raw_html);
+        assert_eq!(clip.html(), Some(html.as_str()));
+    }
+
+    #[test]
+    fn rich_table_and_preview_clipboard_sanitize_links_and_html_blocks() {
+        // rich_selection_clipboard preserves Markdown link while stripping unsafe href in HTML.
+        let edit = new_rich_edit(
+            "bad and good",
+            vec![
+                MarkRange::new(0..3, Mark::Link("  JaVaScRiPt:alert(1) ".to_owned())),
+                MarkRange::new(8..12, Mark::Link("https://example.com".to_owned())),
+            ],
+        );
+        let rich_clip = rich_selection_clipboard(&edit, 0, edit.text.len()).unwrap();
+        assert!(rich_clip.text().contains("JaVaScRiPt:alert(1)"));
+        let rich_html = rich_clip.html().unwrap();
+        assert!(!rich_html.contains("javascript:"));
+        assert!(!rich_html.contains("JaVaScRiPt:"));
+        assert_eq!(
+            rich_html,
+            "bad and <a href=\"https://example.com\">good</a>"
+        );
+
+        // table_slice_clipboard strips unsafe schemes in cell HTML while allowing safe links.
+        let mut next_id = 1;
+        let table_md =
+            "| Bad | Good |\n|:--|:--|\n| [x](javascript:alert(1)) | [y](https://example.com) |\n";
+        let table_blocks = BlockStore::from_markdown(table_md.to_owned(), &mut next_id);
+        let table_clip = table_blocks
+            .with_block(0, None, |b| match b {
+                EditorBlock::Table { table, .. } => Some(table_slice_clipboard(table, 0, 1, 0, 1)),
+                _ => None,
+            })
+            .flatten()
+            .expect("table clipboard");
+        assert!(table_clip.text().contains("javascript:alert(1)"));
+        let table_html = table_clip.html().unwrap();
+        assert!(!table_html.contains("javascript:"));
+        assert!(table_html.contains("<td>x</td>"));
+        assert!(table_html.contains("<td><a href=\"https://example.com\">y</a></td>"));
+
+        // extract_preview_selection_clipboard escapes raw HTML blocks and strips unsafe links.
+        let mut next_id = 1;
+        let doc_md = concat!(
+            "<div onclick=\"alert(1)\"><script>evil()</script></div>\n\n",
+            "See [bad](data:text/html,boom) and [rel](./dir/a:b).\n"
+        );
+        let blocks = BlockStore::from_markdown(doc_md.to_owned(), &mut next_id);
+        let id0 = blocks.id_at(0).unwrap();
+        let id1 = blocks.id_at(1).unwrap();
+        let sel = PreviewSelection::Blocks(MultiBlockSelection {
+            anchor: DocPoint {
+                block_id: id0,
+                offset: 0,
+            },
+            focus: DocPoint {
+                block_id: id1,
+                offset: usize::MAX,
+            },
+        });
+        let clip = extract_preview_selection_clipboard(&blocks, sel).expect("preview clipboard");
+        assert!(clip.text().contains("<script>evil()</script>"));
+        assert!(clip.text().contains("data:text/html,boom"));
+        let html = clip.html().unwrap();
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("<div onclick"));
+        assert!(!html.contains("data:text/html"));
+        assert!(html.contains(
+            "<pre><code>&lt;div onclick=&quot;alert(1)&quot;&gt;&lt;script&gt;evil()&lt;/script&gt;&lt;/div&gt;</code></pre>"
+        ));
+        assert!(html.contains("<p>See bad and <a href=\"./dir/a:b\">rel</a>.</p>"));
     }
 }

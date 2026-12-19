@@ -9,7 +9,7 @@ use rune_kit::shell::{TabDragState, TabTearMove, TabTearOut};
 use crate::app::{
     DEFAULT_WINDOW_SIZE, MIN_WINDOW_SIZE, OutlineDragState, State, TITLEBAR_HEIGHT, Tab,
     TabContextMenuState, UnsavedConfirmAction, handle_close_request, handle_window_placement,
-    load_file, logical_window_size, poll_app,
+    load_file_with_persist, logical_window_size, poll_app,
 };
 use crate::document::OpenDocument;
 use crate::i18n::Language;
@@ -678,6 +678,7 @@ pub(crate) fn open_external_paths(s: &mut State, paths: &[PathBuf], tx: &mut Tx)
     }
 
     let mut focus_target = default_target.clone();
+    let mut loaded_any = false;
     for path in paths {
         if let Some((win_key, tab_idx)) = s.find_open_file_across_windows(path) {
             s.with_window_slot(&win_key, |s| {
@@ -693,11 +694,14 @@ pub(crate) fn open_external_paths(s: &mut State, paths: &[PathBuf], tx: &mut Tx)
             if default_target == PRIMARY_WINDOW_KEY && !s.is_window_open(PRIMARY_WINDOW_KEY) {
                 s.reopen_primary_window(tx);
             }
-            s.with_window_slot(&default_target, |s| {
-                load_file(s, path);
-            });
+            if s.with_window_slot(&default_target, |s| load_file_with_persist(s, path, false)) {
+                loaded_any = true;
+            }
             focus_target = default_target.clone();
         }
+    }
+    if loaded_any {
+        s.persist_config();
     }
 
     if focus_target == PRIMARY_WINDOW_KEY && !s.is_window_open(PRIMARY_WINDOW_KEY) {

@@ -3824,6 +3824,316 @@ mod suite {
     }
 
     #[test]
+    fn outline_minimap_memoizes_collapsed_and_expanded_subtrees() {
+        let md_a = "# Alpha\n\nIntro paragraph.\n\n## Section One\n\nBody one.\n\n## Section Two\n\nBody two.\n";
+        let md_b = "# Beta\n\nBeta intro.\n\n## Beta Section\n\nBeta body.\n";
+
+        settings::register_bundled_fonts();
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut state = State::default();
+        state.open_document_in_tab(OpenDocument::file(md_a.to_owned(), PathBuf::from("a.md")));
+        reset_outline_minimap_rebuild_counts();
+        let mut rt = Runtime::new(state, view, DEFAULT_WINDOW_SIZE, env);
+        rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
+        rt.frame(0.0);
+
+        assert!(rt.find("outline-minimap").is_some());
+        assert!(rt.find("outline-minimap-card").is_none());
+        let (dashes, rows) = outline_minimap_rebuild_counts();
+        assert_eq!(
+            dashes, 1,
+            "initial collapsed render should build dashes once"
+        );
+        assert_eq!(rows, 0, "collapsed mode must not build expanded rows");
+
+        // Steady-state frames + pointer moves + window resize must not rebuild dashes.
+        reset_outline_minimap_rebuild_counts();
+        for i in 0..10 {
+            rt.pointer_move(900.0 + i as f32, 400.0);
+            rt.update(|_, _| {});
+            rt.frame(1.0 / 60.0);
+        }
+        rt.set_window_pixels(Some((1280 * 2, 720 * 2)));
+        rt.frame(1.0 / 60.0);
+        rt.set_window_pixels(Some((1280 * 2, 820 * 2)));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            outline_minimap_rebuild_counts(),
+            (0, 0),
+            "steady-state frames and window resizes must not rebuild collapsed dashes"
+        );
+
+        // Language change does not affect collapsed dashes (no text labels).
+        reset_outline_minimap_rebuild_counts();
+        rt.update(|s, _| s.appearance.language = Language::En);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            outline_minimap_rebuild_counts(),
+            (0, 0),
+            "language change should not rebuild collapsed dashes"
+        );
+
+        // Active heading change rebuilds collapsed dashes exactly once.
+        let second_key = open_document(&rt.state).cached_headings[1].key.clone();
+        reset_outline_minimap_rebuild_counts();
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.active_heading = Some(second_key.clone());
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            outline_minimap_rebuild_counts(),
+            (1, 0),
+            "active heading change should rebuild collapsed dashes once"
+        );
+
+        // structure_rev edit rebuilds collapsed dashes exactly once.
+        reset_outline_minimap_rebuild_counts();
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                let updated = "# Alpha Renamed\n\nIntro paragraph.\n\n## Section One\n\nBody one.\n\n## Section Two\n\nBody two.\n";
+                doc.blocks = BlockStore::from_markdown(updated.to_owned(), &mut doc.next_block_id);
+                doc.refresh_block_metadata();
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            outline_minimap_rebuild_counts(),
+            (1, 0),
+            "heading structure_rev change should rebuild collapsed dashes once"
+        );
+
+        // Theme toggle rebuilds collapsed dashes exactly once.
+        reset_outline_minimap_rebuild_counts();
+        rt.update(|s, _| s.appearance.theme = Theme::Dark);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            outline_minimap_rebuild_counts(),
+            (1, 0),
+            "theme toggle should rebuild collapsed dashes once"
+        );
+
+        // Expand minimap and verify expanded rows memoization.
+        reset_outline_minimap_rebuild_counts();
+        rt.update(|s, _| s.outline_minimap_open = true);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("outline-minimap-card").is_some());
+        assert_eq!(
+            outline_minimap_rebuild_counts(),
+            (0, 1),
+            "initial expanded render should build rows once"
+        );
+
+        // Steady-state frames and window resizes must not rebuild expanded rows.
+        reset_outline_minimap_rebuild_counts();
+        let (cx, cy) = rt
+            .find("outline-minimap-card")
+            .expect("outline-minimap-card center");
+        for i in 0..10 {
+            rt.pointer_move(cx + (i % 3) as f32, cy);
+            rt.update(|_, _| {});
+            rt.frame(1.0 / 60.0);
+        }
+        rt.set_window_pixels(Some((1280 * 2, 700 * 2)));
+        rt.frame(1.0 / 60.0);
+        rt.set_window_pixels(Some((1280 * 2, 820 * 2)));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            outline_minimap_rebuild_counts(),
+            (0, 0),
+            "steady-state frames and window resizes must not rebuild expanded rows"
+        );
+
+        // Active heading change rebuilds expanded rows exactly once.
+        let third_key = open_document(&rt.state).cached_headings[2].key.clone();
+        reset_outline_minimap_rebuild_counts();
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.active_heading = Some(third_key.clone());
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            outline_minimap_rebuild_counts(),
+            (0, 1),
+            "active heading change should rebuild expanded rows once"
+        );
+
+        // structure_rev edit rebuilds expanded rows exactly once.
+        reset_outline_minimap_rebuild_counts();
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                let updated = "# Alpha Again\n\nIntro paragraph.\n\n## Section One\n\nBody one.\n\n## Section Two\n\nBody two.\n";
+                doc.blocks = BlockStore::from_markdown(updated.to_owned(), &mut doc.next_block_id);
+                doc.refresh_block_metadata();
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            outline_minimap_rebuild_counts(),
+            (0, 1),
+            "structure_rev edit should rebuild expanded rows once"
+        );
+
+        // Theme toggle rebuilds expanded rows exactly once.
+        reset_outline_minimap_rebuild_counts();
+        rt.update(|s, _| s.appearance.theme = Theme::Light);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            outline_minimap_rebuild_counts(),
+            (0, 1),
+            "theme toggle should rebuild expanded rows once"
+        );
+
+        // Language change rebuilds expanded rows exactly once (updates jump_to_heading labels).
+        reset_outline_minimap_rebuild_counts();
+        rt.update(|s, _| s.appearance.language = Language::Zh);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            outline_minimap_rebuild_counts(),
+            (0, 1),
+            "language change should rebuild expanded rows once"
+        );
+
+        // Tab switch uses a separate per-tab memo key and builds once for the new tab.
+        reset_outline_minimap_rebuild_counts();
+        rt.update(|s, _| {
+            s.open_document_in_tab(OpenDocument::file(md_b.to_owned(), PathBuf::from("b.md")));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            outline_minimap_rebuild_counts(),
+            (1, 0),
+            "opening a new tab should build collapsed dashes once for that tab"
+        );
+        assert!(
+            rt.find(&format!(
+                "minimap-dash-{}",
+                open_document(&rt.state).cached_headings[0].key
+            ))
+            .is_some()
+        );
+
+        reset_outline_minimap_rebuild_counts();
+        rt.update(|_, _| {});
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            outline_minimap_rebuild_counts(),
+            (0, 0),
+            "steady-state frame on second tab should not rebuild dashes"
+        );
+
+        // Switching tabs in expanded mode builds once for the new tab and stays cached.
+        rt.update(|s, _| s.outline_minimap_open = true);
+        rt.frame(1.0 / 60.0);
+        reset_outline_minimap_rebuild_counts();
+        rt.update(|s, _| {
+            s.active = 0;
+            s.outline_minimap_open = true;
+        });
+        rt.frame(1.0 / 60.0);
+        let (_, tab_switch_rows) = outline_minimap_rebuild_counts();
+        assert!(
+            tab_switch_rows <= 1,
+            "switching back to tab 0 should rebuild at most once, got {tab_switch_rows}"
+        );
+        reset_outline_minimap_rebuild_counts();
+        rt.update(|_, _| {});
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            outline_minimap_rebuild_counts(),
+            (0, 0),
+            "steady-state frame after tab switch should not rebuild rows"
+        );
+    }
+
+    #[test]
+    #[ignore = "repeatable performance benchmark; run with --ignored --nocapture"]
+    fn outline_minimap_500_headings_steady_state_benchmark() {
+        let mut md = String::with_capacity(64 * 1024);
+        for i in 0..500 {
+            let hashes = match i % 3 {
+                0 => "#",
+                1 => "##",
+                _ => "###",
+            };
+            md.push_str(&format!(
+                "{hashes} Heading {i:03} Section Overview\n\nBody paragraph for heading {i:03}.\n\n"
+            ));
+        }
+
+        settings::register_bundled_fonts();
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut state = State::default();
+        state.open_document_in_tab(OpenDocument::file(
+            md,
+            PathBuf::from("bench-500-headings.md"),
+        ));
+        let mut rt = Runtime::new(state, view, DEFAULT_WINDOW_SIZE, env);
+        rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(open_document(&rt.state).cached_headings.len(), 500);
+        assert!(rt.find("outline-minimap").is_some());
+        assert!(rt.find("outline-minimap-card").is_none());
+
+        let measure = |rt: &mut Runtime<State>, x_base: f32, y_base: f32| -> (f64, f64) {
+            let mut samples_us = Vec::with_capacity(200);
+            for i in 0..200 {
+                let offset = (i % 5) as f32;
+                let t0 = std::time::Instant::now();
+                rt.pointer_move(x_base + offset, y_base + offset);
+                rt.update(|_, _| {});
+                rt.frame(1.0 / 60.0);
+                samples_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+            }
+            samples_us.sort_by(|a, b| a.total_cmp(b));
+            let mean_us = samples_us.iter().sum::<f64>() / samples_us.len() as f64;
+            let p95_idx = ((samples_us.len() as f64 * 0.95).ceil() as usize)
+                .saturating_sub(1)
+                .min(samples_us.len() - 1);
+            (mean_us, samples_us[p95_idx])
+        };
+
+        // Warmup collapsed steady-state frames
+        for i in 0..10 {
+            rt.pointer_move(900.0 + (i % 3) as f32, 400.0);
+            rt.frame(1.0 / 60.0);
+        }
+        let (collapsed_mean_us, collapsed_p95_us) = measure(&mut rt, 900.0, 400.0);
+
+        // Expand minimap by hovering it
+        let (mx, my) = rt.find("outline-minimap").expect("outline-minimap center");
+        rt.pointer_move(mx, my);
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find("outline-minimap-card").is_some());
+
+        // Warmup expanded steady-state frames (moving pointer within card)
+        let (cx, cy) = rt
+            .find("outline-minimap-card")
+            .expect("outline-minimap-card center");
+        for i in 0..10 {
+            rt.pointer_move(cx + (i % 3) as f32, cy);
+            rt.frame(1.0 / 60.0);
+        }
+        let (expanded_mean_us, expanded_p95_us) = measure(&mut rt, cx, cy);
+
+        println!(
+            "outline_minimap_500_headings: collapsed mean={collapsed_mean_us:.1}us p95={collapsed_p95_us:.1}us | expanded mean={expanded_mean_us:.1}us p95={expanded_p95_us:.1}us"
+        );
+    }
+
+    #[test]
     fn dual_mode_single_source_of_truth_and_fingerprint_dirty_tracking() {
         let initial = "# Heading\n\nInitial paragraph.\n";
         let path = temp_markdown("single-source", initial);
@@ -4021,6 +4331,232 @@ mod suite {
             open_document(&rt.state)
                 .markdown_text()
                 .contains("```mermaid\nflowchart LR")
+        );
+    }
+
+    #[test]
+    fn mermaid_focused_editor_memoizes_live_preview_across_frames_and_caret_moves() {
+        let mut diagram = String::from("flowchart LR\n");
+        for i in 1..20 {
+            diagram.push_str(&format!(
+                "    N{i}[Node {i}] --> N{}[Node {}]\n",
+                i + 1,
+                i + 1
+            ));
+        }
+        let md = format!("# Diagrams\n\n```mermaid\n{diagram}```\n");
+        let path = temp_markdown("mermaid-focus-memo", &md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let block_id = open_document(&rt.state)
+            .blocks
+            .id_at(1)
+            .expect("mermaid block");
+        assert!(rt.find(&format!("mermaid-diagram-{block_id}")).is_some());
+
+        crate::mermaid::reset_mermaid_draw_count();
+        click(&mut rt, "edit-code-0");
+        assert!(rt.find(&format!("code-editor-{block_id}")).is_some());
+        assert!(
+            rt.find(&format!("mermaid-live-preview-{block_id}"))
+                .is_some()
+        );
+        assert!(rt.find(&format!("mermaid-diagram-{block_id}")).is_some());
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            1,
+            "entering edit mode should render the live preview once"
+        );
+
+        let (editor_x, editor_y) = rt
+            .find(&format!("code-editor-{block_id}"))
+            .expect("code editor center");
+        for frame in 0..60 {
+            let key = match frame % 4 {
+                0 => Key::Left,
+                1 => Key::Right,
+                2 => Key::Up,
+                _ => Key::Down,
+            };
+            let mods = if frame % 6 == 0 {
+                Mods {
+                    shift: true,
+                    ..Mods::default()
+                }
+            } else {
+                Mods::default()
+            };
+            rt.key(KeyEvent { key, mods });
+            let hover_x = editor_x + (frame % 10) as f32 * 4.0;
+            let hover_y = editor_y + (frame % 5) as f32 * 3.0;
+            rt.pointer_move(hover_x, hover_y);
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            1,
+            "unchanged focused Mermaid block must not re-render during 60 frames of caret moves, selections, and hovers"
+        );
+
+        // Equal-length edit must invalidate the cached diagram.
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        rt.key(KeyEvent {
+            key: Key::Left,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.key(KeyEvent {
+            key: Key::Text("X".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            2,
+            "text edit must invalidate live preview memo"
+        );
+
+        // Width change must invalidate the cached diagram.
+        rt.set_viewport((600.0, 800.0), 2.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            3,
+            "viewport width change must invalidate live preview memo"
+        );
+
+        // Theme switch must invalidate the cached diagram.
+        rt.update(|s, _| s.appearance.theme = Theme::Dark);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            4,
+            "switching to dark theme must invalidate live preview memo"
+        );
+
+        rt.update(|s, _| s.appearance.theme = Theme::Light);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            5,
+            "switching back to light theme must invalidate live preview memo"
+        );
+    }
+
+    #[test]
+    fn mermaid_readonly_card_memoizes_across_header_flag_toggles() {
+        let md = concat!(
+            "# Diagrams\n\n",
+            "```mermaid\n",
+            "flowchart LR\n",
+            "    A[Client] --> B[Server]\n",
+            "```\n",
+        );
+        let path = temp_markdown("mermaid-readonly-memo", md);
+        let mut rt = runtime();
+        crate::mermaid::reset_mermaid_draw_count();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let block_id = open_document(&rt.state)
+            .blocks
+            .id_at(1)
+            .expect("mermaid block");
+        assert!(rt.find(&format!("mermaid-diagram-{block_id}")).is_some());
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            1,
+            "initial read-only render should draw the diagram once"
+        );
+
+        // Toggle Copy button flag.
+        click(&mut rt, "copy-code-0");
+        assert_eq!(open_document(&rt.state).copied_block, Some(block_id));
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            1,
+            "toggling copied_here on a read-only Mermaid card must not re-render the diagram"
+        );
+
+        // Toggle language picker flag open and closed.
+        click(&mut rt, &format!("code-lang-{block_id}"));
+        assert!(open_document(&rt.state).code_lang_picker.is_some());
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            1,
+            "opening lang_picker_here on a read-only Mermaid card must not re-render the diagram"
+        );
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            1,
+            "closing lang_picker_here on a read-only Mermaid card must not re-render the diagram"
+        );
+
+        // Toggle block menu flag open and closed.
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.block_menu = Some(1);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            1,
+            "toggling menu_open_here on a read-only Mermaid card must not re-render the diagram"
+        );
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.block_menu = None;
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            1,
+            "closing menu_open_here on a read-only Mermaid card must not re-render the diagram"
+        );
+
+        // Theme switch must invalidate the read-only card memo.
+        rt.update(|s, _| s.appearance.theme = Theme::Dark);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            2,
+            "theme switch must invalidate read-only Mermaid card memo"
+        );
+
+        // Editing text must invalidate the read-only card memo.
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                if let Some(edit) = find_code_block_mut(&mut doc.blocks, block_id) {
+                    edit.text.push_str("\n    B --> C[DB]");
+                }
+                doc.bump_block_rev(block_id);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            3,
+            "text edit must invalidate read-only Mermaid card memo"
         );
     }
 
@@ -5632,6 +6168,7 @@ mod suite {
         rt.pointer_up(hx + 64.0, hy);
         rt.frame(1.0 / 60.0);
         let expected_outline_w = rt.state.outline_width;
+        rt.state.flush_config_sync();
 
         let mut restored = State::default();
         restored.load_config(cfg_path.clone(), None);
@@ -5899,6 +6436,7 @@ mod suite {
             poll_app(s, tx.clock(), tx);
         });
         assert!(rt.state.window_config_save_at.is_none());
+        rt.state.flush_config_sync();
         let saved = settings::load_config_from(&cfg_path).expect("debounced config saved");
         assert_eq!(saved.window_width, Some(1500.0));
         assert_eq!(saved.window_height, Some(950.0));
@@ -5974,6 +6512,7 @@ mod suite {
         rt.update(|s, tx| {
             poll_app(s, tx.clock(), tx);
         });
+        rt.state.flush_config_sync();
         let saved_max = settings::load_config_from(&cfg_path).expect("maximized config saved");
         assert_eq!(
             startup_window_config(Some(&saved_max)),
@@ -7179,6 +7718,7 @@ mod suite {
         );
 
         // Verify persisted config loads back with custom Reload = f5.
+        rt.state.flush_config_sync();
         let mut reloaded_state = State::default();
         reloaded_state.load_config(cfg_path.clone(), None);
         assert_eq!(
@@ -7576,6 +8116,1256 @@ mod suite {
 
         assert_eq!(rt.state.tabs.len(), 2);
         assert_eq!(rt.focused_window_key(), Some("win-2"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_document_to_path_ignores_temp_symlinks_and_preserves_target_symlink_and_mode() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real_doc = dir.path().join("real.md");
+        std::fs::write(&real_doc, "Initial content\n").expect("seed real doc");
+        std::fs::set_permissions(&real_doc, std::fs::Permissions::from_mode(0o640))
+            .expect("set permissions");
+
+        let link_doc = dir.path().join("link.md");
+        symlink(&real_doc, &link_doc).expect("create target symlink");
+
+        let canary = dir.path().join("canary.txt");
+        let pid = std::process::id();
+        for seq in 1..=4 {
+            let decoy = dir.path().join(format!(".mdx-save-{pid}-{seq}.tmp"));
+            symlink(&canary, &decoy).expect("plant dangling temp symlink");
+        }
+
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &link_doc));
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.mode = DocumentMode::Source;
+            doc.edit.text = "Updated content\n".to_owned();
+            doc.edit_rev += 1;
+        });
+        rt.update(|s, _| write_document_to_path(s, link_doc.clone()));
+
+        assert!(
+            rt.state.error.is_none(),
+            "save should succeed: {:?}",
+            rt.state.error
+        );
+        assert!(
+            !canary.exists(),
+            "dangling temp symlink must not be followed"
+        );
+        assert!(
+            std::fs::symlink_metadata(&link_doc)
+                .expect("link metadata")
+                .file_type()
+                .is_symlink(),
+            "target symlink itself should be preserved"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&real_doc).expect("read real doc"),
+            "Updated content\n"
+        );
+        let mode = std::fs::metadata(&real_doc)
+            .expect("real doc metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o640, "target file permissions should be preserved");
+    }
+
+    fn focus_and_press(rt: &mut Runtime<State>, key: &str, press_key: Key) {
+        rt.update(|_, tx| tx.focus(key, true));
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: press_key,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn accessible_custom_buttons_support_keyboard_focus_activation_and_disabled_state() {
+        // 1. Task checkbox: focusable and toggles via Enter and Space.
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.open_document_in_tab(OpenDocument::file(
+                "- [ ] Ship keyboard focus\n\nAlpha beta alpha.\n".into(),
+                PathBuf::from("tasks.md"),
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+        let task_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        let task_key = format!("task-check-{task_id}");
+        assert!(element_info(&rt, &task_key).focusable);
+        assert_eq!(element_info(&rt, &task_key).role, "button");
+
+        focus_and_press(&mut rt, &task_key, Key::Enter);
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("- [x] Ship keyboard focus")
+        );
+        focus_and_press(&mut rt, &task_key, Key::Text(" ".into()));
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("- [ ] Ship keyboard focus")
+        );
+
+        // 2. Format toolbar, block picker, and link popover buttons.
+        let para_id = open_document(&rt.state).blocks.id_at(1).unwrap();
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(1) else {
+                panic!("expected rich block");
+            };
+            let pos = edit.text.find("beta").unwrap();
+            edit.set_selection(pos, pos + "beta".len());
+            edit.focused = true;
+            doc.focused_block = Some(para_id);
+        });
+        rt.frame(1.0 / 60.0);
+        for key in [
+            "format-block-type",
+            "format-bold",
+            "format-italic",
+            "format-strike",
+            "format-code",
+            "format-link",
+        ] {
+            let info = element_info(&rt, key);
+            assert!(info.focusable, "{key} should be focusable");
+            assert_eq!(info.role, "button");
+        }
+        focus_and_press(&mut rt, "format-bold", Key::Enter);
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("**beta**")
+        );
+        focus_and_press(&mut rt, "format-block-type", Key::Text(" ".into()));
+        assert!(rt.find("format-block-menu").is_some());
+        assert!(element_info(&rt, "format-block-h2").focusable);
+        focus_and_press(&mut rt, "format-block-h2", Key::Enter);
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("## Alpha **beta** alpha.")
+        );
+
+        focus_and_press(&mut rt, "format-link", Key::Enter);
+        assert!(rt.find("link-popover").is_some());
+        assert!(element_info(&rt, "link-apply").focusable);
+        rt.key(KeyEvent {
+            key: Key::Text("https://example.com".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        focus_and_press(&mut rt, "link-apply", Key::Enter);
+        assert!(rt.find("link-popover").is_none());
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("[**beta**](https://example.com)")
+        );
+
+        // Re-select the linked text and re-open link popover to verify link-remove.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(1) else {
+                panic!("expected rich block");
+            };
+            let pos = edit.text.find("beta").unwrap();
+            edit.set_selection(pos, pos + "beta".len());
+            edit.focused = true;
+            doc.focused_block = Some(para_id);
+        });
+        rt.frame(1.0 / 60.0);
+        focus_and_press(&mut rt, "format-link", Key::Text(" ".into()));
+        assert!(rt.find("link-popover").is_some());
+        assert!(element_info(&rt, "link-remove").focusable);
+        focus_and_press(&mut rt, "link-remove", Key::Text(" ".into()));
+        assert!(rt.find("link-popover").is_none());
+        assert!(
+            !open_document(&rt.state)
+                .markdown_text()
+                .contains("https://example.com")
+        );
+
+        // 3. Find & replace bar buttons: disabled state vs enabled keyboard activation.
+        rt.update(|s, tx| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.open_find_replace(true, tx);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        for key in [
+            "find-toggle-replace",
+            "find-case-toggle",
+            "find-word-toggle",
+            "find-close",
+        ] {
+            assert!(
+                element_info(&rt, key).focusable,
+                "{key} should be focusable"
+            );
+        }
+        // With empty query (no matches), prev/next/replace buttons must be disabled and non-focusable.
+        for key in [
+            "find-prev",
+            "find-next",
+            "find-replace-one",
+            "find-replace-all",
+        ] {
+            assert!(
+                !element_info(&rt, key).focusable,
+                "disabled {key} must stay out of Tab order"
+            );
+        }
+        let before_disabled_replace = open_document(&rt.state).markdown_text();
+        focus_and_press(&mut rt, "find-replace-all", Key::Enter);
+        assert_eq!(
+            open_document(&rt.state).markdown_text(),
+            before_disabled_replace
+        );
+
+        // Toggle case option via keyboard.
+        assert!(!open_document(&rt.state).find_replace.case_sensitive);
+        focus_and_press(&mut rt, "find-case-toggle", Key::Text(" ".into()));
+        assert!(open_document(&rt.state).find_replace.case_sensitive);
+        focus_and_press(&mut rt, "find-case-toggle", Key::Enter);
+        assert!(!open_document(&rt.state).find_replace.case_sensitive);
+
+        // Enter a matching query and replacement so prev/next/replace become focusable and activatable.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.find_replace.query.text = "alpha".into();
+            doc.find_replace.replacement.text = "gamma".into();
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+        for key in [
+            "find-prev",
+            "find-next",
+            "find-replace-one",
+            "find-replace-all",
+        ] {
+            assert!(
+                element_info(&rt, key).focusable,
+                "enabled {key} should be focusable"
+            );
+        }
+        focus_and_press(&mut rt, "find-next", Key::Enter);
+        focus_and_press(&mut rt, "find-replace-one", Key::Text(" ".into()));
+        assert!(open_document(&rt.state).markdown_text().contains("gamma"));
+        focus_and_press(&mut rt, "find-close", Key::Enter);
+        assert!(!open_document(&rt.state).find_replace_open());
+
+        // 4. Slash menu items: focusable and keyboard-activatable.
+        let mut rt_slash = runtime();
+        click(&mut rt_slash, "block-add-0");
+        rt_slash.key(KeyEvent {
+            key: Key::Text("/".into()),
+            mods: Mods::default(),
+        });
+        rt_slash.frame(1.0 / 60.0);
+        assert!(rt_slash.find("slash-item-h1").is_some());
+        assert!(element_info(&rt_slash, "slash-item-h1").focusable);
+        focus_and_press(&mut rt_slash, "slash-item-h1", Key::Enter);
+        assert!(rt_slash.find("slash-item-h1").is_none());
+
+        // 5. Code language picker options: focusable and keyboard-activatable.
+        let mut rt_code = runtime();
+        let (code_idx, code_id) = {
+            let doc = open_document(&rt_code.state);
+            (0..doc.blocks.len())
+                .find(|&i| doc.blocks.is_code_at(i))
+                .map(|i| (i, doc.blocks.id_at(i).unwrap()))
+                .expect("sample has code block")
+        };
+        rt_code.update(|_, tx| tx.scroll_key_to(format!("preview-block-{code_idx}"), 140.0));
+        rt_code.frame(1.0 / 60.0);
+        click(&mut rt_code, &format!("code-lang-{code_id}"));
+        assert!(rt_code.find("code-lang-opt-go").is_some());
+        assert!(element_info(&rt_code, "code-lang-opt-go").focusable);
+        focus_and_press(&mut rt_code, "code-lang-opt-go", Key::Text(" ".into()));
+        assert!(rt_code.find("code-lang-picker").is_none());
+        assert!(
+            open_document(&rt_code.state)
+                .markdown_text()
+                .contains("```go\n")
+        );
+
+        // 6. Table toolbar buttons: enabled focusable/activatable, disabled non-focusable.
+        let mut rt_tbl = runtime();
+        rt_tbl.update(|s, _| {
+            s.open_document_in_tab(OpenDocument::file(
+                "| H1 |\n|:--|\n| R1 |\n".into(),
+                PathBuf::from("mini-table.md"),
+            ));
+        });
+        rt_tbl.frame(1.0 / 60.0);
+        let table_id = open_document(&rt_tbl.state).blocks.id_at(0).unwrap();
+        click(&mut rt_tbl, &table::cell_key(table_id, 0, 0));
+        assert!(rt_tbl.find("table-toolbar").is_some());
+        // Minimal 2-row, 1-col table disables delete row and delete col.
+        assert!(!element_info(&rt_tbl, "table-del-row").focusable);
+        assert!(!element_info(&rt_tbl, "table-del-col").focusable);
+        for key in [
+            "table-add-row",
+            "table-add-col",
+            "table-align-col",
+            "table-copy",
+        ] {
+            assert!(
+                element_info(&rt_tbl, key).focusable,
+                "{key} should be focusable"
+            );
+        }
+        // Disabled delete row ignores keyboard activation.
+        focus_and_press(&mut rt_tbl, "table-del-row", Key::Enter);
+        assert!(rt_tbl.find(&table::cell_key(table_id, 1, 0)).is_some());
+
+        // Add row and column via keyboard, enabling delete buttons.
+        focus_and_press(&mut rt_tbl, "table-add-row", Key::Enter);
+        assert!(rt_tbl.find(&table::cell_key(table_id, 2, 0)).is_some());
+        focus_and_press(&mut rt_tbl, "table-add-col", Key::Text(" ".into()));
+        assert!(rt_tbl.find(&table::cell_key(table_id, 0, 1)).is_some());
+        assert!(element_info(&rt_tbl, "table-del-row").focusable);
+        assert!(element_info(&rt_tbl, "table-del-col").focusable);
+    }
+
+    #[test]
+    fn unfocused_editor_surfaces_support_keyboard_focus_and_activation() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.open_document_in_tab(OpenDocument::file(
+                "# Title\n\nParagraph text.\n\n```rust\nlet x = 1;\n```\n\n| A | B |\n|:--|:--|\n| 1 | 2 |\n"
+                    .into(),
+                PathBuf::from("surfaces.md"),
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let (para_id, code_id, table_id) = {
+            let doc = open_document(&rt.state);
+            (
+                doc.blocks.id_at(1).unwrap(),
+                doc.blocks.id_at(2).unwrap(),
+                doc.blocks.id_at(3).unwrap(),
+            )
+        };
+
+        // 1. Unfocused rich block: focusable, enters edit mode on Enter & Space, exits on Escape.
+        let rich_key = format!("rich-block-{para_id}");
+        assert!(element_info(&rt, &rich_key).focusable);
+        focus_and_press(&mut rt, &rich_key, Key::Enter);
+        assert_eq!(open_document(&rt.state).focused_block, Some(para_id));
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        assert_eq!(open_document(&rt.state).focused_block, None);
+
+        focus_and_press(&mut rt, &rich_key, Key::Text(" ".into()));
+        assert_eq!(open_document(&rt.state).focused_block, Some(para_id));
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        assert_eq!(open_document(&rt.state).focused_block, None);
+
+        // 2. Unfocused code block: focusable, enters code editor on Enter & Space.
+        let code_key = format!("code-block-{code_id}");
+        assert!(element_info(&rt, &code_key).focusable);
+        focus_and_press(&mut rt, &code_key, Key::Enter);
+        assert_eq!(open_document(&rt.state).active_code_block, Some(code_id));
+        assert!(rt.find(&format!("code-editor-{code_id}")).is_some());
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        assert_eq!(open_document(&rt.state).active_code_block, None);
+
+        focus_and_press(&mut rt, &code_key, Key::Text(" ".into()));
+        assert_eq!(open_document(&rt.state).active_code_block, Some(code_id));
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        assert_eq!(open_document(&rt.state).active_code_block, None);
+
+        // 3. Unfocused table cell: focusable, enters cell edit mode on Enter & Space.
+        let cell_key = table::cell_key(table_id, 1, 1);
+        assert!(element_info(&rt, &cell_key).focusable);
+        focus_and_press(&mut rt, &cell_key, Key::Enter);
+        assert_eq!(open_document(&rt.state).focused_block, Some(table_id));
+        assert!(rt.find("table-toolbar").is_some());
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        assert_eq!(open_document(&rt.state).focused_block, None);
+
+        focus_and_press(&mut rt, &cell_key, Key::Text(" ".into()));
+        assert_eq!(open_document(&rt.state).focused_block, Some(table_id));
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        assert_eq!(open_document(&rt.state).focused_block, None);
+
+        // 4. append-block-area: focusable, appends a new block on Enter.
+        let before_len = open_document(&rt.state).blocks.len();
+        assert!(element_info(&rt, "append-block-area").focusable);
+        focus_and_press(&mut rt, "append-block-area", Key::Enter);
+        assert_eq!(open_document(&rt.state).blocks.len(), before_len + 1);
+        assert!(open_document(&rt.state).focused_block.is_some());
+    }
+
+    #[test]
+    fn updater_release_notes_scroller_accepts_keyboard_focus_and_scrolls() {
+        let mut rt = runtime();
+        let long_notes = (1..=60)
+            .map(|i| format!("- Release change item #{i}: detailed description of keyboard accessibility improvements."))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let changelog = updater::PendingChangelog {
+            from_version: Some("0.1.9".into()),
+            version: "0.2.0".into(),
+            tag: "v0.2.0".into(),
+            notes: long_notes,
+            html_url: "https://github.com/kurerere/mdx/releases/tag/v0.2.0".into(),
+        };
+        rt.update(|s, tx| {
+            s.updater.show_changelog(changelog, tx);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let scroller_key = "changelog-notes-scroll";
+        let scroller = element_info(&rt, scroller_key);
+        assert!(
+            scroller.focusable,
+            "release notes scroller must be focusable"
+        );
+
+        let (_, max_y) = rt
+            .scroll_max_f64(scroller_key)
+            .expect("changelog-notes-scroll should have scroll metrics");
+        assert!(max_y > 0.0, "long release notes should overflow vertically");
+        let (_, start_y) = rt.scroll_offset_f64(scroller_key).unwrap_or((0.0, 0.0));
+        assert_eq!(start_y, 0.0);
+
+        rt.update(|_, tx| tx.focus(scroller_key, true));
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::PageDown,
+            mods: Mods::default(),
+        });
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (_, after_page_down) = rt.scroll_offset_f64(scroller_key).unwrap_or((0.0, 0.0));
+        assert!(
+            after_page_down > start_y,
+            "PageDown should scroll focused release notes container (start={start_y}, after={after_page_down})"
+        );
+    }
+
+    #[test]
+    fn incremental_single_block_find_refresh_matches_full_refresh_for_rich_code_and_table() {
+        let md = concat!(
+            "# Alpha Heading\n\n",
+            "Intro paragraph with **alpha** and [alpha link][ref1].\n\n",
+            "```rust\nlet alpha = 1;\nlet beta = alpha + 2;\n```\n\n",
+            "| Col A | Col B |\n",
+            "| --- | --- |\n",
+            "| alpha cell | beta cell |\n",
+            "| gamma | alpha end |\n\n",
+            "Trailing paragraph without match.\n\n",
+            "[ref1]: https://example.com\n"
+        );
+        let mut doc = OpenDocument::new(md.to_owned(), DocumentOrigin::Untitled);
+        doc.switch_to_preview();
+        doc.find_replace.open = true;
+        doc.find_replace.query = rune::TextEdit::new("alpha");
+        doc.refresh_find_matches();
+
+        let rich_id = doc.blocks.id_at(1).unwrap();
+        let code_id = doc.blocks.id_at(2).unwrap();
+        let table_id = doc.blocks.id_at(3).unwrap();
+        let trailing_id = doc.blocks.id_at(4).unwrap();
+
+        // 1. Edit rich block: change match count and positions.
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(rich_id) {
+            edit.text = "Edited alpha one, alpha two, alpha three".to_owned();
+        }
+        doc.blocks.reset_searchable_block_visit_count();
+        doc.refresh_find_matches_for_block(rich_id);
+        assert_eq!(doc.blocks.searchable_block_visit_count(), 1);
+        let incremental_rich = doc.find_replace.matches.clone();
+        doc.refresh_find_matches();
+        assert_eq!(incremental_rich, doc.find_replace.matches);
+
+        // 2. Edit code block: remove all matches in code block.
+        if let Some(EditorBlock::Code { edit, .. }) = doc.blocks.materialize_by_id_mut(code_id) {
+            edit.text = "let x = 42;\n".to_owned();
+        }
+        doc.blocks.reset_searchable_block_visit_count();
+        doc.refresh_find_matches_for_block(code_id);
+        assert_eq!(doc.blocks.searchable_block_visit_count(), 1);
+        let incremental_code = doc.find_replace.matches.clone();
+        doc.refresh_find_matches();
+        assert_eq!(incremental_code, doc.find_replace.matches);
+
+        // 3. Edit table cell: add matches in a previously non-matching cell.
+        if let Some(EditorBlock::Table { table, .. }) = doc.blocks.materialize_by_id_mut(table_id)
+            && let Some(cell) = table.cell_mut(1, 1)
+        {
+            cell.text = "beta alpha alpha".to_owned();
+        }
+        doc.blocks.reset_searchable_block_visit_count();
+        doc.refresh_find_matches_for_block(table_id);
+        assert_eq!(doc.blocks.searchable_block_visit_count(), 1);
+        let incremental_table = doc.find_replace.matches.clone();
+        doc.refresh_find_matches();
+        assert_eq!(incremental_table, doc.find_replace.matches);
+
+        // 4. Add a match to a trailing block that previously had zero matches.
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(trailing_id)
+        {
+            edit.text = "Now trailing has alpha!".to_owned();
+        }
+        doc.blocks.reset_searchable_block_visit_count();
+        doc.refresh_find_matches_for_block(trailing_id);
+        assert_eq!(doc.blocks.searchable_block_visit_count(), 1);
+        let incremental_trailing = doc.find_replace.matches.clone();
+        doc.refresh_find_matches();
+        assert_eq!(incremental_trailing, doc.find_replace.matches);
+    }
+
+    #[test]
+    fn benchmark_find_and_single_block_edit_on_large_document() {
+        let mut md = String::with_capacity(200_000);
+        for i in 0..250 {
+            md.push_str(&format!(
+                "Paragraph {i} with **bold markdown** and [reference link][docs] plus 中文搜索文本。\n\n"
+            ));
+            md.push_str(&format!(
+                "```rust\nfn sample_{i}() {{ let s = \"markdown\"; println!(\"{{s}}\"); }}\n```\n\n"
+            ));
+            md.push_str(&format!(
+                "| Key {i} | Value |\n| --- | --- |\n| markdown item | 中文条目 {i} |\n\n"
+            ));
+            md.push_str(&format!(
+                "Plain paragraph {i} describing markdown rendering and incremental updates.\n\n"
+            ));
+        }
+        md.push_str("[docs]: https://example.com/markdown-docs\n");
+
+        let mut doc = OpenDocument::new(md, DocumentOrigin::Untitled);
+        doc.switch_to_preview();
+        assert_eq!(doc.blocks.len(), 1000);
+        doc.find_replace.open = true;
+
+        // Workload A: sequential Find bar typing "m".."markdown".
+        let queries = [
+            "m", "ma", "mar", "mark", "markd", "markdo", "markdow", "markdown",
+        ];
+        doc.blocks.reset_raw_materialization_count();
+        let t_a = std::time::Instant::now();
+        let mut keystroke_1_mats = 0usize;
+        let mut keystrokes_2_to_8_mats = 0usize;
+        for (step, q) in queries.iter().enumerate() {
+            doc.blocks.reset_raw_materialization_count();
+            doc.find_replace.query = rune::TextEdit::new(*q);
+            doc.refresh_find_matches();
+            let mats = doc.blocks.raw_materialization_count();
+            if step == 0 {
+                keystroke_1_mats = mats;
+            } else {
+                keystrokes_2_to_8_mats += mats;
+            }
+        }
+        let elapsed_a = t_a.elapsed();
+        assert!(keystroke_1_mats > 0);
+        assert_eq!(
+            keystrokes_2_to_8_mats, 0,
+            "keystrokes 2..8 should trigger zero raw block materializations"
+        );
+        assert_eq!(doc.find_replace.matches.len(), 1000);
+
+        // Workload B: 20 single-block Preview edits with Find open on "markdown".
+        let target_id = doc.blocks.id_at(500).unwrap();
+        let t_b = std::time::Instant::now();
+        let mut total_visits = 0usize;
+        for edit_idx in 0..20 {
+            if let Some(EditorBlock::Rich { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(target_id)
+            {
+                edit.text =
+                    format!("Edited paragraph {edit_idx} with markdown and another markdown match");
+            }
+            doc.blocks.reset_searchable_block_visit_count();
+            doc.mark_block_modified(target_id);
+            let visits = doc.blocks.searchable_block_visit_count();
+            assert_eq!(visits, 1, "each single-block edit should scan only 1 block");
+            total_visits += visits;
+        }
+        let elapsed_b = t_b.elapsed();
+        let after_incremental = doc.find_replace.matches.clone();
+        doc.refresh_find_matches();
+        assert_eq!(after_incremental, doc.find_replace.matches);
+        assert_eq!(total_visits, 20);
+
+        eprintln!(
+            "[bench] Workload A (8 keystrokes, 1000 blocks): {:.2} ms (keystroke1_mats={}, keystrokes2..8_mats={})",
+            elapsed_a.as_secs_f64() * 1000.0,
+            keystroke_1_mats,
+            keystrokes_2_to_8_mats,
+        );
+        eprintln!(
+            "[bench] Workload B (20 single-block edits, 1000 blocks): {:.2} ms (blocks_scanned_per_edit={})",
+            elapsed_b.as_secs_f64() * 1000.0,
+            total_visits / 20,
+        );
+    }
+
+    #[test]
+    fn numbered_list_typing_coalesces_undo_and_skips_full_metadata_refresh() {
+        let initial = "1. First item\n2. Second item\n3. Third item\n";
+        let path = temp_markdown("numbered-coalesce", initial);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        rt.frame(0.0);
+
+        let send_undo = |rt: &mut Runtime<State>| {
+            dispatch_key(
+                rt,
+                KeyEvent {
+                    key: Key::Text("z".into()),
+                    mods: Mods {
+                        cmd: true,
+                        ..Mods::default()
+                    },
+                },
+            );
+        };
+
+        let first_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        let initial_nums = open_document(&rt.state).cached_ordered_nums.clone();
+        assert_eq!(initial_nums, vec![Some(1), Some(2), Some(3)]);
+
+        click(&mut rt, &format!("rich-block-{first_id}"));
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+
+        let nums_ptr_before = open_document(&rt.state).cached_ordered_nums.as_ptr();
+        let keys_ptr_before = open_document(&rt.state).cached_row_keys.as_ptr();
+
+        for ch in [" ", "a", "b", "c"] {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+        }
+
+        let doc = open_document(&rt.state);
+        assert_eq!(doc.history.undo_len(), 1);
+        assert_eq!(doc.cached_ordered_nums, initial_nums);
+        assert_eq!(doc.cached_ordered_nums.as_ptr(), nums_ptr_before);
+        assert_eq!(doc.cached_row_keys.as_ptr(), keys_ptr_before);
+        assert_eq!(
+            doc.markdown_text(),
+            "1. First item abc\n2. Second item\n3. Third item\n"
+        );
+
+        send_undo(&mut rt);
+        let doc = open_document(&rt.state);
+        assert_eq!(doc.markdown_text(), initial);
+        assert_eq!(doc.cached_ordered_nums, initial_nums);
+        assert!(!doc.is_dirty());
+    }
+
+    #[test]
+    fn converting_paragraph_to_numbered_list_refreshes_ordered_numbers() {
+        let initial = "Intro\n\n1. Next item\n2. Last item\n";
+        let path = temp_markdown("numbered-convert", initial);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        rt.frame(0.0);
+
+        assert_eq!(
+            open_document(&rt.state).cached_ordered_nums,
+            vec![None, Some(1), Some(2)]
+        );
+
+        let intro_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        click(&mut rt, &format!("rich-block-{intro_id}"));
+        rt.key(KeyEvent {
+            key: Key::Home,
+            mods: Mods::default(),
+        });
+
+        for ch in ["1", ".", " "] {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+        }
+
+        let doc = open_document(&rt.state);
+        assert_eq!(doc.cached_ordered_nums, vec![Some(1), Some(2), Some(3)]);
+        assert_eq!(
+            doc.markdown_text(),
+            "1. Intro\n2. Next item\n3. Last item\n"
+        );
+    }
+
+    #[test]
+    fn editing_numbered_heading_updates_headings_and_row_keys_without_full_refresh() {
+        let initial = "1. ## Alpha\n2. Beta\n";
+        let path = temp_markdown("numbered-heading", initial);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        rt.frame(0.0);
+
+        let first_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        assert_eq!(
+            open_document(&rt.state).blocks.with_block(0, None, |b| {
+                match b {
+                    EditorBlock::Rich { kind, .. } => Some(*kind),
+                    _ => None,
+                }
+            }),
+            Some(Some(RichBlockKind::Numbered {
+                level: 0,
+                heading: Some(2),
+            }))
+        );
+        let initial_nums = open_document(&rt.state).cached_ordered_nums.clone();
+        assert_eq!(initial_nums, vec![Some(1), Some(2)]);
+        let initial_key = open_document(&rt.state).cached_row_keys[0].clone();
+
+        click(&mut rt, &format!("rich-block-{first_id}"));
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        let nums_ptr_before = open_document(&rt.state).cached_ordered_nums.as_ptr();
+
+        for ch in ["!", "?"] {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+        }
+
+        let doc = open_document(&rt.state);
+        assert_eq!(doc.history.undo_len(), 1);
+        assert_eq!(doc.cached_ordered_nums, initial_nums);
+        assert_eq!(doc.cached_ordered_nums.as_ptr(), nums_ptr_before);
+        assert_eq!(doc.cached_headings.len(), 1);
+        assert_eq!(doc.cached_headings[0].level, 2);
+        assert_eq!(doc.cached_headings[0].text, "Alpha!?");
+        assert_eq!(doc.cached_row_keys[0], doc.cached_headings[0].key);
+        assert_ne!(doc.cached_row_keys[0], initial_key);
+    }
+
+    #[test]
+    fn pasting_into_numbered_list_skips_full_refresh_and_undoes_as_single_step() {
+        let initial = "1. First\n2. Second\n";
+        let path = temp_markdown("numbered-paste", initial);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        rt.frame(0.0);
+
+        let send_undo = |rt: &mut Runtime<State>| {
+            dispatch_key(
+                rt,
+                KeyEvent {
+                    key: Key::Text("z".into()),
+                    mods: Mods {
+                        cmd: true,
+                        ..Mods::default()
+                    },
+                },
+            );
+        };
+
+        let first_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        let initial_nums = open_document(&rt.state).cached_ordered_nums.clone();
+        assert_eq!(initial_nums, vec![Some(1), Some(2)]);
+
+        click(&mut rt, &format!("rich-block-{first_id}"));
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+
+        // Plain-text paste into an existing numbered list item.
+        let nums_ptr_before = open_document(&rt.state).cached_ordered_nums.as_ptr();
+        rt.paste(" pasted");
+        rt.frame(1.0 / 60.0);
+
+        let doc = open_document(&rt.state);
+        assert_eq!(doc.cached_ordered_nums, initial_nums);
+        assert_eq!(doc.cached_ordered_nums.as_ptr(), nums_ptr_before);
+        assert_eq!(doc.markdown_text(), "1. First pasted\n2. Second\n");
+        assert_eq!(doc.history.undo_len(), 1);
+
+        send_undo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), initial);
+        assert_eq!(open_document(&rt.state).cached_ordered_nums, initial_nums);
+
+        // Smart paste (HTML) exercises the SmartPasteOutcome::Applied branch in on_input_paste
+        // and must not trigger a full metadata refresh or coalesce with prior typing.
+        rt.key(KeyEvent {
+            key: Key::Text(" ".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).history.undo_len(), 1);
+
+        let nums_ptr_before_smart = open_document(&rt.state).cached_ordered_nums.as_ptr();
+        rt.paste_content(rune::ClipboardContent::new("bold").with_html("<strong>bold</strong>"));
+        rt.frame(1.0 / 60.0);
+
+        let doc = open_document(&rt.state);
+        assert_eq!(doc.cached_ordered_nums, initial_nums);
+        assert_eq!(doc.cached_ordered_nums.as_ptr(), nums_ptr_before_smart);
+        assert_eq!(doc.markdown_text(), "1. First **bold**\n2. Second\n");
+        assert!(doc.history.undo_len() >= 2);
+    }
+
+    #[test]
+    fn numbered_list_single_block_metadata_refresh_outperforms_full_refresh_on_large_doc() {
+        let mut md = String::new();
+        for i in 0..1000 {
+            md.push_str(&format!("# Heading {i}\n\n1. Numbered item {i} body.\n\n"));
+        }
+
+        let measure = |use_full_refresh: bool| -> (std::time::Duration, std::time::Duration) {
+            let mut doc = OpenDocument::file(md.clone(), PathBuf::from("large_numbered.md"));
+            assert_eq!(doc.blocks.len(), 2000);
+            let target_id = doc.blocks.id_at(1001).unwrap();
+            let mut samples = Vec::with_capacity(200);
+            for i in 0..200 {
+                if let Some(EditorBlock::Rich { edit, .. }) =
+                    doc.blocks.materialize_by_id_mut(target_id)
+                {
+                    // Keep line count stable by alternating a single character edit.
+                    if i % 2 == 0 {
+                        edit.text.push('x');
+                    } else {
+                        edit.text.pop();
+                    }
+                }
+                doc.bump_block_rev(target_id);
+                let start = std::time::Instant::now();
+                if use_full_refresh {
+                    doc.refresh_block_metadata();
+                } else {
+                    doc.refresh_single_block_metadata(target_id);
+                }
+                samples.push(start.elapsed());
+                doc.mark_blocks_modified();
+            }
+            samples.sort_unstable();
+            let median = samples[samples.len() / 2];
+            let p95 = samples[(samples.len() * 95) / 100];
+            (median, p95)
+        };
+
+        let (full_median, full_p95) = measure(true);
+        let (single_median, single_p95) = measure(false);
+        eprintln!(
+            "2000-block numbered-list metadata refresh (200 edits): \
+             full median={full_median:?} p95={full_p95:?} | \
+             single median={single_median:?} p95={single_p95:?}"
+        );
+        assert!(
+            single_median < full_median,
+            "expected single-block refresh ({single_median:?}) to be faster than full refresh ({full_median:?})"
+        );
+    }
+
+    #[test]
+    fn benchmark_source_mode_large_document_history() {
+        let line = "# Section Heading\n\nLorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor.\n\n";
+        let mut fixture = String::with_capacity(2 * 1024 * 1024 + 1024);
+        while fixture.len() < 2 * 1024 * 1024 {
+            fixture.push_str(line);
+        }
+
+        // 1. 500 sequential keystroke cycles (ensure_source_snapshot, 1-byte insert, commit_source_snapshot).
+        let mut doc = OpenDocument::new(fixture.clone(), DocumentOrigin::Untitled);
+        let end_pos = doc.edit.text.len();
+        doc.edit.set_caret(end_pos);
+        doc.ensure_source_snapshot();
+        let t0 = std::time::Instant::now();
+        for _ in 0..500 {
+            doc.ensure_source_snapshot();
+            doc.edit.insert("a");
+            doc.commit_source_snapshot();
+        }
+        let keystroke_elapsed = t0.elapsed();
+
+        // 2. 50 undo/redo cycles on 50 non-coalesced edits.
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let mut d = OpenDocument::new(fixture.clone(), DocumentOrigin::Untitled);
+            let pos = d.edit.text.len();
+            d.edit.set_caret(pos);
+            for i in 0..50 {
+                d.ensure_source_snapshot();
+                d.edit.insert(if i % 2 == 0 { "x" } else { "y" });
+                d.commit_source_snapshot_with_coalesce(false);
+            }
+            *open_document_mut(s) = d;
+        });
+        let t1 = std::time::Instant::now();
+        rt.update(|s, tx| {
+            let d = open_document_mut(s);
+            for _ in 0..50 {
+                assert!(d.apply_undo(tx));
+            }
+            for _ in 0..50 {
+                assert!(d.apply_redo(tx));
+            }
+        });
+        let undo_redo_elapsed = t1.elapsed();
+
+        // 3. Retained bytes across 200 non-coalesced SourceText entries.
+        let mut mem_doc = OpenDocument::new(fixture, DocumentOrigin::Untitled);
+        let pos = mem_doc.edit.text.len();
+        mem_doc.edit.set_caret(pos);
+        for _ in 0..crate::history::MAX_HISTORY_ENTRIES {
+            mem_doc.ensure_source_snapshot();
+            mem_doc.edit.insert("z");
+            mem_doc.commit_source_snapshot_with_coalesce(false);
+        }
+        let retained_bytes = mem_doc.history.source_text_heap_bytes();
+        eprintln!(
+            "BENCHMARK 2MB: 500_keystrokes={:?}, 50_undo_redo={:?}, 200_entries_bytes={}",
+            keystroke_elapsed, undo_redo_elapsed, retained_bytes
+        );
+        assert!(
+            retained_bytes < 1024 * 1024,
+            "expected < 1 MB retained across 200 edits on 2 MB doc, got {retained_bytes} bytes"
+        );
+    }
+
+    #[test]
+    fn source_mode_delta_history_preserves_text_caret_and_dirty_across_all_edit_paths() {
+        let initial = "# Café 🌍\r\n\r\nfoo bar foo\r\n";
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let doc = OpenDocument::new(initial.to_owned(), DocumentOrigin::Untitled);
+            *open_document_mut(s) = doc;
+        });
+
+        // 1. Coalesced typing burst + UTF-8 + backspace, with caret tracking.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            let pos = doc.edit.text.find("bar").unwrap();
+            doc.edit.set_caret(pos);
+            doc.ensure_source_snapshot();
+            // Redundant ensure_source_snapshot at same rev updates caret without clobbering snapshot.
+            doc.ensure_source_snapshot();
+            doc.edit.insert("你");
+            doc.commit_source_snapshot();
+            doc.ensure_source_snapshot();
+            doc.edit.insert("好");
+            doc.commit_source_snapshot();
+            doc.ensure_source_snapshot();
+            let focus = doc.edit.focus;
+            let prev = doc.edit.text.floor_char_boundary(focus - 1);
+            doc.edit.set_selection(prev, focus);
+            doc.edit.insert("");
+            doc.commit_source_snapshot();
+        });
+        let after_typing = open_document(&rt.state).markdown_text();
+        assert_eq!(after_typing, "# Café 🌍\r\n\r\nfoo 你bar foo\r\n");
+        assert!(open_document(&rt.state).is_dirty());
+        assert_eq!(open_document(&rt.state).history.undo_len(), 1);
+
+        // 2. Source-mode replace_current_match.
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.open_find_replace(true, tx);
+            doc.find_replace.query = rune::TextEdit::new("foo");
+            doc.find_replace.replacement = rune::TextEdit::new("baz");
+            doc.sync_find_matches();
+            assert!(doc.replace_current_match(tx));
+        });
+        let after_replace_one = open_document(&rt.state).markdown_text();
+        assert_eq!(after_replace_one, "# Café 🌍\r\n\r\nbaz 你bar foo\r\n");
+        assert_eq!(open_document(&rt.state).history.undo_len(), 2);
+
+        // 3. Source-mode replace_all_matches.
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.find_replace.query = rune::TextEdit::new("o");
+            doc.find_replace.replacement = rune::TextEdit::new("0");
+            doc.sync_find_matches();
+            let replaced = doc.replace_all_matches(tx);
+            assert_eq!(replaced, 2);
+        });
+        let after_replace_all = open_document(&rt.state).markdown_text();
+        assert_eq!(after_replace_all, "# Café 🌍\r\n\r\nbaz 你bar f00\r\n");
+        assert_eq!(open_document(&rt.state).history.undo_len(), 3);
+
+        // 4. Source-mode image drop path (ensure_source_snapshot + insert + commit_source_snapshot).
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            let end = doc.edit.text.len();
+            doc.edit.set_caret(end);
+            doc.ensure_source_snapshot();
+            doc.edit.insert("![img](pic.png)");
+            doc.commit_source_snapshot();
+        });
+        let after_drop = open_document(&rt.state).markdown_text();
+        assert_eq!(
+            after_drop,
+            "# Café 🌍\r\n\r\nbaz 你bar f00\r\n![img](pic.png)"
+        );
+        assert_eq!(open_document(&rt.state).history.undo_len(), 4);
+
+        let undo = |rt: &mut Runtime<State>| {
+            rt.update(|s, tx| assert!(open_document_mut(s).apply_undo(tx)));
+        };
+        let redo = |rt: &mut Runtime<State>| {
+            rt.update(|s, tx| assert!(open_document_mut(s).apply_redo(tx)));
+        };
+
+        // Undo all 4 steps and verify exact text, caret, and dirty state.
+        undo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), after_replace_all);
+        assert_eq!(open_document(&rt.state).edit.focus, after_replace_all.len());
+
+        undo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), after_replace_one);
+
+        undo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), after_typing);
+
+        undo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), initial);
+        assert_eq!(
+            open_document(&rt.state).edit.focus,
+            initial.find("bar").unwrap()
+        );
+        assert!(!open_document(&rt.state).is_dirty());
+
+        // Redo all 4 steps and verify byte-identical restoration.
+        redo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), after_typing);
+        assert!(open_document(&rt.state).is_dirty());
+
+        redo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), after_replace_one);
+
+        redo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), after_replace_all);
+
+        redo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), after_drop);
+        assert_eq!(open_document(&rt.state).edit.focus, after_drop.len());
+    }
+
+    #[test]
+    fn config_writer_coalesces_rapid_burst_and_persists_final_snapshot() {
+        let dir = std::env::temp_dir().join(format!("mdx-cfg-coalesce-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+
+        let mut state = State::default();
+        state.load_config(cfg_path.clone(), None);
+        assert!(!state.config_writer.has_worker());
+
+        for i in 0..20 {
+            state.outline_width = 200.0 + i as f32;
+            state.persist_config();
+        }
+        state.flush_config_sync();
+
+        let loaded = settings::load_config_from(&cfg_path).expect("final snapshot persisted");
+        assert_eq!(loaded.outline_width, 219.0);
+        assert!(
+            state.config_write_count() >= 1 && state.config_write_count() < 20,
+            "expected coalescing (<20 writes), got {}",
+            state.config_write_count()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_config_deduplicates_unchanged_snapshots_and_shutdown_sequence() {
+        let dir = std::env::temp_dir().join(format!("mdx-cfg-dedup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+
+        // Calling persist_config twice with identical state writes to disk only once.
+        let mut state = State::default();
+        state.load_config(cfg_path.clone(), None);
+        state.appearance.theme = Theme::Dark;
+        state.persist_config();
+        state.persist_config();
+        state.flush_config_sync();
+        assert_eq!(state.config_write_count(), 1);
+        let saved = settings::load_config_from(&cfg_path).expect("saved dark theme");
+        assert_eq!(saved.theme, Theme::Dark);
+
+        // Loading an unchanged config and running close/quit handlers performs 0 disk writes.
+        let mut loaded_state = State::default();
+        loaded_state.load_config(cfg_path.clone(), None);
+        let mut rt = Runtime::new(
+            loaded_state,
+            view,
+            DEFAULT_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            assert_eq!(handle_close_request(s, tx), rune::CloseResponse::Close);
+            assert_eq!(handle_quit_request(s, tx), rune::QuitResponse::Quit);
+            execute_close_action_force(s, UnsavedConfirmAction::CloseWindow, tx);
+            execute_close_action_force(s, UnsavedConfirmAction::QuitApp, tx);
+            windows::handle_window_close(s, tx);
+            s.flush_config_sync();
+        });
+        assert_eq!(rt.state.config_write_count(), 0);
+        assert!(!rt.state.config_writer.has_worker());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_initial_paths_batches_multi_file_config_write() {
+        let dir = std::env::temp_dir().join(format!("mdx-cfg-batch-init-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let cfg_path = dir.join("config.json");
+
+        let mut files = Vec::new();
+        for i in 0..10 {
+            let p = dir.join(format!("doc-{i}.md"));
+            std::fs::write(&p, format!("# Doc {i}\n")).expect("write temp doc");
+            files.push(p);
+        }
+
+        let mut state = State::default();
+        state.load_config(cfg_path.clone(), None);
+        open_initial_paths(&mut state, &files);
+        state.flush_config_sync();
+
+        assert_eq!(state.config_write_count(), 1);
+        let expected_recent: Vec<PathBuf> = files.iter().rev().take(5).cloned().collect();
+        assert_eq!(state.recent, expected_recent);
+        let loaded = settings::load_config_from(&cfg_path).expect("batched config saved");
+        assert_eq!(loaded.recent, expected_recent);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_external_paths_batches_multi_file_config_write() {
+        let dir = std::env::temp_dir().join(format!("mdx-cfg-batch-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let cfg_path = dir.join("config.json");
+
+        let mut files = Vec::new();
+        for i in 0..6 {
+            let p = dir.join(format!("ext-{i}.md"));
+            std::fs::write(&p, format!("# Ext {i}\n")).expect("write temp doc");
+            files.push(p);
+        }
+
+        let mut state = State::default();
+        state.load_config(cfg_path.clone(), None);
+        let mut rt = Runtime::new(
+            state,
+            view,
+            DEFAULT_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            windows::open_external_paths(s, &files, tx);
+            s.flush_config_sync();
+        });
+
+        assert_eq!(rt.state.config_write_count(), 1);
+        let expected_recent: Vec<PathBuf> = files.iter().rev().take(5).cloned().collect();
+        let loaded = settings::load_config_from(&cfg_path).expect("batched external config saved");
+        assert_eq!(loaded.recent, expected_recent);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_config_sync_persists_pending_changelog_for_relaunch() {
+        let dir = std::env::temp_dir().join(format!("mdx-cfg-relaunch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+
+        let mut state = State::default();
+        state.load_config(cfg_path.clone(), None);
+        let pending = updater::PendingChangelog {
+            from_version: Some("0.1.8".to_owned()),
+            version: "0.1.9".to_owned(),
+            tag: "v0.1.9".to_owned(),
+            notes: "Release notes".to_owned(),
+            html_url: "https://github.com/kurerere/mdx/releases/tag/v0.1.9".to_owned(),
+        };
+        state.pending_changelog = Some(pending.clone());
+        state.flush_config_sync();
+
+        assert_eq!(state.config_write_count(), 1);
+        let loaded = settings::load_config_from(&cfg_path).expect("relaunch config flushed");
+        assert_eq!(loaded.pending_changelog, Some(pending));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

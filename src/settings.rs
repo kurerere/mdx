@@ -1,7 +1,6 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Once, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -196,7 +195,6 @@ pub fn load_config_from(path: &Path) -> Option<PersistedConfig> {
 }
 
 pub fn save_config_to(path: &Path, cfg: &PersistedConfig) -> std::io::Result<()> {
-    static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -206,26 +204,158 @@ pub fn save_config_to(path: &Path, cfg: &PersistedConfig) -> std::io::Result<()>
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".mdx-cfg-{}-{seq}.tmp", std::process::id()));
     let bytes = serde_json::to_vec_pretty(cfg)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp_path)?;
-        file.write_all(&bytes)?;
-        file.flush()?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".mdx-cfg-")
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+    tmp.as_file_mut().write_all(&bytes)?;
+    tmp.as_file_mut().flush()?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
     Ok(())
+}
+
+struct ConfigWriterInner {
+    pending: Option<(PathBuf, PersistedConfig)>,
+    in_flight: bool,
+    shutdown: bool,
+    #[cfg(test)]
+    writes_completed: usize,
+}
+
+pub(crate) struct ConfigWriter {
+    shared: Arc<(Mutex<ConfigWriterInner>, Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Default for ConfigWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ConfigWriter {
+    pub(crate) fn new() -> Self {
+        Self {
+            shared: Arc::new((
+                Mutex::new(ConfigWriterInner {
+                    pending: None,
+                    in_flight: false,
+                    shutdown: false,
+                    #[cfg(test)]
+                    writes_completed: 0,
+                }),
+                Condvar::new(),
+            )),
+            worker: None,
+        }
+    }
+
+    pub(crate) fn enqueue(&mut self, path: PathBuf, cfg: PersistedConfig) {
+        let mut fallback = None;
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            inner.pending = Some((path, cfg));
+            if self.worker.is_none() {
+                let shared = Arc::clone(&self.shared);
+                match std::thread::Builder::new()
+                    .name("mdx-config-writer".to_owned())
+                    .spawn(move || config_writer_loop(shared))
+                {
+                    Ok(handle) => {
+                        self.worker = Some(handle);
+                    }
+                    Err(_) => {
+                        fallback = inner.pending.take();
+                    }
+                }
+            }
+            cvar.notify_all();
+        }
+        if let Some((path, cfg)) = fallback {
+            let _ = save_config_to(&path, &cfg);
+            #[cfg(test)]
+            {
+                let (lock, _) = &*self.shared;
+                let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+                inner.writes_completed += 1;
+            }
+        }
+    }
+
+    pub(crate) fn flush(&self) {
+        if self.worker.is_none() {
+            return;
+        }
+        let (lock, cvar) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while inner.pending.is_some() || inner.in_flight {
+            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn writes_completed(&self) -> usize {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .writes_completed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_worker(&self) -> bool {
+        self.worker.is_some()
+    }
+}
+
+fn config_writer_loop(shared: Arc<(Mutex<ConfigWriterInner>, Condvar)>) {
+    let (lock, cvar) = &*shared;
+    loop {
+        let job = {
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(job) = inner.pending.take() {
+                    inner.in_flight = true;
+                    break Some(job);
+                }
+                if inner.shutdown {
+                    break None;
+                }
+                inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let Some((path, cfg)) = job else {
+            break;
+        };
+        let _ = save_config_to(&path, &cfg);
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        inner.in_flight = false;
+        #[cfg(test)]
+        {
+            inner.writes_completed += 1;
+        }
+        if inner.pending.is_none() {
+            cvar.notify_all();
+        }
+    }
+}
+
+impl Drop for ConfigWriter {
+    fn drop(&mut self) {
+        let Some(handle) = self.worker.take() else {
+            return;
+        };
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            inner.shutdown = true;
+            cvar.notify_all();
+        }
+        let _ = handle.join();
+    }
 }
 
 impl AppearanceSettings {
@@ -1255,5 +1385,58 @@ mod tests {
         assert!(!parsed.window_maximized);
         assert_eq!(parsed.last_seen_version, None);
         assert_eq!(parsed.pending_changelog, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_config_to_ignores_preplanted_temp_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let canary = dir.path().join("canary.txt");
+        let pid = std::process::id();
+        for seq in 1..=4 {
+            let decoy = dir.path().join(format!(".mdx-cfg-{pid}-{seq}.tmp"));
+            symlink(&canary, &decoy).expect("plant dangling symlink");
+        }
+
+        let cfg_path = dir.path().join("config.json");
+        let cfg = PersistedConfig {
+            theme: Theme::Dark,
+            language: Language::En,
+            ..PersistedConfig::default()
+        };
+        save_config_to(&cfg_path, &cfg).expect("save config");
+        assert!(
+            !canary.exists(),
+            "dangling temp symlink must not be followed"
+        );
+        assert_eq!(load_config_from(&cfg_path), Some(cfg));
+    }
+
+    #[test]
+    fn config_writer_spawns_lazily_and_drains_on_drop() {
+        let dir = std::env::temp_dir().join(format!("mdx-cfg-writer-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("config.json");
+
+        let mut writer = ConfigWriter::new();
+        assert!(!writer.has_worker());
+        writer.flush();
+        assert!(!writer.has_worker());
+        assert_eq!(writer.writes_completed(), 0);
+
+        let cfg = PersistedConfig {
+            theme: Theme::Dark,
+            outline_width: 288.0,
+            ..PersistedConfig::default()
+        };
+        writer.enqueue(path.clone(), cfg.clone());
+        assert!(writer.has_worker());
+        drop(writer);
+
+        let loaded = load_config_from(&path).expect("config drained on drop");
+        assert_eq!(loaded, cfg);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,8 +1,8 @@
+use std::collections::HashMap;
 use std::ops::Range;
 
 use rune::{
-    Cursor, El, Icon, Key, TextEdit, TextHighlight, TextStyle, Tx, col, el, icon, row, text,
-    text_input,
+    El, Icon, Key, TextEdit, TextHighlight, TextStyle, Tx, col, el, icon, row, text, text_input,
 };
 use rune_kit::{Kit, glyphs};
 
@@ -83,6 +83,43 @@ impl MatchLocation {
     }
 }
 
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+#[inline]
+fn fnv1a_mix(h: u64, val: u64) -> u64 {
+    (h ^ val).wrapping_mul(FNV_PRIME)
+}
+
+#[inline]
+fn match_sig_step(mut h: u64, loc: &MatchLocation) -> u64 {
+    let (tag, r, c, range) = match loc {
+        MatchLocation::Rich { range, .. } => (1u64, 0usize, 0usize, range),
+        MatchLocation::Code { range, .. } => (2u64, 0usize, 0usize, range),
+        MatchLocation::TableCell {
+            row, col, range, ..
+        } => (3u64, *row, *col, range),
+        MatchLocation::Html { range, .. } => (4u64, 0usize, 0usize, range),
+        MatchLocation::Source { .. } => unreachable!(),
+    };
+    for val in [
+        tag,
+        r as u64,
+        c as u64,
+        range.start as u64,
+        range.end as u64,
+    ] {
+        h = fnv1a_mix(h, val);
+    }
+    h
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BlockMatchIndex {
+    range: Range<usize>,
+    base_sig: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FindReplaceState {
     pub(crate) open: bool,
@@ -92,6 +129,7 @@ pub(crate) struct FindReplaceState {
     pub(crate) case_sensitive: bool,
     pub(crate) whole_word: bool,
     pub(crate) matches: Vec<MatchLocation>,
+    block_index: HashMap<u64, BlockMatchIndex>,
     pub(crate) current: usize,
     pub(crate) search_rev: u64,
 }
@@ -113,60 +151,172 @@ impl FindReplaceState {
         self.search_rev = self.search_rev.wrapping_add(1);
     }
 
+    pub(crate) fn set_matches(&mut self, matches: Vec<MatchLocation>) {
+        self.current = if matches.is_empty() {
+            0
+        } else {
+            self.current.min(matches.len() - 1)
+        };
+        self.block_index.clear();
+
+        let mut active_run: Option<(u64, usize, u64)> = None;
+        for (idx, loc) in matches.iter().enumerate() {
+            let Some(block_id) = loc.block_id() else {
+                if let Some((run_block_id, run_start, run_sig)) = active_run.take() {
+                    let prev = self.block_index.insert(
+                        run_block_id,
+                        BlockMatchIndex {
+                            range: run_start..idx,
+                            base_sig: run_sig,
+                        },
+                    );
+                    debug_assert!(
+                        prev.is_none(),
+                        "non-contiguous block_id {run_block_id} in FindReplaceState::set_matches"
+                    );
+                }
+                continue;
+            };
+
+            let run = match active_run {
+                Some((run_block_id, run_start, run_sig)) if run_block_id == block_id => {
+                    (run_block_id, run_start, run_sig)
+                }
+                Some((run_block_id, run_start, run_sig)) => {
+                    let prev = self.block_index.insert(
+                        run_block_id,
+                        BlockMatchIndex {
+                            range: run_start..idx,
+                            base_sig: run_sig,
+                        },
+                    );
+                    debug_assert!(
+                        prev.is_none(),
+                        "non-contiguous block_id {run_block_id} in FindReplaceState::set_matches"
+                    );
+                    (block_id, idx, FNV_OFFSET_BASIS)
+                }
+                None => (block_id, idx, FNV_OFFSET_BASIS),
+            };
+
+            let h = match_sig_step(run.2, loc);
+            active_run = Some((run.0, run.1, h));
+        }
+
+        if let Some((run_block_id, run_start, run_sig)) = active_run {
+            let prev = self.block_index.insert(
+                run_block_id,
+                BlockMatchIndex {
+                    range: run_start..matches.len(),
+                    base_sig: run_sig,
+                },
+            );
+            debug_assert!(
+                prev.is_none(),
+                "non-contiguous block_id {run_block_id} in FindReplaceState::set_matches"
+            );
+        }
+
+        self.matches = matches;
+    }
+
+    pub(crate) fn splice_block_matches(
+        &mut self,
+        block_id: u64,
+        block_index: usize,
+        block_matches: Vec<MatchLocation>,
+    ) {
+        let start = self
+            .matches
+            .partition_point(|m| m.block_index().is_some_and(|bi| bi < block_index));
+        let end = self
+            .matches
+            .partition_point(|m| m.block_index().is_some_and(|bi| bi <= block_index));
+        let old_len = end - start;
+        let new_len = block_matches.len();
+
+        let base_sig = if new_len > 0 {
+            let mut h = FNV_OFFSET_BASIS;
+            for loc in &block_matches {
+                debug_assert_eq!(loc.block_id(), Some(block_id));
+                debug_assert_eq!(loc.block_index(), Some(block_index));
+                h = match_sig_step(h, loc);
+            }
+            Some(h)
+        } else {
+            None
+        };
+
+        self.matches.splice(start..end, block_matches);
+
+        if new_len != old_len {
+            let delta = new_len as isize - old_len as isize;
+            for entry in self.block_index.values_mut() {
+                if entry.range.start >= end {
+                    entry.range.start = (entry.range.start as isize + delta) as usize;
+                    entry.range.end = (entry.range.end as isize + delta) as usize;
+                }
+            }
+        }
+
+        if let Some(base_sig) = base_sig {
+            self.block_index.insert(
+                block_id,
+                BlockMatchIndex {
+                    range: start..start + new_len,
+                    base_sig,
+                },
+            );
+        } else {
+            self.block_index.remove(&block_id);
+        }
+
+        self.current = if self.matches.is_empty() {
+            0
+        } else {
+            self.current.min(self.matches.len() - 1)
+        };
+    }
+
+    pub(crate) fn clear_matches(&mut self) {
+        self.matches.clear();
+        self.block_index.clear();
+        self.current = 0;
+    }
+
     pub(crate) fn block_find_sig(&self, block_id: u64) -> u64 {
         if !self.open || self.matches.is_empty() {
             return 0;
         }
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        let mut any = false;
-        for (idx, loc) in self.matches.iter().enumerate() {
-            if loc.block_id() != Some(block_id) {
-                continue;
-            }
-            any = true;
-            let active = idx == self.current;
-            let (tag, r, c, range) = match loc {
-                MatchLocation::Rich { range, .. } => (1u64, 0usize, 0usize, range),
-                MatchLocation::Code { range, .. } => (2u64, 0usize, 0usize, range),
-                MatchLocation::TableCell {
-                    row, col, range, ..
-                } => (3u64, *row, *col, range),
-                MatchLocation::Html { range, .. } => (4u64, 0usize, 0usize, range),
-                MatchLocation::Source { .. } => unreachable!(),
-            };
-            for val in [
-                tag,
-                r as u64,
-                c as u64,
-                range.start as u64,
-                range.end as u64,
-                u64::from(active),
-            ] {
-                h ^= val;
-                h = h.wrapping_mul(0x0000_0100_0000_01b3);
-            }
+        let Some(entry) = self.block_index.get(&block_id) else {
+            return 0;
+        };
+        let mut h = entry.base_sig;
+        if entry.range.contains(&self.current) {
+            let rel = (self.current - entry.range.start) as u64;
+            h = fnv1a_mix(h, 1);
+            h = fnv1a_mix(h, rel);
+        } else {
+            h = fnv1a_mix(h, 0);
         }
-        if any { h } else { 0 }
+        if h == 0 { 1 } else { h }
     }
 
     pub(crate) fn rich_or_code_ranges_for(&self, block_id: u64) -> Vec<(usize, usize, bool)> {
         if !self.open || self.matches.is_empty() {
             return Vec::new();
         }
-        self.matches
+        let Some(entry) = self.block_index.get(&block_id) else {
+            return Vec::new();
+        };
+        let base = entry.range.start;
+        self.matches[entry.range.clone()]
             .iter()
             .enumerate()
-            .filter_map(|(idx, loc)| match loc {
-                MatchLocation::Rich {
-                    block_id: bid,
-                    range,
-                    ..
+            .filter_map(|(offset, loc)| match loc {
+                MatchLocation::Rich { range, .. } | MatchLocation::Code { range, .. } => {
+                    Some((range.start, range.end, base + offset == self.current))
                 }
-                | MatchLocation::Code {
-                    block_id: bid,
-                    range,
-                    ..
-                } if *bid == block_id => Some((range.start, range.end, idx == self.current)),
                 _ => None,
             })
             .collect()
@@ -179,19 +329,23 @@ impl FindReplaceState {
         if !self.open || self.matches.is_empty() {
             return Vec::new();
         }
-        self.matches
+        let Some(entry) = self.block_index.get(&block_id) else {
+            return Vec::new();
+        };
+        let base = entry.range.start;
+        self.matches[entry.range.clone()]
             .iter()
             .enumerate()
-            .filter_map(|(idx, loc)| match loc {
+            .filter_map(|(offset, loc)| match loc {
                 MatchLocation::TableCell {
-                    block_id: bid,
-                    row,
-                    col,
-                    range,
-                    ..
-                } if *bid == block_id => {
-                    Some((*row, *col, range.start, range.end, idx == self.current))
-                }
+                    row, col, range, ..
+                } => Some((
+                    *row,
+                    *col,
+                    range.start,
+                    range.end,
+                    base + offset == self.current,
+                )),
                 _ => None,
             })
             .collect()
@@ -274,110 +428,234 @@ fn passes_whole_word(haystack: &str, start: usize, end: usize) -> bool {
     left_ok && right_ok
 }
 
-pub(crate) fn find_matches_in_str(
-    haystack: &str,
-    query: &str,
+#[derive(Clone, Debug)]
+pub(crate) struct PreparedQuery<'a> {
+    query: &'a str,
+    query_lower: String,
+    query_is_ascii: bool,
     case_sensitive: bool,
     whole_word: bool,
-) -> Vec<Range<usize>> {
-    if query.is_empty() || haystack.is_empty() {
-        return Vec::new();
-    }
+}
 
-    let mut matches = Vec::new();
-    if case_sensitive {
-        for (s, part) in haystack.match_indices(query) {
-            let e = s + part.len();
-            if !whole_word || passes_whole_word(haystack, s, e) {
-                matches.push(s..e);
-            }
-        }
-        return matches;
-    }
-
-    if haystack.is_ascii() && query.is_ascii() {
-        let hay_lower = haystack.to_ascii_lowercase();
-        let q_lower = query.to_ascii_lowercase();
-        let mut pos = 0usize;
-        while let Some(rel) = hay_lower[pos..].find(&q_lower) {
-            let s = pos + rel;
-            let e = s + q_lower.len();
-            if !whole_word || passes_whole_word(haystack, s, e) {
-                matches.push(s..e);
-            }
-            pos = e;
-        }
-        return matches;
-    }
-
-    let q_lower = query.to_lowercase();
-    if q_lower.is_empty() {
-        return matches;
-    }
-
-    let mut hay_lower = String::with_capacity(haystack.len());
-    let mut lower_starts = vec![None; haystack.len() + 1];
-    let mut lower_ends = vec![None; haystack.len() + 1];
-    for (orig_start, ch) in haystack.char_indices() {
-        let orig_end = orig_start + ch.len_utf8();
-        let l_start = hay_lower.len();
-        for lc in ch.to_lowercase() {
-            hay_lower.push(lc);
-        }
-        let l_end = hay_lower.len();
-        if l_start >= lower_starts.len() {
-            lower_starts.resize(l_start + 1, None);
-        }
-        if l_end >= lower_ends.len() {
-            lower_ends.resize(l_end + 1, None);
-        }
-        lower_starts[l_start] = Some(orig_start);
-        lower_ends[l_end] = Some(orig_end);
-    }
-
-    let mut pos = 0usize;
-    while pos < hay_lower.len() {
-        let Some(rel) = hay_lower[pos..].find(&q_lower) else {
-            break;
-        };
-        let m_start = pos + rel;
-        let m_end = m_start + q_lower.len();
-        if let (Some(orig_s), Some(orig_e)) = (
-            lower_starts.get(m_start).copied().flatten(),
-            lower_ends.get(m_end).copied().flatten(),
-        ) {
-            if !whole_word || passes_whole_word(haystack, orig_s, orig_e) {
-                matches.push(orig_s..orig_e);
-            }
-            pos = m_end;
+impl<'a> PreparedQuery<'a> {
+    pub(crate) fn new(query: &'a str, case_sensitive: bool, whole_word: bool) -> Self {
+        let query_is_ascii = query.is_ascii();
+        let query_lower = if case_sensitive || query.is_empty() {
+            String::new()
+        } else if query_is_ascii {
+            query.to_ascii_lowercase()
         } else {
+            query.to_lowercase()
+        };
+        Self {
+            query,
+            query_lower,
+            query_is_ascii,
+            case_sensitive,
+            whole_word,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.query.is_empty() || (!self.case_sensitive && self.query_lower.is_empty())
+    }
+
+    pub(crate) fn find_matches(&self, haystack: &str) -> Vec<Range<usize>> {
+        if self.is_empty() || haystack.is_empty() {
+            return Vec::new();
+        }
+
+        let mut matches = Vec::new();
+        if self.case_sensitive {
+            for (s, part) in haystack.match_indices(self.query) {
+                let e = s + part.len();
+                if !self.whole_word || passes_whole_word(haystack, s, e) {
+                    matches.push(s..e);
+                }
+            }
+            return matches;
+        }
+
+        if haystack.is_ascii() && self.query_is_ascii {
+            let hay_bytes = haystack.as_bytes();
+            let q_bytes = self.query_lower.as_bytes();
+            let q_len = q_bytes.len();
+            if hay_bytes.len() >= q_len {
+                let first = q_bytes[0];
+                let mut pos = 0usize;
+                let max_start = hay_bytes.len() - q_len;
+                while pos <= max_start {
+                    if hay_bytes[pos].to_ascii_lowercase() == first
+                        && hay_bytes[pos..pos + q_len].eq_ignore_ascii_case(q_bytes)
+                    {
+                        let e = pos + q_len;
+                        if !self.whole_word || passes_whole_word(haystack, pos, e) {
+                            matches.push(pos..e);
+                        }
+                        pos = e;
+                    } else {
+                        pos += 1;
+                    }
+                }
+            }
+            return matches;
+        }
+
+        let mut hay_lower = String::with_capacity(haystack.len());
+        for ch in haystack.chars() {
+            for lc in ch.to_lowercase() {
+                hay_lower.push(lc);
+            }
+        }
+        if !hay_lower.contains(&self.query_lower) {
+            return matches;
+        }
+
+        let mut lower_starts = vec![None; hay_lower.len() + 1];
+        let mut lower_ends = vec![None; hay_lower.len() + 1];
+        let mut l_cursor = 0usize;
+        for (orig_start, ch) in haystack.char_indices() {
+            let orig_end = orig_start + ch.len_utf8();
+            let l_start = l_cursor;
+            for lc in ch.to_lowercase() {
+                l_cursor += lc.len_utf8();
+            }
+            let l_end = l_cursor;
+            lower_starts[l_start] = Some(orig_start);
+            lower_ends[l_end] = Some(orig_end);
+        }
+
+        let mut pos = 0usize;
+        while pos < hay_lower.len() {
+            let Some(rel) = hay_lower[pos..].find(&self.query_lower) else {
+                break;
+            };
+            let m_start = pos + rel;
+            let m_end = m_start + self.query_lower.len();
+            if let (Some(orig_s), Some(orig_e)) = (
+                lower_starts.get(m_start).copied().flatten(),
+                lower_ends.get(m_end).copied().flatten(),
+            ) {
+                if !self.whole_word || passes_whole_word(haystack, orig_s, orig_e) {
+                    matches.push(orig_s..orig_e);
+                }
+                pos = m_end;
+            } else {
+                let step = hay_lower[m_start..]
+                    .chars()
+                    .next()
+                    .map_or(1, char::len_utf8);
+                pos = m_start + step;
+            }
+        }
+        matches
+    }
+
+    pub(crate) fn contains_match(&self, haystack: &str) -> bool {
+        if self.is_empty() || haystack.is_empty() {
+            return false;
+        }
+
+        if self.case_sensitive {
+            return haystack.contains(self.query);
+        }
+
+        if haystack.is_ascii() && self.query_is_ascii {
+            let hay_bytes = haystack.as_bytes();
+            let q_bytes = self.query_lower.as_bytes();
+            let q_len = q_bytes.len();
+            if hay_bytes.len() < q_len {
+                return false;
+            }
+            let first = q_bytes[0];
+            let max_start = hay_bytes.len() - q_len;
+            for pos in 0..=max_start {
+                if hay_bytes[pos].to_ascii_lowercase() == first
+                    && hay_bytes[pos..pos + q_len].eq_ignore_ascii_case(q_bytes)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        let mut hay_lower = String::with_capacity(haystack.len());
+        for ch in haystack.chars() {
+            for lc in ch.to_lowercase() {
+                hay_lower.push(lc);
+            }
+        }
+        if !hay_lower.contains(&self.query_lower) {
+            return false;
+        }
+
+        let mut lower_starts = vec![false; hay_lower.len() + 1];
+        let mut lower_ends = vec![false; hay_lower.len() + 1];
+        let mut l_cursor = 0usize;
+        for ch in haystack.chars() {
+            let l_start = l_cursor;
+            for lc in ch.to_lowercase() {
+                l_cursor += lc.len_utf8();
+            }
+            lower_starts[l_start] = true;
+            lower_ends[l_cursor] = true;
+        }
+
+        let mut pos = 0usize;
+        while pos < hay_lower.len() {
+            let Some(rel) = hay_lower[pos..].find(&self.query_lower) else {
+                return false;
+            };
+            let m_start = pos + rel;
+            let m_end = m_start + self.query_lower.len();
+            if lower_starts.get(m_start).copied().unwrap_or(false)
+                && lower_ends.get(m_end).copied().unwrap_or(false)
+            {
+                return true;
+            }
             let step = hay_lower[m_start..]
                 .chars()
                 .next()
                 .map_or(1, char::len_utf8);
             pos = m_start + step;
         }
+        false
     }
-    matches
+
+    pub(crate) fn raw_slice_might_match(&self, raw: &str, allow_inline_fallback: bool) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        if allow_inline_fallback
+            && raw
+                .bytes()
+                .any(|b| matches!(b, b'*' | b'_' | b'`' | b'[' | b'~' | b'\\' | b'&' | b'<'))
+        {
+            return true;
+        }
+        self.contains_match(raw)
+    }
 }
 
+#[allow(dead_code)]
+pub(crate) fn find_matches_in_str(
+    haystack: &str,
+    query: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+) -> Vec<Range<usize>> {
+    PreparedQuery::new(query, case_sensitive, whole_word).find_matches(haystack)
+}
+
+#[allow(dead_code)]
 pub(crate) fn raw_slice_might_match(
     raw: &str,
     query: &str,
     case_sensitive: bool,
     allow_inline_fallback: bool,
 ) -> bool {
-    if query.is_empty() {
-        return false;
-    }
-    if allow_inline_fallback
-        && raw
-            .bytes()
-            .any(|b| matches!(b, b'*' | b'_' | b'`' | b'[' | b'~' | b'\\' | b'&' | b'<'))
-    {
-        return true;
-    }
-    !find_matches_in_str(raw, query, case_sensitive, false).is_empty()
+    PreparedQuery::new(query, case_sensitive, false)
+        .raw_slice_might_match(raw, allow_inline_fallback)
 }
 
 fn bar_icon_button(
@@ -393,8 +671,6 @@ fn bar_icon_button(
     let fg = if enabled { c.icon_muted } else { c.text_faint };
     let mut btn = row()
         .key(key)
-        .role("button")
-        .label(label)
         .help(label)
         .w(24.0)
         .h(24.0)
@@ -402,13 +678,9 @@ fn bar_icon_button(
         .radius(6.0)
         .child(icon(glyph, glyph_size).color(fg).a11y_hidden());
     if enabled {
-        btn = btn
-            .cursor(Cursor::Pointer)
-            .hover(c.hover)
-            .press(c.pressed)
-            .on_press(on_press);
+        btn = btn.hover(c.hover).press(c.pressed);
     }
-    btn
+    crate::ui::accessible_button(btn, label, enabled, k, on_press)
 }
 
 fn option_toggle_button(
@@ -424,22 +696,18 @@ fn option_toggle_button(
     let active_border = k.alpha(c.border_focus, if k.dark { 0.65 } else { 0.55 });
     let mut btn = row()
         .key(key)
-        .role("button")
-        .label(label)
         .help(label)
         .w(22.0)
         .h(22.0)
         .center()
         .radius(5.0)
-        .cursor(Cursor::Pointer)
         .hover(c.hover)
         .press(c.pressed)
-        .on_press(on_press)
         .child(content);
     if active {
         btn = btn.fill(active_bg).border(1.0, active_border);
     }
-    btn
+    crate::ui::accessible_button(btn, label, true, k, on_press)
 }
 
 fn action_pill_button(
@@ -455,8 +723,6 @@ fn action_pill_button(
     let ink = if enabled { c.text_base } else { c.text_faint };
     let mut btn = row()
         .key(key)
-        .role("button")
-        .label(tooltip)
         .help(tooltip)
         .h(24.0)
         .px(8.0)
@@ -470,13 +736,9 @@ fn action_pill_button(
                 .a11y_hidden(),
         );
     if enabled {
-        btn = btn
-            .cursor(Cursor::Pointer)
-            .hover(c.hover)
-            .press(c.pressed)
-            .on_press(on_press);
+        btn = btn.hover(c.hover).press(c.pressed);
     }
-    btn
+    crate::ui::accessible_button(btn, tooltip, enabled, k, on_press)
 }
 
 pub(crate) fn find_replace_bar(document: &OpenDocument, lang: Language, k: &Kit) -> El {
@@ -887,5 +1149,535 @@ mod tests {
         assert!(!raw_slice_might_match("plain text", "foobar", false, true));
         assert!(raw_slice_might_match("Plain Text", "text", false, false));
         assert!(!raw_slice_might_match("Plain Text", "text", true, false));
+    }
+
+    #[test]
+    fn prepared_query_matches_find_matches_in_str_across_unicode_and_modes() {
+        let cases = [
+            ("Hello hello HELLO", "hello"),
+            ("foo foobar bar_foo foo", "foo"),
+            ("aaaa", "aa"),
+            ("中文搜索与替换，再次搜索", "搜索"),
+            ("AİB i C", "İ"),
+            ("AİB i C", "i"),
+            ("AİB C", "i"),
+            ("Markdown **bold** text", "markdown"),
+            ("", "query"),
+            ("non-empty", ""),
+        ];
+        for (haystack, query) in cases {
+            for case_sensitive in [false, true] {
+                for whole_word in [false, true] {
+                    let prepared = PreparedQuery::new(query, case_sensitive, whole_word);
+                    let expected = find_matches_in_str(haystack, query, case_sensitive, whole_word);
+                    assert_eq!(
+                        prepared.find_matches(haystack),
+                        expected,
+                        "mismatch for haystack={haystack:?} query={query:?} cs={case_sensitive} ww={whole_word}"
+                    );
+                }
+                let prepared_prefilter = PreparedQuery::new(query, case_sensitive, false);
+                let expected_contains =
+                    !find_matches_in_str(haystack, query, case_sensitive, false).is_empty();
+                assert_eq!(
+                    prepared_prefilter.contains_match(haystack),
+                    expected_contains,
+                    "contains_match mismatch for haystack={haystack:?} query={query:?} cs={case_sensitive}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn splice_block_matches_keeps_block_index_in_sync_with_set_matches() {
+        let assert_matches_rebuilt = |fr: &FindReplaceState, all_blocks: &[u64]| {
+            let mut rebuilt = FindReplaceState {
+                open: fr.open,
+                current: fr.current,
+                ..Default::default()
+            };
+            rebuilt.set_matches(fr.matches.clone());
+            assert_eq!(fr.current, rebuilt.current);
+            for &bid in all_blocks {
+                assert_eq!(
+                    fr.block_find_sig(bid),
+                    rebuilt.block_find_sig(bid),
+                    "block_find_sig mismatch for block {bid}"
+                );
+                assert_eq!(
+                    fr.rich_or_code_ranges_for(bid),
+                    rebuilt.rich_or_code_ranges_for(bid),
+                    "rich_or_code_ranges_for mismatch for block {bid}"
+                );
+                assert_eq!(
+                    fr.table_ranges_for(bid),
+                    rebuilt.table_ranges_for(bid),
+                    "table_ranges_for mismatch for block {bid}"
+                );
+            }
+        };
+
+        let all_blocks = [10u64, 20, 30, 40];
+        let mut fr = FindReplaceState {
+            open: true,
+            ..Default::default()
+        };
+        fr.set_matches(vec![
+            MatchLocation::Rich {
+                block_id: 10,
+                block_index: 0,
+                range: 0..3,
+            },
+            MatchLocation::Code {
+                block_id: 30,
+                block_index: 2,
+                range: 4..7,
+            },
+            MatchLocation::TableCell {
+                block_id: 40,
+                block_index: 3,
+                row: 0,
+                col: 1,
+                range: 2..5,
+            },
+        ]);
+        fr.current = 2;
+
+        // Insert matches into a previously empty middle block (0 -> 2 matches).
+        fr.splice_block_matches(
+            20,
+            1,
+            vec![
+                MatchLocation::Rich {
+                    block_id: 20,
+                    block_index: 1,
+                    range: 1..4,
+                },
+                MatchLocation::Rich {
+                    block_id: 20,
+                    block_index: 1,
+                    range: 9..12,
+                },
+            ],
+        );
+        assert_matches_rebuilt(&fr, &all_blocks);
+
+        // Replace with same count (2 -> 2 matches, updated ranges).
+        fr.splice_block_matches(
+            20,
+            1,
+            vec![
+                MatchLocation::Rich {
+                    block_id: 20,
+                    block_index: 1,
+                    range: 2..5,
+                },
+                MatchLocation::Rich {
+                    block_id: 20,
+                    block_index: 1,
+                    range: 10..13,
+                },
+            ],
+        );
+        assert_matches_rebuilt(&fr, &all_blocks);
+
+        // Remove all matches from block 20 (2 -> 0 matches).
+        fr.splice_block_matches(20, 1, Vec::new());
+        assert_matches_rebuilt(&fr, &all_blocks);
+
+        // Remove all matches from remaining blocks.
+        fr.splice_block_matches(10, 0, Vec::new());
+        fr.splice_block_matches(30, 2, Vec::new());
+        fr.splice_block_matches(40, 3, Vec::new());
+        assert!(fr.matches.is_empty());
+        assert_eq!(fr.current, 0);
+        assert_matches_rebuilt(&fr, &all_blocks);
+    }
+
+    fn brute_force_rich_or_code_ranges(
+        fr: &FindReplaceState,
+        block_id: u64,
+    ) -> Vec<(usize, usize, bool)> {
+        if !fr.open || fr.matches.is_empty() {
+            return Vec::new();
+        }
+        fr.matches
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, loc)| match loc {
+                MatchLocation::Rich {
+                    block_id: bid,
+                    range,
+                    ..
+                }
+                | MatchLocation::Code {
+                    block_id: bid,
+                    range,
+                    ..
+                } if *bid == block_id => Some((range.start, range.end, idx == fr.current)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn brute_force_table_ranges(
+        fr: &FindReplaceState,
+        block_id: u64,
+    ) -> Vec<(usize, usize, usize, usize, bool)> {
+        if !fr.open || fr.matches.is_empty() {
+            return Vec::new();
+        }
+        fr.matches
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, loc)| match loc {
+                MatchLocation::TableCell {
+                    block_id: bid,
+                    row,
+                    col,
+                    range,
+                    ..
+                } if *bid == block_id => {
+                    Some((*row, *col, range.start, range.end, idx == fr.current))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn brute_force_block_find_sig(fr: &FindReplaceState, block_id: u64) -> u64 {
+        if !fr.open || fr.matches.is_empty() {
+            return 0;
+        }
+        let mut h = FNV_OFFSET_BASIS;
+        let mut any = false;
+        for (idx, loc) in fr.matches.iter().enumerate() {
+            if loc.block_id() != Some(block_id) {
+                continue;
+            }
+            any = true;
+            let active = idx == fr.current;
+            let (tag, r, c, range) = match loc {
+                MatchLocation::Rich { range, .. } => (1u64, 0usize, 0usize, range),
+                MatchLocation::Code { range, .. } => (2u64, 0usize, 0usize, range),
+                MatchLocation::TableCell {
+                    row, col, range, ..
+                } => (3u64, *row, *col, range),
+                MatchLocation::Html { range, .. } => (4u64, 0usize, 0usize, range),
+                MatchLocation::Source { .. } => unreachable!(),
+            };
+            for val in [
+                tag,
+                r as u64,
+                c as u64,
+                range.start as u64,
+                range.end as u64,
+                u64::from(active),
+            ] {
+                h = fnv1a_mix(h, val);
+            }
+        }
+        if any { h } else { 0 }
+    }
+
+    #[test]
+    fn block_index_matches_brute_force_and_invalidates_only_active_blocks() {
+        let matches = vec![
+            MatchLocation::Rich {
+                block_id: 10,
+                block_index: 0,
+                range: 0..3,
+            },
+            MatchLocation::Rich {
+                block_id: 10,
+                block_index: 0,
+                range: 8..11,
+            },
+            MatchLocation::Code {
+                block_id: 20,
+                block_index: 1,
+                range: 4..7,
+            },
+            MatchLocation::TableCell {
+                block_id: 30,
+                block_index: 2,
+                row: 0,
+                col: 1,
+                range: 1..4,
+            },
+            MatchLocation::TableCell {
+                block_id: 30,
+                block_index: 2,
+                row: 2,
+                col: 0,
+                range: 5..8,
+            },
+            MatchLocation::Html {
+                block_id: 40,
+                block_index: 3,
+                range: 2..5,
+            },
+        ];
+        let all_blocks = [10u64, 20, 30, 40, 50, 99];
+
+        let mut fr = FindReplaceState {
+            open: true,
+            ..Default::default()
+        };
+        fr.set_matches(matches);
+
+        let mut prev_sigs: Option<(u64, Vec<(u64, u64)>)> = None;
+        for cur in 0..fr.matches.len() {
+            fr.current = cur;
+            let active_bid = fr.matches[cur].block_id().unwrap();
+            let mut cur_sigs = Vec::new();
+            for &bid in &all_blocks {
+                let sig = fr.block_find_sig(bid);
+                let bf_sig = brute_force_block_find_sig(&fr, bid);
+                assert_eq!(sig == 0, bf_sig == 0, "zero-ness mismatch for block {bid}");
+                assert_eq!(
+                    fr.rich_or_code_ranges_for(bid),
+                    brute_force_rich_or_code_ranges(&fr, bid),
+                    "rich/code ranges mismatch for block {bid} at current={cur}"
+                );
+                assert_eq!(
+                    fr.table_ranges_for(bid),
+                    brute_force_table_ranges(&fr, bid),
+                    "table ranges mismatch for block {bid} at current={cur}"
+                );
+                cur_sigs.push((bid, sig));
+            }
+
+            // Empty blocks always stay 0.
+            assert_eq!(fr.block_find_sig(50), 0);
+            assert_eq!(fr.block_find_sig(99), 0);
+
+            // Stepping `current` only changes signatures for the old and new active blocks.
+            if let Some((prev_bid, prev_map)) = &prev_sigs {
+                for (&(bid, prev_sig), &(_, new_sig)) in prev_map.iter().zip(cur_sigs.iter()) {
+                    if bid == *prev_bid || bid == active_bid {
+                        assert_ne!(
+                            prev_sig, new_sig,
+                            "active block {bid} sig must change when current moves to {cur}"
+                        );
+                    } else {
+                        assert_eq!(
+                            prev_sig, new_sig,
+                            "unrelated block {bid} sig must not change when current moves to {cur}"
+                        );
+                    }
+                }
+            }
+            prev_sigs = Some((active_bid, cur_sigs));
+        }
+
+        // Toggling `open` off zeros signatures and empties range queries.
+        fr.open = false;
+        for &bid in &all_blocks {
+            assert_eq!(fr.block_find_sig(bid), 0);
+            assert!(fr.rich_or_code_ranges_for(bid).is_empty());
+            assert!(fr.table_ranges_for(bid).is_empty());
+            assert!(!fr.html_is_active_match(bid));
+        }
+
+        // Re-opening restores signatures, and `clear_matches` clears the index.
+        fr.open = true;
+        assert_ne!(fr.block_find_sig(10), 0);
+        fr.clear_matches();
+        assert!(fr.matches.is_empty());
+        assert_eq!(fr.current, 0);
+        for &bid in &all_blocks {
+            assert_eq!(fr.block_find_sig(bid), 0);
+        }
+    }
+
+    #[test]
+    fn block_find_sig_scales_sublinearly_with_match_count() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn build_state(block_count: usize, matches_per_block: usize) -> FindReplaceState {
+            let mut matches = Vec::with_capacity(block_count * matches_per_block);
+            for b in 0..block_count {
+                for m in 0..matches_per_block {
+                    matches.push(MatchLocation::Rich {
+                        block_id: b as u64,
+                        block_index: b,
+                        range: (m * 4)..(m * 4 + 3),
+                    });
+                }
+            }
+            let mut fr = FindReplaceState {
+                open: true,
+                ..Default::default()
+            };
+            fr.set_matches(matches);
+            fr
+        }
+
+        // 100 matches vs 10,000 matches (100x larger).
+        let small = build_state(50, 2);
+        let large = build_state(5_000, 2);
+
+        let measure = |fr: &FindReplaceState, visible_start: u64| -> u128 {
+            let mut samples = [0u128; 5];
+            for sample in &mut samples {
+                let t0 = Instant::now();
+                let mut acc = 0u64;
+                for _ in 0..200 {
+                    for offset in 0..60u64 {
+                        acc ^= fr.block_find_sig(black_box(visible_start + offset));
+                    }
+                }
+                black_box(acc);
+                *sample = t0.elapsed().as_nanos();
+            }
+            samples.sort_unstable();
+            samples[samples.len() / 2]
+        };
+
+        let small_ns = measure(&small, 0).max(1);
+        let large_ns = measure(&large, 2_500).max(1);
+
+        // With O(1) indexing, 100x more matches stays well under 15x wall time
+        // (an O(M) linear scan scales ~100x).
+        assert!(
+            large_ns < small_ns * 15,
+            "block_find_sig scaled poorly: small={small_ns}ns, large={large_ns}ns (ratio={:.1}x)",
+            large_ns as f64 / small_ns as f64
+        );
+    }
+
+    #[test]
+    #[ignore = "performance benchmark; run with cargo test -- --ignored --nocapture"]
+    fn bench_preview_find_index_and_table_grouping() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // Build a 2,000-block Preview match set with 5,000 matches total,
+        // including a 100-row x 10-column table (block_id = 1000) with 500 matches.
+        let mut matches = Vec::with_capacity(5_000);
+        let table_block_id = 1_000u64;
+        for b in 0..2_000usize {
+            let bid = b as u64;
+            if bid == table_block_id {
+                for r in 0..100usize {
+                    for c in (0..10usize).step_by(2) {
+                        matches.push(MatchLocation::TableCell {
+                            block_id: bid,
+                            block_index: b,
+                            row: r,
+                            col: c,
+                            range: 0..4,
+                        });
+                    }
+                }
+            } else {
+                // 4,500 remaining matches distributed across 1,999 blocks (~2-3 each).
+                let count = if b < 502 { 3 } else { 2 };
+                for m in 0..count {
+                    matches.push(MatchLocation::Rich {
+                        block_id: bid,
+                        block_index: b,
+                        range: (m * 5)..(m * 5 + 4),
+                    });
+                }
+            }
+        }
+        assert_eq!(matches.len(), 5_000);
+
+        let mut fr = FindReplaceState {
+            open: true,
+            ..Default::default()
+        };
+        fr.set_matches(matches);
+
+        fn median_ns(mut f: impl FnMut()) -> u128 {
+            let mut samples = [0u128; 5];
+            for s in &mut samples {
+                let t0 = Instant::now();
+                f();
+                *s = t0.elapsed().as_nanos();
+            }
+            samples.sort_unstable();
+            samples[samples.len() / 2]
+        }
+
+        // Workload 1: 1,000 simulated frames calling block_find_sig on 60 visible rows.
+        let baseline_frames_ns = median_ns(|| {
+            let mut acc = 0u64;
+            for _ in 0..1_000 {
+                for bid in 970..1_030u64 {
+                    acc ^= brute_force_block_find_sig(&fr, black_box(bid));
+                }
+            }
+            black_box(acc);
+        });
+        let indexed_frames_ns = median_ns(|| {
+            let mut acc = 0u64;
+            for _ in 0..1_000 {
+                for bid in 970..1_030u64 {
+                    acc ^= fr.block_find_sig(black_box(bid));
+                }
+            }
+            black_box(acc);
+        });
+        let frames_speedup = baseline_frames_ns as f64 / indexed_frames_ns.max(1) as f64;
+        eprintln!(
+            "block_find_sig (1000 frames x 60 rows, 5000 matches): baseline={:.2}ms indexed={:.2}ms speedup={:.1}x",
+            baseline_frames_ns as f64 / 1e6,
+            indexed_frames_ns as f64 / 1e6,
+            frames_speedup,
+        );
+
+        // Workload 2: 100 calls to table match grouping over 1,000 cells (100x10) with 500 matches.
+        let table_ranges = fr.table_ranges_for(table_block_id);
+        assert_eq!(table_ranges.len(), 500);
+
+        let baseline_table_ns = median_ns(|| {
+            let mut acc = 0usize;
+            for _ in 0..100 {
+                for r in 0..100usize {
+                    for c in 0..10usize {
+                        let cell_ranges: Vec<(usize, usize, bool)> = table_ranges
+                            .iter()
+                            .filter(|(mr, mc, _, _, _)| *mr == r && *mc == c)
+                            .map(|(_, _, a, b, active)| (*a, *b, *active))
+                            .collect();
+                        acc += black_box(cell_ranges.len());
+                    }
+                }
+            }
+            black_box(acc);
+        });
+        let grouped_table_ns = median_ns(|| {
+            let mut acc = 0usize;
+            for _ in 0..100 {
+                let grouped = crate::table::group_table_find_ranges(black_box(&table_ranges));
+                for r in 0..100usize {
+                    for c in 0..10usize {
+                        let slice = grouped.get(&(r, c)).map_or(&[][..], Vec::as_slice);
+                        acc += black_box(slice.len());
+                    }
+                }
+            }
+            black_box(acc);
+        });
+        let table_speedup = baseline_table_ns as f64 / grouped_table_ns.max(1) as f64;
+        eprintln!(
+            "table cell grouping (100 renders x 1000 cells, 500 matches): baseline={:.2}ms grouped={:.2}ms speedup={:.1}x",
+            baseline_table_ns as f64 / 1e6,
+            grouped_table_ns as f64 / 1e6,
+            table_speedup,
+        );
+
+        assert!(
+            frames_speedup >= 10.0,
+            "expected >=10x speedup on block_find_sig, got {frames_speedup:.1}x"
+        );
+        assert!(
+            table_speedup >= 2.0,
+            "expected >=2x speedup on table cell grouping, got {table_speedup:.1}x"
+        );
     }
 }

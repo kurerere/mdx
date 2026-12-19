@@ -1,9 +1,7 @@
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::doc_store::{ContentFingerprint, HashingIoWriter, write_io_str_with_ending};
 use crate::document::*;
@@ -167,6 +165,8 @@ pub(crate) struct State {
     pub(crate) outline_minimap_open: bool,
     pub(crate) recent: Vec<PathBuf>,
     pub(crate) config_path: Option<PathBuf>,
+    pub(crate) last_persisted_config: Option<settings::PersistedConfig>,
+    pub(crate) config_writer: settings::ConfigWriter,
     pub(crate) window_size: Option<(f32, f32)>,
     pub(crate) window_maximized: bool,
     pub(crate) window_config_save_at: Option<f64>,
@@ -204,6 +204,8 @@ impl Default for State {
             outline_minimap_open: false,
             recent: Vec::new(),
             config_path: None,
+            last_persisted_config: None,
+            config_writer: settings::ConfigWriter::new(),
             window_size: None,
             window_maximized: false,
             window_config_save_at: None,
@@ -255,11 +257,8 @@ impl State {
             .any(|tab| tab.as_document().is_some_and(OpenDocument::is_dirty))
     }
 
-    pub(crate) fn persist_config(&self) {
-        let Some(path) = &self.config_path else {
-            return;
-        };
-        let cfg = settings::PersistedConfig {
+    fn snapshot_config(&self) -> settings::PersistedConfig {
+        settings::PersistedConfig {
             theme: self.appearance.theme,
             language: self.appearance.language,
             base_font: self.appearance.base_font.clone(),
@@ -272,8 +271,29 @@ impl State {
             last_seen_version: self.last_seen_version.clone(),
             pending_changelog: self.pending_changelog.clone(),
             recent: self.recent.clone(),
+        }
+    }
+
+    pub(crate) fn persist_config(&mut self) {
+        let Some(path) = self.config_path.clone() else {
+            return;
         };
-        let _ = settings::save_config_to(path, &cfg);
+        let cfg = self.snapshot_config();
+        if self.last_persisted_config.as_ref() == Some(&cfg) {
+            return;
+        }
+        self.last_persisted_config = Some(cfg.clone());
+        self.config_writer.enqueue(path, cfg);
+    }
+
+    pub(crate) fn flush_config_sync(&mut self) {
+        self.persist_config();
+        self.config_writer.flush();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn config_write_count(&self) -> usize {
+        self.config_writer.writes_completed()
     }
 
     pub(crate) fn apply_loaded_config(
@@ -285,6 +305,7 @@ impl State {
         self.config_path = Some(path);
         self.window_config_save_at = None;
         let Some(cfg) = cfg else {
+            self.last_persisted_config = None;
             return;
         };
         self.appearance.theme = cfg.theme;
@@ -303,6 +324,7 @@ impl State {
         self.pending_changelog = cfg.pending_changelog;
         self.recent = cfg.recent;
         self.recent.truncate(MAX_RECENT_FILES);
+        self.last_persisted_config = Some(self.snapshot_config());
         if let Some(tx) = tx {
             settings::apply_fonts(&self.appearance, tx);
         }
@@ -877,6 +899,10 @@ pub(crate) fn record_recent(recent: &mut Vec<PathBuf>, path: PathBuf) {
 }
 
 pub(crate) fn load_file(s: &mut State, path: &Path) {
+    load_file_with_persist(s, path, true);
+}
+
+pub(crate) fn load_file_with_persist(s: &mut State, path: &Path, persist: bool) -> bool {
     s.outline_drag = None;
     s.outline_minimap_open = false;
     match std::fs::read_to_string(path) {
@@ -884,22 +910,32 @@ pub(crate) fn load_file(s: &mut State, path: &Path) {
             let path_buf = path.to_path_buf();
             s.open_document_in_tab(OpenDocument::file(contents, path_buf.clone()));
             record_recent(&mut s.recent, path_buf);
-            s.persist_config();
+            if persist {
+                s.persist_config();
+            }
             s.error = None;
+            true
         }
         Err(e) => {
             s.error = Some(error_read_file(s.appearance.language, &file_name(path), &e));
+            false
         }
     }
 }
 
 pub(crate) fn open_initial_paths(s: &mut State, paths: &[PathBuf]) {
+    let mut loaded_any = false;
     for path in paths {
         let s_str = path.to_string_lossy();
         if s_str.starts_with('-') && !path.exists() {
             continue;
         }
-        load_file(s, path);
+        if load_file_with_persist(s, path, false) {
+            loaded_any = true;
+        }
+    }
+    if loaded_any {
+        s.persist_config();
     }
 }
 
@@ -945,7 +981,6 @@ pub(crate) fn write_document_to_path_for_tab(s: &mut State, tab_id: u64, path: P
 }
 
 fn write_document_to_path_for_tab_loaded(s: &mut State, tab_id: u64, path: PathBuf) -> bool {
-    static NEXT_SAVE_TMP: AtomicU64 = AtomicU64::new(1);
     let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id) else {
         return false;
     };
@@ -964,37 +999,40 @@ fn write_document_to_path_for_tab_loaded(s: &mut State, tab_id: u64, path: PathB
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let seq = NEXT_SAVE_TMP.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".mdx-save-{}-{seq}.tmp", std::process::id()));
 
     let write_res: std::io::Result<ContentFingerprint> = (|| {
         let Some(doc) = s.tabs[tab_idx].as_document() else {
             return Err(std::io::Error::other("no target document"));
         };
-        let file = File::create(&tmp_path)?;
-        let mut writer = HashingIoWriter::new(BufWriter::new(file));
-        match doc.mode {
-            DocumentMode::Source => {
-                writer = write_io_str_with_ending(writer, &doc.edit.text, doc.line_ending)?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".mdx-save-")
+            .suffix(".tmp")
+            .tempfile_in(parent)?;
+        let fp = {
+            let mut writer = HashingIoWriter::new(BufWriter::new(tmp.as_file_mut()));
+            match doc.mode {
+                DocumentMode::Source => {
+                    writer = write_io_str_with_ending(writer, &doc.edit.text, doc.line_ending)?;
+                }
+                DocumentMode::Preview => {
+                    writer = doc
+                        .blocks
+                        .write_markdown_io_with_ending(writer, doc.line_ending)?;
+                }
             }
-            DocumentMode::Preview => {
-                writer = doc
-                    .blocks
-                    .write_markdown_io_with_ending(writer, doc.line_ending)?;
-            }
-        }
-        writer.flush()?;
-        let (buf, fp) = writer.into_parts();
-        let file = buf
-            .into_inner()
-            .map_err(std::io::IntoInnerError::into_error)?;
-        file.sync_all()?;
-        drop(file);
+            writer.flush()?;
+            let (buf, fp) = writer.into_parts();
+            let _ = buf
+                .into_inner()
+                .map_err(std::io::IntoInnerError::into_error)?;
+            fp
+        };
+        tmp.as_file().sync_all()?;
         #[cfg(unix)]
         if let Ok(meta) = std::fs::metadata(&target_path) {
-            let _ = std::fs::set_permissions(&tmp_path, meta.permissions());
+            let _ = tmp.as_file().set_permissions(meta.permissions());
         }
-        std::fs::rename(&tmp_path, &target_path)?;
+        tmp.persist(&target_path).map_err(|e| e.error)?;
         Ok(fp)
     })();
 
@@ -1034,7 +1072,6 @@ fn write_document_to_path_for_tab_loaded(s: &mut State, tab_id: u64, path: PathB
             true
         }
         Err(e) => {
-            let _ = std::fs::remove_file(&tmp_path);
             s.error = Some(error_save_file(
                 s.appearance.language,
                 &file_name(&path),
