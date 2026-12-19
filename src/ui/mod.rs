@@ -239,6 +239,8 @@ pub(crate) fn document_area(
         body = body.child(outline_minimap(
             &document.cached_headings,
             document.active_heading_key(),
+            tab_id,
+            document.structure_rev,
             s.outline_minimap_open,
             body_h,
             cx.is_reduced_motion(),
@@ -378,6 +380,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                                     let (ar, ac) = table.active_cell;
                                     if let Some(cell) = table.cell_mut(ar, ac) {
                                         cell.insert(&md);
+                                        table.mark_cell_dirty(ar, ac);
                                         doc.bump_block_rev(fid);
                                         doc.refresh_single_block_metadata(fid);
                                         doc.mark_blocks_modified();

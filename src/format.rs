@@ -414,7 +414,10 @@ pub(crate) fn rich_target_edit_mut(
     let block = blocks.materialize_by_id_mut(block_id)?;
     match (block, table_cell) {
         (EditorBlock::Rich { edit, .. }, None) => Some(edit),
-        (EditorBlock::Table { table, .. }, Some((r, c))) => table.cell_mut(r, c),
+        (EditorBlock::Table { table, .. }, Some((r, c))) => {
+            table.mark_cell_dirty(r, c);
+            table.cell_mut(r, c)
+        }
         _ => None,
     }
 }

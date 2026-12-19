@@ -303,7 +303,7 @@ fn rich_focused_field(
                     if !apply_block_input_rule(kind, edit) {
                         apply_inline_input_rule(edit);
                     }
-                    if *kind != prev_kind || kind.is_numbered() {
+                    if *kind != prev_kind {
                         full_refresh = true;
                     }
                     if let Some(rest) = edit.text.strip_prefix('/')
@@ -351,7 +351,7 @@ fn rich_focused_field(
                     if let Some((_, kind, edit)) = find_rich_block_mut(&mut doc.blocks, block_id) {
                         let prev_kind = *kind;
                         apply_block_input_rule(kind, edit);
-                        full_refresh = *kind != prev_kind || kind.is_numbered();
+                        full_refresh = *kind != prev_kind;
                     }
                     doc.bump_block_rev(block_id);
                     if full_refresh {
