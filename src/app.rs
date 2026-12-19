@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use crate::doc_store::{ContentFingerprint, HashingIoWriter, write_io_str_with_ending};
+use crate::doc_store::{
+    ContentFingerprint, FingerprintSnapshot, HashingIoWriter, write_io_str_with_ending,
+};
 use crate::document::*;
 use crate::i18n::{
     Language, error_open_dialog, error_read_file, error_save_dialog, error_save_file, strings,
@@ -192,6 +194,201 @@ pub(crate) struct State {
     pub(crate) next_focus_seq: u64,
     pub(crate) tab_tear: Option<TabTearSession>,
     pub(crate) primary_handle: Option<rune::AppHandle<State>>,
+    pub(crate) dirty_worker: DirtyReconcileWorker,
+}
+
+pub(crate) struct DirtyReconcileJob {
+    pub(crate) tab_id: u64,
+    pub(crate) edit_rev: u64,
+    pub(crate) generation: u64,
+    pub(crate) snapshot: FingerprintSnapshot,
+    pub(crate) wake_handle: Option<rune::AppHandle<State>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DirtyReconcileResult {
+    pub(crate) tab_id: u64,
+    pub(crate) edit_rev: u64,
+    pub(crate) generation: u64,
+    pub(crate) fingerprint: ContentFingerprint,
+}
+
+struct DirtyReconcileWorkerInner {
+    pending: BTreeMap<u64, DirtyReconcileJob>,
+    completed: Vec<DirtyReconcileResult>,
+    in_flight: bool,
+    shutdown: bool,
+    #[cfg(test)]
+    jobs_completed: usize,
+}
+
+pub(crate) struct DirtyReconcileWorker {
+    shared: Arc<(Mutex<DirtyReconcileWorkerInner>, Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Default for DirtyReconcileWorker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DirtyReconcileWorker {
+    pub(crate) fn new() -> Self {
+        Self {
+            shared: Arc::new((
+                Mutex::new(DirtyReconcileWorkerInner {
+                    pending: BTreeMap::new(),
+                    completed: Vec::new(),
+                    in_flight: false,
+                    shutdown: false,
+                    #[cfg(test)]
+                    jobs_completed: 0,
+                }),
+                Condvar::new(),
+            )),
+            worker: None,
+        }
+    }
+
+    pub(crate) fn enqueue(&mut self, job: DirtyReconcileJob) {
+        let mut fallback = None;
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            inner.pending.insert(job.tab_id, job);
+            if self.worker.is_none() {
+                let shared = Arc::clone(&self.shared);
+                match std::thread::Builder::new()
+                    .name("mdx-dirty-reconcile".to_owned())
+                    .spawn(move || dirty_reconcile_worker_loop(shared))
+                {
+                    Ok(handle) => {
+                        self.worker = Some(handle);
+                    }
+                    Err(_) => {
+                        fallback = inner.pending.pop_first().map(|(_, j)| j);
+                    }
+                }
+            }
+            cvar.notify_all();
+        }
+        if let Some(job) = fallback {
+            let fingerprint = job.snapshot.compute();
+            let (lock, cvar) = &*self.shared;
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            inner.completed.push(DirtyReconcileResult {
+                tab_id: job.tab_id,
+                edit_rev: job.edit_rev,
+                generation: job.generation,
+                fingerprint,
+            });
+            #[cfg(test)]
+            {
+                inner.jobs_completed += 1;
+            }
+            cvar.notify_all();
+        }
+    }
+
+    pub(crate) fn drain_completed(&self) -> Vec<DirtyReconcileResult> {
+        let (lock, _) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut inner.completed)
+    }
+
+    pub(crate) fn has_pending_or_in_flight(&self) -> bool {
+        let (lock, _) = &*self.shared;
+        let inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        inner.in_flight || !inner.pending.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush(&self) {
+        if self.worker.is_none() {
+            return;
+        }
+        let (lock, cvar) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while inner.in_flight || !inner.pending.is_empty() {
+            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_worker(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn jobs_completed(&self) -> usize {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .jobs_completed
+    }
+}
+
+fn dirty_reconcile_worker_loop(shared: Arc<(Mutex<DirtyReconcileWorkerInner>, Condvar)>) {
+    let (lock, cvar) = &*shared;
+    loop {
+        let job = {
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some((_, job)) = inner.pending.pop_first() {
+                    inner.in_flight = true;
+                    break Some(job);
+                }
+                if inner.shutdown {
+                    break None;
+                }
+                inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let Some(job) = job else {
+            break;
+        };
+        let fingerprint = job.snapshot.compute();
+        let wake_handle = job.wake_handle;
+        {
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !inner.pending.contains_key(&job.tab_id) {
+                inner.completed.push(DirtyReconcileResult {
+                    tab_id: job.tab_id,
+                    edit_rev: job.edit_rev,
+                    generation: job.generation,
+                    fingerprint,
+                });
+            }
+            inner.in_flight = false;
+            #[cfg(test)]
+            {
+                inner.jobs_completed += 1;
+            }
+            if inner.pending.is_empty() {
+                cvar.notify_all();
+            }
+        }
+        if let Some(handle) = wake_handle {
+            handle.update_if(|s, _tx| s.apply_completed_dirty_reconciles());
+        }
+    }
+}
+
+impl Drop for DirtyReconcileWorker {
+    fn drop(&mut self) {
+        let Some(handle) = self.worker.take() else {
+            return;
+        };
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            inner.shutdown = true;
+            inner.pending.clear();
+            cvar.notify_all();
+        }
+        let _ = handle.join();
+    }
 }
 
 impl Default for State {
@@ -233,6 +430,7 @@ impl Default for State {
             next_focus_seq: 2,
             tab_tear: None,
             primary_handle: None,
+            dirty_worker: DirtyReconcileWorker::new(),
         }
     }
 }
@@ -717,8 +915,47 @@ impl State {
         }
     }
 
-    pub(crate) fn poll_dirty_reconciles(&mut self, now: f64, tx: &mut Tx) {
+    pub(crate) fn apply_completed_dirty_reconciles(&mut self) -> bool {
+        let results = self.dirty_worker.drain_completed();
+        if results.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for res in results {
+            if let Some(doc) = self
+                .tabs
+                .iter_mut()
+                .find(|t| t.id == res.tab_id)
+                .and_then(Tab::as_document_mut)
+            {
+                if doc.apply_dirty_fingerprint(res.edit_rev, res.generation, res.fingerprint) {
+                    changed = true;
+                }
+                continue;
+            }
+            for slot in self.other_windows.values_mut() {
+                if let Some(doc) = slot
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.id == res.tab_id)
+                    .and_then(Tab::as_document_mut)
+                {
+                    if doc.apply_dirty_fingerprint(res.edit_rev, res.generation, res.fingerprint) {
+                        changed = true;
+                    }
+                    break;
+                }
+            }
+        }
+        changed
+    }
+
+    pub(crate) fn poll_dirty_reconciles(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let changed = self.apply_completed_dirty_reconciles();
+        let wake_handle = self.primary_handle.clone();
+        let mut to_enqueue: Vec<DirtyReconcileJob> = Vec::new();
         for tab in &mut self.tabs {
+            let tab_id = tab.id;
             let Some(doc) = tab.as_document_mut() else {
                 continue;
             };
@@ -732,7 +969,14 @@ impl State {
                     tx.wake_at(due);
                 }
                 Some(due) if now >= due => {
-                    doc.reconcile_dirty_flag();
+                    let (edit_rev, generation, snapshot) = doc.prepare_async_dirty_reconcile();
+                    to_enqueue.push(DirtyReconcileJob {
+                        tab_id,
+                        edit_rev,
+                        generation,
+                        snapshot,
+                        wake_handle: wake_handle.clone(),
+                    });
                 }
                 Some(_) => {}
             }
@@ -742,6 +986,7 @@ impl State {
                 continue;
             }
             for tab in &mut slot.tabs {
+                let tab_id = tab.id;
                 let Some(doc) = tab.as_document_mut() else {
                     continue;
                 };
@@ -755,18 +1000,33 @@ impl State {
                         tx.wake_at(due);
                     }
                     Some(due) if now >= due => {
-                        doc.reconcile_dirty_flag();
+                        let (edit_rev, generation, snapshot) = doc.prepare_async_dirty_reconcile();
+                        to_enqueue.push(DirtyReconcileJob {
+                            tab_id,
+                            edit_rev,
+                            generation,
+                            snapshot,
+                            wake_handle: wake_handle.clone(),
+                        });
                     }
                     Some(_) => {}
                 }
             }
         }
+        for job in to_enqueue {
+            self.dirty_worker.enqueue(job);
+        }
+        if self.primary_handle.is_none() && self.dirty_worker.has_pending_or_in_flight() {
+            tx.wake_after(Duration::from_millis(16));
+        }
+        changed
     }
 
     pub(crate) fn reconcile_all_dirty_flags(&mut self) {
+        self.apply_completed_dirty_reconciles();
         for tab in &mut self.tabs {
             if let Some(doc) = tab.as_document_mut()
-                && doc.dirty_reconcile_pending
+                && doc.needs_dirty_reconcile()
             {
                 doc.reconcile_dirty_flag();
             }
@@ -777,7 +1037,7 @@ impl State {
             }
             for tab in &mut slot.tabs {
                 if let Some(doc) = tab.as_document_mut()
-                    && doc.dirty_reconcile_pending
+                    && doc.needs_dirty_reconcile()
                 {
                     doc.reconcile_dirty_flag();
                 }
@@ -1114,6 +1374,7 @@ fn write_document_to_path_for_tab_loaded(s: &mut State, tab_id: u64, path: PathB
                 doc.cached_dirty = false;
                 doc.dirty_reconcile_pending = false;
                 doc.dirty_reconcile_at = None;
+                doc.dirty_reconcile_in_flight = None;
             }
             let active_id = s.tabs[s.active].id;
             let mut i = 0usize;
@@ -1415,9 +1676,9 @@ pub(crate) fn handle_window_geometry(s: &mut State, geometry: WindowGeometry, tx
 
 pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.poll_window_config_save(now);
-    s.poll_dirty_reconciles(now, tx);
+    let dirty_changed = s.poll_dirty_reconciles(now, tx);
     s.poll_stale_tab_tear();
     let default_editor_changed = s.poll_default_editor(tx);
     let updater_changed = s.updater.poll(now, tx);
-    default_editor_changed || updater_changed
+    dirty_changed || default_editor_changed || updater_changed
 }

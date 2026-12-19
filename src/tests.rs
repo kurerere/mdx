@@ -7022,6 +7022,280 @@ mod suite {
     }
 
     #[test]
+    fn async_dirty_reconcile_preview_and_source_lf_and_crlf() {
+        for (line_sep, expected_ending) in [("\n", LineEnding::Lf), ("\r\n", LineEnding::CrLf)] {
+            // 1. Large Preview document (> 64 blocks): edit then manually revert back to saved.
+            let mut md = String::new();
+            for i in 0..80 {
+                if i > 0 {
+                    md.push_str(line_sep);
+                    md.push_str(line_sep);
+                }
+                md.push_str(&format!("# Heading {i}"));
+            }
+            md.push_str(line_sep);
+            let mut doc = OpenDocument::file(md, PathBuf::from("large-preview.md"));
+            assert_eq!(doc.line_ending, expected_ending);
+            assert!(!doc.is_dirty());
+
+            let target_id = doc.blocks.id_at(10).unwrap();
+            if let Some(EditorBlock::Rich { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(target_id)
+            {
+                edit.text.push_str(" extra");
+            }
+            doc.mark_blocks_modified();
+            assert!(doc.is_dirty());
+            assert!(doc.dirty_reconcile_pending);
+
+            // Manually revert the text without undo so saved_rev != Some(edit_rev).
+            if let Some(EditorBlock::Rich { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(target_id)
+            {
+                edit.text.truncate(edit.text.len() - " extra".len());
+            }
+            doc.mark_blocks_modified();
+            assert!(doc.is_dirty());
+            assert!(doc.dirty_reconcile_pending);
+
+            let mut st = State {
+                tabs: vec![Tab::document(1, doc)],
+                active: 0,
+                ..Default::default()
+            };
+            let mut tx = Tx::default();
+            poll_app(&mut st, 1.0, &mut tx);
+            assert!(open_document(&st).dirty_reconcile_pending);
+
+            // Debounce expires -> dispatched to background worker.
+            poll_app(&mut st, 1.0 + DIRTY_RECONCILE_DEBOUNCE_SECS + 0.05, &mut tx);
+            assert!(!open_document(&st).dirty_reconcile_pending);
+            assert!(st.dirty_worker.has_worker());
+
+            // Wait for worker completion and poll to apply result.
+            st.dirty_worker.flush();
+            let flipped = poll_app(&mut st, 1.0 + DIRTY_RECONCILE_DEBOUNCE_SECS + 0.1, &mut tx);
+            assert!(
+                flipped,
+                "dirty flag should flip back to false for {expected_ending:?}"
+            );
+            assert!(!open_document(&st).is_dirty());
+            assert_eq!(
+                open_document(&st).saved_rev,
+                Some(open_document(&st).edit_rev)
+            );
+            assert!(open_document(&st).dirty_reconcile_in_flight.is_none());
+
+            // 2. Large Source document (> 8 KiB): edit, stay dirty, then revert and become clean.
+            let mut src = String::new();
+            for i in 0..400 {
+                src.push_str(&format!(
+                    "Line {i:03} with enough content to exceed 8 KiB.{line_sep}"
+                ));
+            }
+            assert!(src.len() > INLINE_FINGERPRINT_MAX_BYTES);
+            let mut sdoc = OpenDocument::file(src, PathBuf::from("large-source.md"));
+            sdoc.switch_to_source();
+            assert_eq!(sdoc.line_ending, expected_ending);
+            assert!(!sdoc.is_dirty());
+
+            sdoc.edit.text.push_str("modified");
+            sdoc.mark_source_modified();
+            assert!(sdoc.is_dirty());
+            assert!(sdoc.dirty_reconcile_pending);
+
+            let mut st2 = State {
+                tabs: vec![Tab::document(2, sdoc)],
+                active: 0,
+                ..Default::default()
+            };
+            let mut tx2 = Tx::default();
+            poll_app(&mut st2, 2.0, &mut tx2);
+            poll_app(
+                &mut st2,
+                2.0 + DIRTY_RECONCILE_DEBOUNCE_SECS + 0.05,
+                &mut tx2,
+            );
+            st2.dirty_worker.flush();
+            let flipped_dirty = poll_app(
+                &mut st2,
+                2.0 + DIRTY_RECONCILE_DEBOUNCE_SECS + 0.1,
+                &mut tx2,
+            );
+            assert!(!flipped_dirty, "still dirty, so no flip");
+            assert!(open_document(&st2).is_dirty());
+
+            // Now revert source edit manually.
+            {
+                let d = open_document_mut(&mut st2);
+                let len = d.edit.text.len();
+                d.edit.text.truncate(len - "modified".len());
+                d.mark_source_modified();
+            }
+            poll_app(&mut st2, 3.0, &mut tx2);
+            poll_app(
+                &mut st2,
+                3.0 + DIRTY_RECONCILE_DEBOUNCE_SECS + 0.05,
+                &mut tx2,
+            );
+            st2.dirty_worker.flush();
+            let flipped_clean = poll_app(
+                &mut st2,
+                3.0 + DIRTY_RECONCILE_DEBOUNCE_SECS + 0.1,
+                &mut tx2,
+            );
+            assert!(flipped_clean);
+            assert!(!open_document(&st2).is_dirty());
+            assert_eq!(
+                open_document(&st2).saved_rev,
+                Some(open_document(&st2).edit_rev)
+            );
+        }
+    }
+
+    #[test]
+    fn async_dirty_reconcile_undo_back_to_saved_and_sync_close_check() {
+        let mut md = String::new();
+        for i in 0..80 {
+            if i > 0 {
+                md.push_str("\n\n");
+            }
+            md.push_str(&format!("# Heading {i}"));
+        }
+        md.push('\n');
+        let mut doc = OpenDocument::file(md, PathBuf::from("large-undo.md"));
+        let target_id = doc.blocks.id_at(5).unwrap();
+        doc.ensure_edit_snapshot(target_id, None);
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(target_id) {
+            edit.text.push_str(" Changed");
+        }
+        doc.mark_blocks_modified();
+        doc.commit_edit_snapshot(target_id, None, false);
+        assert!(doc.is_dirty());
+        assert!(doc.dirty_reconcile_pending);
+
+        // Undo back to saved clears dirty immediately without needing async worker.
+        let mut tx = Tx::default();
+        assert!(doc.apply_undo(&mut tx));
+        assert!(!doc.is_dirty());
+        assert!(!doc.dirty_reconcile_pending);
+        assert!(doc.dirty_reconcile_in_flight.is_none());
+
+        // Redo marks dirty again.
+        assert!(doc.apply_redo(&mut tx));
+        assert!(doc.is_dirty());
+        assert!(doc.dirty_reconcile_pending);
+
+        // Revert manually, dispatch async reconcile, then immediately invoke
+        // reconcile_all_dirty_flags() before draining worker results to verify
+        // close/quit confirmation (`dirty_tabs_for`) is synchronously accurate.
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(target_id) {
+            edit.text.truncate(edit.text.len() - " Changed".len());
+        }
+        doc.mark_blocks_modified();
+        let mut st = State {
+            tabs: vec![Tab::document(1, doc)],
+            active: 0,
+            ..Default::default()
+        };
+        poll_app(&mut st, 1.0, &mut tx);
+        poll_app(&mut st, 1.0 + DIRTY_RECONCILE_DEBOUNCE_SECS + 0.05, &mut tx);
+        // Even if the async job is in-flight, reconcile_all_dirty_flags resolves accurately.
+        st.reconcile_all_dirty_flags();
+        assert!(
+            st.dirty_tabs_for(UnsavedConfirmAction::CloseTab(1))
+                .is_empty()
+        );
+        assert!(!open_document(&st).is_dirty());
+        assert!(!open_document(&st).needs_dirty_reconcile());
+    }
+
+    #[test]
+    fn async_dirty_reconcile_discards_stale_results_and_coalesces_worker() {
+        let mut md = String::new();
+        for i in 0..80 {
+            if i > 0 {
+                md.push_str("\n\n");
+            }
+            md.push_str(&format!("Paragraph {i}"));
+        }
+        md.push('\n');
+        let mut doc = OpenDocument::file(md, PathBuf::from("stale.md"));
+        let target_id = doc.blocks.id_at(0).unwrap();
+
+        // Edit then revert so the dispatched snapshot matches saved_fingerprint.
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(target_id) {
+            edit.text.push_str(" tmp");
+        }
+        doc.mark_blocks_modified();
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(target_id) {
+            edit.text.truncate(edit.text.len() - " tmp".len());
+        }
+        doc.mark_blocks_modified();
+
+        let mut st = State {
+            tabs: vec![Tab::document(1, doc)],
+            active: 0,
+            ..Default::default()
+        };
+        let mut tx = Tx::default();
+        poll_app(&mut st, 1.0, &mut tx);
+        // Dispatch snapshot for edit_rev = 2 (which is actually clean).
+        poll_app(&mut st, 1.0 + DIRTY_RECONCILE_DEBOUNCE_SECS + 0.05, &mut tx);
+        let (dispatched_rev, dispatched_gen) = open_document(&st)
+            .dirty_reconcile_in_flight
+            .expect("job should be in flight");
+        st.dirty_worker.flush();
+
+        // Before applying the completed result, a newer edit arrives!
+        {
+            let d = open_document_mut(&mut st);
+            if let Some(EditorBlock::Rich { edit, .. }) = d.blocks.materialize_by_id_mut(target_id)
+            {
+                edit.text.push_str(" newer");
+            }
+            d.mark_blocks_modified();
+        }
+        assert!(open_document(&st).edit_rev > dispatched_rev);
+
+        // Applying the stale completed result must be discarded and keep doc dirty.
+        assert!(!st.apply_completed_dirty_reconciles());
+        assert!(open_document(&st).is_dirty());
+        assert!(open_document(&st).dirty_reconcile_pending);
+
+        // Generation guard: even if a stale result somehow arrives with the same edit_rev
+        // but an older generation (e.g. after undo + different edit), it must be discarded.
+        {
+            let d = open_document_mut(&mut st);
+            let cur_rev = d.edit_rev;
+            let saved_fp = d.saved_fingerprint;
+            assert!(!d.apply_dirty_fingerprint(cur_rev, dispatched_gen, saved_fp));
+            assert!(d.is_dirty());
+        }
+
+        // Bounded/coalesced worker: enqueueing many rapid jobs for the same tab uses a single worker.
+        let before_completed = st.dirty_worker.jobs_completed();
+        for i in 0..20u64 {
+            st.dirty_worker.enqueue(DirtyReconcileJob {
+                tab_id: 999,
+                edit_rev: i + 1,
+                generation: i + 1,
+                snapshot: FingerprintSnapshot::Source {
+                    text: format!("snapshot {i}"),
+                    line_ending: LineEnding::Lf,
+                },
+                wake_handle: None,
+            });
+        }
+        st.dirty_worker.flush();
+        assert!(st.dirty_worker.has_worker());
+        assert!(st.dirty_worker.jobs_completed() > before_completed);
+        let results = st.dirty_worker.drain_completed();
+        assert!(!results.is_empty());
+        assert_eq!(results.last().unwrap().edit_rev, 20);
+    }
+
+    #[test]
     fn document_undo_and_redo_work_across_typing_splits_selections_slash_tables_and_source() {
         let initial = "# Title\n\nFirst para\n\nSecond para\n\n| A | B |\n|:--|:--|\n| 1 | 2 |\n";
         let path = temp_markdown("undo-redo", initial);

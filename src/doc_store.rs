@@ -2009,6 +2009,69 @@ impl BlockStore {
         hasher.finish()
     }
 
+    pub(crate) fn fingerprint_snapshot(&self, line_ending: LineEnding) -> FingerprintSnapshot {
+        if !self.touched {
+            return FingerprintSnapshot::UntouchedRaw {
+                raw_source: Arc::clone(&self.raw_source),
+            };
+        }
+        let mut slots = Vec::with_capacity(self.slots.len());
+        for slot in &self.slots {
+            match slot {
+                BlockSlot::Raw(meta) => {
+                    let (kind, range) = match &meta.summary {
+                        RawBlockSummary::Rich {
+                            kind: RichBlockKind::Bullet { level, .. },
+                            ..
+                        } => (
+                            RawFingerprintKind::Bullet { level: *level },
+                            meta.block_range.clone(),
+                        ),
+                        RawBlockSummary::Rich {
+                            kind: RichBlockKind::Task { level, .. },
+                            ..
+                        } => (
+                            RawFingerprintKind::Task { level: *level },
+                            meta.block_range.clone(),
+                        ),
+                        RawBlockSummary::Rich {
+                            kind: RichBlockKind::Numbered { level, .. },
+                            ..
+                        } => (
+                            RawFingerprintKind::Numbered { level: *level },
+                            meta.source_range.clone(),
+                        ),
+                        RawBlockSummary::Rich {
+                            kind: RichBlockKind::Paragraph,
+                            ..
+                        } => (
+                            RawFingerprintKind::Other {
+                                is_empty_paragraph: meta.source_range.is_empty(),
+                            },
+                            meta.block_range.clone(),
+                        ),
+                        _ => (
+                            RawFingerprintKind::Other {
+                                is_empty_paragraph: false,
+                            },
+                            meta.block_range.clone(),
+                        ),
+                    };
+                    slots.push(FingerprintSlot::Raw { kind, range });
+                }
+                BlockSlot::Edited(block) => {
+                    slots.push(FingerprintSlot::Edited(block.clone()));
+                }
+            }
+        }
+        FingerprintSnapshot::Blocks {
+            raw_source: Arc::clone(&self.raw_source),
+            ref_defs: self.ref_defs.clone(),
+            slots,
+            line_ending,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn content_fingerprint(&self) -> ContentFingerprint {
         self.content_fingerprint_with_ending(LineEnding::Lf)
@@ -2018,6 +2081,177 @@ impl BlockStore {
     pub(crate) fn is_raw_at(&self, idx: usize) -> bool {
         matches!(self.slots.get(idx), Some(BlockSlot::Raw(_)))
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RawFingerprintKind {
+    Bullet { level: u8 },
+    Task { level: u8 },
+    Numbered { level: u8 },
+    Other { is_empty_paragraph: bool },
+}
+
+pub(crate) enum FingerprintSlot {
+    Raw {
+        kind: RawFingerprintKind,
+        range: Range<usize>,
+    },
+    Edited(Box<EditorBlock>),
+}
+
+impl FingerprintSlot {
+    fn is_list(&self) -> bool {
+        match self {
+            Self::Raw { kind, .. } => matches!(
+                kind,
+                RawFingerprintKind::Bullet { .. }
+                    | RawFingerprintKind::Task { .. }
+                    | RawFingerprintKind::Numbered { .. }
+            ),
+            Self::Edited(block) => matches!(block.kind_tag(), BlockKindTag::Rich(k) if k.is_list()),
+        }
+    }
+}
+
+pub(crate) enum FingerprintSnapshot {
+    Source {
+        text: String,
+        line_ending: LineEnding,
+    },
+    UntouchedRaw {
+        raw_source: Arc<str>,
+    },
+    Blocks {
+        raw_source: Arc<str>,
+        ref_defs: String,
+        slots: Vec<FingerprintSlot>,
+        line_ending: LineEnding,
+    },
+}
+
+impl FingerprintSnapshot {
+    pub(crate) fn compute(&self) -> ContentFingerprint {
+        match self {
+            Self::Source { text, line_ending } => fingerprint_str_with_ending(text, *line_ending),
+            Self::UntouchedRaw { raw_source } => ContentFingerprint::of_str(raw_source),
+            Self::Blocks {
+                raw_source,
+                ref_defs,
+                slots,
+                line_ending,
+            } => {
+                let mut hasher = FingerprintHasher::new();
+                match line_ending {
+                    LineEnding::Lf => {
+                        let _ = write_fingerprint_slots(&mut hasher, raw_source, ref_defs, slots);
+                    }
+                    LineEnding::CrLf => {
+                        let mut crlf = CrLfFmtWriter::new(&mut hasher);
+                        let _ = write_fingerprint_slots(&mut crlf, raw_source, ref_defs, slots);
+                    }
+                }
+                hasher.finish()
+            }
+        }
+    }
+}
+
+fn write_fingerprint_slots<W: fmt::Write>(
+    out: &mut W,
+    raw_source: &str,
+    ref_defs: &str,
+    slots: &[FingerprintSlot],
+) -> fmt::Result {
+    if slots.is_empty() && ref_defs.trim().is_empty() {
+        return Ok(());
+    }
+    if slots.len() == 1 && ref_defs.trim().is_empty() {
+        let empty_para = match &slots[0] {
+            FingerprintSlot::Edited(block) => matches!(
+                block.as_ref(),
+                EditorBlock::Rich {
+                    kind: RichBlockKind::Paragraph,
+                    edit,
+                    ..
+                } if edit.text.is_empty()
+            ),
+            FingerprintSlot::Raw {
+                kind:
+                    RawFingerprintKind::Other {
+                        is_empty_paragraph: true,
+                    },
+                ..
+            } => true,
+            _ => false,
+        };
+        if empty_para {
+            return Ok(());
+        }
+    }
+
+    let mut ordered_counters = [0usize; 4];
+    let mut prev_list = false;
+    let mut tail_tracker = TailNewlineWriter::new(out);
+
+    for (idx, slot) in slots.iter().enumerate() {
+        let cur_list = slot.is_list();
+        if idx > 0 {
+            if cur_list && prev_list {
+                tail_tracker.write_char('\n')?;
+            } else {
+                tail_tracker.write_str("\n\n")?;
+            }
+        }
+
+        match slot {
+            FingerprintSlot::Edited(block) => {
+                write_editor_block_markdown(&mut tail_tracker, block, &mut ordered_counters)?;
+            }
+            FingerprintSlot::Raw { kind, range } => {
+                if !cur_list {
+                    ordered_counters = [0; 4];
+                }
+                match *kind {
+                    RawFingerprintKind::Bullet { level } | RawFingerprintKind::Task { level } => {
+                        let s = (level as usize).min(3);
+                        for counter in ordered_counters.iter_mut().skip(s) {
+                            *counter = 0;
+                        }
+                        let slice = raw_source.get(range.clone()).unwrap_or("");
+                        tail_tracker.write_str(slice)?;
+                    }
+                    RawFingerprintKind::Numbered { level } => {
+                        let s = (level as usize).min(3);
+                        for counter in ordered_counters.iter_mut().skip(s + 1) {
+                            *counter = 0;
+                        }
+                        ordered_counters[s] += 1;
+                        let n = ordered_counters[s];
+                        let indent = "    ".repeat(level.min(MAX_LIST_LEVEL) as usize);
+                        let body = raw_source.get(range.clone()).unwrap_or("");
+                        write!(tail_tracker, "{indent}{n}. {body}")?;
+                    }
+                    RawFingerprintKind::Other { .. } => {
+                        let slice = raw_source.get(range.clone()).unwrap_or("");
+                        tail_tracker.write_str(slice)?;
+                    }
+                }
+            }
+        }
+
+        prev_list = cur_list;
+    }
+
+    if !ref_defs.trim().is_empty() {
+        if tail_tracker.wrote_any {
+            tail_tracker.write_str("\n\n")?;
+        }
+        tail_tracker.write_str(ref_defs.trim())?;
+    }
+    if tail_tracker.wrote_any && !tail_tracker.ends_with_newline {
+        tail_tracker.write_char('\n')?;
+    }
+    Ok(())
 }
 
 struct CrLfFmtWriter<'a, W: fmt::Write> {
@@ -2249,6 +2483,70 @@ mod tests {
         }
         assert_eq!(io_writer.finish(), expected);
         assert_eq!(sink, sample.as_bytes());
+    }
+
+    #[test]
+    fn fingerprint_snapshot_matches_content_fingerprint_for_lf_and_crlf() {
+        let md_lf = concat!(
+            "# Title\n\n",
+            "Intro paragraph with [link][r1].\n\n",
+            "- Bullet A\n",
+            "- [x] Done task\n",
+            "1. First item\n",
+            "2. Second item\n\n",
+            "```rust\nfn main() {}\n```\n\n",
+            "| H1 | H2 |\n",
+            "| :--- | :--- |\n",
+            "| a | b |\n\n",
+            "---\n\n",
+            "<div>raw html</div>\n\n",
+            "[r1]: https://example.com\n",
+        );
+        let md_crlf = md_lf.replace('\n', "\r\n");
+
+        for (raw, ending) in [
+            (md_lf.to_owned(), LineEnding::Lf),
+            (md_crlf, LineEnding::CrLf),
+        ] {
+            let mut next_id = 1u64;
+            let mut store = BlockStore::from_markdown(raw, &mut next_id);
+
+            // Untouched store matches exactly.
+            assert_eq!(
+                store.fingerprint_snapshot(ending).compute(),
+                store.content_fingerprint_with_ending(ending)
+            );
+
+            // Mutate a subset of blocks so snapshot exercises mixed Raw + Edited slots.
+            if let Some(EditorBlock::Rich { edit, .. }) = store.materialize_mut(1) {
+                edit.text.push_str(" Edited");
+            }
+            if let Some(EditorBlock::Rich { edit, .. }) = store.materialize_mut(4) {
+                edit.text.push_str(" (updated)");
+            }
+            store.mark_touched();
+
+            assert_eq!(
+                store.fingerprint_snapshot(ending).compute(),
+                store.content_fingerprint_with_ending(ending)
+            );
+        }
+
+        // Single empty paragraph edge case.
+        let mut next_id = 1u64;
+        let mut empty_store = BlockStore::from_markdown("hello\n".to_owned(), &mut next_id);
+        if let Some(EditorBlock::Rich { edit, .. }) = empty_store.materialize_mut(0) {
+            edit.text.clear();
+        }
+        empty_store.mark_touched();
+        assert_eq!(
+            empty_store.fingerprint_snapshot(LineEnding::Lf).compute(),
+            empty_store.content_fingerprint_with_ending(LineEnding::Lf)
+        );
+        assert_eq!(
+            empty_store.fingerprint_snapshot(LineEnding::CrLf).compute(),
+            empty_store.content_fingerprint_with_ending(LineEnding::CrLf)
+        );
     }
 
     #[test]

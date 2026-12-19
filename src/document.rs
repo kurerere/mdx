@@ -6,7 +6,8 @@ use crate::app::{TITLEBAR_HEIGHT, file_name};
 use crate::blocks::{self, FenceKind};
 use crate::code_lang::CodeLangPickerState;
 use crate::doc_store::{
-    BlockStore, ContentFingerprint, LineEnding, SearchableBlock, fingerprint_str_with_ending,
+    BlockStore, ContentFingerprint, FingerprintSnapshot, LineEnding, SearchableBlock,
+    fingerprint_str_with_ending,
 };
 use crate::find_replace::{FindReplaceState, MatchLocation, PreparedQuery};
 use crate::format::{LinkPopoverState, rich_target_edit_mut, selection_range};
@@ -118,6 +119,8 @@ pub(crate) struct OpenDocument {
     pub(crate) saved_rev: Option<u64>,
     pub(crate) dirty_reconcile_pending: bool,
     pub(crate) dirty_reconcile_at: Option<f64>,
+    pub(crate) dirty_reconcile_in_flight: Option<(u64, u64)>,
+    pub(crate) dirty_reconcile_gen: u64,
     pub(crate) history: history::DocumentHistory,
     pub(crate) pending_edit_snapshot: Option<(u64, EditorBlock, history::FocusAnchor)>,
     pub(crate) pending_source_snapshot: Option<SourceSnapshot>,
@@ -189,6 +192,8 @@ impl OpenDocument {
             saved_rev: Some(0),
             dirty_reconcile_pending: false,
             dirty_reconcile_at: None,
+            dirty_reconcile_in_flight: None,
+            dirty_reconcile_gen: 0,
             history: history::DocumentHistory::default(),
             pending_edit_snapshot: None,
             pending_source_snapshot: None,
@@ -390,6 +395,52 @@ impl OpenDocument {
         }
     }
 
+    pub(crate) fn needs_dirty_reconcile(&self) -> bool {
+        self.dirty_reconcile_pending || self.dirty_reconcile_in_flight.is_some()
+    }
+
+    pub(crate) fn prepare_async_dirty_reconcile(&mut self) -> (u64, u64, FingerprintSnapshot) {
+        self.dirty_reconcile_gen = self.dirty_reconcile_gen.wrapping_add(1);
+        let edit_rev = self.edit_rev;
+        let generation = self.dirty_reconcile_gen;
+        self.dirty_reconcile_pending = false;
+        self.dirty_reconcile_at = None;
+        self.dirty_reconcile_in_flight = Some((edit_rev, generation));
+        let snapshot = match self.mode {
+            DocumentMode::Source => FingerprintSnapshot::Source {
+                text: self.edit.text.clone(),
+                line_ending: self.line_ending,
+            },
+            DocumentMode::Preview => self.blocks.fingerprint_snapshot(self.line_ending),
+        };
+        (edit_rev, generation, snapshot)
+    }
+
+    pub(crate) fn apply_dirty_fingerprint(
+        &mut self,
+        edit_rev: u64,
+        generation: u64,
+        cur_fp: ContentFingerprint,
+    ) -> bool {
+        if self.edit_rev != edit_rev
+            || self.dirty_reconcile_in_flight != Some((edit_rev, generation))
+        {
+            return false;
+        }
+        self.dirty_reconcile_in_flight = None;
+        let prev_dirty = self.cached_dirty;
+        let dirty = cur_fp != self.saved_fingerprint;
+        self.cached_dirty = dirty;
+        if !dirty {
+            self.saved_rev = Some(self.edit_rev);
+        } else if self.saved_rev == Some(self.edit_rev) {
+            self.saved_rev = None;
+        }
+        self.dirty_reconcile_pending = false;
+        self.dirty_reconcile_at = None;
+        prev_dirty != dirty
+    }
+
     pub(crate) fn reconcile_dirty_flag(&mut self) {
         let cur_fp = match self.mode {
             DocumentMode::Source => fingerprint_str_with_ending(&self.edit.text, self.line_ending),
@@ -406,9 +457,11 @@ impl OpenDocument {
         }
         self.dirty_reconcile_pending = false;
         self.dirty_reconcile_at = None;
+        self.dirty_reconcile_in_flight = None;
     }
 
     pub(crate) fn refresh_dirty_after_edit(&mut self) {
+        self.dirty_reconcile_in_flight = None;
         if self.saved_rev == Some(self.edit_rev) {
             self.cached_dirty = false;
             self.dirty_reconcile_pending = false;
@@ -2919,6 +2972,7 @@ impl OpenDocument {
         self.cached_dirty = false;
         self.dirty_reconcile_pending = false;
         self.dirty_reconcile_at = None;
+        self.dirty_reconcile_in_flight = None;
         self.sync_find_matches();
     }
 
