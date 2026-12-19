@@ -66,8 +66,23 @@ fn rich_unfocused_field(
         .w_full()
         .min_h(font_style.line_height)
         .cursor(Cursor::Text)
+        .focusable(true)
+        .press_on_return()
         .on_layout_tx(move |s: &mut State, rect, tx| {
             record_rich_field_layout(s, doc_tab_id, block_id, rect, tx);
+        })
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            if tx.mods().shift {
+                return;
+            }
+            if let Some(doc) = s.active_document_mut() {
+                if doc.focused_block == Some(block_id) || doc.selection.is_some() {
+                    return;
+                }
+                doc.focus_rich_block(block_id, None);
+                doc.bump_block_rev(block_id);
+                tx.focus(format!("rich-block-{block_id}"), false);
+            }
         })
         .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
             if d.phase != Phase::Down {
@@ -197,7 +212,7 @@ fn rich_unfocused_field(
                 .fill(k.selection()),
         );
     }
-    box_el
+    k.focus_ring(box_el, 2.0, 2.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -246,15 +261,11 @@ fn rich_focused_field(
                 .map_or(&mut doc.fallback_edit, |(_, _, e)| e)
         })
         .on_focus_change(move |s: &mut State, focused, _| {
-            if let Some(doc) = s.active_document_mut() {
-                if focused {
-                    doc.blocks.clear_focus_except(Some(block_id));
-                    doc.focused_block = Some(block_id);
-                    doc.active_code_block = None;
-                    doc.block_menu = None;
-                } else if doc.focused_block == Some(block_id) && doc.link_popover.is_none() {
-                    doc.format_block_picker = false;
-                }
+            if focused && let Some(doc) = s.active_document_mut() {
+                doc.blocks.clear_focus_except(Some(block_id));
+                doc.focused_block = Some(block_id);
+                doc.active_code_block = None;
+                doc.block_menu = None;
             }
         })
         .on_input_selection(move |s: &mut State, _| {
@@ -292,7 +303,7 @@ fn rich_focused_field(
                     if !apply_block_input_rule(kind, edit) {
                         apply_inline_input_rule(edit);
                     }
-                    if *kind != prev_kind || kind.is_numbered() {
+                    if *kind != prev_kind {
                         full_refresh = true;
                     }
                     if let Some(rest) = edit.text.strip_prefix('/')
@@ -340,7 +351,7 @@ fn rich_focused_field(
                     if let Some((_, kind, edit)) = find_rich_block_mut(&mut doc.blocks, block_id) {
                         let prev_kind = *kind;
                         apply_block_input_rule(kind, edit);
-                        full_refresh = *kind != prev_kind || kind.is_numbered();
+                        full_refresh = *kind != prev_kind;
                     }
                     doc.bump_block_rev(block_id);
                     if full_refresh {
@@ -856,20 +867,29 @@ fn wrap_rich_container(
             };
             let mut checkbox = row()
                 .key(format!("task-check-{block_id}"))
-                .role("button")
-                .label(if checked {
-                    t.mark_incomplete
-                } else {
-                    t.mark_complete
-                })
                 .w(16.0)
                 .h(16.0)
                 .center()
                 .radius(4.0)
                 .fill(box_bg)
-                .border(1.2, box_border)
-                .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut State| {
+                .border(1.2, box_border);
+            if checked {
+                checkbox = checkbox.child(
+                    icon(&glyphs::CHECK_SMALL, 12.0)
+                        .color(Color::WHITE)
+                        .a11y_hidden(),
+                );
+            }
+            let checkbox = accessible_button(
+                checkbox,
+                if checked {
+                    t.mark_incomplete
+                } else {
+                    t.mark_complete
+                },
+                true,
+                k,
+                move |s: &mut State| {
                     if let Some(doc) = s.active_document_mut() {
                         let snap = doc.snapshot_block_for_history(block_id);
                         if let Some((_, kind, _)) = find_rich_block_mut(&mut doc.blocks, block_id)
@@ -881,14 +901,8 @@ fn wrap_rich_container(
                         doc.mark_blocks_modified();
                         doc.record_block_history(snap, false);
                     }
-                });
-            if checked {
-                checkbox = checkbox.child(
-                    icon(&glyphs::CHECK_SMALL, 12.0)
-                        .color(Color::WHITE)
-                        .a11y_hidden(),
-                );
-            }
+                },
+            );
             row()
                 .w_full()
                 .pl((level as f32) * 20.0)
@@ -1356,20 +1370,28 @@ pub(crate) fn markdown_document(
                     .map(|d| d.target_slot);
                 if idx == total {
                     let drop_at_end = drop_slot == Some(total);
+                    let lang = s.appearance.language;
+                    let append_label = strings(lang).insert_block_below;
                     return memo(
                         format!("doc-append-{doc_tab_id}"),
-                        (total, drop_at_end, dark),
+                        (total, drop_at_end, dark, lang),
                         || {
-                            let append = el()
-                                .w_full()
-                                .min_h(96.0)
-                                .fill(Color::TRANSPARENT)
-                                .cursor(Cursor::Text)
-                                .on_press(|s: &mut State, tx: &mut Tx| {
-                                    if let Some(doc) = s.active_document_mut() {
-                                        doc.append_new_block(tx);
-                                    }
-                                });
+                            let append = row_kit.focus_ring(
+                                el().label(append_label)
+                                    .w_full()
+                                    .min_h(96.0)
+                                    .fill(Color::TRANSPARENT)
+                                    .cursor(Cursor::Text)
+                                    .focusable(true)
+                                    .press_on_return()
+                                    .on_press(|s: &mut State, tx: &mut Tx| {
+                                        if let Some(doc) = s.active_document_mut() {
+                                            doc.append_new_block(tx);
+                                        }
+                                    }),
+                                2.0,
+                                2.0,
+                            );
                             if drop_at_end {
                                 col()
                                     .w_full()
@@ -1453,9 +1475,6 @@ pub(crate) fn markdown_document(
                                     .and_then(|sel| sel.blocks_sel())
                                     .is_some_and(|sel| sel.covers_non_rich(&doc.blocks, idx));
                         let find_sig = doc.find_replace.block_find_sig(block_id);
-                        let find_linear = doc.find_replace.rich_or_code_ranges_for(block_id);
-                        let find_table = doc.find_replace.table_ranges_for(block_id);
-                        let html_active_match = doc.find_replace.html_is_active_match(block_id);
                         #[derive(Hash)]
                         struct RowVersion<E> {
                             idx: usize,
@@ -1502,19 +1521,23 @@ pub(crate) fn markdown_document(
                         let row_key = format!("doc-row-{doc_tab_id}-{block_id}");
                         let build_row = || {
                             let inner = match block {
-                                EditorBlock::Rich { kind, edit, .. } => rich_block_widget(
-                                    doc_tab_id,
-                                    block_id,
-                                    *kind,
-                                    edit,
-                                    ordered_num,
-                                    rich_style,
-                                    focused_here,
-                                    sel_range,
-                                    &find_linear,
-                                    lang,
-                                    &row_kit,
-                                ),
+                                EditorBlock::Rich { kind, edit, .. } => {
+                                    let find_linear =
+                                        doc.find_replace.rich_or_code_ranges_for(block_id);
+                                    rich_block_widget(
+                                        doc_tab_id,
+                                        block_id,
+                                        *kind,
+                                        edit,
+                                        ordered_num,
+                                        rich_style,
+                                        focused_here,
+                                        sel_range,
+                                        &find_linear,
+                                        lang,
+                                        &row_kit,
+                                    )
+                                }
                                 EditorBlock::Code {
                                     language,
                                     fence,
@@ -1535,6 +1558,8 @@ pub(crate) fn markdown_document(
                                             lang,
                                         )
                                     } else {
+                                        let find_linear =
+                                            doc.find_replace.rich_or_code_ranges_for(block_id);
                                         render_code_card(
                                             CodeCardSpec {
                                                 block_id,
@@ -1553,19 +1578,22 @@ pub(crate) fn markdown_document(
                                         )
                                     }
                                 }
-                                EditorBlock::Table { table, .. } => render_table_block(
-                                    doc_tab_id,
-                                    block_id,
-                                    block_rev,
-                                    table,
-                                    rich_style,
-                                    focused_here,
-                                    table_sel,
-                                    &find_table,
-                                    prose_w,
-                                    lang,
-                                    &row_kit,
-                                ),
+                                EditorBlock::Table { table, .. } => {
+                                    let find_table = doc.find_replace.table_ranges_for(block_id);
+                                    render_table_block(
+                                        doc_tab_id,
+                                        block_id,
+                                        block_rev,
+                                        table,
+                                        rich_style,
+                                        focused_here,
+                                        table_sel,
+                                        &find_table,
+                                        prose_w,
+                                        lang,
+                                        &row_kit,
+                                    )
+                                }
                                 EditorBlock::Rule { .. } => col()
                                     .key(format!("rich-rule-{block_id}"))
                                     .w_full()
@@ -1594,7 +1622,7 @@ pub(crate) fn markdown_document(
                                                 .style(style)
                                                 .build(&row_kit),
                                         );
-                                    if html_active_match {
+                                    if doc.find_replace.html_is_active_match(block_id) {
                                         let active_fill = rune::oklch(0.76, 0.17, 65.0).alpha(0.14);
                                         let active_border =
                                             rune::oklch(0.76, 0.17, 65.0).alpha(0.60);

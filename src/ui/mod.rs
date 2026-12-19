@@ -18,10 +18,32 @@ use crate::ui::outline::*;
 use crate::ui::preview::*;
 use crate::ui::titlebar::*;
 use crate::updater;
-use rune::{Color, Cursor, Cx, Edge, El, Icon, Spring, SpringPair, Transition, col, el, row, text};
+use rune::{
+    Color, Cursor, Cx, Edge, El, Icon, IntoPressHandler, Spring, SpringPair, Transition, col, el,
+    row, text,
+};
 use rune_kit::{
     ControlSize, DialogMetrics, IconButton, IconButtonVariant, Kit, MarkdownStyle, TextAreaMetrics,
 };
+
+pub(crate) fn accessible_button<M>(
+    el: El,
+    label: impl Into<String>,
+    enabled: bool,
+    k: &Kit,
+    on_press: impl IntoPressHandler<M>,
+) -> El {
+    let button = el.role("button").label(label);
+    if !enabled {
+        return button.disabled(true);
+    }
+    let button = button
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .on_press(on_press);
+    k.focus_ring(button, 2.0, 2.0)
+}
 
 pub(crate) const PROSE_MAX_WIDTH: f32 = 760.0;
 pub(crate) const GUTTER_WIDTH: f32 = 68.0;
@@ -217,6 +239,8 @@ pub(crate) fn document_area(
         body = body.child(outline_minimap(
             &document.cached_headings,
             document.active_heading_key(),
+            tab_id,
+            document.structure_rev,
             s.outline_minimap_open,
             body_h,
             cx.is_reduced_motion(),
@@ -356,6 +380,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                                     let (ar, ac) = table.active_cell;
                                     if let Some(cell) = table.cell_mut(ar, ac) {
                                         cell.insert(&md);
+                                        table.mark_cell_dirty(ar, ac);
                                         doc.bump_block_rev(fid);
                                         doc.refresh_single_block_metadata(fid);
                                         doc.mark_blocks_modified();
