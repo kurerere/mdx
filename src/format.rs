@@ -1,3 +1,5 @@
+use std::fs::OpenOptions;
+use std::io::Write as _;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -266,29 +268,55 @@ pub(crate) fn parse_local_image_text(raw: &str) -> Option<PathBuf> {
 }
 
 pub(crate) fn save_pasted_png(png: &[u8], doc_path: &Path) -> std::io::Result<PathBuf> {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    save_pasted_png_with_millis(png, doc_path, millis)
+}
+
+fn save_pasted_png_with_millis(
+    png: &[u8],
+    doc_path: &Path,
+    millis: u128,
+) -> std::io::Result<PathBuf> {
+    const MAX_PASTE_ATTEMPTS: usize = 10_000;
+
     let dir = doc_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
         .join("assets");
     std::fs::create_dir_all(&dir)?;
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
-    let mut seq = 0usize;
-    loop {
+
+    for seq in 0..MAX_PASTE_ATTEMPTS {
         let name = if seq == 0 {
             format!("paste-{millis}.png")
         } else {
             format!("paste-{millis}-{seq}.png")
         };
         let target = dir.join(name);
-        if !target.exists() {
-            std::fs::write(&target, png)?;
-            return Ok(target);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(png) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&target);
+                    return Err(err);
+                }
+                return Ok(target);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
         }
-        seq += 1;
     }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate unique pasted image filename",
+    ))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1007,5 +1035,55 @@ mod tests {
         );
         assert_eq!(outcome, SmartPasteOutcome::Applied);
         assert_eq!(edit.text, "![logo](img/logo.svg)");
+    }
+
+    #[test]
+    fn save_pasted_png_skips_existing_regular_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc_path = dir.path().join("note.md");
+        let assets = dir.path().join("assets");
+        std::fs::create_dir_all(&assets).expect("create assets");
+        let existing = assets.join("paste-999.png");
+        std::fs::write(&existing, b"existing").expect("seed existing image");
+
+        let saved = save_pasted_png_with_millis(b"new-png", &doc_path, 999).expect("save png");
+        assert_eq!(saved, assets.join("paste-999-1.png"));
+        assert_eq!(
+            std::fs::read(&existing).expect("read existing"),
+            b"existing"
+        );
+        assert_eq!(std::fs::read(&saved).expect("read saved"), b"new-png");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_pasted_png_skips_dangling_and_live_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc_path = dir.path().join("note.md");
+        let assets = dir.path().join("assets");
+        std::fs::create_dir_all(&assets).expect("create assets");
+
+        let canary_missing = dir.path().join("canary-missing.png");
+        symlink(&canary_missing, assets.join("paste-123456.png")).expect("plant dangling symlink");
+
+        let canary_existing = dir.path().join("canary-existing.png");
+        std::fs::write(&canary_existing, b"do-not-overwrite").expect("seed canary");
+        symlink(&canary_existing, assets.join("paste-123456-1.png")).expect("plant live symlink");
+
+        let saved =
+            save_pasted_png_with_millis(b"pasted-bytes", &doc_path, 123_456).expect("save png");
+        assert_eq!(saved, assets.join("paste-123456-2.png"));
+        assert_eq!(std::fs::read(&saved).expect("read saved"), b"pasted-bytes");
+        assert!(
+            !canary_missing.exists(),
+            "dangling symlink target must not be created"
+        );
+        assert_eq!(
+            std::fs::read(&canary_existing).expect("read canary"),
+            b"do-not-overwrite",
+            "live symlink target must not be overwritten"
+        );
     }
 }

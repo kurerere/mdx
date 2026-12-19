@@ -1,9 +1,7 @@
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::doc_store::{ContentFingerprint, HashingIoWriter, write_io_str_with_ending};
 use crate::document::*;
@@ -945,7 +943,6 @@ pub(crate) fn write_document_to_path_for_tab(s: &mut State, tab_id: u64, path: P
 }
 
 fn write_document_to_path_for_tab_loaded(s: &mut State, tab_id: u64, path: PathBuf) -> bool {
-    static NEXT_SAVE_TMP: AtomicU64 = AtomicU64::new(1);
     let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id) else {
         return false;
     };
@@ -964,37 +961,40 @@ fn write_document_to_path_for_tab_loaded(s: &mut State, tab_id: u64, path: PathB
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let seq = NEXT_SAVE_TMP.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".mdx-save-{}-{seq}.tmp", std::process::id()));
 
     let write_res: std::io::Result<ContentFingerprint> = (|| {
         let Some(doc) = s.tabs[tab_idx].as_document() else {
             return Err(std::io::Error::other("no target document"));
         };
-        let file = File::create(&tmp_path)?;
-        let mut writer = HashingIoWriter::new(BufWriter::new(file));
-        match doc.mode {
-            DocumentMode::Source => {
-                writer = write_io_str_with_ending(writer, &doc.edit.text, doc.line_ending)?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".mdx-save-")
+            .suffix(".tmp")
+            .tempfile_in(parent)?;
+        let fp = {
+            let mut writer = HashingIoWriter::new(BufWriter::new(tmp.as_file_mut()));
+            match doc.mode {
+                DocumentMode::Source => {
+                    writer = write_io_str_with_ending(writer, &doc.edit.text, doc.line_ending)?;
+                }
+                DocumentMode::Preview => {
+                    writer = doc
+                        .blocks
+                        .write_markdown_io_with_ending(writer, doc.line_ending)?;
+                }
             }
-            DocumentMode::Preview => {
-                writer = doc
-                    .blocks
-                    .write_markdown_io_with_ending(writer, doc.line_ending)?;
-            }
-        }
-        writer.flush()?;
-        let (buf, fp) = writer.into_parts();
-        let file = buf
-            .into_inner()
-            .map_err(std::io::IntoInnerError::into_error)?;
-        file.sync_all()?;
-        drop(file);
+            writer.flush()?;
+            let (buf, fp) = writer.into_parts();
+            let _ = buf
+                .into_inner()
+                .map_err(std::io::IntoInnerError::into_error)?;
+            fp
+        };
+        tmp.as_file().sync_all()?;
         #[cfg(unix)]
         if let Ok(meta) = std::fs::metadata(&target_path) {
-            let _ = std::fs::set_permissions(&tmp_path, meta.permissions());
+            let _ = tmp.as_file().set_permissions(meta.permissions());
         }
-        std::fs::rename(&tmp_path, &target_path)?;
+        tmp.persist(&target_path).map_err(|e| e.error)?;
         Ok(fp)
     })();
 
@@ -1034,7 +1034,6 @@ fn write_document_to_path_for_tab_loaded(s: &mut State, tab_id: u64, path: PathB
             true
         }
         Err(e) => {
-            let _ = std::fs::remove_file(&tmp_path);
             s.error = Some(error_save_file(
                 s.appearance.language,
                 &file_name(&path),
