@@ -49,9 +49,107 @@ pub(crate) enum HistoryOp {
         to: usize,
     },
     SourceText {
-        before: String,
-        after: String,
+        start: usize,
+        removed: String,
+        inserted: String,
     },
+}
+
+/// Computes a contiguous UTF-8 byte-range patch `(start, removed, inserted)`
+/// transforming `before` into `after`.
+pub(crate) fn diff_source_text(before: &str, after: &str) -> (usize, String, String) {
+    let b = before.as_bytes();
+    let a = after.as_bytes();
+    let min_len = b.len().min(a.len());
+
+    let mut prefix = 0usize;
+    while prefix + 4096 <= min_len && b[prefix..prefix + 4096] == a[prefix..prefix + 4096] {
+        prefix += 4096;
+    }
+    while prefix + 64 <= min_len && b[prefix..prefix + 64] == a[prefix..prefix + 64] {
+        prefix += 64;
+    }
+    while prefix < min_len && b[prefix] == a[prefix] {
+        prefix += 1;
+    }
+    prefix = before.floor_char_boundary(prefix);
+
+    let max_suffix = (b.len() - prefix).min(a.len() - prefix);
+    let mut suffix = 0usize;
+    while suffix + 4096 <= max_suffix
+        && b[b.len() - suffix - 4096..b.len() - suffix]
+            == a[a.len() - suffix - 4096..a.len() - suffix]
+    {
+        suffix += 4096;
+    }
+    while suffix + 64 <= max_suffix
+        && b[b.len() - suffix - 64..b.len() - suffix] == a[a.len() - suffix - 64..a.len() - suffix]
+    {
+        suffix += 64;
+    }
+    while suffix < max_suffix && b[b.len() - 1 - suffix] == a[a.len() - 1 - suffix] {
+        suffix += 1;
+    }
+    while suffix > 0
+        && (!before.is_char_boundary(b.len() - suffix) || !after.is_char_boundary(a.len() - suffix))
+    {
+        suffix -= 1;
+    }
+
+    let b_end = b.len() - suffix;
+    let a_end = a.len() - suffix;
+    (
+        prefix,
+        before[prefix..b_end].to_owned(),
+        after[prefix..a_end].to_owned(),
+    )
+}
+
+/// Composes two adjacent or overlapping `SourceText` patches in place in O(delta) time.
+/// Returns `false` if the patches are disjoint (separated by untouched bytes).
+fn compose_source_patch(
+    top_start: &mut usize,
+    top_removed: &mut String,
+    top_inserted: &mut String,
+    new_start: usize,
+    new_removed: &str,
+    new_inserted: &str,
+) -> bool {
+    let s1 = *top_start;
+    let Some(e1) = s1.checked_add(top_inserted.len()) else {
+        return false;
+    };
+    let s2 = new_start;
+    let Some(e2) = s2.checked_add(new_removed.len()) else {
+        return false;
+    };
+    if s2 > e1 || e2 < s1 {
+        return false;
+    }
+
+    let left_len = s1.saturating_sub(s2);
+    let right_len = e2.saturating_sub(e1);
+    let right_start = new_removed.len() - right_len;
+    let ov_start = s2.saturating_sub(s1);
+    let ov_end = (e2 - s1).min(top_inserted.len());
+
+    if !new_removed.is_char_boundary(left_len)
+        || !new_removed.is_char_boundary(right_start)
+        || !top_inserted.is_char_boundary(ov_start)
+        || !top_inserted.is_char_boundary(ov_end)
+    {
+        return false;
+    }
+
+    if left_len > 0 {
+        top_removed.insert_str(0, &new_removed[..left_len]);
+    }
+    if right_len > 0 {
+        top_removed.push_str(&new_removed[right_start..]);
+    }
+    top_inserted.replace_range(ov_start..ov_end, new_inserted);
+    *top_start = s1.min(s2);
+    true
 }
 
 #[derive(Clone, Debug)]
@@ -98,7 +196,9 @@ impl DocumentHistory {
                         ..
                     },
                 ) if top_idx == new_idx && top_before.len() == 1 && new_after.len() == 1 => {
-                    *top_after = new_after.clone();
+                    if let HistoryOp::SpliceBlocks { after, .. } = entry.op {
+                        *top_after = after;
+                    }
                     top.after_rev = entry.after_rev;
                     top.after_focus = entry.after_focus;
                     top.timestamp_ms = entry.timestamp_ms;
@@ -106,17 +206,29 @@ impl DocumentHistory {
                 }
                 (
                     HistoryOp::SourceText {
-                        after: top_after, ..
+                        start: top_start,
+                        removed: top_removed,
+                        inserted: top_inserted,
                     },
                     HistoryOp::SourceText {
-                        after: new_after, ..
+                        start: new_start,
+                        removed: new_removed,
+                        inserted: new_inserted,
                     },
                 ) => {
-                    *top_after = new_after.clone();
-                    top.after_rev = entry.after_rev;
-                    top.after_focus = entry.after_focus;
-                    top.timestamp_ms = entry.timestamp_ms;
-                    return;
+                    if compose_source_patch(
+                        top_start,
+                        top_removed,
+                        top_inserted,
+                        *new_start,
+                        new_removed,
+                        new_inserted,
+                    ) {
+                        top.after_rev = entry.after_rev;
+                        top.after_focus = entry.after_focus;
+                        top.timestamp_ms = entry.timestamp_ms;
+                        return;
+                    }
                 }
                 _ => {}
             }
@@ -128,19 +240,19 @@ impl DocumentHistory {
         self.undo_stack.push_back(entry);
     }
 
-    pub(crate) fn pop_undo(&mut self) -> Option<HistoryEntry> {
+    pub(crate) fn pop_undo(&mut self) -> Option<&HistoryEntry> {
         let entry = self.undo_stack.pop_back()?;
-        self.redo_stack.push(entry.clone());
-        Some(entry)
+        self.redo_stack.push(entry);
+        self.redo_stack.last()
     }
 
-    pub(crate) fn pop_redo(&mut self) -> Option<HistoryEntry> {
+    pub(crate) fn pop_redo(&mut self) -> Option<&HistoryEntry> {
         let entry = self.redo_stack.pop()?;
         if self.undo_stack.len() >= MAX_HISTORY_ENTRIES {
             self.undo_stack.pop_front();
         }
-        self.undo_stack.push_back(entry.clone());
-        Some(entry)
+        self.undo_stack.push_back(entry);
+        self.undo_stack.back()
     }
 
     #[cfg(test)]
@@ -151,6 +263,20 @@ impl DocumentHistory {
     #[cfg(test)]
     pub(crate) fn redo_len(&self) -> usize {
         self.redo_stack.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn source_text_heap_bytes(&self) -> usize {
+        self.undo_stack
+            .iter()
+            .chain(self.redo_stack.iter())
+            .map(|entry| match &entry.op {
+                HistoryOp::SourceText {
+                    removed, inserted, ..
+                } => removed.len() + inserted.len(),
+                _ => 0,
+            })
+            .sum()
     }
 }
 
@@ -261,8 +387,9 @@ mod tests {
                 before_rev: i,
                 after_rev: i + 1,
                 op: HistoryOp::SourceText {
-                    before: i.to_string(),
-                    after: (i + 1).to_string(),
+                    start: 0,
+                    removed: i.to_string(),
+                    inserted: (i + 1).to_string(),
                 },
                 before_focus: None,
                 after_focus: None,
@@ -273,5 +400,180 @@ mod tests {
         assert_eq!(h.undo_len(), MAX_HISTORY_ENTRIES);
         let top = h.pop_undo().unwrap();
         assert_eq!(top.after_rev, MAX_HISTORY_ENTRIES as u64 + 25);
+    }
+
+    fn apply_patch_forward(text: &mut String, op: &HistoryOp) {
+        if let HistoryOp::SourceText {
+            start,
+            removed,
+            inserted,
+        } = op
+        {
+            text.replace_range(*start..(*start + removed.len()), inserted);
+        } else {
+            panic!("expected SourceText");
+        }
+    }
+
+    fn apply_patch_backward(text: &mut String, op: &HistoryOp) {
+        if let HistoryOp::SourceText {
+            start,
+            removed,
+            inserted,
+        } = op
+        {
+            text.replace_range(*start..(*start + inserted.len()), removed);
+        } else {
+            panic!("expected SourceText");
+        }
+    }
+
+    #[test]
+    fn diff_source_text_handles_utf8_multibyte_and_crlf() {
+        let cases = [
+            ("", ""),
+            ("same", "same"),
+            ("", "héllo 🌍"),
+            ("héllo 🌍", ""),
+            // Shared leading UTF-8 byte (0xC3): é = C3 A9, è = C3 A8
+            ("café", "cafè"),
+            // Shared trailing UTF-8 continuation byte (0x80): Ā = C4 80, ƀ = C6 80
+            ("prefix Ā suffix", "prefix ƀ suffix"),
+            // Emoji sharing 3-byte prefix (F0 9F 98): 😀 vs 😁
+            ("a😀b", "a😁b"),
+            // CJK insertion in the middle
+            ("你好世界", "你好Rust世界"),
+            // CRLF line ending insertion/deletion
+            ("line1\r\nline2\r\n", "line1\r\nmiddle\r\nline2\r\n"),
+            ("line1\r\nmiddle\r\nline2\r\n", "line1\r\nline2\r\n"),
+        ];
+
+        for (before, after) in cases {
+            let (start, removed, inserted) = diff_source_text(before, after);
+            assert!(before.is_char_boundary(start));
+            assert!(before.is_char_boundary(start + removed.len()));
+            let mut forward = before.to_owned();
+            forward.replace_range(start..start + removed.len(), &inserted);
+            assert_eq!(forward, after, "forward failed for {before:?} -> {after:?}");
+
+            let mut backward = after.to_owned();
+            backward.replace_range(start..start + inserted.len(), &removed);
+            assert_eq!(
+                backward, before,
+                "backward failed for {before:?} -> {after:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn coalesces_forward_typing_and_backspace_and_separates_disjoint_edits() {
+        let mut h = DocumentHistory::default();
+        let initial = "Hello 🌍 world!".to_owned();
+        let mut text = initial.clone();
+
+        // 1. Forward typing burst at byte 6 ("Hello |🌍 world!")
+        let push_edit = |h: &mut DocumentHistory,
+                         cur: &mut String,
+                         next: &str,
+                         rev: u64,
+                         ts: u64,
+                         coalesce: bool| {
+            let (start, removed, inserted) = diff_source_text(cur, next);
+            *cur = next.to_owned();
+            h.push(HistoryEntry {
+                before_rev: rev,
+                after_rev: rev + 1,
+                op: HistoryOp::SourceText {
+                    start,
+                    removed,
+                    inserted,
+                },
+                before_focus: None,
+                after_focus: None,
+                coalesce_key: coalesce.then_some(u64::MAX),
+                timestamp_ms: ts,
+            });
+        };
+
+        push_edit(&mut h, &mut text, "Hello a🌍 world!", 0, 1000, true);
+        push_edit(&mut h, &mut text, "Hello ab🌍 world!", 1, 1100, true);
+        push_edit(&mut h, &mut text, "Hello ab你🌍 world!", 2, 1200, true);
+        assert_eq!(h.undo_len(), 1, "rapid forward typing should coalesce");
+
+        // 2. Backspace overlapping the typed burst and extending into original text ("Hello ")
+        push_edit(&mut h, &mut text, "Hello ab🌍 world!", 3, 1300, true);
+        push_edit(&mut h, &mut text, "Hello a🌍 world!", 4, 1400, true);
+        push_edit(&mut h, &mut text, "Hello 🌍 world!", 5, 1500, true);
+        push_edit(&mut h, &mut text, "Hello🌍 world!", 6, 1600, true);
+        assert_eq!(
+            h.undo_len(),
+            1,
+            "overlapping backspace within window should coalesce"
+        );
+
+        // 3. Disjoint edit at the end within the 800ms window must NOT coalesce
+        let after_burst = text.clone();
+        push_edit(&mut h, &mut text, "Hello🌍 world!?", 7, 1700, true);
+        assert_eq!(
+            h.undo_len(),
+            2,
+            "disjoint edit must create a separate history entry"
+        );
+
+        // 4. Pure backspace sequence at the end coalesces into the second entry
+        push_edit(&mut h, &mut text, "Hello🌍 world!", 8, 1800, true);
+        push_edit(&mut h, &mut text, "Hello🌍 world", 9, 1900, true);
+        push_edit(&mut h, &mut text, "Hello🌍 worl", 10, 2000, true);
+        assert_eq!(h.undo_len(), 2, "contiguous backspaces should coalesce");
+        let final_text = text.clone();
+
+        // Undo both entries and verify exact restoration.
+        let e2 = h.pop_undo().unwrap();
+        apply_patch_backward(&mut text, &e2.op);
+        assert_eq!(text, after_burst);
+
+        let e1 = h.pop_undo().unwrap();
+        apply_patch_backward(&mut text, &e1.op);
+        assert_eq!(text, initial);
+
+        // Redo both entries and verify exact restoration.
+        let r1 = h.pop_redo().unwrap();
+        apply_patch_forward(&mut text, &r1.op);
+        assert_eq!(text, after_burst);
+
+        let r2 = h.pop_redo().unwrap();
+        apply_patch_forward(&mut text, &r2.op);
+        assert_eq!(text, final_text);
+    }
+
+    #[test]
+    fn source_history_memory_stays_bounded_for_large_documents() {
+        let mut h = DocumentHistory::default();
+        let mut text = "a".repeat(256 * 1024);
+        for i in 0..MAX_HISTORY_ENTRIES as u64 {
+            let mut next = text.clone();
+            next.push('x');
+            let (start, removed, inserted) = diff_source_text(&text, &next);
+            h.push(HistoryEntry {
+                before_rev: i,
+                after_rev: i + 1,
+                op: HistoryOp::SourceText {
+                    start,
+                    removed,
+                    inserted,
+                },
+                before_focus: None,
+                after_focus: None,
+                coalesce_key: None,
+                timestamp_ms: i * 2000,
+            });
+            text = next;
+        }
+        assert_eq!(h.undo_len(), MAX_HISTORY_ENTRIES);
+        let retained = h.source_text_heap_bytes();
+        assert!(
+            retained < 4 * 1024,
+            "expected < 4 KB retained across {MAX_HISTORY_ENTRIES} edits on 256 KB doc, got {retained} bytes"
+        );
     }
 }

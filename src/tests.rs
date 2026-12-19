@@ -7579,4 +7579,188 @@ mod suite {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn benchmark_source_mode_large_document_history() {
+        let line = "# Section Heading\n\nLorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor.\n\n";
+        let mut fixture = String::with_capacity(2 * 1024 * 1024 + 1024);
+        while fixture.len() < 2 * 1024 * 1024 {
+            fixture.push_str(line);
+        }
+
+        // 1. 500 sequential keystroke cycles (ensure_source_snapshot, 1-byte insert, commit_source_snapshot).
+        let mut doc = OpenDocument::new(fixture.clone(), DocumentOrigin::Untitled);
+        let end_pos = doc.edit.text.len();
+        doc.edit.set_caret(end_pos);
+        doc.ensure_source_snapshot();
+        let t0 = std::time::Instant::now();
+        for _ in 0..500 {
+            doc.ensure_source_snapshot();
+            doc.edit.insert("a");
+            doc.commit_source_snapshot();
+        }
+        let keystroke_elapsed = t0.elapsed();
+
+        // 2. 50 undo/redo cycles on 50 non-coalesced edits.
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let mut d = OpenDocument::new(fixture.clone(), DocumentOrigin::Untitled);
+            let pos = d.edit.text.len();
+            d.edit.set_caret(pos);
+            for i in 0..50 {
+                d.ensure_source_snapshot();
+                d.edit.insert(if i % 2 == 0 { "x" } else { "y" });
+                d.commit_source_snapshot_with_coalesce(false);
+            }
+            *open_document_mut(s) = d;
+        });
+        let t1 = std::time::Instant::now();
+        rt.update(|s, tx| {
+            let d = open_document_mut(s);
+            for _ in 0..50 {
+                assert!(d.apply_undo(tx));
+            }
+            for _ in 0..50 {
+                assert!(d.apply_redo(tx));
+            }
+        });
+        let undo_redo_elapsed = t1.elapsed();
+
+        // 3. Retained bytes across 200 non-coalesced SourceText entries.
+        let mut mem_doc = OpenDocument::new(fixture, DocumentOrigin::Untitled);
+        let pos = mem_doc.edit.text.len();
+        mem_doc.edit.set_caret(pos);
+        for _ in 0..crate::history::MAX_HISTORY_ENTRIES {
+            mem_doc.ensure_source_snapshot();
+            mem_doc.edit.insert("z");
+            mem_doc.commit_source_snapshot_with_coalesce(false);
+        }
+        let retained_bytes = mem_doc.history.source_text_heap_bytes();
+        eprintln!(
+            "BENCHMARK 2MB: 500_keystrokes={:?}, 50_undo_redo={:?}, 200_entries_bytes={}",
+            keystroke_elapsed, undo_redo_elapsed, retained_bytes
+        );
+        assert!(
+            retained_bytes < 1024 * 1024,
+            "expected < 1 MB retained across 200 edits on 2 MB doc, got {retained_bytes} bytes"
+        );
+    }
+
+    #[test]
+    fn source_mode_delta_history_preserves_text_caret_and_dirty_across_all_edit_paths() {
+        let initial = "# Café 🌍\r\n\r\nfoo bar foo\r\n";
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let doc = OpenDocument::new(initial.to_owned(), DocumentOrigin::Untitled);
+            *open_document_mut(s) = doc;
+        });
+
+        // 1. Coalesced typing burst + UTF-8 + backspace, with caret tracking.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            let pos = doc.edit.text.find("bar").unwrap();
+            doc.edit.set_caret(pos);
+            doc.ensure_source_snapshot();
+            // Redundant ensure_source_snapshot at same rev updates caret without clobbering snapshot.
+            doc.ensure_source_snapshot();
+            doc.edit.insert("你");
+            doc.commit_source_snapshot();
+            doc.ensure_source_snapshot();
+            doc.edit.insert("好");
+            doc.commit_source_snapshot();
+            doc.ensure_source_snapshot();
+            let focus = doc.edit.focus;
+            let prev = doc.edit.text.floor_char_boundary(focus - 1);
+            doc.edit.set_selection(prev, focus);
+            doc.edit.insert("");
+            doc.commit_source_snapshot();
+        });
+        let after_typing = open_document(&rt.state).markdown_text();
+        assert_eq!(after_typing, "# Café 🌍\r\n\r\nfoo 你bar foo\r\n");
+        assert!(open_document(&rt.state).is_dirty());
+        assert_eq!(open_document(&rt.state).history.undo_len(), 1);
+
+        // 2. Source-mode replace_current_match.
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.open_find_replace(true, tx);
+            doc.find_replace.query = rune::TextEdit::new("foo");
+            doc.find_replace.replacement = rune::TextEdit::new("baz");
+            doc.sync_find_matches();
+            assert!(doc.replace_current_match(tx));
+        });
+        let after_replace_one = open_document(&rt.state).markdown_text();
+        assert_eq!(after_replace_one, "# Café 🌍\r\n\r\nbaz 你bar foo\r\n");
+        assert_eq!(open_document(&rt.state).history.undo_len(), 2);
+
+        // 3. Source-mode replace_all_matches.
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.find_replace.query = rune::TextEdit::new("o");
+            doc.find_replace.replacement = rune::TextEdit::new("0");
+            doc.sync_find_matches();
+            let replaced = doc.replace_all_matches(tx);
+            assert_eq!(replaced, 2);
+        });
+        let after_replace_all = open_document(&rt.state).markdown_text();
+        assert_eq!(after_replace_all, "# Café 🌍\r\n\r\nbaz 你bar f00\r\n");
+        assert_eq!(open_document(&rt.state).history.undo_len(), 3);
+
+        // 4. Source-mode image drop path (ensure_source_snapshot + insert + commit_source_snapshot).
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            let end = doc.edit.text.len();
+            doc.edit.set_caret(end);
+            doc.ensure_source_snapshot();
+            doc.edit.insert("![img](pic.png)");
+            doc.commit_source_snapshot();
+        });
+        let after_drop = open_document(&rt.state).markdown_text();
+        assert_eq!(
+            after_drop,
+            "# Café 🌍\r\n\r\nbaz 你bar f00\r\n![img](pic.png)"
+        );
+        assert_eq!(open_document(&rt.state).history.undo_len(), 4);
+
+        let undo = |rt: &mut Runtime<State>| {
+            rt.update(|s, tx| assert!(open_document_mut(s).apply_undo(tx)));
+        };
+        let redo = |rt: &mut Runtime<State>| {
+            rt.update(|s, tx| assert!(open_document_mut(s).apply_redo(tx)));
+        };
+
+        // Undo all 4 steps and verify exact text, caret, and dirty state.
+        undo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), after_replace_all);
+        assert_eq!(open_document(&rt.state).edit.focus, after_replace_all.len());
+
+        undo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), after_replace_one);
+
+        undo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), after_typing);
+
+        undo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), initial);
+        assert_eq!(
+            open_document(&rt.state).edit.focus,
+            initial.find("bar").unwrap()
+        );
+        assert!(!open_document(&rt.state).is_dirty());
+
+        // Redo all 4 steps and verify byte-identical restoration.
+        redo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), after_typing);
+        assert!(open_document(&rt.state).is_dirty());
+
+        redo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), after_replace_one);
+
+        redo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), after_replace_all);
+
+        redo(&mut rt);
+        assert_eq!(open_document(&rt.state).markdown_text(), after_drop);
+        assert_eq!(open_document(&rt.state).edit.focus, after_drop.len());
+    }
 }
