@@ -3824,6 +3824,316 @@ mod suite {
     }
 
     #[test]
+    fn outline_minimap_memoizes_collapsed_and_expanded_subtrees() {
+        let md_a = "# Alpha\n\nIntro paragraph.\n\n## Section One\n\nBody one.\n\n## Section Two\n\nBody two.\n";
+        let md_b = "# Beta\n\nBeta intro.\n\n## Beta Section\n\nBeta body.\n";
+
+        settings::register_bundled_fonts();
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut state = State::default();
+        state.open_document_in_tab(OpenDocument::file(md_a.to_owned(), PathBuf::from("a.md")));
+        reset_outline_minimap_rebuild_counts();
+        let mut rt = Runtime::new(state, view, DEFAULT_WINDOW_SIZE, env);
+        rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
+        rt.frame(0.0);
+
+        assert!(rt.find("outline-minimap").is_some());
+        assert!(rt.find("outline-minimap-card").is_none());
+        let (dashes, rows) = outline_minimap_rebuild_counts();
+        assert_eq!(
+            dashes, 1,
+            "initial collapsed render should build dashes once"
+        );
+        assert_eq!(rows, 0, "collapsed mode must not build expanded rows");
+
+        // Steady-state frames + pointer moves + window resize must not rebuild dashes.
+        reset_outline_minimap_rebuild_counts();
+        for i in 0..10 {
+            rt.pointer_move(900.0 + i as f32, 400.0);
+            rt.update(|_, _| {});
+            rt.frame(1.0 / 60.0);
+        }
+        rt.set_window_pixels(Some((1280 * 2, 720 * 2)));
+        rt.frame(1.0 / 60.0);
+        rt.set_window_pixels(Some((1280 * 2, 820 * 2)));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            outline_minimap_rebuild_counts(),
+            (0, 0),
+            "steady-state frames and window resizes must not rebuild collapsed dashes"
+        );
+
+        // Language change does not affect collapsed dashes (no text labels).
+        reset_outline_minimap_rebuild_counts();
+        rt.update(|s, _| s.appearance.language = Language::En);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            outline_minimap_rebuild_counts(),
+            (0, 0),
+            "language change should not rebuild collapsed dashes"
+        );
+
+        // Active heading change rebuilds collapsed dashes exactly once.
+        let second_key = open_document(&rt.state).cached_headings[1].key.clone();
+        reset_outline_minimap_rebuild_counts();
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.active_heading = Some(second_key.clone());
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            outline_minimap_rebuild_counts(),
+            (1, 0),
+            "active heading change should rebuild collapsed dashes once"
+        );
+
+        // structure_rev edit rebuilds collapsed dashes exactly once.
+        reset_outline_minimap_rebuild_counts();
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                let updated = "# Alpha Renamed\n\nIntro paragraph.\n\n## Section One\n\nBody one.\n\n## Section Two\n\nBody two.\n";
+                doc.blocks = BlockStore::from_markdown(updated.to_owned(), &mut doc.next_block_id);
+                doc.refresh_block_metadata();
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            outline_minimap_rebuild_counts(),
+            (1, 0),
+            "heading structure_rev change should rebuild collapsed dashes once"
+        );
+
+        // Theme toggle rebuilds collapsed dashes exactly once.
+        reset_outline_minimap_rebuild_counts();
+        rt.update(|s, _| s.appearance.theme = Theme::Dark);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            outline_minimap_rebuild_counts(),
+            (1, 0),
+            "theme toggle should rebuild collapsed dashes once"
+        );
+
+        // Expand minimap and verify expanded rows memoization.
+        reset_outline_minimap_rebuild_counts();
+        rt.update(|s, _| s.outline_minimap_open = true);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("outline-minimap-card").is_some());
+        assert_eq!(
+            outline_minimap_rebuild_counts(),
+            (0, 1),
+            "initial expanded render should build rows once"
+        );
+
+        // Steady-state frames and window resizes must not rebuild expanded rows.
+        reset_outline_minimap_rebuild_counts();
+        let (cx, cy) = rt
+            .find("outline-minimap-card")
+            .expect("outline-minimap-card center");
+        for i in 0..10 {
+            rt.pointer_move(cx + (i % 3) as f32, cy);
+            rt.update(|_, _| {});
+            rt.frame(1.0 / 60.0);
+        }
+        rt.set_window_pixels(Some((1280 * 2, 700 * 2)));
+        rt.frame(1.0 / 60.0);
+        rt.set_window_pixels(Some((1280 * 2, 820 * 2)));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            outline_minimap_rebuild_counts(),
+            (0, 0),
+            "steady-state frames and window resizes must not rebuild expanded rows"
+        );
+
+        // Active heading change rebuilds expanded rows exactly once.
+        let third_key = open_document(&rt.state).cached_headings[2].key.clone();
+        reset_outline_minimap_rebuild_counts();
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.active_heading = Some(third_key.clone());
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            outline_minimap_rebuild_counts(),
+            (0, 1),
+            "active heading change should rebuild expanded rows once"
+        );
+
+        // structure_rev edit rebuilds expanded rows exactly once.
+        reset_outline_minimap_rebuild_counts();
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                let updated = "# Alpha Again\n\nIntro paragraph.\n\n## Section One\n\nBody one.\n\n## Section Two\n\nBody two.\n";
+                doc.blocks = BlockStore::from_markdown(updated.to_owned(), &mut doc.next_block_id);
+                doc.refresh_block_metadata();
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            outline_minimap_rebuild_counts(),
+            (0, 1),
+            "structure_rev edit should rebuild expanded rows once"
+        );
+
+        // Theme toggle rebuilds expanded rows exactly once.
+        reset_outline_minimap_rebuild_counts();
+        rt.update(|s, _| s.appearance.theme = Theme::Light);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            outline_minimap_rebuild_counts(),
+            (0, 1),
+            "theme toggle should rebuild expanded rows once"
+        );
+
+        // Language change rebuilds expanded rows exactly once (updates jump_to_heading labels).
+        reset_outline_minimap_rebuild_counts();
+        rt.update(|s, _| s.appearance.language = Language::Zh);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            outline_minimap_rebuild_counts(),
+            (0, 1),
+            "language change should rebuild expanded rows once"
+        );
+
+        // Tab switch uses a separate per-tab memo key and builds once for the new tab.
+        reset_outline_minimap_rebuild_counts();
+        rt.update(|s, _| {
+            s.open_document_in_tab(OpenDocument::file(md_b.to_owned(), PathBuf::from("b.md")));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            outline_minimap_rebuild_counts(),
+            (1, 0),
+            "opening a new tab should build collapsed dashes once for that tab"
+        );
+        assert!(
+            rt.find(&format!(
+                "minimap-dash-{}",
+                open_document(&rt.state).cached_headings[0].key
+            ))
+            .is_some()
+        );
+
+        reset_outline_minimap_rebuild_counts();
+        rt.update(|_, _| {});
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            outline_minimap_rebuild_counts(),
+            (0, 0),
+            "steady-state frame on second tab should not rebuild dashes"
+        );
+
+        // Switching tabs in expanded mode builds once for the new tab and stays cached.
+        rt.update(|s, _| s.outline_minimap_open = true);
+        rt.frame(1.0 / 60.0);
+        reset_outline_minimap_rebuild_counts();
+        rt.update(|s, _| {
+            s.active = 0;
+            s.outline_minimap_open = true;
+        });
+        rt.frame(1.0 / 60.0);
+        let (_, tab_switch_rows) = outline_minimap_rebuild_counts();
+        assert!(
+            tab_switch_rows <= 1,
+            "switching back to tab 0 should rebuild at most once, got {tab_switch_rows}"
+        );
+        reset_outline_minimap_rebuild_counts();
+        rt.update(|_, _| {});
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            outline_minimap_rebuild_counts(),
+            (0, 0),
+            "steady-state frame after tab switch should not rebuild rows"
+        );
+    }
+
+    #[test]
+    #[ignore = "repeatable performance benchmark; run with --ignored --nocapture"]
+    fn outline_minimap_500_headings_steady_state_benchmark() {
+        let mut md = String::with_capacity(64 * 1024);
+        for i in 0..500 {
+            let hashes = match i % 3 {
+                0 => "#",
+                1 => "##",
+                _ => "###",
+            };
+            md.push_str(&format!(
+                "{hashes} Heading {i:03} Section Overview\n\nBody paragraph for heading {i:03}.\n\n"
+            ));
+        }
+
+        settings::register_bundled_fonts();
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut state = State::default();
+        state.open_document_in_tab(OpenDocument::file(
+            md,
+            PathBuf::from("bench-500-headings.md"),
+        ));
+        let mut rt = Runtime::new(state, view, DEFAULT_WINDOW_SIZE, env);
+        rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(open_document(&rt.state).cached_headings.len(), 500);
+        assert!(rt.find("outline-minimap").is_some());
+        assert!(rt.find("outline-minimap-card").is_none());
+
+        let measure = |rt: &mut Runtime<State>, x_base: f32, y_base: f32| -> (f64, f64) {
+            let mut samples_us = Vec::with_capacity(200);
+            for i in 0..200 {
+                let offset = (i % 5) as f32;
+                let t0 = std::time::Instant::now();
+                rt.pointer_move(x_base + offset, y_base + offset);
+                rt.update(|_, _| {});
+                rt.frame(1.0 / 60.0);
+                samples_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+            }
+            samples_us.sort_by(|a, b| a.total_cmp(b));
+            let mean_us = samples_us.iter().sum::<f64>() / samples_us.len() as f64;
+            let p95_idx = ((samples_us.len() as f64 * 0.95).ceil() as usize)
+                .saturating_sub(1)
+                .min(samples_us.len() - 1);
+            (mean_us, samples_us[p95_idx])
+        };
+
+        // Warmup collapsed steady-state frames
+        for i in 0..10 {
+            rt.pointer_move(900.0 + (i % 3) as f32, 400.0);
+            rt.frame(1.0 / 60.0);
+        }
+        let (collapsed_mean_us, collapsed_p95_us) = measure(&mut rt, 900.0, 400.0);
+
+        // Expand minimap by hovering it
+        let (mx, my) = rt.find("outline-minimap").expect("outline-minimap center");
+        rt.pointer_move(mx, my);
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find("outline-minimap-card").is_some());
+
+        // Warmup expanded steady-state frames (moving pointer within card)
+        let (cx, cy) = rt
+            .find("outline-minimap-card")
+            .expect("outline-minimap-card center");
+        for i in 0..10 {
+            rt.pointer_move(cx + (i % 3) as f32, cy);
+            rt.frame(1.0 / 60.0);
+        }
+        let (expanded_mean_us, expanded_p95_us) = measure(&mut rt, cx, cy);
+
+        println!(
+            "outline_minimap_500_headings: collapsed mean={collapsed_mean_us:.1}us p95={collapsed_p95_us:.1}us | expanded mean={expanded_mean_us:.1}us p95={expanded_p95_us:.1}us"
+        );
+    }
+
+    #[test]
     fn dual_mode_single_source_of_truth_and_fingerprint_dirty_tracking() {
         let initial = "# Heading\n\nInitial paragraph.\n";
         let path = temp_markdown("single-source", initial);
