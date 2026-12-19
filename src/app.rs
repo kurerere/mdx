@@ -286,6 +286,10 @@ impl State {
         self.config_writer.enqueue(path, cfg);
     }
 
+    pub(crate) fn config_flush_handle(&self) -> settings::ConfigFlushHandle {
+        self.config_writer.flush_handle()
+    }
+
     pub(crate) fn flush_config_sync(&mut self) {
         self.persist_config();
         self.config_writer.flush();
@@ -1348,5 +1352,5 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.poll_window_config_save(now);
     s.poll_dirty_reconciles(now, tx);
     s.poll_stale_tab_tear();
-    s.updater.poll(now, tx)
+    updater::poll_updater(s, now, tx)
 }
