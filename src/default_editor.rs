@@ -1,4 +1,6 @@
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DefaultEditorStatus {
@@ -42,6 +44,217 @@ impl DefaultEditorBackend for SystemDefaultEditorBackend {
 
     fn set_as_default(&self) -> Result<SetDefaultOutcome, String> {
         platform_set_as_default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DefaultEditorRequestKind {
+    CheckStatus,
+    SetAsDefault,
+}
+
+#[derive(Debug)]
+pub enum DefaultEditorResponseKind {
+    Status(DefaultEditorStatus),
+    SetResult {
+        outcome: Result<SetDefaultOutcome, String>,
+        status: DefaultEditorStatus,
+    },
+}
+
+#[derive(Debug)]
+pub struct DefaultEditorResponse {
+    pub generation: u64,
+    pub kind: DefaultEditorResponseKind,
+}
+
+struct WorkerRequest {
+    generation: u64,
+    kind: DefaultEditorRequestKind,
+    backend: Arc<dyn DefaultEditorBackend>,
+    wake: Option<Box<dyn FnOnce() + Send>>,
+}
+
+struct WorkerSync {
+    pending: usize,
+}
+
+pub struct DefaultEditorWorker {
+    latest_generation: u64,
+    in_flight: Option<(u64, DefaultEditorRequestKind)>,
+    req_tx: Option<mpsc::Sender<WorkerRequest>>,
+    resp_rx: Option<mpsc::Receiver<DefaultEditorResponse>>,
+    fallback_responses: VecDeque<DefaultEditorResponse>,
+    sync: Arc<(Mutex<WorkerSync>, Condvar)>,
+}
+
+impl Default for DefaultEditorWorker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DefaultEditorWorker {
+    pub fn new() -> Self {
+        Self {
+            latest_generation: 0,
+            in_flight: None,
+            req_tx: None,
+            resp_rx: None,
+            fallback_responses: VecDeque::new(),
+            sync: Arc::new((Mutex::new(WorkerSync { pending: 0 }), Condvar::new())),
+        }
+    }
+
+    pub fn latest_generation(&self) -> u64 {
+        self.latest_generation
+    }
+
+    pub fn is_in_flight(&self) -> bool {
+        self.in_flight.is_some()
+    }
+
+    pub fn is_setting(&self) -> bool {
+        matches!(
+            self.in_flight,
+            Some((_, DefaultEditorRequestKind::SetAsDefault))
+        )
+    }
+
+    pub fn submit(
+        &mut self,
+        kind: DefaultEditorRequestKind,
+        backend: Arc<dyn DefaultEditorBackend>,
+        wake: Option<Box<dyn FnOnce() + Send>>,
+    ) -> u64 {
+        self.latest_generation = self.latest_generation.wrapping_add(1);
+        let generation = self.latest_generation;
+        self.in_flight = Some((generation, kind));
+
+        if self.req_tx.is_none() {
+            let (req_tx, req_rx) = mpsc::channel::<WorkerRequest>();
+            let (resp_tx, resp_rx) = mpsc::channel::<DefaultEditorResponse>();
+            let sync = Arc::clone(&self.sync);
+            if std::thread::Builder::new()
+                .name("mdx-default-editor".to_owned())
+                .spawn(move || worker_loop(req_rx, resp_tx, sync))
+                .is_ok()
+            {
+                self.req_tx = Some(req_tx);
+                self.resp_rx = Some(resp_rx);
+            }
+        }
+
+        if let Some(req_tx) = &self.req_tx {
+            {
+                let (lock, _) = &*self.sync;
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                state.pending += 1;
+            }
+            match req_tx.send(WorkerRequest {
+                generation,
+                kind,
+                backend,
+                wake,
+            }) {
+                Ok(()) => return generation,
+                Err(send_err) => {
+                    {
+                        let (lock, cvar) = &*self.sync;
+                        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        state.pending = state.pending.saturating_sub(1);
+                        cvar.notify_all();
+                    }
+                    self.req_tx = None;
+                    let req = send_err.0;
+                    let resp_kind = execute_worker_request(req.kind, req.backend.as_ref());
+                    self.fallback_responses.push_back(DefaultEditorResponse {
+                        generation: req.generation,
+                        kind: resp_kind,
+                    });
+                    if let Some(wake) = req.wake {
+                        wake();
+                    }
+                    return generation;
+                }
+            }
+        }
+
+        let resp_kind = execute_worker_request(kind, backend.as_ref());
+        self.fallback_responses.push_back(DefaultEditorResponse {
+            generation,
+            kind: resp_kind,
+        });
+        if let Some(wake) = wake {
+            wake();
+        }
+        generation
+    }
+
+    pub fn try_recv(&mut self) -> Option<DefaultEditorResponse> {
+        let resp = self
+            .fallback_responses
+            .pop_front()
+            .or_else(|| self.resp_rx.as_ref()?.try_recv().ok())?;
+        if self
+            .in_flight
+            .is_some_and(|(in_flight_gen, _)| in_flight_gen == resp.generation)
+        {
+            self.in_flight = None;
+        }
+        Some(resp)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush_for_test(&self) {
+        let (lock, cvar) = &*self.sync;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while state.pending > 0 {
+            state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+fn execute_worker_request(
+    kind: DefaultEditorRequestKind,
+    backend: &dyn DefaultEditorBackend,
+) -> DefaultEditorResponseKind {
+    match kind {
+        DefaultEditorRequestKind::CheckStatus => {
+            DefaultEditorResponseKind::Status(backend.status())
+        }
+        DefaultEditorRequestKind::SetAsDefault => {
+            let outcome = backend.set_as_default();
+            let status = match &outcome {
+                Ok(SetDefaultOutcome::SetImmediately) => DefaultEditorStatus::Default,
+                Ok(SetDefaultOutcome::Unsupported) => DefaultEditorStatus::Unsupported,
+                Ok(SetDefaultOutcome::OpenedSystemSettings) | Err(_) => backend.status(),
+            };
+            DefaultEditorResponseKind::SetResult { outcome, status }
+        }
+    }
+}
+
+fn worker_loop(
+    req_rx: mpsc::Receiver<WorkerRequest>,
+    resp_tx: mpsc::Sender<DefaultEditorResponse>,
+    sync: Arc<(Mutex<WorkerSync>, Condvar)>,
+) {
+    while let Ok(req) = req_rx.recv() {
+        let kind = execute_worker_request(req.kind, req.backend.as_ref());
+        let _ = resp_tx.send(DefaultEditorResponse {
+            generation: req.generation,
+            kind,
+        });
+        {
+            let (lock, cvar) = &*sync;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.pending = state.pending.saturating_sub(1);
+            cvar.notify_all();
+        }
+        if let Some(wake) = req.wake {
+            wake();
+        }
     }
 }
 
