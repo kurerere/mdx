@@ -142,6 +142,7 @@ struct TableStyleFingerprint {
     head_style: TextStyle,
     body_style: TextStyle,
     rich_style: RichStyle,
+    font_epoch: u64,
 }
 
 impl TableStyleFingerprint {
@@ -149,6 +150,7 @@ impl TableStyleFingerprint {
         self.head_style.hash(state);
         self.body_style.hash(state);
         hash_rich_style(self.rich_style, state);
+        self.font_epoch.hash(state);
     }
 }
 
@@ -213,6 +215,7 @@ fn measure_table_columns(
         head_style,
         body_style,
         rich_style,
+        font_epoch: rune::text::font_epoch(),
     };
 
     let prev_cached = table.cached_metrics.borrow().clone();
@@ -1540,6 +1543,7 @@ pub(crate) fn render_table_block(
         head_style: cell_text_style(true, k),
         body_style: cell_text_style(false, k),
         rich_style,
+        font_epoch: rune::text::font_epoch(),
     };
     let table_layout_sig = {
         let mut h = DefaultHasher::new();
@@ -2043,6 +2047,7 @@ mod tests {
 
     #[test]
     fn measure_table_columns_caches_and_invalidates_by_block_rev() {
+        let _fonts = isolate_test_fonts();
         let mut table =
             parse_gfm_table("| Short | Header |\n|:--|:--|\n| a | b |\n").expect("valid GFM table");
         let k = crate::kit(false);
@@ -2135,6 +2140,14 @@ mod tests {
         assert_eq!(parsed_q.rows[0][0].text, "1");
     }
 
+    fn isolate_test_fonts() -> rune::text::FamiliesGuard {
+        crate::settings::register_bundled_fonts();
+        rune::text::with_families(
+            crate::settings::DEFAULT_BASE_FONT,
+            crate::settings::DEFAULT_CODE_FONT,
+        )
+    }
+
     fn reset_test_counters() {
         MEASURE_CELL_WIDTHS_CALLS.with(|c| c.set(0));
         RENDER_CELL_WRAP_CALLS.with(|c| c.set(0));
@@ -2190,6 +2203,7 @@ mod tests {
 
     #[test]
     fn incremental_measure_single_cell_edit_on_50x6_table() {
+        let _fonts = isolate_test_fonts();
         let mut table = build_mixed_table(50, 6);
         let k = crate::kit(false);
         let rich = RichStyle::default();
@@ -2230,6 +2244,7 @@ mod tests {
 
     #[test]
     fn shrinking_widest_cell_recomputes_column_max_from_cached_siblings() {
+        let _fonts = isolate_test_fonts();
         let md = concat!(
             "| Col A | Col B | Col C |\n",
             "|:--|:--|:--|\n",
@@ -2278,6 +2293,7 @@ mod tests {
 
     #[test]
     fn structural_edits_and_style_changes_match_fresh_full_measurement() {
+        let _fonts = isolate_test_fonts();
         let mut table = build_mixed_table(8, 4);
         let k_light = crate::kit(false);
         let k_dark = crate::kit(true);
@@ -2340,10 +2356,28 @@ mod tests {
                 "after style change: {w_style:?} vs {expected_style:?}"
             );
         }
+
+        // Font epoch change (e.g. switching font families in Settings) invalidates cached widths.
+        let _alt_fonts = rune::text::with_families("monospace", "sans-serif");
+        reset_test_counters();
+        let w_fonts = measure_table_columns(&table, rev, rich, avail, false, &custom_kit);
+        assert_eq!(
+            measure_cell_widths_calls(),
+            table.total_rows() * table.col_count(),
+            "font_epoch change must invalidate cached cell widths and re-measure all cells"
+        );
+        let expected_fonts = fresh_full_widths(&table, rich, avail, &custom_kit);
+        for (a, b) in w_fonts.iter().zip(&expected_fonts) {
+            assert!(
+                (a - b).abs() < 0.01,
+                "after font_epoch change: {w_fonts:?} vs {expected_fonts:?}"
+            );
+        }
     }
 
     #[test]
     fn row_memoization_and_incremental_blur_benchmark_100x10() {
+        let _fonts = isolate_test_fonts();
         use std::time::Instant;
 
         fn build_mixed_table_md(data_rows: usize, cols: usize) -> String {
