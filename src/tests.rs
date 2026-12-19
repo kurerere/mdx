@@ -4025,6 +4025,232 @@ mod suite {
     }
 
     #[test]
+    fn mermaid_focused_editor_memoizes_live_preview_across_frames_and_caret_moves() {
+        let mut diagram = String::from("flowchart LR\n");
+        for i in 1..20 {
+            diagram.push_str(&format!(
+                "    N{i}[Node {i}] --> N{}[Node {}]\n",
+                i + 1,
+                i + 1
+            ));
+        }
+        let md = format!("# Diagrams\n\n```mermaid\n{diagram}```\n");
+        let path = temp_markdown("mermaid-focus-memo", &md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let block_id = open_document(&rt.state)
+            .blocks
+            .id_at(1)
+            .expect("mermaid block");
+        assert!(rt.find(&format!("mermaid-diagram-{block_id}")).is_some());
+
+        crate::mermaid::reset_mermaid_draw_count();
+        click(&mut rt, "edit-code-0");
+        assert!(rt.find(&format!("code-editor-{block_id}")).is_some());
+        assert!(
+            rt.find(&format!("mermaid-live-preview-{block_id}"))
+                .is_some()
+        );
+        assert!(rt.find(&format!("mermaid-diagram-{block_id}")).is_some());
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            1,
+            "entering edit mode should render the live preview once"
+        );
+
+        let (editor_x, editor_y) = rt
+            .find(&format!("code-editor-{block_id}"))
+            .expect("code editor center");
+        for frame in 0..60 {
+            let key = match frame % 4 {
+                0 => Key::Left,
+                1 => Key::Right,
+                2 => Key::Up,
+                _ => Key::Down,
+            };
+            let mods = if frame % 6 == 0 {
+                Mods {
+                    shift: true,
+                    ..Mods::default()
+                }
+            } else {
+                Mods::default()
+            };
+            rt.key(KeyEvent { key, mods });
+            let hover_x = editor_x + (frame % 10) as f32 * 4.0;
+            let hover_y = editor_y + (frame % 5) as f32 * 3.0;
+            rt.pointer_move(hover_x, hover_y);
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            1,
+            "unchanged focused Mermaid block must not re-render during 60 frames of caret moves, selections, and hovers"
+        );
+
+        // Equal-length edit must invalidate the cached diagram.
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        rt.key(KeyEvent {
+            key: Key::Left,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.key(KeyEvent {
+            key: Key::Text("X".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            2,
+            "text edit must invalidate live preview memo"
+        );
+
+        // Width change must invalidate the cached diagram.
+        rt.set_viewport((600.0, 800.0), 2.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            3,
+            "viewport width change must invalidate live preview memo"
+        );
+
+        // Theme switch must invalidate the cached diagram.
+        rt.update(|s, _| s.appearance.theme = Theme::Dark);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            4,
+            "switching to dark theme must invalidate live preview memo"
+        );
+
+        rt.update(|s, _| s.appearance.theme = Theme::Light);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            5,
+            "switching back to light theme must invalidate live preview memo"
+        );
+    }
+
+    #[test]
+    fn mermaid_readonly_card_memoizes_across_header_flag_toggles() {
+        let md = concat!(
+            "# Diagrams\n\n",
+            "```mermaid\n",
+            "flowchart LR\n",
+            "    A[Client] --> B[Server]\n",
+            "```\n",
+        );
+        let path = temp_markdown("mermaid-readonly-memo", md);
+        let mut rt = runtime();
+        crate::mermaid::reset_mermaid_draw_count();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let block_id = open_document(&rt.state)
+            .blocks
+            .id_at(1)
+            .expect("mermaid block");
+        assert!(rt.find(&format!("mermaid-diagram-{block_id}")).is_some());
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            1,
+            "initial read-only render should draw the diagram once"
+        );
+
+        // Toggle Copy button flag.
+        click(&mut rt, "copy-code-0");
+        assert_eq!(open_document(&rt.state).copied_block, Some(block_id));
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            1,
+            "toggling copied_here on a read-only Mermaid card must not re-render the diagram"
+        );
+
+        // Toggle language picker flag open and closed.
+        click(&mut rt, &format!("code-lang-{block_id}"));
+        assert!(open_document(&rt.state).code_lang_picker.is_some());
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            1,
+            "opening lang_picker_here on a read-only Mermaid card must not re-render the diagram"
+        );
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            1,
+            "closing lang_picker_here on a read-only Mermaid card must not re-render the diagram"
+        );
+
+        // Toggle block menu flag open and closed.
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.block_menu = Some(1);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            1,
+            "toggling menu_open_here on a read-only Mermaid card must not re-render the diagram"
+        );
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.block_menu = None;
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            1,
+            "closing menu_open_here on a read-only Mermaid card must not re-render the diagram"
+        );
+
+        // Theme switch must invalidate the read-only card memo.
+        rt.update(|s, _| s.appearance.theme = Theme::Dark);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            2,
+            "theme switch must invalidate read-only Mermaid card memo"
+        );
+
+        // Editing text must invalidate the read-only card memo.
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                if let Some(edit) = find_code_block_mut(&mut doc.blocks, block_id) {
+                    edit.text.push_str("\n    B --> C[DB]");
+                }
+                doc.bump_block_rev(block_id);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            3,
+            "text edit must invalidate read-only Mermaid card memo"
+        );
+    }
+
+    #[test]
     fn updater_indicator_and_dialogs_transition_across_all_phases() {
         let mut rt = runtime();
         assert!(rt.find("update-indicator").is_none());

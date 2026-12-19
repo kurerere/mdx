@@ -1,4 +1,6 @@
-use rune::{El, ScrollSpec, TextStyle, col, row, text};
+use std::hash::Hash;
+
+use rune::{El, ScrollSpec, TextStyle, col, memo, row, text};
 use rune_kit::{Kit, MarkdownStyle, ScrollBar};
 
 use crate::table::subtle_scrollbar_style;
@@ -28,6 +30,21 @@ pub(crate) fn estimate_mermaid_height_lines(line_count: usize) -> f32 {
     (160.0 + line_count.max(1) as f32 * 12.0).clamp(180.0, 420.0)
 }
 
+#[cfg(test)]
+thread_local! {
+    static MERMAID_DRAW_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_mermaid_draw_count() {
+    MERMAID_DRAW_COUNT.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn mermaid_draw_count() -> usize {
+    MERMAID_DRAW_COUNT.with(std::cell::Cell::get)
+}
+
 pub(crate) fn render_mermaid_drawing(
     block_id: u64,
     body: &str,
@@ -37,6 +54,8 @@ pub(crate) fn render_mermaid_drawing(
     let avail = max_width.max(240.0);
     let inner_max_w = (avail - 32.0).max(200.0);
     let style = mermaid_style(k, inner_max_w);
+    #[cfg(test)]
+    MERMAID_DRAW_COUNT.with(|c| c.set(c.get() + 1));
     match rune_kit::mermaid::try_drawing(body, &style, inner_max_w) {
         Ok(drawing) => {
             let content = row().px(16.0).py(16.0).center().child(drawing.el);
@@ -56,6 +75,37 @@ pub(crate) fn render_mermaid_drawing(
         }
         Err(err) => Err(err.to_string()),
     }
+}
+
+pub(crate) fn render_mermaid_memo<V, F>(
+    memo_key: String,
+    block_id: u64,
+    body: &str,
+    max_width: f32,
+    k: &Kit,
+    extra_version: V,
+    error_footer: Option<F>,
+) -> El
+where
+    V: Hash,
+    F: FnOnce() -> El,
+{
+    memo(
+        memo_key,
+        (body, max_width.to_bits(), k.dark, extra_version),
+        || match render_mermaid_drawing(block_id, body, max_width, k) {
+            Ok(diagram) => col().w_full().child(diagram),
+            Err(err_msg) => {
+                let mut container = col()
+                    .w_full()
+                    .child(render_mermaid_error_banner(block_id, &err_msg, k));
+                if let Some(build_footer) = error_footer {
+                    container = container.child(build_footer());
+                }
+                container
+            }
+        },
+    )
 }
 
 pub(crate) fn render_mermaid_error_banner(block_id: u64, message: &str, k: &Kit) -> El {
