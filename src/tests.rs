@@ -8120,6 +8120,65 @@ mod suite {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn write_document_to_path_ignores_temp_symlinks_and_preserves_target_symlink_and_mode() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real_doc = dir.path().join("real.md");
+        std::fs::write(&real_doc, "Initial content\n").expect("seed real doc");
+        std::fs::set_permissions(&real_doc, std::fs::Permissions::from_mode(0o640))
+            .expect("set permissions");
+
+        let link_doc = dir.path().join("link.md");
+        symlink(&real_doc, &link_doc).expect("create target symlink");
+
+        let canary = dir.path().join("canary.txt");
+        let pid = std::process::id();
+        for seq in 1..=4 {
+            let decoy = dir.path().join(format!(".mdx-save-{pid}-{seq}.tmp"));
+            symlink(&canary, &decoy).expect("plant dangling temp symlink");
+        }
+
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &link_doc));
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.mode = DocumentMode::Source;
+            doc.edit.text = "Updated content\n".to_owned();
+            doc.edit_rev += 1;
+        });
+        rt.update(|s, _| write_document_to_path(s, link_doc.clone()));
+
+        assert!(
+            rt.state.error.is_none(),
+            "save should succeed: {:?}",
+            rt.state.error
+        );
+        assert!(
+            !canary.exists(),
+            "dangling temp symlink must not be followed"
+        );
+        assert!(
+            std::fs::symlink_metadata(&link_doc)
+                .expect("link metadata")
+                .file_type()
+                .is_symlink(),
+            "target symlink itself should be preserved"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&real_doc).expect("read real doc"),
+            "Updated content\n"
+        );
+        let mode = std::fs::metadata(&real_doc)
+            .expect("real doc metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o640, "target file permissions should be preserved");
+    }
+
     fn focus_and_press(rt: &mut Runtime<State>, key: &str, press_key: Key) {
         rt.update(|_, tx| tx.focus(key, true));
         rt.frame(1.0 / 60.0);
