@@ -1,6 +1,5 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
 
 use serde::{Deserialize, Serialize};
@@ -196,7 +195,6 @@ pub fn load_config_from(path: &Path) -> Option<PersistedConfig> {
 }
 
 pub fn save_config_to(path: &Path, cfg: &PersistedConfig) -> std::io::Result<()> {
-    static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -206,25 +204,16 @@ pub fn save_config_to(path: &Path, cfg: &PersistedConfig) -> std::io::Result<()>
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".mdx-cfg-{}-{seq}.tmp", std::process::id()));
     let bytes = serde_json::to_vec_pretty(cfg)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp_path)?;
-        file.write_all(&bytes)?;
-        file.flush()?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".mdx-cfg-")
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+    tmp.as_file_mut().write_all(&bytes)?;
+    tmp.as_file_mut().flush()?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
 
@@ -1396,6 +1385,33 @@ mod tests {
         assert!(!parsed.window_maximized);
         assert_eq!(parsed.last_seen_version, None);
         assert_eq!(parsed.pending_changelog, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_config_to_ignores_preplanted_temp_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let canary = dir.path().join("canary.txt");
+        let pid = std::process::id();
+        for seq in 1..=4 {
+            let decoy = dir.path().join(format!(".mdx-cfg-{pid}-{seq}.tmp"));
+            symlink(&canary, &decoy).expect("plant dangling symlink");
+        }
+
+        let cfg_path = dir.path().join("config.json");
+        let cfg = PersistedConfig {
+            theme: Theme::Dark,
+            language: Language::En,
+            ..PersistedConfig::default()
+        };
+        save_config_to(&cfg_path, &cfg).expect("save config");
+        assert!(
+            !canary.exists(),
+            "dangling temp symlink must not be followed"
+        );
+        assert_eq!(load_config_from(&cfg_path), Some(cfg));
     }
 
     #[test]

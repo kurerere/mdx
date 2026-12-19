@@ -8484,6 +8484,65 @@ let c = 3;
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn write_document_to_path_ignores_temp_symlinks_and_preserves_target_symlink_and_mode() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real_doc = dir.path().join("real.md");
+        std::fs::write(&real_doc, "Initial content\n").expect("seed real doc");
+        std::fs::set_permissions(&real_doc, std::fs::Permissions::from_mode(0o640))
+            .expect("set permissions");
+
+        let link_doc = dir.path().join("link.md");
+        symlink(&real_doc, &link_doc).expect("create target symlink");
+
+        let canary = dir.path().join("canary.txt");
+        let pid = std::process::id();
+        for seq in 1..=4 {
+            let decoy = dir.path().join(format!(".mdx-save-{pid}-{seq}.tmp"));
+            symlink(&canary, &decoy).expect("plant dangling temp symlink");
+        }
+
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &link_doc));
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.mode = DocumentMode::Source;
+            doc.edit.text = "Updated content\n".to_owned();
+            doc.edit_rev += 1;
+        });
+        rt.update(|s, _| write_document_to_path(s, link_doc.clone()));
+
+        assert!(
+            rt.state.error.is_none(),
+            "save should succeed: {:?}",
+            rt.state.error
+        );
+        assert!(
+            !canary.exists(),
+            "dangling temp symlink must not be followed"
+        );
+        assert!(
+            std::fs::symlink_metadata(&link_doc)
+                .expect("link metadata")
+                .file_type()
+                .is_symlink(),
+            "target symlink itself should be preserved"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&real_doc).expect("read real doc"),
+            "Updated content\n"
+        );
+        let mode = std::fs::metadata(&real_doc)
+            .expect("real doc metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o640, "target file permissions should be preserved");
+    }
+
     fn focus_and_press(rt: &mut Runtime<State>, key: &str, press_key: Key) {
         rt.update(|_, tx| tx.focus(key, true));
         rt.frame(1.0 / 60.0);
@@ -8898,6 +8957,165 @@ let c = 3;
         assert!(
             after_page_down > start_y,
             "PageDown should scroll focused release notes container (start={start_y}, after={after_page_down})"
+        );
+    }
+
+    #[test]
+    fn incremental_single_block_find_refresh_matches_full_refresh_for_rich_code_and_table() {
+        let md = concat!(
+            "# Alpha Heading\n\n",
+            "Intro paragraph with **alpha** and [alpha link][ref1].\n\n",
+            "```rust\nlet alpha = 1;\nlet beta = alpha + 2;\n```\n\n",
+            "| Col A | Col B |\n",
+            "| --- | --- |\n",
+            "| alpha cell | beta cell |\n",
+            "| gamma | alpha end |\n\n",
+            "Trailing paragraph without match.\n\n",
+            "[ref1]: https://example.com\n"
+        );
+        let mut doc = OpenDocument::new(md.to_owned(), DocumentOrigin::Untitled);
+        doc.switch_to_preview();
+        doc.find_replace.open = true;
+        doc.find_replace.query = rune::TextEdit::new("alpha");
+        doc.refresh_find_matches();
+
+        let rich_id = doc.blocks.id_at(1).unwrap();
+        let code_id = doc.blocks.id_at(2).unwrap();
+        let table_id = doc.blocks.id_at(3).unwrap();
+        let trailing_id = doc.blocks.id_at(4).unwrap();
+
+        // 1. Edit rich block: change match count and positions.
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(rich_id) {
+            edit.text = "Edited alpha one, alpha two, alpha three".to_owned();
+        }
+        doc.blocks.reset_searchable_block_visit_count();
+        doc.refresh_find_matches_for_block(rich_id);
+        assert_eq!(doc.blocks.searchable_block_visit_count(), 1);
+        let incremental_rich = doc.find_replace.matches.clone();
+        doc.refresh_find_matches();
+        assert_eq!(incremental_rich, doc.find_replace.matches);
+
+        // 2. Edit code block: remove all matches in code block.
+        if let Some(EditorBlock::Code { edit, .. }) = doc.blocks.materialize_by_id_mut(code_id) {
+            edit.text = "let x = 42;\n".to_owned();
+        }
+        doc.blocks.reset_searchable_block_visit_count();
+        doc.refresh_find_matches_for_block(code_id);
+        assert_eq!(doc.blocks.searchable_block_visit_count(), 1);
+        let incremental_code = doc.find_replace.matches.clone();
+        doc.refresh_find_matches();
+        assert_eq!(incremental_code, doc.find_replace.matches);
+
+        // 3. Edit table cell: add matches in a previously non-matching cell.
+        if let Some(EditorBlock::Table { table, .. }) = doc.blocks.materialize_by_id_mut(table_id)
+            && let Some(cell) = table.cell_mut(1, 1)
+        {
+            cell.text = "beta alpha alpha".to_owned();
+        }
+        doc.blocks.reset_searchable_block_visit_count();
+        doc.refresh_find_matches_for_block(table_id);
+        assert_eq!(doc.blocks.searchable_block_visit_count(), 1);
+        let incremental_table = doc.find_replace.matches.clone();
+        doc.refresh_find_matches();
+        assert_eq!(incremental_table, doc.find_replace.matches);
+
+        // 4. Add a match to a trailing block that previously had zero matches.
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(trailing_id)
+        {
+            edit.text = "Now trailing has alpha!".to_owned();
+        }
+        doc.blocks.reset_searchable_block_visit_count();
+        doc.refresh_find_matches_for_block(trailing_id);
+        assert_eq!(doc.blocks.searchable_block_visit_count(), 1);
+        let incremental_trailing = doc.find_replace.matches.clone();
+        doc.refresh_find_matches();
+        assert_eq!(incremental_trailing, doc.find_replace.matches);
+    }
+
+    #[test]
+    fn benchmark_find_and_single_block_edit_on_large_document() {
+        let mut md = String::with_capacity(200_000);
+        for i in 0..250 {
+            md.push_str(&format!(
+                "Paragraph {i} with **bold markdown** and [reference link][docs] plus 中文搜索文本。\n\n"
+            ));
+            md.push_str(&format!(
+                "```rust\nfn sample_{i}() {{ let s = \"markdown\"; println!(\"{{s}}\"); }}\n```\n\n"
+            ));
+            md.push_str(&format!(
+                "| Key {i} | Value |\n| --- | --- |\n| markdown item | 中文条目 {i} |\n\n"
+            ));
+            md.push_str(&format!(
+                "Plain paragraph {i} describing markdown rendering and incremental updates.\n\n"
+            ));
+        }
+        md.push_str("[docs]: https://example.com/markdown-docs\n");
+
+        let mut doc = OpenDocument::new(md, DocumentOrigin::Untitled);
+        doc.switch_to_preview();
+        assert_eq!(doc.blocks.len(), 1000);
+        doc.find_replace.open = true;
+
+        // Workload A: sequential Find bar typing "m".."markdown".
+        let queries = [
+            "m", "ma", "mar", "mark", "markd", "markdo", "markdow", "markdown",
+        ];
+        doc.blocks.reset_raw_materialization_count();
+        let t_a = std::time::Instant::now();
+        let mut keystroke_1_mats = 0usize;
+        let mut keystrokes_2_to_8_mats = 0usize;
+        for (step, q) in queries.iter().enumerate() {
+            doc.blocks.reset_raw_materialization_count();
+            doc.find_replace.query = rune::TextEdit::new(*q);
+            doc.refresh_find_matches();
+            let mats = doc.blocks.raw_materialization_count();
+            if step == 0 {
+                keystroke_1_mats = mats;
+            } else {
+                keystrokes_2_to_8_mats += mats;
+            }
+        }
+        let elapsed_a = t_a.elapsed();
+        assert!(keystroke_1_mats > 0);
+        assert_eq!(
+            keystrokes_2_to_8_mats, 0,
+            "keystrokes 2..8 should trigger zero raw block materializations"
+        );
+        assert_eq!(doc.find_replace.matches.len(), 1000);
+
+        // Workload B: 20 single-block Preview edits with Find open on "markdown".
+        let target_id = doc.blocks.id_at(500).unwrap();
+        let t_b = std::time::Instant::now();
+        let mut total_visits = 0usize;
+        for edit_idx in 0..20 {
+            if let Some(EditorBlock::Rich { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(target_id)
+            {
+                edit.text =
+                    format!("Edited paragraph {edit_idx} with markdown and another markdown match");
+            }
+            doc.blocks.reset_searchable_block_visit_count();
+            doc.mark_block_modified(target_id);
+            let visits = doc.blocks.searchable_block_visit_count();
+            assert_eq!(visits, 1, "each single-block edit should scan only 1 block");
+            total_visits += visits;
+        }
+        let elapsed_b = t_b.elapsed();
+        let after_incremental = doc.find_replace.matches.clone();
+        doc.refresh_find_matches();
+        assert_eq!(after_incremental, doc.find_replace.matches);
+        assert_eq!(total_visits, 20);
+
+        eprintln!(
+            "[bench] Workload A (8 keystrokes, 1000 blocks): {:.2} ms (keystroke1_mats={}, keystrokes2..8_mats={})",
+            elapsed_a.as_secs_f64() * 1000.0,
+            keystroke_1_mats,
+            keystrokes_2_to_8_mats,
+        );
+        eprintln!(
+            "[bench] Workload B (20 single-block edits, 1000 blocks): {:.2} ms (blocks_scanned_per_edit={})",
+            elapsed_b.as_secs_f64() * 1000.0,
+            total_visits / 20,
         );
     }
 

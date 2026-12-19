@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use crate::app::{TITLEBAR_HEIGHT, file_name};
 use crate::blocks::{self, FenceKind};
 use crate::code_lang::CodeLangPickerState;
-use crate::doc_store::{BlockStore, ContentFingerprint, LineEnding, fingerprint_str_with_ending};
-use crate::find_replace::{
-    FindReplaceState, MatchLocation, find_matches_in_str, raw_slice_might_match,
+use crate::doc_store::{
+    BlockStore, ContentFingerprint, LineEnding, SearchableBlock, fingerprint_str_with_ending,
 };
+use crate::find_replace::{FindReplaceState, MatchLocation, PreparedQuery};
 use crate::format::{LinkPopoverState, rich_target_edit_mut, selection_range};
 use crate::hit_test::{hit_test_rich_edit, rich_text_style};
 use crate::i18n::{Language, strings};
@@ -1023,6 +1023,14 @@ impl OpenDocument {
         self.edit_rev = self.edit_rev.wrapping_add(1);
         self.refresh_dirty_after_edit();
         self.sync_find_matches();
+    }
+
+    pub(crate) fn mark_block_modified(&mut self, block_id: u64) {
+        self.blocks.mark_touched();
+        self.copied_block = None;
+        self.edit_rev = self.edit_rev.wrapping_add(1);
+        self.refresh_dirty_after_edit();
+        self.sync_find_matches_for_block(block_id);
     }
 
     pub(crate) fn mark_source_modified(&mut self) {
@@ -2416,109 +2424,80 @@ impl OpenDocument {
         }
     }
 
+    pub(crate) fn sync_find_matches_for_block(&mut self, block_id: u64) {
+        if self.find_replace.open {
+            self.refresh_find_matches_for_block(block_id);
+        }
+    }
+
     pub(crate) fn refresh_find_matches(&mut self) {
-        let query = &self.find_replace.query.text;
-        let case_sensitive = self.find_replace.case_sensitive;
-        let whole_word = self.find_replace.whole_word;
+        let prepared = PreparedQuery::new(
+            &self.find_replace.query.text,
+            self.find_replace.case_sensitive,
+            self.find_replace.whole_word,
+        );
         let mut matches = Vec::new();
-        if !query.is_empty() {
+        if !prepared.is_empty() {
             match self.mode {
                 DocumentMode::Source => {
-                    for range in
-                        find_matches_in_str(&self.edit.text, query, case_sensitive, whole_word)
-                    {
+                    for range in prepared.find_matches(&self.edit.text) {
                         matches.push(MatchLocation::Source { range });
                     }
                 }
                 DocumentMode::Preview => {
                     self.blocks.for_each_searchable_block(
                         |raw, allow_inline_fallback| {
-                            raw_slice_might_match(raw, query, case_sensitive, allow_inline_fallback)
+                            prepared.raw_slice_might_match(raw, allow_inline_fallback)
                         },
-                        |block_index, block| match block {
-                            EditorBlock::Rich { id, edit, .. } => {
-                                for range in find_matches_in_str(
-                                    &edit.text,
-                                    query,
-                                    case_sensitive,
-                                    whole_word,
-                                ) {
-                                    matches.push(MatchLocation::Rich {
-                                        block_id: *id,
-                                        block_index,
-                                        range,
-                                    });
-                                }
-                            }
-                            EditorBlock::Code { id, edit, .. } => {
-                                for range in find_matches_in_str(
-                                    &edit.text,
-                                    query,
-                                    case_sensitive,
-                                    whole_word,
-                                ) {
-                                    matches.push(MatchLocation::Code {
-                                        block_id: *id,
-                                        block_index,
-                                        range,
-                                    });
-                                }
-                            }
-                            EditorBlock::Table { id, table } => {
-                                for (c_idx, cell) in table.headers.iter().enumerate() {
-                                    for range in find_matches_in_str(
-                                        &cell.text,
-                                        query,
-                                        case_sensitive,
-                                        whole_word,
-                                    ) {
-                                        matches.push(MatchLocation::TableCell {
-                                            block_id: *id,
-                                            block_index,
-                                            row: 0,
-                                            col: c_idx,
-                                            range,
-                                        });
-                                    }
-                                }
-                                for (body_idx, row_cells) in table.rows.iter().enumerate() {
-                                    let r = body_idx + 1;
-                                    for (c_idx, cell) in row_cells.iter().enumerate() {
-                                        for range in find_matches_in_str(
-                                            &cell.text,
-                                            query,
-                                            case_sensitive,
-                                            whole_word,
-                                        ) {
-                                            matches.push(MatchLocation::TableCell {
-                                                block_id: *id,
-                                                block_index,
-                                                row: r,
-                                                col: c_idx,
-                                                range,
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                            EditorBlock::Html { id, raw } => {
-                                for range in
-                                    find_matches_in_str(raw, query, case_sensitive, whole_word)
-                                {
-                                    matches.push(MatchLocation::Html {
-                                        block_id: *id,
-                                        block_index,
-                                        range,
-                                    });
-                                }
-                            }
-                            EditorBlock::Rule { .. } => {}
+                        |block_index, block| {
+                            collect_block_matches(block_index, block, &prepared, &mut matches);
                         },
                     );
                 }
             }
         }
         self.find_replace.set_matches(matches);
+        self.find_replace.bump_rev();
+    }
+
+    pub(crate) fn refresh_find_matches_for_block(&mut self, block_id: u64) {
+        if self.mode != DocumentMode::Preview {
+            self.refresh_find_matches();
+            return;
+        }
+        let prepared = PreparedQuery::new(
+            &self.find_replace.query.text,
+            self.find_replace.case_sensitive,
+            self.find_replace.whole_word,
+        );
+        if prepared.is_empty() {
+            self.find_replace.clear_matches();
+            self.find_replace.bump_rev();
+            return;
+        }
+        let Some(block_index) = self.blocks.position_by_id(block_id) else {
+            self.refresh_find_matches();
+            return;
+        };
+        if self
+            .find_replace
+            .matches
+            .first()
+            .is_some_and(|m| m.block_index().is_none())
+        {
+            self.refresh_find_matches();
+            return;
+        }
+
+        let mut block_matches = Vec::new();
+        self.blocks.visit_searchable_block(
+            block_index,
+            |raw, allow_inline_fallback| prepared.raw_slice_might_match(raw, allow_inline_fallback),
+            |block| collect_block_matches(block_index, block, &prepared, &mut block_matches),
+        );
+
+        self.find_replace
+            .splice_block_matches(block_id, block_index, block_matches);
         self.find_replace.bump_rev();
     }
 
@@ -2669,7 +2648,7 @@ impl OpenDocument {
                 }
                 self.bump_block_rev(block_id);
                 self.refresh_single_block_metadata(block_id);
-                self.mark_blocks_modified();
+                self.mark_block_modified(block_id);
                 self.record_block_history(snap, false);
                 let min_next = range.start + rep_len;
                 self.find_replace.current = self
@@ -2716,7 +2695,7 @@ impl OpenDocument {
                 table.mark_cell_dirty(row, col);
                 self.bump_block_rev(block_id);
                 self.refresh_single_block_metadata(block_id);
-                self.mark_blocks_modified();
+                self.mark_block_modified(block_id);
                 self.record_block_history(snap, false);
                 let min_next = range.start + rep_len;
                 self.find_replace.current = self
@@ -3100,5 +3079,55 @@ pub(crate) fn find_code_block_mut(blocks: &mut BlockStore, block_id: u64) -> Opt
     match blocks.materialize_by_id_mut(block_id)? {
         EditorBlock::Code { edit, .. } => Some(edit),
         _ => None,
+    }
+}
+
+fn collect_block_matches(
+    block_index: usize,
+    block: SearchableBlock<'_>,
+    prepared: &PreparedQuery<'_>,
+    out: &mut Vec<MatchLocation>,
+) {
+    match block {
+        SearchableBlock::Rich { id, text } => {
+            for range in prepared.find_matches(text) {
+                out.push(MatchLocation::Rich {
+                    block_id: id,
+                    block_index,
+                    range,
+                });
+            }
+        }
+        SearchableBlock::Code { id, text } => {
+            for range in prepared.find_matches(text) {
+                out.push(MatchLocation::Code {
+                    block_id: id,
+                    block_index,
+                    range,
+                });
+            }
+        }
+        SearchableBlock::Table { id, table } => {
+            table.for_each_cell(|row, col, cell_text| {
+                for range in prepared.find_matches(cell_text) {
+                    out.push(MatchLocation::TableCell {
+                        block_id: id,
+                        block_index,
+                        row,
+                        col,
+                        range,
+                    });
+                }
+            });
+        }
+        SearchableBlock::Html { id, text } => {
+            for range in prepared.find_matches(text) {
+                out.push(MatchLocation::Html {
+                    block_id: id,
+                    block_index,
+                    range,
+                });
+            }
+        }
     }
 }

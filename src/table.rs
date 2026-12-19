@@ -1271,7 +1271,7 @@ fn table_cell_widget(
                 }
                 doc.bump_block_rev(block_id);
                 doc.refresh_single_block_metadata(block_id);
-                doc.mark_blocks_modified();
+                doc.mark_block_modified(block_id);
                 doc.commit_edit_snapshot(block_id, Some((r, c_idx)), true);
             }
         })
@@ -1301,7 +1301,7 @@ fn table_cell_widget(
                     }
                     doc.bump_block_rev(block_id);
                     doc.refresh_single_block_metadata(block_id);
-                    doc.mark_blocks_modified();
+                    doc.mark_block_modified(block_id);
                     doc.commit_edit_snapshot(block_id, Some((r, c_idx)), false);
                     s.error = None;
                     true
@@ -1476,7 +1476,7 @@ fn table_cell_widget(
                 if applied {
                     doc.bump_block_rev(block_id);
                     doc.refresh_single_block_metadata(block_id);
-                    doc.mark_blocks_modified();
+                    doc.mark_block_modified(block_id);
                     doc.record_block_history(snap, false);
                     return true;
                 }
