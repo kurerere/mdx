@@ -6403,6 +6403,286 @@ mod suite {
     }
 
     #[test]
+    fn multi_block_delete_cleans_up_metadata_and_round_trips_undo_redo() {
+        let md = "\
+# Heading
+
+First paragraph
+
+```rust
+let a = 1;
+```
+
+Middle paragraph
+
+```rust
+let b = 2;
+```
+
+Last paragraph
+
+```rust
+let c = 3;
+```
+";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("batch-del.md"));
+        let initial_md = doc.markdown_text();
+        let initial_len = doc.blocks.len();
+        assert_eq!(initial_len, 7);
+
+        let p1_id = doc.blocks.id_at(1).unwrap();
+        let code1_id = doc.blocks.id_at(2).unwrap();
+        let mid_id = doc.blocks.id_at(3).unwrap();
+        let code2_id = doc.blocks.id_at(4).unwrap();
+        let p_last_id = doc.blocks.id_at(5).unwrap();
+        let code3_id = doc.blocks.id_at(6).unwrap();
+
+        doc.expanded_code = vec![code1_id, code2_id, code3_id];
+        doc.focused_block = Some(mid_id);
+        doc.active_code_block = Some(code1_id);
+        doc.copied_block = Some(code2_id);
+
+        doc.selection = Some(selection::PreviewSelection::Blocks(
+            selection::MultiBlockSelection {
+                anchor: selection::DocPoint {
+                    block_id: p1_id,
+                    offset: 5,
+                },
+                focus: selection::DocPoint {
+                    block_id: p_last_id,
+                    offset: 4,
+                },
+            },
+        ));
+        let mut tx = Tx::default();
+        let focus_target = doc.delete_selection(&mut tx);
+
+        assert_eq!(focus_target, Some((p1_id, 5)));
+        assert_eq!(doc.blocks.len(), 3);
+        assert_eq!(doc.focused_block, Some(p1_id));
+        assert_eq!(doc.active_code_block, None);
+        assert_eq!(doc.copied_block, None);
+        assert_eq!(doc.expanded_code, vec![code3_id]);
+        assert!(doc.markdown_text().contains("First paragraph"));
+        assert!(!doc.markdown_text().contains("let a = 1;"));
+        assert!(!doc.markdown_text().contains("Middle paragraph"));
+        assert!(!doc.markdown_text().contains("let b = 2;"));
+        assert!(doc.markdown_text().contains("let c = 3;"));
+
+        // Undo restores original blocks and markdown; redo re-applies the deletion.
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.blocks.len(), initial_len);
+        assert_eq!(doc.markdown_text(), initial_md);
+
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.blocks.len(), 3);
+        assert!(!doc.markdown_text().contains("Middle paragraph"));
+
+        // Adjacent rich block + uncovered non-rich block exercises the `lo > hi` guard.
+        let mut adj_doc = OpenDocument::file(
+            "Alpha beta\n\n```rust\nlet x = 1;\n```\n".to_owned(),
+            PathBuf::from("adj.md"),
+        );
+        let alpha_id = adj_doc.blocks.id_at(0).unwrap();
+        let code_id = adj_doc.blocks.id_at(1).unwrap();
+        adj_doc.selection = Some(selection::PreviewSelection::Blocks(
+            selection::MultiBlockSelection {
+                anchor: selection::DocPoint {
+                    block_id: alpha_id,
+                    offset: 5,
+                },
+                focus: selection::DocPoint {
+                    block_id: code_id,
+                    offset: 0,
+                },
+            },
+        ));
+        adj_doc.delete_selection(&mut tx);
+        assert_eq!(adj_doc.blocks.len(), 2);
+        assert!(adj_doc.markdown_text().contains("let x = 1;"));
+
+        // Direct check that splice_blocks returns drained IDs in order and cleanup_removed_blocks
+        // handles empty slices without clearing live state.
+        let mut store_doc =
+            OpenDocument::file("A\n\nB\n\nC\n\nD\n".to_owned(), PathBuf::from("s.md"));
+        let b_id = store_doc.blocks.id_at(1).unwrap();
+        let c_id = store_doc.blocks.id_at(2).unwrap();
+        let d_id = store_doc.blocks.id_at(3).unwrap();
+        store_doc.focused_block = Some(d_id);
+        store_doc.cleanup_removed_blocks(&[]);
+        assert_eq!(store_doc.focused_block, Some(d_id));
+        let drained = store_doc.blocks.splice_blocks(1, 2, Vec::new());
+        assert_eq!(drained, vec![b_id, c_id]);
+        assert_eq!(store_doc.blocks.len(), 2);
+    }
+
+    #[test]
+    fn multi_line_paste_handles_empty_lines_utf8_caret_and_undo_redo() {
+        let mut doc = OpenDocument::file(
+            "前缀[替换]后缀\n\n尾部段落\n".to_owned(),
+            PathBuf::from("paste.md"),
+        );
+        let initial_md = doc.markdown_text();
+        let p0_id = doc.blocks.id_at(0).unwrap();
+        let start_off = "前缀".len();
+        let end_off = "前缀[替换]".len();
+
+        doc.selection = Some(selection::PreviewSelection::Blocks(
+            selection::MultiBlockSelection {
+                anchor: selection::DocPoint {
+                    block_id: p0_id,
+                    offset: start_off,
+                },
+                focus: selection::DocPoint {
+                    block_id: p0_id,
+                    offset: end_off,
+                },
+            },
+        ));
+        let mut tx = Tx::default();
+        let pasted = "首行\n\n中间行🚀\n尾行✨";
+        assert!(doc.replace_selection_with_text(pasted, &mut tx));
+
+        // 2 original blocks + 3 inserted blocks = 5 blocks.
+        assert_eq!(doc.blocks.len(), 5);
+        let text_at = |d: &OpenDocument, idx: usize| -> String {
+            d.blocks
+                .with_block(idx, d.focused_block, |b| {
+                    b.rich_edit().map(|e| e.text.clone()).unwrap_or_default()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(text_at(&doc, 0), "前缀首行");
+        assert_eq!(text_at(&doc, 1), "");
+        assert_eq!(text_at(&doc, 2), "中间行🚀");
+        assert_eq!(text_at(&doc, 3), "尾行✨后缀");
+        assert_eq!(text_at(&doc, 4), "尾部段落");
+
+        let end_id = doc.blocks.id_at(3).unwrap();
+        assert_eq!(doc.focused_block, Some(end_id));
+        let caret = doc
+            .blocks
+            .with_block(3, doc.focused_block, |b| {
+                b.rich_edit().map(|e| (e.anchor, e.focus))
+            })
+            .flatten();
+        assert_eq!(caret, Some(("尾行✨".len(), "尾行✨".len())));
+
+        // Undo restores initial markdown; redo restores pasted blocks.
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.blocks.len(), 2);
+        assert_eq!(doc.markdown_text(), initial_md);
+
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.blocks.len(), 5);
+        assert_eq!(text_at(&doc, 3), "尾行✨后缀");
+
+        // Trailing newline produces an empty last_line with caret at 0 on the new end block.
+        let p4_id = doc.blocks.id_at(4).unwrap();
+        doc.selection = Some(selection::PreviewSelection::Blocks(
+            selection::MultiBlockSelection {
+                anchor: selection::DocPoint {
+                    block_id: p4_id,
+                    offset: 0,
+                },
+                focus: selection::DocPoint {
+                    block_id: p4_id,
+                    offset: "尾部".len(),
+                },
+            },
+        ));
+        assert!(doc.replace_selection_with_text("LineA\n", &mut tx));
+        assert_eq!(doc.blocks.len(), 6);
+        assert_eq!(text_at(&doc, 4), "LineA");
+        assert_eq!(text_at(&doc, 5), "段落");
+        let trailing_end_id = doc.blocks.id_at(5).unwrap();
+        assert_eq!(doc.focused_block, Some(trailing_end_id));
+        let trailing_caret = doc
+            .blocks
+            .with_block(5, doc.focused_block, |b| {
+                b.rich_edit().map(|e| (e.anchor, e.focus))
+            })
+            .flatten();
+        assert_eq!(trailing_caret, Some((0, 0)));
+    }
+
+    #[test]
+    fn large_doc_batch_delete_and_paste_stay_fast_and_consistent() {
+        use std::fmt::Write as _;
+        use std::time::Instant;
+
+        let block_count = 3_000;
+        let delete_count = 2_500;
+        let paste_lines = 1_000;
+
+        let mut md = String::with_capacity(block_count * 24);
+        for i in 0..block_count {
+            let _ = writeln!(md, "Paragraph line {i}\n");
+        }
+        let mut doc = OpenDocument::file(md, PathBuf::from("large-batch.md"));
+        assert_eq!(doc.blocks.len(), block_count);
+
+        let start_id = doc.blocks.id_at(1).unwrap();
+        let end_id = doc.blocks.id_at(1 + delete_count).unwrap();
+        doc.selection = Some(selection::PreviewSelection::Blocks(
+            selection::MultiBlockSelection {
+                anchor: selection::DocPoint {
+                    block_id: start_id,
+                    offset: 4,
+                },
+                focus: selection::DocPoint {
+                    block_id: end_id,
+                    offset: 4,
+                },
+            },
+        ));
+        let mut tx = Tx::default();
+        let t_del = Instant::now();
+        doc.delete_selection(&mut tx);
+        let del_elapsed = t_del.elapsed();
+        assert_eq!(doc.blocks.len(), block_count - delete_count);
+        assert!(
+            del_elapsed.as_secs_f64() < 5.0,
+            "batch multi-block delete took too long: {del_elapsed:?}"
+        );
+
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.blocks.len(), block_count);
+
+        let mut pasted = String::with_capacity(paste_lines * 16);
+        for i in 0..paste_lines {
+            if i > 0 {
+                pasted.push('\n');
+            }
+            let _ = write!(pasted, "Pasted line {i}");
+        }
+        let target_id = doc.blocks.id_at(1).unwrap();
+        doc.selection = Some(selection::PreviewSelection::Blocks(
+            selection::MultiBlockSelection {
+                anchor: selection::DocPoint {
+                    block_id: target_id,
+                    offset: 2,
+                },
+                focus: selection::DocPoint {
+                    block_id: target_id,
+                    offset: 6,
+                },
+            },
+        ));
+        let t_paste = Instant::now();
+        assert!(doc.replace_selection_with_text(&pasted, &mut tx));
+        let paste_elapsed = t_paste.elapsed();
+        assert_eq!(doc.blocks.len(), block_count + paste_lines - 1);
+        assert!(
+            paste_elapsed.as_secs_f64() < 5.0,
+            "batch multi-line paste took too long: {paste_elapsed:?}"
+        );
+
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.blocks.len(), block_count);
+    }
+
+    #[test]
     fn crlf_line_endings_survive_preview_edits_and_atomic_save() {
         let crlf_initial = "# Title\r\n\r\nFirst line.\r\n\r\nSecond line.\r\n";
         let path = temp_markdown("crlf-save", crlf_initial);
@@ -7578,5 +7858,89 @@ mod suite {
         assert_eq!(rt.focused_window_key(), Some("win-2"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_batch_multi_block_delete_and_paste() {
+        use std::fmt::Write as _;
+        use std::time::{Duration, Instant};
+
+        fn build_doc(block_count: usize) -> OpenDocument {
+            let mut md = String::with_capacity(block_count * 24);
+            for i in 0..block_count {
+                let _ = writeln!(md, "Paragraph line {i}\n");
+            }
+            OpenDocument::file(md, PathBuf::from("bench.md"))
+        }
+
+        fn median_ms(samples: &mut [Duration]) -> f64 {
+            samples.sort();
+            samples[samples.len() / 2].as_secs_f64() * 1000.0
+        }
+
+        let runs = 7;
+        for (doc_blocks, delete_count, paste_lines) in [(1_000, 900, 1_000), (5_000, 4_500, 1_000)]
+        {
+            let mut delete_samples = Vec::with_capacity(runs);
+            for _ in 0..runs {
+                let mut doc = build_doc(doc_blocks);
+                let start_id = doc.blocks.id_at(1).unwrap();
+                let end_id = doc.blocks.id_at(1 + delete_count).unwrap();
+                doc.selection = Some(selection::PreviewSelection::Blocks(
+                    selection::MultiBlockSelection {
+                        anchor: selection::DocPoint {
+                            block_id: start_id,
+                            offset: 4,
+                        },
+                        focus: selection::DocPoint {
+                            block_id: end_id,
+                            offset: 4,
+                        },
+                    },
+                ));
+                let mut tx = Tx::default();
+                let t0 = Instant::now();
+                doc.delete_selection(&mut tx);
+                delete_samples.push(t0.elapsed());
+                assert_eq!(doc.blocks.len(), doc_blocks - delete_count);
+            }
+
+            let mut pasted = String::with_capacity(paste_lines * 16);
+            for i in 0..paste_lines {
+                if i > 0 {
+                    pasted.push('\n');
+                }
+                let _ = write!(pasted, "Pasted line {i}");
+            }
+            let mut paste_samples = Vec::with_capacity(runs);
+            for _ in 0..runs {
+                let mut doc = build_doc(doc_blocks);
+                let target_id = doc.blocks.id_at(1).unwrap();
+                doc.selection = Some(selection::PreviewSelection::Blocks(
+                    selection::MultiBlockSelection {
+                        anchor: selection::DocPoint {
+                            block_id: target_id,
+                            offset: 2,
+                        },
+                        focus: selection::DocPoint {
+                            block_id: target_id,
+                            offset: 6,
+                        },
+                    },
+                ));
+                let mut tx = Tx::default();
+                let t0 = Instant::now();
+                assert!(doc.replace_selection_with_text(&pasted, &mut tx));
+                paste_samples.push(t0.elapsed());
+                assert_eq!(doc.blocks.len(), doc_blocks + paste_lines - 1);
+            }
+
+            println!(
+                "blocks={doc_blocks} delete({delete_count}) median={:.3}ms | paste({paste_lines}) median={:.3}ms",
+                median_ms(&mut delete_samples),
+                median_ms(&mut paste_samples),
+            );
+        }
     }
 }

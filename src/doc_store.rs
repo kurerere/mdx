@@ -1503,15 +1503,17 @@ impl BlockStore {
         index: usize,
         remove_count: usize,
         replacement: Vec<EditorBlock>,
-    ) {
+    ) -> Vec<u64> {
         let pos = index.min(self.slots.len());
         let end = pos.saturating_add(remove_count).min(self.slots.len());
+        let mut removed_ids = Vec::with_capacity(end - pos);
         {
             let mut cache = self.live_cache.borrow_mut();
             for slot in self.slots.drain(pos..end) {
                 let id = slot.id();
                 cache.entries.remove(&id);
                 self.id_to_index.remove(&id);
+                removed_ids.push(id);
             }
         }
         let replacement_slots: Vec<BlockSlot> = replacement
@@ -1521,6 +1523,7 @@ impl BlockStore {
         self.slots.splice(pos..pos, replacement_slots);
         self.reindex_from(pos);
         self.touched = true;
+        removed_ids
     }
 
     pub(crate) fn insert_block(&mut self, idx: usize, block: EditorBlock) {
