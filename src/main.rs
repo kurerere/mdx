@@ -58,17 +58,16 @@ fn is_headless_cli() -> bool {
 }
 
 fn main() {
-    updater::cleanup_old_binaries();
+    let headless = is_headless_cli();
+    if !headless && !rune::single_instance(windows::SINGLE_INSTANCE_ID) {
+        return;
+    }
+
     settings::register_bundled_fonts();
     let _ = set_app_icon_choice(AppIcon::Pair {
         light: APP_ICON_LIGHT_PNG.to_vec(),
         dark: APP_ICON_DARK_PNG.to_vec(),
     });
-
-    let headless = is_headless_cli();
-    if !headless && !rune::single_instance(windows::SINGLE_INSTANCE_ID) {
-        return;
-    }
     let startup_config = if !headless {
         settings::default_config_path().map(|path| {
             let loaded = settings::load_config_from(&path);
@@ -165,6 +164,7 @@ fn main() {
                 open_initial_paths(s, &initial_paths);
             }
         });
+        updater::spawn_startup_cleanup();
         updater::spawn_startup_check(handle);
     }
 
