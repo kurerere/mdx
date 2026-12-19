@@ -1260,40 +1260,43 @@ pub(crate) fn render_table_block(
             .filter(|(mr, mc, _, _, _)| *mr == r && *mc == c_idx)
             .map(|(_, _, a, b, active)| (*a, *b, *active))
             .collect();
-        col()
+        let mut wrap = col()
             .key(format!("table-{block_id}-wrap-{r}-{c_idx}"))
             .w(col_widths[c_idx])
             .px(CELL_PAD_X)
             .py(CELL_PAD_Y)
             .justify_center()
             .clip_soft(0.0)
-            .fill(fill)
-            .on_layout_tx(move |s: &mut State, rect, tx| {
-                if s.active_tab().id != doc_tab_id {
-                    tx.live_only();
-                    return;
-                }
-                if let Some(doc) = s.active_document_mut() {
-                    doc.table_cell_doc_rects.insert(
-                        (block_id, r, c_idx),
-                        [rect[0], rect[1] - doc.canvas_y, rect[2], rect[3]],
-                    );
-                }
+            .fill(fill);
+        if is_active {
+            wrap = wrap.border(1.5, c.border_focus);
+        }
+        wrap.on_layout_tx(move |s: &mut State, rect, tx| {
+            if s.active_tab().id != doc_tab_id {
                 tx.live_only();
-            })
-            .child(table_cell_widget(
-                block_id,
-                r,
-                c_idx,
-                cell,
-                is_header,
-                is_active,
-                col_align,
-                rich_style,
-                &cell_find_ranges,
-                lang,
-                k,
-            ))
+                return;
+            }
+            if let Some(doc) = s.active_document_mut() {
+                doc.table_cell_doc_rects.insert(
+                    (block_id, r, c_idx),
+                    [rect[0], rect[1] - doc.canvas_y, rect[2], rect[3]],
+                );
+            }
+            tx.live_only();
+        })
+        .child(table_cell_widget(
+            block_id,
+            r,
+            c_idx,
+            cell,
+            is_header,
+            is_active,
+            col_align,
+            rich_style,
+            &cell_find_ranges,
+            lang,
+            k,
+        ))
     };
 
     let mut grid = col().key(format!("table-grid-{block_id}")).w(grid_w);

@@ -94,6 +94,22 @@ pub(crate) fn horizontal_rule(k: &Kit) -> El {
     el().h(1.0).w_full().fill(k.c.border_muted)
 }
 
+pub(crate) fn focusable_button_ring(el: El, k: &Kit) -> El {
+    k.focus_ring(el, 2.0, 2.0)
+}
+
+pub(crate) fn focus_border_color(focused: bool, hairline: Color, k: &Kit) -> Color {
+    if focused { k.c.border_focus } else { hairline }
+}
+
+pub(crate) fn gutter_focus_visibility(
+    focused_block: Option<u64>,
+    focused_gutter_block: Option<u64>,
+    block_id: u64,
+) -> bool {
+    focused_block == Some(block_id) || focused_gutter_block == Some(block_id)
+}
+
 pub(crate) fn markdown_style(k: &Kit, width: f32) -> MarkdownStyle {
     let hairline = k.alpha(k.c.text_base, if k.dark { 0.18 } else { 0.09 });
     let soft_fill = k.alpha(k.c.text_base, if k.dark { 0.075 } else { 0.04 });

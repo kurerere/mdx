@@ -783,7 +783,10 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             .px(8.0)
             .radius(6.0)
             .fill(input_bg)
-            .border(1.0, hairline)
+            .border(
+                1.0,
+                crate::ui::focus_border_color(lp.url_edit.focused, hairline, k),
+            )
             .color(c.text_base)
             .caret(c.text_base, k.selection())
             .placeholder("https://", c.text_faint)
@@ -795,6 +798,13 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                     .as_mut()
                     .expect("link popover missing")
                     .url_edit
+            })
+            .on_focus_change(|s: &mut State, focused, _| {
+                if let Some(doc) = s.active_document_mut()
+                    && let Some(lp) = &mut doc.link_popover
+                {
+                    lp.url_edit.focused = focused;
+                }
             })
             .on_input_key(|s: &mut State, ev, tx| {
                 if ev.key == Key::Escape {

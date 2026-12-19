@@ -81,6 +81,7 @@ pub(crate) struct OpenDocument {
     pub(crate) blocks: BlockStore,
     pub(crate) next_block_id: u64,
     pub(crate) focused_block: Option<u64>,
+    pub(crate) focused_gutter_block: Option<u64>,
     pub(crate) active_code_block: Option<u64>,
     pub(crate) slash_dismissed_block: Option<u64>,
     pub(crate) slash_selected: usize,
@@ -151,6 +152,7 @@ impl OpenDocument {
             blocks,
             next_block_id,
             focused_block: None,
+            focused_gutter_block: None,
             active_code_block: None,
             slash_dismissed_block: None,
             slash_selected: 0,
@@ -918,6 +920,7 @@ impl OpenDocument {
     pub(crate) fn clear_editor_focus(&mut self) {
         self.blocks.clear_focus();
         self.focused_block = None;
+        self.focused_gutter_block = None;
         self.active_code_block = None;
         self.link_popover = None;
         self.format_block_picker = false;
@@ -980,6 +983,9 @@ impl OpenDocument {
     pub(crate) fn cleanup_removed_block(&mut self, removed_id: u64) {
         if self.focused_block == Some(removed_id) {
             self.focused_block = None;
+        }
+        if self.focused_gutter_block == Some(removed_id) {
+            self.focused_gutter_block = None;
         }
         if self.active_code_block == Some(removed_id) {
             self.active_code_block = None;

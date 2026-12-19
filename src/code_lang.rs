@@ -700,7 +700,7 @@ pub(crate) fn code_lang_trigger(
     if open {
         trigger = trigger.fill(active_bg);
     }
-    trigger
+    crate::ui::focusable_button_ring(trigger, k)
 }
 
 pub(crate) fn code_lang_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
@@ -747,7 +747,10 @@ pub(crate) fn code_lang_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
         .px(8.0)
         .radius(6.0)
         .fill(search_bg)
-        .border(1.0, hairline)
+        .border(
+            1.0,
+            crate::ui::focus_border_color(picker.query.focused, hairline, k),
+        )
         .color(c.text_base)
         .caret(c.text_base, k.selection())
         .placeholder(t.search_language_placeholder, c.text_faint)
@@ -759,6 +762,13 @@ pub(crate) fn code_lang_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
                 .as_mut()
                 .expect("code language picker missing")
                 .query
+        })
+        .on_focus_change(|s: &mut State, focused, _| {
+            if let Some(doc) = s.active_document_mut()
+                && let Some(picker) = &mut doc.code_lang_picker
+            {
+                picker.query.focused = focused;
+            }
         })
         .on_input_change(|s: &mut State, _| {
             if let Some(doc) = s.active_document_mut()

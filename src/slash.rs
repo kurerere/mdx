@@ -395,23 +395,26 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                       on_press: BlockActionCallback| {
         let fg = if danger { c.danger.fg } else { c.text_base };
         let ic = if danger { c.danger.fg } else { c.icon_muted };
-        row()
-            .key(key)
-            .role("button")
-            .label(label)
-            .focusable(true)
-            .cursor(Cursor::Pointer)
-            .w_full()
-            .h(28.0)
-            .px(8.0)
-            .gap(8.0)
-            .center_y()
-            .radius(6.0)
-            .hover(c.hover)
-            .press(c.pressed)
-            .on_press(move |s: &mut State, tx: &mut Tx| on_press(s, tx))
-            .child(icon(glyph, 14.0).color(ic).a11y_hidden())
-            .child(text(label).font(k.ty.ui_compact).color(fg).a11y_hidden())
+        crate::ui::focusable_button_ring(
+            row()
+                .key(key)
+                .role("button")
+                .label(label)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .h(28.0)
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(6.0)
+                .hover(c.hover)
+                .press(c.pressed)
+                .on_press(move |s: &mut State, tx: &mut Tx| on_press(s, tx))
+                .child(icon(glyph, 14.0).color(ic).a11y_hidden())
+                .child(text(label).font(k.ty.ui_compact).color(fg).a11y_hidden()),
+            k,
+        )
     };
 
     let focus_rich_at = |doc: &mut crate::OpenDocument, target_idx: usize, tx: &mut rune::Tx| {
@@ -429,49 +432,52 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
             |id_suffix: &'static str, badge: &'static str, target_kind: RichBlockKind| {
                 let label = convert_choice_label(id_suffix, lang);
                 let active = cur_kind.same_family(target_kind);
-                row()
-                    .key(format!("block-convert-{id_suffix}"))
-                    .role("button")
-                    .label(label)
-                    .help(label)
-                    .focusable(true)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .h(26.0)
-                    .center()
-                    .radius(5.0)
-                    .fill(if active {
-                        c.layer_02
-                    } else {
-                        rune::Color::TRANSPARENT
-                    })
-                    .hover(c.hover)
-                    .press(c.pressed)
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut State, tx: &mut Tx| {
-                        if let Some(doc) = s.active_document_mut() {
-                            let snap = doc.snapshot_block_for_history(block_id);
-                            if let Some(EditorBlock::Rich { kind, edit, .. }) =
-                                doc.blocks.materialize_mut(idx)
-                            {
-                                *kind = kind.convert_preserving(target_kind);
-                                edit.focused = true;
-                                doc.focused_block = Some(block_id);
+                crate::ui::focusable_button_ring(
+                    row()
+                        .key(format!("block-convert-{id_suffix}"))
+                        .role("button")
+                        .label(label)
+                        .help(label)
+                        .focusable(true)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .h(26.0)
+                        .center()
+                        .radius(5.0)
+                        .fill(if active {
+                            c.layer_02
+                        } else {
+                            rune::Color::TRANSPARENT
+                        })
+                        .hover(c.hover)
+                        .press(c.pressed)
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |s: &mut State, tx: &mut Tx| {
+                            if let Some(doc) = s.active_document_mut() {
+                                let snap = doc.snapshot_block_for_history(block_id);
+                                if let Some(EditorBlock::Rich { kind, edit, .. }) =
+                                    doc.blocks.materialize_mut(idx)
+                                {
+                                    *kind = kind.convert_preserving(target_kind);
+                                    edit.focused = true;
+                                    doc.focused_block = Some(block_id);
+                                }
+                                doc.block_menu = None;
+                                doc.bump_block_rev(block_id);
+                                doc.refresh_block_metadata();
+                                doc.mark_blocks_modified();
+                                doc.record_block_history(snap, false);
+                                tx.focus(format!("rich-block-{block_id}"), false);
                             }
-                            doc.block_menu = None;
-                            doc.bump_block_rev(block_id);
-                            doc.refresh_block_metadata();
-                            doc.mark_blocks_modified();
-                            doc.record_block_history(snap, false);
-                            tx.focus(format!("rich-block-{block_id}"), false);
-                        }
-                    })
-                    .child(
-                        text(badge)
-                            .font(TextStyle::new(11.0, 600.0).lh(14.0))
-                            .color(if active { c.text_base } else { c.text_muted })
-                            .a11y_hidden(),
-                    )
+                        })
+                        .child(
+                            text(badge)
+                                .font(TextStyle::new(11.0, 600.0).lh(14.0))
+                                .color(if active { c.text_base } else { c.text_muted })
+                                .a11y_hidden(),
+                        ),
+                    k,
+                )
             };
         let mut grid_row_1 = row().w_full().gap(2.0).center_y();
         for &(id_suffix, badge, target_kind) in &CONVERT_CHOICES[..4] {
