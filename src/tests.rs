@@ -5632,6 +5632,7 @@ mod suite {
         rt.pointer_up(hx + 64.0, hy);
         rt.frame(1.0 / 60.0);
         let expected_outline_w = rt.state.outline_width;
+        rt.state.flush_config_sync();
 
         let mut restored = State::default();
         restored.load_config(cfg_path.clone(), None);
@@ -5899,6 +5900,7 @@ mod suite {
             poll_app(s, tx.clock(), tx);
         });
         assert!(rt.state.window_config_save_at.is_none());
+        rt.state.flush_config_sync();
         let saved = settings::load_config_from(&cfg_path).expect("debounced config saved");
         assert_eq!(saved.window_width, Some(1500.0));
         assert_eq!(saved.window_height, Some(950.0));
@@ -5974,6 +5976,7 @@ mod suite {
         rt.update(|s, tx| {
             poll_app(s, tx.clock(), tx);
         });
+        rt.state.flush_config_sync();
         let saved_max = settings::load_config_from(&cfg_path).expect("maximized config saved");
         assert_eq!(
             startup_window_config(Some(&saved_max)),
@@ -7179,6 +7182,7 @@ mod suite {
         );
 
         // Verify persisted config loads back with custom Reload = f5.
+        rt.state.flush_config_sync();
         let mut reloaded_state = State::default();
         reloaded_state.load_config(cfg_path.clone(), None);
         assert_eq!(
@@ -7576,6 +7580,169 @@ mod suite {
 
         assert_eq!(rt.state.tabs.len(), 2);
         assert_eq!(rt.focused_window_key(), Some("win-2"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_writer_coalesces_rapid_burst_and_persists_final_snapshot() {
+        let dir = std::env::temp_dir().join(format!("mdx-cfg-coalesce-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+
+        let mut state = State::default();
+        state.load_config(cfg_path.clone(), None);
+        assert!(!state.config_writer.has_worker());
+
+        for i in 0..20 {
+            state.outline_width = 200.0 + i as f32;
+            state.persist_config();
+        }
+        state.flush_config_sync();
+
+        let loaded = settings::load_config_from(&cfg_path).expect("final snapshot persisted");
+        assert_eq!(loaded.outline_width, 219.0);
+        assert!(
+            state.config_write_count() >= 1 && state.config_write_count() < 20,
+            "expected coalescing (<20 writes), got {}",
+            state.config_write_count()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_config_deduplicates_unchanged_snapshots_and_shutdown_sequence() {
+        let dir = std::env::temp_dir().join(format!("mdx-cfg-dedup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+
+        // Calling persist_config twice with identical state writes to disk only once.
+        let mut state = State::default();
+        state.load_config(cfg_path.clone(), None);
+        state.appearance.theme = Theme::Dark;
+        state.persist_config();
+        state.persist_config();
+        state.flush_config_sync();
+        assert_eq!(state.config_write_count(), 1);
+        let saved = settings::load_config_from(&cfg_path).expect("saved dark theme");
+        assert_eq!(saved.theme, Theme::Dark);
+
+        // Loading an unchanged config and running close/quit handlers performs 0 disk writes.
+        let mut loaded_state = State::default();
+        loaded_state.load_config(cfg_path.clone(), None);
+        let mut rt = Runtime::new(
+            loaded_state,
+            view,
+            DEFAULT_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            assert_eq!(handle_close_request(s, tx), rune::CloseResponse::Close);
+            assert_eq!(handle_quit_request(s, tx), rune::QuitResponse::Quit);
+            execute_close_action_force(s, UnsavedConfirmAction::CloseWindow, tx);
+            execute_close_action_force(s, UnsavedConfirmAction::QuitApp, tx);
+            windows::handle_window_close(s, tx);
+            s.flush_config_sync();
+        });
+        assert_eq!(rt.state.config_write_count(), 0);
+        assert!(!rt.state.config_writer.has_worker());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_initial_paths_batches_multi_file_config_write() {
+        let dir = std::env::temp_dir().join(format!("mdx-cfg-batch-init-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let cfg_path = dir.join("config.json");
+
+        let mut files = Vec::new();
+        for i in 0..10 {
+            let p = dir.join(format!("doc-{i}.md"));
+            std::fs::write(&p, format!("# Doc {i}\n")).expect("write temp doc");
+            files.push(p);
+        }
+
+        let mut state = State::default();
+        state.load_config(cfg_path.clone(), None);
+        open_initial_paths(&mut state, &files);
+        state.flush_config_sync();
+
+        assert_eq!(state.config_write_count(), 1);
+        let expected_recent: Vec<PathBuf> = files.iter().rev().take(5).cloned().collect();
+        assert_eq!(state.recent, expected_recent);
+        let loaded = settings::load_config_from(&cfg_path).expect("batched config saved");
+        assert_eq!(loaded.recent, expected_recent);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_external_paths_batches_multi_file_config_write() {
+        let dir = std::env::temp_dir().join(format!("mdx-cfg-batch-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let cfg_path = dir.join("config.json");
+
+        let mut files = Vec::new();
+        for i in 0..6 {
+            let p = dir.join(format!("ext-{i}.md"));
+            std::fs::write(&p, format!("# Ext {i}\n")).expect("write temp doc");
+            files.push(p);
+        }
+
+        let mut state = State::default();
+        state.load_config(cfg_path.clone(), None);
+        let mut rt = Runtime::new(
+            state,
+            view,
+            DEFAULT_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            windows::open_external_paths(s, &files, tx);
+            s.flush_config_sync();
+        });
+
+        assert_eq!(rt.state.config_write_count(), 1);
+        let expected_recent: Vec<PathBuf> = files.iter().rev().take(5).cloned().collect();
+        let loaded = settings::load_config_from(&cfg_path).expect("batched external config saved");
+        assert_eq!(loaded.recent, expected_recent);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_config_sync_persists_pending_changelog_for_relaunch() {
+        let dir = std::env::temp_dir().join(format!("mdx-cfg-relaunch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+
+        let mut state = State::default();
+        state.load_config(cfg_path.clone(), None);
+        let pending = updater::PendingChangelog {
+            from_version: Some("0.1.8".to_owned()),
+            version: "0.1.9".to_owned(),
+            tag: "v0.1.9".to_owned(),
+            notes: "Release notes".to_owned(),
+            html_url: "https://github.com/kurerere/mdx/releases/tag/v0.1.9".to_owned(),
+        };
+        state.pending_changelog = Some(pending.clone());
+        state.flush_config_sync();
+
+        assert_eq!(state.config_write_count(), 1);
+        let loaded = settings::load_config_from(&cfg_path).expect("relaunch config flushed");
+        assert_eq!(loaded.pending_changelog, Some(pending));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

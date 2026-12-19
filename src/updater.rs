@@ -548,7 +548,7 @@ pub fn confirm_restart(s: &mut State, tx: &mut Tx) {
         html_url: release.html_url.clone(),
     };
     let prev_pending = s.pending_changelog.replace(pending);
-    s.persist_config();
+    s.flush_config_sync();
 
     if !is_windows_installer_payload(&staged_binary) {
         // Release the staging dir lock before apply_update_and_relaunch deletes staging_dir.
