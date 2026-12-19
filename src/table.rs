@@ -1,6 +1,9 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use rune::{
-    Align, Cursor, Drag, El, Key, Phase, RichStyle, Side, TextEdit, TextStyle, col, el, rich, row,
-    text, text_input,
+    Align, Color, Cursor, Drag, El, Key, Phase, RichStyle, Side, TextEdit, TextStyle, col, el,
+    memo, rich, row, text, text_input,
 };
 use rune_kit::{Kit, ScrollBar, ScrollBarStyle};
 
@@ -24,7 +27,7 @@ const COMFORT_PROSE_MIN_WIDTH: f32 = 220.0;
 const MAX_COL_MIN_WIDTH: f32 = 520.0;
 const SCROLLBAR_TRAY_H: f32 = 12.0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum TableAlign {
     None,
     Left,
@@ -91,7 +94,16 @@ pub(crate) fn cell_text_style(is_header: bool, k: &Kit) -> TextStyle {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static MEASURE_CELL_WIDTHS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RENDER_CELL_WRAP_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn measure_cell_widths(cell: &TextEdit, style: TextStyle, rich_style: RichStyle) -> (f32, f32) {
+    #[cfg(test)]
+    MEASURE_CELL_WIDTHS_CALLS.with(|c| c.set(c.get() + 1));
+
     if cell.text.is_empty() {
         return (0.0, 0.0);
     }
@@ -101,6 +113,59 @@ fn measure_cell_widths(cell: &TextEdit, style: TextStyle, rich_style: RichStyle)
         let (spans, _, _, _) = cell.rich_display_specs(style, rich_style);
         rune::text::content_widths(&cell.text, &spans, style)
     }
+}
+
+fn hash_color<H: Hasher>(color: Color, state: &mut H) {
+    color.r.to_bits().hash(state);
+    color.g.to_bits().hash(state);
+    color.b.to_bits().hash(state);
+    color.a.to_bits().hash(state);
+}
+
+fn hash_rich_style<H: Hasher>(rs: RichStyle, state: &mut H) {
+    rs.code_fg.is_some().hash(state);
+    if let Some(c) = rs.code_fg {
+        hash_color(c, state);
+    }
+    hash_color(rs.code_bg, state);
+    hash_color(rs.code_block_bg, state);
+    hash_color(rs.link, state);
+    hash_color(rs.quote_bar, state);
+    rs.marker.is_some().hash(state);
+    if let Some(c) = rs.marker {
+        hash_color(c, state);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TableStyleFingerprint {
+    head_style: TextStyle,
+    body_style: TextStyle,
+    rich_style: RichStyle,
+}
+
+impl TableStyleFingerprint {
+    fn hash_into<H: Hasher>(&self, state: &mut H) {
+        self.head_style.hash(state);
+        self.body_style.hash(state);
+        hash_rich_style(self.rich_style, state);
+    }
+}
+
+fn recompute_column_metric(cell_widths: &[Vec<(f32, f32)>], col: usize, pad: f32) -> (f32, f32) {
+    let mut nat_c = MIN_COL_WIDTH;
+    let mut min_word_c = MIN_COL_WIDTH;
+    for row_widths in cell_widths {
+        if let Some(&(min_w, nat_w)) = row_widths.get(col) {
+            nat_c = nat_c.max(nat_w + pad);
+            min_word_c = min_word_c.max((min_w + pad).min(MAX_COL_MIN_WIDTH));
+        }
+    }
+    let fit_c = min_word_c
+        .max(nat_c.min(COMFORT_PROSE_MIN_WIDTH))
+        .max(MIN_COL_WIDTH)
+        .min(nat_c);
+    (nat_c, fit_c)
 }
 
 pub(crate) fn compute_column_widths(natural: &[f32], fit: &[f32], avail_cells_w: f32) -> Vec<f32> {
@@ -140,51 +205,60 @@ fn measure_table_columns(
     k: &Kit,
 ) -> Vec<f32> {
     let cols = table.col_count();
+    let total_rows = table.total_rows();
+    let pad = 2.0 * CELL_PAD_X + CELL_TEXT_SLACK;
+    let head_style = cell_text_style(true, k);
+    let body_style = cell_text_style(false, k);
+    let style = TableStyleFingerprint {
+        head_style,
+        body_style,
+        rich_style,
+    };
+
     let prev_cached = table.cached_metrics.borrow().clone();
     if let Some(cached) = &prev_cached
         && cached.natural.len() == cols
+        && cached.cell_widths.len() == total_rows
+        && cached.style == style
         && (lock_columns || cached.block_rev == block_rev)
     {
         return compute_column_widths(&cached.natural, &cached.fit, avail_cells_w);
     }
 
-    let pad = 2.0 * CELL_PAD_X + CELL_TEXT_SLACK;
-    let head_style = cell_text_style(true, k);
-    let body_style = cell_text_style(false, k);
-    let mut natural = vec![MIN_COL_WIDTH; cols];
-    let mut min_word = vec![MIN_COL_WIDTH; cols];
+    let dirty: Vec<(usize, usize)> = table.dirty_cells.borrow_mut().drain(..).collect();
 
-    for c in 0..cols {
-        if let Some(cell) = table.headers.get(c) {
-            let (min_w, nat_w) = measure_cell_widths(cell, head_style, rich_style);
-            natural[c] = natural[c].max(nat_w + pad);
-            min_word[c] = min_word[c].max((min_w + pad).min(MAX_COL_MIN_WIDTH));
-        }
-        for row_cells in &table.rows {
-            if let Some(cell) = row_cells.get(c) {
-                let (min_w, nat_w) = measure_cell_widths(cell, body_style, rich_style);
-                natural[c] = natural[c].max(nat_w + pad);
-                min_word[c] = min_word[c].max((min_w + pad).min(MAX_COL_MIN_WIDTH));
+    if let Some(mut cached) = prev_cached.clone()
+        && cached.style == style
+        && cached.natural.len() == cols
+        && cached.cell_widths.len() == total_rows
+        && cached.cell_widths.iter().all(|r| r.len() == cols)
+        && !dirty.is_empty()
+    {
+        let mut affected_cols = vec![false; cols];
+        for (r, c) in dirty {
+            if r < total_rows && c < cols {
+                let cell_style = if r == 0 { head_style } else { body_style };
+                let measured = table.cell(r, c).map_or((0.0, 0.0), |cell| {
+                    measure_cell_widths(cell, cell_style, rich_style)
+                });
+                cached.cell_widths[r][c] = measured;
+                affected_cols[c] = true;
             }
         }
-    }
 
-    let fit: Vec<f32> = (0..cols)
-        .map(|c| {
-            min_word[c]
-                .max(natural[c].min(COMFORT_PROSE_MIN_WIDTH))
-                .max(MIN_COL_WIDTH)
-                .min(natural[c])
-        })
-        .collect();
+        for (c, affected) in affected_cols.iter().enumerate() {
+            if *affected {
+                let (nat_c, fit_c) = recompute_column_metric(&cached.cell_widths, c, pad);
+                cached.measured_natural[c] = nat_c;
+                cached.measured_fit[c] = fit_c;
+            }
+        }
 
-    if let Some(mut cached) = prev_cached
-        && cached.natural.len() == cols
-    {
         let prev_widths = compute_column_widths(&cached.natural, &cached.fit, avail_cells_w);
         let prev_sum: f32 = prev_widths.iter().sum();
         if prev_sum <= avail_cells_w + 0.5
-            && natural
+            && cached
+                .measured_natural
                 .iter()
                 .zip(&prev_widths)
                 .all(|(&nat, &prev_w)| nat <= prev_w + 0.5)
@@ -193,10 +267,79 @@ fn measure_table_columns(
             *table.cached_metrics.borrow_mut() = Some(cached);
             return prev_widths;
         }
+
+        cached.block_rev = block_rev;
+        cached.natural = cached.measured_natural.clone();
+        cached.fit = cached.measured_fit.clone();
+        let widths = compute_column_widths(&cached.natural, &cached.fit, avail_cells_w);
+        *table.cached_metrics.borrow_mut() = Some(cached);
+        return widths;
     }
 
+    let mut cell_widths = Vec::with_capacity(total_rows);
+    let mut header_widths = Vec::with_capacity(cols);
+    for c in 0..cols {
+        let measured = table.headers.get(c).map_or((0.0, 0.0), |cell| {
+            measure_cell_widths(cell, head_style, rich_style)
+        });
+        header_widths.push(measured);
+    }
+    cell_widths.push(header_widths);
+
+    for row_cells in &table.rows {
+        let mut row_w = Vec::with_capacity(cols);
+        for c in 0..cols {
+            let measured = row_cells.get(c).map_or((0.0, 0.0), |cell| {
+                measure_cell_widths(cell, body_style, rich_style)
+            });
+            row_w.push(measured);
+        }
+        cell_widths.push(row_w);
+    }
+
+    let mut measured_natural = Vec::with_capacity(cols);
+    let mut measured_fit = Vec::with_capacity(cols);
+    for c in 0..cols {
+        let (nat_c, fit_c) = recompute_column_metric(&cell_widths, c, pad);
+        measured_natural.push(nat_c);
+        measured_fit.push(fit_c);
+    }
+
+    let full_remeasure_rev = prev_cached
+        .as_ref()
+        .map_or(0, |m| m.full_remeasure_rev.wrapping_add(1));
+
+    if let Some(mut cached) = prev_cached
+        && cached.natural.len() == cols
+        && cached.style == style
+    {
+        let prev_widths = compute_column_widths(&cached.natural, &cached.fit, avail_cells_w);
+        let prev_sum: f32 = prev_widths.iter().sum();
+        if prev_sum <= avail_cells_w + 0.5
+            && measured_natural
+                .iter()
+                .zip(&prev_widths)
+                .all(|(&nat, &prev_w)| nat <= prev_w + 0.5)
+        {
+            cached.block_rev = block_rev;
+            cached.full_remeasure_rev = full_remeasure_rev;
+            cached.cell_widths = cell_widths;
+            cached.measured_natural = measured_natural;
+            cached.measured_fit = measured_fit;
+            *table.cached_metrics.borrow_mut() = Some(cached);
+            return prev_widths;
+        }
+    }
+
+    let natural = measured_natural.clone();
+    let fit = measured_fit.clone();
     *table.cached_metrics.borrow_mut() = Some(CachedTableMetrics {
         block_rev,
+        full_remeasure_rev,
+        style,
+        cell_widths,
+        measured_natural,
+        measured_fit,
         natural: natural.clone(),
         fit: fit.clone(),
     });
@@ -206,6 +349,11 @@ fn measure_table_columns(
 #[derive(Clone, Debug)]
 struct CachedTableMetrics {
     block_rev: u64,
+    full_remeasure_rev: u64,
+    style: TableStyleFingerprint,
+    cell_widths: Vec<Vec<(f32, f32)>>,
+    measured_natural: Vec<f32>,
+    measured_fit: Vec<f32>,
     natural: Vec<f32>,
     fit: Vec<f32>,
 }
@@ -216,6 +364,8 @@ pub(crate) struct TableEditState {
     pub(crate) headers: Vec<TextEdit>,
     pub(crate) rows: Vec<Vec<TextEdit>>,
     pub(crate) active_cell: (usize, usize),
+    pub(crate) row_revs: Vec<u64>,
+    dirty_cells: std::cell::RefCell<Vec<(usize, usize)>>,
     cached_metrics: std::cell::RefCell<Option<CachedTableMetrics>>,
 }
 
@@ -421,11 +571,14 @@ pub(crate) fn parse_gfm_table(raw: &str) -> Option<TableEditState> {
         rows.push(cells);
     }
 
+    let row_revs = vec![0; 1 + rows.len()];
     Some(TableEditState {
         alignments,
         headers,
         rows,
         active_cell: (0, 0),
+        row_revs,
+        dirty_cells: std::cell::RefCell::new(Vec::new()),
         cached_metrics: std::cell::RefCell::new(None),
     })
 }
@@ -525,7 +678,38 @@ impl TableEditState {
             ],
             rows: vec![vec![new_cell_edit("", false), new_cell_edit("", false)]],
             active_cell: (0, 0),
+            row_revs: vec![0; 2],
+            dirty_cells: std::cell::RefCell::new(Vec::new()),
             cached_metrics: std::cell::RefCell::new(None),
+        }
+    }
+
+    fn sync_row_revs_len(&mut self) {
+        let total = self.total_rows();
+        if self.row_revs.len() != total {
+            self.row_revs.resize(total, 0);
+        }
+    }
+
+    fn bump_row_revs_from(&mut self, start_r: usize) {
+        self.sync_row_revs_len();
+        for rev in self.row_revs.iter_mut().skip(start_r) {
+            *rev = rev.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn row_rev(&self, r: usize) -> u64 {
+        self.row_revs.get(r).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn mark_cell_dirty(&mut self, r: usize, c: usize) {
+        self.sync_row_revs_len();
+        if let Some(rev) = self.row_revs.get_mut(r) {
+            *rev = rev.wrapping_add(1);
+        }
+        let mut dirty = self.dirty_cells.borrow_mut();
+        if !dirty.contains(&(r, c)) {
+            dirty.push((r, c));
         }
     }
 
@@ -598,7 +782,33 @@ impl TableEditState {
         };
         let blank: Vec<TextEdit> = (0..cols).map(|_| new_cell_edit("", false)).collect();
         self.rows.insert(insert_idx, blank);
-        self.focus_cell(block_id, insert_idx + 1, self.active_cell.1)
+        let new_r = insert_idx + 1;
+        self.sync_row_revs_len();
+        if new_r < self.row_revs.len() {
+            self.row_revs.pop();
+            self.row_revs.insert(new_r, 0);
+        }
+        self.bump_row_revs_from(new_r);
+        let mut invalidate_cache = false;
+        if let Some(cached) = self.cached_metrics.borrow_mut().as_mut() {
+            if cached.cell_widths.len() + 1 == self.total_rows()
+                && cached.natural.len() == cols
+                && new_r <= cached.cell_widths.len()
+            {
+                cached.cell_widths.insert(new_r, vec![(0.0, 0.0); cols]);
+            } else {
+                invalidate_cache = true;
+            }
+        }
+        if invalidate_cache {
+            *self.cached_metrics.borrow_mut() = None;
+        }
+        for (dr, _) in self.dirty_cells.borrow_mut().iter_mut() {
+            if *dr >= new_r {
+                *dr += 1;
+            }
+        }
+        self.focus_cell(block_id, new_r, self.active_cell.1)
     }
 
     pub(crate) fn delete_active_row(&mut self, block_id: u64) -> Option<String> {
@@ -607,6 +817,40 @@ impl TableEditState {
             return None;
         }
         self.rows.remove(r - 1);
+        if r < self.row_revs.len() {
+            self.row_revs.remove(r);
+        }
+        self.bump_row_revs_from(r);
+        let pad = 2.0 * CELL_PAD_X + CELL_TEXT_SLACK;
+        let mut invalidate_cache = false;
+        if let Some(cached) = self.cached_metrics.borrow_mut().as_mut() {
+            if r < cached.cell_widths.len() && cached.cell_widths.len() == self.total_rows() + 1 {
+                cached.cell_widths.remove(r);
+                let cols = cached.natural.len();
+                for col in 0..cols {
+                    let (nat_c, fit_c) = recompute_column_metric(&cached.cell_widths, col, pad);
+                    if let Some(mn) = cached.measured_natural.get_mut(col) {
+                        *mn = nat_c;
+                    }
+                    if let Some(mf) = cached.measured_fit.get_mut(col) {
+                        *mf = fit_c;
+                    }
+                }
+            } else {
+                invalidate_cache = true;
+            }
+        }
+        if invalidate_cache {
+            *self.cached_metrics.borrow_mut() = None;
+        }
+        let mut dirty = self.dirty_cells.borrow_mut();
+        dirty.retain(|&(dr, _)| dr != r);
+        for (dr, _) in dirty.iter_mut() {
+            if *dr > r {
+                *dr -= 1;
+            }
+        }
+        drop(dirty);
         let next_r = r.min(self.rows.len());
         Some(self.focus_cell(block_id, next_r, c))
     }
@@ -621,6 +865,9 @@ impl TableEditState {
         for row_cells in &mut self.rows {
             row_cells.insert(insert_c, new_cell_edit("", false));
         }
+        self.bump_row_revs_from(0);
+        *self.cached_metrics.borrow_mut() = None;
+        self.dirty_cells.borrow_mut().clear();
         self.focus_cell(block_id, self.active_cell.0, insert_c)
     }
 
@@ -637,6 +884,9 @@ impl TableEditState {
                 row_cells.remove(remove_c);
             }
         }
+        self.bump_row_revs_from(0);
+        *self.cached_metrics.borrow_mut() = None;
+        self.dirty_cells.borrow_mut().clear();
         let next_c = remove_c.min(self.col_count() - 1);
         Some(self.focus_cell(block_id, r, next_c))
     }
@@ -645,6 +895,7 @@ impl TableEditState {
         let col_idx = self.active_cell.1;
         if let Some(align) = self.alignments.get_mut(col_idx) {
             *align = align.next();
+            self.bump_row_revs_from(0);
         }
     }
 
@@ -658,6 +909,21 @@ impl TableEditState {
         } else {
             let blank: Vec<TextEdit> = (0..cols).map(|_| new_cell_edit("", false)).collect();
             self.rows.push(blank);
+            let new_r = self.total_rows() - 1;
+            self.sync_row_revs_len();
+            self.bump_row_revs_from(new_r);
+            let mut invalidate_cache = false;
+            if let Some(cached) = self.cached_metrics.borrow_mut().as_mut() {
+                if cached.cell_widths.len() + 1 == self.total_rows() && cached.natural.len() == cols
+                {
+                    cached.cell_widths.push(vec![(0.0, 0.0); cols]);
+                } else {
+                    invalidate_cache = true;
+                }
+            }
+            if invalidate_cache {
+                *self.cached_metrics.borrow_mut() = None;
+            }
             self.focus_cell(block_id, r + 1, 0)
         }
     }
@@ -682,6 +948,21 @@ impl TableEditState {
         } else {
             let blank: Vec<TextEdit> = (0..cols).map(|_| new_cell_edit("", false)).collect();
             self.rows.push(blank);
+            let new_r = self.total_rows() - 1;
+            self.sync_row_revs_len();
+            self.bump_row_revs_from(new_r);
+            let mut invalidate_cache = false;
+            if let Some(cached) = self.cached_metrics.borrow_mut().as_mut() {
+                if cached.cell_widths.len() + 1 == self.total_rows() && cached.natural.len() == cols
+                {
+                    cached.cell_widths.push(vec![(0.0, 0.0); cols]);
+                } else {
+                    invalidate_cache = true;
+                }
+            }
+            if invalidate_cache {
+                *self.cached_metrics.borrow_mut() = None;
+            }
             self.focus_cell(block_id, r + 1, c)
         }
     }
@@ -954,6 +1235,9 @@ fn table_cell_widget(
         })
         .on_input_change(move |s: &mut State, _| {
             if let Some(doc) = s.active_document_mut() {
+                if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
+                    table.mark_cell_dirty(r, c_idx);
+                }
                 doc.bump_block_rev(block_id);
                 doc.refresh_single_block_metadata(block_id);
                 doc.mark_blocks_modified();
@@ -981,6 +1265,9 @@ fn table_cell_widget(
             match outcome {
                 SmartPasteOutcome::NotHandled => false,
                 SmartPasteOutcome::Applied => {
+                    if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
+                        table.mark_cell_dirty(r, c_idx);
+                    }
                     doc.bump_block_rev(block_id);
                     doc.refresh_single_block_metadata(block_id);
                     doc.mark_blocks_modified();
@@ -1146,9 +1433,15 @@ fn table_cell_widget(
                     return true;
                 }
                 let snap = doc.snapshot_block_for_history(block_id);
-                let applied = find_table_mut(&mut doc.blocks, block_id)
-                    .and_then(|t| t.cell_mut(r, c_idx))
-                    .is_some_and(|cell| apply_rich_format(cell, fmt));
+                let applied = find_table_mut(&mut doc.blocks, block_id).is_some_and(|t| {
+                    let ok = t
+                        .cell_mut(r, c_idx)
+                        .is_some_and(|cell| apply_rich_format(cell, fmt));
+                    if ok {
+                        t.mark_cell_dirty(r, c_idx);
+                    }
+                    ok
+                });
                 if applied {
                     doc.bump_block_rev(block_id);
                     doc.refresh_single_block_metadata(block_id);
@@ -1227,20 +1520,85 @@ pub(crate) fn render_table_block(
     let grid_w = (col_widths.iter().sum::<f32>() + dividers_w).max(avail_w);
     let overflows_x = grid_w > avail_w + 0.5;
 
-    let cell_is_selected = |r: usize, c_idx: usize| -> bool {
+    let total_rows = table.total_rows();
+    let mut find_by_row: Vec<Vec<(usize, usize, usize, bool)>> = Vec::new();
+    if !find_ranges.is_empty() {
+        find_by_row.resize_with(total_rows, Vec::new);
+        for &(mr, mc, a, b, active) in find_ranges {
+            if let Some(bucket) = find_by_row.get_mut(mr) {
+                bucket.push((mc, a, b, active));
+            }
+        }
+    }
+
+    let full_remeasure_rev = table
+        .cached_metrics
+        .borrow()
+        .as_ref()
+        .map_or(0, |m| m.full_remeasure_rev);
+    let style_fp = TableStyleFingerprint {
+        head_style: cell_text_style(true, k),
+        body_style: cell_text_style(false, k),
+        rich_style,
+    };
+    let table_layout_sig = {
+        let mut h = DefaultHasher::new();
+        doc_tab_id.hash(&mut h);
+        cols.hash(&mut h);
+        grid_w.to_bits().hash(&mut h);
+        for &w in &col_widths {
+            w.to_bits().hash(&mut h);
+        }
+        table.alignments.hash(&mut h);
+        k.dark.hash(&mut h);
+        lang.hash(&mut h);
+        style_fp.hash_into(&mut h);
+        full_remeasure_rev.hash(&mut h);
+        h.finish()
+    };
+
+    let row_sel_bounds = |r: usize| -> Option<(usize, usize)> {
         match table_sel {
-            crate::selection::TableVisualSelection::None => false,
-            crate::selection::TableVisualSelection::WholeBlock => true,
+            crate::selection::TableVisualSelection::None => None,
+            crate::selection::TableVisualSelection::WholeBlock => Some((0, cols.saturating_sub(1))),
             crate::selection::TableVisualSelection::CellRange {
                 min_r,
                 max_r,
                 min_c,
                 max_c,
-            } => r >= min_r && r <= max_r && c_idx >= min_c && c_idx <= max_c,
+            } => (r >= min_r && r <= max_r).then_some((min_c, max_c)),
         }
     };
 
-    let render_cell_wrap = |r: usize, c_idx: usize, cell: &TextEdit, is_header: bool| -> El {
+    let row_find_sig = |row_matches: &[(usize, usize, usize, bool)]| -> u64 {
+        if row_matches.is_empty() {
+            return 0;
+        }
+        let mut h = DefaultHasher::new();
+        row_matches.hash(&mut h);
+        h.finish()
+    };
+
+    #[derive(Hash)]
+    struct TableRowVersion {
+        table_layout_sig: u64,
+        row_rev: u64,
+        active_col: Option<usize>,
+        active_edit_sig: Option<crate::ui::preview::EditVisualSig>,
+        row_sel_bounds: Option<(usize, usize)>,
+        row_find_sig: u64,
+    }
+
+    let render_cell_wrap = |r: usize,
+                            c_idx: usize,
+                            cell: &TextEdit,
+                            is_header: bool,
+                            sel_bounds: Option<(usize, usize)>,
+                            row_matches: &[(usize, usize, usize, bool)]|
+     -> El {
+        #[cfg(test)]
+        RENDER_CELL_WRAP_CALLS.with(|c| c.set(c.get() + 1));
+
         let is_active = focused_in_table && table.active_cell == (r, c_idx);
         let col_align = table
             .alignments
@@ -1248,18 +1606,23 @@ pub(crate) fn render_table_block(
             .copied()
             .unwrap_or(TableAlign::None)
             .to_rune_align();
-        let fill = if cell_is_selected(r, c_idx) {
+        let is_selected = sel_bounds.is_some_and(|(min_c, max_c)| c_idx >= min_c && c_idx <= max_c);
+        let fill = if is_selected {
             sel_bg
         } else if is_active {
             active_bg
         } else {
             rune::Color::TRANSPARENT
         };
-        let cell_find_ranges: Vec<(usize, usize, bool)> = find_ranges
-            .iter()
-            .filter(|(mr, mc, _, _, _)| *mr == r && *mc == c_idx)
-            .map(|(_, _, a, b, active)| (*a, *b, *active))
-            .collect();
+        let cell_find_ranges: Vec<(usize, usize, bool)> = if row_matches.is_empty() {
+            Vec::new()
+        } else {
+            row_matches
+                .iter()
+                .filter(|(mc, _, _, _)| *mc == c_idx)
+                .map(|(_, a, b, active)| (*a, *b, *active))
+                .collect()
+        };
         col()
             .key(format!("table-{block_id}-wrap-{r}-{c_idx}"))
             .w(col_widths[c_idx])
@@ -1298,25 +1661,75 @@ pub(crate) fn render_table_block(
 
     let mut grid = col().key(format!("table-grid-{block_id}")).w(grid_w);
 
-    let mut header_row = row().w(grid_w).items_stretch().fill(header_bg);
-    for (c_idx, cell) in table.headers.iter().enumerate() {
-        header_row = header_row.child(render_cell_wrap(0, c_idx, cell, true));
-        if c_idx + 1 < cols {
-            header_row = header_row.child(el().w(DIVIDER_W).fill(hairline));
+    let header_sel = row_sel_bounds(0);
+    let header_matches: &[(usize, usize, usize, bool)] =
+        find_by_row.first().map_or(&[], Vec::as_slice);
+    let header_active_col =
+        (focused_in_table && table.active_cell.0 == 0).then_some(table.active_cell.1);
+    let header_version = TableRowVersion {
+        table_layout_sig,
+        row_rev: table.row_rev(0),
+        active_col: header_active_col,
+        active_edit_sig: header_active_col
+            .and_then(|c_idx| table.headers.get(c_idx))
+            .map(crate::ui::preview::edit_visual_sig),
+        row_sel_bounds: header_sel,
+        row_find_sig: row_find_sig(header_matches),
+    };
+    let header_row = memo(format!("table-{block_id}-row-0"), header_version, || {
+        let mut header_row = row().w(grid_w).items_stretch().fill(header_bg);
+        for (c_idx, cell) in table.headers.iter().enumerate() {
+            header_row = header_row.child(render_cell_wrap(
+                0,
+                c_idx,
+                cell,
+                true,
+                header_sel,
+                header_matches,
+            ));
+            if c_idx + 1 < cols {
+                header_row = header_row.child(el().w(DIVIDER_W).fill(hairline));
+            }
         }
-    }
+        header_row
+    });
     grid = grid.child(header_row);
 
     for (body_idx, row_cells) in table.rows.iter().enumerate() {
         let r = body_idx + 1;
         grid = grid.child(el().w(grid_w).h(1.0).fill(hairline));
-        let mut data_row = row().w(grid_w).items_stretch();
-        for (c_idx, cell) in row_cells.iter().enumerate() {
-            data_row = data_row.child(render_cell_wrap(r, c_idx, cell, false));
-            if c_idx + 1 < cols {
-                data_row = data_row.child(el().w(DIVIDER_W).fill(hairline));
+        let sel_bounds = row_sel_bounds(r);
+        let row_matches: &[(usize, usize, usize, bool)] =
+            find_by_row.get(r).map_or(&[], Vec::as_slice);
+        let active_col =
+            (focused_in_table && table.active_cell.0 == r).then_some(table.active_cell.1);
+        let row_version = TableRowVersion {
+            table_layout_sig,
+            row_rev: table.row_rev(r),
+            active_col,
+            active_edit_sig: active_col
+                .and_then(|c_idx| row_cells.get(c_idx))
+                .map(crate::ui::preview::edit_visual_sig),
+            row_sel_bounds: sel_bounds,
+            row_find_sig: row_find_sig(row_matches),
+        };
+        let data_row = memo(format!("table-{block_id}-row-{r}"), row_version, || {
+            let mut data_row = row().w(grid_w).items_stretch();
+            for (c_idx, cell) in row_cells.iter().enumerate() {
+                data_row = data_row.child(render_cell_wrap(
+                    r,
+                    c_idx,
+                    cell,
+                    false,
+                    sel_bounds,
+                    row_matches,
+                ));
+                if c_idx + 1 < cols {
+                    data_row = data_row.child(el().w(DIVIDER_W).fill(hairline));
+                }
             }
-        }
+            data_row
+        });
         grid = grid.child(data_row);
     }
 
@@ -1720,5 +2133,380 @@ mod tests {
         let parsed_q = parse_gfm_table(quoted).expect("quoted GFM table");
         assert_eq!(parsed_q.col_count(), 2);
         assert_eq!(parsed_q.rows[0][0].text, "1");
+    }
+
+    fn reset_test_counters() {
+        MEASURE_CELL_WIDTHS_CALLS.with(|c| c.set(0));
+        RENDER_CELL_WRAP_CALLS.with(|c| c.set(0));
+    }
+
+    fn measure_cell_widths_calls() -> usize {
+        MEASURE_CELL_WIDTHS_CALLS.with(std::cell::Cell::get)
+    }
+
+    fn render_cell_wrap_calls() -> usize {
+        RENDER_CELL_WRAP_CALLS.with(std::cell::Cell::get)
+    }
+
+    fn build_mixed_table(data_rows: usize, cols: usize) -> TableEditState {
+        let mut md = String::new();
+        md.push('|');
+        for c in 0..cols {
+            md.push_str(&format!(" Header {c} |"));
+        }
+        md.push('\n');
+        md.push('|');
+        for _ in 0..cols {
+            md.push_str(":--|");
+        }
+        md.push('\n');
+        for r in 0..data_rows {
+            md.push('|');
+            for c in 0..cols {
+                if (r + c) % 3 == 0 {
+                    md.push_str(&format!(" **bold** `code_{r}_{c}` |"));
+                } else if (r + c) % 3 == 1 {
+                    md.push_str(&format!(" *ital_{r}* plain {c} |"));
+                } else {
+                    md.push_str(&format!(" row {r} col {c} text |"));
+                }
+            }
+            md.push('\n');
+        }
+        parse_gfm_table(&md).expect("valid generated GFM table")
+    }
+
+    fn fresh_full_widths(
+        table: &TableEditState,
+        rich: RichStyle,
+        avail_cells_w: f32,
+        k: &Kit,
+    ) -> Vec<f32> {
+        let fresh = table.clone();
+        *fresh.cached_metrics.borrow_mut() = None;
+        fresh.dirty_cells.borrow_mut().clear();
+        measure_table_columns(&fresh, 1, rich, avail_cells_w, false, k)
+    }
+
+    #[test]
+    fn incremental_measure_single_cell_edit_on_50x6_table() {
+        let mut table = build_mixed_table(50, 6);
+        let k = crate::kit(false);
+        let rich = RichStyle::default();
+        let avail = 750.0;
+
+        reset_test_counters();
+        let _w_init = measure_table_columns(&table, 1, rich, avail, false, &k);
+        assert_eq!(measure_cell_widths_calls(), 51 * 6);
+
+        // Simulate typing into one cell while focused (columns locked).
+        table.rows[10][2] = new_cell_edit(
+            "a much wider edited cell value that forces column two to expand cleanly",
+            true,
+        );
+        table.mark_cell_dirty(11, 2);
+
+        reset_test_counters();
+        let _w_locked = measure_table_columns(&table, 2, rich, avail, true, &k);
+        assert_eq!(measure_cell_widths_calls(), 0);
+
+        // Blur: unlocked measurement should only re-shape the single dirty cell.
+        reset_test_counters();
+        let w_blur = measure_table_columns(&table, 2, rich, avail, false, &k);
+        assert_eq!(
+            measure_cell_widths_calls(),
+            1,
+            "blur after editing one cell must call measure_cell_widths exactly once"
+        );
+
+        let expected = fresh_full_widths(&table, rich, avail, &k);
+        for (a, b) in w_blur.iter().zip(&expected) {
+            assert!(
+                (a - b).abs() < 0.01,
+                "width mismatch: {w_blur:?} vs {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shrinking_widest_cell_recomputes_column_max_from_cached_siblings() {
+        let md = concat!(
+            "| Col A | Col B | Col C |\n",
+            "|:--|:--|:--|\n",
+            "| medium sibling | wide_unbreakable_column_b_token_to_exceed_available_width | wide_unbreakable_column_c_token_to_exceed_available_width |\n",
+            "| overwhelmingly_wide_unbreakable_cell_in_column_zero_that_dominates | b2 | c2 |\n",
+            "| tiny | short | ok |\n",
+        );
+        let mut table = parse_gfm_table(md).expect("valid GFM table");
+        let k = crate::kit(false);
+        let rich = RichStyle::default();
+        let avail = 420.0;
+
+        let w_before = measure_table_columns(&table, 1, rich, avail, false, &k);
+        let nat_before = table
+            .cached_metrics
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .measured_natural[0];
+
+        // Shrink the widest cell in col 0 (row index 2 = rows[1]).
+        table.rows[1][0] = new_cell_edit("x", false);
+        table.mark_cell_dirty(2, 0);
+
+        reset_test_counters();
+        let w_after = measure_table_columns(&table, 2, rich, avail, false, &k);
+        assert_eq!(measure_cell_widths_calls(), 1);
+
+        let nat_after = table
+            .cached_metrics
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .measured_natural[0];
+        assert!(nat_after < nat_before);
+        assert!(w_after[0] < w_before[0]);
+
+        let expected = fresh_full_widths(&table, rich, avail, &k);
+        for (a, b) in w_after.iter().zip(&expected) {
+            assert!(
+                (a - b).abs() < 0.01,
+                "width mismatch: {w_after:?} vs {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn structural_edits_and_style_changes_match_fresh_full_measurement() {
+        let mut table = build_mixed_table(8, 4);
+        let k_light = crate::kit(false);
+        let k_dark = crate::kit(true);
+        let rich = RichStyle::default();
+        let avail = 420.0;
+        let mut rev = 1u64;
+
+        let _ = measure_table_columns(&table, rev, rich, avail, false, &k_light);
+
+        // insert_row_below
+        table.active_cell = (3, 1);
+        let _ = table.insert_row_below(1);
+        rev += 1;
+        let w = measure_table_columns(&table, rev, rich, avail, false, &k_light);
+        let expected = fresh_full_widths(&table, rich, avail, &k_light);
+        assert_eq!(w, expected);
+
+        // Make row 4 very wide, measure, then delete_active_row.
+        table.rows[3][0] = new_cell_edit(
+            "extremely wide temporary row cell that widens column zero before deletion",
+            false,
+        );
+        table.mark_cell_dirty(4, 0);
+        rev += 1;
+        let _ = measure_table_columns(&table, rev, rich, avail, false, &k_light);
+        table.active_cell = (4, 0);
+        assert!(table.delete_active_row(1).is_some());
+        rev += 1;
+        let w = measure_table_columns(&table, rev, rich, avail, false, &k_light);
+        let expected = fresh_full_widths(&table, rich, avail, &k_light);
+        for (a, b) in w.iter().zip(&expected) {
+            assert!(
+                (a - b).abs() < 0.01,
+                "after delete_active_row: {w:?} vs {expected:?}"
+            );
+        }
+
+        // insert_col_right
+        let _ = table.insert_col_right(1, Language::En);
+        rev += 1;
+        let w = measure_table_columns(&table, rev, rich, avail, false, &k_light);
+        let expected = fresh_full_widths(&table, rich, avail, &k_light);
+        assert_eq!(w, expected);
+
+        // delete_active_col
+        assert!(table.delete_active_col(1).is_some());
+        rev += 1;
+        let w = measure_table_columns(&table, rev, rich, avail, false, &k_light);
+        let expected = fresh_full_widths(&table, rich, avail, &k_light);
+        assert_eq!(w, expected);
+
+        // Style change (different font/kit or rich_style) invalidates cached cell widths.
+        let mut custom_kit = k_dark;
+        custom_kit.ty.body.tracking = 2.0;
+        let w_style = measure_table_columns(&table, rev, rich, avail, false, &custom_kit);
+        let expected_style = fresh_full_widths(&table, rich, avail, &custom_kit);
+        for (a, b) in w_style.iter().zip(&expected_style) {
+            assert!(
+                (a - b).abs() < 0.01,
+                "after style change: {w_style:?} vs {expected_style:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn row_memoization_and_incremental_blur_benchmark_100x10() {
+        use std::time::Instant;
+
+        fn build_mixed_table_md(data_rows: usize, cols: usize) -> String {
+            let mut md = String::new();
+            md.push('|');
+            for c in 0..cols {
+                md.push_str(&format!(" Header {c} |"));
+            }
+            md.push('\n');
+            md.push('|');
+            for _ in 0..cols {
+                md.push_str(":--|");
+            }
+            md.push('\n');
+            for r in 0..data_rows {
+                md.push('|');
+                for c in 0..cols {
+                    if (r + c) % 3 == 0 {
+                        md.push_str(&format!(" **bold** `code_{r}_{c}` |"));
+                    } else if (r + c) % 3 == 1 {
+                        md.push_str(&format!(" *ital_{r}* plain {c} |"));
+                    } else {
+                        md.push_str(&format!(" row {r} col {c} text |"));
+                    }
+                }
+                md.push('\n');
+            }
+            md
+        }
+
+        let md = build_mixed_table_md(100, 10);
+        let mut state = State::default();
+        state.open_document_in_tab(crate::document::OpenDocument::file(
+            md,
+            std::path::PathBuf::from("bench.md"),
+        ));
+        let block_id = {
+            let doc = state.active_document_mut().expect("active document");
+            let id = doc.blocks.id_at(0).expect("table block");
+            doc.focused_block = Some(id);
+            if let Some(table) = find_table_mut(&mut doc.blocks, id) {
+                table.focus_cell(id, 50, 3);
+            }
+            doc.bump_block_rev(id);
+            id
+        };
+
+        let mut rt = rune::Runtime::new(
+            state,
+            |s: &State, _cx| {
+                let k = crate::kit(false);
+                let rich = RichStyle::default();
+                let Some(doc) = s.active_document() else {
+                    return el();
+                };
+                let block_id = doc.blocks.id_at(0).unwrap_or(1);
+                let block_rev = doc.block_revs.get(&block_id).copied().unwrap_or(0);
+                let focused = doc.focused_block == Some(block_id);
+                doc.blocks
+                    .with_block_by_id(block_id, doc.focused_block, |b| match b {
+                        EditorBlock::Table { table, .. } => render_table_block(
+                            s.active_tab().id,
+                            block_id,
+                            block_rev,
+                            table,
+                            rich,
+                            focused,
+                            crate::selection::TableVisualSelection::None,
+                            &[],
+                            760.0,
+                            Language::En,
+                            &k,
+                        ),
+                        _ => el(),
+                    })
+                    .unwrap_or_else(el)
+            },
+            (900.0, 700.0),
+            rune::Env::default(),
+        );
+
+        let cols = 10usize;
+        let total_cells = 101 * cols;
+
+        // Prime initial frame and memo cache.
+        reset_test_counters();
+        rt.frame(0.0);
+        assert_eq!(render_cell_wrap_calls(), total_cells);
+
+        // 50 consecutive single-cell edits while focused.
+        reset_test_counters();
+        let t_edits = Instant::now();
+        for _ in 0..50usize {
+            rt.update(|s, _| {
+                let doc = s.active_document_mut().expect("active document");
+                if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
+                    if let Some(cell) = table.cell_mut(50, 3) {
+                        cell.insert("x");
+                    }
+                    table.mark_cell_dirty(50, 3);
+                }
+                doc.bump_block_rev(block_id);
+            });
+            rt.frame(1.0 / 60.0);
+        }
+        let memo_edits_elapsed = t_edits.elapsed();
+        let memo_cell_builds = render_cell_wrap_calls();
+        assert_eq!(
+            memo_cell_builds,
+            50 * cols,
+            "50 single-cell edits should build only 50 * {cols} cells, got {memo_cell_builds}"
+        );
+        assert!(
+            50 * total_cells / memo_cell_builds >= 5,
+            "expected >= 5x reduction in render_table_block cell builds"
+        );
+
+        // Unlocked blur measurement after editing 1 cell.
+        let (table_for_blur, blur_rev) = {
+            let doc = rt.state.active_document().expect("active document");
+            let rev = doc.block_revs.get(&block_id).copied().unwrap_or(0);
+            let tbl = doc
+                .blocks
+                .with_block_by_id(block_id, doc.focused_block, |b| match b {
+                    EditorBlock::Table { table, .. } => Some((**table).clone()),
+                    _ => None,
+                })
+                .flatten()
+                .expect("table block");
+            (tbl, rev)
+        };
+        let k = crate::kit(false);
+        let rich = RichStyle::default();
+
+        reset_test_counters();
+        let t_inc_blur = Instant::now();
+        let w_inc = measure_table_columns(&table_for_blur, blur_rev, rich, 750.0, false, &k);
+        let inc_blur_elapsed = t_inc_blur.elapsed();
+        let inc_blur_calls = measure_cell_widths_calls();
+        assert_eq!(inc_blur_calls, 1);
+
+        // Compare against a full uncached measurement pass (baseline).
+        *table_for_blur.cached_metrics.borrow_mut() = None;
+        table_for_blur.dirty_cells.borrow_mut().clear();
+        reset_test_counters();
+        let t_full_blur = Instant::now();
+        let w_full = measure_table_columns(&table_for_blur, blur_rev + 1, rich, 750.0, false, &k);
+        let full_blur_elapsed = t_full_blur.elapsed();
+        let full_blur_calls = measure_cell_widths_calls();
+        assert_eq!(full_blur_calls, total_cells);
+        assert!(full_blur_calls / inc_blur_calls >= 10);
+
+        for (a, b) in w_inc.iter().zip(&w_full) {
+            assert!(
+                (a - b).abs() < 0.01,
+                "blur width mismatch: {w_inc:?} vs {w_full:?}"
+            );
+        }
+
+        eprintln!(
+            "100x10 table benchmark: 50 edits cell_builds={memo_cell_builds} (baseline={}) in {:?}; blur measure_cell_widths={inc_blur_calls} (baseline={full_blur_calls}), inc_blur={inc_blur_elapsed:?} vs full_blur={full_blur_elapsed:?}",
+            50 * total_cells,
+            memo_edits_elapsed
+        );
     }
 }

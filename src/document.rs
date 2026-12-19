@@ -1386,6 +1386,7 @@ impl OpenDocument {
                             for c in min_c..=max_c {
                                 if let Some(cell) = table.cell_mut(r, c) {
                                     *cell = table::new_cell_edit("", false);
+                                    table.mark_cell_dirty(r, c);
                                 }
                             }
                         }
@@ -1575,6 +1576,7 @@ impl OpenDocument {
                         cell.set_caret(0);
                         cell.insert(&normalized.replace('\n', " "));
                         cell.focused = true;
+                        table.mark_cell_dirty(min_r, min_c);
                     }
                     self.bump_block_rev(cell_sel.block_id);
                     self.refresh_block_metadata();
@@ -2568,6 +2570,7 @@ impl OpenDocument {
                 }
                 cell.set_selection(range.start, range.end);
                 cell.insert(&replacement);
+                table.mark_cell_dirty(row, col);
                 self.bump_block_rev(block_id);
                 self.refresh_single_block_metadata(block_id);
                 self.mark_blocks_modified();
@@ -2728,6 +2731,7 @@ impl OpenDocument {
                         }
                         (EditorBlock::Table { table, .. }, BlockBatch::Table(cells)) => {
                             for ((r, c), ranges) in cells {
+                                let mut cell_changed = false;
                                 if let Some(cell) = table.cell_mut(r, c) {
                                     for range in ranges.into_iter().rev() {
                                         if range.end <= cell.text.len()
@@ -2736,9 +2740,13 @@ impl OpenDocument {
                                         {
                                             cell.set_selection(range.start, range.end);
                                             cell.insert(&replacement);
+                                            cell_changed = true;
                                             changed = true;
                                         }
                                     }
+                                }
+                                if cell_changed {
+                                    table.mark_cell_dirty(r, c);
                                 }
                             }
                         }
