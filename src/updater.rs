@@ -548,7 +548,7 @@ pub fn confirm_restart(s: &mut State, tx: &mut Tx) {
         html_url: release.html_url.clone(),
     };
     let prev_pending = s.pending_changelog.replace(pending);
-    s.persist_config();
+    s.flush_config_sync();
 
     if !is_windows_installer_payload(&staged_binary) {
         // Release the staging dir lock before apply_update_and_relaunch deletes staging_dir.
@@ -1645,14 +1645,15 @@ fn cleanup_staging_dirs_in(temp_root: &Path, current_pid: u32, now: SystemTime) 
         return;
     };
     for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
             continue;
         };
-        if !path.is_dir() || !name.starts_with("mdx-update-") {
+        if !name.starts_with("mdx-update-") || is_staging_dir_for_pid(name, current_pid) {
             continue;
         }
-        if is_staging_dir_for_pid(name, current_pid) {
+        let path = entry.path();
+        if !path.is_dir() {
             continue;
         }
         let lock_path = path.join(STAGING_LOCK_FILE);
@@ -1708,6 +1709,13 @@ pub fn cleanup_old_binaries() {
     }
 
     cleanup_staging_dirs_in(&std::env::temp_dir(), std::process::id(), SystemTime::now());
+}
+
+pub fn spawn_startup_cleanup() {
+    std::thread::Builder::new()
+        .name("mdx-update-cleanup".to_owned())
+        .spawn(cleanup_old_binaries)
+        .ok();
 }
 
 fn hex_color(code: &str) -> Color {
@@ -2830,9 +2838,22 @@ mod tests {
         let locked_dir = root.join("mdx-update-0.2.0-9001");
         let unlocked_dir = root.join("mdx-update-0.2.0-9002");
         let fresh_legacy_dir = root.join("mdx-update-0.2.0-9003");
-        for dir in [&own_dir, &locked_dir, &unlocked_dir, &fresh_legacy_dir] {
+        let unrelated_dir = root.join("other-temp-dir");
+        for dir in [
+            &own_dir,
+            &locked_dir,
+            &unlocked_dir,
+            &fresh_legacy_dir,
+            &unrelated_dir,
+        ] {
             fs::create_dir_all(dir).unwrap();
         }
+        let unrelated_file = root.join("unrelated.txt");
+        let unrelated_nested = unrelated_dir.join("keep.txt");
+        let matching_prefix_file = root.join("mdx-update-file");
+        fs::write(&unrelated_file, b"keep").unwrap();
+        fs::write(&unrelated_nested, b"keep").unwrap();
+        fs::write(&matching_prefix_file, b"keep").unwrap();
 
         let held_lock = acquire_staging_lock(&locked_dir).expect("acquire lock");
         let released_lock = acquire_staging_lock(&unlocked_dir).expect("acquire lock");
@@ -2846,6 +2867,12 @@ mod tests {
             fresh_legacy_dir.exists(),
             "fresh directory without lock file must not be deleted prematurely"
         );
+        assert!(unrelated_file.exists(), "unrelated file must survive");
+        assert!(unrelated_nested.exists(), "unrelated dir must survive");
+        assert!(
+            matching_prefix_file.exists(),
+            "non-directory matching mdx-update- prefix must survive"
+        );
 
         let future = SystemTime::now() + ORPHAN_STAGING_MAX_AGE + Duration::from_secs(5);
         cleanup_staging_dirs_in(&root, current_pid, future);
@@ -2854,6 +2881,64 @@ mod tests {
             "expired directory without lock file must be cleaned"
         );
         assert!(locked_dir.exists(), "locked dir survives even past age");
+        assert!(
+            unrelated_file.exists(),
+            "unrelated file must survive past age"
+        );
+        assert!(
+            unrelated_nested.exists(),
+            "unrelated dir must survive past age"
+        );
+        assert!(
+            matching_prefix_file.exists(),
+            "non-directory matching mdx-update- prefix must survive past age"
+        );
+
+        drop(held_lock);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cleanup_staging_dirs_ignores_unrelated_entries_and_respects_locks_and_age() {
+        let root =
+            std::env::temp_dir().join(format!("mdx-clean-filter-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let current_pid = 5150u32;
+        let unrelated_dir = root.join("not-mdx-update-9999");
+        let unrelated_nested_dir = unrelated_dir.join("mdx-update-0.2.0-9999");
+        let unrelated_file = root.join("random-cache.dat");
+        let prefix_file = root.join("mdx-update-file");
+        let locked_dir = root.join("mdx-update-0.2.0-7001");
+        let fresh_dir = root.join("mdx-update-0.2.0-7002");
+
+        fs::create_dir_all(&unrelated_nested_dir).unwrap();
+        fs::write(&unrelated_file, b"cache").unwrap();
+        fs::write(&prefix_file, b"not-a-dir").unwrap();
+        fs::create_dir_all(&locked_dir).unwrap();
+        fs::create_dir_all(&fresh_dir).unwrap();
+
+        let held_lock = acquire_staging_lock(&locked_dir).expect("acquire lock");
+
+        let now = SystemTime::now();
+        cleanup_staging_dirs_in(&root, current_pid, now);
+        assert!(unrelated_nested_dir.exists());
+        assert!(unrelated_file.exists());
+        assert!(prefix_file.exists());
+        assert!(locked_dir.exists());
+        assert!(fresh_dir.exists());
+
+        let future = now + ORPHAN_STAGING_MAX_AGE + Duration::from_secs(5);
+        cleanup_staging_dirs_in(&root, current_pid, future);
+        assert!(
+            unrelated_nested_dir.exists(),
+            "unrelated directories must not be traversed or removed"
+        );
+        assert!(unrelated_file.exists());
+        assert!(prefix_file.exists());
+        assert!(locked_dir.exists(), "actively locked dir must survive");
+        assert!(!fresh_dir.exists(), "expired unlocked dir must be removed");
 
         drop(held_lock);
         let _ = fs::remove_dir_all(&root);

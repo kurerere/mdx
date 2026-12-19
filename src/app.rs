@@ -167,6 +167,8 @@ pub(crate) struct State {
     pub(crate) outline_minimap_open: bool,
     pub(crate) recent: Vec<PathBuf>,
     pub(crate) config_path: Option<PathBuf>,
+    pub(crate) last_persisted_config: Option<settings::PersistedConfig>,
+    pub(crate) config_writer: settings::ConfigWriter,
     pub(crate) window_size: Option<(f32, f32)>,
     pub(crate) window_maximized: bool,
     pub(crate) window_config_save_at: Option<f64>,
@@ -204,6 +206,8 @@ impl Default for State {
             outline_minimap_open: false,
             recent: Vec::new(),
             config_path: None,
+            last_persisted_config: None,
+            config_writer: settings::ConfigWriter::new(),
             window_size: None,
             window_maximized: false,
             window_config_save_at: None,
@@ -255,11 +259,8 @@ impl State {
             .any(|tab| tab.as_document().is_some_and(OpenDocument::is_dirty))
     }
 
-    pub(crate) fn persist_config(&self) {
-        let Some(path) = &self.config_path else {
-            return;
-        };
-        let cfg = settings::PersistedConfig {
+    fn snapshot_config(&self) -> settings::PersistedConfig {
+        settings::PersistedConfig {
             theme: self.appearance.theme,
             language: self.appearance.language,
             base_font: self.appearance.base_font.clone(),
@@ -272,8 +273,29 @@ impl State {
             last_seen_version: self.last_seen_version.clone(),
             pending_changelog: self.pending_changelog.clone(),
             recent: self.recent.clone(),
+        }
+    }
+
+    pub(crate) fn persist_config(&mut self) {
+        let Some(path) = self.config_path.clone() else {
+            return;
         };
-        let _ = settings::save_config_to(path, &cfg);
+        let cfg = self.snapshot_config();
+        if self.last_persisted_config.as_ref() == Some(&cfg) {
+            return;
+        }
+        self.last_persisted_config = Some(cfg.clone());
+        self.config_writer.enqueue(path, cfg);
+    }
+
+    pub(crate) fn flush_config_sync(&mut self) {
+        self.persist_config();
+        self.config_writer.flush();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn config_write_count(&self) -> usize {
+        self.config_writer.writes_completed()
     }
 
     pub(crate) fn apply_loaded_config(
@@ -285,6 +307,7 @@ impl State {
         self.config_path = Some(path);
         self.window_config_save_at = None;
         let Some(cfg) = cfg else {
+            self.last_persisted_config = None;
             return;
         };
         self.appearance.theme = cfg.theme;
@@ -303,6 +326,7 @@ impl State {
         self.pending_changelog = cfg.pending_changelog;
         self.recent = cfg.recent;
         self.recent.truncate(MAX_RECENT_FILES);
+        self.last_persisted_config = Some(self.snapshot_config());
         if let Some(tx) = tx {
             settings::apply_fonts(&self.appearance, tx);
         }
@@ -877,6 +901,10 @@ pub(crate) fn record_recent(recent: &mut Vec<PathBuf>, path: PathBuf) {
 }
 
 pub(crate) fn load_file(s: &mut State, path: &Path) {
+    load_file_with_persist(s, path, true);
+}
+
+pub(crate) fn load_file_with_persist(s: &mut State, path: &Path, persist: bool) -> bool {
     s.outline_drag = None;
     s.outline_minimap_open = false;
     match std::fs::read_to_string(path) {
@@ -884,22 +912,32 @@ pub(crate) fn load_file(s: &mut State, path: &Path) {
             let path_buf = path.to_path_buf();
             s.open_document_in_tab(OpenDocument::file(contents, path_buf.clone()));
             record_recent(&mut s.recent, path_buf);
-            s.persist_config();
+            if persist {
+                s.persist_config();
+            }
             s.error = None;
+            true
         }
         Err(e) => {
             s.error = Some(error_read_file(s.appearance.language, &file_name(path), &e));
+            false
         }
     }
 }
 
 pub(crate) fn open_initial_paths(s: &mut State, paths: &[PathBuf]) {
+    let mut loaded_any = false;
     for path in paths {
         let s_str = path.to_string_lossy();
         if s_str.starts_with('-') && !path.exists() {
             continue;
         }
-        load_file(s, path);
+        if load_file_with_persist(s, path, false) {
+            loaded_any = true;
+        }
+    }
+    if loaded_any {
+        s.persist_config();
     }
 }
 
