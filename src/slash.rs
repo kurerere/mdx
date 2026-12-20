@@ -192,13 +192,19 @@ pub(crate) fn slash_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
 
     let mut list = col().w_full().padding(4.0).gap(2.0);
     if commands.is_empty() {
-        list = list.child(
-            row().w_full().px(10.0).py(8.0).child(
-                text(t.no_matching_commands)
-                    .font(k.ty.ui_compact)
-                    .color(c.text_faint),
-            ),
-        );
+        list = list.child(crate::ui::status_region(
+            row()
+                .key("slash-empty-status")
+                .label(t.no_matching_commands)
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .child(
+                    text(t.no_matching_commands)
+                        .font(k.ty.ui_compact)
+                        .color(c.text_faint),
+                ),
+        ));
     } else {
         for (idx, cmd) in commands.into_iter().enumerate() {
             let cmd_label = cmd.label(lang);

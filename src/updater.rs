@@ -32,11 +32,23 @@ pub const DEFAULT_LATEST_RELEASE_URL: &str =
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_UPDATE_REDIRECTS: usize = 5;
+const TRUSTED_UPDATE_HOSTS: &[&str] = &[
+    "api.github.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(33);
 const CHECKSUM_ASSET_NAME: &str = "SHA256SUMS.txt";
 const STAGING_LOCK_FILE: &str = ".lock";
 const ORPHAN_STAGING_MAX_AGE: Duration = Duration::from_secs(600);
 const MAX_STAGING_DIR_ATTEMPTS: usize = 32;
+const MAX_UPDATE_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_EXTRACTED_BINARY_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_EXTRACTED_BUNDLE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_EXTRACTED_BUNDLE_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES: usize = 4096;
 #[cfg(target_os = "windows")]
 pub const WINDOWS_INNO_UNINSTALL_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{8E6B3C7A-4F2D-4A91-9B5E-7C1D2E3F4A5B}_is1";
 
@@ -870,8 +882,12 @@ pub fn parse_github_release_with_mode(
     }
 
     let installer_asset = if prefer_windows_installer {
-        expected_windows_installer_suffix_for(os, arch)
-            .and_then(|suffix| release.assets.iter().find(|a| a.name.ends_with(suffix)))
+        expected_windows_installer_suffix_for(os, arch).and_then(|suffix| {
+            release
+                .assets
+                .iter()
+                .find(|a| is_safe_asset_filename(&a.name) && a.name.ends_with(suffix))
+        })
     } else {
         None
     };
@@ -881,7 +897,11 @@ pub fn parse_github_release_with_mode(
             let Some(suffix) = expected_asset_suffix_for(os, arch) else {
                 return Ok(None);
             };
-            let Some(found) = release.assets.iter().find(|a| a.name.ends_with(suffix)) else {
+            let Some(found) = release
+                .assets
+                .iter()
+                .find(|a| is_safe_asset_filename(&a.name) && a.name.ends_with(suffix))
+            else {
                 return Ok(None);
             };
             found
@@ -934,9 +954,11 @@ pub fn parse_sha256sums(contents: &str, asset_name: &str) -> Option<String> {
     None
 }
 
-fn http_agent(timeout: Duration) -> ureq::Agent {
+fn http_agent(timeout: Duration, allow_http: bool) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
+        .https_only(!allow_http)
+        .max_redirects(0)
         .build();
     config.into()
 }
@@ -985,26 +1007,31 @@ pub fn fetch_release_changelog_by_tag(
     version: &str,
     tag: &str,
 ) -> Result<Option<PendingChangelog>, String> {
-    let url = std::env::var("MDX_RELEASE_TAG_ENDPOINT")
+    let custom_endpoint = std::env::var("MDX_RELEASE_TAG_ENDPOINT")
         .ok()
         .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            format!("https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/tags/{tag}")
-        });
+        .filter(|s| !s.is_empty());
+    let allow_http = custom_endpoint.is_some();
+    let url = custom_endpoint.unwrap_or_else(|| {
+        format!("https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/tags/{tag}")
+    });
 
     let app_ver = current_app_version();
     let user_agent = format!("mdx/{app_ver}");
-    let agent = http_agent(CHECK_TIMEOUT);
-    let body = agent
-        .get(&url)
-        .header("User-Agent", &user_agent)
-        .header("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|e| format!("Release notes fetch failed: {e}"))?
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| format!("Failed reading release notes response: {e}"))?;
+    let agent = http_agent(CHECK_TIMEOUT, allow_http);
+    let body = get_with_validated_redirects(
+        &agent,
+        &url,
+        &[
+            ("User-Agent", &user_agent),
+            ("Accept", "application/vnd.github+json"),
+        ],
+        allow_http,
+    )
+    .map_err(|e| format!("Release notes fetch failed: {e}"))?
+    .body_mut()
+    .read_to_string()
+    .map_err(|e| format!("Failed reading release notes response: {e}"))?;
 
     parse_github_release_changelog(&body, from_version, version)
 }
@@ -1041,24 +1068,29 @@ pub fn spawn_changelog_fetch(
 }
 
 pub fn check_for_update() -> Result<Option<ReleaseInfo>, String> {
-    let url = std::env::var("MDX_UPDATE_ENDPOINT")
+    let custom_endpoint = std::env::var("MDX_UPDATE_ENDPOINT")
         .ok()
         .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_LATEST_RELEASE_URL.to_owned());
+        .filter(|s| !s.is_empty());
+    let allow_http = custom_endpoint.is_some();
+    let url = custom_endpoint.unwrap_or_else(|| DEFAULT_LATEST_RELEASE_URL.to_owned());
 
     let version = current_app_version();
     let user_agent = format!("mdx/{version}");
-    let agent = http_agent(CHECK_TIMEOUT);
-    let body = agent
-        .get(&url)
-        .header("User-Agent", &user_agent)
-        .header("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|e| format!("Update check failed: {e}"))?
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| format!("Failed reading update response: {e}"))?;
+    let agent = http_agent(CHECK_TIMEOUT, allow_http);
+    let body = get_with_validated_redirects(
+        &agent,
+        &url,
+        &[
+            ("User-Agent", &user_agent),
+            ("Accept", "application/vnd.github+json"),
+        ],
+        allow_http,
+    )
+    .map_err(|e| format!("Update check failed: {e}"))?
+    .body_mut()
+    .read_to_string()
+    .map_err(|e| format!("Failed reading update response: {e}"))?;
 
     parse_github_release_with_mode(
         &body,
@@ -1070,18 +1102,223 @@ pub fn check_for_update() -> Result<Option<ReleaseInfo>, String> {
 }
 
 fn allow_insecure_update_urls() -> bool {
-    std::env::var_os("MDX_UPDATE_ENDPOINT").is_some_and(|v| !v.is_empty())
+    std::env::var("MDX_UPDATE_ENDPOINT")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
+fn has_dot_or_encoded_dot_segment(path: &str) -> bool {
+    path.split('/').any(|seg| {
+        if seg == "." || seg == ".." {
+            return true;
+        }
+        let lower = seg.to_ascii_lowercase();
+        lower == "%2e" || lower == "%2e%2e" || lower == ".%2e" || lower == "%2e."
+    })
 }
 
 pub(crate) fn validate_update_url(url: &str, allow_http_override: bool) -> Result<(), String> {
     let trimmed = url.trim();
-    if trimmed.starts_with("https://") {
-        return Ok(());
+    if trimmed.is_empty() || trimmed.contains('\\') {
+        return Err(format!("Refusing invalid update URL `{trimmed}`"));
     }
-    if allow_http_override && trimmed.starts_with("http://") {
-        return Ok(());
+    let uri: ureq::http::Uri = trimmed
+        .parse()
+        .map_err(|e| format!("Refusing malformed update URL `{trimmed}`: {e}"))?;
+
+    let scheme = uri
+        .scheme_str()
+        .ok_or_else(|| format!("Refusing update URL without scheme `{trimmed}`"))?;
+    let is_https = scheme.eq_ignore_ascii_case("https");
+    let is_http = scheme.eq_ignore_ascii_case("http");
+    if !is_https && !(allow_http_override && is_http) {
+        return Err(format!("Refusing non-HTTPS update URL `{trimmed}`"));
     }
-    Err(format!("Refusing non-HTTPS update URL `{trimmed}`"))
+
+    let authority = uri
+        .authority()
+        .ok_or_else(|| format!("Refusing update URL without host `{trimmed}`"))?;
+    if authority.as_str().contains('@') {
+        return Err(format!("Refusing update URL with userinfo `{trimmed}`"));
+    }
+    let host = authority.host();
+    if host.is_empty() {
+        return Err(format!("Refusing update URL with empty host `{trimmed}`"));
+    }
+
+    if !allow_http_override {
+        if !matches!(authority.port_u16(), None | Some(443)) {
+            return Err(format!(
+                "Refusing update URL with non-default port `{trimmed}`"
+            ));
+        }
+
+        let host_lower = host.to_ascii_lowercase();
+        if !TRUSTED_UPDATE_HOSTS.contains(&host_lower.as_str()) {
+            return Err(format!(
+                "Refusing untrusted update host `{host}` in `{trimmed}`"
+            ));
+        }
+
+        let path = uri.path();
+        if host_lower == "github.com" {
+            let required_prefix = format!("/{GITHUB_OWNER}/{GITHUB_REPO}/");
+            if !path.starts_with(&required_prefix) || has_dot_or_encoded_dot_segment(path) {
+                return Err(format!(
+                    "Refusing GitHub update URL outside `{required_prefix}`: `{trimmed}`"
+                ));
+            }
+        } else if host_lower == "api.github.com" {
+            let required_prefix = format!("/repos/{GITHUB_OWNER}/{GITHUB_REPO}/");
+            if !path.starts_with(&required_prefix) || has_dot_or_encoded_dot_segment(path) {
+                return Err(format!(
+                    "Refusing GitHub API update URL outside `{required_prefix}`: `{trimmed}`"
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn normalize_url_path(path: &str) -> String {
+    let trailing_slash = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    let mut normalized = format!("/{}", segments.join("/"));
+    if trailing_slash && !normalized.ends_with('/') {
+        normalized.push('/');
+    }
+    normalized
+}
+
+fn resolve_redirect_url(current_url: &str, location: &str) -> Result<String, String> {
+    let raw_location = location.trim();
+    let without_fragment = raw_location
+        .split_once('#')
+        .map_or(raw_location, |(before, _)| before)
+        .trim();
+    if without_fragment.is_empty() {
+        return Err("Redirect response has empty Location header".to_owned());
+    }
+
+    let current_uri: ureq::http::Uri = current_url
+        .trim()
+        .parse()
+        .map_err(|e| format!("Invalid current update URL `{current_url}`: {e}"))?;
+    let current_scheme = current_uri
+        .scheme_str()
+        .ok_or_else(|| format!("Current update URL missing scheme `{current_url}`"))?;
+    let current_authority = current_uri
+        .authority()
+        .ok_or_else(|| format!("Current update URL missing authority `{current_url}`"))?;
+
+    if let Some(rest) = without_fragment.strip_prefix("//") {
+        return Ok(format!("{current_scheme}://{rest}"));
+    }
+
+    if let Ok(parsed) = without_fragment.parse::<ureq::http::Uri>()
+        && parsed.scheme().is_some()
+    {
+        return Ok(without_fragment.to_owned());
+    }
+
+    if without_fragment.starts_with('/') {
+        return Ok(format!(
+            "{current_scheme}://{current_authority}{without_fragment}"
+        ));
+    }
+
+    if without_fragment.starts_with('?') {
+        return Ok(format!(
+            "{current_scheme}://{current_authority}{}{without_fragment}",
+            current_uri.path()
+        ));
+    }
+
+    let (rel_path, rel_query) = match without_fragment.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (without_fragment, None),
+    };
+    let current_path = current_uri.path();
+    let base_dir = match current_path.rfind('/') {
+        Some(idx) => &current_path[..=idx],
+        None => "/",
+    };
+    let merged = normalize_url_path(&format!("{base_dir}{rel_path}"));
+    match rel_query {
+        Some(q) => Ok(format!(
+            "{current_scheme}://{current_authority}{merged}?{q}"
+        )),
+        None => Ok(format!("{current_scheme}://{current_authority}{merged}")),
+    }
+}
+
+fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+fn follow_validated_redirects_with<T>(
+    initial_url: &str,
+    allow_http_override: bool,
+    mut send: impl FnMut(&str) -> Result<(u16, Option<String>, T), String>,
+) -> Result<T, String> {
+    let mut current_url = initial_url.trim().to_owned();
+    validate_update_url(&current_url, allow_http_override)?;
+
+    for _hop in 0..=MAX_UPDATE_REDIRECTS {
+        let (status, location, payload) = send(&current_url)?;
+        if !is_redirect_status(status) {
+            return Ok(payload);
+        }
+        let location =
+            location.ok_or_else(|| format!("Redirect ({status}) missing Location header"))?;
+        let next_url = resolve_redirect_url(&current_url, &location)?;
+        validate_update_url(&next_url, allow_http_override)?;
+        current_url = next_url;
+    }
+
+    Err(format!(
+        "Too many redirects while fetching update (max {MAX_UPDATE_REDIRECTS})"
+    ))
+}
+
+fn get_with_validated_redirects(
+    agent: &ureq::Agent,
+    url: &str,
+    headers: &[(&str, &str)],
+    allow_http_override: bool,
+) -> Result<ureq::http::Response<ureq::Body>, String> {
+    follow_validated_redirects_with(url, allow_http_override, |target_url| {
+        let mut req = agent.get(target_url);
+        for &(name, value) in headers {
+            req = req.header(name, value);
+        }
+        let response = req.call().map_err(|e| e.to_string())?;
+        let status = response.status().as_u16();
+        let location = if is_redirect_status(status) {
+            match response.headers().get("location") {
+                Some(val) => {
+                    let s = val
+                        .to_str()
+                        .map_err(|e| format!("Invalid Location header encoding: {e}"))?;
+                    Some(s.to_owned())
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        Ok((status, location, response))
+    })
 }
 
 pub(crate) fn verify_sha256_manifest_with(
@@ -1204,15 +1441,128 @@ fn acquire_staging_lock(staging_dir: &Path) -> Result<File, String> {
     Ok(file)
 }
 
+struct DownloadStageConfig<'a> {
+    allow_http: bool,
+    temp_root: &'a Path,
+    max_archive_bytes: u64,
+}
+
+fn validate_announced_download_size(
+    header_total: Option<u64>,
+    asset_size: Option<u64>,
+    max_bytes: u64,
+) -> Result<(), String> {
+    if let Some(size) = header_total
+        && size > max_bytes
+    {
+        return Err(format!(
+            "Update download exceeds maximum allowed size ({size} > {max_bytes} bytes)"
+        ));
+    }
+    if let Some(size) = asset_size
+        && size > max_bytes
+    {
+        return Err(format!(
+            "Update asset exceeds maximum allowed size ({size} > {max_bytes} bytes)"
+        ));
+    }
+    Ok(())
+}
+
+fn stream_download_to_writer<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    hasher: &mut Sha256,
+    cancel: &AtomicBool,
+    total: Option<u64>,
+    max_bytes: u64,
+    mut on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<u64, String> {
+    let mut buf = [0u8; 32 * 1024];
+    let mut downloaded = 0u64;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Update cancelled".to_owned());
+        }
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("Download read error: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        let next_downloaded = downloaded.saturating_add(n as u64);
+        if next_downloaded > max_bytes {
+            return Err(format!(
+                "Update download exceeds maximum allowed size ({max_bytes} bytes)"
+            ));
+        }
+        writer
+            .write_all(&buf[..n])
+            .map_err(|e| format!("Failed writing archive: {e}"))?;
+        hasher.update(&buf[..n]);
+        downloaded = next_downloaded;
+        on_progress(downloaded, total);
+    }
+
+    Ok(downloaded)
+}
+
+fn copy_bounded(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    limit: u64,
+) -> Result<u64, String> {
+    let mut limited = reader.take(limit.saturating_add(1));
+    let copied = io::copy(&mut limited, writer).map_err(|e| format!("Bounded copy failed: {e}"))?;
+    if copied > limit {
+        return Err(format!(
+            "Extracted data exceeds maximum allowed size ({limit} bytes)"
+        ));
+    }
+    Ok(copied)
+}
+
 fn download_and_stage_update(
     release: &ReleaseInfo,
     cancel: &AtomicBool,
     macos_bundle_update: bool,
-    mut on_progress: impl FnMut(u64, Option<u64>),
+    on_progress: impl FnMut(u64, Option<u64>),
     on_installing: impl FnOnce(),
 ) -> Result<(PathBuf, PathBuf, File), String> {
-    let allow_http = allow_insecure_update_urls();
+    let temp_root = std::env::temp_dir();
+    let config = DownloadStageConfig {
+        allow_http: allow_insecure_update_urls(),
+        temp_root: &temp_root,
+        max_archive_bytes: MAX_UPDATE_ARCHIVE_BYTES,
+    };
+    download_and_stage_update_with_config(
+        release,
+        cancel,
+        macos_bundle_update,
+        &config,
+        on_progress,
+        on_installing,
+    )
+}
+
+fn download_and_stage_update_with_config(
+    release: &ReleaseInfo,
+    cancel: &AtomicBool,
+    macos_bundle_update: bool,
+    config: &DownloadStageConfig<'_>,
+    on_progress: impl FnMut(u64, Option<u64>),
+    on_installing: impl FnOnce(),
+) -> Result<(PathBuf, PathBuf, File), String> {
+    if !is_safe_asset_filename(&release.asset_name) {
+        return Err(format!(
+            "Invalid release asset filename `{}`",
+            release.asset_name
+        ));
+    }
+    let allow_http = config.allow_http;
     validate_update_url(&release.download_url, allow_http)?;
+    validate_announced_download_size(None, release.asset_size, config.max_archive_bytes)?;
     if release
         .checksum_url
         .as_deref()
@@ -1227,7 +1577,7 @@ fn download_and_stage_update(
     }
 
     let staging_dir =
-        create_staging_dir_in(&std::env::temp_dir(), &release.version, std::process::id())?;
+        create_staging_dir_in(config.temp_root, &release.version, std::process::id())?;
     let lock_file = match acquire_staging_lock(&staging_dir) {
         Ok(lock) => lock,
         Err(err) => {
@@ -1241,21 +1591,30 @@ fn download_and_stage_update(
         let download_agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_connect(Some(DOWNLOAD_CONNECT_TIMEOUT))
             .timeout_global(Some(Duration::from_secs(600)))
+            .https_only(!allow_http)
+            .max_redirects(0)
             .build()
             .into();
         let user_agent = format!("mdx/{}", current_app_version());
 
-        let mut response = download_agent
-            .get(&release.download_url)
-            .header("User-Agent", &user_agent)
-            .call()
-            .map_err(|e| format!("Download failed: {e}"))?;
+        let mut response = get_with_validated_redirects(
+            &download_agent,
+            &release.download_url,
+            &[("User-Agent", &user_agent)],
+            allow_http,
+        )
+        .map_err(|e| format!("Download failed: {e}"))?;
 
         let header_total = response
             .headers()
             .get("content-length")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok());
+        validate_announced_download_size(
+            header_total,
+            release.asset_size,
+            config.max_archive_bytes,
+        )?;
         let total = header_total.or(release.asset_size);
 
         let mut archive_opts = OpenOptions::new();
@@ -1271,26 +1630,15 @@ fn download_and_stage_update(
         let mut writer = BufWriter::new(file);
         let mut hasher = Sha256::new();
         let mut reader = response.body_mut().as_reader();
-        let mut buf = [0u8; 32 * 1024];
-        let mut downloaded = 0u64;
-
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                return Err("Update cancelled".to_owned());
-            }
-            let n = reader
-                .read(&mut buf)
-                .map_err(|e| format!("Download read error: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            writer
-                .write_all(&buf[..n])
-                .map_err(|e| format!("Failed writing archive: {e}"))?;
-            hasher.update(&buf[..n]);
-            downloaded += n as u64;
-            on_progress(downloaded, total);
-        }
+        stream_download_to_writer(
+            &mut reader,
+            &mut writer,
+            &mut hasher,
+            cancel,
+            total,
+            config.max_archive_bytes,
+            on_progress,
+        )?;
         writer
             .flush()
             .map_err(|e| format!("Failed flushing archive: {e}"))?;
@@ -1311,15 +1659,17 @@ fn download_and_stage_update(
             &actual,
             allow_http,
             |checksum_url| {
-                let sums_agent = http_agent(CHECK_TIMEOUT);
-                sums_agent
-                    .get(checksum_url)
-                    .header("User-Agent", &user_agent)
-                    .call()
-                    .map_err(|e| format!("Failed downloading checksums: {e}"))?
-                    .body_mut()
-                    .read_to_string()
-                    .map_err(|e| format!("Failed reading checksums: {e}"))
+                let sums_agent = http_agent(CHECK_TIMEOUT, allow_http);
+                get_with_validated_redirects(
+                    &sums_agent,
+                    checksum_url,
+                    &[("User-Agent", &user_agent)],
+                    allow_http,
+                )
+                .map_err(|e| format!("Failed downloading checksums: {e}"))?
+                .body_mut()
+                .read_to_string()
+                .map_err(|e| format!("Failed reading checksums: {e}"))
             },
         )?;
 
@@ -1386,12 +1736,35 @@ fn extract_binary_from_archive_file(
     dest_path: &Path,
     windows_binary: bool,
 ) -> Result<(), String> {
+    extract_binary_from_archive_file_with_limits(
+        archive_file,
+        archive_name,
+        dest_path,
+        windows_binary,
+        MAX_ARCHIVE_ENTRIES,
+        MAX_EXTRACTED_BINARY_BYTES,
+    )
+}
+
+fn extract_binary_from_archive_file_with_limits(
+    archive_file: File,
+    archive_name: &str,
+    dest_path: &Path,
+    windows_binary: bool,
+    max_entries: usize,
+    max_binary_bytes: u64,
+) -> Result<(), String> {
     let target_name = if windows_binary { "mdx.exe" } else { "mdx" };
     let file_name = archive_name.to_ascii_lowercase();
 
     if file_name.ends_with(".zip") {
         let mut archive =
             zip::ZipArchive::new(archive_file).map_err(|e| format!("Read zip failed: {e}"))?;
+        if archive.len() > max_entries {
+            return Err(format!(
+                "Zip archive exceeds maximum allowed entry count ({max_entries})"
+            ));
+        }
         for idx in 0..archive.len() {
             let mut entry = archive
                 .by_index(idx)
@@ -1403,10 +1776,18 @@ fn extract_binary_from_archive_file(
                 continue;
             };
             if is_safe_single_binary(&enclosed, target_name) {
+                if entry.size() > max_binary_bytes {
+                    return Err(format!(
+                        "Binary `{target_name}` exceeds maximum allowed size ({max_binary_bytes} bytes)"
+                    ));
+                }
                 let mut out = File::create(dest_path)
                     .map_err(|e| format!("Create staged binary failed: {e}"))?;
-                std::io::copy(&mut entry, &mut out)
-                    .map_err(|e| format!("Extract binary failed: {e}"))?;
+                if let Err(err) = copy_bounded(&mut entry, &mut out, max_binary_bytes) {
+                    drop(out);
+                    let _ = fs::remove_file(dest_path);
+                    return Err(format!("Extract binary failed: {err}"));
+                }
                 out.flush()
                     .map_err(|e| format!("Flush staged binary failed: {e}"))?;
                 ensure_executable_metadata(dest_path)?;
@@ -1420,7 +1801,14 @@ fn extract_binary_from_archive_file(
         let entries = archive
             .entries()
             .map_err(|e| format!("Read tar.gz entries failed: {e}"))?;
+        let mut entry_count = 0usize;
         for entry_res in entries {
+            entry_count += 1;
+            if entry_count > max_entries {
+                return Err(format!(
+                    "Archive exceeds maximum allowed entry count ({max_entries})"
+                ));
+            }
             let mut entry = entry_res.map_err(|e| format!("Read tar entry failed: {e}"))?;
             if !entry.header().entry_type().is_file() {
                 continue;
@@ -1429,10 +1817,23 @@ fn extract_binary_from_archive_file(
                 .path()
                 .map_err(|e| format!("Read tar entry path failed: {e}"))?;
             if is_safe_single_binary(&path, target_name) {
+                if entry
+                    .header()
+                    .size()
+                    .ok()
+                    .is_some_and(|size| size > max_binary_bytes)
+                {
+                    return Err(format!(
+                        "Binary `{target_name}` exceeds maximum allowed size ({max_binary_bytes} bytes)"
+                    ));
+                }
                 let mut out = File::create(dest_path)
                     .map_err(|e| format!("Create staged binary failed: {e}"))?;
-                std::io::copy(&mut entry, &mut out)
-                    .map_err(|e| format!("Extract binary failed: {e}"))?;
+                if let Err(err) = copy_bounded(&mut entry, &mut out, max_binary_bytes) {
+                    drop(out);
+                    let _ = fs::remove_file(dest_path);
+                    return Err(format!("Extract binary failed: {err}"));
+                }
                 out.flush()
                     .map_err(|e| format!("Flush staged binary failed: {e}"))?;
                 ensure_executable_metadata(dest_path)?;
@@ -1454,6 +1855,14 @@ fn has_unsafe_path_component(path: &Path) -> bool {
             Component::ParentDir | Component::RootDir | Component::Prefix(_)
         )
     })
+}
+
+fn is_safe_asset_filename(name: &str) -> bool {
+    if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\\', '\0', ':']) {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
 }
 
 fn is_safe_single_binary(path: &Path, target_name: &str) -> bool {
@@ -1501,6 +1910,22 @@ fn extract_macos_app_bundle_from_file(
     archive_file: File,
     dest_app_dir: &Path,
 ) -> Result<(), String> {
+    extract_macos_app_bundle_from_file_with_limits(
+        archive_file,
+        dest_app_dir,
+        MAX_ARCHIVE_ENTRIES,
+        MAX_EXTRACTED_BUNDLE_FILE_BYTES,
+        MAX_EXTRACTED_BUNDLE_BYTES,
+    )
+}
+
+fn extract_macos_app_bundle_from_file_with_limits(
+    archive_file: File,
+    dest_app_dir: &Path,
+    max_entries: usize,
+    max_file_bytes: u64,
+    max_bundle_bytes: u64,
+) -> Result<(), String> {
     let gz = flate2::read::GzDecoder::new(archive_file);
     let mut archive = tar::Archive::new(gz);
     let entries = archive
@@ -1514,7 +1939,15 @@ fn extract_macos_app_bundle_from_file(
         .map_err(|e| format!("Create staged bundle directory failed: {e}"))?;
 
     let mut extracted_any = false;
+    let mut entry_count = 0usize;
+    let mut total_extracted_bytes = 0u64;
     for entry_res in entries {
+        entry_count += 1;
+        if entry_count > max_entries {
+            return Err(format!(
+                "App bundle archive exceeds maximum allowed entry count ({max_entries})"
+            ));
+        }
         let mut entry = entry_res.map_err(|e| format!("Read tar entry failed: {e}"))?;
         let entry_type = entry.header().entry_type();
         let path = entry
@@ -1542,12 +1975,27 @@ fn extract_macos_app_bundle_from_file(
         if !entry_type.is_file() {
             continue;
         }
+        let remaining_bundle_bytes = max_bundle_bytes.saturating_sub(total_extracted_bytes);
+        let declared_size = entry.header().size().ok();
+        if declared_size.is_some_and(|size| size > max_file_bytes) {
+            return Err(format!(
+                "Bundle file `{}` exceeds maximum allowed file size ({max_file_bytes} bytes)",
+                path.display()
+            ));
+        }
+        if declared_size.is_some_and(|size| size > remaining_bundle_bytes) {
+            return Err(format!(
+                "App bundle exceeds maximum allowed extracted size ({max_bundle_bytes} bytes)"
+            ));
+        }
+        let file_limit = max_file_bytes.min(remaining_bundle_bytes);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("Create bundle parent failed: {e}"))?;
         }
         let mut out = File::create(&dest).map_err(|e| format!("Create bundle file failed: {e}"))?;
-        std::io::copy(&mut entry, &mut out)
+        let copied = copy_bounded(&mut entry, &mut out, file_limit)
             .map_err(|e| format!("Extract bundle file failed: {e}"))?;
+        total_extracted_bytes = total_extracted_bytes.saturating_add(copied);
         out.flush()
             .map_err(|e| format!("Flush bundle file failed: {e}"))?;
         #[cfg(unix)]
@@ -2570,14 +3018,18 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                         .clip_rounded(3.0)
                         .child(
                             el().key("update-dialog-progress-bar")
+                                .role("progressbar")
+                                .label(update_downloading_tooltip(lang, pct))
                                 .h_full()
                                 .w(fill_width)
                                 .radius(3.0)
                                 .fill(k.c.text_base),
                         ),
                 )
-                .child(
+                .child(crate::ui::status_region(
                     row()
+                        .key("update-dialog-progress-status")
+                        .label(format!("{size_label} ({pct}%)"))
                         .w_full()
                         .justify_between()
                         .center_y()
@@ -2587,7 +3039,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                                 .font(k.ty.ui_compact)
                                 .color(k.c.text_base),
                         ),
-                );
+                ));
 
             let footer = row()
                 .gap(8.0)
@@ -2643,23 +3095,28 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
 
             if !restarting && s.has_unsaved_documents() {
                 dialog = dialog.child(
-                    col().w_full().px(16.0).pb(14.0).child(
-                        row()
-                            .key("update-unsaved-warning")
-                            .w_full()
-                            .px(12.0)
-                            .py(10.0)
-                            .radius(8.0)
-                            .fill(k.c.warning.bg)
-                            .border(0.5, k.c.warning.border)
-                            .child(
-                                text(t.update_unsaved_warning)
-                                    .font(k.ty.ui_compact.lh(18.0))
-                                    .color(k.c.warning.fg)
-                                    .wrap()
-                                    .w_full(),
-                            ),
-                    ),
+                    col()
+                        .w_full()
+                        .px(16.0)
+                        .pb(14.0)
+                        .child(crate::ui::alert_banner(
+                            row()
+                                .key("update-unsaved-warning")
+                                .label(t.update_unsaved_warning)
+                                .w_full()
+                                .px(12.0)
+                                .py(10.0)
+                                .radius(8.0)
+                                .fill(k.c.warning.bg)
+                                .border(0.5, k.c.warning.border)
+                                .child(
+                                    text(t.update_unsaved_warning)
+                                        .font(k.ty.ui_compact.lh(18.0))
+                                        .color(k.c.warning.fg)
+                                        .wrap()
+                                        .w_full(),
+                                ),
+                        )),
                 );
             }
 
@@ -2698,21 +3155,27 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
             };
             let release_url = release.html_url.clone();
 
-            let body = col().w_full().px(16.0).pb(14.0).child(
-                col()
-                    .w_full()
-                    .padding(12.0)
-                    .radius(8.0)
-                    .fill(k.c.danger.bg)
-                    .border(0.5, k.c.danger.border)
-                    .child(
-                        text(err_msg)
-                            .font(k.ty.ui_compact.lh(18.0))
-                            .color(k.c.danger.fg)
-                            .wrap()
-                            .w_full(),
-                    ),
-            );
+            let body = col()
+                .w_full()
+                .px(16.0)
+                .pb(14.0)
+                .child(crate::ui::alert_banner(
+                    col()
+                        .key("update-error-message")
+                        .label(err_msg.clone())
+                        .w_full()
+                        .padding(12.0)
+                        .radius(8.0)
+                        .fill(k.c.danger.bg)
+                        .border(0.5, k.c.danger.border)
+                        .child(
+                            text(err_msg)
+                                .font(k.ty.ui_compact.lh(18.0))
+                                .color(k.c.danger.fg)
+                                .wrap()
+                                .w_full(),
+                        ),
+                ));
 
             let footer = row()
                 .gap(8.0)
@@ -3203,8 +3666,18 @@ mod tests {
         );
         assert!(insecure.is_err());
 
-        let mismatch = verify_sha256_manifest_with(
+        let untrusted = verify_sha256_manifest_with(
             Some("https://example.test/SHA256SUMS.txt"),
+            "mdx-v0.2.0-windows-x86_64.zip",
+            &digest,
+            false,
+            |_| unreachable!("must reject untrusted https host without override"),
+        );
+        assert!(untrusted.is_err());
+
+        let trusted_url = "https://github.com/kurerere/mdx/releases/download/v0.2.0/SHA256SUMS.txt";
+        let mismatch = verify_sha256_manifest_with(
+            Some(trusted_url),
             "mdx-v0.2.0-windows-x86_64.zip",
             &"b".repeat(64),
             false,
@@ -3213,13 +3686,255 @@ mod tests {
         assert!(mismatch.is_err());
 
         verify_sha256_manifest_with(
-            Some("https://example.test/SHA256SUMS.txt"),
+            Some(trusted_url),
             "mdx-v0.2.0-windows-x86_64.zip",
             &digest,
             false,
             |_| Ok(sums),
         )
-        .expect("matching sha256 over https succeeds");
+        .expect("matching sha256 over trusted github https succeeds");
+    }
+
+    #[test]
+    fn validate_update_url_pins_trusted_github_hosts_and_rejects_untrusted_or_http() {
+        // Trusted GitHub and release CDN URLs succeed without override.
+        for valid in [
+            "https://api.github.com/repos/kurerere/mdx/releases/latest",
+            "https://api.github.com/repos/kurerere/mdx/releases/tags/v0.2.0",
+            "https://github.com/kurerere/mdx/releases/download/v0.2.0/mdx-v0.2.0-linux-x86_64.tar.gz",
+            "https://github.com:443/kurerere/mdx/releases/download/v0.2.0/SHA256SUMS.txt",
+            "https://objects.githubusercontent.com/github-production-release-asset-2e65be/12345/asset",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/12345/asset?sig=abc",
+            "  https://GITHUB.COM/kurerere/mdx/releases/download/v0.2.0/SHA256SUMS.txt  ",
+        ] {
+            validate_update_url(valid, false)
+                .unwrap_or_else(|e| panic!("expected `{valid}` to be accepted, got: {e}"));
+        }
+
+        // Untrusted HTTPS hosts, wrong repos, path traversal, userinfo, non-default ports, and HTTP are rejected.
+        for invalid in [
+            "",
+            "   ",
+            "http://github.com/kurerere/mdx/releases/download/v0.2.0/mdx.tar.gz",
+            "http://127.0.0.1:8080/releases/latest",
+            "https://example.com/kurerere/mdx/releases/download/v0.2.0/mdx.tar.gz",
+            "https://evil-github.com/kurerere/mdx/releases/download/v0.2.0/mdx.tar.gz",
+            "https://github.com.evil.test/kurerere/mdx/releases/download/v0.2.0/mdx.tar.gz",
+            "https://github.com/other/mdx/releases/download/v0.2.0/mdx.tar.gz",
+            "https://github.com/kurerere/mdx-evil/releases/download/v0.2.0/mdx.tar.gz",
+            "https://github.com/kurerere/mdx/../../other/repo/releases/download/v0.2.0/mdx.tar.gz",
+            "https://github.com/kurerere/mdx/%2e%2e/other/releases/download/v0.2.0/mdx.tar.gz",
+            "https://api.github.com/repos/other/mdx/releases/latest",
+            "https://api.github.com/kurerere/mdx/releases/latest",
+            "https://api.github.com/repos/kurerere/mdx/../other/releases/latest",
+            "https://user:pass@github.com/kurerere/mdx/releases/download/v0.2.0/mdx.tar.gz",
+            "https://github.com:8443/kurerere/mdx/releases/download/v0.2.0/mdx.tar.gz",
+            "ftp://github.com/kurerere/mdx/releases/download/v0.2.0/mdx.tar.gz",
+            "https:///kurerere/mdx/releases/download/v0.2.0/mdx.tar.gz",
+        ] {
+            assert!(
+                validate_update_url(invalid, false).is_err(),
+                "expected `{invalid}` to be rejected without override"
+            );
+        }
+
+        // Local override allows http://127.0.0.1 and arbitrary test hosts, but still rejects userinfo and bad schemes.
+        validate_update_url("http://127.0.0.1:18080/releases/latest", true)
+            .expect("local http allowed with override");
+        validate_update_url("https://localhost:8443/releases/latest", true)
+            .expect("local https allowed with override");
+        assert!(validate_update_url("ftp://127.0.0.1/file", true).is_err());
+        assert!(validate_update_url("http://user@127.0.0.1/file", true).is_err());
+    }
+
+    #[test]
+    fn resolve_redirect_url_handles_absolute_and_relative_locations() {
+        assert_eq!(
+            resolve_redirect_url(
+                "https://github.com/kurerere/mdx/releases/download/v0.2.0/mdx.tar.gz",
+                "https://objects.githubusercontent.com/asset?sig=1#frag"
+            )
+            .unwrap(),
+            "https://objects.githubusercontent.com/asset?sig=1"
+        );
+        assert_eq!(
+            resolve_redirect_url(
+                "https://github.com/kurerere/mdx/releases/latest",
+                "//release-assets.githubusercontent.com/asset/123"
+            )
+            .unwrap(),
+            "https://release-assets.githubusercontent.com/asset/123"
+        );
+        assert_eq!(
+            resolve_redirect_url(
+                "https://github.com/kurerere/mdx/releases/latest",
+                "/kurerere/mdx/releases/tag/v0.2.0"
+            )
+            .unwrap(),
+            "https://github.com/kurerere/mdx/releases/tag/v0.2.0"
+        );
+        assert_eq!(
+            resolve_redirect_url(
+                "https://github.com/kurerere/mdx/releases/download/v0.2.0/old.tar.gz",
+                "../v0.2.1/new.tar.gz?sig=1"
+            )
+            .unwrap(),
+            "https://github.com/kurerere/mdx/releases/download/v0.2.1/new.tar.gz?sig=1"
+        );
+        assert_eq!(
+            resolve_redirect_url("http://127.0.0.1:9999/download/file", "?token=abc").unwrap(),
+            "http://127.0.0.1:9999/download/file?token=abc"
+        );
+        assert!(resolve_redirect_url("https://github.com/kurerere/mdx/a", "   ").is_err());
+    }
+
+    #[test]
+    fn redirect_helper_blocks_downgrades_and_untrusted_hosts_and_allows_github_cdn() {
+        let start = "https://github.com/kurerere/mdx/releases/download/v0.2.0/mdx.tar.gz";
+
+        // 1. HTTPS -> HTTP downgrade must be blocked before following.
+        let mut hops = Vec::new();
+        let downgrade = follow_validated_redirects_with(start, false, |url| {
+            hops.push(url.to_owned());
+            Ok((
+                302,
+                Some("http://objects.githubusercontent.com/asset/123".to_owned()),
+                "body",
+            ))
+        });
+        assert!(downgrade.is_err());
+        assert_eq!(hops, vec![start]);
+
+        // 2. Redirect to an untrusted HTTPS host must be blocked before following.
+        let mut hops = Vec::new();
+        let untrusted = follow_validated_redirects_with(start, false, |url| {
+            hops.push(url.to_owned());
+            Ok((
+                302,
+                Some("https://evil.example/mdx.tar.gz".to_owned()),
+                "body",
+            ))
+        });
+        assert!(untrusted.is_err());
+        assert_eq!(hops, vec![start]);
+
+        // 3. Relative redirect escaping repo path on github.com must be blocked.
+        let mut hops = Vec::new();
+        let escaped_repo = follow_validated_redirects_with(start, false, |url| {
+            hops.push(url.to_owned());
+            Ok((
+                301,
+                Some("/other/repo/releases/download/v0.2.0/mdx.tar.gz".to_owned()),
+                "body",
+            ))
+        });
+        assert!(escaped_repo.is_err());
+        assert_eq!(hops, vec![start]);
+
+        // 4. Redirect chain from github.com -> release-assets.githubusercontent.com -> objects.githubusercontent.com succeeds.
+        let mut hops = Vec::new();
+        let allowed = follow_validated_redirects_with(start, false, |url| {
+            hops.push(url.to_owned());
+            match hops.len() {
+                1 => Ok((
+                    302,
+                    Some("https://release-assets.githubusercontent.com/step1".to_owned()),
+                    "",
+                )),
+                2 => Ok((
+                    307,
+                    Some("https://objects.githubusercontent.com/final-asset".to_owned()),
+                    "",
+                )),
+                _ => Ok((200, None, "verified-payload")),
+            }
+        })
+        .expect("trusted GitHub CDN redirects should succeed");
+        assert_eq!(allowed, "verified-payload");
+        assert_eq!(
+            hops,
+            vec![
+                start,
+                "https://release-assets.githubusercontent.com/step1",
+                "https://objects.githubusercontent.com/final-asset",
+            ]
+        );
+
+        // 5. Redirect cap is enforced.
+        let too_many = follow_validated_redirects_with(start, false, |_| {
+            Ok((
+                302,
+                Some("https://objects.githubusercontent.com/loop".to_owned()),
+                "",
+            ))
+        });
+        assert!(too_many.is_err());
+    }
+
+    #[test]
+    fn get_with_validated_redirects_works_over_local_http_and_enforces_https_only_agent() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local test server");
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_line = String::new();
+                {
+                    let mut reader = BufReader::new(&stream);
+                    let _ = reader.read_line(&mut req_line);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        if line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        line.clear();
+                    }
+                }
+                if req_line.starts_with("GET /start ") {
+                    let resp = "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    let body = "hello-redirect";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let start_url = format!("http://{addr}/start");
+
+        // Strict agent (allow_http = false) rejects http:// before even connecting.
+        let strict_agent = http_agent(CHECK_TIMEOUT, false);
+        assert!(
+            strict_agent.get(&start_url).call().is_err(),
+            "ureq https_only(true) must reject cleartext http"
+        );
+        assert!(
+            get_with_validated_redirects(&strict_agent, &start_url, &[], false).is_err(),
+            "helper must reject cleartext http when allow_http is false"
+        );
+
+        // Local override agent follows relative redirect via our helper (with max_redirects(0) on ureq).
+        let local_agent = http_agent(CHECK_TIMEOUT, true);
+        let body = get_with_validated_redirects(
+            &local_agent,
+            &start_url,
+            &[("User-Agent", "mdx-test")],
+            true,
+        )
+        .expect("local override redirect should succeed")
+        .body_mut()
+        .read_to_string()
+        .unwrap();
+        assert_eq!(body, "hello-redirect");
+
+        server.join().unwrap();
     }
 
     #[test]
@@ -3870,5 +4585,611 @@ mod tests {
             if release.version == "0.2.0" && message.contains("exited unexpectedly")
         ));
         assert_eq!(state.updater.dialog, Some(UpdateDialogKind::Error));
+    }
+
+    #[test]
+    fn copy_bounded_accepts_exact_limit_and_rejects_overflow() {
+        let mut exact_reader = io::Cursor::new(vec![b'x'; 16]);
+        let mut out = Vec::new();
+        let copied = copy_bounded(&mut exact_reader, &mut out, 16).expect("exact limit succeeds");
+        assert_eq!(copied, 16);
+        assert_eq!(out.len(), 16);
+
+        let mut oversized_reader = io::Cursor::new(vec![b'x'; 17]);
+        let mut out_err = Vec::new();
+        let err = copy_bounded(&mut oversized_reader, &mut out_err, 16)
+            .expect_err("overflow must be rejected");
+        assert!(
+            err.contains("maximum allowed size"),
+            "unexpected err: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_announced_download_size_rejects_oversized_header_or_asset_size() {
+        assert!(validate_announced_download_size(Some(64), Some(64), 64).is_ok());
+        assert!(validate_announced_download_size(None, None, 64).is_ok());
+
+        let header_err = validate_announced_download_size(Some(65), Some(32), 64)
+            .expect_err("oversized content-length must fail");
+        assert!(
+            header_err.contains("maximum allowed size"),
+            "unexpected err: {header_err}"
+        );
+
+        let asset_err = validate_announced_download_size(None, Some(65), 64)
+            .expect_err("oversized asset_size must fail");
+        assert!(
+            asset_err.contains("maximum allowed size"),
+            "unexpected err: {asset_err}"
+        );
+    }
+
+    #[test]
+    fn stream_download_to_writer_enforces_limit_without_content_length() {
+        let cancel = AtomicBool::new(false);
+        let mut hasher = Sha256::new();
+        let mut out = Vec::new();
+        let mut exact = io::Cursor::new(vec![0xAB; 64]);
+        let downloaded = stream_download_to_writer(
+            &mut exact,
+            &mut out,
+            &mut hasher,
+            &cancel,
+            None,
+            64,
+            |_, _| {},
+        )
+        .expect("exact limit stream succeeds");
+        assert_eq!(downloaded, 64);
+        assert_eq!(out.len(), 64);
+
+        let mut hasher = Sha256::new();
+        let mut out = Vec::new();
+        let mut oversized = io::Cursor::new(vec![0xCD; 65]);
+        let err = stream_download_to_writer(
+            &mut oversized,
+            &mut out,
+            &mut hasher,
+            &cancel,
+            None,
+            64,
+            |_, _| {},
+        )
+        .expect_err("oversized stream must fail");
+        assert!(
+            err.contains("maximum allowed size"),
+            "unexpected err: {err}"
+        );
+        assert!(
+            out.len() <= 64,
+            "writer must not receive bytes beyond limit (wrote {})",
+            out.len()
+        );
+    }
+
+    #[test]
+    fn download_and_stage_update_rejects_oversized_content_length_and_cleans_up() {
+        use std::net::TcpListener;
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "mdx-dl-cl-limit-test-{}-{}",
+            std::process::id(),
+            generate_staging_random_suffix()
+        ));
+        fs::create_dir_all(&temp_root).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let mut release = test_release_info();
+        release.download_url = format!("http://{addr}/mdx.tar.gz");
+        release.asset_size = None;
+        release.checksum_url = Some(format!("http://{addr}/SHA256SUMS.txt"));
+
+        let cancel = AtomicBool::new(false);
+        let config = DownloadStageConfig {
+            allow_http: true,
+            temp_root: &temp_root,
+            max_archive_bytes: 128,
+        };
+        let err = download_and_stage_update_with_config(
+            &release,
+            &cancel,
+            false,
+            &config,
+            |_, _| {},
+            || {},
+        )
+        .expect_err("oversized content-length must be rejected");
+        assert!(
+            err.contains("maximum allowed size"),
+            "unexpected err: {err}"
+        );
+
+        let _ = server.join();
+        assert_eq!(
+            fs::read_dir(&temp_root).unwrap().count(),
+            0,
+            "staging directory must be cleaned up on limit error"
+        );
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn download_and_stage_update_rejects_oversized_stream_without_content_length_and_cleans_up() {
+        use std::net::TcpListener;
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "mdx-dl-stream-limit-test-{}-{}",
+            std::process::id(),
+            generate_staging_random_suffix()
+        ));
+        fs::create_dir_all(&temp_root).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let header = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(header.as_bytes());
+                let body = vec![b'Z'; 512];
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+        });
+
+        let mut release = test_release_info();
+        release.download_url = format!("http://{addr}/mdx.tar.gz");
+        release.asset_size = None;
+        release.checksum_url = Some(format!("http://{addr}/SHA256SUMS.txt"));
+
+        let cancel = AtomicBool::new(false);
+        let config = DownloadStageConfig {
+            allow_http: true,
+            temp_root: &temp_root,
+            max_archive_bytes: 128,
+        };
+        let err = download_and_stage_update_with_config(
+            &release,
+            &cancel,
+            false,
+            &config,
+            |_, _| {},
+            || {},
+        )
+        .expect_err("oversized streaming body must be rejected");
+        assert!(
+            err.contains("maximum allowed size"),
+            "unexpected err: {err}"
+        );
+
+        let _ = server.join();
+        assert_eq!(
+            fs::read_dir(&temp_root).unwrap().count(),
+            0,
+            "staging directory must be cleaned up on streaming limit error"
+        );
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn extract_binary_from_zip_enforces_size_and_entry_limits() {
+        let root = std::env::temp_dir().join(format!(
+            "mdx-zip-limits-test-{}-{}",
+            std::process::id(),
+            generate_staging_random_suffix()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        // Oversized binary inside zip
+        let big_zip = root.join("mdx-v0.2.0-windows-x86_64.zip");
+        {
+            let file = File::create(&big_zip).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file("mdx.exe", opts).unwrap();
+            zip.write_all(&vec![0u8; 4096]).unwrap();
+            zip.finish().unwrap();
+        }
+        let dest = root.join("staged-mdx.exe");
+        let err = extract_binary_from_archive_file_with_limits(
+            File::open(&big_zip).unwrap(),
+            "mdx-v0.2.0-windows-x86_64.zip",
+            &dest,
+            true,
+            16,
+            1024,
+        )
+        .expect_err("oversized zip binary must be rejected");
+        assert!(
+            err.contains("maximum allowed size"),
+            "unexpected err: {err}"
+        );
+        assert!(!dest.exists(), "partial staged binary must not remain");
+
+        // Exact-limit binary inside zip succeeds
+        extract_binary_from_archive_file_with_limits(
+            File::open(&big_zip).unwrap(),
+            "mdx-v0.2.0-windows-x86_64.zip",
+            &dest,
+            true,
+            16,
+            4096,
+        )
+        .expect("exact-limit zip binary must succeed");
+        assert_eq!(fs::read(&dest).unwrap().len(), 4096);
+
+        // Excessive entry count inside zip
+        let many_zip = root.join("mdx-many-entries.zip");
+        {
+            let file = File::create(&many_zip).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for i in 0..5 {
+                zip.start_file(format!("filler-{i}.txt"), opts).unwrap();
+                zip.write_all(b"a").unwrap();
+            }
+            zip.start_file("mdx.exe", opts).unwrap();
+            zip.write_all(b"ok").unwrap();
+            zip.finish().unwrap();
+        }
+        let dest2 = root.join("staged-mdx-2.exe");
+        let entry_err = extract_binary_from_archive_file_with_limits(
+            File::open(&many_zip).unwrap(),
+            "mdx-many-entries.zip",
+            &dest2,
+            true,
+            4,
+            1024,
+        )
+        .expect_err("excessive zip entries must be rejected");
+        assert!(
+            entry_err.contains("maximum allowed entry count"),
+            "unexpected err: {entry_err}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extract_binary_from_tar_gz_enforces_size_and_entry_limits() {
+        let root = std::env::temp_dir().join(format!(
+            "mdx-tar-limits-test-{}-{}",
+            std::process::id(),
+            generate_staging_random_suffix()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        // Oversized binary inside tar.gz
+        let big_tar = root.join("mdx-v0.2.0-linux-x86_64.tar.gz");
+        {
+            let file = File::create(&big_tar).unwrap();
+            let gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut tar = tar::Builder::new(gz);
+            let payload = vec![0u8; 4096];
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(payload.len() as u64);
+            hdr.set_mode(0o755);
+            hdr.set_cksum();
+            tar.append_data(&mut hdr, "mdx", &payload[..]).unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        let dest = root.join("staged-mdx");
+        let err = extract_binary_from_archive_file_with_limits(
+            File::open(&big_tar).unwrap(),
+            "mdx-v0.2.0-linux-x86_64.tar.gz",
+            &dest,
+            false,
+            16,
+            1024,
+        )
+        .expect_err("oversized tar.gz binary must be rejected");
+        assert!(
+            err.contains("maximum allowed size"),
+            "unexpected err: {err}"
+        );
+        assert!(!dest.exists(), "partial staged binary must not remain");
+
+        // Exact-limit binary inside tar.gz succeeds
+        extract_binary_from_archive_file_with_limits(
+            File::open(&big_tar).unwrap(),
+            "mdx-v0.2.0-linux-x86_64.tar.gz",
+            &dest,
+            false,
+            16,
+            4096,
+        )
+        .expect("exact-limit tar.gz binary must succeed");
+        assert_eq!(fs::read(&dest).unwrap().len(), 4096);
+
+        // Excessive entry count inside tar.gz
+        let many_tar = root.join("mdx-many-entries.tar.gz");
+        {
+            let file = File::create(&many_tar).unwrap();
+            let gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut tar = tar::Builder::new(gz);
+            for i in 0..5 {
+                let data = b"x";
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(data.len() as u64);
+                hdr.set_mode(0o644);
+                hdr.set_cksum();
+                tar.append_data(&mut hdr, format!("filler-{i}.txt"), &data[..])
+                    .unwrap();
+            }
+            let bin = b"ok";
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(bin.len() as u64);
+            hdr.set_mode(0o755);
+            hdr.set_cksum();
+            tar.append_data(&mut hdr, "mdx", &bin[..]).unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        let dest2 = root.join("staged-mdx-2");
+        let entry_err = extract_binary_from_archive_file_with_limits(
+            File::open(&many_tar).unwrap(),
+            "mdx-many-entries.tar.gz",
+            &dest2,
+            false,
+            4,
+            1024,
+        )
+        .expect_err("excessive tar.gz entries must be rejected");
+        assert!(
+            entry_err.contains("maximum allowed entry count"),
+            "unexpected err: {entry_err}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extract_macos_app_bundle_enforces_file_cumulative_and_entry_limits() {
+        let root = std::env::temp_dir().join(format!(
+            "mdx-bundle-limits-test-{}-{}",
+            std::process::id(),
+            generate_staging_random_suffix()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let tar_path = root.join("mdx-v0.2.0-macos-aarch64.tar.gz");
+        {
+            let file = File::create(&tar_path).unwrap();
+            let gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut tar = tar::Builder::new(gz);
+            let append_file = |tar: &mut tar::Builder<_>, path: &str, data: &[u8], mode: u32| {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(data.len() as u64);
+                hdr.set_mode(mode);
+                hdr.set_cksum();
+                tar.append_data(&mut hdr, path, data).unwrap();
+            };
+            append_file(
+                &mut tar,
+                "mdx.app/Contents/Info.plist",
+                &vec![b'a'; 600],
+                0o644,
+            );
+            append_file(
+                &mut tar,
+                "mdx.app/Contents/Resources/mdx.icns",
+                &vec![b'b'; 600],
+                0o644,
+            );
+            append_file(
+                &mut tar,
+                "mdx.app/Contents/MacOS/mdx",
+                &vec![b'c'; 600],
+                0o755,
+            );
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+
+        // Single file limit exceeded (600 > 500)
+        let staged_file_limit = root.join("staged-file-limit/mdx.app");
+        let file_err = extract_macos_app_bundle_from_file_with_limits(
+            File::open(&tar_path).unwrap(),
+            &staged_file_limit,
+            16,
+            500,
+            4096,
+        )
+        .expect_err("oversized bundle file must be rejected");
+        assert!(
+            file_err.contains("maximum allowed file size"),
+            "unexpected err: {file_err}"
+        );
+
+        // Cumulative bundle byte limit exceeded (600 + 600 + 600 = 1800 > 1500)
+        let staged_cum_limit = root.join("staged-cum-limit/mdx.app");
+        let cum_err = extract_macos_app_bundle_from_file_with_limits(
+            File::open(&tar_path).unwrap(),
+            &staged_cum_limit,
+            16,
+            1000,
+            1500,
+        )
+        .expect_err("oversized cumulative bundle must be rejected");
+        assert!(
+            cum_err.contains("maximum allowed extracted size"),
+            "unexpected err: {cum_err}"
+        );
+
+        // Entry count limit exceeded (3 > 2)
+        let staged_entry_limit = root.join("staged-entry-limit/mdx.app");
+        let entry_err = extract_macos_app_bundle_from_file_with_limits(
+            File::open(&tar_path).unwrap(),
+            &staged_entry_limit,
+            2,
+            1000,
+            4096,
+        )
+        .expect_err("excessive bundle entries must be rejected");
+        assert!(
+            entry_err.contains("maximum allowed entry count"),
+            "unexpected err: {entry_err}"
+        );
+
+        // Exact limits succeed (3 entries, 600 max file, 1800 cumulative)
+        let staged_ok = root.join("staged-ok/mdx.app");
+        extract_macos_app_bundle_from_file_with_limits(
+            File::open(&tar_path).unwrap(),
+            &staged_ok,
+            3,
+            600,
+            1800,
+        )
+        .expect("exact-limit bundle must succeed");
+        assert_eq!(
+            fs::read(staged_ok.join("Contents/MacOS/mdx"))
+                .unwrap()
+                .len(),
+            600
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn is_safe_asset_filename_accepts_flat_names_and_rejects_traversal_or_paths() {
+        for valid in [
+            "mdx-v0.2.0-linux-x86_64.tar.gz",
+            "mdx-v0.2.0-windows-x86_64.zip",
+            "mdx-v0.2.0-windows-x86_64-setup.exe",
+            "mdx-v0.2.0-macos-aarch64.tar.gz",
+        ] {
+            assert!(
+                is_safe_asset_filename(valid),
+                "expected valid asset filename `{valid}` to be accepted"
+            );
+        }
+
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "mdx\0-v0.2.0-linux-x86_64.tar.gz",
+            "../mdx-v0.2.0-linux-x86_64.tar.gz",
+            "..\\mdx-v0.2.0-windows-x86_64.zip",
+            "dir/mdx-v0.2.0-linux-x86_64.tar.gz",
+            "dir\\mdx-v0.2.0-windows-x86_64.zip",
+            "/tmp/mdx-v0.2.0-linux-x86_64.tar.gz",
+            r"C:\tmp\mdx-v0.2.0-windows-x86_64.zip",
+            "C:mdx-v0.2.0-windows-x86_64.zip",
+            r"\\server\share\mdx-v0.2.0-windows-x86_64.zip",
+        ] {
+            assert!(
+                !is_safe_asset_filename(invalid),
+                "expected unsafe asset filename `{invalid}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_github_release_with_mode_rejects_unsafe_asset_filenames() {
+        let unsafe_names = [
+            "../mdx-v0.2.0-windows-x86_64.zip",
+            "..\\mdx-v0.2.0-windows-x86_64.zip",
+            "nested/mdx-v0.2.0-windows-x86_64.zip",
+            "nested\\mdx-v0.2.0-windows-x86_64.zip",
+            "/tmp/mdx-v0.2.0-windows-x86_64.zip",
+            "C:mdx-v0.2.0-windows-x86_64.zip",
+            r"C:\tmp\mdx-v0.2.0-windows-x86_64.zip",
+            r"\\server\share\mdx-v0.2.0-windows-x86_64.zip",
+        ];
+
+        for bad_name in unsafe_names {
+            let encoded = serde_json::to_string(bad_name).unwrap();
+            let json = format!(
+                r#"{{
+  "tag_name": "v0.2.0",
+  "draft": false,
+  "prerelease": false,
+  "body": "Security test.",
+  "html_url": "https://github.com/kurerere/mdx/releases/tag/v0.2.0",
+  "assets": [
+    {{
+      "name": {encoded},
+      "browser_download_url": "https://example.test/evil.zip",
+      "size": 123
+    }}
+  ]
+}}"#
+            );
+            let parsed =
+                parse_github_release_with_mode(&json, "0.1.0", "windows", "x86_64", false).unwrap();
+            assert!(
+                parsed.is_none(),
+                "expected unsafe archive asset `{bad_name}` to be ignored"
+            );
+        }
+
+        // Unsafe Windows installer asset is rejected, falling back to a safe zip asset.
+        let mixed = r#"{
+  "tag_name": "v0.2.0",
+  "draft": false,
+  "prerelease": false,
+  "body": "Mixed assets test.",
+  "html_url": "https://github.com/kurerere/mdx/releases/tag/v0.2.0",
+  "assets": [
+    {
+      "name": "../mdx-v0.2.0-windows-x86_64-setup.exe",
+      "browser_download_url": "https://example.test/evil-setup.exe",
+      "size": 111
+    },
+    {
+      "name": "nested/mdx-v0.2.0-windows-x86_64.zip",
+      "browser_download_url": "https://example.test/evil.zip",
+      "size": 222
+    },
+    {
+      "name": "mdx-v0.2.0-windows-x86_64.zip",
+      "browser_download_url": "https://example.test/mdx-v0.2.0-windows-x86_64.zip",
+      "size": 333
+    }
+  ]
+}"#;
+        let parsed = parse_github_release_with_mode(mixed, "0.1.0", "windows", "x86_64", true)
+            .unwrap()
+            .expect("should skip unsafe assets and select safe fallback");
+        assert_eq!(parsed.asset_name, "mdx-v0.2.0-windows-x86_64.zip");
+        assert_eq!(parsed.asset_size, Some(333));
+    }
+
+    #[test]
+    fn download_and_stage_update_rejects_unsafe_asset_filename_before_staging() {
+        let cancel = AtomicBool::new(false);
+        for bad_name in [
+            "../escape-linux-x86_64.tar.gz",
+            "dir/escape-linux-x86_64.tar.gz",
+            "dir\\escape-windows-x86_64.zip",
+            "/tmp/escape-linux-x86_64.tar.gz",
+            "C:escape-windows-x86_64.zip",
+            r"\\server\share\escape-windows-x86_64.zip",
+        ] {
+            let mut release = test_release_info();
+            release.asset_name = bad_name.to_owned();
+            release.checksum_url = Some("https://example.test/SHA256SUMS.txt".to_owned());
+            let err = download_and_stage_update(&release, &cancel, false, |_, _| {}, || {})
+                .expect_err("unsafe asset_name must fail before staging");
+            assert!(
+                err.contains("Invalid release asset filename"),
+                "unexpected error for `{bad_name}`: {err}"
+            );
+        }
     }
 }

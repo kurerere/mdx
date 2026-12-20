@@ -99,6 +99,7 @@ pub(crate) fn cell_text_style(is_header: bool, k: &Kit) -> TextStyle {
 std::thread_local! {
     static MEASURE_CELL_WIDTHS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static RENDER_CELL_WRAP_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CACHED_METRICS_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn measure_cell_widths(cell: &TextEdit, style: TextStyle, rich_style: RichStyle) -> (f32, f32) {
@@ -219,65 +220,66 @@ fn measure_table_columns(
         font_epoch: rune::text::font_epoch(),
     };
 
-    let prev_cached = table.cached_metrics.borrow().clone();
-    if let Some(cached) = &prev_cached
-        && cached.natural.len() == cols
-        && cached.cell_widths.len() == total_rows
-        && cached.style == style
-        && (lock_columns || cached.block_rev == block_rev)
     {
-        return compute_column_widths(&cached.natural, &cached.fit, avail_cells_w);
+        let cached_guard = table.cached_metrics.borrow();
+        if let Some(cached) = cached_guard.as_ref()
+            && cached.natural.len() == cols
+            && cached.cell_widths.len() == total_rows
+            && cached.style == style
+            && (lock_columns || cached.block_rev == block_rev)
+        {
+            return compute_column_widths(&cached.natural, &cached.fit, avail_cells_w);
+        }
     }
 
     let dirty: Vec<(usize, usize)> = table.dirty_cells.borrow_mut().drain(..).collect();
 
-    if let Some(mut cached) = prev_cached.clone()
-        && cached.style == style
-        && cached.natural.len() == cols
-        && cached.cell_widths.len() == total_rows
-        && cached.cell_widths.iter().all(|r| r.len() == cols)
-        && !dirty.is_empty()
-    {
-        let mut affected_cols = vec![false; cols];
-        for (r, c) in dirty {
-            if r < total_rows && c < cols {
-                let cell_style = if r == 0 { head_style } else { body_style };
-                let measured = table.cell(r, c).map_or((0.0, 0.0), |cell| {
-                    measure_cell_widths(cell, cell_style, rich_style)
-                });
-                cached.cell_widths[r][c] = measured;
-                affected_cols[c] = true;
-            }
-        }
-
-        for (c, affected) in affected_cols.iter().enumerate() {
-            if *affected {
-                let (nat_c, fit_c) = recompute_column_metric(&cached.cell_widths, c, pad);
-                cached.measured_natural[c] = nat_c;
-                cached.measured_fit[c] = fit_c;
-            }
-        }
-
-        let prev_widths = compute_column_widths(&cached.natural, &cached.fit, avail_cells_w);
-        let prev_sum: f32 = prev_widths.iter().sum();
-        if prev_sum <= avail_cells_w + 0.5
-            && cached
-                .measured_natural
-                .iter()
-                .zip(&prev_widths)
-                .all(|(&nat, &prev_w)| nat <= prev_w + 0.5)
+    if !dirty.is_empty() {
+        let mut cached_guard = table.cached_metrics.borrow_mut();
+        if let Some(cached) = cached_guard.as_mut()
+            && cached.style == style
+            && cached.natural.len() == cols
+            && cached.cell_widths.len() == total_rows
+            && cached.cell_widths.iter().all(|r| r.len() == cols)
         {
-            cached.block_rev = block_rev;
-            *table.cached_metrics.borrow_mut() = Some(cached);
-            return prev_widths;
-        }
+            let mut affected_cols = vec![false; cols];
+            for (r, c) in dirty {
+                if r < total_rows && c < cols {
+                    let cell_style = if r == 0 { head_style } else { body_style };
+                    let measured = table.cell(r, c).map_or((0.0, 0.0), |cell| {
+                        measure_cell_widths(cell, cell_style, rich_style)
+                    });
+                    cached.cell_widths[r][c] = measured;
+                    affected_cols[c] = true;
+                }
+            }
 
-        cached.block_rev = block_rev;
-        cached.natural = cached.measured_natural.clone();
-        cached.fit = cached.measured_fit.clone();
-        let widths = compute_column_widths(&cached.natural, &cached.fit, avail_cells_w);
-        *table.cached_metrics.borrow_mut() = Some(cached);
-        return widths;
+            for (c, affected) in affected_cols.iter().enumerate() {
+                if *affected {
+                    let (nat_c, fit_c) = recompute_column_metric(&cached.cell_widths, c, pad);
+                    cached.measured_natural[c] = nat_c;
+                    cached.measured_fit[c] = fit_c;
+                }
+            }
+
+            let prev_widths = compute_column_widths(&cached.natural, &cached.fit, avail_cells_w);
+            let prev_sum: f32 = prev_widths.iter().sum();
+            if prev_sum <= avail_cells_w + 0.5
+                && cached
+                    .measured_natural
+                    .iter()
+                    .zip(&prev_widths)
+                    .all(|(&nat, &prev_w)| nat <= prev_w + 0.5)
+            {
+                cached.block_rev = block_rev;
+                return prev_widths;
+            }
+
+            cached.block_rev = block_rev;
+            cached.natural.clone_from(&cached.measured_natural);
+            cached.fit.clone_from(&cached.measured_fit);
+            return compute_column_widths(&cached.natural, &cached.fit, avail_cells_w);
+        }
     }
 
     let mut cell_widths = Vec::with_capacity(total_rows);
@@ -309,11 +311,12 @@ fn measure_table_columns(
         measured_fit.push(fit_c);
     }
 
-    let full_remeasure_rev = prev_cached
+    let mut cached_guard = table.cached_metrics.borrow_mut();
+    let full_remeasure_rev = cached_guard
         .as_ref()
         .map_or(0, |m| m.full_remeasure_rev.wrapping_add(1));
 
-    if let Some(mut cached) = prev_cached
+    if let Some(cached) = cached_guard.as_mut()
         && cached.natural.len() == cols
         && cached.style == style
     {
@@ -330,27 +333,28 @@ fn measure_table_columns(
             cached.cell_widths = cell_widths;
             cached.measured_natural = measured_natural;
             cached.measured_fit = measured_fit;
-            *table.cached_metrics.borrow_mut() = Some(cached);
             return prev_widths;
         }
     }
 
+    let widths = compute_column_widths(&measured_natural, &measured_fit, avail_cells_w);
     let natural = measured_natural.clone();
     let fit = measured_fit.clone();
-    *table.cached_metrics.borrow_mut() = Some(CachedTableMetrics {
+    *cached_guard = Some(CachedTableMetrics {
         block_rev,
         full_remeasure_rev,
         style,
         cell_widths,
         measured_natural,
         measured_fit,
-        natural: natural.clone(),
-        fit: fit.clone(),
+        natural,
+        fit,
     });
-    compute_column_widths(&natural, &fit, avail_cells_w)
+    widths
 }
 
-#[derive(Clone, Debug)]
+#[cfg_attr(not(test), derive(Clone))]
+#[derive(Debug)]
 struct CachedTableMetrics {
     block_rev: u64,
     full_remeasure_rev: u64,
@@ -360,6 +364,23 @@ struct CachedTableMetrics {
     measured_fit: Vec<f32>,
     natural: Vec<f32>,
     fit: Vec<f32>,
+}
+
+#[cfg(test)]
+impl Clone for CachedTableMetrics {
+    fn clone(&self) -> Self {
+        CACHED_METRICS_CLONES.with(|c| c.set(c.get() + 1));
+        Self {
+            block_rev: self.block_rev,
+            full_remeasure_rev: self.full_remeasure_rev,
+            style: self.style,
+            cell_widths: self.cell_widths.clone(),
+            measured_natural: self.measured_natural.clone(),
+            measured_fit: self.measured_fit.clone(),
+            natural: self.natural.clone(),
+            fit: self.fit.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2201,6 +2222,7 @@ mod tests {
     fn reset_test_counters() {
         MEASURE_CELL_WIDTHS_CALLS.with(|c| c.set(0));
         RENDER_CELL_WRAP_CALLS.with(|c| c.set(0));
+        CACHED_METRICS_CLONES.with(|c| c.set(0));
     }
 
     fn measure_cell_widths_calls() -> usize {
@@ -2209,6 +2231,10 @@ mod tests {
 
     fn render_cell_wrap_calls() -> usize {
         RENDER_CELL_WRAP_CALLS.with(std::cell::Cell::get)
+    }
+
+    fn cached_metrics_clones() -> usize {
+        CACHED_METRICS_CLONES.with(std::cell::Cell::get)
     }
 
     fn build_mixed_table(data_rows: usize, cols: usize) -> TableEditState {
@@ -2592,5 +2618,122 @@ mod tests {
             50 * total_cells,
             memo_edits_elapsed
         );
+    }
+
+    #[test]
+    fn measure_table_columns_500x10_benchmark() {
+        let _fonts = isolate_test_fonts();
+        use std::time::Instant;
+
+        let mut table = build_mixed_table(500, 10);
+        let k = crate::kit(false);
+        let rich = RichStyle::default();
+        let avail = 750.0;
+
+        // Prime cache.
+        let _ = measure_table_columns(&table, 1, rich, avail, false, &k);
+
+        // 1,000 locked cache-hit calls.
+        reset_test_counters();
+        let t_locked = Instant::now();
+        let mut locked_checksum = 0.0f32;
+        for rev in 2..1002u64 {
+            let widths = measure_table_columns(&table, rev, rich, avail, true, &k);
+            locked_checksum += widths[0];
+        }
+        let locked_elapsed = t_locked.elapsed();
+        let locked_clones = cached_metrics_clones();
+        assert_eq!(measure_cell_widths_calls(), 0);
+        assert_eq!(
+            locked_clones, 0,
+            "locked cache-hit calls must not clone CachedTableMetrics"
+        );
+        assert!(locked_checksum > 0.0);
+
+        // 1,000 single-dirty-cell calls.
+        reset_test_counters();
+        let t_dirty = Instant::now();
+        let mut dirty_checksum = 0.0f32;
+        for i in 0..1000u64 {
+            let text = if i % 2 == 0 {
+                "updated cell a"
+            } else {
+                "updated cell bb"
+            };
+            table.rows[250][4] = new_cell_edit(text, false);
+            table.mark_cell_dirty(251, 4);
+            let widths = measure_table_columns(&table, 2000 + i, rich, avail, false, &k);
+            dirty_checksum += widths[4];
+        }
+        let dirty_elapsed = t_dirty.elapsed();
+        let dirty_clones = cached_metrics_clones();
+        assert_eq!(measure_cell_widths_calls(), 1000);
+        assert_eq!(
+            dirty_clones, 0,
+            "single-dirty-cell calls must mutate CachedTableMetrics in place without cloning"
+        );
+        assert!(dirty_checksum > 0.0);
+
+        eprintln!(
+            "500x10 measure_table_columns benchmark: 1000 locked hits={locked_elapsed:?} (clones={locked_clones}); 1000 single-dirty-cell={dirty_elapsed:?} (clones={dirty_clones})"
+        );
+    }
+
+    #[test]
+    fn measure_table_columns_zero_clones_on_cache_hits_and_dirty_updates() {
+        let _fonts = isolate_test_fonts();
+        let mut table = build_mixed_table(20, 5);
+        let k = crate::kit(false);
+        let rich = RichStyle::default();
+        let avail = 750.0;
+
+        // Initial full measurement populates cache without cloning CachedTableMetrics.
+        reset_test_counters();
+        let w_init = measure_table_columns(&table, 1, rich, avail, false, &k);
+        assert_eq!(cached_metrics_clones(), 0);
+        assert_eq!(measure_cell_widths_calls(), 21 * 5);
+
+        // Fast-path cache hit via matching block_rev (lock_columns = false).
+        reset_test_counters();
+        let w_rev_hit = measure_table_columns(&table, 1, rich, avail, false, &k);
+        assert_eq!(cached_metrics_clones(), 0);
+        assert_eq!(measure_cell_widths_calls(), 0);
+        assert_eq!(w_rev_hit, w_init);
+
+        // Fast-path cache hit via lock_columns = true with a newer block_rev.
+        reset_test_counters();
+        let w_locked_hit = measure_table_columns(&table, 2, rich, avail, true, &k);
+        assert_eq!(cached_metrics_clones(), 0);
+        assert_eq!(measure_cell_widths_calls(), 0);
+        assert_eq!(w_locked_hit, w_init);
+
+        // Incremental dirty-cell update (stable widths, no expansion).
+        table.rows[5][1] = new_cell_edit("x", false);
+        table.mark_cell_dirty(6, 1);
+        reset_test_counters();
+        let w_stable = measure_table_columns(&table, 3, rich, avail, false, &k);
+        assert_eq!(cached_metrics_clones(), 0);
+        assert_eq!(measure_cell_widths_calls(), 1);
+        assert_eq!(w_stable, w_init);
+
+        // Incremental dirty-cell update (expanding column width, reusing vector capacity via clone_from).
+        table.rows[5][1] = new_cell_edit(
+            "a_significantly_longer_unbreakable_cell_token_that_forces_column_expansion_on_update",
+            false,
+        );
+        table.mark_cell_dirty(6, 1);
+        reset_test_counters();
+        let w_expanded = measure_table_columns(&table, 4, rich, avail, false, &k);
+        assert_eq!(cached_metrics_clones(), 0);
+        assert_eq!(measure_cell_widths_calls(), 1);
+        assert!(w_expanded[1] > w_init[1]);
+
+        let expected = fresh_full_widths(&table, rich, avail, &k);
+        for (a, b) in w_expanded.iter().zip(&expected) {
+            assert!(
+                (a - b).abs() < 0.01,
+                "expanded width mismatch: {w_expanded:?} vs {expected:?}"
+            );
+        }
     }
 }

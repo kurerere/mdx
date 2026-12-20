@@ -932,6 +932,31 @@ impl OpenDocument {
         }
     }
 
+    fn blocks_structurally_equivalent(a: &EditorBlock, b: &EditorBlock) -> bool {
+        a.kind_tag() == b.kind_tag()
+    }
+
+    fn try_replace_single_block_in_place(
+        blocks: &mut BlockStore,
+        expanded_code: &[u64],
+        idx: usize,
+        current: &EditorBlock,
+        target: &EditorBlock,
+    ) -> Option<(u64, bool)> {
+        let block_id = target.id();
+        if current.id() != block_id
+            || !Self::blocks_structurally_equivalent(current, target)
+            || blocks.id_at(idx) != Some(block_id)
+        {
+            return None;
+        }
+        let expanded = expanded_code.contains(&block_id);
+        let prev_h = blocks.estimate_slot_height(idx, expanded);
+        blocks.replace_block(idx, target.clone())?;
+        let new_h = blocks.estimate_slot_height(idx, expanded);
+        Some((block_id, new_h != prev_h))
+    }
+
     pub(crate) fn apply_undo(&mut self, tx: &mut Tx) -> bool {
         let Some(entry) = self.history.pop_undo() else {
             return false;
@@ -940,6 +965,7 @@ impl OpenDocument {
         let before_focus = entry.before_focus;
         let mut bumped_block_ids = Vec::new();
         let mut synced_source_snapshot = false;
+        let mut fast_path_block: Option<(u64, bool)> = None;
         match (self.mode, &entry.op) {
             (
                 DocumentMode::Preview,
@@ -949,14 +975,42 @@ impl OpenDocument {
                     after,
                 },
             ) => {
-                self.blocks
-                    .splice_blocks(*index, after.len(), before.clone());
+                if let ([before_block], [after_block]) = (before.as_slice(), after.as_slice())
+                    && let Some((block_id, height_changed)) =
+                        Self::try_replace_single_block_in_place(
+                            &mut self.blocks,
+                            &self.expanded_code,
+                            *index,
+                            after_block,
+                            before_block,
+                        )
+                {
+                    bumped_block_ids.push(block_id);
+                    fast_path_block = Some((block_id, height_changed));
+                } else {
+                    self.blocks
+                        .splice_blocks(*index, after.len(), before.clone());
+                }
             }
             (DocumentMode::Preview, history::HistoryOp::PatchBlocks { patches }) => {
-                for (idx, before, _) in patches {
-                    let bid = before.id();
-                    self.blocks.replace_block(*idx, before.clone());
-                    bumped_block_ids.push(bid);
+                if let [(idx, before_block, after_block)] = patches.as_slice()
+                    && let Some((block_id, height_changed)) =
+                        Self::try_replace_single_block_in_place(
+                            &mut self.blocks,
+                            &self.expanded_code,
+                            *idx,
+                            after_block,
+                            before_block,
+                        )
+                {
+                    bumped_block_ids.push(block_id);
+                    fast_path_block = Some((block_id, height_changed));
+                } else {
+                    for (idx, before, _) in patches {
+                        let bid = before.id();
+                        self.blocks.replace_block(*idx, before.clone());
+                        bumped_block_ids.push(bid);
+                    }
                 }
             }
             (DocumentMode::Preview, history::HistoryOp::MoveBlock { from, to }) => {
@@ -1012,15 +1066,28 @@ impl OpenDocument {
         }
         self.edit_rev = before_rev;
         if self.mode == DocumentMode::Preview {
-            self.clear_layout_caches();
-            self.refresh_block_metadata();
+            if let Some((block_id, height_changed)) = fast_path_block {
+                if height_changed {
+                    self.clear_layout_caches();
+                } else {
+                    self.evict_block_layout_cache(block_id);
+                }
+                self.refresh_single_block_metadata(block_id);
+            } else {
+                self.clear_layout_caches();
+                self.refresh_block_metadata();
+            }
         }
         self.restore_focus_anchor(before_focus, tx);
         if synced_source_snapshot && let Some(snap) = &mut self.pending_source_snapshot {
             snap.caret = self.edit.focus.min(self.edit.text.len());
         }
         self.refresh_dirty_after_edit();
-        self.sync_find_matches();
+        if let Some((block_id, _)) = fast_path_block {
+            self.sync_find_matches_for_block(block_id);
+        } else {
+            self.sync_find_matches();
+        }
         true
     }
 
@@ -1032,6 +1099,7 @@ impl OpenDocument {
         let after_focus = entry.after_focus;
         let mut bumped_block_ids = Vec::new();
         let mut synced_source_snapshot = false;
+        let mut fast_path_block: Option<(u64, bool)> = None;
         match (self.mode, &entry.op) {
             (
                 DocumentMode::Preview,
@@ -1041,14 +1109,42 @@ impl OpenDocument {
                     after,
                 },
             ) => {
-                self.blocks
-                    .splice_blocks(*index, before.len(), after.clone());
+                if let ([before_block], [after_block]) = (before.as_slice(), after.as_slice())
+                    && let Some((block_id, height_changed)) =
+                        Self::try_replace_single_block_in_place(
+                            &mut self.blocks,
+                            &self.expanded_code,
+                            *index,
+                            before_block,
+                            after_block,
+                        )
+                {
+                    bumped_block_ids.push(block_id);
+                    fast_path_block = Some((block_id, height_changed));
+                } else {
+                    self.blocks
+                        .splice_blocks(*index, before.len(), after.clone());
+                }
             }
             (DocumentMode::Preview, history::HistoryOp::PatchBlocks { patches }) => {
-                for (idx, _, after) in patches {
-                    let bid = after.id();
-                    self.blocks.replace_block(*idx, after.clone());
-                    bumped_block_ids.push(bid);
+                if let [(idx, before_block, after_block)] = patches.as_slice()
+                    && let Some((block_id, height_changed)) =
+                        Self::try_replace_single_block_in_place(
+                            &mut self.blocks,
+                            &self.expanded_code,
+                            *idx,
+                            before_block,
+                            after_block,
+                        )
+                {
+                    bumped_block_ids.push(block_id);
+                    fast_path_block = Some((block_id, height_changed));
+                } else {
+                    for (idx, _, after) in patches {
+                        let bid = after.id();
+                        self.blocks.replace_block(*idx, after.clone());
+                        bumped_block_ids.push(bid);
+                    }
                 }
             }
             (DocumentMode::Preview, history::HistoryOp::MoveBlock { from, to }) => {
@@ -1104,15 +1200,28 @@ impl OpenDocument {
         }
         self.edit_rev = after_rev;
         if self.mode == DocumentMode::Preview {
-            self.clear_layout_caches();
-            self.refresh_block_metadata();
+            if let Some((block_id, height_changed)) = fast_path_block {
+                if height_changed {
+                    self.clear_layout_caches();
+                } else {
+                    self.evict_block_layout_cache(block_id);
+                }
+                self.refresh_single_block_metadata(block_id);
+            } else {
+                self.clear_layout_caches();
+                self.refresh_block_metadata();
+            }
         }
         self.restore_focus_anchor(after_focus, tx);
         if synced_source_snapshot && let Some(snap) = &mut self.pending_source_snapshot {
             snap.caret = self.edit.focus.min(self.edit.text.len());
         }
         self.refresh_dirty_after_edit();
-        self.sync_find_matches();
+        if let Some((block_id, _)) = fast_path_block {
+            self.sync_find_matches_for_block(block_id);
+        } else {
+            self.sync_find_matches();
+        }
         true
     }
 
@@ -1598,6 +1707,14 @@ impl OpenDocument {
         self.rich_field_doc_rects.clear();
         self.table_cell_doc_rects.clear();
         self.block_doc_y.clear();
+    }
+
+    pub(crate) fn evict_block_layout_cache(&mut self, block_id: u64) {
+        self.block_rects.remove(&block_id);
+        self.rich_field_doc_rects.remove(&block_id);
+        self.table_cell_doc_rects
+            .retain(|&(id, _, _), _| id != block_id);
+        self.block_doc_y.remove(&block_id);
     }
 
     pub(crate) fn selection_block_span(

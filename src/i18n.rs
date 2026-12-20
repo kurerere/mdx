@@ -718,6 +718,16 @@ pub fn shortcut_conflict_message(lang: Language, other_label: &str) -> String {
     }
 }
 
+pub fn find_match_status(lang: Language, current: usize, total: usize) -> String {
+    match (lang, total) {
+        (Language::Zh, 0) => "无匹配项".to_owned(),
+        (Language::Zh, _) => format!("第 {current} 项，共 {total} 项匹配"),
+        (Language::En, 0) => "No matches".to_owned(),
+        (Language::En, 1) => format!("{current} of 1 match"),
+        (Language::En, _) => format!("{current} of {total} matches"),
+    }
+}
+
 pub fn tab_words(lang: Language) -> TabWords {
     let t = strings(lang);
     TabWords {
