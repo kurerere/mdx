@@ -44,6 +44,11 @@ const CHECKSUM_ASSET_NAME: &str = "SHA256SUMS.txt";
 const STAGING_LOCK_FILE: &str = ".lock";
 const ORPHAN_STAGING_MAX_AGE: Duration = Duration::from_secs(600);
 const MAX_STAGING_DIR_ATTEMPTS: usize = 32;
+const MAX_UPDATE_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_EXTRACTED_BINARY_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_EXTRACTED_BUNDLE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_EXTRACTED_BUNDLE_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES: usize = 4096;
 #[cfg(target_os = "windows")]
 pub const WINDOWS_INNO_UNINSTALL_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{8E6B3C7A-4F2D-4A91-9B5E-7C1D2E3F4A5B}_is1";
 
@@ -1436,11 +1441,117 @@ fn acquire_staging_lock(staging_dir: &Path) -> Result<File, String> {
     Ok(file)
 }
 
+struct DownloadStageConfig<'a> {
+    allow_http: bool,
+    temp_root: &'a Path,
+    max_archive_bytes: u64,
+}
+
+fn validate_announced_download_size(
+    header_total: Option<u64>,
+    asset_size: Option<u64>,
+    max_bytes: u64,
+) -> Result<(), String> {
+    if let Some(size) = header_total
+        && size > max_bytes
+    {
+        return Err(format!(
+            "Update download exceeds maximum allowed size ({size} > {max_bytes} bytes)"
+        ));
+    }
+    if let Some(size) = asset_size
+        && size > max_bytes
+    {
+        return Err(format!(
+            "Update asset exceeds maximum allowed size ({size} > {max_bytes} bytes)"
+        ));
+    }
+    Ok(())
+}
+
+fn stream_download_to_writer<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    hasher: &mut Sha256,
+    cancel: &AtomicBool,
+    total: Option<u64>,
+    max_bytes: u64,
+    mut on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<u64, String> {
+    let mut buf = [0u8; 32 * 1024];
+    let mut downloaded = 0u64;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Update cancelled".to_owned());
+        }
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("Download read error: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        let next_downloaded = downloaded.saturating_add(n as u64);
+        if next_downloaded > max_bytes {
+            return Err(format!(
+                "Update download exceeds maximum allowed size ({max_bytes} bytes)"
+            ));
+        }
+        writer
+            .write_all(&buf[..n])
+            .map_err(|e| format!("Failed writing archive: {e}"))?;
+        hasher.update(&buf[..n]);
+        downloaded = next_downloaded;
+        on_progress(downloaded, total);
+    }
+
+    Ok(downloaded)
+}
+
+fn copy_bounded(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    limit: u64,
+) -> Result<u64, String> {
+    let mut limited = reader.take(limit.saturating_add(1));
+    let copied = io::copy(&mut limited, writer).map_err(|e| format!("Bounded copy failed: {e}"))?;
+    if copied > limit {
+        return Err(format!(
+            "Extracted data exceeds maximum allowed size ({limit} bytes)"
+        ));
+    }
+    Ok(copied)
+}
+
 fn download_and_stage_update(
     release: &ReleaseInfo,
     cancel: &AtomicBool,
     macos_bundle_update: bool,
-    mut on_progress: impl FnMut(u64, Option<u64>),
+    on_progress: impl FnMut(u64, Option<u64>),
+    on_installing: impl FnOnce(),
+) -> Result<(PathBuf, PathBuf, File), String> {
+    let temp_root = std::env::temp_dir();
+    let config = DownloadStageConfig {
+        allow_http: allow_insecure_update_urls(),
+        temp_root: &temp_root,
+        max_archive_bytes: MAX_UPDATE_ARCHIVE_BYTES,
+    };
+    download_and_stage_update_with_config(
+        release,
+        cancel,
+        macos_bundle_update,
+        &config,
+        on_progress,
+        on_installing,
+    )
+}
+
+fn download_and_stage_update_with_config(
+    release: &ReleaseInfo,
+    cancel: &AtomicBool,
+    macos_bundle_update: bool,
+    config: &DownloadStageConfig<'_>,
+    on_progress: impl FnMut(u64, Option<u64>),
     on_installing: impl FnOnce(),
 ) -> Result<(PathBuf, PathBuf, File), String> {
     if !is_safe_asset_filename(&release.asset_name) {
@@ -1449,8 +1560,9 @@ fn download_and_stage_update(
             release.asset_name
         ));
     }
-    let allow_http = allow_insecure_update_urls();
+    let allow_http = config.allow_http;
     validate_update_url(&release.download_url, allow_http)?;
+    validate_announced_download_size(None, release.asset_size, config.max_archive_bytes)?;
     if release
         .checksum_url
         .as_deref()
@@ -1465,7 +1577,7 @@ fn download_and_stage_update(
     }
 
     let staging_dir =
-        create_staging_dir_in(&std::env::temp_dir(), &release.version, std::process::id())?;
+        create_staging_dir_in(config.temp_root, &release.version, std::process::id())?;
     let lock_file = match acquire_staging_lock(&staging_dir) {
         Ok(lock) => lock,
         Err(err) => {
@@ -1498,6 +1610,11 @@ fn download_and_stage_update(
             .get("content-length")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok());
+        validate_announced_download_size(
+            header_total,
+            release.asset_size,
+            config.max_archive_bytes,
+        )?;
         let total = header_total.or(release.asset_size);
 
         let mut archive_opts = OpenOptions::new();
@@ -1513,26 +1630,15 @@ fn download_and_stage_update(
         let mut writer = BufWriter::new(file);
         let mut hasher = Sha256::new();
         let mut reader = response.body_mut().as_reader();
-        let mut buf = [0u8; 32 * 1024];
-        let mut downloaded = 0u64;
-
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                return Err("Update cancelled".to_owned());
-            }
-            let n = reader
-                .read(&mut buf)
-                .map_err(|e| format!("Download read error: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            writer
-                .write_all(&buf[..n])
-                .map_err(|e| format!("Failed writing archive: {e}"))?;
-            hasher.update(&buf[..n]);
-            downloaded += n as u64;
-            on_progress(downloaded, total);
-        }
+        stream_download_to_writer(
+            &mut reader,
+            &mut writer,
+            &mut hasher,
+            cancel,
+            total,
+            config.max_archive_bytes,
+            on_progress,
+        )?;
         writer
             .flush()
             .map_err(|e| format!("Failed flushing archive: {e}"))?;
@@ -1630,12 +1736,35 @@ fn extract_binary_from_archive_file(
     dest_path: &Path,
     windows_binary: bool,
 ) -> Result<(), String> {
+    extract_binary_from_archive_file_with_limits(
+        archive_file,
+        archive_name,
+        dest_path,
+        windows_binary,
+        MAX_ARCHIVE_ENTRIES,
+        MAX_EXTRACTED_BINARY_BYTES,
+    )
+}
+
+fn extract_binary_from_archive_file_with_limits(
+    archive_file: File,
+    archive_name: &str,
+    dest_path: &Path,
+    windows_binary: bool,
+    max_entries: usize,
+    max_binary_bytes: u64,
+) -> Result<(), String> {
     let target_name = if windows_binary { "mdx.exe" } else { "mdx" };
     let file_name = archive_name.to_ascii_lowercase();
 
     if file_name.ends_with(".zip") {
         let mut archive =
             zip::ZipArchive::new(archive_file).map_err(|e| format!("Read zip failed: {e}"))?;
+        if archive.len() > max_entries {
+            return Err(format!(
+                "Zip archive exceeds maximum allowed entry count ({max_entries})"
+            ));
+        }
         for idx in 0..archive.len() {
             let mut entry = archive
                 .by_index(idx)
@@ -1647,10 +1776,18 @@ fn extract_binary_from_archive_file(
                 continue;
             };
             if is_safe_single_binary(&enclosed, target_name) {
+                if entry.size() > max_binary_bytes {
+                    return Err(format!(
+                        "Binary `{target_name}` exceeds maximum allowed size ({max_binary_bytes} bytes)"
+                    ));
+                }
                 let mut out = File::create(dest_path)
                     .map_err(|e| format!("Create staged binary failed: {e}"))?;
-                std::io::copy(&mut entry, &mut out)
-                    .map_err(|e| format!("Extract binary failed: {e}"))?;
+                if let Err(err) = copy_bounded(&mut entry, &mut out, max_binary_bytes) {
+                    drop(out);
+                    let _ = fs::remove_file(dest_path);
+                    return Err(format!("Extract binary failed: {err}"));
+                }
                 out.flush()
                     .map_err(|e| format!("Flush staged binary failed: {e}"))?;
                 ensure_executable_metadata(dest_path)?;
@@ -1664,7 +1801,14 @@ fn extract_binary_from_archive_file(
         let entries = archive
             .entries()
             .map_err(|e| format!("Read tar.gz entries failed: {e}"))?;
+        let mut entry_count = 0usize;
         for entry_res in entries {
+            entry_count += 1;
+            if entry_count > max_entries {
+                return Err(format!(
+                    "Archive exceeds maximum allowed entry count ({max_entries})"
+                ));
+            }
             let mut entry = entry_res.map_err(|e| format!("Read tar entry failed: {e}"))?;
             if !entry.header().entry_type().is_file() {
                 continue;
@@ -1673,10 +1817,23 @@ fn extract_binary_from_archive_file(
                 .path()
                 .map_err(|e| format!("Read tar entry path failed: {e}"))?;
             if is_safe_single_binary(&path, target_name) {
+                if entry
+                    .header()
+                    .size()
+                    .ok()
+                    .is_some_and(|size| size > max_binary_bytes)
+                {
+                    return Err(format!(
+                        "Binary `{target_name}` exceeds maximum allowed size ({max_binary_bytes} bytes)"
+                    ));
+                }
                 let mut out = File::create(dest_path)
                     .map_err(|e| format!("Create staged binary failed: {e}"))?;
-                std::io::copy(&mut entry, &mut out)
-                    .map_err(|e| format!("Extract binary failed: {e}"))?;
+                if let Err(err) = copy_bounded(&mut entry, &mut out, max_binary_bytes) {
+                    drop(out);
+                    let _ = fs::remove_file(dest_path);
+                    return Err(format!("Extract binary failed: {err}"));
+                }
                 out.flush()
                     .map_err(|e| format!("Flush staged binary failed: {e}"))?;
                 ensure_executable_metadata(dest_path)?;
@@ -1753,6 +1910,22 @@ fn extract_macos_app_bundle_from_file(
     archive_file: File,
     dest_app_dir: &Path,
 ) -> Result<(), String> {
+    extract_macos_app_bundle_from_file_with_limits(
+        archive_file,
+        dest_app_dir,
+        MAX_ARCHIVE_ENTRIES,
+        MAX_EXTRACTED_BUNDLE_FILE_BYTES,
+        MAX_EXTRACTED_BUNDLE_BYTES,
+    )
+}
+
+fn extract_macos_app_bundle_from_file_with_limits(
+    archive_file: File,
+    dest_app_dir: &Path,
+    max_entries: usize,
+    max_file_bytes: u64,
+    max_bundle_bytes: u64,
+) -> Result<(), String> {
     let gz = flate2::read::GzDecoder::new(archive_file);
     let mut archive = tar::Archive::new(gz);
     let entries = archive
@@ -1766,7 +1939,15 @@ fn extract_macos_app_bundle_from_file(
         .map_err(|e| format!("Create staged bundle directory failed: {e}"))?;
 
     let mut extracted_any = false;
+    let mut entry_count = 0usize;
+    let mut total_extracted_bytes = 0u64;
     for entry_res in entries {
+        entry_count += 1;
+        if entry_count > max_entries {
+            return Err(format!(
+                "App bundle archive exceeds maximum allowed entry count ({max_entries})"
+            ));
+        }
         let mut entry = entry_res.map_err(|e| format!("Read tar entry failed: {e}"))?;
         let entry_type = entry.header().entry_type();
         let path = entry
@@ -1794,12 +1975,27 @@ fn extract_macos_app_bundle_from_file(
         if !entry_type.is_file() {
             continue;
         }
+        let remaining_bundle_bytes = max_bundle_bytes.saturating_sub(total_extracted_bytes);
+        let declared_size = entry.header().size().ok();
+        if declared_size.is_some_and(|size| size > max_file_bytes) {
+            return Err(format!(
+                "Bundle file `{}` exceeds maximum allowed file size ({max_file_bytes} bytes)",
+                path.display()
+            ));
+        }
+        if declared_size.is_some_and(|size| size > remaining_bundle_bytes) {
+            return Err(format!(
+                "App bundle exceeds maximum allowed extracted size ({max_bundle_bytes} bytes)"
+            ));
+        }
+        let file_limit = max_file_bytes.min(remaining_bundle_bytes);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("Create bundle parent failed: {e}"))?;
         }
         let mut out = File::create(&dest).map_err(|e| format!("Create bundle file failed: {e}"))?;
-        std::io::copy(&mut entry, &mut out)
+        let copied = copy_bounded(&mut entry, &mut out, file_limit)
             .map_err(|e| format!("Extract bundle file failed: {e}"))?;
+        total_extracted_bytes = total_extracted_bytes.saturating_add(copied);
         out.flush()
             .map_err(|e| format!("Flush bundle file failed: {e}"))?;
         #[cfg(unix)]
@@ -4389,6 +4585,483 @@ mod tests {
             if release.version == "0.2.0" && message.contains("exited unexpectedly")
         ));
         assert_eq!(state.updater.dialog, Some(UpdateDialogKind::Error));
+    }
+
+    #[test]
+    fn copy_bounded_accepts_exact_limit_and_rejects_overflow() {
+        let mut exact_reader = io::Cursor::new(vec![b'x'; 16]);
+        let mut out = Vec::new();
+        let copied = copy_bounded(&mut exact_reader, &mut out, 16).expect("exact limit succeeds");
+        assert_eq!(copied, 16);
+        assert_eq!(out.len(), 16);
+
+        let mut oversized_reader = io::Cursor::new(vec![b'x'; 17]);
+        let mut out_err = Vec::new();
+        let err = copy_bounded(&mut oversized_reader, &mut out_err, 16)
+            .expect_err("overflow must be rejected");
+        assert!(
+            err.contains("maximum allowed size"),
+            "unexpected err: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_announced_download_size_rejects_oversized_header_or_asset_size() {
+        assert!(validate_announced_download_size(Some(64), Some(64), 64).is_ok());
+        assert!(validate_announced_download_size(None, None, 64).is_ok());
+
+        let header_err = validate_announced_download_size(Some(65), Some(32), 64)
+            .expect_err("oversized content-length must fail");
+        assert!(
+            header_err.contains("maximum allowed size"),
+            "unexpected err: {header_err}"
+        );
+
+        let asset_err = validate_announced_download_size(None, Some(65), 64)
+            .expect_err("oversized asset_size must fail");
+        assert!(
+            asset_err.contains("maximum allowed size"),
+            "unexpected err: {asset_err}"
+        );
+    }
+
+    #[test]
+    fn stream_download_to_writer_enforces_limit_without_content_length() {
+        let cancel = AtomicBool::new(false);
+        let mut hasher = Sha256::new();
+        let mut out = Vec::new();
+        let mut exact = io::Cursor::new(vec![0xAB; 64]);
+        let downloaded = stream_download_to_writer(
+            &mut exact,
+            &mut out,
+            &mut hasher,
+            &cancel,
+            None,
+            64,
+            |_, _| {},
+        )
+        .expect("exact limit stream succeeds");
+        assert_eq!(downloaded, 64);
+        assert_eq!(out.len(), 64);
+
+        let mut hasher = Sha256::new();
+        let mut out = Vec::new();
+        let mut oversized = io::Cursor::new(vec![0xCD; 65]);
+        let err = stream_download_to_writer(
+            &mut oversized,
+            &mut out,
+            &mut hasher,
+            &cancel,
+            None,
+            64,
+            |_, _| {},
+        )
+        .expect_err("oversized stream must fail");
+        assert!(
+            err.contains("maximum allowed size"),
+            "unexpected err: {err}"
+        );
+        assert!(
+            out.len() <= 64,
+            "writer must not receive bytes beyond limit (wrote {})",
+            out.len()
+        );
+    }
+
+    #[test]
+    fn download_and_stage_update_rejects_oversized_content_length_and_cleans_up() {
+        use std::net::TcpListener;
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "mdx-dl-cl-limit-test-{}-{}",
+            std::process::id(),
+            generate_staging_random_suffix()
+        ));
+        fs::create_dir_all(&temp_root).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let mut release = test_release_info();
+        release.download_url = format!("http://{addr}/mdx.tar.gz");
+        release.asset_size = None;
+        release.checksum_url = Some(format!("http://{addr}/SHA256SUMS.txt"));
+
+        let cancel = AtomicBool::new(false);
+        let config = DownloadStageConfig {
+            allow_http: true,
+            temp_root: &temp_root,
+            max_archive_bytes: 128,
+        };
+        let err = download_and_stage_update_with_config(
+            &release,
+            &cancel,
+            false,
+            &config,
+            |_, _| {},
+            || {},
+        )
+        .expect_err("oversized content-length must be rejected");
+        assert!(
+            err.contains("maximum allowed size"),
+            "unexpected err: {err}"
+        );
+
+        let _ = server.join();
+        assert_eq!(
+            fs::read_dir(&temp_root).unwrap().count(),
+            0,
+            "staging directory must be cleaned up on limit error"
+        );
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn download_and_stage_update_rejects_oversized_stream_without_content_length_and_cleans_up() {
+        use std::net::TcpListener;
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "mdx-dl-stream-limit-test-{}-{}",
+            std::process::id(),
+            generate_staging_random_suffix()
+        ));
+        fs::create_dir_all(&temp_root).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let header = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(header.as_bytes());
+                let body = vec![b'Z'; 512];
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+        });
+
+        let mut release = test_release_info();
+        release.download_url = format!("http://{addr}/mdx.tar.gz");
+        release.asset_size = None;
+        release.checksum_url = Some(format!("http://{addr}/SHA256SUMS.txt"));
+
+        let cancel = AtomicBool::new(false);
+        let config = DownloadStageConfig {
+            allow_http: true,
+            temp_root: &temp_root,
+            max_archive_bytes: 128,
+        };
+        let err = download_and_stage_update_with_config(
+            &release,
+            &cancel,
+            false,
+            &config,
+            |_, _| {},
+            || {},
+        )
+        .expect_err("oversized streaming body must be rejected");
+        assert!(
+            err.contains("maximum allowed size"),
+            "unexpected err: {err}"
+        );
+
+        let _ = server.join();
+        assert_eq!(
+            fs::read_dir(&temp_root).unwrap().count(),
+            0,
+            "staging directory must be cleaned up on streaming limit error"
+        );
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn extract_binary_from_zip_enforces_size_and_entry_limits() {
+        let root = std::env::temp_dir().join(format!(
+            "mdx-zip-limits-test-{}-{}",
+            std::process::id(),
+            generate_staging_random_suffix()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        // Oversized binary inside zip
+        let big_zip = root.join("mdx-v0.2.0-windows-x86_64.zip");
+        {
+            let file = File::create(&big_zip).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file("mdx.exe", opts).unwrap();
+            zip.write_all(&vec![0u8; 4096]).unwrap();
+            zip.finish().unwrap();
+        }
+        let dest = root.join("staged-mdx.exe");
+        let err = extract_binary_from_archive_file_with_limits(
+            File::open(&big_zip).unwrap(),
+            "mdx-v0.2.0-windows-x86_64.zip",
+            &dest,
+            true,
+            16,
+            1024,
+        )
+        .expect_err("oversized zip binary must be rejected");
+        assert!(
+            err.contains("maximum allowed size"),
+            "unexpected err: {err}"
+        );
+        assert!(!dest.exists(), "partial staged binary must not remain");
+
+        // Exact-limit binary inside zip succeeds
+        extract_binary_from_archive_file_with_limits(
+            File::open(&big_zip).unwrap(),
+            "mdx-v0.2.0-windows-x86_64.zip",
+            &dest,
+            true,
+            16,
+            4096,
+        )
+        .expect("exact-limit zip binary must succeed");
+        assert_eq!(fs::read(&dest).unwrap().len(), 4096);
+
+        // Excessive entry count inside zip
+        let many_zip = root.join("mdx-many-entries.zip");
+        {
+            let file = File::create(&many_zip).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for i in 0..5 {
+                zip.start_file(format!("filler-{i}.txt"), opts).unwrap();
+                zip.write_all(b"a").unwrap();
+            }
+            zip.start_file("mdx.exe", opts).unwrap();
+            zip.write_all(b"ok").unwrap();
+            zip.finish().unwrap();
+        }
+        let dest2 = root.join("staged-mdx-2.exe");
+        let entry_err = extract_binary_from_archive_file_with_limits(
+            File::open(&many_zip).unwrap(),
+            "mdx-many-entries.zip",
+            &dest2,
+            true,
+            4,
+            1024,
+        )
+        .expect_err("excessive zip entries must be rejected");
+        assert!(
+            entry_err.contains("maximum allowed entry count"),
+            "unexpected err: {entry_err}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extract_binary_from_tar_gz_enforces_size_and_entry_limits() {
+        let root = std::env::temp_dir().join(format!(
+            "mdx-tar-limits-test-{}-{}",
+            std::process::id(),
+            generate_staging_random_suffix()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        // Oversized binary inside tar.gz
+        let big_tar = root.join("mdx-v0.2.0-linux-x86_64.tar.gz");
+        {
+            let file = File::create(&big_tar).unwrap();
+            let gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut tar = tar::Builder::new(gz);
+            let payload = vec![0u8; 4096];
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(payload.len() as u64);
+            hdr.set_mode(0o755);
+            hdr.set_cksum();
+            tar.append_data(&mut hdr, "mdx", &payload[..]).unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        let dest = root.join("staged-mdx");
+        let err = extract_binary_from_archive_file_with_limits(
+            File::open(&big_tar).unwrap(),
+            "mdx-v0.2.0-linux-x86_64.tar.gz",
+            &dest,
+            false,
+            16,
+            1024,
+        )
+        .expect_err("oversized tar.gz binary must be rejected");
+        assert!(
+            err.contains("maximum allowed size"),
+            "unexpected err: {err}"
+        );
+        assert!(!dest.exists(), "partial staged binary must not remain");
+
+        // Exact-limit binary inside tar.gz succeeds
+        extract_binary_from_archive_file_with_limits(
+            File::open(&big_tar).unwrap(),
+            "mdx-v0.2.0-linux-x86_64.tar.gz",
+            &dest,
+            false,
+            16,
+            4096,
+        )
+        .expect("exact-limit tar.gz binary must succeed");
+        assert_eq!(fs::read(&dest).unwrap().len(), 4096);
+
+        // Excessive entry count inside tar.gz
+        let many_tar = root.join("mdx-many-entries.tar.gz");
+        {
+            let file = File::create(&many_tar).unwrap();
+            let gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut tar = tar::Builder::new(gz);
+            for i in 0..5 {
+                let data = b"x";
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(data.len() as u64);
+                hdr.set_mode(0o644);
+                hdr.set_cksum();
+                tar.append_data(&mut hdr, format!("filler-{i}.txt"), &data[..])
+                    .unwrap();
+            }
+            let bin = b"ok";
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(bin.len() as u64);
+            hdr.set_mode(0o755);
+            hdr.set_cksum();
+            tar.append_data(&mut hdr, "mdx", &bin[..]).unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        let dest2 = root.join("staged-mdx-2");
+        let entry_err = extract_binary_from_archive_file_with_limits(
+            File::open(&many_tar).unwrap(),
+            "mdx-many-entries.tar.gz",
+            &dest2,
+            false,
+            4,
+            1024,
+        )
+        .expect_err("excessive tar.gz entries must be rejected");
+        assert!(
+            entry_err.contains("maximum allowed entry count"),
+            "unexpected err: {entry_err}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extract_macos_app_bundle_enforces_file_cumulative_and_entry_limits() {
+        let root = std::env::temp_dir().join(format!(
+            "mdx-bundle-limits-test-{}-{}",
+            std::process::id(),
+            generate_staging_random_suffix()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let tar_path = root.join("mdx-v0.2.0-macos-aarch64.tar.gz");
+        {
+            let file = File::create(&tar_path).unwrap();
+            let gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut tar = tar::Builder::new(gz);
+            let append_file = |tar: &mut tar::Builder<_>, path: &str, data: &[u8], mode: u32| {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(data.len() as u64);
+                hdr.set_mode(mode);
+                hdr.set_cksum();
+                tar.append_data(&mut hdr, path, data).unwrap();
+            };
+            append_file(
+                &mut tar,
+                "mdx.app/Contents/Info.plist",
+                &vec![b'a'; 600],
+                0o644,
+            );
+            append_file(
+                &mut tar,
+                "mdx.app/Contents/Resources/mdx.icns",
+                &vec![b'b'; 600],
+                0o644,
+            );
+            append_file(
+                &mut tar,
+                "mdx.app/Contents/MacOS/mdx",
+                &vec![b'c'; 600],
+                0o755,
+            );
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+
+        // Single file limit exceeded (600 > 500)
+        let staged_file_limit = root.join("staged-file-limit/mdx.app");
+        let file_err = extract_macos_app_bundle_from_file_with_limits(
+            File::open(&tar_path).unwrap(),
+            &staged_file_limit,
+            16,
+            500,
+            4096,
+        )
+        .expect_err("oversized bundle file must be rejected");
+        assert!(
+            file_err.contains("maximum allowed file size"),
+            "unexpected err: {file_err}"
+        );
+
+        // Cumulative bundle byte limit exceeded (600 + 600 + 600 = 1800 > 1500)
+        let staged_cum_limit = root.join("staged-cum-limit/mdx.app");
+        let cum_err = extract_macos_app_bundle_from_file_with_limits(
+            File::open(&tar_path).unwrap(),
+            &staged_cum_limit,
+            16,
+            1000,
+            1500,
+        )
+        .expect_err("oversized cumulative bundle must be rejected");
+        assert!(
+            cum_err.contains("maximum allowed extracted size"),
+            "unexpected err: {cum_err}"
+        );
+
+        // Entry count limit exceeded (3 > 2)
+        let staged_entry_limit = root.join("staged-entry-limit/mdx.app");
+        let entry_err = extract_macos_app_bundle_from_file_with_limits(
+            File::open(&tar_path).unwrap(),
+            &staged_entry_limit,
+            2,
+            1000,
+            4096,
+        )
+        .expect_err("excessive bundle entries must be rejected");
+        assert!(
+            entry_err.contains("maximum allowed entry count"),
+            "unexpected err: {entry_err}"
+        );
+
+        // Exact limits succeed (3 entries, 600 max file, 1800 cumulative)
+        let staged_ok = root.join("staged-ok/mdx.app");
+        extract_macos_app_bundle_from_file_with_limits(
+            File::open(&tar_path).unwrap(),
+            &staged_ok,
+            3,
+            600,
+            1800,
+        )
+        .expect("exact-limit bundle must succeed");
+        assert_eq!(
+            fs::read(staged_ok.join("Contents/MacOS/mdx"))
+                .unwrap()
+                .len(),
+            600
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
