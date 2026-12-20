@@ -10860,4 +10860,224 @@ let c = 3;
             );
         }
     }
+
+    #[test]
+    fn error_bar_exposes_alert_role_without_stealing_focus() {
+        let mut rt = runtime();
+        rt.update(|s, _| s.error = Some("读取失败".into()));
+        rt.frame(0.0);
+
+        let bar = element_info(&rt, "error-bar");
+        assert_eq!(bar.role, "alert");
+        assert_eq!(bar.label.as_deref(), Some("读取失败"));
+        assert!(!bar.focusable);
+        assert!(rt.find("error-bar-close").is_some());
+    }
+
+    #[test]
+    fn find_count_exposes_status_role_and_clear_zero_match_label() {
+        let path = temp_markdown("find-status-role", "# Alpha\n\nAlpha beta.\n");
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        let cmd_mods = Mods {
+            cmd: cfg!(target_os = "macos"),
+            ctrl: !cfg!(target_os = "macos"),
+            ..Mods::default()
+        };
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('f'),
+                mods: cmd_mods,
+            },
+        ));
+        assert!(rt.find("find-count").is_some());
+        let empty_count = element_info(&rt, "find-count");
+        assert_eq!(empty_count.role, "status");
+        assert!(!empty_count.focusable);
+
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.find_replace.query.text = "Alpha".to_owned();
+            doc.refresh_find_matches();
+        });
+        rt.frame(0.0);
+        let matched = element_info(&rt, "find-count");
+        assert_eq!(matched.role, "status");
+        assert_eq!(matched.label.as_deref(), Some("第 1 项，共 2 项匹配"));
+
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.find_replace.query.text = "zzz-no-match".to_owned();
+            doc.refresh_find_matches();
+        });
+        rt.frame(0.0);
+        let zero_zh = element_info(&rt, "find-count");
+        assert_eq!(zero_zh.role, "status");
+        assert_eq!(zero_zh.label.as_deref(), Some("无匹配项"));
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.path.contains("find-count") && e.text.as_deref() == Some("0/0")),
+            "find-count should still display 0/0 visually"
+        );
+
+        rt.update(|s, _| s.appearance.language = Language::En);
+        rt.frame(0.0);
+        let zero_en = element_info(&rt, "find-count");
+        assert_eq!(zero_en.role, "status");
+        assert_eq!(zero_en.label.as_deref(), Some("No matches"));
+    }
+
+    #[test]
+    fn empty_slash_menu_exposes_status_role() {
+        let path = temp_markdown("slash-empty-status", "# Top\n\nBody.\n");
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        click(&mut rt, "block-add-0");
+        rt.key(KeyEvent {
+            key: Key::Text("/".into()),
+            mods: Mods::default(),
+        });
+        rt.key(KeyEvent {
+            key: Key::Text("zzzzzz".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+
+        let empty_row = element_info(&rt, "slash-empty-status");
+        assert_eq!(empty_row.role, "status");
+        assert!(!empty_row.focusable);
+        assert_eq!(
+            empty_row.label.as_deref(),
+            Some(strings(Language::Zh).no_matching_commands)
+        );
+    }
+
+    #[test]
+    fn settings_feedback_and_shortcut_conflict_expose_status_and_alert_roles() {
+        // OpenedSystemSettings -> role("status")
+        let opened_stub = StubDefaultEditor::new(
+            default_editor::DefaultEditorStatus::NotDefault,
+            Ok(default_editor::SetDefaultOutcome::OpenedSystemSettings),
+        );
+        let mut rt = runtime();
+        let backend_stub = Arc::clone(&opened_stub);
+        rt.update(move |s, _| {
+            s.default_editor_backend = Arc::new(StubDefaultEditorBackend(backend_stub));
+        });
+        rt.frame(0.0);
+
+        click(&mut rt, "settings-button");
+        click(&mut rt, "settings-nav-general");
+        settle_default_editor(&mut rt);
+        click(&mut rt, "set-default-md-editor");
+        settle_default_editor(&mut rt);
+
+        let opened_feedback = element_info(&rt, "default-md-editor-feedback");
+        assert_eq!(opened_feedback.role, "status");
+        assert!(!opened_feedback.focusable);
+
+        // Failed -> role("alert")
+        let failed_stub = StubDefaultEditor::new(
+            default_editor::DefaultEditorStatus::NotDefault,
+            Err("access denied".to_owned()),
+        );
+        let mut rt_err = runtime();
+        let err_backend = Arc::clone(&failed_stub);
+        rt_err.update(move |s, _| {
+            s.default_editor_backend = Arc::new(StubDefaultEditorBackend(err_backend));
+        });
+        rt_err.frame(0.0);
+
+        click(&mut rt_err, "settings-button");
+        click(&mut rt_err, "settings-nav-general");
+        settle_default_editor(&mut rt_err);
+        click(&mut rt_err, "set-default-md-editor");
+        settle_default_editor(&mut rt_err);
+
+        let failed_feedback = element_info(&rt_err, "default-md-editor-feedback");
+        assert_eq!(failed_feedback.role, "alert");
+        assert!(!failed_feedback.focusable);
+
+        // Shortcut conflict -> role("alert")
+        let cmd_mods = Mods {
+            cmd: cfg!(target_os = "macos"),
+            ctrl: !cfg!(target_os = "macos"),
+            ..Mods::default()
+        };
+        click(&mut rt_err, "settings-nav-shortcuts");
+        click(&mut rt_err, "shortcut-bind-reload");
+        dispatch_key(
+            &mut rt_err,
+            KeyEvent {
+                key: Key::Command('f'),
+                mods: cmd_mods,
+            },
+        );
+        let conflict = element_info(&rt_err, "shortcut-conflict");
+        assert_eq!(conflict.role, "alert");
+        assert!(!conflict.focusable);
+    }
+
+    #[test]
+    fn updater_progress_warning_and_error_expose_semantic_roles() {
+        let mut rt = runtime();
+        let release = scene_release_info();
+
+        // Downloading dialog: progressbar + status summary.
+        rt.update(|s, tx| {
+            tx.animated();
+            s.updater.set_downloading_for_test(release.clone(), 0.44);
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "update-indicator");
+
+        let progress_bar = element_info(&rt, "update-dialog-progress-bar");
+        assert_eq!(progress_bar.role, "progressbar");
+        let progress_status = element_info(&rt, "update-dialog-progress-status");
+        assert_eq!(progress_status.role, "status");
+        assert!(!progress_status.focusable);
+        click(&mut rt, "update-download-hide");
+
+        // ConfirmRestart dialog with unsaved document: alert banner.
+        rt.update(|s, tx| {
+            tx.animated();
+            s.updater.set_ready_for_test(release.clone());
+            if let Some(doc) = s.active_document_mut() {
+                if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(1) {
+                    edit.insert(" dirty");
+                }
+                doc.mark_blocks_modified();
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "update-indicator");
+
+        let unsaved = element_info(&rt, "update-unsaved-warning");
+        assert_eq!(unsaved.role, "alert");
+        assert!(!unsaved.focusable);
+        click(&mut rt, "update-restart-later");
+
+        // Error dialog: alert banner.
+        rt.update(|s, _| {
+            s.updater.phase = updater::UpdatePhase::Failed {
+                release: release.clone(),
+                message: "network timeout".to_owned(),
+            };
+            s.updater.dialog = Some(updater::UpdateDialogKind::Error);
+        });
+        rt.frame(0.0);
+
+        let err_box = element_info(&rt, "update-error-message");
+        assert_eq!(err_box.role, "alert");
+        assert_eq!(err_box.label.as_deref(), Some("network timeout"));
+        assert!(!err_box.focusable);
+    }
 }
