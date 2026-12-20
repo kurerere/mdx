@@ -2822,14 +2822,18 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                         .clip_rounded(3.0)
                         .child(
                             el().key("update-dialog-progress-bar")
+                                .role("progressbar")
+                                .label(update_downloading_tooltip(lang, pct))
                                 .h_full()
                                 .w(fill_width)
                                 .radius(3.0)
                                 .fill(k.c.text_base),
                         ),
                 )
-                .child(
+                .child(crate::ui::status_region(
                     row()
+                        .key("update-dialog-progress-status")
+                        .label(format!("{size_label} ({pct}%)"))
                         .w_full()
                         .justify_between()
                         .center_y()
@@ -2839,7 +2843,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                                 .font(k.ty.ui_compact)
                                 .color(k.c.text_base),
                         ),
-                );
+                ));
 
             let footer = row()
                 .gap(8.0)
@@ -2895,23 +2899,28 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
 
             if !restarting && s.has_unsaved_documents() {
                 dialog = dialog.child(
-                    col().w_full().px(16.0).pb(14.0).child(
-                        row()
-                            .key("update-unsaved-warning")
-                            .w_full()
-                            .px(12.0)
-                            .py(10.0)
-                            .radius(8.0)
-                            .fill(k.c.warning.bg)
-                            .border(0.5, k.c.warning.border)
-                            .child(
-                                text(t.update_unsaved_warning)
-                                    .font(k.ty.ui_compact.lh(18.0))
-                                    .color(k.c.warning.fg)
-                                    .wrap()
-                                    .w_full(),
-                            ),
-                    ),
+                    col()
+                        .w_full()
+                        .px(16.0)
+                        .pb(14.0)
+                        .child(crate::ui::alert_banner(
+                            row()
+                                .key("update-unsaved-warning")
+                                .label(t.update_unsaved_warning)
+                                .w_full()
+                                .px(12.0)
+                                .py(10.0)
+                                .radius(8.0)
+                                .fill(k.c.warning.bg)
+                                .border(0.5, k.c.warning.border)
+                                .child(
+                                    text(t.update_unsaved_warning)
+                                        .font(k.ty.ui_compact.lh(18.0))
+                                        .color(k.c.warning.fg)
+                                        .wrap()
+                                        .w_full(),
+                                ),
+                        )),
                 );
             }
 
@@ -2950,21 +2959,27 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
             };
             let release_url = release.html_url.clone();
 
-            let body = col().w_full().px(16.0).pb(14.0).child(
-                col()
-                    .w_full()
-                    .padding(12.0)
-                    .radius(8.0)
-                    .fill(k.c.danger.bg)
-                    .border(0.5, k.c.danger.border)
-                    .child(
-                        text(err_msg)
-                            .font(k.ty.ui_compact.lh(18.0))
-                            .color(k.c.danger.fg)
-                            .wrap()
-                            .w_full(),
-                    ),
-            );
+            let body = col()
+                .w_full()
+                .px(16.0)
+                .pb(14.0)
+                .child(crate::ui::alert_banner(
+                    col()
+                        .key("update-error-message")
+                        .label(err_msg.clone())
+                        .w_full()
+                        .padding(12.0)
+                        .radius(8.0)
+                        .fill(k.c.danger.bg)
+                        .border(0.5, k.c.danger.border)
+                        .child(
+                            text(err_msg)
+                                .font(k.ty.ui_compact.lh(18.0))
+                                .color(k.c.danger.fg)
+                                .wrap()
+                                .w_full(),
+                        ),
+                ));
 
             let footer = row()
                 .gap(8.0)

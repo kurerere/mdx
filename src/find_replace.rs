@@ -922,11 +922,16 @@ pub(crate) fn find_replace_bar(document: &OpenDocument, lang: Language, k: &Kit)
         .child(case_btn)
         .child(word_btn);
 
-    let count_label = row().key("find-count").min_w(38.0).px(4.0).center().child(
+    let mut count_row = row().key("find-count").min_w(38.0).px(4.0).center().child(
         text(count_text)
             .font(TextStyle::new(11.0, 500.0).lh(14.0))
             .color(count_color),
     );
+    if has_query {
+        let current = if has_matches { fr.current + 1 } else { 0 };
+        count_row = count_row.label(crate::i18n::find_match_status(lang, current, match_count));
+    }
+    let count_label = crate::ui::status_region(count_row);
 
     let prev_btn = bar_icon_button(
         "find-prev",
