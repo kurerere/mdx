@@ -11994,4 +11994,284 @@ let c = 3;
         assert_eq!(err_box.label.as_deref(), Some("network timeout"));
         assert!(!err_box.focusable);
     }
+
+    #[test]
+    fn text_scaling_typography_and_height_estimators_scale_proportionally() {
+        let k1 = crate::ui::kit_with_scale(false, 1.0);
+        let k2 = crate::ui::kit_with_scale(false, 2.0);
+        assert_eq!(k1.text_scale(), 1.0);
+        assert_eq!(k2.text_scale(), 2.0);
+
+        let p1 = crate::hit_test::rich_text_style(RichBlockKind::Paragraph, &k1);
+        let p2 = crate::hit_test::rich_text_style(RichBlockKind::Paragraph, &k2);
+        assert!((p2.size - p1.size * 2.0).abs() < 0.01);
+        assert!((p2.line_height - p1.line_height * 2.0).abs() < 0.01);
+
+        let h1_1 = crate::hit_test::rich_text_style(RichBlockKind::Heading(1), &k1);
+        let h1_2 = crate::hit_test::rich_text_style(RichBlockKind::Heading(1), &k2);
+        assert!((h1_2.size - h1_1.size * 2.0).abs() < 0.01);
+        assert!((h1_2.line_height - h1_1.line_height * 2.0).abs() < 0.01);
+
+        let cell1 = crate::table::cell_text_style(false, &k1);
+        let cell2 = crate::table::cell_text_style(false, &k2);
+        assert!((cell2.size - cell1.size * 2.0).abs() < 0.01);
+        assert!((cell2.line_height - cell1.line_height * 2.0).abs() < 0.01);
+
+        let ta1 = k1.metrics.text_area.expect("text_area metrics at 1x");
+        let ta2 = k2.metrics.text_area.expect("text_area metrics at 2x");
+        assert!((ta2.style.size - ta1.style.size * 2.0).abs() < 0.01);
+
+        let est1 = crate::doc_store::estimate_rich_content_height(
+            RichBlockKind::Paragraph,
+            "Short paragraph.",
+            760.0,
+            1.0,
+        );
+        let est2 = crate::doc_store::estimate_rich_content_height(
+            RichBlockKind::Paragraph,
+            "Short paragraph.",
+            760.0,
+            2.0,
+        );
+        assert!((est2 - est1 * 2.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn text_scaling_titlebar_and_scroll_spy_offsets_scale() {
+        assert_eq!(crate::app::scaled_titlebar_height(1.0), TITLEBAR_HEIGHT);
+        assert_eq!(crate::app::scaled_titlebar_height(0.75), TITLEBAR_HEIGHT);
+        assert_eq!(
+            crate::app::scaled_titlebar_height(2.0),
+            (TITLEBAR_HEIGHT * 2.0).round()
+        );
+
+        let mut source = String::new();
+        for i in 0..10 {
+            source.push_str(&format!(
+                "# Heading {i}\n\nParagraph text for section {i}.\n\n"
+            ));
+        }
+        let mut doc = OpenDocument::file(source, PathBuf::from("scroll-spy-scale.md"));
+        let h1_sum: f32 = doc.cached_row_heights.iter().sum();
+        assert!(doc.sync_text_scale(2.0));
+        let h2_sum: f32 = doc.cached_row_heights.iter().sum();
+        assert!(
+            h2_sum > h1_sum * 1.5,
+            "scaled row heights should grow significantly: 1x={h1_sum}, 2x={h2_sum}"
+        );
+        assert_eq!(doc.cached_text_scale, 2.0);
+        // Repeating with same scale is a no-op.
+        assert!(!doc.sync_text_scale(2.0));
+
+        // Scroll-spy uses scaled_titlebar_height(2.0).
+        let target = &doc.cached_headings[4];
+        let target_key = target.key.clone();
+        let target_doc_y = 48.0 + doc.cached_row_offsets[target.block_index];
+        doc.canvas_y = (crate::app::scaled_titlebar_height(2.0)
+            + crate::ui::outline::OUTLINE_SCROLL_SPY_OFFSET)
+            - (target_doc_y + 1.0);
+        doc.update_active_heading_from_scroll();
+        assert_eq!(doc.active_heading_key(), Some(target_key.as_str()));
+    }
+
+    #[test]
+    fn text_scaling_shortcuts_settings_ui_and_persistence() {
+        let dir =
+            std::env::temp_dir().join(format!("mdx-text-scale-persist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.config_path = Some(cfg_path.clone());
+        });
+        rt.frame(0.0);
+
+        // ZoomIn via shortcut (mod+=) up to 2.0.
+        for _ in 0..12 {
+            rt.update(|s, tx| {
+                let handled = handle_key(
+                    s,
+                    &KeyEvent {
+                        key: Key::Text("=".into()),
+                        mods: Mods {
+                            cmd: true,
+                            ..Mods::default()
+                        },
+                    },
+                    tx,
+                );
+                assert!(handled);
+            });
+        }
+        assert_eq!(rt.state.appearance.text_scale, settings::TEXT_SCALE_MAX);
+
+        // ZoomOut via shortcut (mod+-) down to 0.75.
+        for _ in 0..12 {
+            rt.update(|s, tx| {
+                let handled = handle_key(
+                    s,
+                    &KeyEvent {
+                        key: Key::Text("-".into()),
+                        mods: Mods {
+                            cmd: true,
+                            ..Mods::default()
+                        },
+                    },
+                    tx,
+                );
+                assert!(handled);
+            });
+        }
+        assert_eq!(rt.state.appearance.text_scale, settings::TEXT_SCALE_MIN);
+
+        // ZoomReset via shortcut (mod+0) back to 1.0.
+        rt.update(|s, tx| {
+            let handled = handle_key(
+                s,
+                &KeyEvent {
+                    key: Key::Text("0".into()),
+                    mods: Mods {
+                        cmd: true,
+                        ..Mods::default()
+                    },
+                },
+                tx,
+            );
+            assert!(handled);
+        });
+        assert_eq!(rt.state.appearance.text_scale, settings::TEXT_SCALE_DEFAULT);
+
+        // Open Settings dialog and adjust text scale via UI buttons.
+        click(&mut rt, "settings-button");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("setting-text-scale").is_some());
+        click(&mut rt, "text-scale-increase");
+        click(&mut rt, "text-scale-increase");
+        rt.frame(1.0 / 60.0);
+        let expected_scale = rt.state.appearance.text_scale;
+        assert!(expected_scale > 1.0);
+
+        rt.update(|s, _| s.flush_config_sync());
+        let loaded = settings::load_config_from(&cfg_path).expect("config saved");
+        assert!((loaded.text_scale - expected_scale).abs() < 1e-4);
+
+        // Relaunch restores persisted scale.
+        let mut relaunched = State::default();
+        relaunched.load_config(cfg_path.clone(), None);
+        assert!((relaunched.appearance.text_scale - expected_scale).abs() < 1e-4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn text_scaling_200_percent_chrome_fits_without_clipping_or_overlap() {
+        for vp in [DEFAULT_WINDOW_SIZE, MIN_WINDOW_SIZE] {
+            let mut rt = Runtime::new(
+                State::default(),
+                view,
+                vp,
+                Env {
+                    system_dark: false,
+                    scale: 2.0,
+                },
+            );
+            rt.set_system_text_scale(2.0);
+            rt.update(|s, tx| {
+                s.tabs = vec![Tab::document(
+                    1,
+                    OpenDocument::new(TEST_SAMPLE.to_owned(), DocumentOrigin::Untitled),
+                )];
+                s.active = 0;
+                s.error = Some("Sample error banner message at 200% text scale".to_owned());
+                if let Some(doc) = s.active_document_mut() {
+                    doc.open_find_replace(true, tx);
+                }
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+
+            let tab_bar = element_info(&rt, "tab-bar");
+            assert_in_viewport(&tab_bar, vp);
+            assert!(
+                tab_bar.rect[3] >= crate::app::scaled_titlebar_height(2.0) - 0.5,
+                "tab-bar should expand for 200% scale: rect={:?}",
+                tab_bar.rect
+            );
+
+            let error_bar = element_info(&rt, "error-bar");
+            assert_in_viewport(&error_bar, vp);
+            assert!(
+                error_bar.rect[3] >= 60.0,
+                "error-bar should expand at 200% scale: rect={:?}",
+                error_bar.rect
+            );
+
+            let find_bar = element_info(&rt, "find-replace-bar");
+            assert_in_viewport(&find_bar, vp);
+            let find_input = element_info(&rt, "find-input");
+            assert_in_viewport(&find_input, vp);
+            let replace_input = element_info(&rt, "replace-input");
+            assert_in_viewport(&replace_input, vp);
+            assert!(
+                find_bar.rect[3] >= 100.0,
+                "find-replace-bar with replace open should expand vertically at 200% scale: rect={:?}",
+                find_bar.rect
+            );
+
+            // Open Settings dialog at 200% scale and verify it fits both 1280x800 and 640x480.
+            click(&mut rt, "settings-button");
+            rt.frame(1.0 / 60.0);
+            let settings_panel = element_info(&rt, "settings-panel");
+            assert_in_viewport(&settings_panel, vp);
+            let scale_row = element_info(&rt, "setting-text-scale");
+            assert!(scale_row.rect[2] > 0.0 && scale_row.rect[3] > 0.0);
+        }
+    }
+
+    #[test]
+    fn text_scaling_200_percent_hit_test_places_cursor_accurately() {
+        let mut rt = runtime();
+        rt.set_system_text_scale(2.0);
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(
+                    "# Scaled Heading\n\nAlpha beta gamma delta epsilon.\n".to_owned(),
+                    PathBuf::from("scaled-hit-test.md"),
+                ),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+
+        let para_id = rt
+            .state
+            .active_document()
+            .and_then(|d| d.blocks.id_at(1))
+            .expect("paragraph block id");
+        let para_key = format!("rich-block-{para_id}");
+        let rect = element_info(&rt, &para_key).rect;
+        // Click near the middle of the scaled paragraph.
+        let click_x = rect[0] + rect[2] * 0.35;
+        let click_y = rect[1] + rect[3] * 0.5;
+        rt.pointer_down(click_x, click_y);
+        rt.pointer_up(click_x, click_y);
+        rt.frame(1.0 / 60.0);
+
+        let doc = rt.state.active_document().expect("active doc");
+        assert_eq!(doc.focused_block, Some(para_id));
+        let cursor = doc
+            .blocks
+            .with_block_by_id(para_id, doc.focused_block, |b| match b {
+                EditorBlock::Rich { edit, .. } => edit.focus,
+                _ => 0,
+            })
+            .unwrap_or(0);
+        assert!(
+            cursor > 0 && cursor < "Alpha beta gamma delta epsilon.".len(),
+            "cursor at 200% scale should land inside the paragraph text, got {cursor}"
+        );
+    }
 }

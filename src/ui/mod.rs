@@ -180,7 +180,7 @@ pub(crate) fn document_area(
 ) -> El {
     let [body_w, body_h] = cx.layout_size("document-body").unwrap_or([
         DEFAULT_WINDOW_WIDTH,
-        DEFAULT_WINDOW_HEIGHT - TITLEBAR_HEIGHT - 1.0,
+        DEFAULT_WINDOW_HEIGHT - scaled_titlebar_height(k.text_scale()) - 1.0,
     ]);
     let outline_w = clamp_outline_width(s.outline_width, body_w);
     let dragging_outline = s.outline_drag.is_some();
@@ -300,9 +300,10 @@ pub(crate) fn error_bar(message: &str, lang: Language, k: &Kit) -> El {
             .key("error-bar")
             .label(message.to_owned())
             .w_full()
-            .h(32.0)
+            .min_h(k.text_size(32.0).round())
             .pl(14.0)
             .pr(6.0)
+            .py(6.0)
             .gap(8.0)
             .center_y()
             .justify_between()
@@ -311,7 +312,6 @@ pub(crate) fn error_bar(message: &str, lang: Language, k: &Kit) -> El {
                 text(message.to_owned())
                     .font(k.ty.small)
                     .color(k.c.danger.fg)
-                    .truncate()
                     .grow(1.0)
                     .min_w(0.0),
             )
@@ -327,7 +327,7 @@ pub(crate) fn error_bar(message: &str, lang: Language, k: &Kit) -> El {
     )
 }
 
-pub(crate) fn kit(dark: bool) -> Kit {
+pub(crate) fn kit_with_scale(dark: bool, text_scale: f32) -> Kit {
     let mut k = Kit::neutral(dark);
     if !dark {
         k.c.page = k.c.bg_base;
@@ -340,12 +340,18 @@ pub(crate) fn kit(dark: bool) -> Kit {
         style: k.ty.mono,
         padding: 12.0,
     });
-    k
+    k.with_text_scale(text_scale)
+}
+
+pub(crate) fn kit(dark: bool) -> Kit {
+    kit_with_scale(dark, 1.0)
 }
 
 pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = s.appearance.theme.is_dark(cx.system_dark());
-    let k = kit(dark);
+    let text_scale =
+        crate::settings::effective_text_scale(cx.system_text_scale(), s.appearance.text_scale);
+    let k = kit_with_scale(dark, text_scale);
     cx.caption_color(k.c.icon_muted);
     let insets = cx.chrome_insets();
     let mut overlays = Vec::new();

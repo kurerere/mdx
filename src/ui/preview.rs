@@ -817,7 +817,7 @@ fn wrap_rich_container(
             } else {
                 k.ty.body
             };
-            let marker_w = (marker_style.size * 1.1).max(16.0).round();
+            let marker_w = (marker_style.size * 1.1).max(k.text_size(16.0)).round();
             row()
                 .w_full()
                 .pl((level as f32) * 20.0)
@@ -837,12 +837,12 @@ fn wrap_rich_container(
                 font_style
             } else {
                 TextStyle {
-                    size: 14.5,
-                    line_height: 25.0,
+                    size: k.text_size(14.5),
+                    line_height: k.text_size(25.0),
                     ..k.ty.body
                 }
             };
-            let marker_w = (marker_style.size * 1.45).max(22.0).round();
+            let marker_w = (marker_style.size * 1.45).max(k.text_size(22.0)).round();
             row()
                 .w_full()
                 .pl((level as f32) * 20.0)
@@ -909,7 +909,7 @@ fn wrap_rich_container(
                 .w_full()
                 .pl((level as f32) * 20.0)
                 .gap(8.0)
-                .child(row().h(25.0).center_y().child(checkbox))
+                .child(row().h(font_style.line_height).center_y().child(checkbox))
                 .child(col().grow(1.0).min_w(0.0).child(field))
         }
         _ => field,
@@ -1360,6 +1360,8 @@ pub(crate) fn markdown_document(
     let rich_style = rich_style_for_kit(k);
     let row_kit = Rc::new(k.clone());
     let dark = k.dark;
+    let text_scale = k.text_scale();
+    let text_scale_bits = text_scale.to_bits();
 
     col()
         .key("markdown-preview")
@@ -1367,8 +1369,8 @@ pub(crate) fn markdown_document(
         .instant_changes()
         .growth(GrowthSpec::default())
         .virtual_overscan(0.60, 0.50)
-        .virtual_rows_version((tab_id, document.structure_rev))
-        .virtual_row_heights(|s: &State, i: usize| -> Option<f32> {
+        .virtual_rows_version((tab_id, document.structure_rev, text_scale_bits))
+        .virtual_row_heights(move |s: &State, i: usize| -> Option<f32> {
             let doc = s.active_document()?;
             if i == doc.blocks.len() {
                 return Some(96.0);
@@ -1376,9 +1378,13 @@ pub(crate) fn markdown_document(
             if let Some(block_id) = doc.blocks.id_at(i)
                 && doc.expanded_code.contains(&block_id)
             {
-                return Some(doc.blocks.estimate_slot_height(i, true));
+                return Some(doc.blocks.estimate_slot_height(i, true, text_scale));
             }
-            doc.cached_row_heights.get(i).copied()
+            if (doc.cached_text_scale - text_scale).abs() < 1e-4 {
+                doc.cached_row_heights.get(i).copied()
+            } else {
+                Some(doc.blocks.estimate_slot_height(i, false, text_scale))
+            }
         })
         .virtual_rows(
             total_blocks + 1,
@@ -1412,7 +1418,7 @@ pub(crate) fn markdown_document(
                     let append_label = strings(lang).insert_block_below;
                     return memo(
                         format!("doc-append-{doc_tab_id}"),
-                        (total, drop_at_end, dark, lang),
+                        (total, drop_at_end, dark, lang, text_scale_bits),
                         || {
                             let append = row_kit.focus_ring(
                                 el().label(append_label)
@@ -1535,6 +1541,7 @@ pub(crate) fn markdown_document(
                             find_sig: u64,
                             prose_key: u32,
                             lang: Language,
+                            text_scale_bits: u32,
                         }
                         let is_heading = matches!(
                             block,
@@ -1567,6 +1574,7 @@ pub(crate) fn markdown_document(
                             find_sig,
                             prose_key,
                             lang,
+                            text_scale_bits,
                         };
                         let row_key = format!("doc-row-{doc_tab_id}-{block_id}");
                         let build_row = || {
@@ -1755,6 +1763,7 @@ pub(crate) fn preview_content(
         .floor();
     let hit_kit = k.clone();
     let hit_rich_style = rich_style_for_kit(k);
+    let preview_text_scale = k.text_scale();
     col()
         .key("content-pane")
         .motion(drawer_spring)
@@ -2224,11 +2233,16 @@ pub(crate) fn preview_content(
                                 return;
                             }
                             let changed = s.active_document_mut().is_some_and(|doc| {
-                                if (doc.canvas_y - rect[1]).abs() <= 0.5 {
-                                    return false;
+                                let scale_changed = doc.sync_text_scale(preview_text_scale);
+                                let y_changed = (doc.canvas_y - rect[1]).abs() > 0.5;
+                                if y_changed {
+                                    doc.canvas_y = rect[1];
                                 }
-                                doc.canvas_y = rect[1];
-                                doc.update_active_heading_from_scroll()
+                                if scale_changed || y_changed {
+                                    doc.update_active_heading_from_scroll() || scale_changed
+                                } else {
+                                    false
+                                }
                             });
                             if !changed {
                                 tx.live_only();

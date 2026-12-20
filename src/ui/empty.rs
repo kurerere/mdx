@@ -50,10 +50,17 @@ pub(crate) fn empty_primary_tokens(k: &Kit) -> EmptyPrimaryTokens {
     }
 }
 
-pub(crate) fn empty_shortcut_badge(shortcut: String, fill: Color, border: Color, ink: Color) -> El {
+pub(crate) fn empty_shortcut_badge(
+    shortcut: String,
+    fill: Color,
+    border: Color,
+    ink: Color,
+    k: &Kit,
+) -> El {
     row()
-        .h(20.0)
+        .min_h(k.text_size(20.0).round())
         .px(5.0)
+        .py(2.0)
         .center()
         .radius(4.0)
         .fill(fill)
@@ -61,7 +68,7 @@ pub(crate) fn empty_shortcut_badge(shortcut: String, fill: Color, border: Color,
         .a11y_hidden()
         .child(
             text(shortcut)
-                .font(TextStyle::new(11.0, 500.0).lh(12.0))
+                .font(k.text(TextStyle::new(11.0, 500.0).lh(12.0)))
                 .color(ink),
         )
 }
@@ -83,8 +90,9 @@ pub(crate) fn empty_secondary_button(
         .focusable(true)
         .cursor(Cursor::Pointer)
         .w_full()
-        .h(38.0)
+        .min_h(k.text_size(38.0).round())
         .px(14.0)
+        .py(6.0)
         .center_y()
         .justify_between()
         .gap(8.0)
@@ -118,6 +126,7 @@ pub(crate) fn empty_secondary_button(
             kbd_fill,
             kbd_border,
             c.text_muted,
+            k,
         ));
     }
     k.focus_ring(btn, 2.0, 2.0)
@@ -151,8 +160,9 @@ pub(crate) fn empty_state(s: &State, k: &Kit) -> El {
             .focusable(true)
             .cursor(Cursor::Pointer)
             .w_full()
-            .h(40.0)
+            .min_h(k.text_size(40.0).round())
             .px(14.0)
+            .py(6.0)
             .center_y()
             .justify_between()
             .gap(8.0)
@@ -183,6 +193,7 @@ pub(crate) fn empty_state(s: &State, k: &Kit) -> El {
                     primary.kbd_fill,
                     primary.kbd_border,
                     primary.kbd_ink,
+                    k,
                 ));
         }
         let open_btn = k.focus_ring(open_btn, 2.0, 2.0);

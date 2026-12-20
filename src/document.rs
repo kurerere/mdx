@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use crate::app::{TITLEBAR_HEIGHT, file_name};
+use crate::app::{TITLEBAR_HEIGHT, file_name, scaled_titlebar_height};
 use crate::blocks::{self, FenceKind};
 use crate::code_lang::CodeLangPickerState;
 use crate::doc_store::{
@@ -85,7 +85,7 @@ pub(crate) struct BlockMetadata {
     pub(crate) row_offsets: Vec<f32>,
 }
 
-pub(crate) fn compute_block_metadata(blocks: &BlockStore) -> BlockMetadata {
+pub(crate) fn compute_block_metadata(blocks: &BlockStore, scale: f32) -> BlockMetadata {
     let len = blocks.len();
     let mut occurrences: HashMap<(usize, u64), usize> = HashMap::new();
     let mut headings = Vec::new();
@@ -122,7 +122,7 @@ pub(crate) fn compute_block_metadata(blocks: &BlockStore) -> BlockMetadata {
     }
 
     let ordered_nums = blocks.compute_ordered_numbers();
-    let row_heights = blocks.all_row_heights();
+    let row_heights = blocks.all_row_heights(scale);
     let mut row_offsets = Vec::with_capacity(row_heights.len() + 1);
     row_offsets.push(0.0);
     let mut acc = 0.0f32;
@@ -179,7 +179,7 @@ impl PreparedReload {
             DocumentMode::Preview => {
                 let mut next_block_id = start_block_id;
                 let blocks = BlockStore::from_markdown(contents, &mut next_block_id);
-                let metadata = compute_block_metadata(&blocks);
+                let metadata = compute_block_metadata(&blocks, 1.0);
                 PreparedReloadBody::Preview {
                     blocks,
                     next_block_id,
@@ -233,6 +233,7 @@ pub(crate) struct OpenDocument {
     pub(crate) cached_code_indices: Vec<Option<usize>>,
     pub(crate) cached_row_heights: Vec<f32>,
     pub(crate) cached_row_offsets: Vec<f32>,
+    pub(crate) cached_text_scale: f32,
     pub(crate) cached_dirty: bool,
     pub(crate) edit_rev: u64,
     pub(crate) saved_rev: Option<u64>,
@@ -307,6 +308,7 @@ impl OpenDocument {
             cached_code_indices: Vec::new(),
             cached_row_heights: Vec::new(),
             cached_row_offsets: Vec::new(),
+            cached_text_scale: 1.0,
             cached_dirty: false,
             edit_rev: 0,
             saved_rev: Some(0),
@@ -349,7 +351,9 @@ impl OpenDocument {
             return;
         }
 
-        let new_h = self.blocks.estimate_slot_height(idx, false);
+        let new_h = self
+            .blocks
+            .estimate_slot_height(idx, false, self.cached_text_scale);
         let delta = new_h - self.cached_row_heights[idx];
         if delta != 0.0 {
             self.cached_row_heights[idx] = new_h;
@@ -404,7 +408,7 @@ impl OpenDocument {
     }
 
     pub(crate) fn refresh_block_metadata(&mut self) {
-        let metadata = compute_block_metadata(&self.blocks);
+        let metadata = compute_block_metadata(&self.blocks, self.cached_text_scale);
         self.apply_block_metadata(metadata);
     }
 
@@ -430,6 +434,39 @@ impl OpenDocument {
         }
     }
 
+    pub(crate) fn sync_text_scale(&mut self, scale: f32) -> bool {
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale.clamp(
+                crate::settings::EFFECTIVE_TEXT_SCALE_MIN,
+                crate::settings::EFFECTIVE_TEXT_SCALE_MAX,
+            )
+        } else {
+            1.0
+        };
+        if (self.cached_text_scale - scale).abs() < 1e-4 {
+            return false;
+        }
+        self.cached_text_scale = scale;
+        self.block_rects.clear();
+        self.rich_field_doc_rects.clear();
+        self.table_cell_doc_rects.clear();
+        self.block_doc_y.clear();
+        if self.mode == DocumentMode::Preview {
+            let row_heights = self.blocks.all_row_heights(scale);
+            let mut row_offsets = Vec::with_capacity(row_heights.len() + 1);
+            row_offsets.push(0.0);
+            let mut acc = 0.0f32;
+            for &h in &row_heights {
+                acc += h;
+                row_offsets.push(acc);
+            }
+            self.cached_row_heights = row_heights;
+            self.cached_row_offsets = row_offsets;
+            self.structure_rev = self.structure_rev.wrapping_add(1);
+        }
+        true
+    }
+
     pub(crate) fn active_heading_key(&self) -> Option<&str> {
         if let Some(active) = self.active_heading.as_deref()
             && self.cached_headings.iter().any(|h| h.key == active)
@@ -445,7 +482,9 @@ impl OpenDocument {
             self.active_heading = None;
             return changed;
         }
-        let reading_doc_y = (TITLEBAR_HEIGHT + OUTLINE_SCROLL_SPY_OFFSET) - self.canvas_y;
+        let reading_doc_y = (scaled_titlebar_height(self.cached_text_scale)
+            + OUTLINE_SCROLL_SPY_OFFSET)
+            - self.canvas_y;
         let heading_doc_y = |h: &Heading| {
             self.block_doc_y
                 .get(&h.block_id)
@@ -942,6 +981,7 @@ impl OpenDocument {
         idx: usize,
         current: &EditorBlock,
         target: &EditorBlock,
+        scale: f32,
     ) -> Option<(u64, bool)> {
         let block_id = target.id();
         if current.id() != block_id
@@ -951,9 +991,9 @@ impl OpenDocument {
             return None;
         }
         let expanded = expanded_code.contains(&block_id);
-        let prev_h = blocks.estimate_slot_height(idx, expanded);
+        let prev_h = blocks.estimate_slot_height(idx, expanded, scale);
         blocks.replace_block(idx, target.clone())?;
-        let new_h = blocks.estimate_slot_height(idx, expanded);
+        let new_h = blocks.estimate_slot_height(idx, expanded, scale);
         Some((block_id, new_h != prev_h))
     }
 
@@ -983,6 +1023,7 @@ impl OpenDocument {
                             *index,
                             after_block,
                             before_block,
+                            self.cached_text_scale,
                         )
                 {
                     bumped_block_ids.push(block_id);
@@ -1001,6 +1042,7 @@ impl OpenDocument {
                             *idx,
                             after_block,
                             before_block,
+                            self.cached_text_scale,
                         )
                 {
                     bumped_block_ids.push(block_id);
@@ -1117,6 +1159,7 @@ impl OpenDocument {
                             *index,
                             before_block,
                             after_block,
+                            self.cached_text_scale,
                         )
                 {
                     bumped_block_ids.push(block_id);
@@ -1135,6 +1178,7 @@ impl OpenDocument {
                             *idx,
                             before_block,
                             after_block,
+                            self.cached_text_scale,
                         )
                 {
                     bumped_block_ids.push(block_id);
@@ -3200,6 +3244,18 @@ impl OpenDocument {
                         metadata.row_offsets,
                     ),
                 };
+                if (self.cached_text_scale - 1.0).abs() >= 1e-4 {
+                    let row_heights = self.blocks.all_row_heights(self.cached_text_scale);
+                    let mut row_offsets = Vec::with_capacity(row_heights.len() + 1);
+                    row_offsets.push(0.0);
+                    let mut acc = 0.0f32;
+                    for &h in &row_heights {
+                        acc += h;
+                        row_offsets.push(acc);
+                    }
+                    self.cached_row_heights = row_heights;
+                    self.cached_row_offsets = row_offsets;
+                }
                 self.structure_rev = self.structure_rev.wrapping_add(1);
                 Some(retired)
             }
