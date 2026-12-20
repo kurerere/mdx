@@ -10997,6 +10997,198 @@ let c = 3;
         }
     }
 
+    fn srgb_to_linear(c: f32) -> f32 {
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn composite_over(fg: Color, bg: Color) -> Color {
+        let a = fg.a.clamp(0.0, 1.0);
+        Color {
+            r: fg.r * a + bg.r * (1.0 - a),
+            g: fg.g * a + bg.g * (1.0 - a),
+            b: fg.b * a + bg.b * (1.0 - a),
+            a: 1.0,
+        }
+    }
+
+    fn contrast_ratio(a: Color, b: Color) -> f32 {
+        let lum = |c: Color| {
+            0.2126 * srgb_to_linear(c.r)
+                + 0.7152 * srgb_to_linear(c.g)
+                + 0.0722 * srgb_to_linear(c.b)
+        };
+        let la = lum(a);
+        let lb = lum(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn control_border_tokens_meet_wcag_non_text_contrast_in_both_themes() {
+        for dark in [false, true] {
+            let k = kit(dark);
+            let theme = if dark { "dark" } else { "light" };
+            for (token_name, border) in [
+                ("control_border", crate::ui::control_border(&k)),
+                (
+                    "control_border_strong",
+                    crate::ui::control_border_strong(&k),
+                ),
+            ] {
+                for (surface_name, surface) in [
+                    ("bg_base", k.c.bg_base),
+                    ("page", k.c.page),
+                    ("layer_01", k.c.layer_01),
+                ] {
+                    let composited = composite_over(border, surface);
+                    let ratio = contrast_ratio(composited, surface);
+                    assert!(
+                        ratio >= 3.0,
+                        "{theme} {token_name} over {surface_name} must be >= 3:1, got {ratio:.2}:1"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn interactive_controls_meet_24px_minimum_target_size_and_non_overlap() {
+        let md = concat!(
+            "### Tiny\n\n",
+            "- [ ] Task item\n\n",
+            "```rust\nfn main() {}\n```\n\n",
+            "| Col A | Col B |\n",
+            "| --- | --- |\n",
+            "| One | Two |\n",
+        );
+
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.open_document_in_tab(OpenDocument::file(
+                md.to_owned(),
+                PathBuf::from("a11y-targets.md"),
+            ));
+            if let Some(doc) = s.active_document_mut() {
+                doc.open_find_replace(false, tx);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+
+        let task_id = open_document(&rt.state).blocks.id_at(1).unwrap();
+        let table_id = open_document(&rt.state).blocks.id_at(3).unwrap();
+        let task_key = format!("task-check-{task_id}");
+        let table_head_key = crate::table::cell_key(table_id, 0, 0);
+        let table_body_key = crate::table::cell_key(table_id, 1, 0);
+
+        for key in [
+            task_key.as_str(),
+            "find-case-toggle",
+            "find-word-toggle",
+            "block-add-0",
+            "block-drag-0",
+            "block-add-2",
+            "block-drag-2",
+            "outline-minimap",
+            table_head_key.as_str(),
+            table_body_key.as_str(),
+        ] {
+            let info = element_info(&rt, key);
+            assert!(
+                info.rect[2] >= crate::ui::MIN_TARGET_SIZE - 0.1
+                    && info.rect[3] >= crate::ui::MIN_TARGET_SIZE - 0.1,
+                "{key} must be at least 24x24px, got {:?}",
+                info.rect
+            );
+        }
+
+        // Open outline drawer and verify resize handle bounds and non-interception of adjacent clicks.
+        click(&mut rt, "outline-toggle");
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let handle = element_info(&rt, "outline-resize-handle");
+        assert!(
+            handle.rect[2] >= crate::ui::MIN_TARGET_SIZE - 0.1
+                && handle.rect[3] >= crate::ui::MIN_TARGET_SIZE - 0.1,
+            "outline-resize-handle must be at least 24x24px, got {:?}",
+            handle.rect
+        );
+
+        let heading_key = open_document(&rt.state).cached_headings[0].key.clone();
+        let outline_row_key = format!("outline-row-{heading_key}");
+        click(&mut rt, &outline_row_key);
+        assert_eq!(
+            open_document(&rt.state).active_heading.as_deref(),
+            Some(heading_key.as_str()),
+            "clicking adjacent outline row must not be intercepted by widened resize handle"
+        );
+
+        let heading_block_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        let heading_block_key = format!("rich-block-{heading_block_id}");
+        click(&mut rt, &heading_block_key);
+        assert_eq!(
+            open_document(&rt.state).focused_block,
+            Some(heading_block_id),
+            "clicking adjacent document prose must not be intercepted by widened resize handle"
+        );
+
+        // Verify block gutter buttons do not overlap each other or prose across window sizes.
+        for vp in [DEFAULT_WINDOW_SIZE, MIN_WINDOW_SIZE] {
+            let mut rt = Runtime::new(
+                State::default(),
+                view,
+                vp,
+                Env {
+                    system_dark: false,
+                    scale: 1.0,
+                },
+            );
+            rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
+            rt.update(|s, _| {
+                s.open_document_in_tab(OpenDocument::file(
+                    md.to_owned(),
+                    PathBuf::from("a11y-gutter.md"),
+                ));
+            });
+            rt.frame(0.0);
+            let tab_id = rt.state.active_tab().id;
+            for idx in 0..3 {
+                let block_id = open_document(&rt.state).blocks.id_at(idx).unwrap();
+                let add = element_info(&rt, &format!("block-add-{idx}"));
+                let drag = element_info(&rt, &format!("block-drag-{idx}"));
+                let center = element_info(&rt, &format!("center-{tab_id}-{block_id}"));
+                assert!(
+                    add.rect[2] >= crate::ui::MIN_TARGET_SIZE - 0.1
+                        && add.rect[3] >= crate::ui::MIN_TARGET_SIZE - 0.1,
+                    "block-add-{idx} at {vp:?} must be >=24x24, got {:?}",
+                    add.rect
+                );
+                assert!(
+                    drag.rect[2] >= crate::ui::MIN_TARGET_SIZE - 0.1
+                        && drag.rect[3] >= crate::ui::MIN_TARGET_SIZE - 0.1,
+                    "block-drag-{idx} at {vp:?} must be >=24x24, got {:?}",
+                    drag.rect
+                );
+                assert!(
+                    add.rect[0] + add.rect[2] <= drag.rect[0] + 0.1,
+                    "block-add-{idx} {:?} must not overlap block-drag-{idx} {:?} at {vp:?}",
+                    add.rect,
+                    drag.rect
+                );
+                assert!(
+                    drag.rect[0] + drag.rect[2] <= center.rect[0] + 0.1,
+                    "block-drag-{idx} {:?} must not overlap prose {:?} at {vp:?}",
+                    drag.rect,
+                    center.rect
+                );
+            }
+        }
+    }
+
     fn generate_markdown_of_size(target_bytes: usize) -> String {
         let mut out = String::with_capacity(target_bytes + 512);
         let mut section = 0usize;

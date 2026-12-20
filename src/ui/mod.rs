@@ -53,8 +53,26 @@ pub(crate) fn accessible_button<M>(
     k.focus_ring(button, 2.0, 2.0)
 }
 
+pub(crate) const MIN_TARGET_SIZE: f32 = 24.0;
+
+pub(crate) fn ensure_min_target(el: El) -> El {
+    el.min_w(MIN_TARGET_SIZE).min_h(MIN_TARGET_SIZE)
+}
+
+pub(crate) fn hit_target(child: El) -> El {
+    ensure_min_target(row().center().child(child))
+}
+
+pub(crate) fn control_border(k: &Kit) -> Color {
+    k.alpha(k.c.text_base, if k.dark { 0.48 } else { 0.52 })
+}
+
+pub(crate) fn control_border_strong(k: &Kit) -> Color {
+    k.alpha(k.c.text_base, if k.dark { 0.62 } else { 0.66 })
+}
+
 pub(crate) const PROSE_MAX_WIDTH: f32 = 760.0;
-pub(crate) const GUTTER_WIDTH: f32 = 68.0;
+pub(crate) const GUTTER_WIDTH: f32 = 76.0;
 pub(crate) const COLUMN_MAX_WIDTH: f32 = PROSE_MAX_WIDTH + GUTTER_WIDTH;
 
 pub(crate) const APP_ICON_LIGHT_PNG: &[u8] = include_bytes!("../../assets/icon-light.png");
