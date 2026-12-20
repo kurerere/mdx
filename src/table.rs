@@ -88,9 +88,9 @@ pub(crate) fn subtle_scrollbar_style(k: &Kit) -> ScrollBarStyle {
 
 pub(crate) fn cell_text_style(is_header: bool, k: &Kit) -> TextStyle {
     TextStyle {
-        size: 13.5,
+        size: k.text_size(13.5),
         weight: if is_header { 600.0 } else { 400.0 },
-        line_height: 21.0,
+        line_height: k.text_size(21.0),
         ..k.ty.body
     }
 }
@@ -488,6 +488,7 @@ fn split_table_row(line: &str) -> Vec<String> {
 
 pub(crate) fn scan_gfm_table_metrics(
     raw: &str,
+    scale: f32,
     est_lines: impl Fn(&str, f32, f32) -> usize,
 ) -> Option<(usize, usize, f32)> {
     let mut lines = raw
@@ -512,15 +513,23 @@ pub(crate) fn scan_gfm_table_metrics(
         return None;
     }
 
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let font_size = 13.5 * scale;
+    let line_h = 21.0 * scale;
+    let min_row_h = line_h + 16.0;
     let cols = header_cols.max(delim_cols).max(1);
     let col_w = ((760.0 - 2.0 - cols.saturating_sub(1) as f32) / cols as f32 - 24.0).max(48.0);
     let row_height_for_line = |line: &str| -> f32 {
         let mut max_lines = 1usize;
         for_each_table_cell(line, |cell| {
-            max_lines = max_lines.max(est_lines(cell, 13.5, col_w));
+            max_lines = max_lines.max(est_lines(cell, font_size, col_w));
             true
         });
-        (max_lines as f32 * 21.0 + 16.0).max(37.0)
+        (max_lines as f32 * line_h + 16.0).max(min_row_h)
     };
 
     let mut total_rows_h = row_height_for_line(header_line);

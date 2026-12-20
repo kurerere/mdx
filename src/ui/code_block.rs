@@ -129,8 +129,9 @@ pub(crate) fn wrap_code_frame(
     let header_fill = k.alpha(c.text_base, if k.dark { 0.12 } else { 0.052 });
     let header = row()
         .w_full()
-        .h(32.0)
+        .min_h(k.text_size(32.0).round())
         .px(10.0)
+        .py(3.0)
         .center_y()
         .justify_between()
         .fill(header_fill)
@@ -189,8 +190,8 @@ pub(crate) fn render_code_source_view(
     let mut view = CodeView::new(body)
         .language_opt(language.map(str::to_owned))
         .style(TextStyle {
-            size: 13.0,
-            line_height: 20.0,
+            size: k.text_size(13.0),
+            line_height: k.text_size(20.0),
             ..k.ty.mono
         })
         .line_numbers(false)
@@ -265,6 +266,7 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
             .style(style)
             .code_frame_key((
                 k.dark,
+                k.text_scale().to_bits(),
                 expanded,
                 copied,
                 code_index,
@@ -374,8 +376,9 @@ pub(crate) fn render_code_editor_card(
         .key("finish-code-edit");
     let header = row()
         .w_full()
-        .h(32.0)
+        .min_h(k.text_size(32.0).round())
         .px(10.0)
+        .py(3.0)
         .center_y()
         .justify_between()
         .fill(header_fill)
@@ -386,8 +389,8 @@ pub(crate) fn render_code_editor_card(
     let editor = CodeEditor::new(edit)
         .language_opt(language.map(str::to_owned))
         .style(TextStyle {
-            size: 13.0,
-            line_height: 20.0,
+            size: k.text_size(13.0),
+            line_height: k.text_size(20.0),
             ..k.ty.mono
         })
         .line_numbers(true)

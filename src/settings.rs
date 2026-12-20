@@ -130,12 +130,69 @@ pub struct DefaultEditorUiState {
     pub feedback: Option<DefaultEditorFeedback>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub const TEXT_SCALE_MIN: f32 = 0.75;
+pub const TEXT_SCALE_MAX: f32 = 2.0;
+pub const TEXT_SCALE_DEFAULT: f32 = 1.0;
+pub const EFFECTIVE_TEXT_SCALE_MIN: f32 = 0.5;
+pub const EFFECTIVE_TEXT_SCALE_MAX: f32 = 3.0;
+pub const TEXT_SCALE_STEPS: &[f32] = &[0.75, 0.85, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
+
+pub fn sanitize_text_scale(scale: f32) -> f32 {
+    if !scale.is_finite() || scale <= 0.0 {
+        TEXT_SCALE_DEFAULT
+    } else {
+        scale.clamp(TEXT_SCALE_MIN, TEXT_SCALE_MAX)
+    }
+}
+
+pub fn effective_text_scale(system_scale: f32, app_scale: f32) -> f32 {
+    let sys = if system_scale.is_finite() && system_scale > 0.0 {
+        system_scale
+    } else {
+        1.0
+    };
+    let app = sanitize_text_scale(app_scale);
+    (sys * app).clamp(EFFECTIVE_TEXT_SCALE_MIN, EFFECTIVE_TEXT_SCALE_MAX)
+}
+
+pub fn step_text_scale_up(current: f32) -> f32 {
+    let cur = sanitize_text_scale(current);
+    TEXT_SCALE_STEPS
+        .iter()
+        .copied()
+        .find(|&step| step > cur + 1e-4)
+        .unwrap_or(TEXT_SCALE_MAX)
+}
+
+pub fn step_text_scale_down(current: f32) -> f32 {
+    let cur = sanitize_text_scale(current);
+    TEXT_SCALE_STEPS
+        .iter()
+        .rev()
+        .copied()
+        .find(|&step| step < cur - 1e-4)
+        .unwrap_or(TEXT_SCALE_MIN)
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct AppearanceSettings {
     pub theme: Theme,
     pub language: Language,
     pub base_font: Option<String>,
     pub code_font: Option<String>,
+    pub text_scale: f32,
+}
+
+impl Default for AppearanceSettings {
+    fn default() -> Self {
+        Self {
+            theme: Theme::default(),
+            language: Language::default(),
+            base_font: None,
+            code_font: None,
+            text_scale: TEXT_SCALE_DEFAULT,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -145,6 +202,7 @@ pub struct PersistedConfig {
     pub language: Language,
     pub base_font: Option<String>,
     pub code_font: Option<String>,
+    pub text_scale: f32,
     pub shortcuts: ShortcutConfig,
     pub outline_width: f32,
     pub window_width: Option<f32>,
@@ -162,6 +220,7 @@ impl Default for PersistedConfig {
             language: Language::Zh,
             base_font: None,
             code_font: None,
+            text_scale: TEXT_SCALE_DEFAULT,
             shortcuts: ShortcutConfig::default(),
             outline_width: 236.0,
             window_width: None,
@@ -881,21 +940,25 @@ pub fn settings_dialog(
     let mut code_picker_overlays = Vec::new();
     let mut base_picker_overlays = Vec::new();
 
+    let dialog_w = 780.0_f32.min((viewport[0] - 40.0).max(360.0));
+    let dialog_h = 540.0_f32.min((viewport[1] - 40.0).max(320.0));
+    let sidebar_w = k.text_size(196.0).min((dialog_w * 0.34).max(160.0)).round();
+    let nav_icon_size = k.text_size(15.0).min(24.0);
+    let heading_style = TextStyle {
+        size: k.text_size(15.0),
+        weight: 600.0,
+        line_height: k.text_size(22.0),
+        ..k.ty.ui_medium
+    };
+
     let header = row()
         .w_full()
-        .h(52.0)
+        .min_h(k.text_size(52.0).round())
         .px(20.0)
+        .py(8.0)
         .center_y()
         .justify_between()
-        .child(
-            text(t.settings)
-                .font(TextStyle {
-                    size: 15.0,
-                    weight: 600.0,
-                    ..k.ty.ui_medium
-                })
-                .color(k.c.text_base),
-        )
+        .child(text(t.settings).font(heading_style).color(k.c.text_base))
         .child(
             IconButton::new(k.glyph.close)
                 .variant(IconButtonVariant::Ghost)
@@ -908,8 +971,11 @@ pub fn settings_dialog(
 
     let sidebar = col()
         .key("settings-sidebar")
-        .w(196.0)
+        .w(sidebar_w)
         .h_full()
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
         .px(10.0)
         .py(12.0)
         .gap(4.0)
@@ -921,8 +987,9 @@ pub fn settings_dialog(
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .w_full()
-                .h(32.0)
+                .min_h(k.text_size(32.0).round())
                 .px(10.0)
+                .py(4.0)
                 .center_y()
                 .gap(8.0)
                 .radius(8.0)
@@ -940,7 +1007,7 @@ pub fn settings_dialog(
                         dialog.section = SettingsSection::Appearance;
                     }
                 })
-                .child(icon(&APPEARANCE_ICON, 15.0).color(k.c.text_base))
+                .child(icon(&APPEARANCE_ICON, nav_icon_size).color(k.c.text_base))
                 .child(text(t.appearance).font(k.ty.ui_medium).color(k.c.text_base)),
             k,
         ))
@@ -952,8 +1019,9 @@ pub fn settings_dialog(
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .w_full()
-                .h(32.0)
+                .min_h(k.text_size(32.0).round())
                 .px(10.0)
+                .py(4.0)
                 .center_y()
                 .gap(8.0)
                 .radius(8.0)
@@ -973,7 +1041,7 @@ pub fn settings_dialog(
                         dialog.section = SettingsSection::General;
                     }
                 })
-                .child(icon(&GENERAL_ICON, 15.0).color(k.c.text_base))
+                .child(icon(&GENERAL_ICON, nav_icon_size).color(k.c.text_base))
                 .child(text(t.general).font(k.ty.ui_medium).color(k.c.text_base)),
             k,
         ))
@@ -985,8 +1053,9 @@ pub fn settings_dialog(
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .w_full()
-                .h(32.0)
+                .min_h(k.text_size(32.0).round())
                 .px(10.0)
+                .py(4.0)
                 .center_y()
                 .gap(8.0)
                 .radius(8.0)
@@ -1006,7 +1075,7 @@ pub fn settings_dialog(
                         dialog.section = SettingsSection::Shortcuts;
                     }
                 })
-                .child(icon(&glyphs::KEYBOARD, 15.0).color(k.c.text_base))
+                .child(icon(&glyphs::KEYBOARD, nav_icon_size).color(k.c.text_base))
                 .child(text(t.shortcuts).font(k.ty.ui_medium).color(k.c.text_base)),
             k,
         ));
@@ -1144,20 +1213,60 @@ pub fn settings_dialog(
             })
             .build(k, &mut base_picker_overlays);
 
+            let cur_scale = sanitize_text_scale(s.appearance.text_scale);
+            let scale_pct = format!("{}%", (cur_scale * 100.0).round() as u32);
+            let can_zoom_out = cur_scale > TEXT_SCALE_MIN + 1e-4;
+            let can_zoom_in = cur_scale < TEXT_SCALE_MAX - 1e-4;
+            let is_default_scale = (cur_scale - TEXT_SCALE_DEFAULT).abs() < 1e-4;
+
+            let zoom_out_btn = Button::new("-")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(!can_zoom_out)
+                .on_press(|s: &mut State| {
+                    s.zoom_out();
+                })
+                .build(k)
+                .label(t.shortcut_zoom_out)
+                .key("text-scale-decrease");
+
+            let zoom_in_btn = Button::new("+")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(!can_zoom_in)
+                .on_press(|s: &mut State| {
+                    s.zoom_in();
+                })
+                .build(k)
+                .label(t.shortcut_zoom_in)
+                .key("text-scale-increase");
+
+            let zoom_reset_btn = Button::new(t.shortcut_reset)
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .disabled(is_default_scale)
+                .on_press(|s: &mut State| {
+                    s.zoom_reset();
+                })
+                .build(k)
+                .label(t.shortcut_zoom_reset)
+                .key("text-scale-reset");
+
+            let scale_readout = crate::ui::status_region(
+                row()
+                    .key("text-scale-value")
+                    .min_w(k.text_size(48.0).round())
+                    .px(4.0)
+                    .center()
+                    .child(text(scale_pct).font(k.ty.ui_medium).color(k.c.text_base)),
+            );
+
             col()
                 .w_full()
                 .px(28.0)
                 .py(22.0)
                 .gap(20.0)
-                .child(
-                    text(t.appearance)
-                        .font(TextStyle {
-                            size: 15.0,
-                            weight: 600.0,
-                            ..k.ty.ui_medium
-                        })
-                        .color(k.c.text_base),
-                )
+                .child(text(t.appearance).font(heading_style).color(k.c.text_base))
                 .child(
                     col()
                         .w_full()
@@ -1171,6 +1280,25 @@ pub fn settings_dialog(
                                 .child(system_toggle),
                         )
                         .child(theme_cards),
+                )
+                .child(horizontal_rule(k))
+                .child(
+                    row()
+                        .key("setting-text-scale")
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .gap(16.0)
+                        .child(text(t.text_size).font(k.ty.ui_medium).color(k.c.text_base))
+                        .child(
+                            row()
+                                .center_y()
+                                .gap(6.0)
+                                .child(zoom_out_btn)
+                                .child(scale_readout)
+                                .child(zoom_in_btn)
+                                .child(zoom_reset_btn),
+                        ),
                 )
                 .child(horizontal_rule(k))
                 .child(
@@ -1282,15 +1410,7 @@ pub fn settings_dialog(
                 .px(28.0)
                 .py(22.0)
                 .gap(20.0)
-                .child(
-                    text(t.general)
-                        .font(TextStyle {
-                            size: 15.0,
-                            weight: 600.0,
-                            ..k.ty.ui_medium
-                        })
-                        .color(k.c.text_base),
-                )
+                .child(text(t.general).font(heading_style).color(k.c.text_base))
                 .child(default_group)
         }
         SettingsSection::Shortcuts => {
@@ -1319,15 +1439,7 @@ pub fn settings_dialog(
                             .w_full()
                             .center_y()
                             .justify_between()
-                            .child(
-                                text(t.shortcuts)
-                                    .font(TextStyle {
-                                        size: 15.0,
-                                        weight: 600.0,
-                                        ..k.ty.ui_medium
-                                    })
-                                    .color(k.c.text_base),
-                            )
+                            .child(text(t.shortcuts).font(heading_style).color(k.c.text_base))
                             .child(reset_all_btn),
                     )
                     .child(
@@ -1428,9 +1540,10 @@ pub fn settings_dialog(
                         .label(bind_label)
                         .focusable(true)
                         .cursor(Cursor::Pointer)
-                        .h(28.0)
-                        .min_w(104.0)
+                        .min_h(k.text_size(28.0).round())
+                        .min_w(k.text_size(104.0).round())
                         .px(10.0)
+                        .py(3.0)
                         .center()
                         .radius(6.0)
                         .fill(if is_recording { recording_bg } else { idle_bg })
@@ -1461,7 +1574,8 @@ pub fn settings_dialog(
                         row()
                             .key(format!("shortcut-row-{}", action.id()))
                             .w_full()
-                            .h(34.0)
+                            .min_h(k.text_size(34.0).round())
+                            .py(3.0)
                             .center_y()
                             .justify_between()
                             .gap(16.0)
@@ -1508,9 +1622,6 @@ pub fn settings_dialog(
                 .child(content.scroll_bar(k)),
         );
 
-    let dialog_w = 780.0_f32.min((viewport[0] - 40.0).max(360.0));
-    let dialog_h = 540.0_f32.min((viewport[1] - 40.0).max(320.0));
-
     Dialog::new("settings", t.settings)
         .open(true)
         .header(false)
@@ -1551,6 +1662,7 @@ mod tests {
             language: Language::Zh,
             base_font: Some("   ".to_owned()),
             code_font: Some("".to_owned()),
+            ..AppearanceSettings::default()
         };
         assert_eq!(
             blank.font_families(),
@@ -1562,6 +1674,7 @@ mod tests {
             language: Language::En,
             base_font: Some("Microsoft YaHei".to_owned()),
             code_font: Some(r#"Cascadia "Mono"\Dev"#.to_owned()),
+            ..AppearanceSettings::default()
         };
         assert_eq!(
             custom.font_families(),
@@ -1801,6 +1914,7 @@ mod tests {
             language: Language::En,
             base_font: Some("Inter".to_owned()),
             code_font: Some("Geist Mono".to_owned()),
+            text_scale: 1.5,
             shortcuts: ShortcutConfig {
                 reload: "f5".to_owned(),
                 ..ShortcutConfig::default()
@@ -1842,6 +1956,46 @@ mod tests {
         assert!(!parsed.window_maximized);
         assert_eq!(parsed.last_seen_version, None);
         assert_eq!(parsed.pending_changelog, None);
+        assert_eq!(parsed.text_scale, TEXT_SCALE_DEFAULT);
+        assert_eq!(
+            parsed.shortcuts.spec(ShortcutAction::ZoomIn),
+            ShortcutAction::ZoomIn.default_spec()
+        );
+        assert_eq!(
+            parsed.shortcuts.spec(ShortcutAction::ZoomOut),
+            ShortcutAction::ZoomOut.default_spec()
+        );
+        assert_eq!(
+            parsed.shortcuts.spec(ShortcutAction::ZoomReset),
+            ShortcutAction::ZoomReset.default_spec()
+        );
+    }
+
+    #[test]
+    fn text_scale_clamping_and_stepping_respect_bounds() {
+        assert_eq!(sanitize_text_scale(1.0), 1.0);
+        assert_eq!(sanitize_text_scale(0.1), TEXT_SCALE_MIN);
+        assert_eq!(sanitize_text_scale(5.0), TEXT_SCALE_MAX);
+        assert_eq!(sanitize_text_scale(f32::NAN), TEXT_SCALE_DEFAULT);
+        assert_eq!(sanitize_text_scale(-2.0), TEXT_SCALE_DEFAULT);
+
+        assert_eq!(effective_text_scale(1.0, 1.0), 1.0);
+        assert_eq!(effective_text_scale(1.5, 1.5), 2.25);
+        assert_eq!(effective_text_scale(2.0, 2.0), EFFECTIVE_TEXT_SCALE_MAX);
+        assert_eq!(effective_text_scale(0.5, 0.75), EFFECTIVE_TEXT_SCALE_MIN);
+        assert_eq!(effective_text_scale(f32::NAN, 1.5), 1.5);
+
+        let mut s = TEXT_SCALE_MIN;
+        assert_eq!(step_text_scale_down(s), TEXT_SCALE_MIN);
+        for _ in 0..20 {
+            s = step_text_scale_up(s);
+        }
+        assert_eq!(s, TEXT_SCALE_MAX);
+        assert_eq!(step_text_scale_up(s), TEXT_SCALE_MAX);
+        for _ in 0..20 {
+            s = step_text_scale_down(s);
+        }
+        assert_eq!(s, TEXT_SCALE_MIN);
     }
 
     #[cfg(unix)]

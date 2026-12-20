@@ -150,10 +150,11 @@ pub(crate) fn tab_bar(
     let lang = s.appearance.language;
     let t = strings(lang);
     let c = &k.c;
+    let scaled_h = scaled_titlebar_height(k.text_scale());
     let height = if insets.height > 0.0 {
-        insets.height
+        insets.height.max(scaled_h)
     } else {
-        TITLEBAR_HEIGHT
+        scaled_h
     };
     let active_id = s.active_tab().key_id();
     let only_empty = s.tabs.len() == 1 && s.tabs[0].is_empty();

@@ -377,22 +377,22 @@ pub(crate) fn rich_text_style(kind: RichBlockKind, k: &Kit) -> TextStyle {
             _ => (14.0, 600.0, 21.0),
         };
         return TextStyle {
-            size,
+            size: k.text_size(size),
             weight,
-            line_height: lh,
+            line_height: k.text_size(lh),
             ..k.ty.body
         };
     }
     if kind.is_quote() {
         TextStyle {
-            size: 14.5,
-            line_height: 23.0,
+            size: k.text_size(14.5),
+            line_height: k.text_size(23.0),
             ..k.ty.body
         }
     } else {
         TextStyle {
-            size: 15.0,
-            line_height: 25.0,
+            size: k.text_size(15.0),
+            line_height: k.text_size(25.0),
             ..k.ty.body
         }
     }

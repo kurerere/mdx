@@ -48,21 +48,34 @@ pub(crate) fn outline_panel(
     let t = strings(lang);
     let c = &k.c;
     let dark = k.dark;
+    let text_scale_bits = k.text_scale().to_bits();
     let panel_kit = k.clone();
     let active_owned = active_key.map(str::to_owned);
     let list = memo(
         format!("outline-list-{tab_id}"),
-        (structure_rev, active_owned.clone(), lang, dark),
+        (
+            structure_rev,
+            active_owned.clone(),
+            lang,
+            dark,
+            text_scale_bits,
+        ),
         || {
             let c = &panel_kit.c;
             let mut list = col().w_full().gap(2.0).padding(8.0).pb(48.0);
             if headings.is_empty() {
                 list = list.child(
-                    row().w_full().h(32.0).px(10.0).center_y().child(
-                        text(t.no_headings)
-                            .font(panel_kit.ty.small)
-                            .color(c.text_faint),
-                    ),
+                    row()
+                        .w_full()
+                        .min_h(panel_kit.text_size(32.0).round())
+                        .px(10.0)
+                        .py(4.0)
+                        .center_y()
+                        .child(
+                            text(t.no_headings)
+                                .font(panel_kit.ty.small)
+                                .color(c.text_faint),
+                        ),
                 );
                 return list;
             }
@@ -86,9 +99,10 @@ pub(crate) fn outline_panel(
                         .focusable(true)
                         .cursor(Cursor::Pointer)
                         .w_full()
-                        .h(30.0)
+                        .min_h(panel_kit.text_size(30.0).round())
                         .pl(indent)
                         .pr(8.0)
+                        .py(3.0)
                         .center_y()
                         .radius(5.0)
                         .fill(active_fill)
@@ -129,9 +143,10 @@ pub(crate) fn outline_panel(
         .child(
             row()
                 .w_full()
-                .h(52.0)
+                .min_h(k.text_size(52.0).round())
                 .pl(50.0)
                 .pr(14.0)
+                .py(8.0)
                 .center_y()
                 .child(text(t.outline).font(k.ty.small_medium).color(c.text_muted)),
         )
@@ -260,9 +275,16 @@ pub(crate) fn outline_minimap(
 
     let child = if expanded {
         let minimap_kit = k.clone();
+        let text_scale_bits = k.text_scale().to_bits();
         let rows = memo(
             format!("outline-minimap-rows-{tab_id}"),
-            (structure_rev, active_owned.clone(), lang, dark),
+            (
+                structure_rev,
+                active_owned.clone(),
+                lang,
+                dark,
+                text_scale_bits,
+            ),
             || {
                 #[cfg(test)]
                 MINIMAP_ROWS_REBUILDS.with(|count| count.set(count.get() + 1));
