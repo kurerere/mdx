@@ -26,6 +26,14 @@ use rune_kit::{
     ControlSize, DialogMetrics, IconButton, IconButtonVariant, Kit, MarkdownStyle, TextAreaMetrics,
 };
 
+pub(crate) fn status_region(el: El) -> El {
+    el.role("status")
+}
+
+pub(crate) fn alert_banner(el: El) -> El {
+    el.role("alert")
+}
+
 pub(crate) fn accessible_button<M>(
     el: El,
     label: impl Into<String>,
@@ -305,33 +313,36 @@ pub(crate) fn document_area(
 
 pub(crate) fn error_bar(message: &str, lang: Language, k: &Kit) -> El {
     let t = strings(lang);
-    row()
-        .key("error-bar")
-        .w_full()
-        .h(32.0)
-        .pl(14.0)
-        .pr(6.0)
-        .gap(8.0)
-        .center_y()
-        .justify_between()
-        .fill(k.c.danger.bg)
-        .child(
-            text(message.to_owned())
-                .font(k.ty.small)
-                .color(k.c.danger.fg)
-                .truncate()
-                .grow(1.0)
-                .min_w(0.0),
-        )
-        .child(
-            IconButton::new(k.glyph.close)
-                .variant(IconButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .label(t.update_cancel)
-                .on_press(|s: &mut State| s.error = None)
-                .build(k)
-                .key("error-bar-close"),
-        )
+    alert_banner(
+        row()
+            .key("error-bar")
+            .label(message.to_owned())
+            .w_full()
+            .h(32.0)
+            .pl(14.0)
+            .pr(6.0)
+            .gap(8.0)
+            .center_y()
+            .justify_between()
+            .fill(k.c.danger.bg)
+            .child(
+                text(message.to_owned())
+                    .font(k.ty.small)
+                    .color(k.c.danger.fg)
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(
+                IconButton::new(k.glyph.close)
+                    .variant(IconButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .label(t.update_cancel)
+                    .on_press(|s: &mut State| s.error = None)
+                    .build(k)
+                    .key("error-bar-close"),
+            ),
+    )
 }
 
 pub(crate) fn kit(dark: bool) -> Kit {
