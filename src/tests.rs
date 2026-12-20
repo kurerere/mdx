@@ -8565,26 +8565,54 @@ let c = 3;
             },
         ));
         click(&mut rt, "settings-nav-shortcuts");
+        assert!(rt.find("shortcuts-instructions").is_some());
         assert!(rt.find("shortcut-row-find").is_some());
         assert!(rt.find("shortcut-row-replace").is_some());
         assert!(rt.find("shortcut-row-reload").is_some());
         assert!(!element_info(&rt, "shortcuts-reset-all").focusable);
 
-        // Start recording Reload shortcut.
+        // Start recording Reload shortcut and verify accessible recording label.
         click(&mut rt, "shortcut-bind-reload");
+        assert_eq!(
+            rt.state.settings.as_ref().unwrap().recording_shortcut,
+            Some(crate::shortcuts::ShortcutAction::Reload)
+        );
+        let lang = rt.state.appearance.language;
+        let reload_label = crate::shortcuts::ShortcutAction::Reload.label(lang);
+        assert_eq!(
+            element_info(&rt, "shortcut-bind-reload").label.as_deref(),
+            Some(crate::i18n::shortcut_recording_label(lang, reload_label).as_str())
+        );
+
+        // Pure modifier key press stays in recording mode without showing an error.
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Modifier {
+                    modifier: rune::Modifier::ControlLeft,
+                    pressed: true,
+                },
+                mods: Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                },
+            },
+        ));
+        assert!(rt.find("shortcut-conflict").is_none());
+        assert!(rt.find("shortcut-invalid").is_none());
         assert_eq!(
             rt.state.settings.as_ref().unwrap().recording_shortcut,
             Some(crate::shortcuts::ShortcutAction::Reload)
         );
 
         // Attempting to bind Ctrl+F (assigned to Find) reports conflict and keeps recording.
-        dispatch_key(
+        assert!(dispatch_key(
             &mut rt,
             KeyEvent {
                 key: Key::Command('f'),
                 mods: cmd_mods,
             },
-        );
+        ));
         assert!(rt.find("shortcut-conflict").is_some());
         assert_eq!(
             rt.state.settings.as_ref().unwrap().recording_shortcut,
@@ -8597,13 +8625,25 @@ let c = 3;
             "mod+r"
         );
 
-        // Bare letter without modifier is ignored during recording.
-        dispatch_key(
+        // Bare letter without modifier reports invalid-key error and keeps recording active.
+        assert!(dispatch_key(
             &mut rt,
             KeyEvent {
                 key: Key::Text("k".into()),
                 mods: Mods::default(),
             },
+        ));
+        assert!(rt.find("shortcut-conflict").is_none());
+        let invalid_banner = element_info(&rt, "shortcut-invalid");
+        assert_eq!(invalid_banner.role, "alert");
+        assert!(!invalid_banner.focusable);
+        assert_eq!(
+            invalid_banner.label.as_deref(),
+            Some(crate::i18n::shortcut_invalid_key_message(lang, reload_label).as_str())
+        );
+        assert_eq!(
+            rt.state.settings.as_ref().unwrap().recording_shortcut,
+            Some(crate::shortcuts::ShortcutAction::Reload)
         );
         assert_eq!(
             rt.state
@@ -8612,28 +8652,124 @@ let c = 3;
             "mod+r"
         );
 
-        // Pressing Escape cancels recording without closing Settings.
-        dispatch_key(
+        // Shift-only key also reports invalid-key error and keeps recording active.
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("K".into()),
+                mods: Mods {
+                    shift: true,
+                    ..Mods::default()
+                },
+            },
+        ));
+        assert!(rt.find("shortcut-invalid").is_some());
+        assert_eq!(
+            rt.state.settings.as_ref().unwrap().recording_shortcut,
+            Some(crate::shortcuts::ShortcutAction::Reload)
+        );
+
+        // Unmodified Tab cancels recording, clears errors, and returns false so focus can move.
+        assert!(!dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Tab,
+                mods: Mods::default(),
+            },
+        ));
+        assert!(rt.state.settings.is_some());
+        assert_eq!(rt.state.settings.as_ref().unwrap().recording_shortcut, None);
+        assert!(rt.find("shortcut-invalid").is_none());
+        assert!(rt.find("shortcut-conflict").is_none());
+        assert_eq!(
+            element_info(&rt, "shortcut-bind-reload").label.as_deref(),
+            Some(reload_label)
+        );
+
+        // Shift+Tab also cancels recording, clears errors, and returns false.
+        click(&mut rt, "shortcut-bind-reload");
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("k".into()),
+                mods: Mods::default(),
+            },
+        ));
+        assert!(rt.find("shortcut-invalid").is_some());
+        assert!(!dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Tab,
+                mods: Mods {
+                    shift: true,
+                    ..Mods::default()
+                },
+            },
+        ));
+        assert_eq!(rt.state.settings.as_ref().unwrap().recording_shortcut, None);
+        assert!(rt.find("shortcut-invalid").is_none());
+
+        // Pressing Escape cancels recording, clears errors, and returns true without closing Settings.
+        click(&mut rt, "shortcut-bind-reload");
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("k".into()),
+                mods: Mods::default(),
+            },
+        ));
+        assert!(rt.find("shortcut-invalid").is_some());
+        assert!(dispatch_key(
             &mut rt,
             KeyEvent {
                 key: Key::Escape,
                 mods: Mods::default(),
             },
-        );
+        ));
         assert!(rt.state.settings.is_some());
         assert_eq!(rt.state.settings.as_ref().unwrap().recording_shortcut, None);
+        assert!(rt.find("shortcut-invalid").is_none());
         assert!(rt.find("shortcut-conflict").is_none());
 
-        // Re-record Reload to F5 and verify persistence.
+        // Modified Tab (Alt+Tab) is still captured as a shortcut chord rather than focus exit.
         click(&mut rt, "shortcut-bind-reload");
-        dispatch_key(
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Tab,
+                mods: Mods {
+                    alt: true,
+                    ..Mods::default()
+                },
+            },
+        ));
+        assert_eq!(rt.state.settings.as_ref().unwrap().recording_shortcut, None);
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Reload),
+            "alt+tab"
+        );
+
+        // Re-record Reload to F5 after an invalid key and verify error clears and binding persists.
+        click(&mut rt, "shortcut-bind-reload");
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("k".into()),
+                mods: Mods::default(),
+            },
+        ));
+        assert!(rt.find("shortcut-invalid").is_some());
+        assert!(dispatch_key(
             &mut rt,
             KeyEvent {
                 key: Key::Function(5),
                 mods: Mods::default(),
             },
-        );
+        ));
         assert_eq!(rt.state.settings.as_ref().unwrap().recording_shortcut, None);
+        assert!(rt.find("shortcut-invalid").is_none());
         assert_eq!(
             rt.state
                 .shortcuts
@@ -10861,6 +10997,655 @@ let c = 3;
         }
     }
 
+    fn generate_markdown_of_size(target_bytes: usize) -> String {
+        let mut out = String::with_capacity(target_bytes + 512);
+        let mut section = 0usize;
+        while out.len() < target_bytes {
+            section += 1;
+            out.push_str(&format!(
+                "## Section {section}\n\nParagraph {section} with **bold**, *italic*, and `inline_code` text to exercise Markdown parsing and block indexing.\n\n- Item A in section {section}\n- Item B in section {section}\n\n```rust\nfn section_{section}() -> usize {{ {section} }}\n```\n\n"
+            ));
+        }
+        out
+    }
+
+    #[test]
+    #[ignore = "repeatable 5 MB document I/O benchmark; run with --ignored --nocapture"]
+    fn bench_document_io_5mb() {
+        let dir = std::env::temp_dir().join(format!("mdx-bench-doc-io-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create bench dir");
+
+        let big_md = generate_markdown_of_size(5 * 1024 * 1024);
+        let big_path = dir.join("big-5mb.md");
+        std::fs::write(&big_path, &big_md).expect("write 5MB file");
+
+        let batch_md = generate_markdown_of_size(512 * 1024);
+        let mut batch_paths = Vec::with_capacity(10);
+        for i in 0..10 {
+            let p = dir.join(format!("batch-{i}.md"));
+            std::fs::write(&p, &batch_md).expect("write batch file");
+            batch_paths.push(p);
+        }
+
+        // 1. Single 5 MB open (async worker)
+        let mut s = State {
+            force_async_doc_io: true,
+            ..Default::default()
+        };
+        let mut tx = Tx::default();
+        let parses_before_open = crate::doc_store::block_store_parse_count_on_current_thread();
+        let t0 = std::time::Instant::now();
+        load_file(&mut s, &big_path);
+        let open_ui_dispatch = t0.elapsed();
+        assert_eq!(
+            crate::doc_store::block_store_parse_count_on_current_thread(),
+            parses_before_open
+        );
+        s.doc_io_worker.flush();
+        let t0_commit = std::time::Instant::now();
+        assert!(s.apply_completed_document_io(&mut tx));
+        let open_ui_commit = t0_commit.elapsed();
+        let open_total = t0.elapsed();
+        assert_eq!(
+            crate::doc_store::block_store_parse_count_on_current_thread(),
+            parses_before_open
+        );
+        assert_eq!(s.tabs.len(), 1);
+        assert!(s.active_document().is_some());
+
+        // 2. Single 5 MB reload (async worker)
+        let tab_id = s.active_tab().id;
+        let parses_before_reload = crate::doc_store::block_store_parse_count_on_current_thread();
+        let t1 = std::time::Instant::now();
+        assert!(reload_tab_from_disk_force(&mut s, tab_id, &mut tx));
+        let reload_ui_dispatch = t1.elapsed();
+        s.doc_io_worker.flush();
+        let t1_commit = std::time::Instant::now();
+        assert!(s.apply_completed_document_io(&mut tx));
+        let reload_ui_commit = t1_commit.elapsed();
+        let reload_total = t1.elapsed();
+        assert_eq!(
+            crate::doc_store::block_store_parse_count_on_current_thread(),
+            parses_before_reload
+        );
+
+        // 3. 10-file batch open via open_initial_paths (async worker)
+        let mut s_batch = State {
+            force_async_doc_io: true,
+            ..Default::default()
+        };
+        let parses_before_batch = crate::doc_store::block_store_parse_count_on_current_thread();
+        let t2 = std::time::Instant::now();
+        open_initial_paths(&mut s_batch, &batch_paths);
+        let batch_ui_dispatch = t2.elapsed();
+        s_batch.doc_io_worker.flush();
+        let t2_commit = std::time::Instant::now();
+        assert!(s_batch.apply_completed_document_io(&mut tx));
+        let batch_ui_commit = t2_commit.elapsed();
+        let batch_total = t2.elapsed();
+        assert_eq!(
+            crate::doc_store::block_store_parse_count_on_current_thread(),
+            parses_before_batch
+        );
+        assert_eq!(s_batch.tabs.len(), 10);
+
+        eprintln!(
+            "BENCH POST-FIX (5MB open): ui_dispatch={:.3}ms ui_commit={:.3}ms total={:.2}ms",
+            open_ui_dispatch.as_secs_f64() * 1000.0,
+            open_ui_commit.as_secs_f64() * 1000.0,
+            open_total.as_secs_f64() * 1000.0,
+        );
+        eprintln!(
+            "BENCH POST-FIX (5MB reload): ui_dispatch={:.3}ms ui_commit={:.3}ms total={:.2}ms",
+            reload_ui_dispatch.as_secs_f64() * 1000.0,
+            reload_ui_commit.as_secs_f64() * 1000.0,
+            reload_total.as_secs_f64() * 1000.0,
+        );
+        eprintln!(
+            "BENCH POST-FIX (10x512KB open_initial_paths): ui_dispatch={:.3}ms ui_commit={:.3}ms total={:.2}ms",
+            batch_ui_dispatch.as_secs_f64() * 1000.0,
+            batch_ui_commit.as_secs_f64() * 1000.0,
+            batch_total.as_secs_f64() * 1000.0,
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn document_io_worker_offloads_file_open_and_batches_config_without_ui_parsing() {
+        let dir = std::env::temp_dir().join(format!("mdx-doc-io-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let cfg_path = dir.join("config.json");
+
+        let mut files = Vec::new();
+        for i in 0..4 {
+            let p = dir.join(format!("file-{i}.md"));
+            std::fs::write(&p, format!("# Heading {i}\n\nBody paragraph {i}.\n"))
+                .expect("write temp doc");
+            files.push(p);
+        }
+
+        let mut state = State {
+            force_async_doc_io: true,
+            ..Default::default()
+        };
+        state.load_config(cfg_path.clone(), None);
+
+        let ui_thread = std::thread::current().id();
+        let parses_before = crate::doc_store::block_store_parse_count_on_current_thread();
+
+        // Multi-file open enqueues jobs immediately without parsing on UI thread.
+        open_initial_paths(&mut state, &files);
+        assert_eq!(
+            crate::doc_store::block_store_parse_count_on_current_thread(),
+            parses_before,
+            "open_initial_paths must not parse Markdown synchronously on UI thread"
+        );
+        assert!(state.doc_io_worker.has_worker());
+
+        // Wait for background worker and commit results on UI thread.
+        state.doc_io_worker.flush();
+        assert_eq!(state.doc_io_worker.jobs_completed(), 4);
+        assert_ne!(
+            state.doc_io_worker.last_worker_thread_id(),
+            Some(ui_thread),
+            "file parsing must run on background worker thread"
+        );
+
+        let mut tx = Tx::default();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(
+            crate::doc_store::block_store_parse_count_on_current_thread(),
+            parses_before,
+            "committing completed open jobs must not parse Markdown on UI thread"
+        );
+        assert_eq!(state.tabs.len(), 4);
+        for (i, tab) in state.tabs.iter().enumerate() {
+            let doc = tab.as_document().expect("tab has document");
+            assert_eq!(doc.path(), Some(files[i].as_path()));
+        }
+        state.flush_config_sync();
+        assert_eq!(state.config_write_count(), 1);
+        let expected_recent: Vec<PathBuf> = files.iter().rev().cloned().collect();
+        assert_eq!(state.recent, expected_recent);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reopen_already_open_dirty_file_activates_immediately_without_worker_io() {
+        let dir = std::env::temp_dir().join(format!("mdx-doc-io-dirty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path_a = dir.join("a.md");
+        let path_b = dir.join("b.md");
+        std::fs::write(&path_a, "# A\n\noriginal\n").expect("write a");
+        std::fs::write(&path_b, "# B\n\nother\n").expect("write b");
+
+        let mut state = State::default();
+        load_file(&mut state, &path_a);
+        load_file(&mut state, &path_b);
+        assert_eq!(state.tabs.len(), 2);
+        assert_eq!(state.active, 1);
+
+        // Dirty tab 0 (path_a).
+        {
+            let doc = state.tabs[0].as_document_mut().expect("doc a");
+            doc.cached_dirty = true;
+            doc.edit_rev = doc.edit_rev.wrapping_add(1);
+        }
+
+        // Delete path_a on disk to prove zero disk I/O happens when re-opening a dirty tab!
+        std::fs::remove_file(&path_a).expect("remove a");
+
+        state.force_async_doc_io = true;
+        let parses_before = crate::doc_store::block_store_parse_count_on_current_thread();
+        let jobs_before = state.doc_io_worker.jobs_completed();
+
+        load_file(&mut state, &path_a);
+
+        assert_eq!(state.active, 0, "dirty tab should activate immediately");
+        assert!(state.error.is_none(), "no disk read error should occur");
+        assert!(!state.doc_io_worker.has_worker(), "no worker job spawned");
+        assert_eq!(state.doc_io_worker.jobs_completed(), jobs_before);
+        assert_eq!(
+            crate::doc_store::block_store_parse_count_on_current_thread(),
+            parses_before
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn document_io_worker_reloads_off_ui_thread_and_preserves_find_matches() {
+        let dir = std::env::temp_dir().join(format!("mdx-doc-io-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("reload.md");
+        std::fs::write(&path, "# Title\n\nneedle one\n").expect("write v1");
+
+        let mut state = State::default();
+        load_file(&mut state, &path);
+        let tab_id = state.active_tab().id;
+        {
+            let doc = state.active_document_mut().expect("active doc");
+            doc.find_replace.open = true;
+            doc.find_replace.query = rune::TextEdit::new("needle");
+            doc.sync_find_matches();
+            assert_eq!(doc.find_replace.matches.len(), 1);
+        }
+
+        // Update file on disk with two matches.
+        std::fs::write(&path, "# Title\n\nneedle one\n\nneedle two\n").expect("write v2");
+
+        state.force_async_doc_io = true;
+        let mut tx = Tx::default();
+        let parses_before = crate::doc_store::block_store_parse_count_on_current_thread();
+
+        assert!(reload_tab_from_disk_force(&mut state, tab_id, &mut tx));
+        assert_eq!(
+            crate::doc_store::block_store_parse_count_on_current_thread(),
+            parses_before,
+            "reload must not parse Markdown on UI thread"
+        );
+
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(
+            crate::doc_store::block_store_parse_count_on_current_thread(),
+            parses_before
+        );
+        let doc = state.active_document().expect("active doc");
+        assert_eq!(doc.find_replace.matches.len(), 2);
+        assert!(!doc.is_dirty());
+        assert!(state.error.is_none());
+
+        // Read error on reload surfaces localized error_read_file without losing content.
+        std::fs::remove_file(&path).expect("delete file");
+        assert!(reload_tab_from_disk_force(&mut state, tab_id, &mut tx));
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert!(state.error.is_some());
+        assert_eq!(
+            state
+                .active_document()
+                .expect("doc preserved")
+                .find_replace
+                .matches
+                .len(),
+            2
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_reload_completions_are_discarded_safely() {
+        let dir = std::env::temp_dir().join(format!("mdx-doc-io-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("stale.md");
+        std::fs::write(&path, "# Initial\n\nfirst\n").expect("write initial");
+
+        let mut state = State::default();
+        load_file(&mut state, &path);
+        let tab_id = state.active_tab().id;
+        state.force_async_doc_io = true;
+        let mut tx = Tx::default();
+
+        // 1. User edits document (edit_rev changes) while reload is in flight.
+        std::fs::write(&path, "# Disk Version\n\noverwritten\n").expect("write disk");
+        assert!(reload_tab_from_disk_force(&mut state, tab_id, &mut tx));
+        state.doc_io_worker.flush();
+        {
+            let doc = state.active_document_mut().expect("doc");
+            doc.edit_rev = doc.edit_rev.wrapping_add(1);
+            doc.cached_dirty = true;
+        }
+        assert!(
+            !state.apply_completed_document_io(&mut tx),
+            "stale reload after edit_rev increment must be discarded"
+        );
+        assert!(state.active_document().expect("doc").is_dirty());
+
+        // 2. User toggles DocumentMode while reload is in flight.
+        assert!(reload_tab_from_disk_force(&mut state, tab_id, &mut tx));
+        state.doc_io_worker.flush();
+        {
+            let doc = state.active_document_mut().expect("doc");
+            doc.mode = DocumentMode::Source;
+        }
+        assert!(
+            !state.apply_completed_document_io(&mut tx),
+            "stale reload after mode change must be discarded"
+        );
+
+        // 3. Newer reload supersedes an older generation.
+        assert!(reload_tab_from_disk_force(&mut state, tab_id, &mut tx));
+        state.doc_io_worker.flush();
+        std::fs::write(&path, "# Newest Disk Version\n").expect("write newest");
+        assert!(reload_tab_from_disk_force(&mut state, tab_id, &mut tx));
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert!(
+            state
+                .active_document()
+                .expect("doc")
+                .edit
+                .text
+                .contains("Newest Disk Version")
+        );
+
+        // 4. Tab closed while reload is in flight.
+        assert!(reload_tab_from_disk_force(&mut state, tab_id, &mut tx));
+        state.doc_io_worker.flush();
+        state.close_tab_by_id(&tab_id.to_string());
+        assert!(
+            !state.apply_completed_document_io(&mut tx),
+            "reload for closed tab must be discarded"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_external_paths_async_batches_config_and_discards_closed_window() {
+        let dir = std::env::temp_dir().join(format!("mdx-doc-io-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let cfg_path = dir.join("config.json");
+
+        let mut files = Vec::new();
+        for i in 0..3 {
+            let p = dir.join(format!("ext-{i}.md"));
+            std::fs::write(&p, format!("# External {i}\n")).expect("write ext");
+            files.push(p);
+        }
+
+        let mut state = State {
+            force_async_doc_io: true,
+            ..Default::default()
+        };
+        state.load_config(cfg_path.clone(), None);
+        let mut tx = Tx::default();
+
+        let parses_before = crate::doc_store::block_store_parse_count_on_current_thread();
+        windows::open_external_paths(&mut state, &files, &mut tx);
+        assert_eq!(
+            crate::doc_store::block_store_parse_count_on_current_thread(),
+            parses_before,
+            "open_external_paths must not parse Markdown on UI thread"
+        );
+
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(state.tabs.len(), 3);
+        state.flush_config_sync();
+        assert_eq!(state.config_write_count(), 1);
+
+        // Enqueue an open into a window that closes before the worker finishes.
+        let extra = dir.join("extra.md");
+        std::fs::write(&extra, "# Extra\n").expect("write extra");
+        load_file(&mut state, &extra);
+        state.doc_io_worker.flush();
+        if let Some(meta) = state.window_meta.get_mut(windows::PRIMARY_WINDOW_KEY) {
+            meta.open = false;
+        }
+        assert!(
+            !state.apply_completed_document_io(&mut tx),
+            "open result for closed window must be discarded"
+        );
+        assert_eq!(state.tabs.len(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn benchmark_preview_single_block_undo_redo_large_document() {
+        let mut md = String::with_capacity(250_000);
+        for i in 0..500 {
+            md.push_str(&format!("# Section {i}\n\n"));
+            md.push_str(&format!(
+                "Paragraph {i} discussing needle rendering and preview undo performance.\n\n"
+            ));
+            md.push_str(&format!(
+                "```rust\nfn block_{i}() {{ let _needle = {i}; }}\n```\n\n"
+            ));
+            md.push_str(&format!(
+                "Summary line {i} for incremental find and metadata checks.\n\n"
+            ));
+        }
+
+        let mut doc = OpenDocument::file(md, PathBuf::from("bench-undo-redo-2000.md"));
+        assert_eq!(doc.blocks.len(), 2000);
+        doc.find_replace.open = true;
+        doc.find_replace.query = rune::TextEdit::new("needle");
+        doc.refresh_find_matches();
+
+        // Pick a paragraph near the start of the 2,000-block document so any O(N)
+        // trailing reindex or full-document scan shows up clearly.
+        let target_idx = 5;
+        let target_id = doc.blocks.id_at(target_idx).unwrap();
+        let initial_text = match doc.blocks.snapshot_block(target_idx).unwrap() {
+            EditorBlock::Rich { edit, .. } => edit.text.clone(),
+            other => panic!("expected rich block at index {target_idx}, got {other:?}"),
+        };
+
+        for step in 1..=50usize {
+            doc.ensure_edit_snapshot(target_id, None);
+            if let Some(EditorBlock::Rich { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(target_id)
+            {
+                edit.text = if step % 2 == 0 {
+                    format!("Edited step {step} with needle once.")
+                } else {
+                    format!("Edited step {step} with needle and another needle.")
+                };
+            }
+            doc.bump_block_rev(target_id);
+            doc.refresh_single_block_metadata(target_id);
+            doc.mark_block_modified(target_id);
+            doc.commit_edit_snapshot(target_id, None, false);
+        }
+
+        let final_text = match doc.blocks.snapshot_block(target_idx).unwrap() {
+            EditorBlock::Rich { edit, .. } => edit.text.clone(),
+            other => panic!("expected rich block at index {target_idx}, got {other:?}"),
+        };
+
+        let mut tx = Tx::default();
+        let mut run_ms = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            for _ in 0..50 {
+                assert!(doc.apply_undo(&mut tx));
+            }
+            let undone_text = match doc.blocks.snapshot_block(target_idx).unwrap() {
+                EditorBlock::Rich { edit, .. } => edit.text.clone(),
+                other => panic!("expected rich block, got {other:?}"),
+            };
+            assert_eq!(undone_text, initial_text);
+
+            for _ in 0..50 {
+                assert!(doc.apply_redo(&mut tx));
+            }
+            let redone_text = match doc.blocks.snapshot_block(target_idx).unwrap() {
+                EditorBlock::Rich { edit, .. } => edit.text.clone(),
+                other => panic!("expected rich block, got {other:?}"),
+            };
+            assert_eq!(redone_text, final_text);
+            run_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let after_fast = doc.find_replace.matches.clone();
+        doc.refresh_find_matches();
+        assert_eq!(after_fast, doc.find_replace.matches);
+
+        let mut sorted = run_ms.clone();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let median_ms = sorted[sorted.len() / 2];
+        eprintln!(
+            "[bench] Preview 50 undo + 50 redo (2000 blocks, Find open): median={median_ms:.3} ms, runs={run_ms:?}"
+        );
+    }
+
+    #[test]
+    fn preview_single_block_undo_redo_fast_path_preserves_caches_and_visits_one_block() {
+        let md = concat!(
+            "# Intro\n\n",
+            "First paragraph with needle.\n\n",
+            "```rust\nlet alpha = \"needle\";\n```\n\n",
+            "| Col A | Col B |\n",
+            "| --- | --- |\n",
+            "| cell needle | other |\n\n",
+            "Untouched trailing paragraph with needle.\n"
+        );
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("fast-undo.md"));
+        doc.find_replace.open = true;
+        doc.find_replace.query = rune::TextEdit::new("needle");
+        doc.refresh_find_matches();
+
+        let heading_id = doc.blocks.id_at(0).unwrap();
+        let para_id = doc.blocks.id_at(1).unwrap();
+        let code_id = doc.blocks.id_at(2).unwrap();
+        let table_id = doc.blocks.id_at(3).unwrap();
+        let trailing_id = doc.blocks.id_at(4).unwrap();
+
+        let seed_layout_caches = |doc: &mut OpenDocument| {
+            doc.block_rects.insert(heading_id, [0.0, 0.0, 400.0, 32.0]);
+            doc.block_rects.insert(para_id, [0.0, 40.0, 400.0, 24.0]);
+            doc.block_rects.insert(code_id, [0.0, 80.0, 400.0, 60.0]);
+            doc.block_rects.insert(table_id, [0.0, 150.0, 400.0, 80.0]);
+            doc.block_rects
+                .insert(trailing_id, [0.0, 240.0, 400.0, 24.0]);
+
+            doc.rich_field_doc_rects
+                .insert(para_id, [0.0, 40.0, 400.0, 24.0]);
+            doc.rich_field_doc_rects
+                .insert(trailing_id, [0.0, 240.0, 400.0, 24.0]);
+
+            doc.table_cell_doc_rects
+                .insert((table_id, 0, 0), [0.0, 150.0, 200.0, 30.0]);
+            doc.table_cell_doc_rects
+                .insert((trailing_id, 0, 0), [0.0, 240.0, 200.0, 30.0]);
+
+            doc.block_doc_y.insert(heading_id, 0.0);
+            doc.block_doc_y.insert(para_id, 40.0);
+            doc.block_doc_y.insert(code_id, 80.0);
+            doc.block_doc_y.insert(table_id, 150.0);
+            doc.block_doc_y.insert(trailing_id, 240.0);
+        };
+
+        // 1. Single-block SpliceBlocks edit on paragraph (same estimated height).
+        doc.ensure_edit_snapshot(para_id, None);
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(para_id) {
+            edit.text = "First paragraph with needle and needle.".to_owned();
+        }
+        doc.bump_block_rev(para_id);
+        doc.refresh_single_block_metadata(para_id);
+        doc.mark_block_modified(para_id);
+        doc.commit_edit_snapshot(para_id, None, false);
+
+        seed_layout_caches(&mut doc);
+        let rev_before_undo = doc.block_revs.get(&para_id).copied().unwrap_or(0);
+        doc.blocks.reset_searchable_block_visit_count();
+        let mut tx = Tx::default();
+        assert!(doc.apply_undo(&mut tx));
+        assert!(
+            doc.blocks.searchable_block_visit_count() <= 1,
+            "single-block undo should visit at most 1 searchable block"
+        );
+        assert!(doc.block_revs.get(&para_id).copied().unwrap_or(0) > rev_before_undo);
+        assert!(!doc.block_rects.contains_key(&para_id));
+        assert!(!doc.rich_field_doc_rects.contains_key(&para_id));
+        assert!(!doc.block_doc_y.contains_key(&para_id));
+        assert!(doc.block_rects.contains_key(&trailing_id));
+        assert!(doc.rich_field_doc_rects.contains_key(&trailing_id));
+        assert!(doc.table_cell_doc_rects.contains_key(&(table_id, 0, 0)));
+        assert!(doc.block_doc_y.contains_key(&trailing_id));
+        let matches_after_undo = doc.find_replace.matches.clone();
+        doc.refresh_find_matches();
+        assert_eq!(matches_after_undo, doc.find_replace.matches);
+
+        seed_layout_caches(&mut doc);
+        let rev_before_redo = doc.block_revs.get(&para_id).copied().unwrap_or(0);
+        doc.blocks.reset_searchable_block_visit_count();
+        assert!(doc.apply_redo(&mut tx));
+        assert!(doc.blocks.searchable_block_visit_count() <= 1);
+        assert!(doc.block_revs.get(&para_id).copied().unwrap_or(0) > rev_before_redo);
+        assert!(!doc.block_rects.contains_key(&para_id));
+        assert!(!doc.rich_field_doc_rects.contains_key(&para_id));
+        assert!(!doc.block_doc_y.contains_key(&para_id));
+        assert!(doc.block_rects.contains_key(&trailing_id));
+        assert!(doc.block_doc_y.contains_key(&trailing_id));
+        let matches_after_redo = doc.find_replace.matches.clone();
+        doc.refresh_find_matches();
+        assert_eq!(matches_after_redo, doc.find_replace.matches);
+
+        // 2. Single-block PatchBlocks edit on table cell with focus = None (verifies block_rev
+        //    bumps even without focus and table_cell_doc_rects evicts only the edited table).
+        let before_table = doc.blocks.snapshot_block(3).unwrap();
+        if let Some(EditorBlock::Table { table, .. }) = doc.blocks.materialize_by_id_mut(table_id)
+            && let Some(cell) = table.cell_mut(1, 0)
+        {
+            cell.text = "updated cell".to_owned();
+        }
+        let after_table = doc.blocks.snapshot_block(3).unwrap();
+        let before_rev = doc.edit_rev;
+        doc.mark_block_modified(table_id);
+        doc.history.push(crate::history::HistoryEntry {
+            before_rev,
+            after_rev: doc.edit_rev,
+            op: crate::history::HistoryOp::PatchBlocks {
+                patches: vec![(3, before_table, after_table)],
+            },
+            before_focus: None,
+            after_focus: None,
+            coalesce_key: None,
+            timestamp_ms: 0,
+        });
+
+        seed_layout_caches(&mut doc);
+        let table_rev_before = doc.block_revs.get(&table_id).copied().unwrap_or(0);
+        doc.blocks.reset_searchable_block_visit_count();
+        assert!(doc.apply_undo(&mut tx));
+        assert!(doc.blocks.searchable_block_visit_count() <= 1);
+        assert!(
+            doc.block_revs.get(&table_id).copied().unwrap_or(0) > table_rev_before,
+            "edited block rev must increment even when before_focus is None"
+        );
+        assert!(!doc.block_rects.contains_key(&table_id));
+        assert!(!doc.block_doc_y.contains_key(&table_id));
+        assert!(!doc.table_cell_doc_rects.contains_key(&(table_id, 0, 0)));
+        assert!(doc.table_cell_doc_rects.contains_key(&(trailing_id, 0, 0)));
+        assert!(doc.block_rects.contains_key(&trailing_id));
+        let matches_after_table_undo = doc.find_replace.matches.clone();
+        doc.refresh_find_matches();
+        assert_eq!(matches_after_table_undo, doc.find_replace.matches);
+
+        // 3. Height-changing single-block edit clears layout caches so trailing Y coords stay valid.
+        doc.ensure_edit_snapshot(code_id, None);
+        if let Some(EditorBlock::Code { edit, .. }) = doc.blocks.materialize_by_id_mut(code_id) {
+            edit.text =
+                "let a = 1;\nlet b = 2;\nlet c = 3;\nlet d = \"needle\";\nlet e = 5;\n".to_owned();
+        }
+        doc.bump_block_rev(code_id);
+        doc.refresh_single_block_metadata(code_id);
+        doc.mark_block_modified(code_id);
+        doc.commit_edit_snapshot(code_id, None, false);
+
+        seed_layout_caches(&mut doc);
+        doc.blocks.reset_searchable_block_visit_count();
+        assert!(doc.apply_undo(&mut tx));
+        assert!(doc.blocks.searchable_block_visit_count() <= 1);
+        assert!(
+            doc.block_rects.is_empty() && doc.block_doc_y.is_empty(),
+            "height-changing undo should clear layout caches so trailing blocks re-measure"
+        );
+    }
+
     #[test]
     fn error_bar_exposes_alert_role_without_stealing_focus() {
         let mut rt = runtime();
@@ -10958,6 +11743,135 @@ let c = 3;
             empty_row.label.as_deref(),
             Some(strings(Language::Zh).no_matching_commands)
         );
+    }
+
+    #[test]
+    fn preview_undo_redo_structural_change_and_multi_block_splice_fall_back() {
+        let md = concat!(
+            "# Top Heading\n\n",
+            "Convertible paragraph needle.\n\n",
+            "1. First item\n",
+            "2. Second item\n\n",
+            "```rust\nlet x = 1;\n```\n"
+        );
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("structural-undo.md"));
+        doc.find_replace.open = true;
+        doc.find_replace.query = rune::TextEdit::new("needle");
+        doc.refresh_find_matches();
+
+        let target_idx = 1;
+        let target_id = doc.blocks.id_at(target_idx).unwrap();
+        let mut tx = Tx::default();
+
+        // 1. Paragraph -> Heading conversion (same block ID, different RichBlockKind).
+        let snap = doc.snapshot_block_for_history(target_id);
+        if let Some(EditorBlock::Rich { kind, .. }) = doc.blocks.materialize_by_id_mut(target_id) {
+            *kind = RichBlockKind::Heading(2);
+        }
+        doc.refresh_block_metadata();
+        doc.mark_blocks_modified();
+        doc.record_block_history(snap, false);
+        assert_eq!(doc.cached_headings.len(), 2);
+
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.cached_headings.len(), 1);
+        let after_undo_matches = doc.find_replace.matches.clone();
+        doc.refresh_find_matches();
+        assert_eq!(after_undo_matches, doc.find_replace.matches);
+
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.cached_headings.len(), 2);
+
+        // Undo back to Paragraph before next conversion.
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.cached_headings.len(), 1);
+
+        // 2. Paragraph -> Code block conversion (same block ID, different EditorBlock variant).
+        let snap = doc.snapshot_block_for_history(target_id);
+        doc.blocks.replace_block(
+            target_idx,
+            EditorBlock::Code {
+                id: target_id,
+                language: Some("rust".to_owned()),
+                fence: crate::blocks::FenceKind::Fenced {
+                    marker: '`',
+                    len: 3,
+                    info: "rust".to_owned(),
+                    indent: String::new(),
+                },
+                edit: rune::TextEdit::new("let converted = \"needle\";"),
+            },
+        );
+        doc.refresh_block_metadata();
+        doc.mark_blocks_modified();
+        doc.record_block_history(snap, false);
+        assert_eq!(doc.cached_code_indices[target_idx], Some(0));
+        assert_eq!(doc.cached_code_indices[4], Some(1));
+
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.cached_code_indices[target_idx], None);
+        assert_eq!(doc.cached_code_indices[4], Some(0));
+
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.cached_code_indices[target_idx], Some(0));
+        assert_eq!(doc.cached_code_indices[4], Some(1));
+
+        // Undo back to Paragraph.
+        assert!(doc.apply_undo(&mut tx));
+
+        // 3. Paragraph -> Numbered list conversion (updates cached_ordered_nums for following items).
+        let snap = doc.snapshot_block_for_history(target_id);
+        if let Some(EditorBlock::Rich { kind, .. }) = doc.blocks.materialize_by_id_mut(target_id) {
+            *kind = RichBlockKind::Numbered {
+                level: 0,
+                heading: None,
+            };
+        }
+        doc.refresh_block_metadata();
+        doc.mark_blocks_modified();
+        doc.record_block_history(snap, false);
+        assert_eq!(doc.cached_ordered_nums[1], Some(1));
+        assert_eq!(doc.cached_ordered_nums[2], Some(2));
+        assert_eq!(doc.cached_ordered_nums[3], Some(3));
+
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.cached_ordered_nums[1], None);
+        assert_eq!(doc.cached_ordered_nums[2], Some(1));
+        assert_eq!(doc.cached_ordered_nums[3], Some(2));
+
+        // 4. Multi-block splice (replace 2 blocks with 1 new block).
+        let tok = doc.begin_splice_history(1, 3);
+        let new_id = doc.alloc_block_id();
+        doc.blocks.splice_blocks(
+            1,
+            2,
+            vec![EditorBlock::Rich {
+                id: new_id,
+                kind: RichBlockKind::Heading(3),
+                edit: crate::rich_md::new_rich_edit("Merged needle heading", Vec::new()),
+            }],
+        );
+        doc.refresh_block_metadata();
+        doc.mark_blocks_modified();
+        doc.finish_splice_history(tok, 2);
+        assert_eq!(doc.blocks.len(), 4);
+        assert_eq!(doc.cached_headings.len(), 2);
+
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.blocks.len(), 5);
+        assert_eq!(doc.cached_headings.len(), 1);
+        assert_eq!(doc.cached_ordered_nums[2], Some(1));
+        assert_eq!(doc.cached_ordered_nums[3], Some(2));
+        let matches_after_splice_undo = doc.find_replace.matches.clone();
+        doc.refresh_find_matches();
+        assert_eq!(matches_after_splice_undo, doc.find_replace.matches);
+
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.blocks.len(), 4);
+        assert_eq!(doc.cached_headings.len(), 2);
+        let matches_after_splice_redo = doc.find_replace.matches.clone();
+        doc.refresh_find_matches();
+        assert_eq!(matches_after_splice_redo, doc.find_replace.matches);
     }
 
     #[test]

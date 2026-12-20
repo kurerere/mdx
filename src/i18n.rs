@@ -198,6 +198,7 @@ pub struct Strings {
     pub shortcut_zoom_out: &'static str,
     pub shortcut_zoom_reset: &'static str,
     pub shortcut_press_keys: &'static str,
+    pub shortcut_instructions: &'static str,
     pub shortcut_unset: &'static str,
     pub shortcut_reset: &'static str,
     pub shortcut_reset_all: &'static str,
@@ -380,6 +381,7 @@ pub static ZH: Strings = Strings {
     shortcut_zoom_out: "缩小",
     shortcut_zoom_reset: "重置缩放",
     shortcut_press_keys: "按下快捷键…",
+    shortcut_instructions: "快捷键需包含 Ctrl、Cmd 或 Alt 修饰键，或使用 F1–F24；录制时按 Esc 或 Tab 可取消。",
     shortcut_unset: "未设置",
     shortcut_reset: "重置",
     shortcut_reset_all: "恢复默认",
@@ -562,6 +564,7 @@ pub static EN: Strings = Strings {
     shortcut_zoom_out: "Zoom Out",
     shortcut_zoom_reset: "Reset Zoom",
     shortcut_press_keys: "Press keys…",
+    shortcut_instructions: "Shortcuts require Ctrl, Cmd, or Alt with a key, or F1–F24. Press Escape or Tab to cancel recording.",
     shortcut_unset: "Not set",
     shortcut_reset: "Reset",
     shortcut_reset_all: "Reset All",
@@ -727,6 +730,30 @@ pub fn shortcut_conflict_message(lang: Language, other_label: &str) -> String {
     match lang {
         Language::Zh => format!("该快捷键已被「{other_label}」占用"),
         Language::En => format!("Already assigned to {other_label}"),
+    }
+}
+
+pub fn shortcut_invalid_key_message(lang: Language, action_label: &str) -> String {
+    match lang {
+        Language::Zh => {
+            format!(
+                "「{action_label}」的快捷键无效：请配合 Ctrl、Cmd 或 Alt 按下按键，或使用 F1–F24"
+            )
+        }
+        Language::En => {
+            format!(
+                "Invalid shortcut for {action_label}: use Ctrl, Cmd, or Alt with a key, or F1–F24"
+            )
+        }
+    }
+}
+
+pub fn shortcut_recording_label(lang: Language, action_label: &str) -> String {
+    match lang {
+        Language::Zh => format!("{action_label}：正在录制快捷键，按 Esc 或 Tab 取消"),
+        Language::En => {
+            format!("{action_label}: recording shortcut, press Escape or Tab to cancel")
+        }
     }
 }
 

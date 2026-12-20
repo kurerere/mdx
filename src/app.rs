@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -207,6 +207,11 @@ pub(crate) struct State {
     pub(crate) tab_tear: Option<TabTearSession>,
     pub(crate) primary_handle: Option<rune::AppHandle<State>>,
     pub(crate) dirty_worker: DirtyReconcileWorker,
+    pub(crate) doc_io_worker: DocumentIoWorker,
+    pub(crate) next_open_batch_id: u64,
+    pub(crate) pending_open_batches: BTreeMap<u64, OpenBatchState>,
+    #[cfg(test)]
+    pub(crate) force_async_doc_io: bool,
 }
 
 pub(crate) struct DirtyReconcileJob {
@@ -403,6 +408,303 @@ impl Drop for DirtyReconcileWorker {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenPersistPolicy {
+    None,
+    Immediate,
+    Batch(u64),
+}
+
+#[derive(Default)]
+pub(crate) struct OpenBatchState {
+    pub(crate) remaining: usize,
+    pub(crate) loaded_any: bool,
+}
+
+pub(crate) enum DocumentIoJob {
+    Open {
+        path: PathBuf,
+        window_key: String,
+        persist: OpenPersistPolicy,
+        wake_handle: Option<rune::AppHandle<State>>,
+    },
+    Reload {
+        tab_id: u64,
+        path: PathBuf,
+        expected_mode: DocumentMode,
+        expected_edit_rev: u64,
+        start_block_id: u64,
+        generation: u64,
+        wake_handle: Option<rune::AppHandle<State>>,
+    },
+    DropRetired(Box<RetiredReloadData>),
+}
+
+pub(crate) enum DocumentIoResult {
+    Open {
+        path: PathBuf,
+        window_key: String,
+        persist: OpenPersistPolicy,
+        outcome: std::io::Result<Box<OpenDocument>>,
+    },
+    Reload {
+        tab_id: u64,
+        path: PathBuf,
+        expected_mode: DocumentMode,
+        expected_edit_rev: u64,
+        generation: u64,
+        outcome: std::io::Result<Box<PreparedReload>>,
+    },
+}
+
+struct DocumentIoWorkerInner {
+    pending: VecDeque<DocumentIoJob>,
+    completed: VecDeque<DocumentIoResult>,
+    in_flight: bool,
+    shutdown: bool,
+    #[cfg(test)]
+    jobs_completed: usize,
+    #[cfg(test)]
+    last_worker_thread_id: Option<std::thread::ThreadId>,
+}
+
+pub(crate) struct DocumentIoWorker {
+    shared: Arc<(Mutex<DocumentIoWorkerInner>, Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Default for DocumentIoWorker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DocumentIoWorker {
+    pub(crate) fn new() -> Self {
+        Self {
+            shared: Arc::new((
+                Mutex::new(DocumentIoWorkerInner {
+                    pending: VecDeque::new(),
+                    completed: VecDeque::new(),
+                    in_flight: false,
+                    shutdown: false,
+                    #[cfg(test)]
+                    jobs_completed: 0,
+                    #[cfg(test)]
+                    last_worker_thread_id: None,
+                }),
+                Condvar::new(),
+            )),
+            worker: None,
+        }
+    }
+
+    pub(crate) fn enqueue(&mut self, job: DocumentIoJob) {
+        let mut fallback = None;
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            inner.pending.push_back(job);
+            if self.worker.is_none() {
+                let shared = Arc::clone(&self.shared);
+                match std::thread::Builder::new()
+                    .name("mdx-doc-io".to_owned())
+                    .spawn(move || document_io_worker_loop(shared))
+                {
+                    Ok(handle) => {
+                        self.worker = Some(handle);
+                    }
+                    Err(_) => {
+                        fallback = inner.pending.pop_front();
+                    }
+                }
+            }
+            cvar.notify_all();
+        }
+        if let Some(job) = fallback
+            && let Some((result, wake_handle)) = execute_document_io_job(job)
+        {
+            {
+                let (lock, cvar) = &*self.shared;
+                let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+                inner.completed.push_back(result);
+                #[cfg(test)]
+                {
+                    inner.jobs_completed += 1;
+                    inner.last_worker_thread_id = Some(std::thread::current().id());
+                }
+                cvar.notify_all();
+            }
+            if let Some(handle) = wake_handle {
+                handle.update_if(|s, tx| s.apply_completed_document_io(tx));
+            }
+        }
+    }
+
+    pub(crate) fn drain_completed(&self) -> Vec<DocumentIoResult> {
+        let (lock, _) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        inner.completed.drain(..).collect()
+    }
+
+    pub(crate) fn has_pending_or_in_flight(&self) -> bool {
+        let (lock, _) = &*self.shared;
+        let inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        inner.in_flight || !inner.pending.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush(&self) {
+        if self.worker.is_none() {
+            return;
+        }
+        let (lock, cvar) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while inner.in_flight || !inner.pending.is_empty() {
+            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_worker(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn jobs_completed(&self) -> usize {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .jobs_completed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_worker_thread_id(&self) -> Option<std::thread::ThreadId> {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_worker_thread_id
+    }
+}
+
+fn execute_document_io_job(
+    job: DocumentIoJob,
+) -> Option<(DocumentIoResult, Option<rune::AppHandle<State>>)> {
+    match job {
+        DocumentIoJob::Open {
+            path,
+            window_key,
+            persist,
+            wake_handle,
+        } => {
+            let outcome = std::fs::read_to_string(&path)
+                .map(|contents| Box::new(OpenDocument::file(contents, path.clone())));
+            Some((
+                DocumentIoResult::Open {
+                    path,
+                    window_key,
+                    persist,
+                    outcome,
+                },
+                wake_handle,
+            ))
+        }
+        DocumentIoJob::Reload {
+            tab_id,
+            path,
+            expected_mode,
+            expected_edit_rev,
+            start_block_id,
+            generation,
+            wake_handle,
+        } => {
+            let outcome = std::fs::read_to_string(&path).map(|contents| {
+                Box::new(PreparedReload::from_contents(
+                    contents,
+                    expected_mode,
+                    start_block_id,
+                ))
+            });
+            Some((
+                DocumentIoResult::Reload {
+                    tab_id,
+                    path,
+                    expected_mode,
+                    expected_edit_rev,
+                    generation,
+                    outcome,
+                },
+                wake_handle,
+            ))
+        }
+        DocumentIoJob::DropRetired(retired) => {
+            drop(retired);
+            None
+        }
+    }
+}
+
+fn document_io_worker_loop(shared: Arc<(Mutex<DocumentIoWorkerInner>, Condvar)>) {
+    let (lock, cvar) = &*shared;
+    loop {
+        let job = {
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(job) = inner.pending.pop_front() {
+                    inner.in_flight = true;
+                    break Some(job);
+                }
+                if inner.shutdown {
+                    break None;
+                }
+                inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let Some(job) = job else {
+            break;
+        };
+        let completed = execute_document_io_job(job);
+        let wake_handle = {
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let wake_handle = if let Some((result, wake_handle)) = completed {
+                inner.completed.push_back(result);
+                #[cfg(test)]
+                {
+                    inner.jobs_completed += 1;
+                    inner.last_worker_thread_id = Some(std::thread::current().id());
+                }
+                wake_handle
+            } else {
+                None
+            };
+            inner.in_flight = false;
+            if inner.pending.is_empty() {
+                cvar.notify_all();
+            }
+            wake_handle
+        };
+        if let Some(handle) = wake_handle {
+            handle.update_if(|s, tx| s.apply_completed_document_io(tx));
+        }
+    }
+}
+
+impl Drop for DocumentIoWorker {
+    fn drop(&mut self) {
+        let Some(handle) = self.worker.take() else {
+            return;
+        };
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            inner.shutdown = true;
+            inner.pending.clear();
+            cvar.notify_all();
+        }
+        let _ = handle.join();
+    }
+}
+
 impl Default for State {
     fn default() -> Self {
         Self {
@@ -443,6 +745,11 @@ impl Default for State {
             tab_tear: None,
             primary_handle: None,
             dirty_worker: DirtyReconcileWorker::new(),
+            doc_io_worker: DocumentIoWorker::new(),
+            next_open_batch_id: 1,
+            pending_open_batches: BTreeMap::new(),
+            #[cfg(test)]
+            force_async_doc_io: false,
         }
     }
 }
@@ -975,6 +1282,182 @@ impl State {
         }
     }
 
+    pub(crate) fn should_use_async_doc_io(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.primary_handle.is_some() || self.force_async_doc_io
+        }
+        #[cfg(not(test))]
+        {
+            self.primary_handle.is_some()
+        }
+    }
+
+    pub(crate) fn begin_open_batch(&mut self) -> u64 {
+        let id = self.next_open_batch_id;
+        self.next_open_batch_id = self.next_open_batch_id.wrapping_add(1).max(1);
+        self.pending_open_batches
+            .insert(id, OpenBatchState::default());
+        id
+    }
+
+    pub(crate) fn note_open_batch_enqueued(&mut self, batch_id: u64) {
+        if let Some(batch) = self.pending_open_batches.get_mut(&batch_id) {
+            batch.remaining += 1;
+        }
+    }
+
+    pub(crate) fn note_open_batch_sync_loaded(&mut self, batch_id: u64) {
+        if let Some(batch) = self.pending_open_batches.get_mut(&batch_id) {
+            batch.loaded_any = true;
+        }
+    }
+
+    pub(crate) fn finish_open_batch_enqueue(&mut self, batch_id: u64) {
+        let should_finalize = self
+            .pending_open_batches
+            .get(&batch_id)
+            .is_some_and(|b| b.remaining == 0);
+        if should_finalize
+            && let Some(batch) = self.pending_open_batches.remove(&batch_id)
+            && batch.loaded_any
+        {
+            self.persist_config();
+        }
+    }
+
+    pub(crate) fn complete_open_batch_item(&mut self, batch_id: u64, loaded: bool) {
+        let should_finalize = if let Some(batch) = self.pending_open_batches.get_mut(&batch_id) {
+            if loaded {
+                batch.loaded_any = true;
+            }
+            batch.remaining = batch.remaining.saturating_sub(1);
+            batch.remaining == 0
+        } else {
+            false
+        };
+        if should_finalize
+            && let Some(batch) = self.pending_open_batches.remove(&batch_id)
+            && batch.loaded_any
+        {
+            self.persist_config();
+        }
+    }
+
+    pub(crate) fn apply_completed_document_io(&mut self, tx: &mut Tx) -> bool {
+        let results = self.doc_io_worker.drain_completed();
+        if results.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for res in results {
+            match res {
+                DocumentIoResult::Open {
+                    path,
+                    window_key,
+                    persist,
+                    outcome,
+                } => {
+                    if !self.is_window_open(&window_key) {
+                        if let OpenPersistPolicy::Batch(batch_id) = persist {
+                            self.complete_open_batch_item(batch_id, false);
+                        }
+                        continue;
+                    }
+                    let loaded = self.with_window_slot(&window_key, |s| match outcome {
+                        Ok(doc) => {
+                            s.outline_drag = None;
+                            s.outline_minimap_open = false;
+                            s.open_document_in_tab(*doc);
+                            record_recent(&mut s.recent, path);
+                            s.error = None;
+                            true
+                        }
+                        Err(e) => {
+                            s.error = Some(error_read_file(
+                                s.appearance.language,
+                                &file_name(&path),
+                                &e,
+                            ));
+                            false
+                        }
+                    });
+                    match persist {
+                        OpenPersistPolicy::None => {}
+                        OpenPersistPolicy::Immediate => {
+                            if loaded {
+                                self.persist_config();
+                            }
+                        }
+                        OpenPersistPolicy::Batch(batch_id) => {
+                            self.complete_open_batch_item(batch_id, loaded);
+                        }
+                    }
+                    changed = true;
+                }
+                DocumentIoResult::Reload {
+                    tab_id,
+                    path,
+                    expected_mode,
+                    expected_edit_rev,
+                    generation,
+                    outcome,
+                } => {
+                    let Some(win_key) = self.find_window_for_tab(tab_id) else {
+                        continue;
+                    };
+                    if !self.is_window_open(&win_key) {
+                        continue;
+                    }
+                    let (applied, retired) = self.with_window_slot(&win_key, |s| {
+                        let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id) else {
+                            return (false, None);
+                        };
+                        let Some(doc) = s.tabs[tab_idx].as_document_mut() else {
+                            return (false, None);
+                        };
+                        if doc.reload_gen != generation
+                            || doc.mode != expected_mode
+                            || doc.edit_rev != expected_edit_rev
+                            || doc
+                                .path()
+                                .is_none_or(|p| !crate::windows::paths_match(p, &path))
+                        {
+                            return (false, None);
+                        }
+                        let retired = match outcome {
+                            Ok(prepared) => {
+                                let retired = doc.apply_prepared_reload(*prepared);
+                                if doc.find_replace_open() {
+                                    doc.scroll_to_current_find_match(tx);
+                                }
+                                s.error = None;
+                                retired
+                            }
+                            Err(e) => {
+                                s.error = Some(error_read_file(
+                                    s.appearance.language,
+                                    &file_name(&path),
+                                    &e,
+                                ));
+                                None
+                            }
+                        };
+                        (true, retired)
+                    });
+                    if let Some(retired) = retired {
+                        self.doc_io_worker
+                            .enqueue(DocumentIoJob::DropRetired(Box::new(retired)));
+                    }
+                    if applied {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
     pub(crate) fn apply_completed_dirty_reconciles(&mut self) -> bool {
         let results = self.dirty_worker.drain_completed();
         if results.is_empty() {
@@ -1292,15 +1775,69 @@ pub(crate) fn load_file(s: &mut State, path: &Path) {
 }
 
 pub(crate) fn load_file_with_persist(s: &mut State, path: &Path, persist: bool) -> bool {
+    let policy = if persist {
+        OpenPersistPolicy::Immediate
+    } else {
+        OpenPersistPolicy::None
+    };
+    load_file_with_persist_policy(s, path, policy)
+}
+
+pub(crate) fn load_file_with_persist_policy(
+    s: &mut State,
+    path: &Path,
+    persist: OpenPersistPolicy,
+) -> bool {
     s.outline_drag = None;
     s.outline_minimap_open = false;
+
+    // Early deduplication: if this file is already open with unsaved edits in the
+    // target window, activate it immediately without disk I/O or reparsing.
+    if let Some(idx) = s.tabs.iter().position(|t| {
+        matches!(
+            &t.content,
+            TabContent::Document(d) if matches!(&d.origin, DocumentOrigin::File(p) if crate::windows::paths_match(p, path))
+        )
+    }) && s.tabs[idx]
+        .as_document()
+        .is_some_and(OpenDocument::is_dirty)
+    {
+        s.tab_context_menu = None;
+        s.commit_active_document_block();
+        s.active = idx;
+        record_recent(&mut s.recent, path.to_path_buf());
+        match persist {
+            OpenPersistPolicy::None => {}
+            OpenPersistPolicy::Immediate => s.persist_config(),
+            OpenPersistPolicy::Batch(batch_id) => s.note_open_batch_sync_loaded(batch_id),
+        }
+        s.error = None;
+        return true;
+    }
+
+    if s.should_use_async_doc_io() {
+        if let OpenPersistPolicy::Batch(batch_id) = persist {
+            s.note_open_batch_enqueued(batch_id);
+        }
+        let job = DocumentIoJob::Open {
+            path: path.to_path_buf(),
+            window_key: s.loaded_window.clone(),
+            persist,
+            wake_handle: s.primary_handle.clone(),
+        };
+        s.doc_io_worker.enqueue(job);
+        return true;
+    }
+
     match std::fs::read_to_string(path) {
         Ok(contents) => {
             let path_buf = path.to_path_buf();
             s.open_document_in_tab(OpenDocument::file(contents, path_buf.clone()));
             record_recent(&mut s.recent, path_buf);
-            if persist {
-                s.persist_config();
+            match persist {
+                OpenPersistPolicy::None => {}
+                OpenPersistPolicy::Immediate => s.persist_config(),
+                OpenPersistPolicy::Batch(batch_id) => s.note_open_batch_sync_loaded(batch_id),
             }
             s.error = None;
             true
@@ -1313,19 +1850,15 @@ pub(crate) fn load_file_with_persist(s: &mut State, path: &Path, persist: bool) 
 }
 
 pub(crate) fn open_initial_paths(s: &mut State, paths: &[PathBuf]) {
-    let mut loaded_any = false;
+    let batch_id = s.begin_open_batch();
     for path in paths {
         let s_str = path.to_string_lossy();
         if s_str.starts_with('-') && !path.exists() {
             continue;
         }
-        if load_file_with_persist(s, path, false) {
-            loaded_any = true;
-        }
+        load_file_with_persist_policy(s, path, OpenPersistPolicy::Batch(batch_id));
     }
-    if loaded_any {
-        s.persist_config();
-    }
+    s.finish_open_batch_enqueue(batch_id);
 }
 
 pub(crate) fn open_dialog_result(s: &mut State, result: FileDialogResult) {
@@ -1587,17 +2120,41 @@ pub(crate) fn reload_tab_from_disk_force(s: &mut State, tab_id: u64, tx: &mut Tx
     let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id) else {
         return false;
     };
-    let Some(path) = s.tabs[tab_idx]
-        .as_document()
-        .and_then(OpenDocument::path)
-        .map(Path::to_path_buf)
+    let Some((path, expected_mode, expected_edit_rev, start_block_id, generation)) =
+        s.tabs[tab_idx].as_document_mut().and_then(|doc| {
+            let path = doc.path()?.to_path_buf();
+            doc.reload_gen = doc.reload_gen.wrapping_add(1);
+            Some((
+                path,
+                doc.mode,
+                doc.edit_rev,
+                doc.next_block_id,
+                doc.reload_gen,
+            ))
+        })
     else {
         return false;
     };
+
+    if s.should_use_async_doc_io() {
+        let job = DocumentIoJob::Reload {
+            tab_id,
+            path,
+            expected_mode,
+            expected_edit_rev,
+            start_block_id,
+            generation,
+            wake_handle: s.primary_handle.clone(),
+        };
+        s.doc_io_worker.enqueue(job);
+        return true;
+    }
+
     match std::fs::read_to_string(&path) {
         Ok(contents) => {
+            let prepared = PreparedReload::from_contents(contents, expected_mode, start_block_id);
             if let Some(doc) = s.tabs[tab_idx].as_document_mut() {
-                doc.reload_from_disk_contents(contents);
+                doc.apply_prepared_reload(prepared);
                 if doc.find_replace_open() {
                     doc.scroll_to_current_find_match(tx);
                 }
@@ -1736,9 +2293,13 @@ pub(crate) fn handle_window_geometry(s: &mut State, geometry: WindowGeometry, tx
 
 pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.poll_window_config_save(now);
+    let doc_io_changed = s.apply_completed_document_io(tx);
+    if s.primary_handle.is_none() && s.doc_io_worker.has_pending_or_in_flight() {
+        tx.wake_after(Duration::from_millis(16));
+    }
     let dirty_changed = s.poll_dirty_reconciles(now, tx);
     s.poll_stale_tab_tear();
     let default_editor_changed = s.poll_default_editor(tx);
     let updater_changed = updater::poll_updater(s, now, tx);
-    dirty_changed || default_editor_changed || updater_changed
+    doc_io_changed || dirty_changed || default_editor_changed || updater_changed
 }

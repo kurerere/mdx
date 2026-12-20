@@ -23,6 +23,16 @@ use crate::{COLLAPSE_LINE_COUNT, COLLAPSED_CODE_HEIGHT};
 
 pub(crate) const MAX_CACHED_LIVE_BLOCKS: usize = 192;
 
+#[cfg(test)]
+thread_local! {
+    static RECORD_PARSE_ON_THREAD: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn block_store_parse_count_on_current_thread() -> usize {
+    RECORD_PARSE_ON_THREAD.with(Cell::get)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum LineEnding {
     #[default]
@@ -714,6 +724,9 @@ impl BlockStore {
     }
 
     pub(crate) fn from_markdown(source: String, next_id: &mut u64) -> Self {
+        #[cfg(test)]
+        RECORD_PARSE_ON_THREAD.with(|c| c.set(c.get() + 1));
+
         let raw_source: Arc<str> = Arc::from(source);
         let src: &str = &raw_source;
         let mut alloc_id = || {
