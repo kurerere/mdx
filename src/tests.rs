@@ -10862,6 +10862,250 @@ let c = 3;
     }
 
     #[test]
+    fn benchmark_preview_single_block_undo_redo_large_document() {
+        let mut md = String::with_capacity(250_000);
+        for i in 0..500 {
+            md.push_str(&format!("# Section {i}\n\n"));
+            md.push_str(&format!(
+                "Paragraph {i} discussing needle rendering and preview undo performance.\n\n"
+            ));
+            md.push_str(&format!(
+                "```rust\nfn block_{i}() {{ let _needle = {i}; }}\n```\n\n"
+            ));
+            md.push_str(&format!(
+                "Summary line {i} for incremental find and metadata checks.\n\n"
+            ));
+        }
+
+        let mut doc = OpenDocument::file(md, PathBuf::from("bench-undo-redo-2000.md"));
+        assert_eq!(doc.blocks.len(), 2000);
+        doc.find_replace.open = true;
+        doc.find_replace.query = rune::TextEdit::new("needle");
+        doc.refresh_find_matches();
+
+        // Pick a paragraph near the start of the 2,000-block document so any O(N)
+        // trailing reindex or full-document scan shows up clearly.
+        let target_idx = 5;
+        let target_id = doc.blocks.id_at(target_idx).unwrap();
+        let initial_text = match doc.blocks.snapshot_block(target_idx).unwrap() {
+            EditorBlock::Rich { edit, .. } => edit.text.clone(),
+            other => panic!("expected rich block at index {target_idx}, got {other:?}"),
+        };
+
+        for step in 1..=50usize {
+            doc.ensure_edit_snapshot(target_id, None);
+            if let Some(EditorBlock::Rich { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(target_id)
+            {
+                edit.text = if step % 2 == 0 {
+                    format!("Edited step {step} with needle once.")
+                } else {
+                    format!("Edited step {step} with needle and another needle.")
+                };
+            }
+            doc.bump_block_rev(target_id);
+            doc.refresh_single_block_metadata(target_id);
+            doc.mark_block_modified(target_id);
+            doc.commit_edit_snapshot(target_id, None, false);
+        }
+
+        let final_text = match doc.blocks.snapshot_block(target_idx).unwrap() {
+            EditorBlock::Rich { edit, .. } => edit.text.clone(),
+            other => panic!("expected rich block at index {target_idx}, got {other:?}"),
+        };
+
+        let mut tx = Tx::default();
+        let mut run_ms = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            for _ in 0..50 {
+                assert!(doc.apply_undo(&mut tx));
+            }
+            let undone_text = match doc.blocks.snapshot_block(target_idx).unwrap() {
+                EditorBlock::Rich { edit, .. } => edit.text.clone(),
+                other => panic!("expected rich block, got {other:?}"),
+            };
+            assert_eq!(undone_text, initial_text);
+
+            for _ in 0..50 {
+                assert!(doc.apply_redo(&mut tx));
+            }
+            let redone_text = match doc.blocks.snapshot_block(target_idx).unwrap() {
+                EditorBlock::Rich { edit, .. } => edit.text.clone(),
+                other => panic!("expected rich block, got {other:?}"),
+            };
+            assert_eq!(redone_text, final_text);
+            run_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let after_fast = doc.find_replace.matches.clone();
+        doc.refresh_find_matches();
+        assert_eq!(after_fast, doc.find_replace.matches);
+
+        let mut sorted = run_ms.clone();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let median_ms = sorted[sorted.len() / 2];
+        eprintln!(
+            "[bench] Preview 50 undo + 50 redo (2000 blocks, Find open): median={median_ms:.3} ms, runs={run_ms:?}"
+        );
+    }
+
+    #[test]
+    fn preview_single_block_undo_redo_fast_path_preserves_caches_and_visits_one_block() {
+        let md = concat!(
+            "# Intro\n\n",
+            "First paragraph with needle.\n\n",
+            "```rust\nlet alpha = \"needle\";\n```\n\n",
+            "| Col A | Col B |\n",
+            "| --- | --- |\n",
+            "| cell needle | other |\n\n",
+            "Untouched trailing paragraph with needle.\n"
+        );
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("fast-undo.md"));
+        doc.find_replace.open = true;
+        doc.find_replace.query = rune::TextEdit::new("needle");
+        doc.refresh_find_matches();
+
+        let heading_id = doc.blocks.id_at(0).unwrap();
+        let para_id = doc.blocks.id_at(1).unwrap();
+        let code_id = doc.blocks.id_at(2).unwrap();
+        let table_id = doc.blocks.id_at(3).unwrap();
+        let trailing_id = doc.blocks.id_at(4).unwrap();
+
+        let seed_layout_caches = |doc: &mut OpenDocument| {
+            doc.block_rects.insert(heading_id, [0.0, 0.0, 400.0, 32.0]);
+            doc.block_rects.insert(para_id, [0.0, 40.0, 400.0, 24.0]);
+            doc.block_rects.insert(code_id, [0.0, 80.0, 400.0, 60.0]);
+            doc.block_rects.insert(table_id, [0.0, 150.0, 400.0, 80.0]);
+            doc.block_rects
+                .insert(trailing_id, [0.0, 240.0, 400.0, 24.0]);
+
+            doc.rich_field_doc_rects
+                .insert(para_id, [0.0, 40.0, 400.0, 24.0]);
+            doc.rich_field_doc_rects
+                .insert(trailing_id, [0.0, 240.0, 400.0, 24.0]);
+
+            doc.table_cell_doc_rects
+                .insert((table_id, 0, 0), [0.0, 150.0, 200.0, 30.0]);
+            doc.table_cell_doc_rects
+                .insert((trailing_id, 0, 0), [0.0, 240.0, 200.0, 30.0]);
+
+            doc.block_doc_y.insert(heading_id, 0.0);
+            doc.block_doc_y.insert(para_id, 40.0);
+            doc.block_doc_y.insert(code_id, 80.0);
+            doc.block_doc_y.insert(table_id, 150.0);
+            doc.block_doc_y.insert(trailing_id, 240.0);
+        };
+
+        // 1. Single-block SpliceBlocks edit on paragraph (same estimated height).
+        doc.ensure_edit_snapshot(para_id, None);
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(para_id) {
+            edit.text = "First paragraph with needle and needle.".to_owned();
+        }
+        doc.bump_block_rev(para_id);
+        doc.refresh_single_block_metadata(para_id);
+        doc.mark_block_modified(para_id);
+        doc.commit_edit_snapshot(para_id, None, false);
+
+        seed_layout_caches(&mut doc);
+        let rev_before_undo = doc.block_revs.get(&para_id).copied().unwrap_or(0);
+        doc.blocks.reset_searchable_block_visit_count();
+        let mut tx = Tx::default();
+        assert!(doc.apply_undo(&mut tx));
+        assert!(
+            doc.blocks.searchable_block_visit_count() <= 1,
+            "single-block undo should visit at most 1 searchable block"
+        );
+        assert!(doc.block_revs.get(&para_id).copied().unwrap_or(0) > rev_before_undo);
+        assert!(!doc.block_rects.contains_key(&para_id));
+        assert!(!doc.rich_field_doc_rects.contains_key(&para_id));
+        assert!(!doc.block_doc_y.contains_key(&para_id));
+        assert!(doc.block_rects.contains_key(&trailing_id));
+        assert!(doc.rich_field_doc_rects.contains_key(&trailing_id));
+        assert!(doc.table_cell_doc_rects.contains_key(&(table_id, 0, 0)));
+        assert!(doc.block_doc_y.contains_key(&trailing_id));
+        let matches_after_undo = doc.find_replace.matches.clone();
+        doc.refresh_find_matches();
+        assert_eq!(matches_after_undo, doc.find_replace.matches);
+
+        seed_layout_caches(&mut doc);
+        let rev_before_redo = doc.block_revs.get(&para_id).copied().unwrap_or(0);
+        doc.blocks.reset_searchable_block_visit_count();
+        assert!(doc.apply_redo(&mut tx));
+        assert!(doc.blocks.searchable_block_visit_count() <= 1);
+        assert!(doc.block_revs.get(&para_id).copied().unwrap_or(0) > rev_before_redo);
+        assert!(!doc.block_rects.contains_key(&para_id));
+        assert!(!doc.rich_field_doc_rects.contains_key(&para_id));
+        assert!(!doc.block_doc_y.contains_key(&para_id));
+        assert!(doc.block_rects.contains_key(&trailing_id));
+        assert!(doc.block_doc_y.contains_key(&trailing_id));
+        let matches_after_redo = doc.find_replace.matches.clone();
+        doc.refresh_find_matches();
+        assert_eq!(matches_after_redo, doc.find_replace.matches);
+
+        // 2. Single-block PatchBlocks edit on table cell with focus = None (verifies block_rev
+        //    bumps even without focus and table_cell_doc_rects evicts only the edited table).
+        let before_table = doc.blocks.snapshot_block(3).unwrap();
+        if let Some(EditorBlock::Table { table, .. }) = doc.blocks.materialize_by_id_mut(table_id)
+            && let Some(cell) = table.cell_mut(1, 0)
+        {
+            cell.text = "updated cell".to_owned();
+        }
+        let after_table = doc.blocks.snapshot_block(3).unwrap();
+        let before_rev = doc.edit_rev;
+        doc.mark_block_modified(table_id);
+        doc.history.push(crate::history::HistoryEntry {
+            before_rev,
+            after_rev: doc.edit_rev,
+            op: crate::history::HistoryOp::PatchBlocks {
+                patches: vec![(3, before_table, after_table)],
+            },
+            before_focus: None,
+            after_focus: None,
+            coalesce_key: None,
+            timestamp_ms: 0,
+        });
+
+        seed_layout_caches(&mut doc);
+        let table_rev_before = doc.block_revs.get(&table_id).copied().unwrap_or(0);
+        doc.blocks.reset_searchable_block_visit_count();
+        assert!(doc.apply_undo(&mut tx));
+        assert!(doc.blocks.searchable_block_visit_count() <= 1);
+        assert!(
+            doc.block_revs.get(&table_id).copied().unwrap_or(0) > table_rev_before,
+            "edited block rev must increment even when before_focus is None"
+        );
+        assert!(!doc.block_rects.contains_key(&table_id));
+        assert!(!doc.block_doc_y.contains_key(&table_id));
+        assert!(!doc.table_cell_doc_rects.contains_key(&(table_id, 0, 0)));
+        assert!(doc.table_cell_doc_rects.contains_key(&(trailing_id, 0, 0)));
+        assert!(doc.block_rects.contains_key(&trailing_id));
+        let matches_after_table_undo = doc.find_replace.matches.clone();
+        doc.refresh_find_matches();
+        assert_eq!(matches_after_table_undo, doc.find_replace.matches);
+
+        // 3. Height-changing single-block edit clears layout caches so trailing Y coords stay valid.
+        doc.ensure_edit_snapshot(code_id, None);
+        if let Some(EditorBlock::Code { edit, .. }) = doc.blocks.materialize_by_id_mut(code_id) {
+            edit.text =
+                "let a = 1;\nlet b = 2;\nlet c = 3;\nlet d = \"needle\";\nlet e = 5;\n".to_owned();
+        }
+        doc.bump_block_rev(code_id);
+        doc.refresh_single_block_metadata(code_id);
+        doc.mark_block_modified(code_id);
+        doc.commit_edit_snapshot(code_id, None, false);
+
+        seed_layout_caches(&mut doc);
+        doc.blocks.reset_searchable_block_visit_count();
+        assert!(doc.apply_undo(&mut tx));
+        assert!(doc.blocks.searchable_block_visit_count() <= 1);
+        assert!(
+            doc.block_rects.is_empty() && doc.block_doc_y.is_empty(),
+            "height-changing undo should clear layout caches so trailing blocks re-measure"
+        );
+    }
+
+    #[test]
     fn error_bar_exposes_alert_role_without_stealing_focus() {
         let mut rt = runtime();
         rt.update(|s, _| s.error = Some("读取失败".into()));
@@ -10958,6 +11202,135 @@ let c = 3;
             empty_row.label.as_deref(),
             Some(strings(Language::Zh).no_matching_commands)
         );
+    }
+
+    #[test]
+    fn preview_undo_redo_structural_change_and_multi_block_splice_fall_back() {
+        let md = concat!(
+            "# Top Heading\n\n",
+            "Convertible paragraph needle.\n\n",
+            "1. First item\n",
+            "2. Second item\n\n",
+            "```rust\nlet x = 1;\n```\n"
+        );
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("structural-undo.md"));
+        doc.find_replace.open = true;
+        doc.find_replace.query = rune::TextEdit::new("needle");
+        doc.refresh_find_matches();
+
+        let target_idx = 1;
+        let target_id = doc.blocks.id_at(target_idx).unwrap();
+        let mut tx = Tx::default();
+
+        // 1. Paragraph -> Heading conversion (same block ID, different RichBlockKind).
+        let snap = doc.snapshot_block_for_history(target_id);
+        if let Some(EditorBlock::Rich { kind, .. }) = doc.blocks.materialize_by_id_mut(target_id) {
+            *kind = RichBlockKind::Heading(2);
+        }
+        doc.refresh_block_metadata();
+        doc.mark_blocks_modified();
+        doc.record_block_history(snap, false);
+        assert_eq!(doc.cached_headings.len(), 2);
+
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.cached_headings.len(), 1);
+        let after_undo_matches = doc.find_replace.matches.clone();
+        doc.refresh_find_matches();
+        assert_eq!(after_undo_matches, doc.find_replace.matches);
+
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.cached_headings.len(), 2);
+
+        // Undo back to Paragraph before next conversion.
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.cached_headings.len(), 1);
+
+        // 2. Paragraph -> Code block conversion (same block ID, different EditorBlock variant).
+        let snap = doc.snapshot_block_for_history(target_id);
+        doc.blocks.replace_block(
+            target_idx,
+            EditorBlock::Code {
+                id: target_id,
+                language: Some("rust".to_owned()),
+                fence: crate::blocks::FenceKind::Fenced {
+                    marker: '`',
+                    len: 3,
+                    info: "rust".to_owned(),
+                    indent: String::new(),
+                },
+                edit: rune::TextEdit::new("let converted = \"needle\";"),
+            },
+        );
+        doc.refresh_block_metadata();
+        doc.mark_blocks_modified();
+        doc.record_block_history(snap, false);
+        assert_eq!(doc.cached_code_indices[target_idx], Some(0));
+        assert_eq!(doc.cached_code_indices[4], Some(1));
+
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.cached_code_indices[target_idx], None);
+        assert_eq!(doc.cached_code_indices[4], Some(0));
+
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.cached_code_indices[target_idx], Some(0));
+        assert_eq!(doc.cached_code_indices[4], Some(1));
+
+        // Undo back to Paragraph.
+        assert!(doc.apply_undo(&mut tx));
+
+        // 3. Paragraph -> Numbered list conversion (updates cached_ordered_nums for following items).
+        let snap = doc.snapshot_block_for_history(target_id);
+        if let Some(EditorBlock::Rich { kind, .. }) = doc.blocks.materialize_by_id_mut(target_id) {
+            *kind = RichBlockKind::Numbered {
+                level: 0,
+                heading: None,
+            };
+        }
+        doc.refresh_block_metadata();
+        doc.mark_blocks_modified();
+        doc.record_block_history(snap, false);
+        assert_eq!(doc.cached_ordered_nums[1], Some(1));
+        assert_eq!(doc.cached_ordered_nums[2], Some(2));
+        assert_eq!(doc.cached_ordered_nums[3], Some(3));
+
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.cached_ordered_nums[1], None);
+        assert_eq!(doc.cached_ordered_nums[2], Some(1));
+        assert_eq!(doc.cached_ordered_nums[3], Some(2));
+
+        // 4. Multi-block splice (replace 2 blocks with 1 new block).
+        let tok = doc.begin_splice_history(1, 3);
+        let new_id = doc.alloc_block_id();
+        doc.blocks.splice_blocks(
+            1,
+            2,
+            vec![EditorBlock::Rich {
+                id: new_id,
+                kind: RichBlockKind::Heading(3),
+                edit: crate::rich_md::new_rich_edit("Merged needle heading", Vec::new()),
+            }],
+        );
+        doc.refresh_block_metadata();
+        doc.mark_blocks_modified();
+        doc.finish_splice_history(tok, 2);
+        assert_eq!(doc.blocks.len(), 4);
+        assert_eq!(doc.cached_headings.len(), 2);
+
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.blocks.len(), 5);
+        assert_eq!(doc.cached_headings.len(), 1);
+        assert_eq!(doc.cached_ordered_nums[2], Some(1));
+        assert_eq!(doc.cached_ordered_nums[3], Some(2));
+        let matches_after_splice_undo = doc.find_replace.matches.clone();
+        doc.refresh_find_matches();
+        assert_eq!(matches_after_splice_undo, doc.find_replace.matches);
+
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.blocks.len(), 4);
+        assert_eq!(doc.cached_headings.len(), 2);
+        let matches_after_splice_redo = doc.find_replace.matches.clone();
+        doc.refresh_find_matches();
+        assert_eq!(matches_after_splice_redo, doc.find_replace.matches);
     }
 
     #[test]
