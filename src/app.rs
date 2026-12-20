@@ -32,6 +32,18 @@ pub(crate) const MIN_WINDOW_SIZE: (f32, f32) = (640.0, 480.0);
 pub(crate) const MAX_WINDOW_SIZE: (f32, f32) = (16_384.0, 16_384.0);
 pub(crate) const WINDOW_CONFIG_SAVE_DEBOUNCE_SECS: f64 = 0.5;
 
+pub(crate) fn scaled_titlebar_height(text_scale: f32) -> f32 {
+    let scale = if text_scale.is_finite() && text_scale > 0.0 {
+        text_scale.clamp(
+            settings::EFFECTIVE_TEXT_SCALE_MIN,
+            settings::EFFECTIVE_TEXT_SCALE_MAX,
+        )
+    } else {
+        1.0
+    };
+    (TITLEBAR_HEIGHT * scale.max(1.0)).round()
+}
+
 pub(crate) fn sanitize_window_size(width: Option<f32>, height: Option<f32>) -> Option<(f32, f32)> {
     let (w, h) = (width?, height?);
     if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
@@ -466,6 +478,7 @@ impl State {
             language: self.appearance.language,
             base_font: self.appearance.base_font.clone(),
             code_font: self.appearance.code_font.clone(),
+            text_scale: self.appearance.text_scale,
             shortcuts: self.shortcuts.clone(),
             outline_width: self.outline_width,
             window_width: self.window_size.map(|(w, _)| w),
@@ -475,6 +488,46 @@ impl State {
             pending_changelog: self.pending_changelog.clone(),
             recent: self.recent.clone(),
         }
+    }
+
+    pub(crate) fn invalidate_document_layouts_for_scale(&mut self, scale: f32) {
+        for tab in &mut self.tabs {
+            if let Some(doc) = tab.as_document_mut() {
+                doc.sync_text_scale(scale);
+            }
+        }
+        for slot in self.other_windows.values_mut() {
+            for tab in &mut slot.tabs {
+                if let Some(doc) = tab.as_document_mut() {
+                    doc.sync_text_scale(scale);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn set_text_scale(&mut self, next: f32) -> bool {
+        let clamped = settings::sanitize_text_scale(next);
+        if (self.appearance.text_scale - clamped).abs() < 1e-4 {
+            return false;
+        }
+        self.appearance.text_scale = clamped;
+        self.invalidate_document_layouts_for_scale(clamped);
+        self.persist_config();
+        true
+    }
+
+    pub(crate) fn zoom_in(&mut self) -> bool {
+        let next = settings::step_text_scale_up(self.appearance.text_scale);
+        self.set_text_scale(next)
+    }
+
+    pub(crate) fn zoom_out(&mut self) -> bool {
+        let next = settings::step_text_scale_down(self.appearance.text_scale);
+        self.set_text_scale(next)
+    }
+
+    pub(crate) fn zoom_reset(&mut self) -> bool {
+        self.set_text_scale(settings::TEXT_SCALE_DEFAULT)
     }
 
     pub(crate) fn persist_config(&mut self) {
@@ -519,7 +572,9 @@ impl State {
         self.appearance.language = cfg.language;
         self.appearance.base_font = cfg.base_font;
         self.appearance.code_font = cfg.code_font;
+        self.appearance.text_scale = settings::sanitize_text_scale(cfg.text_scale);
         self.shortcuts = cfg.shortcuts;
+        self.invalidate_document_layouts_for_scale(self.appearance.text_scale);
         if cfg.outline_width.is_finite() {
             self.outline_width = cfg
                 .outline_width

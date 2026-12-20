@@ -210,9 +210,18 @@ impl<W: io::Write> fmt::Write for IoFmtAdapter<W> {
 
 const CODE_VIEW_AVAIL_W: f32 = 760.0 - 29.0;
 
-fn estimate_wrapped_code_line(line: &str, eff_w: f32) -> usize {
-    let ascii_w = 13.0 * 0.60;
-    let wide_w = 13.0 * 1.02;
+fn sanitize_height_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+fn estimate_wrapped_code_line(line: &str, eff_w: f32, scale: f32) -> usize {
+    let code_size = 13.0 * sanitize_height_scale(scale);
+    let ascii_w = code_size * 0.60;
+    let wide_w = code_size * 1.02;
     let mut line_w = 0.0f32;
     for ch in line.chars() {
         line_w += if ch.is_ascii() { ascii_w } else { wide_w };
@@ -220,10 +229,11 @@ fn estimate_wrapped_code_line(line: &str, eff_w: f32) -> usize {
     ((line_w / eff_w).ceil() as usize).max(1)
 }
 
-fn estimate_wrapped_code_lines(text: &str, avail_w: f32) -> usize {
-    let eff_w = avail_w.max(13.0);
+fn estimate_wrapped_code_lines(text: &str, avail_w: f32, scale: f32) -> usize {
+    let scale = sanitize_height_scale(scale);
+    let eff_w = avail_w.max(13.0 * scale);
     text.split('\n')
-        .map(|line| estimate_wrapped_code_line(line, eff_w))
+        .map(|line| estimate_wrapped_code_line(line, eff_w, scale))
         .sum::<usize>()
         .max(1)
 }
@@ -243,33 +253,42 @@ pub(crate) fn estimate_wrapped_lines(text: &str, font_size: f32, avail_w: f32) -
     total.max(1)
 }
 
-pub(crate) fn estimate_block_content_height(block: &EditorBlock, expanded_code: bool) -> f32 {
+pub(crate) fn estimate_block_content_height(
+    block: &EditorBlock,
+    expanded_code: bool,
+    scale: f32,
+) -> f32 {
     const PROSE_W: f32 = 760.0;
+    let scale = sanitize_height_scale(scale);
     match block {
         EditorBlock::Rich { kind, edit, .. } => {
-            estimate_rich_content_height(*kind, &edit.text, PROSE_W)
+            estimate_rich_content_height(*kind, &edit.text, PROSE_W, scale)
         }
         EditorBlock::Code { language, edit, .. } => {
             let full_lines = edit.text.lines().count().max(1);
-            let wrapped_lines = estimate_wrapped_code_lines(&edit.text, CODE_VIEW_AVAIL_W);
+            let wrapped_lines = estimate_wrapped_code_lines(&edit.text, CODE_VIEW_AVAIL_W, scale);
             estimate_code_content_height(
                 is_mermaid_language(language.as_deref()),
                 full_lines,
                 wrapped_lines,
                 expanded_code,
+                scale,
             )
         }
         EditorBlock::Table { table, .. } => {
             let cols = table.col_count().max(1);
             let col_w =
                 ((PROSE_W - 2.0 - cols.saturating_sub(1) as f32) / cols as f32 - 24.0).max(48.0);
+            let cell_font = 13.5 * scale;
+            let cell_lh = 21.0 * scale;
+            let min_row_h = cell_lh + 16.0;
             let row_height = |cells: &[TextEdit]| -> f32 {
                 let max_lines = cells
                     .iter()
-                    .map(|c| estimate_wrapped_lines(&c.text, 13.5, col_w))
+                    .map(|c| estimate_wrapped_lines(&c.text, cell_font, col_w))
                     .max()
                     .unwrap_or(1);
-                (max_lines as f32 * 21.0 + 16.0).max(37.0)
+                (max_lines as f32 * cell_lh + 16.0).max(min_row_h)
             };
             let mut total_rows_h = row_height(&table.headers);
             for row_cells in &table.rows {
@@ -278,12 +297,18 @@ pub(crate) fn estimate_block_content_height(block: &EditorBlock, expanded_code: 
             total_rows_h + 2.0
         }
         EditorBlock::Rule { .. } => 21.0,
-        EditorBlock::Html { raw, .. } => raw.lines().count().max(1) as f32 * 22.0 + 12.0,
+        EditorBlock::Html { raw, .. } => raw.lines().count().max(1) as f32 * (22.0 * scale) + 12.0,
     }
 }
 
-fn estimate_rich_content_height(kind: RichBlockKind, text: &str, prose_w: f32) -> f32 {
-    let (font_size, lh): (f32, f32) = if let Some(lvl) = kind.heading_level() {
+pub(crate) fn estimate_rich_content_height(
+    kind: RichBlockKind,
+    text: &str,
+    prose_w: f32,
+    scale: f32,
+) -> f32 {
+    let scale = sanitize_height_scale(scale);
+    let (base_font, base_lh): (f32, f32) = if let Some(lvl) = kind.heading_level() {
         match lvl {
             1 => (26.0, 36.0),
             2 => (20.0, 30.0),
@@ -296,11 +321,13 @@ fn estimate_rich_content_height(kind: RichBlockKind, text: &str, prose_w: f32) -
     } else {
         (15.0, 25.0)
     };
+    let font_size = base_font * scale;
+    let lh = base_lh * scale;
     let indent = if let Some(lvl) = kind.list_level() {
         let marker_w = if kind.is_numbered() {
-            (font_size * 1.45).max(22.0) + 4.0
+            (font_size * 1.45).max(22.0 * scale) + 4.0
         } else if matches!(kind, RichBlockKind::Bullet { .. }) {
-            (font_size * 1.1).max(16.0) + 4.0
+            (font_size * 1.1).max(16.0 * scale) + 4.0
         } else {
             24.0
         };
@@ -321,16 +348,19 @@ fn estimate_code_content_height(
     full_lines: usize,
     wrapped_lines: usize,
     expanded_code: bool,
+    scale: f32,
 ) -> f32 {
+    let scale = sanitize_height_scale(scale);
+    let header_h = (32.0 * scale).round();
     if is_mermaid {
-        return 32.0 + estimate_mermaid_height_lines(full_lines) + 1.0;
+        return header_h + estimate_mermaid_height_lines(full_lines) + 1.0;
     }
     let full_lines = full_lines.max(1);
     let collapsible = full_lines > COLLAPSE_LINE_COUNT;
     if collapsible && !expanded_code {
-        32.0 + COLLAPSED_CODE_HEIGHT + 1.0
+        header_h + COLLAPSED_CODE_HEIGHT + 1.0
     } else {
-        32.0 + (wrapped_lines.max(1) as f32 * 20.0 + 24.0) + 1.0
+        header_h + (wrapped_lines.max(1) as f32 * (20.0 * scale) + 24.0) + 1.0
     }
 }
 
@@ -449,20 +479,72 @@ impl BlockSlot {
         }
     }
 
-    fn content_height(&self, expanded_code: bool) -> f32 {
+    fn content_height(&self, raw_source: &str, expanded_code: bool, scale: f32) -> f32 {
+        let scale = sanitize_height_scale(scale);
+        let unscaled = (scale - 1.0).abs() < 1e-4;
         match self {
-            Self::Raw(meta) => match &meta.summary {
-                RawBlockSummary::Code {
-                    is_mermaid,
-                    line_count,
-                    wrapped_lines,
-                    ..
-                } if expanded_code => {
-                    estimate_code_content_height(*is_mermaid, *line_count, *wrapped_lines, true)
+            Self::Raw(meta) => {
+                if unscaled {
+                    match &meta.summary {
+                        RawBlockSummary::Code {
+                            is_mermaid,
+                            line_count,
+                            wrapped_lines,
+                            ..
+                        } if expanded_code => estimate_code_content_height(
+                            *is_mermaid,
+                            *line_count,
+                            *wrapped_lines,
+                            true,
+                            1.0,
+                        ),
+                        _ => meta.content_height,
+                    }
+                } else {
+                    match &meta.summary {
+                        RawBlockSummary::Rich { kind, heading_text } => {
+                            let measure_str = heading_text.as_deref().unwrap_or_else(|| {
+                                raw_source.get(meta.source_range.clone()).unwrap_or("")
+                            });
+                            estimate_rich_content_height(*kind, measure_str, 760.0, scale)
+                        }
+                        RawBlockSummary::Code {
+                            is_mermaid,
+                            is_fenced,
+                            line_count,
+                            ..
+                        } => {
+                            let raw = raw_source.get(meta.source_range.clone()).unwrap_or("");
+                            let (fence, _) = detect_fence_with_kind(
+                                raw_source,
+                                meta.source_range.start,
+                                *is_fenced,
+                            );
+                            let (_, wrapped) =
+                                code_block_line_metrics(raw, &fence, CODE_VIEW_AVAIL_W, scale);
+                            estimate_code_content_height(
+                                *is_mermaid,
+                                *line_count,
+                                wrapped,
+                                expanded_code,
+                                scale,
+                            )
+                        }
+                        RawBlockSummary::Table => {
+                            let raw = raw_source.get(meta.source_range.clone()).unwrap_or("");
+                            scan_gfm_table_metrics(raw, scale, estimate_wrapped_lines)
+                                .map(|(_, _, h)| h)
+                                .unwrap_or(meta.content_height * scale)
+                        }
+                        RawBlockSummary::Rule => 21.0,
+                        RawBlockSummary::Html => {
+                            let raw = raw_source.get(meta.source_range.clone()).unwrap_or("");
+                            raw.lines().count().max(1) as f32 * (22.0 * scale) + 12.0
+                        }
+                    }
                 }
-                _ => meta.content_height,
-            },
-            Self::Edited(block) => estimate_block_content_height(block, expanded_code),
+            }
+            Self::Edited(block) => estimate_block_content_height(block, expanded_code, scale),
         }
     }
 }
@@ -702,7 +784,7 @@ impl BlockStore {
             let measure_str = heading_text
                 .as_deref()
                 .unwrap_or_else(|| src.get(source_range.clone()).unwrap_or(""));
-            let content_height = estimate_rich_content_height(kind, measure_str, 760.0);
+            let content_height = estimate_rich_content_height(kind, measure_str, 760.0, 1.0);
 
             slots.push(BlockSlot::Raw(RawBlockMeta {
                 id: alloc(),
@@ -961,12 +1043,13 @@ impl BlockStore {
                             let (fence, language) = detect_fence_with_kind(src, ls, is_fenced);
                             let is_mermaid = is_mermaid_language(language.as_deref());
                             let (body_lines, wrapped_lines) =
-                                code_block_line_metrics(raw, &fence, CODE_VIEW_AVAIL_W);
+                                code_block_line_metrics(raw, &fence, CODE_VIEW_AVAIL_W, 1.0);
                             let content_height = estimate_code_content_height(
                                 is_mermaid,
                                 body_lines,
                                 wrapped_lines,
                                 false,
+                                1.0,
                             );
                             slots.push(BlockSlot::Raw(RawBlockMeta {
                                 id: alloc_id(),
@@ -1007,7 +1090,7 @@ impl BlockStore {
                             let end = trim_trailing_line_breaks(src, ls, range.end);
                             let raw = src.get(ls..end).unwrap_or("");
                             if let Some((_cols, _rows, content_height)) =
-                                scan_gfm_table_metrics(raw, estimate_wrapped_lines)
+                                scan_gfm_table_metrics(raw, 1.0, estimate_wrapped_lines)
                             {
                                 slots.push(BlockSlot::Raw(RawBlockMeta {
                                     id: alloc_id(),
@@ -1021,6 +1104,7 @@ impl BlockStore {
                                     RichBlockKind::Paragraph,
                                     raw,
                                     760.0,
+                                    1.0,
                                 );
                                 slots.push(BlockSlot::Raw(RawBlockMeta {
                                     id: alloc_id(),
@@ -1518,16 +1602,16 @@ impl BlockStore {
         collapsed_gap_for_tags(prev_tag, cur.kind_tag())
     }
 
-    pub(crate) fn estimate_slot_height(&self, idx: usize, expanded_code: bool) -> f32 {
+    pub(crate) fn estimate_slot_height(&self, idx: usize, expanded_code: bool, scale: f32) -> f32 {
         let Some(slot) = self.slots.get(idx) else {
             return 0.0;
         };
-        self.collapsed_gap_at(idx) + slot.content_height(expanded_code)
+        self.collapsed_gap_at(idx) + slot.content_height(&self.raw_source, expanded_code, scale)
     }
 
-    pub(crate) fn all_row_heights(&self) -> Vec<f32> {
+    pub(crate) fn all_row_heights(&self, scale: f32) -> Vec<f32> {
         (0..self.slots.len())
-            .map(|i| self.estimate_slot_height(i, false))
+            .map(|i| self.estimate_slot_height(i, false, scale))
             .collect()
     }
 
@@ -2333,8 +2417,10 @@ fn code_block_line_metrics(
     raw: &str,
     fence: &crate::blocks::FenceKind,
     avail_w: f32,
+    scale: f32,
 ) -> (usize, usize) {
-    let eff_w = avail_w.max(13.0);
+    let scale = sanitize_height_scale(scale);
+    let eff_w = avail_w.max(13.0 * scale);
     match fence {
         crate::blocks::FenceKind::Fenced { marker, len, .. } => {
             let mut total_lines = 0usize;
@@ -2344,7 +2430,7 @@ fn code_block_line_metrics(
             for raw_line in raw.split('\n').skip(1) {
                 let line = raw_line.trim_end_matches('\r');
                 let trimmed = line.trim();
-                let line_rows = estimate_wrapped_code_line(line, eff_w);
+                let line_rows = estimate_wrapped_code_line(line, eff_w, scale);
                 has_closing = trimmed.len() >= *len && trimmed.chars().all(|c| c == *marker);
                 last_wrapped = line_rows;
                 total_lines += 1;
@@ -2370,7 +2456,7 @@ fn code_block_line_metrics(
                     &line[spaces..]
                 };
                 total_lines += 1;
-                wrapped += estimate_wrapped_code_line(body_line, eff_w);
+                wrapped += estimate_wrapped_code_line(body_line, eff_w, scale);
             }
             (total_lines, wrapped.max(1))
         }

@@ -669,14 +669,16 @@ fn bar_icon_button(
 ) -> El {
     let c = &k.c;
     let fg = if enabled { c.icon_muted } else { c.text_faint };
+    let scaled_glyph = k.text_size(glyph_size).min(24.0);
+    let btn_size = (24.0 + (scaled_glyph - glyph_size).max(0.0)).round();
     let mut btn = row()
         .key(key)
         .help(label)
-        .w(24.0)
-        .h(24.0)
+        .min_w(btn_size)
+        .min_h(btn_size)
         .center()
         .radius(6.0)
-        .child(icon(glyph, glyph_size).color(fg).a11y_hidden());
+        .child(icon(glyph, scaled_glyph).color(fg).a11y_hidden());
     if enabled {
         btn = btn.hover(c.hover).press(c.pressed);
     }
@@ -694,11 +696,14 @@ fn option_toggle_button(
     let c = &k.c;
     let active_bg = k.alpha(c.border_focus, if k.dark { 0.24 } else { 0.16 });
     let active_border = k.alpha(c.border_focus, if k.dark { 0.65 } else { 0.55 });
+    let min_size = k.text_size(22.0).round();
     let mut btn = row()
         .key(key)
         .help(label)
-        .w(22.0)
-        .h(22.0)
+        .min_w(min_size)
+        .min_h(min_size)
+        .px(4.0)
+        .py(2.0)
         .center()
         .radius(5.0)
         .hover(c.hover)
@@ -724,17 +729,13 @@ fn action_pill_button(
     let mut btn = row()
         .key(key)
         .help(tooltip)
-        .h(24.0)
+        .min_h(k.text_size(24.0).round())
         .px(8.0)
+        .py(3.0)
         .center()
         .radius(6.0)
         .fill(fill)
-        .child(
-            text(label)
-                .font(TextStyle::new(11.5, 500.0).lh(14.0))
-                .color(ink)
-                .a11y_hidden(),
-        );
+        .child(text(label).font(k.ty.small_medium).color(ink).a11y_hidden());
     if enabled {
         btn = btn.hover(c.hover).press(c.pressed);
     }
@@ -870,7 +871,7 @@ pub(crate) fn find_replace_bar(document: &OpenDocument, lang: Language, k: &Kit)
         t.match_case,
         fr.case_sensitive,
         text("Aa")
-            .font(TextStyle::new(11.0, 600.0).lh(13.0))
+            .font(k.text(TextStyle::new(11.0, 600.0).lh(13.0)))
             .color(if fr.case_sensitive {
                 c.text_base
             } else {
@@ -891,7 +892,7 @@ pub(crate) fn find_replace_bar(document: &OpenDocument, lang: Language, k: &Kit)
         "find-word-toggle",
         t.whole_word,
         fr.whole_word,
-        icon(&WHOLE_WORD_ICON, 14.0)
+        icon(&WHOLE_WORD_ICON, k.text_size(14.0).min(24.0))
             .color(if fr.whole_word {
                 c.text_base
             } else {
@@ -908,11 +909,16 @@ pub(crate) fn find_replace_bar(document: &OpenDocument, lang: Language, k: &Kit)
         },
     );
 
+    let shell_w = (216.0 * k.text_scale().clamp(1.0, 1.25)).round();
+    let row_min_h = k.text_size(28.0).round();
+    let toggle_spacer_w = (24.0 + (k.text_size(14.0).min(24.0) - 14.0).max(0.0)).round();
+
     let find_shell = row()
-        .w(216.0)
-        .h(28.0)
+        .w(shell_w)
+        .min_h(row_min_h)
         .pl(8.0)
         .pr(3.0)
+        .py(2.0)
         .gap(3.0)
         .center_y()
         .radius(6.0)
@@ -922,11 +928,12 @@ pub(crate) fn find_replace_bar(document: &OpenDocument, lang: Language, k: &Kit)
         .child(case_btn)
         .child(word_btn);
 
-    let mut count_row = row().key("find-count").min_w(38.0).px(4.0).center().child(
-        text(count_text)
-            .font(TextStyle::new(11.0, 500.0).lh(14.0))
-            .color(count_color),
-    );
+    let mut count_row = row()
+        .key("find-count")
+        .min_w(k.text_size(38.0).round())
+        .px(4.0)
+        .center()
+        .child(text(count_text).font(k.ty.small_medium).color(count_color));
     if has_query {
         let current = if has_matches { fr.current + 1 } else { 0 };
         count_row = count_row.label(crate::i18n::find_match_status(lang, current, match_count));
@@ -976,7 +983,7 @@ pub(crate) fn find_replace_bar(document: &OpenDocument, lang: Language, k: &Kit)
     );
 
     let find_row = row()
-        .h(28.0)
+        .min_h(row_min_h)
         .gap(4.0)
         .center_y()
         .child(toggle_replace_btn)
@@ -1048,9 +1055,10 @@ pub(crate) fn find_replace_bar(document: &OpenDocument, lang: Language, k: &Kit)
             });
 
         let replace_shell = row()
-            .w(216.0)
-            .h(28.0)
+            .w(shell_w)
+            .min_h(row_min_h)
             .px(8.0)
+            .py(2.0)
             .center_y()
             .radius(6.0)
             .fill(input_bg)
@@ -1084,10 +1092,10 @@ pub(crate) fn find_replace_bar(document: &OpenDocument, lang: Language, k: &Kit)
         );
 
         let replace_row = row()
-            .h(28.0)
+            .min_h(row_min_h)
             .gap(4.0)
             .center_y()
-            .child(el().w(24.0).h(1.0))
+            .child(el().w(toggle_spacer_w).h(1.0))
             .child(replace_shell)
             .child(replace_one_btn)
             .child(replace_all_btn);

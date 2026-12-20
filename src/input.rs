@@ -341,6 +341,18 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
+    if s.shortcuts.matches(ShortcutAction::ZoomIn, ev, tx) {
+        s.zoom_in();
+        return true;
+    }
+    if s.shortcuts.matches(ShortcutAction::ZoomOut, ev, tx) {
+        s.zoom_out();
+        return true;
+    }
+    if s.shortcuts.matches(ShortcutAction::ZoomReset, ev, tx) {
+        s.zoom_reset();
+        return true;
+    }
 
     if !ev.mods.cmd || ev.mods.alt || ev.mods.shift {
         return false;

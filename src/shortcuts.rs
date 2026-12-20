@@ -36,6 +36,9 @@ pub enum ShortcutAction {
     Save,
     SaveAs,
     ToggleMode,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
     OpenSettings,
 }
 
@@ -53,6 +56,9 @@ impl ShortcutAction {
         Self::Save,
         Self::SaveAs,
         Self::ToggleMode,
+        Self::ZoomIn,
+        Self::ZoomOut,
+        Self::ZoomReset,
         Self::OpenSettings,
     ];
 
@@ -78,7 +84,16 @@ impl ShortcutAction {
                 Self::SaveAs,
             ],
         ),
-        (ShortcutGroup::View, &[Self::ToggleMode, Self::OpenSettings]),
+        (
+            ShortcutGroup::View,
+            &[
+                Self::ToggleMode,
+                Self::ZoomIn,
+                Self::ZoomOut,
+                Self::ZoomReset,
+                Self::OpenSettings,
+            ],
+        ),
     ];
 
     pub const fn id(self) -> &'static str {
@@ -95,6 +110,9 @@ impl ShortcutAction {
             Self::Save => "save",
             Self::SaveAs => "save-as",
             Self::ToggleMode => "toggle-mode",
+            Self::ZoomIn => "zoom-in",
+            Self::ZoomOut => "zoom-out",
+            Self::ZoomReset => "zoom-reset",
             Self::OpenSettings => "open-settings",
         }
     }
@@ -113,6 +131,9 @@ impl ShortcutAction {
             Self::Save => "mod+s",
             Self::SaveAs => "mod+shift+s",
             Self::ToggleMode => "mod+/",
+            Self::ZoomIn => "mod+=",
+            Self::ZoomOut => "mod+-",
+            Self::ZoomReset => "mod+0",
             Self::OpenSettings => "mod+comma",
         }
     }
@@ -136,6 +157,9 @@ impl ShortcutAction {
             Self::Save => t.shortcut_save,
             Self::SaveAs => t.shortcut_save_as,
             Self::ToggleMode => t.shortcut_toggle_mode,
+            Self::ZoomIn => t.shortcut_zoom_in,
+            Self::ZoomOut => t.shortcut_zoom_out,
+            Self::ZoomReset => t.shortcut_zoom_reset,
             Self::OpenSettings => t.settings,
         }
     }
@@ -156,6 +180,9 @@ pub struct ShortcutConfig {
     pub save: String,
     pub save_as: String,
     pub toggle_mode: String,
+    pub zoom_in: String,
+    pub zoom_out: String,
+    pub zoom_reset: String,
     pub open_settings: String,
 }
 
@@ -174,6 +201,9 @@ impl Default for ShortcutConfig {
             save: ShortcutAction::Save.default_spec().to_owned(),
             save_as: ShortcutAction::SaveAs.default_spec().to_owned(),
             toggle_mode: ShortcutAction::ToggleMode.default_spec().to_owned(),
+            zoom_in: ShortcutAction::ZoomIn.default_spec().to_owned(),
+            zoom_out: ShortcutAction::ZoomOut.default_spec().to_owned(),
+            zoom_reset: ShortcutAction::ZoomReset.default_spec().to_owned(),
             open_settings: ShortcutAction::OpenSettings.default_spec().to_owned(),
         }
     }
@@ -194,6 +224,9 @@ impl ShortcutConfig {
             ShortcutAction::Save => &self.save,
             ShortcutAction::SaveAs => &self.save_as,
             ShortcutAction::ToggleMode => &self.toggle_mode,
+            ShortcutAction::ZoomIn => &self.zoom_in,
+            ShortcutAction::ZoomOut => &self.zoom_out,
+            ShortcutAction::ZoomReset => &self.zoom_reset,
             ShortcutAction::OpenSettings => &self.open_settings,
         }
     }
@@ -212,6 +245,9 @@ impl ShortcutConfig {
             ShortcutAction::Save => &mut self.save,
             ShortcutAction::SaveAs => &mut self.save_as,
             ShortcutAction::ToggleMode => &mut self.toggle_mode,
+            ShortcutAction::ZoomIn => &mut self.zoom_in,
+            ShortcutAction::ZoomOut => &mut self.zoom_out,
+            ShortcutAction::ZoomReset => &mut self.zoom_reset,
             ShortcutAction::OpenSettings => &mut self.open_settings,
         }
     }
