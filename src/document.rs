@@ -76,6 +76,125 @@ pub(crate) struct SourceSnapshot {
     pub(crate) rev: u64,
 }
 
+pub(crate) struct BlockMetadata {
+    pub(crate) headings: Vec<Heading>,
+    pub(crate) row_keys: Vec<String>,
+    pub(crate) ordered_nums: Vec<Option<usize>>,
+    pub(crate) code_indices: Vec<Option<usize>>,
+    pub(crate) row_heights: Vec<f32>,
+    pub(crate) row_offsets: Vec<f32>,
+}
+
+pub(crate) fn compute_block_metadata(blocks: &BlockStore) -> BlockMetadata {
+    let len = blocks.len();
+    let mut occurrences: HashMap<(usize, u64), usize> = HashMap::new();
+    let mut headings = Vec::new();
+    let mut row_keys = Vec::with_capacity(len);
+    let mut code_indices = Vec::with_capacity(len);
+    let mut code_counter = 0usize;
+
+    for idx in 0..len {
+        if let Some((id, level, heading_text)) = blocks.heading_info_at(idx) {
+            let digest = fnv1a(heading_text);
+            let occ = occurrences.entry((level, digest)).or_insert(0);
+            let key = format!("h{level}-{digest:016x}-{occ}");
+            *occ += 1;
+            headings.push(Heading {
+                level,
+                text: heading_text.to_owned(),
+                offset: 0,
+                key: key.clone(),
+                block_id: id,
+                block_index: idx,
+            });
+            row_keys.push(key);
+            code_indices.push(None);
+        } else if blocks.is_code_at(idx) {
+            let id = blocks.id_at(idx).unwrap_or(0);
+            row_keys.push(format!("doc-block-{id}"));
+            code_indices.push(Some(code_counter));
+            code_counter += 1;
+        } else {
+            let id = blocks.id_at(idx).unwrap_or(0);
+            row_keys.push(format!("doc-block-{id}"));
+            code_indices.push(None);
+        }
+    }
+
+    let ordered_nums = blocks.compute_ordered_numbers();
+    let row_heights = blocks.all_row_heights();
+    let mut row_offsets = Vec::with_capacity(row_heights.len() + 1);
+    row_offsets.push(0.0);
+    let mut acc = 0.0f32;
+    for &h in &row_heights {
+        acc += h;
+        row_offsets.push(acc);
+    }
+
+    BlockMetadata {
+        headings,
+        row_keys,
+        ordered_nums,
+        code_indices,
+        row_heights,
+        row_offsets,
+    }
+}
+
+pub(crate) struct RetiredReloadData {
+    _blocks: BlockStore,
+    _headings: Vec<Heading>,
+    _row_keys: Vec<String>,
+    _ordered_nums: Vec<Option<usize>>,
+    _code_indices: Vec<Option<usize>>,
+    _row_heights: Vec<f32>,
+    _row_offsets: Vec<f32>,
+}
+
+pub(crate) enum PreparedReloadBody {
+    Source {
+        edit: TextEdit,
+    },
+    Preview {
+        blocks: BlockStore,
+        next_block_id: u64,
+        metadata: BlockMetadata,
+    },
+}
+
+pub(crate) struct PreparedReload {
+    pub(crate) line_ending: LineEnding,
+    pub(crate) saved_fingerprint: ContentFingerprint,
+    pub(crate) body: PreparedReloadBody,
+}
+
+impl PreparedReload {
+    pub(crate) fn from_contents(contents: String, mode: DocumentMode, start_block_id: u64) -> Self {
+        let line_ending = LineEnding::detect(&contents);
+        let saved_fingerprint = ContentFingerprint::of_str(&contents);
+        let body = match mode {
+            DocumentMode::Source => PreparedReloadBody::Source {
+                edit: TextEdit::new(contents),
+            },
+            DocumentMode::Preview => {
+                let mut next_block_id = start_block_id;
+                let blocks = BlockStore::from_markdown(contents, &mut next_block_id);
+                let metadata = compute_block_metadata(&blocks);
+                PreparedReloadBody::Preview {
+                    blocks,
+                    next_block_id,
+                    metadata,
+                }
+            }
+        };
+        Self {
+            line_ending,
+            saved_fingerprint,
+            body,
+        }
+    }
+}
+
 pub(crate) struct OpenDocument {
     pub(crate) edit: TextEdit,
     pub(crate) saved_fingerprint: ContentFingerprint,
@@ -121,6 +240,7 @@ pub(crate) struct OpenDocument {
     pub(crate) dirty_reconcile_at: Option<f64>,
     pub(crate) dirty_reconcile_in_flight: Option<(u64, u64)>,
     pub(crate) dirty_reconcile_gen: u64,
+    pub(crate) reload_gen: u64,
     pub(crate) history: history::DocumentHistory,
     pub(crate) pending_edit_snapshot: Option<(u64, EditorBlock, history::FocusAnchor)>,
     pub(crate) pending_source_snapshot: Option<SourceSnapshot>,
@@ -194,6 +314,7 @@ impl OpenDocument {
             dirty_reconcile_at: None,
             dirty_reconcile_in_flight: None,
             dirty_reconcile_gen: 0,
+            reload_gen: 0,
             history: history::DocumentHistory::default(),
             pending_edit_snapshot: None,
             pending_source_snapshot: None,
@@ -283,57 +404,18 @@ impl OpenDocument {
     }
 
     pub(crate) fn refresh_block_metadata(&mut self) {
-        let len = self.blocks.len();
-        let mut occurrences: HashMap<(usize, u64), usize> = HashMap::new();
-        let mut headings = Vec::new();
-        let mut row_keys = Vec::with_capacity(len);
-        let mut code_indices = Vec::with_capacity(len);
-        let mut code_counter = 0usize;
+        let metadata = compute_block_metadata(&self.blocks);
+        self.apply_block_metadata(metadata);
+    }
 
-        for idx in 0..len {
-            if let Some((id, level, heading_text)) = self.blocks.heading_info_at(idx) {
-                let digest = fnv1a(heading_text);
-                let occ = occurrences.entry((level, digest)).or_insert(0);
-                let key = format!("h{level}-{digest:016x}-{occ}");
-                *occ += 1;
-                headings.push(Heading {
-                    level,
-                    text: heading_text.to_owned(),
-                    offset: 0,
-                    key: key.clone(),
-                    block_id: id,
-                    block_index: idx,
-                });
-                row_keys.push(key);
-                code_indices.push(None);
-            } else if self.blocks.is_code_at(idx) {
-                let id = self.blocks.id_at(idx).unwrap_or(0);
-                row_keys.push(format!("doc-block-{id}"));
-                code_indices.push(Some(code_counter));
-                code_counter += 1;
-            } else {
-                let id = self.blocks.id_at(idx).unwrap_or(0);
-                row_keys.push(format!("doc-block-{id}"));
-                code_indices.push(None);
-            }
-        }
-
-        let ordered_nums = self.blocks.compute_ordered_numbers();
-        let row_heights = self.blocks.all_row_heights();
-        let mut row_offsets = Vec::with_capacity(row_heights.len() + 1);
-        row_offsets.push(0.0);
-        let mut acc = 0.0f32;
-        for &h in &row_heights {
-            acc += h;
-            row_offsets.push(acc);
-        }
-        let keys_changed = self.cached_row_keys != row_keys;
-        self.cached_headings = headings;
-        self.cached_row_keys = row_keys;
-        self.cached_ordered_nums = ordered_nums;
-        self.cached_code_indices = code_indices;
-        self.cached_row_heights = row_heights;
-        self.cached_row_offsets = row_offsets;
+    pub(crate) fn apply_block_metadata(&mut self, metadata: BlockMetadata) {
+        let keys_changed = self.cached_row_keys != metadata.row_keys;
+        self.cached_headings = metadata.headings;
+        self.cached_row_keys = metadata.row_keys;
+        self.cached_ordered_nums = metadata.ordered_nums;
+        self.cached_code_indices = metadata.code_indices;
+        self.cached_row_heights = metadata.row_heights;
+        self.cached_row_offsets = metadata.row_offsets;
         if keys_changed {
             self.structure_rev = self.structure_rev.wrapping_add(1);
             self.block_revs.retain(|id, _| self.blocks.contains_id(*id));
@@ -3057,9 +3139,12 @@ impl OpenDocument {
         }
     }
 
-    pub(crate) fn reload_from_disk_contents(&mut self, contents: String) {
-        self.line_ending = LineEnding::detect(&contents);
-        self.saved_fingerprint = ContentFingerprint::of_str(&contents);
+    pub(crate) fn apply_prepared_reload(
+        &mut self,
+        prepared: PreparedReload,
+    ) -> Option<RetiredReloadData> {
+        self.line_ending = prepared.line_ending;
+        self.saved_fingerprint = prepared.saved_fingerprint;
         self.selection = None;
         self.selection_drag = None;
         self.copied_block = None;
@@ -3072,17 +3157,53 @@ impl OpenDocument {
         self.block_revs.clear();
         self.active_heading = None;
 
-        match self.mode {
-            DocumentMode::Source => {
-                self.edit = TextEdit::new(contents);
-                self.blocks.clear();
+        let retired = match prepared.body {
+            PreparedReloadBody::Source { edit } => {
+                self.edit = edit;
+                let old_blocks = std::mem::replace(&mut self.blocks, BlockStore::empty());
+                Some(RetiredReloadData {
+                    _blocks: old_blocks,
+                    _headings: std::mem::take(&mut self.cached_headings),
+                    _row_keys: std::mem::take(&mut self.cached_row_keys),
+                    _ordered_nums: std::mem::take(&mut self.cached_ordered_nums),
+                    _code_indices: std::mem::take(&mut self.cached_code_indices),
+                    _row_heights: std::mem::take(&mut self.cached_row_heights),
+                    _row_offsets: std::mem::take(&mut self.cached_row_offsets),
+                })
             }
-            DocumentMode::Preview => {
+            PreparedReloadBody::Preview {
+                blocks,
+                next_block_id,
+                metadata,
+            } => {
                 self.edit = TextEdit::new("");
-                self.blocks = BlockStore::from_markdown(contents, &mut self.next_block_id);
-                self.refresh_block_metadata();
+                let old_blocks = std::mem::replace(&mut self.blocks, blocks);
+                self.next_block_id = self.next_block_id.max(next_block_id);
+                let retired = RetiredReloadData {
+                    _blocks: old_blocks,
+                    _headings: std::mem::replace(&mut self.cached_headings, metadata.headings),
+                    _row_keys: std::mem::replace(&mut self.cached_row_keys, metadata.row_keys),
+                    _ordered_nums: std::mem::replace(
+                        &mut self.cached_ordered_nums,
+                        metadata.ordered_nums,
+                    ),
+                    _code_indices: std::mem::replace(
+                        &mut self.cached_code_indices,
+                        metadata.code_indices,
+                    ),
+                    _row_heights: std::mem::replace(
+                        &mut self.cached_row_heights,
+                        metadata.row_heights,
+                    ),
+                    _row_offsets: std::mem::replace(
+                        &mut self.cached_row_offsets,
+                        metadata.row_offsets,
+                    ),
+                };
+                self.structure_rev = self.structure_rev.wrapping_add(1);
+                Some(retired)
             }
-        }
+        };
 
         self.edit_rev = self.edit_rev.wrapping_add(1);
         self.saved_rev = Some(self.edit_rev);
@@ -3091,6 +3212,7 @@ impl OpenDocument {
         self.dirty_reconcile_at = None;
         self.dirty_reconcile_in_flight = None;
         self.sync_find_matches();
+        retired
     }
 
     pub(crate) fn blank() -> Self {
