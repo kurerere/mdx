@@ -1247,21 +1247,26 @@ pub fn settings_dialog(
                     .child(default_control),
             );
             if let Some(feedback) = &dialog.default_editor.feedback {
-                let (message, color) = match feedback {
+                let (message, color, is_error) = match feedback {
                     DefaultEditorFeedback::OpenedSystemSettings => (
                         t.default_md_editor_opened_settings.to_owned(),
                         k.c.text_muted,
+                        false,
                     ),
                     DefaultEditorFeedback::Failed(err) => {
-                        (error_set_default_editor(lang, err), k.c.danger.fg)
+                        (error_set_default_editor(lang, err), k.c.danger.fg, true)
                     }
                 };
-                default_group = default_group.child(
-                    text(message)
-                        .key("default-md-editor-feedback")
-                        .font(k.ty.ui_compact)
-                        .color(color),
-                );
+                let feedback_el = text(message)
+                    .key("default-md-editor-feedback")
+                    .font(k.ty.ui_compact)
+                    .color(color);
+                let feedback_el = if is_error {
+                    crate::ui::alert_banner(feedback_el)
+                } else {
+                    crate::ui::status_region(feedback_el)
+                };
+                default_group = default_group.child(feedback_el);
             }
             col()
                 .w_full()
@@ -1314,20 +1319,22 @@ pub fn settings_dialog(
             );
 
             if let Some((_, owner)) = dialog.shortcut_conflict {
-                page = page.child(
+                let conflict_msg = shortcut_conflict_message(lang, owner.label(lang));
+                page = page.child(crate::ui::alert_banner(
                     row()
                         .key("shortcut-conflict")
+                        .label(conflict_msg.clone())
                         .w_full()
                         .px(10.0)
                         .py(6.0)
                         .radius(6.0)
                         .fill(k.c.danger.bg)
                         .child(
-                            text(shortcut_conflict_message(lang, owner.label(lang)))
+                            text(conflict_msg)
                                 .font(k.ty.ui_compact)
                                 .color(k.c.danger.fg),
                         ),
-                );
+                ));
             }
 
             let hairline = k.alpha(k.c.text_base, if k.dark { 0.14 } else { 0.09 });
