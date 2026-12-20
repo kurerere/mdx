@@ -1330,7 +1330,7 @@ pub fn settings_dialog(
                 );
             }
 
-            let hairline = k.alpha(k.c.text_base, if k.dark { 0.14 } else { 0.09 });
+            let hairline = crate::ui::control_border(k);
             let recording_bg = k.alpha(k.c.border_focus, if k.dark { 0.14 } else { 0.08 });
             let idle_bg = k.alpha(k.c.text_base, if k.dark { 0.06 } else { 0.03 });
 

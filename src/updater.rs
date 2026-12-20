@@ -2089,10 +2089,10 @@ fn indicator_colors(phase: &UpdatePhase, k: &Kit) -> (Color, Color, Color, Color
                 )
             } else {
                 (
-                    hex_color("#F5B800"),
-                    hex_color("#E6AA00"),
-                    hex_color("#D49A00"),
-                    hex_color("#18181B"),
+                    hex_color("#B45309"),
+                    hex_color("#9A4507"),
+                    hex_color("#853B06"),
+                    hex_color("#FFFFFF"),
                 )
             }
         }
@@ -3870,5 +3870,43 @@ mod tests {
             if release.version == "0.2.0" && message.contains("exited unexpectedly")
         ));
         assert_eq!(state.updater.dialog, Some(UpdateDialogKind::Error));
+    }
+
+    #[test]
+    fn ready_to_restart_light_mode_colors_meet_wcag_contrast() {
+        let lin = |c: f32| {
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let contrast = |a: Color, b: Color| {
+            let lum = |c: Color| 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b);
+            let la = lum(a);
+            let lb = lum(b);
+            let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+            (hi + 0.05) / (lo + 0.05)
+        };
+
+        let phase = UpdatePhase::ReadyToRestart {
+            release: test_release_info(),
+            staged_binary: PathBuf::from("/tmp/mdx"),
+            staging_dir: PathBuf::from("/tmp"),
+        };
+        let k = crate::ui::kit(false);
+        let (normal, hover, press, fg) = indicator_colors(&phase, &k);
+        for (name, bg) in [("normal", normal), ("hover", hover), ("press", press)] {
+            let vs_white = contrast(bg, Color::WHITE);
+            assert!(
+                vs_white >= 3.0,
+                "light-mode ReadyToRestart {name} fill must have >= 3:1 contrast on white, got {vs_white:.2}:1"
+            );
+            let fg_ratio = contrast(fg, bg);
+            assert!(
+                fg_ratio >= 4.5,
+                "light-mode ReadyToRestart foreground on {name} fill must have >= 4.5:1 contrast, got {fg_ratio:.2}:1"
+            );
+        }
     }
 }

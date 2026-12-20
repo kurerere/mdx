@@ -734,7 +734,7 @@ pub(crate) fn code_lang_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
 
     let t = strings(s.appearance.language);
     let c = &k.c;
-    let hairline = k.alpha(c.text_base, if k.dark { 0.16 } else { 0.1 });
+    let hairline = crate::ui::control_border(k);
     let active_bg = k.alpha(c.text_base, if k.dark { 0.11 } else { 0.06 });
     let search_bg = k.alpha(c.text_base, if k.dark { 0.08 } else { 0.04 });
 

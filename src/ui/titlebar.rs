@@ -300,7 +300,7 @@ pub(crate) fn settings_button(s: &State, k: &Kit) -> El {
     } else {
         k.alpha(c.bg_base, 0.92)
     };
-    let border = k.alpha(c.text_base, if k.dark { 0.14 } else { 0.09 });
+    let border = control_border(k);
     let mut button = row()
         .key("settings-button")
         .role("button")
@@ -351,7 +351,7 @@ pub(crate) fn mode_toggle(s: &State, document: &OpenDocument, lang: Language, k:
     } else {
         k.alpha(c.bg_base, 0.92)
     };
-    let border = k.alpha(c.text_base, if k.dark { 0.14 } else { 0.09 });
+    let border = control_border(k);
     let mut button = row()
         .key("mode-toggle")
         .role("button")
@@ -408,7 +408,7 @@ fn rail_icon_button(
     } else {
         k.alpha(c.bg_base, 0.92)
     };
-    let border = k.alpha(c.text_base, if k.dark { 0.14 } else { 0.09 });
+    let border = control_border(k);
     let icon_color = if !spec.enabled {
         c.text_faint
     } else if spec.active {

@@ -694,16 +694,12 @@ fn option_toggle_button(
     let c = &k.c;
     let active_bg = k.alpha(c.border_focus, if k.dark { 0.24 } else { 0.16 });
     let active_border = k.alpha(c.border_focus, if k.dark { 0.65 } else { 0.55 });
-    let mut btn = row()
+    let mut btn = crate::ui::hit_target(content)
         .key(key)
         .help(label)
-        .w(22.0)
-        .h(22.0)
-        .center()
         .radius(5.0)
         .hover(c.hover)
-        .press(c.pressed)
-        .child(content);
+        .press(c.pressed);
     if active {
         btn = btn.fill(active_bg).border(1.0, active_border);
     }
@@ -745,7 +741,7 @@ pub(crate) fn find_replace_bar(document: &OpenDocument, lang: Language, k: &Kit)
     let fr = &document.find_replace;
     let t = strings(lang);
     let c = &k.c;
-    let hairline = k.alpha(c.text_base, if k.dark { 0.16 } else { 0.10 });
+    let hairline = crate::ui::control_border(k);
     let input_bg = k.alpha(c.text_base, if k.dark { 0.08 } else { 0.04 });
     let find_border = if fr.query.focused {
         c.border_focus

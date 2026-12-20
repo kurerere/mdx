@@ -14,7 +14,7 @@ pub(crate) const OUTLINE_MIN_WIDTH: f32 = 160.0;
 pub(crate) const OUTLINE_MAX_WIDTH: f32 = 480.0;
 pub(crate) const OUTLINE_MIN_CONTENT_WIDTH: f32 = 320.0;
 pub(crate) const OUTLINE_DIVIDER_WIDTH: f32 = 1.0;
-pub(crate) const OUTLINE_HANDLE_WIDTH: f32 = 8.0;
+pub(crate) const OUTLINE_HANDLE_WIDTH: f32 = crate::ui::MIN_TARGET_SIZE;
 pub(crate) const OUTLINE_DIVIDER_ACTIVE_WIDTH: f32 = 2.0;
 pub(crate) const OUTLINE_DRAWER_SPRING: Spring = Spring::new(0.28, 0.0);
 pub(crate) const OUTLINE_MINIMAP_LEFT: f32 = 12.0;
@@ -418,15 +418,17 @@ pub(crate) fn outline_minimap(
                 dashes
             },
         );
-        col()
-            .key("outline-minimap")
-            .px(6.0)
-            .py(8.0)
-            .max_h((body_h - 140.0).max(160.0))
-            .clip_soft(0.0)
-            .cursor(Cursor::Pointer)
-            .transition(dash_transition)
-            .child(dashes)
+        crate::ui::ensure_min_target(
+            col()
+                .key("outline-minimap")
+                .px(6.0)
+                .py(8.0)
+                .max_h((body_h - 140.0).max(160.0))
+                .clip_soft(0.0)
+                .cursor(Cursor::Pointer)
+                .transition(dash_transition)
+                .child(dashes),
+        )
     };
 
     col()

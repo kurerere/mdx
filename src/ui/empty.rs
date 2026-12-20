@@ -6,10 +6,9 @@ use rune::{Color, Cursor, El, Icon, TextStyle, col, el, icon, row, text};
 use rune_kit::{Kit, glyphs};
 
 pub(crate) fn empty_surface_tokens(k: &Kit) -> (Color, Color, Color) {
-    let text = k.c.text_base;
-    let hairline = k.alpha(text, if k.dark { 0.14 } else { 0.09 });
+    let hairline = control_border(k);
     let btn_bg = if k.dark { k.c.layer_01 } else { k.c.bg_base };
-    let hover_border = k.alpha(text, if k.dark { 0.24 } else { 0.16 });
+    let hover_border = control_border_strong(k);
     (hairline, btn_bg, hover_border)
 }
 
