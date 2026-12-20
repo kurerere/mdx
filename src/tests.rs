@@ -10860,4 +10860,409 @@ let c = 3;
             );
         }
     }
+
+    fn generate_markdown_of_size(target_bytes: usize) -> String {
+        let mut out = String::with_capacity(target_bytes + 512);
+        let mut section = 0usize;
+        while out.len() < target_bytes {
+            section += 1;
+            out.push_str(&format!(
+                "## Section {section}\n\nParagraph {section} with **bold**, *italic*, and `inline_code` text to exercise Markdown parsing and block indexing.\n\n- Item A in section {section}\n- Item B in section {section}\n\n```rust\nfn section_{section}() -> usize {{ {section} }}\n```\n\n"
+            ));
+        }
+        out
+    }
+
+    #[test]
+    #[ignore = "repeatable 5 MB document I/O benchmark; run with --ignored --nocapture"]
+    fn bench_document_io_5mb() {
+        let dir = std::env::temp_dir().join(format!("mdx-bench-doc-io-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create bench dir");
+
+        let big_md = generate_markdown_of_size(5 * 1024 * 1024);
+        let big_path = dir.join("big-5mb.md");
+        std::fs::write(&big_path, &big_md).expect("write 5MB file");
+
+        let batch_md = generate_markdown_of_size(512 * 1024);
+        let mut batch_paths = Vec::with_capacity(10);
+        for i in 0..10 {
+            let p = dir.join(format!("batch-{i}.md"));
+            std::fs::write(&p, &batch_md).expect("write batch file");
+            batch_paths.push(p);
+        }
+
+        // 1. Single 5 MB open (async worker)
+        let mut s = State {
+            force_async_doc_io: true,
+            ..Default::default()
+        };
+        let mut tx = Tx::default();
+        let parses_before_open = crate::doc_store::block_store_parse_count_on_current_thread();
+        let t0 = std::time::Instant::now();
+        load_file(&mut s, &big_path);
+        let open_ui_dispatch = t0.elapsed();
+        assert_eq!(
+            crate::doc_store::block_store_parse_count_on_current_thread(),
+            parses_before_open
+        );
+        s.doc_io_worker.flush();
+        let t0_commit = std::time::Instant::now();
+        assert!(s.apply_completed_document_io(&mut tx));
+        let open_ui_commit = t0_commit.elapsed();
+        let open_total = t0.elapsed();
+        assert_eq!(
+            crate::doc_store::block_store_parse_count_on_current_thread(),
+            parses_before_open
+        );
+        assert_eq!(s.tabs.len(), 1);
+        assert!(s.active_document().is_some());
+
+        // 2. Single 5 MB reload (async worker)
+        let tab_id = s.active_tab().id;
+        let parses_before_reload = crate::doc_store::block_store_parse_count_on_current_thread();
+        let t1 = std::time::Instant::now();
+        assert!(reload_tab_from_disk_force(&mut s, tab_id, &mut tx));
+        let reload_ui_dispatch = t1.elapsed();
+        s.doc_io_worker.flush();
+        let t1_commit = std::time::Instant::now();
+        assert!(s.apply_completed_document_io(&mut tx));
+        let reload_ui_commit = t1_commit.elapsed();
+        let reload_total = t1.elapsed();
+        assert_eq!(
+            crate::doc_store::block_store_parse_count_on_current_thread(),
+            parses_before_reload
+        );
+
+        // 3. 10-file batch open via open_initial_paths (async worker)
+        let mut s_batch = State {
+            force_async_doc_io: true,
+            ..Default::default()
+        };
+        let parses_before_batch = crate::doc_store::block_store_parse_count_on_current_thread();
+        let t2 = std::time::Instant::now();
+        open_initial_paths(&mut s_batch, &batch_paths);
+        let batch_ui_dispatch = t2.elapsed();
+        s_batch.doc_io_worker.flush();
+        let t2_commit = std::time::Instant::now();
+        assert!(s_batch.apply_completed_document_io(&mut tx));
+        let batch_ui_commit = t2_commit.elapsed();
+        let batch_total = t2.elapsed();
+        assert_eq!(
+            crate::doc_store::block_store_parse_count_on_current_thread(),
+            parses_before_batch
+        );
+        assert_eq!(s_batch.tabs.len(), 10);
+
+        eprintln!(
+            "BENCH POST-FIX (5MB open): ui_dispatch={:.3}ms ui_commit={:.3}ms total={:.2}ms",
+            open_ui_dispatch.as_secs_f64() * 1000.0,
+            open_ui_commit.as_secs_f64() * 1000.0,
+            open_total.as_secs_f64() * 1000.0,
+        );
+        eprintln!(
+            "BENCH POST-FIX (5MB reload): ui_dispatch={:.3}ms ui_commit={:.3}ms total={:.2}ms",
+            reload_ui_dispatch.as_secs_f64() * 1000.0,
+            reload_ui_commit.as_secs_f64() * 1000.0,
+            reload_total.as_secs_f64() * 1000.0,
+        );
+        eprintln!(
+            "BENCH POST-FIX (10x512KB open_initial_paths): ui_dispatch={:.3}ms ui_commit={:.3}ms total={:.2}ms",
+            batch_ui_dispatch.as_secs_f64() * 1000.0,
+            batch_ui_commit.as_secs_f64() * 1000.0,
+            batch_total.as_secs_f64() * 1000.0,
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn document_io_worker_offloads_file_open_and_batches_config_without_ui_parsing() {
+        let dir = std::env::temp_dir().join(format!("mdx-doc-io-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let cfg_path = dir.join("config.json");
+
+        let mut files = Vec::new();
+        for i in 0..4 {
+            let p = dir.join(format!("file-{i}.md"));
+            std::fs::write(&p, format!("# Heading {i}\n\nBody paragraph {i}.\n"))
+                .expect("write temp doc");
+            files.push(p);
+        }
+
+        let mut state = State {
+            force_async_doc_io: true,
+            ..Default::default()
+        };
+        state.load_config(cfg_path.clone(), None);
+
+        let ui_thread = std::thread::current().id();
+        let parses_before = crate::doc_store::block_store_parse_count_on_current_thread();
+
+        // Multi-file open enqueues jobs immediately without parsing on UI thread.
+        open_initial_paths(&mut state, &files);
+        assert_eq!(
+            crate::doc_store::block_store_parse_count_on_current_thread(),
+            parses_before,
+            "open_initial_paths must not parse Markdown synchronously on UI thread"
+        );
+        assert!(state.doc_io_worker.has_worker());
+
+        // Wait for background worker and commit results on UI thread.
+        state.doc_io_worker.flush();
+        assert_eq!(state.doc_io_worker.jobs_completed(), 4);
+        assert_ne!(
+            state.doc_io_worker.last_worker_thread_id(),
+            Some(ui_thread),
+            "file parsing must run on background worker thread"
+        );
+
+        let mut tx = Tx::default();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(
+            crate::doc_store::block_store_parse_count_on_current_thread(),
+            parses_before,
+            "committing completed open jobs must not parse Markdown on UI thread"
+        );
+        assert_eq!(state.tabs.len(), 4);
+        for (i, tab) in state.tabs.iter().enumerate() {
+            let doc = tab.as_document().expect("tab has document");
+            assert_eq!(doc.path(), Some(files[i].as_path()));
+        }
+        state.flush_config_sync();
+        assert_eq!(state.config_write_count(), 1);
+        let expected_recent: Vec<PathBuf> = files.iter().rev().cloned().collect();
+        assert_eq!(state.recent, expected_recent);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reopen_already_open_dirty_file_activates_immediately_without_worker_io() {
+        let dir = std::env::temp_dir().join(format!("mdx-doc-io-dirty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path_a = dir.join("a.md");
+        let path_b = dir.join("b.md");
+        std::fs::write(&path_a, "# A\n\noriginal\n").expect("write a");
+        std::fs::write(&path_b, "# B\n\nother\n").expect("write b");
+
+        let mut state = State::default();
+        load_file(&mut state, &path_a);
+        load_file(&mut state, &path_b);
+        assert_eq!(state.tabs.len(), 2);
+        assert_eq!(state.active, 1);
+
+        // Dirty tab 0 (path_a).
+        {
+            let doc = state.tabs[0].as_document_mut().expect("doc a");
+            doc.cached_dirty = true;
+            doc.edit_rev = doc.edit_rev.wrapping_add(1);
+        }
+
+        // Delete path_a on disk to prove zero disk I/O happens when re-opening a dirty tab!
+        std::fs::remove_file(&path_a).expect("remove a");
+
+        state.force_async_doc_io = true;
+        let parses_before = crate::doc_store::block_store_parse_count_on_current_thread();
+        let jobs_before = state.doc_io_worker.jobs_completed();
+
+        load_file(&mut state, &path_a);
+
+        assert_eq!(state.active, 0, "dirty tab should activate immediately");
+        assert!(state.error.is_none(), "no disk read error should occur");
+        assert!(!state.doc_io_worker.has_worker(), "no worker job spawned");
+        assert_eq!(state.doc_io_worker.jobs_completed(), jobs_before);
+        assert_eq!(
+            crate::doc_store::block_store_parse_count_on_current_thread(),
+            parses_before
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn document_io_worker_reloads_off_ui_thread_and_preserves_find_matches() {
+        let dir = std::env::temp_dir().join(format!("mdx-doc-io-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("reload.md");
+        std::fs::write(&path, "# Title\n\nneedle one\n").expect("write v1");
+
+        let mut state = State::default();
+        load_file(&mut state, &path);
+        let tab_id = state.active_tab().id;
+        {
+            let doc = state.active_document_mut().expect("active doc");
+            doc.find_replace.open = true;
+            doc.find_replace.query = rune::TextEdit::new("needle");
+            doc.sync_find_matches();
+            assert_eq!(doc.find_replace.matches.len(), 1);
+        }
+
+        // Update file on disk with two matches.
+        std::fs::write(&path, "# Title\n\nneedle one\n\nneedle two\n").expect("write v2");
+
+        state.force_async_doc_io = true;
+        let mut tx = Tx::default();
+        let parses_before = crate::doc_store::block_store_parse_count_on_current_thread();
+
+        assert!(reload_tab_from_disk_force(&mut state, tab_id, &mut tx));
+        assert_eq!(
+            crate::doc_store::block_store_parse_count_on_current_thread(),
+            parses_before,
+            "reload must not parse Markdown on UI thread"
+        );
+
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(
+            crate::doc_store::block_store_parse_count_on_current_thread(),
+            parses_before
+        );
+        let doc = state.active_document().expect("active doc");
+        assert_eq!(doc.find_replace.matches.len(), 2);
+        assert!(!doc.is_dirty());
+        assert!(state.error.is_none());
+
+        // Read error on reload surfaces localized error_read_file without losing content.
+        std::fs::remove_file(&path).expect("delete file");
+        assert!(reload_tab_from_disk_force(&mut state, tab_id, &mut tx));
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert!(state.error.is_some());
+        assert_eq!(
+            state
+                .active_document()
+                .expect("doc preserved")
+                .find_replace
+                .matches
+                .len(),
+            2
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_reload_completions_are_discarded_safely() {
+        let dir = std::env::temp_dir().join(format!("mdx-doc-io-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("stale.md");
+        std::fs::write(&path, "# Initial\n\nfirst\n").expect("write initial");
+
+        let mut state = State::default();
+        load_file(&mut state, &path);
+        let tab_id = state.active_tab().id;
+        state.force_async_doc_io = true;
+        let mut tx = Tx::default();
+
+        // 1. User edits document (edit_rev changes) while reload is in flight.
+        std::fs::write(&path, "# Disk Version\n\noverwritten\n").expect("write disk");
+        assert!(reload_tab_from_disk_force(&mut state, tab_id, &mut tx));
+        state.doc_io_worker.flush();
+        {
+            let doc = state.active_document_mut().expect("doc");
+            doc.edit_rev = doc.edit_rev.wrapping_add(1);
+            doc.cached_dirty = true;
+        }
+        assert!(
+            !state.apply_completed_document_io(&mut tx),
+            "stale reload after edit_rev increment must be discarded"
+        );
+        assert!(state.active_document().expect("doc").is_dirty());
+
+        // 2. User toggles DocumentMode while reload is in flight.
+        assert!(reload_tab_from_disk_force(&mut state, tab_id, &mut tx));
+        state.doc_io_worker.flush();
+        {
+            let doc = state.active_document_mut().expect("doc");
+            doc.mode = DocumentMode::Source;
+        }
+        assert!(
+            !state.apply_completed_document_io(&mut tx),
+            "stale reload after mode change must be discarded"
+        );
+
+        // 3. Newer reload supersedes an older generation.
+        assert!(reload_tab_from_disk_force(&mut state, tab_id, &mut tx));
+        state.doc_io_worker.flush();
+        std::fs::write(&path, "# Newest Disk Version\n").expect("write newest");
+        assert!(reload_tab_from_disk_force(&mut state, tab_id, &mut tx));
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert!(
+            state
+                .active_document()
+                .expect("doc")
+                .edit
+                .text
+                .contains("Newest Disk Version")
+        );
+
+        // 4. Tab closed while reload is in flight.
+        assert!(reload_tab_from_disk_force(&mut state, tab_id, &mut tx));
+        state.doc_io_worker.flush();
+        state.close_tab_by_id(&tab_id.to_string());
+        assert!(
+            !state.apply_completed_document_io(&mut tx),
+            "reload for closed tab must be discarded"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_external_paths_async_batches_config_and_discards_closed_window() {
+        let dir = std::env::temp_dir().join(format!("mdx-doc-io-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let cfg_path = dir.join("config.json");
+
+        let mut files = Vec::new();
+        for i in 0..3 {
+            let p = dir.join(format!("ext-{i}.md"));
+            std::fs::write(&p, format!("# External {i}\n")).expect("write ext");
+            files.push(p);
+        }
+
+        let mut state = State {
+            force_async_doc_io: true,
+            ..Default::default()
+        };
+        state.load_config(cfg_path.clone(), None);
+        let mut tx = Tx::default();
+
+        let parses_before = crate::doc_store::block_store_parse_count_on_current_thread();
+        windows::open_external_paths(&mut state, &files, &mut tx);
+        assert_eq!(
+            crate::doc_store::block_store_parse_count_on_current_thread(),
+            parses_before,
+            "open_external_paths must not parse Markdown on UI thread"
+        );
+
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(state.tabs.len(), 3);
+        state.flush_config_sync();
+        assert_eq!(state.config_write_count(), 1);
+
+        // Enqueue an open into a window that closes before the worker finishes.
+        let extra = dir.join("extra.md");
+        std::fs::write(&extra, "# Extra\n").expect("write extra");
+        load_file(&mut state, &extra);
+        state.doc_io_worker.flush();
+        if let Some(meta) = state.window_meta.get_mut(windows::PRIMARY_WINDOW_KEY) {
+            meta.open = false;
+        }
+        assert!(
+            !state.apply_completed_document_io(&mut tx),
+            "open result for closed window must be discarded"
+        );
+        assert_eq!(state.tabs.len(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
