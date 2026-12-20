@@ -17,7 +17,10 @@ use rune_kit::{
 };
 
 use crate::default_editor::DefaultEditorStatus;
-use crate::i18n::{Language, error_set_default_editor, shortcut_conflict_message, strings};
+use crate::i18n::{
+    Language, error_set_default_editor, shortcut_conflict_message, shortcut_invalid_key_message,
+    shortcut_recording_label, strings,
+};
 use crate::shortcuts::{ShortcutAction, ShortcutConfig};
 use crate::{State, horizontal_rule, kit, vertical_rule};
 
@@ -413,6 +416,12 @@ pub fn apply_fonts(appearance: &AppearanceSettings, tx: &mut Tx) {
     tx.set_font_families(sans, mono);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortcutRecordingError {
+    Conflict(ShortcutAction, ShortcutAction),
+    InvalidKey(ShortcutAction),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SettingsDialogState {
     pub section: SettingsSection,
@@ -420,7 +429,7 @@ pub struct SettingsDialogState {
     pub base_font_picker: ComboboxState,
     pub default_editor: DefaultEditorUiState,
     pub recording_shortcut: Option<ShortcutAction>,
-    pub shortcut_conflict: Option<(ShortcutAction, ShortcutAction)>,
+    pub shortcut_error: Option<ShortcutRecordingError>,
 }
 
 struct BundledFamilyEntry {
@@ -927,7 +936,7 @@ pub fn settings_dialog(
                 .on_press(|s: &mut State| {
                     if let Some(dialog) = &mut s.settings {
                         dialog.recording_shortcut = None;
-                        dialog.shortcut_conflict = None;
+                        dialog.shortcut_error = None;
                         dialog.section = SettingsSection::Appearance;
                     }
                 })
@@ -960,7 +969,7 @@ pub fn settings_dialog(
                         dialog.code_font_picker.close();
                         dialog.base_font_picker.close();
                         dialog.recording_shortcut = None;
-                        dialog.shortcut_conflict = None;
+                        dialog.shortcut_error = None;
                         dialog.section = SettingsSection::General;
                     }
                 })
@@ -993,7 +1002,7 @@ pub fn settings_dialog(
                         dialog.code_font_picker.close();
                         dialog.base_font_picker.close();
                         dialog.recording_shortcut = None;
-                        dialog.shortcut_conflict = None;
+                        dialog.shortcut_error = None;
                         dialog.section = SettingsSection::Shortcuts;
                     }
                 })
@@ -1294,7 +1303,7 @@ pub fn settings_dialog(
                     s.shortcuts.reset_all();
                     if let Some(dialog) = &mut s.settings {
                         dialog.recording_shortcut = None;
-                        dialog.shortcut_conflict = None;
+                        dialog.shortcut_error = None;
                     }
                     s.persist_config();
                 })
@@ -1302,38 +1311,54 @@ pub fn settings_dialog(
                 .key("shortcuts-reset-all");
 
             let mut page = col().w_full().px(28.0).py(22.0).gap(16.0).child(
-                row()
+                col()
                     .w_full()
-                    .center_y()
-                    .justify_between()
+                    .gap(6.0)
                     .child(
-                        text(t.shortcuts)
-                            .font(TextStyle {
-                                size: 15.0,
-                                weight: 600.0,
-                                ..k.ty.ui_medium
-                            })
-                            .color(k.c.text_base),
+                        row()
+                            .w_full()
+                            .center_y()
+                            .justify_between()
+                            .child(
+                                text(t.shortcuts)
+                                    .font(TextStyle {
+                                        size: 15.0,
+                                        weight: 600.0,
+                                        ..k.ty.ui_medium
+                                    })
+                                    .color(k.c.text_base),
+                            )
+                            .child(reset_all_btn),
                     )
-                    .child(reset_all_btn),
+                    .child(
+                        text(t.shortcut_instructions)
+                            .key("shortcuts-instructions")
+                            .font(k.ty.small)
+                            .color(k.c.text_muted),
+                    ),
             );
 
-            if let Some((_, owner)) = dialog.shortcut_conflict {
-                let conflict_msg = shortcut_conflict_message(lang, owner.label(lang));
+            if let Some(err) = dialog.shortcut_error {
+                let (banner_key, err_msg) = match err {
+                    ShortcutRecordingError::Conflict(_, owner) => (
+                        "shortcut-conflict",
+                        shortcut_conflict_message(lang, owner.label(lang)),
+                    ),
+                    ShortcutRecordingError::InvalidKey(action) => (
+                        "shortcut-invalid",
+                        shortcut_invalid_key_message(lang, action.label(lang)),
+                    ),
+                };
                 page = page.child(crate::ui::alert_banner(
                     row()
-                        .key("shortcut-conflict")
-                        .label(conflict_msg.clone())
+                        .key(banner_key)
+                        .label(err_msg.clone())
                         .w_full()
                         .px(10.0)
                         .py(6.0)
                         .radius(6.0)
                         .fill(k.c.danger.bg)
-                        .child(
-                            text(conflict_msg)
-                                .font(k.ty.ui_compact)
-                                .color(k.c.danger.fg),
-                        ),
+                        .child(text(err_msg).font(k.ty.ui_compact).color(k.c.danger.fg)),
                 ));
             }
 
@@ -1366,7 +1391,7 @@ pub fn settings_dialog(
                                     if dialog.recording_shortcut == Some(action) {
                                         dialog.recording_shortcut = None;
                                     }
-                                    dialog.shortcut_conflict = None;
+                                    dialog.shortcut_error = None;
                                 }
                                 s.persist_config();
                             })
@@ -1391,10 +1416,16 @@ pub fn settings_dialog(
                             .build(k)
                     };
 
+                    let bind_label = if is_recording {
+                        shortcut_recording_label(lang, action.label(lang))
+                    } else {
+                        action.label(lang).to_owned()
+                    };
+
                     let bind_btn = row()
                         .key(format!("shortcut-bind-{}", action.id()))
                         .role("button")
-                        .label(action.label(lang))
+                        .label(bind_label)
                         .focusable(true)
                         .cursor(Cursor::Pointer)
                         .h(28.0)
@@ -1415,7 +1446,7 @@ pub fn settings_dialog(
                         .press(k.c.pressed)
                         .on_press(move |s: &mut State| {
                             if let Some(dialog) = &mut s.settings {
-                                dialog.shortcut_conflict = None;
+                                dialog.shortcut_error = None;
                                 if dialog.recording_shortcut == Some(action) {
                                     dialog.recording_shortcut = None;
                                 } else {
