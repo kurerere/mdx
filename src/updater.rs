@@ -870,8 +870,12 @@ pub fn parse_github_release_with_mode(
     }
 
     let installer_asset = if prefer_windows_installer {
-        expected_windows_installer_suffix_for(os, arch)
-            .and_then(|suffix| release.assets.iter().find(|a| a.name.ends_with(suffix)))
+        expected_windows_installer_suffix_for(os, arch).and_then(|suffix| {
+            release
+                .assets
+                .iter()
+                .find(|a| is_safe_asset_filename(&a.name) && a.name.ends_with(suffix))
+        })
     } else {
         None
     };
@@ -881,7 +885,11 @@ pub fn parse_github_release_with_mode(
             let Some(suffix) = expected_asset_suffix_for(os, arch) else {
                 return Ok(None);
             };
-            let Some(found) = release.assets.iter().find(|a| a.name.ends_with(suffix)) else {
+            let Some(found) = release
+                .assets
+                .iter()
+                .find(|a| is_safe_asset_filename(&a.name) && a.name.ends_with(suffix))
+            else {
                 return Ok(None);
             };
             found
@@ -1211,6 +1219,12 @@ fn download_and_stage_update(
     mut on_progress: impl FnMut(u64, Option<u64>),
     on_installing: impl FnOnce(),
 ) -> Result<(PathBuf, PathBuf, File), String> {
+    if !is_safe_asset_filename(&release.asset_name) {
+        return Err(format!(
+            "Invalid release asset filename `{}`",
+            release.asset_name
+        ));
+    }
     let allow_http = allow_insecure_update_urls();
     validate_update_url(&release.download_url, allow_http)?;
     if release
@@ -1454,6 +1468,14 @@ fn has_unsafe_path_component(path: &Path) -> bool {
             Component::ParentDir | Component::RootDir | Component::Prefix(_)
         )
     })
+}
+
+fn is_safe_asset_filename(name: &str) -> bool {
+    if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\\', '\0', ':']) {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
 }
 
 fn is_safe_single_binary(path: &Path, target_name: &str) -> bool {
@@ -3870,5 +3892,134 @@ mod tests {
             if release.version == "0.2.0" && message.contains("exited unexpectedly")
         ));
         assert_eq!(state.updater.dialog, Some(UpdateDialogKind::Error));
+    }
+
+    #[test]
+    fn is_safe_asset_filename_accepts_flat_names_and_rejects_traversal_or_paths() {
+        for valid in [
+            "mdx-v0.2.0-linux-x86_64.tar.gz",
+            "mdx-v0.2.0-windows-x86_64.zip",
+            "mdx-v0.2.0-windows-x86_64-setup.exe",
+            "mdx-v0.2.0-macos-aarch64.tar.gz",
+        ] {
+            assert!(
+                is_safe_asset_filename(valid),
+                "expected valid asset filename `{valid}` to be accepted"
+            );
+        }
+
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "mdx\0-v0.2.0-linux-x86_64.tar.gz",
+            "../mdx-v0.2.0-linux-x86_64.tar.gz",
+            "..\\mdx-v0.2.0-windows-x86_64.zip",
+            "dir/mdx-v0.2.0-linux-x86_64.tar.gz",
+            "dir\\mdx-v0.2.0-windows-x86_64.zip",
+            "/tmp/mdx-v0.2.0-linux-x86_64.tar.gz",
+            r"C:\tmp\mdx-v0.2.0-windows-x86_64.zip",
+            "C:mdx-v0.2.0-windows-x86_64.zip",
+            r"\\server\share\mdx-v0.2.0-windows-x86_64.zip",
+        ] {
+            assert!(
+                !is_safe_asset_filename(invalid),
+                "expected unsafe asset filename `{invalid}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_github_release_with_mode_rejects_unsafe_asset_filenames() {
+        let unsafe_names = [
+            "../mdx-v0.2.0-windows-x86_64.zip",
+            "..\\mdx-v0.2.0-windows-x86_64.zip",
+            "nested/mdx-v0.2.0-windows-x86_64.zip",
+            "nested\\mdx-v0.2.0-windows-x86_64.zip",
+            "/tmp/mdx-v0.2.0-windows-x86_64.zip",
+            "C:mdx-v0.2.0-windows-x86_64.zip",
+            r"C:\tmp\mdx-v0.2.0-windows-x86_64.zip",
+            r"\\server\share\mdx-v0.2.0-windows-x86_64.zip",
+        ];
+
+        for bad_name in unsafe_names {
+            let encoded = serde_json::to_string(bad_name).unwrap();
+            let json = format!(
+                r#"{{
+  "tag_name": "v0.2.0",
+  "draft": false,
+  "prerelease": false,
+  "body": "Security test.",
+  "html_url": "https://github.com/kurerere/mdx/releases/tag/v0.2.0",
+  "assets": [
+    {{
+      "name": {encoded},
+      "browser_download_url": "https://example.test/evil.zip",
+      "size": 123
+    }}
+  ]
+}}"#
+            );
+            let parsed =
+                parse_github_release_with_mode(&json, "0.1.0", "windows", "x86_64", false).unwrap();
+            assert!(
+                parsed.is_none(),
+                "expected unsafe archive asset `{bad_name}` to be ignored"
+            );
+        }
+
+        // Unsafe Windows installer asset is rejected, falling back to a safe zip asset.
+        let mixed = r#"{
+  "tag_name": "v0.2.0",
+  "draft": false,
+  "prerelease": false,
+  "body": "Mixed assets test.",
+  "html_url": "https://github.com/kurerere/mdx/releases/tag/v0.2.0",
+  "assets": [
+    {
+      "name": "../mdx-v0.2.0-windows-x86_64-setup.exe",
+      "browser_download_url": "https://example.test/evil-setup.exe",
+      "size": 111
+    },
+    {
+      "name": "nested/mdx-v0.2.0-windows-x86_64.zip",
+      "browser_download_url": "https://example.test/evil.zip",
+      "size": 222
+    },
+    {
+      "name": "mdx-v0.2.0-windows-x86_64.zip",
+      "browser_download_url": "https://example.test/mdx-v0.2.0-windows-x86_64.zip",
+      "size": 333
+    }
+  ]
+}"#;
+        let parsed = parse_github_release_with_mode(mixed, "0.1.0", "windows", "x86_64", true)
+            .unwrap()
+            .expect("should skip unsafe assets and select safe fallback");
+        assert_eq!(parsed.asset_name, "mdx-v0.2.0-windows-x86_64.zip");
+        assert_eq!(parsed.asset_size, Some(333));
+    }
+
+    #[test]
+    fn download_and_stage_update_rejects_unsafe_asset_filename_before_staging() {
+        let cancel = AtomicBool::new(false);
+        for bad_name in [
+            "../escape-linux-x86_64.tar.gz",
+            "dir/escape-linux-x86_64.tar.gz",
+            "dir\\escape-windows-x86_64.zip",
+            "/tmp/escape-linux-x86_64.tar.gz",
+            "C:escape-windows-x86_64.zip",
+            r"\\server\share\escape-windows-x86_64.zip",
+        ] {
+            let mut release = test_release_info();
+            release.asset_name = bad_name.to_owned();
+            release.checksum_url = Some("https://example.test/SHA256SUMS.txt".to_owned());
+            let err = download_and_stage_update(&release, &cancel, false, |_, _| {}, || {})
+                .expect_err("unsafe asset_name must fail before staging");
+            assert!(
+                err.contains("Invalid release asset filename"),
+                "unexpected error for `{bad_name}`: {err}"
+            );
+        }
     }
 }
