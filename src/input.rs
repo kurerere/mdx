@@ -3,6 +3,7 @@ use crate::document::*;
 use crate::format::{self};
 use crate::rich_md::{EditorBlock, RichBlockKind, split_rich_edit};
 use crate::selection;
+use crate::settings::ShortcutRecordingError;
 use crate::shortcuts::{ShortcutAction, chord_from_event};
 use rune::{Key, KeyEvent, Tx};
 
@@ -26,27 +27,41 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if matches!(ev.key, Key::Modifier { .. }) {
             return true;
         }
-        if ev.key == Key::Escape && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift
+        if ev.key == Key::Tab && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo {
+            if let Some(dialog) = &mut s.settings {
+                dialog.recording_shortcut = None;
+                dialog.shortcut_error = None;
+            }
+            return false;
+        }
+        if ev.key == Key::Escape
+            && !ev.mods.cmd
+            && !ev.mods.ctrl
+            && !ev.mods.alt
+            && !ev.mods.shift
+            && !ev.mods.logo
         {
             if let Some(dialog) = &mut s.settings {
                 dialog.recording_shortcut = None;
-                dialog.shortcut_conflict = None;
+                dialog.shortcut_error = None;
             }
             return true;
         }
         if let Some(chord) = chord_from_event(ev, tx) {
             if let Some(owner) = s.shortcuts.find_conflict(action, chord) {
                 if let Some(dialog) = &mut s.settings {
-                    dialog.shortcut_conflict = Some((action, owner));
+                    dialog.shortcut_error = Some(ShortcutRecordingError::Conflict(action, owner));
                 }
             } else {
                 s.shortcuts.set(action, Some(chord));
                 if let Some(dialog) = &mut s.settings {
                     dialog.recording_shortcut = None;
-                    dialog.shortcut_conflict = None;
+                    dialog.shortcut_error = None;
                 }
                 s.persist_config();
             }
+        } else if let Some(dialog) = &mut s.settings {
+            dialog.shortcut_error = Some(ShortcutRecordingError::InvalidKey(action));
         }
         return true;
     }

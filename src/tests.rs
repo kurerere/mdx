@@ -8565,26 +8565,54 @@ let c = 3;
             },
         ));
         click(&mut rt, "settings-nav-shortcuts");
+        assert!(rt.find("shortcuts-instructions").is_some());
         assert!(rt.find("shortcut-row-find").is_some());
         assert!(rt.find("shortcut-row-replace").is_some());
         assert!(rt.find("shortcut-row-reload").is_some());
         assert!(!element_info(&rt, "shortcuts-reset-all").focusable);
 
-        // Start recording Reload shortcut.
+        // Start recording Reload shortcut and verify accessible recording label.
         click(&mut rt, "shortcut-bind-reload");
+        assert_eq!(
+            rt.state.settings.as_ref().unwrap().recording_shortcut,
+            Some(crate::shortcuts::ShortcutAction::Reload)
+        );
+        let lang = rt.state.appearance.language;
+        let reload_label = crate::shortcuts::ShortcutAction::Reload.label(lang);
+        assert_eq!(
+            element_info(&rt, "shortcut-bind-reload").label.as_deref(),
+            Some(crate::i18n::shortcut_recording_label(lang, reload_label).as_str())
+        );
+
+        // Pure modifier key press stays in recording mode without showing an error.
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Modifier {
+                    modifier: rune::Modifier::ControlLeft,
+                    pressed: true,
+                },
+                mods: Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                },
+            },
+        ));
+        assert!(rt.find("shortcut-conflict").is_none());
+        assert!(rt.find("shortcut-invalid").is_none());
         assert_eq!(
             rt.state.settings.as_ref().unwrap().recording_shortcut,
             Some(crate::shortcuts::ShortcutAction::Reload)
         );
 
         // Attempting to bind Ctrl+F (assigned to Find) reports conflict and keeps recording.
-        dispatch_key(
+        assert!(dispatch_key(
             &mut rt,
             KeyEvent {
                 key: Key::Command('f'),
                 mods: cmd_mods,
             },
-        );
+        ));
         assert!(rt.find("shortcut-conflict").is_some());
         assert_eq!(
             rt.state.settings.as_ref().unwrap().recording_shortcut,
@@ -8597,13 +8625,25 @@ let c = 3;
             "mod+r"
         );
 
-        // Bare letter without modifier is ignored during recording.
-        dispatch_key(
+        // Bare letter without modifier reports invalid-key error and keeps recording active.
+        assert!(dispatch_key(
             &mut rt,
             KeyEvent {
                 key: Key::Text("k".into()),
                 mods: Mods::default(),
             },
+        ));
+        assert!(rt.find("shortcut-conflict").is_none());
+        let invalid_banner = element_info(&rt, "shortcut-invalid");
+        assert_eq!(invalid_banner.role, "alert");
+        assert!(!invalid_banner.focusable);
+        assert_eq!(
+            invalid_banner.label.as_deref(),
+            Some(crate::i18n::shortcut_invalid_key_message(lang, reload_label).as_str())
+        );
+        assert_eq!(
+            rt.state.settings.as_ref().unwrap().recording_shortcut,
+            Some(crate::shortcuts::ShortcutAction::Reload)
         );
         assert_eq!(
             rt.state
@@ -8612,28 +8652,124 @@ let c = 3;
             "mod+r"
         );
 
-        // Pressing Escape cancels recording without closing Settings.
-        dispatch_key(
+        // Shift-only key also reports invalid-key error and keeps recording active.
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("K".into()),
+                mods: Mods {
+                    shift: true,
+                    ..Mods::default()
+                },
+            },
+        ));
+        assert!(rt.find("shortcut-invalid").is_some());
+        assert_eq!(
+            rt.state.settings.as_ref().unwrap().recording_shortcut,
+            Some(crate::shortcuts::ShortcutAction::Reload)
+        );
+
+        // Unmodified Tab cancels recording, clears errors, and returns false so focus can move.
+        assert!(!dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Tab,
+                mods: Mods::default(),
+            },
+        ));
+        assert!(rt.state.settings.is_some());
+        assert_eq!(rt.state.settings.as_ref().unwrap().recording_shortcut, None);
+        assert!(rt.find("shortcut-invalid").is_none());
+        assert!(rt.find("shortcut-conflict").is_none());
+        assert_eq!(
+            element_info(&rt, "shortcut-bind-reload").label.as_deref(),
+            Some(reload_label)
+        );
+
+        // Shift+Tab also cancels recording, clears errors, and returns false.
+        click(&mut rt, "shortcut-bind-reload");
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("k".into()),
+                mods: Mods::default(),
+            },
+        ));
+        assert!(rt.find("shortcut-invalid").is_some());
+        assert!(!dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Tab,
+                mods: Mods {
+                    shift: true,
+                    ..Mods::default()
+                },
+            },
+        ));
+        assert_eq!(rt.state.settings.as_ref().unwrap().recording_shortcut, None);
+        assert!(rt.find("shortcut-invalid").is_none());
+
+        // Pressing Escape cancels recording, clears errors, and returns true without closing Settings.
+        click(&mut rt, "shortcut-bind-reload");
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("k".into()),
+                mods: Mods::default(),
+            },
+        ));
+        assert!(rt.find("shortcut-invalid").is_some());
+        assert!(dispatch_key(
             &mut rt,
             KeyEvent {
                 key: Key::Escape,
                 mods: Mods::default(),
             },
-        );
+        ));
         assert!(rt.state.settings.is_some());
         assert_eq!(rt.state.settings.as_ref().unwrap().recording_shortcut, None);
+        assert!(rt.find("shortcut-invalid").is_none());
         assert!(rt.find("shortcut-conflict").is_none());
 
-        // Re-record Reload to F5 and verify persistence.
+        // Modified Tab (Alt+Tab) is still captured as a shortcut chord rather than focus exit.
         click(&mut rt, "shortcut-bind-reload");
-        dispatch_key(
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Tab,
+                mods: Mods {
+                    alt: true,
+                    ..Mods::default()
+                },
+            },
+        ));
+        assert_eq!(rt.state.settings.as_ref().unwrap().recording_shortcut, None);
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Reload),
+            "alt+tab"
+        );
+
+        // Re-record Reload to F5 after an invalid key and verify error clears and binding persists.
+        click(&mut rt, "shortcut-bind-reload");
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("k".into()),
+                mods: Mods::default(),
+            },
+        ));
+        assert!(rt.find("shortcut-invalid").is_some());
+        assert!(dispatch_key(
             &mut rt,
             KeyEvent {
                 key: Key::Function(5),
                 mods: Mods::default(),
             },
-        );
+        ));
         assert_eq!(rt.state.settings.as_ref().unwrap().recording_shortcut, None);
+        assert!(rt.find("shortcut-invalid").is_none());
         assert_eq!(
             rt.state
                 .shortcuts
