@@ -2,7 +2,7 @@ use std::borrow::Cow;
 #[cfg(test)]
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::{self, Write as _};
 use std::io;
 use std::ops::Range;
@@ -719,6 +719,7 @@ struct CachedSearchEntry {
 
 struct SearchTextCache {
     entries: HashMap<u64, CachedSearchEntry>,
+    lru_queue: VecDeque<(u64, u64)>,
     total_bytes: usize,
     max_bytes: usize,
     tick: u64,
@@ -728,6 +729,7 @@ impl Default for SearchTextCache {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
+            lru_queue: VecDeque::new(),
             total_bytes: 0,
             max_bytes: MAX_CACHED_SEARCH_BYTES,
             tick: 0,
@@ -739,7 +741,10 @@ impl SearchTextCache {
     fn touch(&mut self, block_id: u64) -> bool {
         if let Some(entry) = self.entries.get_mut(&block_id) {
             self.tick = self.tick.wrapping_add(1);
-            entry.last_tick = self.tick;
+            let tick = self.tick;
+            entry.last_tick = tick;
+            self.lru_queue.push_back((block_id, tick));
+            self.maybe_compact_lru_queue();
             true
         } else {
             false
@@ -761,32 +766,59 @@ impl SearchTextCache {
             self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
         }
         self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.lru_queue.push_back((block_id, tick));
         self.evict_over_budget(Some(block_id));
     }
 
     fn evict_over_budget(&mut self, protected_id: Option<u64>) {
+        let mut deferred_protected = None;
         while self.total_bytes > self.max_bytes {
-            let evict_id = self
-                .entries
-                .iter()
-                .filter(|&(&cid, _)| Some(cid) != protected_id)
-                .min_by_key(|(_, entry)| entry.last_tick)
-                .map(|(&cid, _)| cid);
-            let Some(eid) = evict_id else {
+            let Some((cid, queued_tick)) = self.lru_queue.pop_front() else {
                 break;
             };
-            self.remove(eid);
+            let is_live = self
+                .entries
+                .get(&cid)
+                .is_some_and(|entry| entry.last_tick == queued_tick);
+            if !is_live {
+                continue;
+            }
+            if Some(cid) == protected_id {
+                deferred_protected = Some((cid, queued_tick));
+                continue;
+            }
+            self.remove(cid);
         }
+        if let Some(protected) = deferred_protected {
+            self.lru_queue.push_front(protected);
+        }
+        self.maybe_compact_lru_queue();
+    }
+
+    fn maybe_compact_lru_queue(&mut self) {
+        let limit = self.entries.len().saturating_mul(2).max(64);
+        if self.lru_queue.len() <= limit {
+            return;
+        }
+        self.lru_queue.retain(|&(cid, queued_tick)| {
+            self.entries
+                .get(&cid)
+                .is_some_and(|entry| entry.last_tick == queued_tick)
+        });
     }
 
     fn remove(&mut self, block_id: u64) {
         if let Some(removed) = self.entries.remove(&block_id) {
             self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            if self.entries.is_empty() {
+                self.lru_queue.clear();
+            }
         }
     }
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.lru_queue.clear();
         self.total_bytes = 0;
         self.tick = 0;
     }
@@ -794,6 +826,11 @@ impl SearchTextCache {
     #[cfg(test)]
     fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn lru_queue_len(&self) -> usize {
+        self.lru_queue.len()
     }
 
     #[cfg(test)]
@@ -4091,6 +4128,82 @@ mod tests {
     }
 
     #[test]
+    fn search_cache_compacts_stale_entries_on_repeated_touches() {
+        let mut cache = SearchTextCache::default();
+        cache.set_max_bytes(1024);
+
+        cache.insert(1, CachedSearchText::Rich("a".repeat(100)));
+        cache.insert(2, CachedSearchText::Rich("b".repeat(100)));
+        cache.insert(3, CachedSearchText::Rich("c".repeat(100)));
+
+        // Repeatedly touch entry 1 while staying well below max_bytes.
+        for _ in 0..300 {
+            assert!(cache.touch(1));
+            assert!(
+                cache.lru_queue_len() <= cache.len().saturating_mul(2).max(64),
+                "stale queue entries must stay bounded on repeated touches"
+            );
+        }
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.total_bytes, 300);
+
+        // Force eviction of the oldest entry: entry 2 (not repeatedly-touched 1) must be evicted.
+        cache.set_max_bytes(250);
+        assert!(cache.contains_key(1));
+        assert!(!cache.contains_key(2));
+        assert!(cache.contains_key(3));
+        assert_eq!(cache.total_bytes, 200);
+
+        // Clear resets both entries and lru_queue.
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.lru_queue_len(), 0);
+        assert_eq!(cache.total_bytes, 0);
+    }
+
+    #[test]
+    fn search_cache_evict_preserves_protected_entry_and_lru_order() {
+        let mut cache = SearchTextCache::default();
+        cache.set_max_bytes(400);
+
+        // Insert 1 (oldest), 2, 3, 4 (newest), 100 bytes each.
+        for id in 1..=4 {
+            cache.insert(id, CachedSearchText::Rich("x".repeat(100)));
+        }
+        assert_eq!(cache.total_bytes, 400);
+
+        // Lower max_bytes to 200 while protecting the oldest entry (1).
+        // Eviction must skip 1, evict 2 and 3, keep 1 and 4, and keep 1 tracked ahead of 4.
+        cache.max_bytes = 200;
+        cache.evict_over_budget(Some(1));
+        assert!(cache.contains_key(1));
+        assert!(!cache.contains_key(2));
+        assert!(!cache.contains_key(3));
+        assert!(cache.contains_key(4));
+        assert_eq!(cache.total_bytes, 200);
+
+        // Subsequent eviction without protection must evict 1 (older) before 4 (newer).
+        cache.set_max_bytes(100);
+        assert!(!cache.contains_key(1));
+        assert!(cache.contains_key(4));
+        assert_eq!(cache.total_bytes, 100);
+
+        // Protecting the only entry when it alone exceeds max_bytes must terminate and keep it tracked.
+        cache.insert(5, CachedSearchText::Rich("y".repeat(250)));
+        assert!(!cache.contains_key(4));
+        assert!(cache.contains_key(5));
+        assert_eq!(cache.total_bytes, 250);
+        assert_eq!(cache.lru_queue_len(), 1);
+
+        // Unprotected eviction can now evict entry 5 because it stayed in lru_queue.
+        cache.evict_over_budget(None);
+        assert!(!cache.contains_key(5));
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.lru_queue_len(), 0);
+        assert_eq!(cache.total_bytes, 0);
+    }
+
+    #[test]
     fn document_close_find_replace_clears_search_cache() {
         let mut md = String::new();
         for i in 0..100 {
@@ -4276,6 +4389,61 @@ mod tests {
             sel_len,
             sel_bytes,
             sel_post,
+        );
+    }
+
+    #[test]
+    #[ignore = "benchmark for SearchTextCache eviction over 2 MiB budget"]
+    fn bench_search_cache_eviction_over_budget() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // 16,000 blocks of ~180 bytes rendered text ≈ 2.88 MiB (> 2 MiB MAX_CACHED_SEARCH_BYTES).
+        let mut md = String::with_capacity(16_000 * 192);
+        for i in 0..16_000 {
+            md.push_str(&format!(
+                "Paragraph {i:05} with **searchable** payload repeated enough times so that scanning every matching block exceeds the two megabyte search cache budget and forces LRU eviction.\n\n"
+            ));
+        }
+
+        let mut pass1_samples = [0u128; 5];
+        let mut pass2_samples = [0u128; 5];
+        let mut last_matches = 0usize;
+        let mut last_cache_len = 0usize;
+        let mut last_cache_bytes = 0usize;
+
+        for idx in 0..pass1_samples.len() {
+            let mut doc = crate::document::OpenDocument::file(
+                md.clone(),
+                std::path::PathBuf::from("bench-eviction.md"),
+            );
+            doc.find_replace.open = true;
+            doc.find_replace.query = TextEdit::new("searchable");
+
+            let t0 = Instant::now();
+            doc.refresh_find_matches();
+            pass1_samples[idx] = t0.elapsed().as_nanos();
+            black_box(&doc.find_replace.matches);
+
+            let t1 = Instant::now();
+            doc.refresh_find_matches();
+            pass2_samples[idx] = t1.elapsed().as_nanos();
+            black_box(&doc.find_replace.matches);
+
+            last_matches = doc.find_replace.matches.len();
+            last_cache_len = doc.blocks.search_cache_len();
+            last_cache_bytes = doc.blocks.search_cache_bytes();
+        }
+
+        pass1_samples.sort_unstable();
+        pass2_samples.sort_unstable();
+        eprintln!(
+            "16000-block (>2 MiB) eviction bench: pass1_median={:.3}ms pass2_median={:.3}ms matches={} cache_len={} cache_bytes={}",
+            pass1_samples[pass1_samples.len() / 2] as f64 / 1e6,
+            pass2_samples[pass2_samples.len() / 2] as f64 / 1e6,
+            last_matches,
+            last_cache_len,
+            last_cache_bytes,
         );
     }
 
