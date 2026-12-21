@@ -140,7 +140,7 @@ impl ShortcutAction {
     pub const fn default_spec(self) -> &'static str {
         match self {
             Self::Find => "mod+f",
-            Self::Replace => "mod+shift+r",
+            Self::Replace => "mod+h",
             Self::Reload => "mod+r",
             Self::FindNext => "mod+g",
             Self::FindPrev => "mod+shift+g",
@@ -476,7 +476,7 @@ mod tests {
         assert!(cfg.is_all_default());
         assert_eq!(cfg.spec(ShortcutAction::Find), "mod+f");
         assert_eq!(cfg.spec(ShortcutAction::Reload), "mod+r");
-        assert_eq!(cfg.spec(ShortcutAction::Replace), "mod+shift+r");
+        assert_eq!(cfg.spec(ShortcutAction::Replace), "mod+h");
         assert_eq!(cfg.spec(ShortcutAction::FindNext), "mod+g");
         assert_eq!(cfg.spec(ShortcutAction::FindPrev), "mod+shift+g");
 
@@ -488,7 +488,7 @@ mod tests {
         let legacy: ShortcutConfig = serde_json::from_str(r#"{"reload":"f5"}"#).unwrap();
         assert_eq!(legacy.spec(ShortcutAction::Reload), "f5");
         assert_eq!(legacy.spec(ShortcutAction::Find), "mod+f");
-        assert_eq!(legacy.spec(ShortcutAction::Replace), "mod+shift+r");
+        assert_eq!(legacy.spec(ShortcutAction::Replace), "mod+h");
         assert_eq!(legacy.spec(ShortcutAction::ToggleOutline), "mod+shift+o");
     }
 

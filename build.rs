@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
-    println!("cargo:rerun-if-changed=assets/icon.ico");
-    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
+    println!("cargo::rerun-if-changed=assets/icon.ico");
+    println!("cargo::rerun-if-env-changed=CARGO_PKG_VERSION");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
@@ -14,7 +14,7 @@ fn main() {
     }
 
     let Some(rc_exe) = find_rc_exe() else {
-        println!("cargo:warning=rc.exe not found; skipping Windows exe icon embedding");
+        println!("cargo::warning=rc.exe not found; skipping Windows exe icon embedding");
         return;
     };
 
@@ -22,7 +22,7 @@ fn main() {
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let ico_path = manifest_dir.join("assets").join("icon.ico");
     if !ico_path.is_file() {
-        println!("cargo:warning=assets/icon.ico not found; skipping Windows exe icon embedding");
+        println!("cargo::warning=assets/icon.ico not found; skipping Windows exe icon embedding");
         return;
     }
 
@@ -82,7 +82,7 @@ fn main() {
         panic!("rc.exe failed with status {status}");
     }
 
-    println!("cargo:rustc-link-arg-bin=mdx={}", res_path.display());
+    println!("cargo::rustc-link-arg-bin=mdx={}", res_path.display());
 }
 
 fn find_rc_exe() -> Option<PathBuf> {
