@@ -352,14 +352,15 @@ pub(crate) fn render_code_editor_card(
     let hairline = k.alpha(c.text_base, if k.dark { 0.18 } else { 0.09 });
     let fill = k.alpha(c.text_base, if k.dark { 0.09 } else { 0.032 });
     let header_fill = k.alpha(c.text_base, if k.dark { 0.12 } else { 0.052 });
-    let copy_source = edit.text.clone();
     let copy_label = if copied { t.copied } else { t.copy };
     let copy_btn = Button::new(copy_label)
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Small)
         .on_press(move |s: &mut State, tx: &mut Tx| {
-            tx.copy(&copy_source);
-            if let Some(document) = s.active_document_mut() {
+            if let Some(document) = s.active_document_mut()
+                && let Some(edit) = find_code_block_mut(&mut document.blocks, block_id)
+            {
+                tx.copy(&edit.text);
                 document.copied_block = Some(block_id);
             }
         })
@@ -386,7 +387,8 @@ pub(crate) fn render_code_editor_card(
         .border_sides([0.0, 0.0, 0.5, 0.0], hairline)
         .child(code_lang_trigger(block_id, language, picker_open, lang, k))
         .child(row().center_y().gap(4.0).child(finish_btn).child(copy_btn));
-    let lines = edit.text.split('\n').count().clamp(3, 24);
+    let lines = edit.text.split('\n').take(24).count().clamp(3, 24);
+    let editor_w = (prose_w.min(760.0) - 1.0).max(120.0);
     let editor = CodeEditor::new(edit)
         .language_opt(language.map(str::to_owned))
         .style(TextStyle {
@@ -396,6 +398,7 @@ pub(crate) fn render_code_editor_card(
         })
         .line_numbers(true)
         .wrap_anywhere(true)
+        .width(Some(editor_w))
         .plain()
         .rows(lines)
         .max_height(460.0)

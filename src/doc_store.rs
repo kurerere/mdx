@@ -14,9 +14,9 @@ use rune::{MAX_LIST_LEVEL, TextEdit};
 use crate::blocks::{code_block_body, detect_fence_with_kind, extract_link_ref_defs};
 use crate::mermaid::{estimate_mermaid_height_lines, is_mermaid_language};
 use crate::rich_md::{
-    BlockKindTag, EditorBlock, RichBlockKind, collapsed_gap_for_tags, line_start_at,
-    markdown_options, new_rich_edit, parse_inline_markdown_with_refs, trim_trailing_line_breaks,
-    write_editor_block_markdown,
+    BlockKindTag, EditorBlock, LinkRefMap, RichBlockKind, collapsed_gap_for_tags, line_start_at,
+    markdown_options, new_rich_edit, parse_inline_markdown_with_refs, parse_link_ref_defs,
+    trim_trailing_line_breaks, write_editor_block_markdown,
 };
 use crate::table::{TableEditState, parse_gfm_table, scan_gfm_table_metrics};
 use crate::{COLLAPSE_LINE_COUNT, COLLAPSED_CODE_HEIGHT};
@@ -699,6 +699,7 @@ impl<'a> SearchableBlock<'a> {
 pub(crate) struct BlockStore {
     raw_source: Arc<str>,
     ref_defs: String,
+    ref_map: LinkRefMap,
     slots: Vec<BlockSlot>,
     id_to_index: HashMap<u64, usize>,
     live_cache: RefCell<LazyBlockCache>,
@@ -715,6 +716,7 @@ impl BlockStore {
         Self {
             raw_source: Arc::from(""),
             ref_defs: String::new(),
+            ref_map: LinkRefMap::default(),
             slots: Vec::new(),
             id_to_index: HashMap::new(),
             live_cache: RefCell::new(LazyBlockCache::default()),
@@ -1422,6 +1424,7 @@ impl BlockStore {
         }
 
         let ref_defs = extract_link_ref_defs(src, &covered_ranges);
+        let ref_map = parse_link_ref_defs(&ref_defs);
         let mut id_to_index = HashMap::with_capacity(slots.len());
         for (idx, slot) in slots.iter().enumerate() {
             id_to_index.insert(slot.id(), idx);
@@ -1429,6 +1432,7 @@ impl BlockStore {
         Self {
             raw_source,
             ref_defs,
+            ref_map,
             slots,
             id_to_index,
             live_cache: RefCell::new(LazyBlockCache::default()),
@@ -1450,6 +1454,7 @@ impl BlockStore {
     pub(crate) fn clear(&mut self) {
         self.raw_source = Arc::from("");
         self.ref_defs.clear();
+        self.ref_map.clear();
         self.slots.clear();
         self.id_to_index.clear();
         self.live_cache.borrow_mut().clear();
@@ -1671,7 +1676,7 @@ impl BlockStore {
                 #[cfg(test)]
                 self.raw_materializations
                     .set(self.raw_materializations.get() + 1);
-                let block = materialize_raw_block(meta, &self.raw_source, &self.ref_defs);
+                let block = materialize_raw_block(meta, &self.raw_source, &self.ref_map);
                 Some(f(&block))
             }
         }
@@ -1698,7 +1703,7 @@ impl BlockStore {
                         #[cfg(test)]
                         self.raw_materializations
                             .set(self.raw_materializations.get() + 1);
-                        let block = materialize_raw_block(meta, &self.raw_source, &self.ref_defs);
+                        let block = materialize_raw_block(meta, &self.raw_source, &self.ref_map);
                         cache.entries.insert(
                             id,
                             CachedLiveBlock {
@@ -1766,7 +1771,7 @@ impl BlockStore {
                     #[cfg(test)]
                     self.raw_materializations
                         .set(self.raw_materializations.get() + 1);
-                    let block = materialize_raw_block(meta, &self.raw_source, &self.ref_defs);
+                    let block = materialize_raw_block(meta, &self.raw_source, &self.ref_map);
                     if let Some(cached) = CachedSearchText::from_editor_block(block) {
                         self.search_cache.borrow_mut().insert(meta.id, cached);
                         if let Some(entry) = self.search_cache.borrow().get(&meta.id) {
@@ -1808,7 +1813,7 @@ impl BlockStore {
                 .entries
                 .remove(&meta.id)
                 .map(|entry| entry.block)
-                .unwrap_or_else(|| materialize_raw_block(meta, &self.raw_source, &self.ref_defs));
+                .unwrap_or_else(|| materialize_raw_block(meta, &self.raw_source, &self.ref_map));
             *slot = BlockSlot::Edited(Box::new(block));
         }
         match slot {
@@ -1927,7 +1932,7 @@ impl BlockStore {
                     .remove(&meta.id)
                     .map(|entry| entry.block)
                     .unwrap_or_else(|| {
-                        materialize_raw_block(&meta, &self.raw_source, &self.ref_defs)
+                        materialize_raw_block(&meta, &self.raw_source, &self.ref_map)
                     }),
             ),
         }
@@ -2574,7 +2579,11 @@ fn strip_quote_continuation_markers(raw: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-fn materialize_raw_block(meta: &RawBlockMeta, raw_source: &str, ref_defs: &str) -> EditorBlock {
+fn materialize_raw_block(
+    meta: &RawBlockMeta,
+    raw_source: &str,
+    ref_map: &LinkRefMap,
+) -> EditorBlock {
     match &meta.summary {
         RawBlockSummary::Rich { kind, .. } => {
             let raw_slice = raw_source.get(meta.source_range.clone()).unwrap_or("");
@@ -2582,9 +2591,9 @@ fn materialize_raw_block(meta: &RawBlockMeta, raw_source: &str, ref_defs: &str) 
                 new_rich_edit("", Vec::new())
             } else if *kind == (RichBlockKind::Quote { heading: None }) {
                 let cleaned = strip_quote_continuation_markers(raw_slice);
-                parse_inline_markdown_with_refs(&cleaned, ref_defs)
+                parse_inline_markdown_with_refs(&cleaned, ref_map)
             } else {
-                parse_inline_markdown_with_refs(raw_slice, ref_defs)
+                parse_inline_markdown_with_refs(raw_slice, ref_map)
             };
             EditorBlock::Rich {
                 id: meta.id,
@@ -3151,5 +3160,145 @@ mod tests {
         // Clearing the store clears the search cache.
         store.clear();
         assert_eq!(store.search_cache_len(), 0);
+        assert!(store.ref_map.is_empty());
+    }
+
+    #[test]
+    fn block_store_resolves_reference_links_images_and_preserves_ref_defs() {
+        let md = concat!(
+            "Paragraph with [full][DOCS], [multi  space][], and [dup].\n\n",
+            "> Quoted ![Logo][IMG] and `arr[DOCS]` and \\[docs\\].\n\n",
+            "Final paragraph with [dup].\n\n",
+            "[docs]: https://example.com/docs \"Docs\"\n",
+            "[Multi Space]: https://example.com/multi\n",
+            "[dup]: https://first.example.com\n",
+            "[DUP]: https://second.example.com\n",
+            "[img]: https://example.com/logo.png\n",
+        );
+
+        let mut next_id = 1u64;
+        let mut store = BlockStore::from_markdown(md.to_owned(), &mut next_id);
+        assert_eq!(store.ref_map.len(), 4);
+        assert_eq!(store.to_markdown(), md);
+
+        // with_block_uncached resolves full, collapsed, and first-wins duplicate links.
+        let marks0 = store
+            .with_block_uncached(0, |b| match b {
+                EditorBlock::Rich { edit, .. } => (edit.text.clone(), edit.marks().to_vec()),
+                _ => panic!("expected rich block 0"),
+            })
+            .unwrap();
+        assert_eq!(marks0.0, "Paragraph with full, multi  space, and dup.");
+        assert_eq!(
+            marks0.1,
+            vec![
+                rune::MarkRange::new(15..19, rune::Mark::Link("https://example.com/docs".into())),
+                rune::MarkRange::new(21..33, rune::Mark::Link("https://example.com/multi".into())),
+                rune::MarkRange::new(39..42, rune::Mark::Link("https://first.example.com".into())),
+            ]
+        );
+
+        // materialize_mut resolves reference image, inline code, and escaped brackets in quote.
+        let quote = store.materialize_mut(1).unwrap();
+        match quote {
+            EditorBlock::Rich { edit, .. } => {
+                assert_eq!(
+                    edit.text,
+                    "Quoted ![Logo](https://example.com/logo.png) and arr[DOCS] and [docs]."
+                );
+                assert_eq!(
+                    edit.marks(),
+                    &[rune::MarkRange::new(49..58, rune::Mark::Code)]
+                );
+            }
+            _ => panic!("expected rich quote block"),
+        }
+
+        // remove_block_taking resolves reference links for uncached raw blocks.
+        let taken = store.remove_block_taking(2).unwrap();
+        match taken {
+            EditorBlock::Rich { edit, .. } => {
+                assert_eq!(edit.text, "Final paragraph with dup.");
+                assert_eq!(
+                    edit.marks(),
+                    &[rune::MarkRange::new(
+                        21..24,
+                        rune::Mark::Link("https://first.example.com".into())
+                    )]
+                );
+            }
+            _ => panic!("expected rich block 2"),
+        }
+
+        store.clear();
+        assert!(store.ref_defs.is_empty());
+        assert!(store.ref_map.is_empty());
+    }
+
+    #[test]
+    fn block_store_materialization_scales_independently_of_ref_defs_size() {
+        fn build_doc(num_blocks: usize, num_defs: usize) -> String {
+            let mut md = String::new();
+            for i in 0..num_blocks {
+                let target = i % num_defs;
+                md.push_str(&format!(
+                    "Block {i} references [link {i}][ref-{target}] and `items[0]`.\n\n"
+                ));
+            }
+            for d in 0..num_defs {
+                md.push_str(&format!(
+                    "[ref-{d}]: https://example.com/path/to/resource/{d} \"Title {d}\"\n"
+                ));
+            }
+            md
+        }
+
+        let num_blocks = 400usize;
+        let small_md = build_doc(num_blocks, 10);
+        let large_md = build_doc(num_blocks, 2_000);
+
+        let mut id_small = 1u64;
+        let small_store = BlockStore::from_markdown(small_md, &mut id_small);
+        assert_eq!(small_store.len(), num_blocks);
+        assert_eq!(small_store.ref_map.len(), 10);
+
+        let mut id_large = 1u64;
+        let large_store = BlockStore::from_markdown(large_md, &mut id_large);
+        assert_eq!(large_store.len(), num_blocks);
+        assert_eq!(large_store.ref_map.len(), 2_000);
+
+        let t_small = std::time::Instant::now();
+        for idx in 0..num_blocks {
+            let ok = small_store
+                .with_block_uncached(
+                    idx,
+                    |b| matches!(b, EditorBlock::Rich { edit, .. } if !edit.marks().is_empty()),
+                )
+                .unwrap_or(false);
+            assert!(ok);
+        }
+        let small_elapsed = t_small.elapsed();
+
+        let t_large = std::time::Instant::now();
+        for idx in 0..num_blocks {
+            let ok = large_store
+                .with_block_uncached(
+                    idx,
+                    |b| matches!(b, EditorBlock::Rich { edit, .. } if !edit.marks().is_empty()),
+                )
+                .unwrap_or(false);
+            assert!(ok);
+        }
+        let large_elapsed = t_large.elapsed();
+
+        // With 200x more reference definitions, O(N * B) per-block materialization must stay
+        // close to O(1) w.r.t. ref_defs size (well below linear 200x growth).
+        assert!(
+            large_elapsed
+                < small_elapsed
+                    .saturating_mul(15)
+                    .max(std::time::Duration::from_millis(250)),
+            "materialization scaled poorly with ref_defs size: small={small_elapsed:?}, large={large_elapsed:?}"
+        );
     }
 }
