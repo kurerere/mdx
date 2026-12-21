@@ -1,12 +1,11 @@
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use rune::{ClipboardContent, Mark, MarkRange, TextEdit};
+use rune::{ClipboardContent, MarkRange, TextEdit};
 
 use crate::doc_store::BlockStore;
 use crate::rich_md::{
-    EditorBlock, RichBlockKind, new_rich_edit, serialize_inline_markdown,
-    write_editor_block_markdown,
+    ActiveSpanFlags, EditorBlock, RichBlockKind, for_each_marked_segment, new_rich_edit,
+    serialize_inline_markdown, write_editor_block_markdown,
 };
 use crate::table::{TableEditState, serialize_table_slice};
 
@@ -276,96 +275,6 @@ fn sanitize_html_link_href(url: &str) -> Option<&str> {
     Some(trimmed)
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct HtmlSpanFlags<'a> {
-    link: Option<&'a str>,
-    bold: bool,
-    italic: bool,
-    strike: bool,
-    code: bool,
-}
-
-#[derive(Clone, Copy)]
-enum HtmlMarkEventKind<'a> {
-    Link { idx: usize, href: Option<&'a str> },
-    Bold,
-    Italic,
-    Strike,
-    Code,
-}
-
-#[derive(Clone, Copy)]
-struct HtmlMarkEvent<'a> {
-    offset: usize,
-    is_enter: bool,
-    kind: HtmlMarkEventKind<'a>,
-}
-
-#[derive(Default)]
-struct ActiveHtmlMarkCounts<'a> {
-    links: BTreeMap<usize, Option<&'a str>>,
-    bold: usize,
-    italic: usize,
-    strike: usize,
-    code: usize,
-}
-
-impl<'a> ActiveHtmlMarkCounts<'a> {
-    fn apply(&mut self, ev: HtmlMarkEvent<'a>) {
-        match ev.kind {
-            HtmlMarkEventKind::Link { idx, href } => {
-                if ev.is_enter {
-                    self.links.insert(idx, href);
-                } else {
-                    self.links.remove(&idx);
-                }
-            }
-            HtmlMarkEventKind::Bold => {
-                if ev.is_enter {
-                    self.bold += 1;
-                } else {
-                    debug_assert!(self.bold > 0);
-                    self.bold = self.bold.saturating_sub(1);
-                }
-            }
-            HtmlMarkEventKind::Italic => {
-                if ev.is_enter {
-                    self.italic += 1;
-                } else {
-                    debug_assert!(self.italic > 0);
-                    self.italic = self.italic.saturating_sub(1);
-                }
-            }
-            HtmlMarkEventKind::Strike => {
-                if ev.is_enter {
-                    self.strike += 1;
-                } else {
-                    debug_assert!(self.strike > 0);
-                    self.strike = self.strike.saturating_sub(1);
-                }
-            }
-            HtmlMarkEventKind::Code => {
-                if ev.is_enter {
-                    self.code += 1;
-                } else {
-                    debug_assert!(self.code > 0);
-                    self.code = self.code.saturating_sub(1);
-                }
-            }
-        }
-    }
-
-    fn flags(&self) -> HtmlSpanFlags<'a> {
-        HtmlSpanFlags {
-            link: self.links.last_key_value().and_then(|(_, &href)| href),
-            bold: self.bold > 0,
-            italic: self.italic > 0,
-            strike: self.strike > 0,
-            code: self.code > 0,
-        }
-    }
-}
-
 pub(crate) fn inline_edit_to_html(edit: &TextEdit) -> String {
     if edit.text.is_empty() {
         return String::new();
@@ -376,78 +285,37 @@ pub(crate) fn inline_edit_to_html(edit: &TextEdit) -> String {
         return out;
     }
 
-    let len = edit.text.len();
-    let marks = edit.marks();
-    let mut events = Vec::with_capacity(marks.len() * 2);
-    for (idx, m) in marks.iter().enumerate() {
-        let s = edit.text.floor_char_boundary(m.start.min(len));
-        let e = edit.text.floor_char_boundary(m.end.min(len));
-        if s >= e {
-            continue;
-        }
-        let kind = match &m.mark {
-            Mark::Link(url) => HtmlMarkEventKind::Link {
-                idx,
-                href: sanitize_html_link_href(url.as_str()),
-            },
-            Mark::Bold => HtmlMarkEventKind::Bold,
-            Mark::Italic => HtmlMarkEventKind::Italic,
-            Mark::Strike => HtmlMarkEventKind::Strike,
-            Mark::Code => HtmlMarkEventKind::Code,
-            _ => continue,
+    let mut out = String::with_capacity(edit.text.len() + 32);
+    let mut prev = ActiveSpanFlags::default();
+
+    let close_flags =
+        |cur: &ActiveSpanFlags<'_>, target: &ActiveSpanFlags<'_>, buf: &mut String| {
+            if cur.code {
+                buf.push_str("</code>");
+            }
+            let close_link = cur.link != target.link;
+            let close_bold = cur.bold && (!target.bold || close_link);
+            let close_italic = cur.italic && (!target.italic || close_bold);
+            let close_strike = cur.strike && (!target.strike || close_italic);
+            if close_strike {
+                buf.push_str("</del>");
+            }
+            if close_italic {
+                buf.push_str("</em>");
+            }
+            if close_bold {
+                buf.push_str("</strong>");
+            }
+            if cur.link.is_some() && close_link {
+                buf.push_str("</a>");
+            }
         };
-        events.push(HtmlMarkEvent {
-            offset: s,
-            is_enter: true,
-            kind,
-        });
-        events.push(HtmlMarkEvent {
-            offset: e,
-            is_enter: false,
-            kind,
-        });
-    }
-    events.sort_unstable_by_key(|ev| ev.offset);
 
-    let mut out = String::with_capacity(len + 32);
-    let mut prev = HtmlSpanFlags::default();
-    let mut active = ActiveHtmlMarkCounts::default();
-    let mut event_idx = 0usize;
-
-    let close_flags = |cur: &HtmlSpanFlags<'_>, target: &HtmlSpanFlags<'_>, buf: &mut String| {
-        if cur.code {
-            buf.push_str("</code>");
-        }
-        let close_link = cur.link != target.link;
-        let close_bold = cur.bold && (!target.bold || close_link);
-        let close_italic = cur.italic && (!target.italic || close_bold);
-        let close_strike = cur.strike && (!target.strike || close_italic);
-        if close_strike {
-            buf.push_str("</del>");
-        }
-        if close_italic {
-            buf.push_str("</em>");
-        }
-        if close_bold {
-            buf.push_str("</strong>");
-        }
-        if cur.link.is_some() && close_link {
-            buf.push_str("</a>");
-        }
-    };
-
-    let mut cur = 0usize;
-    while cur < len {
-        while event_idx < events.len() && events[event_idx].offset <= cur {
-            active.apply(events[event_idx]);
-            event_idx += 1;
-        }
-        let seg_end = if event_idx < events.len() {
-            events[event_idx].offset
-        } else {
-            len
+    for_each_marked_segment(edit, |seg, flags| {
+        let next = ActiveSpanFlags {
+            link: flags.link.and_then(sanitize_html_link_href),
+            ..flags
         };
-        let next = active.flags();
 
         close_flags(&prev, &next, &mut out);
 
@@ -476,18 +344,17 @@ pub(crate) fn inline_edit_to_html(edit: &TextEdit) -> String {
             out.push_str("<code>");
         }
 
-        push_escaped_html(&mut out, &edit.text[cur..seg_end]);
-        prev = HtmlSpanFlags {
+        push_escaped_html(&mut out, seg);
+        prev = ActiveSpanFlags {
             code: false,
             ..next
         };
         if next.code {
             out.push_str("</code>");
         }
-        cur = seg_end;
-    }
+    });
 
-    close_flags(&prev, &HtmlSpanFlags::default(), &mut out);
+    close_flags(&prev, &ActiveSpanFlags::default(), &mut out);
     out
 }
 
@@ -1646,9 +1513,9 @@ mod tests {
         boundaries.dedup();
 
         let mut out = String::with_capacity(len + 32);
-        let mut prev = HtmlSpanFlags::default();
+        let mut prev = ActiveSpanFlags::default();
         let close_flags =
-            |cur: &HtmlSpanFlags<'_>, target: &HtmlSpanFlags<'_>, buf: &mut String| {
+            |cur: &ActiveSpanFlags<'_>, target: &ActiveSpanFlags<'_>, buf: &mut String| {
                 if cur.code {
                     buf.push_str("</code>");
                 }
@@ -1676,7 +1543,7 @@ mod tests {
             if s >= e {
                 continue;
             }
-            let mut next = HtmlSpanFlags::default();
+            let mut next = ActiveSpanFlags::default();
             for m in marks {
                 let ms = edit.text.floor_char_boundary(m.start.min(len));
                 let me = edit.text.floor_char_boundary(m.end.min(len));
@@ -1720,7 +1587,7 @@ mod tests {
             }
 
             push_escaped_html(&mut out, &edit.text[s..e]);
-            prev = HtmlSpanFlags {
+            prev = ActiveSpanFlags {
                 code: false,
                 ..next
             };
@@ -1729,7 +1596,7 @@ mod tests {
             }
         }
 
-        close_flags(&prev, &HtmlSpanFlags::default(), &mut out);
+        close_flags(&prev, &ActiveSpanFlags::default(), &mut out);
         out
     }
 
