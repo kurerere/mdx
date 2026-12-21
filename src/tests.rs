@@ -24829,14 +24829,28 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         let addr = listener.local_addr().expect("local addr");
         let server = std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
-                let mut req_buf = [0u8; 1024];
-                let _ = stream.read(&mut req_buf);
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 512];
+                while req_buf.len() < 8192 {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
                 let header = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     png_bytes.len()
                 );
                 let _ = stream.write_all(header.as_bytes());
                 let _ = stream.write_all(&png_bytes);
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
             }
         });
 
@@ -25085,6 +25099,8 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                 .to_path_buf();
             assert!(staged_dir_path.exists());
 
+            // Wait for any background image load of the staged PNG to finish before closing tab.
+            rt.state.image_loader.flush();
             // Close tab without saving -> TempDir drops and cleans up disk directory.
             rt.update(|s, _| {
                 s.tabs.remove(0);
@@ -25132,6 +25148,8 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             });
             rt.frame(1.0 / 60.0);
 
+            // Wait for any background image load of the staged PNG to finish before migrating on Save As.
+            rt.state.image_loader.flush();
             // Trigger Save As to save_path.
             rt.update(|s, _| {
                 let tab_id = s.active_tab().id;

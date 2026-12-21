@@ -614,10 +614,21 @@ pub(crate) fn migrate_staged_images_in_markdown(
                 continue;
             }
             let old_url = src_path.to_string_lossy().replace('\\', "/");
-            let wrapped_old = format!("<{old_url}>");
-            if !rewritten.contains(&old_url) && !rewritten.contains(&wrapped_old) {
-                continue;
+            let canon_url = std::fs::canonicalize(&src_path)
+                .ok()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .filter(|u| u != &old_url);
+            let mut candidate_urls = vec![old_url.clone()];
+            if let Some(canon) = canon_url {
+                candidate_urls.push(canon);
             }
+            let matched_url = candidate_urls
+                .iter()
+                .find(|u| rewritten.contains(u.as_str()) || rewritten.contains(&format!("<{u}>")))
+                .cloned();
+            let Some(matched_old_url) = matched_url else {
+                continue;
+            };
             if !assets_created {
                 std::fs::create_dir_all(&assets_dir)?;
                 assets_created = true;
@@ -642,14 +653,17 @@ pub(crate) fn migrate_staged_images_in_markdown(
             } else {
                 new_url.clone()
             };
-            if rewritten.contains(&wrapped_old) {
-                rewritten = rewritten.replace(&wrapped_old, &new_dest);
-            }
-            if rewritten.contains(&old_url) {
-                rewritten = rewritten.replace(&old_url, &new_dest);
+            for candidate in &candidate_urls {
+                let wrapped = format!("<{candidate}>");
+                if rewritten.contains(&wrapped) {
+                    rewritten = rewritten.replace(&wrapped, &new_dest);
+                }
+                if rewritten.contains(candidate.as_str()) {
+                    rewritten = rewritten.replace(candidate.as_str(), &new_dest);
+                }
             }
             migrated.push(MigratedImage {
-                old_url,
+                old_url: matched_old_url,
                 new_url,
                 old_path: src_path,
                 new_path: dst_path,
