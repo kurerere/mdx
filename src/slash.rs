@@ -254,9 +254,10 @@ pub(crate) fn slash_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                         .a11y_hidden(),
                 );
             }
-            let item = crate::ui::accessible_button(
+            let item = crate::ui::accessible_option_button(
                 item,
                 cmd_label,
+                active_row,
                 true,
                 k,
                 move |s: &mut State, tx: &mut Tx| {
@@ -445,13 +446,10 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
             |id_suffix: &'static str, badge: &'static str, target_kind: RichBlockKind| {
                 let label = convert_choice_label(id_suffix, lang);
                 let active = cur_kind.same_family(target_kind);
-                crate::ui::focusable_button_ring(
+                crate::ui::accessible_option_button(
                     row()
                         .key(format!("block-convert-{id_suffix}"))
-                        .role("button")
-                        .label(label)
                         .help(label)
-                        .focusable(true)
                         .grow(1.0)
                         .min_w(0.0)
                         .h(26.0)
@@ -464,33 +462,35 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                         })
                         .hover(c.hover)
                         .press(c.pressed)
-                        .cursor(Cursor::Pointer)
-                        .on_press(move |s: &mut State, tx: &mut Tx| {
-                            if let Some(doc) = s.active_document_mut() {
-                                let snap = doc.snapshot_block_for_history(block_id);
-                                if let Some(EditorBlock::Rich { kind, edit, .. }) =
-                                    doc.blocks.materialize_mut(idx)
-                                {
-                                    *kind = kind.convert_preserving(target_kind);
-                                    edit.focused = true;
-                                    doc.focused_block = Some(block_id);
-                                }
-                                doc.block_menu = None;
-                                doc.bump_block_rev(block_id);
-                                doc.refresh_block_metadata();
-                                doc.mark_blocks_modified();
-                                doc.record_block_history(snap, false);
-                                s.clear_overlay_focus(OverlayKind::BlockMenu);
-                                tx.focus(format!("rich-block-{block_id}"), false);
-                            }
-                        })
                         .child(
                             text(badge)
                                 .font(TextStyle::new(11.0, 600.0).lh(14.0))
                                 .color(if active { c.text_base } else { c.text_muted })
                                 .a11y_hidden(),
                         ),
+                    label,
+                    active,
+                    true,
                     k,
+                    move |s: &mut State, tx: &mut Tx| {
+                        if let Some(doc) = s.active_document_mut() {
+                            let snap = doc.snapshot_block_for_history(block_id);
+                            if let Some(EditorBlock::Rich { kind, edit, .. }) =
+                                doc.blocks.materialize_mut(idx)
+                            {
+                                *kind = kind.convert_preserving(target_kind);
+                                edit.focused = true;
+                                doc.focused_block = Some(block_id);
+                            }
+                            doc.block_menu = None;
+                            doc.bump_block_rev(block_id);
+                            doc.refresh_block_metadata();
+                            doc.mark_blocks_modified();
+                            doc.record_block_history(snap, false);
+                            s.clear_overlay_focus(OverlayKind::BlockMenu);
+                            tx.focus(format!("rich-block-{block_id}"), false);
+                        }
+                    },
                 )
             };
         let mut grid_row_1 = row().w_full().gap(2.0).center_y();

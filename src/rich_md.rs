@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ops::Range;
 
 #[cfg(test)]
@@ -8,7 +9,7 @@ use rune::{Block, MAX_LIST_LEVEL, Mark, MarkRange, TextEdit};
 use crate::blocks::{FenceKind, serialize_code_block};
 #[cfg(test)]
 use crate::blocks::{code_block_body, detect_fence_with_kind, extract_link_ref_defs};
-use crate::i18n::{Language, strings};
+use crate::i18n::{Language, heading_level_label, nested_block_heading, strings};
 #[cfg(test)]
 use crate::table::parse_gfm_table;
 use crate::table::{TableEditState, serialize_gfm_table};
@@ -67,18 +68,34 @@ impl RichBlockKind {
         }
     }
 
-    pub(crate) fn a11y_label(self, lang: Language) -> &'static str {
+    pub(crate) fn a11y_label(self, lang: Language) -> Cow<'static, str> {
         let t = strings(lang);
         match self {
-            Self::Paragraph => t.slash_paragraph,
-            Self::Heading(1) => t.slash_heading1,
-            Self::Heading(2) => t.slash_heading2,
-            Self::Heading(3) => t.slash_heading3,
-            Self::Heading(_) => t.heading_generic,
-            Self::Quote { .. } => t.slash_quote,
-            Self::Bullet { .. } => t.slash_bullet_list,
-            Self::Numbered { .. } => t.slash_ordered_list,
-            Self::Task { .. } => t.task_item,
+            Self::Paragraph => Cow::Borrowed(t.slash_paragraph),
+            Self::Heading(h) => Cow::Borrowed(heading_level_label(lang, h.clamp(1, 6))),
+            Self::Quote { heading: None } => Cow::Borrowed(t.slash_quote),
+            Self::Quote { heading: Some(h) } => Cow::Owned(nested_block_heading(
+                lang,
+                t.slash_quote,
+                heading_level_label(lang, h.clamp(1, 6)),
+            )),
+            Self::Bullet { heading: None, .. } => Cow::Borrowed(t.slash_bullet_list),
+            Self::Bullet {
+                heading: Some(h), ..
+            } => Cow::Owned(nested_block_heading(
+                lang,
+                t.slash_bullet_list,
+                heading_level_label(lang, h.clamp(1, 6)),
+            )),
+            Self::Numbered { heading: None, .. } => Cow::Borrowed(t.slash_ordered_list),
+            Self::Numbered {
+                heading: Some(h), ..
+            } => Cow::Owned(nested_block_heading(
+                lang,
+                t.slash_ordered_list,
+                heading_level_label(lang, h.clamp(1, 6)),
+            )),
+            Self::Task { .. } => Cow::Borrowed(t.task_item),
         }
     }
 

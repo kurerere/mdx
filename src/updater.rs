@@ -3029,6 +3029,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                 None => format_bytes(downloaded),
             };
 
+            let progress_label = crate::i18n::update_progress_label(lang, pct, &size_label);
             let progress_body = col()
                 .w_full()
                 .px(16.0)
@@ -3041,15 +3042,18 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                         .radius(3.0)
                         .fill(k.c.layer_03)
                         .clip_rounded(3.0)
-                        .child(
+                        .child(crate::ui::accessible_progressbar(
                             el().key("update-dialog-progress-bar")
-                                .role("progressbar")
-                                .label(update_downloading_tooltip(lang, pct))
                                 .h_full()
                                 .w(fill_width)
                                 .radius(3.0)
                                 .fill(k.c.text_base),
-                        ),
+                            progress_label,
+                            f64::from(pct),
+                            0.0,
+                            100.0,
+                            format!("{size_label} ({pct}%)"),
+                        )),
                 )
                 .child(crate::ui::status_region(
                     row()
