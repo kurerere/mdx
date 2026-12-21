@@ -15503,16 +15503,6 @@ let c = 3;
             assert!(numbered_h6.contains(t.slash_ordered_list));
             assert!(numbered_h6.contains(t.heading6));
         }
-
-        // Verify state suffix helper works for both languages.
-        assert_eq!(
-            crate::i18n::label_with_state(Language::En, "Bold", crate::i18n::EN.state_pressed),
-            "Bold (pressed)"
-        );
-        assert_eq!(
-            crate::i18n::label_with_state(Language::Zh, "粗体", crate::i18n::ZH.state_pressed),
-            "粗体（已按下）"
-        );
     }
 
     #[test]

@@ -159,16 +159,8 @@ pub struct Strings {
     pub task_item: &'static str,
     pub dismiss_error: &'static str,
 
-    #[allow(dead_code)]
-    pub state_pressed: &'static str,
-    #[allow(dead_code)]
-    pub state_selected: &'static str,
     pub state_expanded: &'static str,
     pub state_collapsed: &'static str,
-    #[allow(dead_code)]
-    pub state_checked: &'static str,
-    #[allow(dead_code)]
-    pub state_unchecked: &'static str,
 
     pub mermaid_flowchart: &'static str,
     pub mermaid_sequence: &'static str,
@@ -382,12 +374,8 @@ pub static ZH: Strings = Strings {
     task_item: "待办事项",
     dismiss_error: "关闭错误提示",
 
-    state_pressed: "已按下",
-    state_selected: "已选中",
     state_expanded: "已展开",
     state_collapsed: "已收起",
-    state_checked: "已勾选",
-    state_unchecked: "未勾选",
 
     mermaid_flowchart: "Mermaid 流程图",
     mermaid_sequence: "Mermaid 时序图",
@@ -601,12 +589,8 @@ pub static EN: Strings = Strings {
     task_item: "Task",
     dismiss_error: "Dismiss error",
 
-    state_pressed: "pressed",
-    state_selected: "selected",
     state_expanded: "expanded",
     state_collapsed: "collapsed",
-    state_checked: "checked",
-    state_unchecked: "unchecked",
 
     mermaid_flowchart: "Mermaid flowchart",
     mermaid_sequence: "Mermaid sequence diagram",
@@ -920,14 +904,6 @@ pub fn nested_block_heading(lang: Language, container: &str, heading: &str) -> S
     match lang {
         Language::Zh => format!("{container}，{heading}"),
         Language::En => format!("{container}, {heading}"),
-    }
-}
-
-#[allow(dead_code)]
-pub fn label_with_state(lang: Language, label: &str, state: &str) -> String {
-    match lang {
-        Language::Zh => format!("{label}（{state}）"),
-        Language::En => format!("{label} ({state})"),
     }
 }
 
