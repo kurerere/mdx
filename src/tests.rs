@@ -25200,6 +25200,333 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn link_at_offset_finds_covering_link_mark_and_respects_boundaries() {
+        let mut edit = rune::TextEdit::new("Read Docs or Guide now".to_owned());
+        edit.set_marks(vec![
+            rune::MarkRange::new(5..9, rune::Mark::Link("https://docs.example".to_owned())),
+            rune::MarkRange::new(13..18, rune::Mark::Link("guide.md".to_owned())),
+            rune::MarkRange::new(0..22, rune::Mark::Bold),
+        ]);
+
+        assert_eq!(crate::document::link_at_offset(&edit, 0), None);
+        assert_eq!(crate::document::link_at_offset(&edit, 4), None);
+        assert_eq!(
+            crate::document::link_at_offset(&edit, 5),
+            Some("https://docs.example")
+        );
+        assert_eq!(
+            crate::document::link_at_offset(&edit, 8),
+            Some("https://docs.example")
+        );
+        assert_eq!(crate::document::link_at_offset(&edit, 9), None);
+        assert_eq!(crate::document::link_at_offset(&edit, 12), None);
+        assert_eq!(crate::document::link_at_offset(&edit, 13), Some("guide.md"));
+        assert_eq!(crate::document::link_at_offset(&edit, 17), Some("guide.md"));
+        assert_eq!(crate::document::link_at_offset(&edit, 18), None);
+        assert_eq!(crate::document::link_at_offset(&edit, 100), None);
+    }
+
+    #[test]
+    fn resolve_link_target_filters_schemes_and_resolves_relative_markdown() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).expect("create sub");
+        let active_doc = sub.join("index.md");
+        let sibling_md = sub.join("guide.md");
+        let parent_markdown = dir.path().join("notes.markdown");
+        let image_file = sub.join("pic.png");
+        std::fs::write(&active_doc, "# Index\n").expect("write index");
+        std::fs::write(&sibling_md, "# Guide\n").expect("write guide");
+        std::fs::write(&parent_markdown, "# Notes\n").expect("write notes");
+        std::fs::write(&image_file, b"png").expect("write image");
+
+        // Allowed external URL schemes.
+        assert_eq!(
+            crate::document::resolve_link_target("https://example.com/docs", Some(&active_doc)),
+            Some(crate::document::LinkTarget::ExternalUrl(
+                "https://example.com/docs".to_owned()
+            ))
+        );
+        assert_eq!(
+            crate::document::resolve_link_target("  HTTP://EXAMPLE.COM  ", None),
+            Some(crate::document::LinkTarget::ExternalUrl(
+                "HTTP://EXAMPLE.COM".to_owned()
+            ))
+        );
+        assert_eq!(
+            crate::document::resolve_link_target("mailto:hi@example.com", None),
+            Some(crate::document::LinkTarget::ExternalUrl(
+                "mailto:hi@example.com".to_owned()
+            ))
+        );
+
+        // Unsafe or invalid URLs are rejected.
+        for rejected in [
+            "",
+            "   ",
+            "javascript:alert(1)",
+            "  JaVaScRiPt:alert(1) ",
+            "data:text/html,<script>alert(1)</script>",
+            "file:///etc/passwd",
+            "https://example.com/\nfoo",
+            "#section",
+            "//example.com/path",
+        ] {
+            assert_eq!(
+                crate::document::resolve_link_target(rejected, Some(&active_doc)),
+                None,
+                "expected {rejected:?} to be rejected"
+            );
+        }
+
+        // Relative Markdown paths resolve against the active document directory.
+        let expected_sibling =
+            windows::canonicalize_path(&sibling_md).unwrap_or_else(|| sibling_md.clone());
+        let expected_parent =
+            windows::canonicalize_path(&parent_markdown).unwrap_or_else(|| parent_markdown.clone());
+        assert_eq!(
+            crate::document::resolve_link_target("./guide.md#intro", Some(&active_doc)),
+            Some(crate::document::LinkTarget::LocalMarkdown(expected_sibling))
+        );
+        assert_eq!(
+            crate::document::resolve_link_target("../notes.markdown?ref=1", Some(&active_doc)),
+            Some(crate::document::LinkTarget::LocalMarkdown(expected_parent))
+        );
+
+        // Unsaved document, missing file, non-markdown, and absolute paths are ignored.
+        assert_eq!(crate::document::resolve_link_target("guide.md", None), None);
+        assert_eq!(
+            crate::document::resolve_link_target("missing.md", Some(&active_doc)),
+            None
+        );
+        assert_eq!(
+            crate::document::resolve_link_target("pic.png", Some(&active_doc)),
+            None
+        );
+        assert_eq!(
+            crate::document::resolve_link_target(sibling_md.to_str().unwrap(), Some(&active_doc)),
+            None
+        );
+    }
+
+    #[test]
+    fn link_popover_open_button_visibility_enablement_and_local_markdown_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let index_path = dir.path().join("index.md");
+        let guide_path = dir.path().join("guide.md");
+        std::fs::write(&index_path, "Open [Guide](guide.md) here.\n").expect("write index");
+        std::fs::write(&guide_path, "# Guide Page\n").expect("write guide");
+
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &index_path));
+        rt.frame(0.0);
+
+        let block_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            doc.focus_rich_block(block_id, None);
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(block_id)
+            {
+                edit.set_selection(5, 10);
+                edit.focused = true;
+            }
+            doc.open_link_popover(block_id, None, tx);
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.find("link-popover").is_some());
+        let open_info = element_info(&rt, "link-open");
+        assert!(
+            open_info.focusable,
+            "link-open should be enabled for valid relative .md link"
+        );
+
+        // Unsafe scheme disables link-open while keeping the button visible.
+        rt.update(|s, _| {
+            let lp = s
+                .active_document_mut()
+                .unwrap()
+                .link_popover
+                .as_mut()
+                .unwrap();
+            lp.url_edit = rune::TextEdit::new("javascript:alert(1)".to_owned());
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("link-open").is_some());
+        assert!(
+            !element_info(&rt, "link-open").focusable,
+            "link-open should be disabled for javascript: URL"
+        );
+
+        // Safe https URL enables link-open.
+        rt.update(|s, _| {
+            let lp = s
+                .active_document_mut()
+                .unwrap()
+                .link_popover
+                .as_mut()
+                .unwrap();
+            lp.url_edit = rune::TextEdit::new("https://example.com".to_owned());
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            element_info(&rt, "link-open").focusable,
+            "link-open should be enabled for https:// URL"
+        );
+
+        // Restore valid relative .md link and click link-open to open guide.md inside the app.
+        rt.update(|s, _| {
+            let lp = s
+                .active_document_mut()
+                .unwrap()
+                .link_popover
+                .as_mut()
+                .unwrap();
+            lp.url_edit = rune::TextEdit::new("guide.md".to_owned());
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "link-open");
+        rt.frame(1.0 / 60.0);
+
+        let expected_guide =
+            windows::canonicalize_path(&guide_path).unwrap_or_else(|| guide_path.clone());
+        let active_path = open_document(&rt.state)
+            .path()
+            .and_then(windows::canonicalize_path);
+        assert_eq!(active_path, Some(expected_guide));
+    }
+
+    #[test]
+    fn cmd_click_opens_relative_markdown_links_without_focusing_unfocused_blocks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let index_path = dir.path().join("index.md");
+        let guide_path = dir.path().join("guide.md");
+        let notes_path = dir.path().join("notes.markdown");
+        std::fs::write(
+            &index_path,
+            "[Guide](guide.md)\n\n| Col |\n| --- |\n| [Notes](notes.markdown) |\n",
+        )
+        .expect("write index");
+        std::fs::write(&guide_path, "# Guide\n").expect("write guide");
+        std::fs::write(&notes_path, "# Notes\n").expect("write notes");
+
+        let expected_guide =
+            windows::canonicalize_path(&guide_path).unwrap_or_else(|| guide_path.clone());
+        let expected_notes =
+            windows::canonicalize_path(&notes_path).unwrap_or_else(|| notes_path.clone());
+
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &index_path));
+        rt.frame(0.0);
+
+        let index_tab = rt.state.active;
+        let (para_id, table_id) = {
+            let doc = open_document(&rt.state);
+            (doc.blocks.id_at(0).unwrap(), doc.blocks.id_at(1).unwrap())
+        };
+        assert_eq!(open_document(&rt.state).focused_block, None);
+
+        // 1. Cmd+Click on unfocused rich block link opens guide.md without focusing index.md block.
+        let para_rect = element_rect(&mut rt, &format!("rich-block-{para_id}"));
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods {
+            cmd: true,
+            ..Mods::default()
+        }));
+        rt.pointer_down(para_rect[0] + 12.0, para_rect[1] + para_rect[3] * 0.5);
+        rt.pointer_up(para_rect[0] + 12.0, para_rect[1] + para_rect[3] * 0.5);
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(
+            open_document(&rt.state)
+                .path()
+                .and_then(windows::canonicalize_path),
+            Some(expected_guide.clone())
+        );
+        // Original index.md tab must not have entered edit mode or started a drag.
+        rt.update(|s, _| {
+            s.active = index_tab;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).focused_block, None);
+        assert!(open_document(&rt.state).selection_drag.is_none());
+
+        // 2. Cmd+Click on unfocused table cell link opens notes.markdown without focusing table.
+        let cell_rect = element_rect(&mut rt, &table::cell_key(table_id, 1, 0));
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods {
+            cmd: true,
+            ..Mods::default()
+        }));
+        rt.pointer_down(cell_rect[0] + 16.0, cell_rect[1] + cell_rect[3] * 0.5);
+        rt.pointer_up(cell_rect[0] + 16.0, cell_rect[1] + cell_rect[3] * 0.5);
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(
+            open_document(&rt.state)
+                .path()
+                .and_then(windows::canonicalize_path),
+            Some(expected_notes.clone())
+        );
+        rt.update(|s, _| {
+            s.active = index_tab;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).focused_block, None);
+
+        // 3. Normal click (without cmd) still focuses the paragraph block.
+        let para_rect = element_rect(&mut rt, &format!("rich-block-{para_id}"));
+        rt.pointer_down(para_rect[0] + 12.0, para_rect[1] + para_rect[3] * 0.5);
+        rt.pointer_up(para_rect[0] + 12.0, para_rect[1] + para_rect[3] * 0.5);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).focused_block, Some(para_id));
+
+        // 4. Cmd+Click on the now-focused paragraph link opens/activates guide.md.
+        let para_rect = element_rect(&mut rt, &format!("rich-block-{para_id}"));
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods {
+            cmd: true,
+            ..Mods::default()
+        }));
+        rt.pointer_down(para_rect[0] + 12.0, para_rect[1] + para_rect[3] * 0.5);
+        rt.pointer_up(para_rect[0] + 12.0, para_rect[1] + para_rect[3] * 0.5);
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state)
+                .path()
+                .and_then(windows::canonicalize_path),
+            Some(expected_guide)
+        );
+
+        // 5. Focus the table cell, then Cmd+Click on the focused table cell link opens notes.markdown.
+        rt.update(|s, _| {
+            s.active = index_tab;
+        });
+        rt.frame(1.0 / 60.0);
+        let cell_rect = element_rect(&mut rt, &table::cell_key(table_id, 1, 0));
+        rt.pointer_down(cell_rect[0] + 16.0, cell_rect[1] + cell_rect[3] * 0.5);
+        rt.pointer_up(cell_rect[0] + 16.0, cell_rect[1] + cell_rect[3] * 0.5);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).focused_block, Some(table_id));
+
+        let cell_rect = element_rect(&mut rt, &table::cell_key(table_id, 1, 0));
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods {
+            cmd: true,
+            ..Mods::default()
+        }));
+        rt.pointer_down(cell_rect[0] + 16.0, cell_rect[1] + cell_rect[3] * 0.5);
+        rt.pointer_up(cell_rect[0] + 16.0, cell_rect[1] + cell_rect[3] * 0.5);
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state)
+                .path()
+                .and_then(windows::canonicalize_path),
+            Some(expected_notes)
+        );
+    }
+
+    #[test]
     fn incremental_source_find_matches_full_refresh_across_query_modes_and_edits() {
         fn assert_incremental_matches_full(doc: &mut OpenDocument, label: &str) {
             assert_eq!(

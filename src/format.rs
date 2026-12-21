@@ -1322,6 +1322,36 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             },
         );
 
+        let can_open =
+            crate::document::resolve_link_target(&lp.url_edit.text, doc.path()).is_some();
+        let mut open_row = crate::ui::scaled_row_height(row().key("link-open"), k, 26.0, 3.0)
+            .px(8.0)
+            .center()
+            .radius(6.0);
+        if can_open {
+            open_row = open_row.hover(c.hover).press(c.pressed);
+        }
+        let open_btn = crate::ui::accessible_button(
+            open_row.child(
+                text(t.open_link)
+                    .font(k.ty.ui_compact)
+                    .color(if can_open { c.text_base } else { c.text_faint })
+                    .a11y_hidden(),
+            ),
+            t.open_link,
+            can_open,
+            k,
+            |s: &mut State, tx: &mut Tx| {
+                let url = s
+                    .active_document()
+                    .and_then(|doc| doc.link_popover.as_ref())
+                    .map(|lp| lp.url_edit.text.trim().to_owned());
+                if let Some(url) = url {
+                    let _ = crate::document::open_link(s, &url, tx);
+                }
+            },
+        );
+
         let remove_btn = crate::ui::accessible_button(
             crate::ui::scaled_row_height(row().key("link-remove"), k, 26.0, 3.0)
                 .px(8.0)
@@ -1355,6 +1385,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             .border(1.0, hairline)
             .child(url_field)
             .child(apply_btn)
+            .child(open_btn)
             .child(remove_btn);
         stack = stack.child(k.elevate(pop_card, &k.elevation.overlay));
     }
@@ -1373,7 +1404,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             180.0
         };
         let est_w = if doc.link_popover.is_some() {
-            bar_w.max((336.0 * k.text_scale().clamp(1.0, 1.35)).round())
+            bar_w.max((404.0 * k.text_scale().clamp(1.0, 1.35)).round())
         } else {
             bar_w
         };
