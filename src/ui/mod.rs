@@ -924,7 +924,8 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 }
                                 EditorBlock::Code { .. }
                                 | EditorBlock::Rule { .. }
-                                | EditorBlock::Html { .. } => {}
+                                | EditorBlock::Html { .. }
+                                | EditorBlock::Image { .. } => {}
                             }
                         }
                     } else if doc.mode == DocumentMode::Source {

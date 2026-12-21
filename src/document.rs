@@ -158,6 +158,21 @@ pub(crate) struct ParsedHeading {
     pub(crate) offset: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ImageEditorField {
+    Alt,
+    Url,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ImageBlockEditorState {
+    pub(crate) block_id: u64,
+    pub(crate) alt_edit: TextEdit,
+    pub(crate) url_edit: TextEdit,
+    pub(crate) active_field: ImageEditorField,
+    pub(crate) before_snapshot: Option<(usize, EditorBlock, Option<history::FocusAnchor>, u64)>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct BlockDragState {
     pub(crate) from: usize,
@@ -758,6 +773,8 @@ pub(crate) struct OpenDocument {
     pub(crate) link_popover: Option<LinkPopoverState>,
     pub(crate) format_block_picker: bool,
     pub(crate) code_lang_picker: Option<CodeLangPickerState>,
+    pub(crate) image_editor: Option<ImageBlockEditorState>,
+    pub(crate) staged_assets_dirs: Vec<std::sync::Arc<tempfile::TempDir>>,
     pub(crate) fallback_edit: TextEdit,
     pub(crate) block_rects: HashMap<u64, [f32; 4]>,
     pub(crate) rich_field_doc_rects: HashMap<u64, [f32; 4]>,
@@ -863,6 +880,8 @@ impl OpenDocument {
             link_popover: None,
             format_block_picker: false,
             code_lang_picker: None,
+            image_editor: None,
+            staged_assets_dirs: Vec::new(),
             fallback_edit: TextEdit::new(""),
             block_rects: HashMap::new(),
             rich_field_doc_rects: HashMap::new(),
@@ -1621,7 +1640,9 @@ impl OpenDocument {
                         caret,
                     })
                 }
-                EditorBlock::Rule { .. } | EditorBlock::Html { .. } => None,
+                EditorBlock::Rule { .. } | EditorBlock::Html { .. } | EditorBlock::Image { .. } => {
+                    None
+                }
             })
             .flatten()
     }
@@ -2376,6 +2397,7 @@ impl OpenDocument {
     }
 
     fn apply_history(&mut self, dir: HistoryDirection, tx: &mut Tx) -> bool {
+        self.commit_image_editor();
         let entry = match dir {
             HistoryDirection::Undo => self.history.pop_undo(),
             HistoryDirection::Redo => self.history.pop_redo(),
@@ -2811,6 +2833,7 @@ impl OpenDocument {
     }
 
     pub(crate) fn clear_editor_focus(&mut self) {
+        self.commit_image_editor();
         self.flush_mermaid_preview_debounce(None);
         self.blocks.clear_focus();
         self.focused_block = None;
@@ -2819,6 +2842,237 @@ impl OpenDocument {
         self.active_code_block = None;
         self.close_floating_overlays();
         self.block_drag = None;
+    }
+
+    pub(crate) fn open_image_editor(&mut self, block_id: u64, field: ImageEditorField) -> bool {
+        if self
+            .image_editor
+            .as_ref()
+            .is_some_and(|ed| ed.block_id == block_id)
+        {
+            if let Some(ed) = self.image_editor.as_mut() {
+                ed.active_field = field;
+                ed.alt_edit.focused = field == ImageEditorField::Alt;
+                ed.url_edit.focused = field == ImageEditorField::Url;
+            }
+            self.bump_block_rev(block_id);
+            return true;
+        }
+        self.commit_image_editor();
+        let Some(idx) = self.blocks.position_by_id(block_id) else {
+            return false;
+        };
+        let info = self
+            .blocks
+            .with_block(idx, self.focused_block, |b| match b {
+                EditorBlock::Image { alt, url, .. } => Some((alt.clone(), url.clone())),
+                _ => None,
+            })
+            .flatten();
+        let Some((alt, url)) = info else {
+            return false;
+        };
+        let before_snapshot = self.snapshot_block_for_history(block_id);
+        self.selection = None;
+        self.selection_drag = None;
+        self.blocks.clear_focus();
+        self.active_code_block = None;
+        self.focused_gutter_block = None;
+        self.focused_table_toolbar = None;
+        self.close_floating_overlays();
+        self.focused_block = Some(block_id);
+        let mut alt_edit = TextEdit::new(alt);
+        let alt_len = alt_edit.text.len();
+        alt_edit.set_caret(alt_len);
+        alt_edit.focused = field == ImageEditorField::Alt;
+        let mut url_edit = TextEdit::new(url);
+        let url_len = url_edit.text.len();
+        url_edit.set_caret(url_len);
+        url_edit.focused = field == ImageEditorField::Url;
+        self.image_editor = Some(ImageBlockEditorState {
+            block_id,
+            alt_edit,
+            url_edit,
+            active_field: field,
+            before_snapshot,
+        });
+        self.bump_block_rev(block_id);
+        self.refresh_single_block_metadata(block_id);
+        true
+    }
+
+    pub(crate) fn sync_image_editor_edits(&mut self) -> bool {
+        let Some(ed) = self.image_editor.as_ref() else {
+            return false;
+        };
+        let block_id = ed.block_id;
+        let next_alt = ed.alt_edit.text.clone();
+        let next_url = ed.url_edit.text.clone();
+        let mut changed = false;
+        if let Some(EditorBlock::Image { alt, url, .. }) =
+            self.blocks.materialize_by_id_mut(block_id)
+        {
+            if *alt != next_alt {
+                *alt = next_alt;
+                changed = true;
+            }
+            if *url != next_url {
+                *url = next_url;
+                changed = true;
+            }
+        }
+        if changed {
+            self.bump_block_rev(block_id);
+            self.mark_block_modified(block_id);
+        }
+        changed
+    }
+
+    pub(crate) fn commit_image_editor(&mut self) -> bool {
+        let Some(ed) = self.image_editor.take() else {
+            return false;
+        };
+        let block_id = ed.block_id;
+        let next_alt = ed.alt_edit.text.clone();
+        let next_url = ed.url_edit.text.clone();
+        let mut changed_from_orig = false;
+        if let Some((
+            _,
+            EditorBlock::Image {
+                alt: orig_alt,
+                url: orig_url,
+                ..
+            },
+            _,
+            _,
+        )) = ed.before_snapshot.as_ref()
+            && (*orig_alt != next_alt || *orig_url != next_url)
+        {
+            changed_from_orig = true;
+        }
+        if let Some(EditorBlock::Image { alt, url, .. }) =
+            self.blocks.materialize_by_id_mut(block_id)
+            && (*alt != next_alt || *url != next_url)
+        {
+            *alt = next_alt;
+            *url = next_url;
+            self.mark_block_modified(block_id);
+        }
+        if changed_from_orig {
+            self.record_block_history(ed.before_snapshot, false);
+        }
+        if self.focused_block == Some(block_id) {
+            self.focused_block = None;
+        }
+        self.bump_block_rev(block_id);
+        self.refresh_single_block_metadata(block_id);
+        true
+    }
+
+    pub(crate) fn record_staged_assets_dir(&mut self, dir: std::sync::Arc<tempfile::TempDir>) {
+        if !self
+            .staged_assets_dirs
+            .iter()
+            .any(|existing| existing.path() == dir.path())
+        {
+            self.staged_assets_dirs.push(dir);
+        }
+    }
+
+    pub(crate) fn rewrite_staged_image_urls(&mut self, replacements: &[(String, String)]) -> bool {
+        if replacements.is_empty() {
+            return false;
+        }
+        match self.mode {
+            DocumentMode::Source => {
+                let mut touched = false;
+                for (old, new) in replacements {
+                    let wrapped_old = format!("<{old}>");
+                    if self.edit.text.contains(&wrapped_old) {
+                        self.edit.text = self.edit.text.replace(&wrapped_old, new);
+                        touched = true;
+                    }
+                    if self.edit.text.contains(old.as_str()) {
+                        self.edit.text = self.edit.text.replace(old.as_str(), new);
+                        touched = true;
+                    }
+                }
+                if touched {
+                    let len = self.edit.text.len();
+                    self.edit.anchor = self.edit.anchor.min(len);
+                    self.edit.focus = self.edit.focus.min(len);
+                    self.cached_source_snapshot = None;
+                }
+                touched
+            }
+            DocumentMode::Preview => {
+                if let Some(ed) = self.image_editor.as_mut() {
+                    for (old, new) in replacements {
+                        if ed.url_edit.text.contains(old.as_str()) {
+                            ed.url_edit.text = ed.url_edit.text.replace(old.as_str(), new);
+                            let len = ed.url_edit.text.len();
+                            ed.url_edit.anchor = ed.url_edit.anchor.min(len);
+                            ed.url_edit.focus = ed.url_edit.focus.min(len);
+                        }
+                    }
+                }
+                let changed_ids = self.blocks.rewrite_urls(replacements);
+                for id in &changed_ids {
+                    self.bump_block_rev(*id);
+                }
+                !changed_ids.is_empty()
+            }
+        }
+    }
+
+    pub(crate) fn update_image_block_heights(
+        &mut self,
+        loader: &crate::image_loader::ImageLoader,
+        prose_w: f32,
+    ) -> bool {
+        if self.mode != DocumentMode::Preview {
+            return false;
+        }
+        let doc_path = self.path().map(Path::to_path_buf);
+        let len = self.blocks.len();
+        if self.cached_row_heights.len() != len {
+            return false;
+        }
+        let editing_id = self.image_editor.as_ref().map(|e| e.block_id);
+        let mut any_changed = false;
+        let mut prev_tag = None;
+        for idx in 0..len {
+            let cur_tag = self.blocks.kind_tag_at(idx);
+            if let Some((block_id, alt, url)) = self.blocks.image_info_at(idx) {
+                let top_gap = cur_tag
+                    .map(|cur| crate::rich_md::collapsed_gap_for_tags(prev_tag, cur))
+                    .unwrap_or(0.0);
+                let state = loader.peek(url, doc_path.as_deref());
+                let content_h = crate::image_loader::estimate_image_block_height(
+                    state.as_ref(),
+                    !alt.is_empty(),
+                    editing_id == Some(block_id),
+                    prose_w,
+                );
+                let new_row_h = top_gap + content_h;
+                if (self.cached_row_heights[idx] - new_row_h).abs() > 0.5 {
+                    self.cached_row_heights[idx] = new_row_h;
+                    any_changed = true;
+                }
+                self.bump_block_rev(block_id);
+            }
+            prev_tag = cur_tag;
+        }
+        if any_changed {
+            self.cached_row_offsets.clear();
+            self.cached_row_offsets.reserve(len);
+            let mut y = 0.0f32;
+            for &h in &self.cached_row_heights {
+                self.cached_row_offsets.push(y);
+                y += h;
+            }
+        }
+        any_changed
     }
 
     pub(crate) fn set_code_block_language(&mut self, block_id: u64, lang: &str) -> bool {
@@ -2855,6 +3109,7 @@ impl OpenDocument {
     }
 
     pub(crate) fn focus_rich_block(&mut self, block_id: u64, caret: Option<usize>) {
+        self.commit_image_editor();
         self.flush_mermaid_preview_debounce(None);
         self.selection = None;
         self.selection_drag = None;
@@ -4374,7 +4629,9 @@ impl OpenDocument {
                                     (!s.is_empty()).then(|| s.to_owned())
                                 })
                             }
-                            EditorBlock::Rule { .. } | EditorBlock::Html { .. } => None,
+                            EditorBlock::Rule { .. }
+                            | EditorBlock::Html { .. }
+                            | EditorBlock::Image { .. } => None,
                         })
                         .flatten()
                 } else if let Some(selection::PreviewSelection::Blocks(sel)) = self.selection
