@@ -169,6 +169,7 @@ pub(crate) fn outline_resize_handle(
     body_w: f32,
     dragging: bool,
     drawer_spring: Spring,
+    reduced_motion: bool,
     lang: Language,
     k: &Kit,
 ) -> El {
@@ -182,10 +183,13 @@ pub(crate) fn outline_resize_handle(
         .a11y_hidden()
         .transition(Transition::none());
     if !dragging {
-        indicator = indicator.group_opacity(0.0, 1.0).group_motion(
-            Curve::tween(0.10, Easing::EASE_OUT),
-            Curve::tween(0.14, Easing::EASE_IN_OUT),
-        );
+        indicator = indicator.group_opacity(0.0, 1.0);
+        if !reduced_motion {
+            indicator = indicator.group_motion(
+                Curve::tween(0.10, Easing::EASE_OUT),
+                Curve::tween(0.14, Easing::EASE_IN_OUT),
+            );
+        }
     }
 
     el().key("outline-resize-handle")

@@ -251,7 +251,14 @@ pub(crate) fn document_area(
             DocumentMode::Preview => {
                 preview_content(document, tab_id, lang, k, pane_w, drawer_spring)
             }
-            DocumentMode::Source => source_content(document, lang, k, height, drawer_spring),
+            DocumentMode::Source => source_content(
+                document,
+                lang,
+                k,
+                height,
+                drawer_spring,
+                cx.is_reduced_motion(),
+            ),
         });
     if document.outline_open {
         body = body.child(outline_resize_handle(
@@ -259,6 +266,7 @@ pub(crate) fn document_area(
             body_w,
             dragging_outline,
             drawer_spring,
+            cx.is_reduced_motion(),
             lang,
             k,
         ));
@@ -354,6 +362,7 @@ pub(crate) fn kit(dark: bool) -> Kit {
 }
 
 pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
+    s.updater.set_reduced_motion(cx.is_reduced_motion());
     let dark = s.appearance.theme.is_dark(cx.system_dark());
     let text_scale =
         crate::settings::effective_text_scale(cx.system_text_scale(), s.appearance.text_scale);
