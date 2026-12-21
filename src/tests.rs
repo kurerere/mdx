@@ -7842,6 +7842,572 @@ mod suite {
         assert_eq!(results.last().unwrap().edit_rev, 20);
     }
 
+    fn large_dirty_reconcile_doc(
+        path: Option<PathBuf>,
+        revert_to_saved: bool,
+        in_flight: bool,
+    ) -> OpenDocument {
+        let mut md = String::new();
+        for i in 0..80 {
+            if i > 0 {
+                md.push_str("\n\n");
+            }
+            md.push_str(&format!("# Heading {i}"));
+        }
+        md.push('\n');
+        let mut doc = match path {
+            Some(path) => OpenDocument::file(md, path),
+            None => {
+                let mut d = OpenDocument::blank();
+                d.mode = DocumentMode::Source;
+                d.edit.text = md.repeat(10);
+                d.mark_source_modified();
+                if in_flight {
+                    let _ = d.prepare_async_dirty_reconcile();
+                }
+                assert!(d.needs_dirty_reconcile());
+                return d;
+            }
+        };
+        let target_id = doc.blocks.id_at(0).unwrap();
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(target_id) {
+            edit.text.push_str(" Changed");
+        }
+        doc.mark_blocks_modified();
+        if revert_to_saved {
+            if let Some(EditorBlock::Rich { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(target_id)
+            {
+                edit.text.truncate(edit.text.len() - " Changed".len());
+            }
+            doc.mark_blocks_modified();
+        }
+        if in_flight {
+            let _ = doc.prepare_async_dirty_reconcile();
+        }
+        assert!(doc.needs_dirty_reconcile());
+        doc
+    }
+
+    fn attach_open_other_window(st: &mut State, key: &str, tabs: Vec<Tab>) {
+        st.other_windows
+            .insert(key.to_owned(), windows::WindowSlot::with_tabs(tabs, 0));
+        st.window_meta.insert(
+            key.to_owned(),
+            windows::WindowMeta {
+                open: true,
+                ..Default::default()
+            },
+        );
+    }
+
+    #[test]
+    fn scoped_dirty_reconcile_close_tab_by_id_and_edge_cases() {
+        // 1. Closing a reverted-to-saved tab reconciles only that tab and closes it immediately,
+        //    leaving unrelated pending/in-flight tabs in self.tabs and other_windows untouched.
+        let mut st = State {
+            tabs: vec![
+                Tab::document(
+                    1,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("close-clean.md")), true, false),
+                ),
+                Tab::document(
+                    2,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("bg-pending.md")), false, false),
+                ),
+                Tab::document(
+                    3,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("bg-inflight.md")), false, true),
+                ),
+            ],
+            active: 0,
+            ..Default::default()
+        };
+        attach_open_other_window(
+            &mut st,
+            "win-2",
+            vec![
+                Tab::document(
+                    10,
+                    large_dirty_reconcile_doc(
+                        Some(PathBuf::from("other-pending.md")),
+                        false,
+                        false,
+                    ),
+                ),
+                Tab::document(
+                    11,
+                    large_dirty_reconcile_doc(
+                        Some(PathBuf::from("other-inflight.md")),
+                        false,
+                        true,
+                    ),
+                ),
+            ],
+        );
+
+        let key1 = st.tabs[0].key_id();
+        st.request_close_tab_by_id(&key1);
+        assert!(st.unsaved_confirm.is_none());
+        assert_eq!(st.tabs.len(), 2);
+        assert_eq!(st.tabs[0].id, 2);
+        assert_eq!(st.tabs[1].id, 3);
+        assert!(st.tabs[0].as_document().unwrap().needs_dirty_reconcile());
+        assert!(st.tabs[1].as_document().unwrap().needs_dirty_reconcile());
+        let other = &st.other_windows["win-2"];
+        assert!(other.tabs[0].as_document().unwrap().needs_dirty_reconcile());
+        assert!(other.tabs[1].as_document().unwrap().needs_dirty_reconcile());
+
+        // 2. Closing a truly dirty tab reconciles only that tab and opens the unsaved prompt.
+        let key2 = st.tabs[0].key_id();
+        st.request_close_tab_by_id(&key2);
+        assert_eq!(st.unsaved_confirm, Some(UnsavedConfirmAction::CloseTab(2)));
+        assert!(!st.tabs[0].as_document().unwrap().needs_dirty_reconcile());
+        assert!(st.tabs[0].as_document().unwrap().is_dirty());
+        assert!(st.tabs[1].as_document().unwrap().needs_dirty_reconcile());
+        let other = &st.other_windows["win-2"];
+        assert!(other.tabs[0].as_document().unwrap().needs_dirty_reconcile());
+        assert!(other.tabs[1].as_document().unwrap().needs_dirty_reconcile());
+
+        // 3. Missing tab ID returns early without draining completed reconciles or hashing.
+        st.unsaved_confirm = None;
+        let (edit_rev, generation, snapshot) = st.tabs[1]
+            .as_document_mut()
+            .unwrap()
+            .prepare_async_dirty_reconcile();
+        st.dirty_worker.enqueue(DirtyReconcileJob {
+            tab_id: 3,
+            edit_rev,
+            generation,
+            snapshot,
+            wake_handle: None,
+        });
+        st.dirty_worker.flush();
+        st.request_close_tab_by_id("tab-9999");
+        assert!(st.tabs[1].as_document().unwrap().needs_dirty_reconcile());
+        st.apply_completed_dirty_reconciles();
+        assert!(!st.tabs[1].as_document().unwrap().needs_dirty_reconcile());
+
+        // 4. Closing a single empty tab produces an empty affected list and hashes nothing.
+        let mut empty_st = State {
+            tabs: vec![Tab::empty(1)],
+            active: 0,
+            ..Default::default()
+        };
+        attach_open_other_window(
+            &mut empty_st,
+            "win-2",
+            vec![Tab::document(
+                20,
+                large_dirty_reconcile_doc(Some(PathBuf::from("other-empty.md")), true, false),
+            )],
+        );
+        let empty_key = empty_st.tabs[0].key_id();
+        empty_st.request_close_tab_by_id(&empty_key);
+        assert!(
+            empty_st.other_windows["win-2"].tabs[0]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+    }
+
+    #[test]
+    fn scoped_dirty_reconcile_bulk_tab_close_actions() {
+        // CloseOtherTabs: anchor tab and other_windows keep needs_dirty_reconcile() == true.
+        let mut st = State {
+            tabs: vec![
+                Tab::document(
+                    1,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("left-clean.md")), true, false),
+                ),
+                Tab::document(
+                    2,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("anchor.md")), false, false),
+                ),
+                Tab::document(
+                    3,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("right-dirty.md")), false, true),
+                ),
+            ],
+            active: 1,
+            ..Default::default()
+        };
+        attach_open_other_window(
+            &mut st,
+            "win-2",
+            vec![Tab::document(
+                10,
+                large_dirty_reconcile_doc(Some(PathBuf::from("other-win.md")), false, true),
+            )],
+        );
+        let anchor_key = st.tabs[1].key_id();
+        st.request_close_other_tabs(&anchor_key);
+        assert_eq!(
+            st.unsaved_confirm,
+            Some(UnsavedConfirmAction::CloseOtherTabs(2))
+        );
+        // Affected tabs (1 and 3) were reconciled; anchor tab (2) and other_windows (10) were not.
+        assert!(!st.tabs[0].as_document().unwrap().needs_dirty_reconcile());
+        assert!(!st.tabs[0].as_document().unwrap().is_dirty());
+        assert!(st.tabs[1].as_document().unwrap().needs_dirty_reconcile());
+        assert!(!st.tabs[2].as_document().unwrap().needs_dirty_reconcile());
+        assert!(st.tabs[2].as_document().unwrap().is_dirty());
+        assert!(
+            st.other_windows["win-2"].tabs[0]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+
+        // CloseTabsToLeft: only tabs strictly left of anchor are reconciled.
+        let mut st_left = State {
+            tabs: vec![
+                Tab::document(
+                    1,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("left-clean.md")), true, false),
+                ),
+                Tab::document(
+                    2,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("anchor.md")), false, false),
+                ),
+                Tab::document(
+                    3,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("right-pending.md")), false, true),
+                ),
+            ],
+            active: 1,
+            ..Default::default()
+        };
+        attach_open_other_window(
+            &mut st_left,
+            "win-2",
+            vec![Tab::document(
+                10,
+                large_dirty_reconcile_doc(Some(PathBuf::from("other-win.md")), false, false),
+            )],
+        );
+        let left_anchor = st_left.tabs[1].key_id();
+        st_left.request_close_tabs_to_left(&left_anchor);
+        assert!(st_left.unsaved_confirm.is_none());
+        assert_eq!(st_left.tabs.len(), 2);
+        assert_eq!(st_left.tabs[0].id, 2);
+        assert_eq!(st_left.tabs[1].id, 3);
+        assert!(
+            st_left.tabs[0]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+        assert!(
+            st_left.tabs[1]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+        assert!(
+            st_left.other_windows["win-2"].tabs[0]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+
+        // CloseTabsToRight: only tabs strictly right of anchor are reconciled.
+        let mut st_right = State {
+            tabs: vec![
+                Tab::document(
+                    1,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("left-pending.md")), false, true),
+                ),
+                Tab::document(
+                    2,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("anchor.md")), false, false),
+                ),
+                Tab::document(
+                    3,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("right-clean.md")), true, true),
+                ),
+            ],
+            active: 1,
+            ..Default::default()
+        };
+        attach_open_other_window(
+            &mut st_right,
+            "win-2",
+            vec![Tab::document(
+                10,
+                large_dirty_reconcile_doc(Some(PathBuf::from("other-win.md")), false, false),
+            )],
+        );
+        let right_anchor = st_right.tabs[1].key_id();
+        st_right.request_close_tabs_to_right(&right_anchor);
+        assert!(st_right.unsaved_confirm.is_none());
+        assert_eq!(st_right.tabs.len(), 2);
+        assert_eq!(st_right.tabs[0].id, 1);
+        assert_eq!(st_right.tabs[1].id, 2);
+        assert!(
+            st_right.tabs[0]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+        assert!(
+            st_right.tabs[1]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+        assert!(
+            st_right.other_windows["win-2"].tabs[0]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+    }
+
+    #[test]
+    fn scoped_dirty_reconcile_reload_active_document() {
+        let mut tx = Tx::default();
+
+        // 1. File-backed active tab that was reverted to saved reconciles to clean and reloads,
+        //    leaving background tabs and other_windows untouched.
+        let path = temp_markdown("scoped-reload-clean", "# Reloaded\n");
+        let active_doc = large_dirty_reconcile_doc(Some(path.clone()), true, false);
+        let mut st = State {
+            tabs: vec![
+                Tab::document(1, active_doc),
+                Tab::document(
+                    2,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("bg-pending.md")), false, false),
+                ),
+                Tab::document(
+                    3,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("bg-inflight.md")), false, true),
+                ),
+            ],
+            active: 0,
+            ..Default::default()
+        };
+        attach_open_other_window(
+            &mut st,
+            "win-2",
+            vec![Tab::document(
+                10,
+                large_dirty_reconcile_doc(Some(PathBuf::from("other-win.md")), false, true),
+            )],
+        );
+
+        assert!(request_reload_active_document(&mut st, &mut tx));
+        let _ = std::fs::remove_file(&path);
+        assert!(st.unsaved_confirm.is_none());
+        assert!(!st.tabs[0].as_document().unwrap().needs_dirty_reconcile());
+        assert!(!st.tabs[0].as_document().unwrap().is_dirty());
+        assert!(st.tabs[1].as_document().unwrap().needs_dirty_reconcile());
+        assert!(st.tabs[2].as_document().unwrap().needs_dirty_reconcile());
+        assert!(
+            st.other_windows["win-2"].tabs[0]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+
+        // 2. Untitled active document returns true immediately without reconciling any tab.
+        let mut untitled_st = State {
+            tabs: vec![
+                Tab::document(1, large_dirty_reconcile_doc(None, false, false)),
+                Tab::document(
+                    2,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("bg-pending.md")), false, true),
+                ),
+            ],
+            active: 0,
+            ..Default::default()
+        };
+        attach_open_other_window(
+            &mut untitled_st,
+            "win-2",
+            vec![Tab::document(
+                10,
+                large_dirty_reconcile_doc(Some(PathBuf::from("other-win.md")), false, false),
+            )],
+        );
+
+        assert!(request_reload_active_document(&mut untitled_st, &mut tx));
+        assert!(untitled_st.unsaved_confirm.is_none());
+        assert!(
+            untitled_st.tabs[0]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+        assert!(
+            untitled_st.tabs[1]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+        assert!(
+            untitled_st.other_windows["win-2"].tabs[0]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+    }
+
+    #[test]
+    fn scoped_dirty_reconcile_close_window_and_quit_app() {
+        let mut tx = Tx::default();
+
+        // handle_close_request reconciles self.tabs only, leaving open other_windows untouched.
+        let mut st = State {
+            tabs: vec![
+                Tab::document(
+                    1,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("win1-clean.md")), true, false),
+                ),
+                Tab::document(
+                    2,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("win1-clean2.md")), true, true),
+                ),
+            ],
+            active: 0,
+            ..Default::default()
+        };
+        attach_open_other_window(
+            &mut st,
+            "win-2",
+            vec![
+                Tab::document(
+                    10,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("win2-pending.md")), true, false),
+                ),
+                Tab::document(
+                    11,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("win2-inflight.md")), false, true),
+                ),
+            ],
+        );
+
+        assert_eq!(handle_close_request(&mut st, &mut tx), CloseResponse::Close);
+        assert!(!st.tabs[0].as_document().unwrap().needs_dirty_reconcile());
+        assert!(!st.tabs[1].as_document().unwrap().needs_dirty_reconcile());
+        assert!(
+            st.other_windows["win-2"].tabs[0]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+        assert!(
+            st.other_windows["win-2"].tabs[1]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+
+        // handle_quit_request reconciles all open windows (both self.tabs and other_windows).
+        assert_eq!(handle_quit_request(&mut st, &mut tx), QuitResponse::Defer);
+        assert_eq!(st.unsaved_confirm, Some(UnsavedConfirmAction::QuitApp));
+        assert!(
+            !st.other_windows["win-2"].tabs[0]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+        assert!(
+            !st.other_windows["win-2"].tabs[0]
+                .as_document()
+                .unwrap()
+                .is_dirty()
+        );
+        assert!(
+            !st.other_windows["win-2"].tabs[1]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+        assert!(
+            st.other_windows["win-2"].tabs[1]
+                .as_document()
+                .unwrap()
+                .is_dirty()
+        );
+    }
+
+    #[test]
+    fn scoped_dirty_reconcile_single_tab_close_latency_measurement() {
+        let make_heavy_pending_doc = |name: &str| {
+            let mut md = String::new();
+            for i in 0..1500 {
+                if i > 0 {
+                    md.push_str("\n\n");
+                }
+                md.push_str(&format!(
+                    "Paragraph {i}: The quick brown fox jumps over the lazy dog."
+                ));
+            }
+            md.push('\n');
+            let mut doc = OpenDocument::file(md, PathBuf::from(name));
+            let target_id = doc.blocks.id_at(0).unwrap();
+            if let Some(EditorBlock::Rich { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(target_id)
+            {
+                edit.text.push_str(" edited");
+            }
+            doc.mark_blocks_modified();
+            assert!(doc.needs_dirty_reconcile());
+            doc
+        };
+
+        let build_state = || {
+            let mut st = State {
+                tabs: vec![
+                    Tab::document(
+                        1,
+                        OpenDocument::file("# Small\n".to_owned(), PathBuf::from("small.md")),
+                    ),
+                    Tab::document(2, make_heavy_pending_doc("bg-1.md")),
+                    Tab::document(3, make_heavy_pending_doc("bg-2.md")),
+                    Tab::document(4, make_heavy_pending_doc("bg-3.md")),
+                ],
+                active: 0,
+                ..Default::default()
+            };
+            attach_open_other_window(
+                &mut st,
+                "win-2",
+                vec![
+                    Tab::document(10, make_heavy_pending_doc("win2-1.md")),
+                    Tab::document(11, make_heavy_pending_doc("win2-2.md")),
+                    Tab::document(12, make_heavy_pending_doc("win2-3.md")),
+                ],
+            );
+            st
+        };
+
+        let mut baseline_st = build_state();
+        let baseline_start = std::time::Instant::now();
+        baseline_st.reconcile_all_dirty_flags();
+        let baseline_elapsed = baseline_start.elapsed();
+
+        let mut scoped_st = build_state();
+        let close_key = scoped_st.tabs[0].key_id();
+        let scoped_start = std::time::Instant::now();
+        scoped_st.request_close_tab_by_id(&close_key);
+        let scoped_elapsed = scoped_start.elapsed();
+
+        eprintln!(
+            "single-tab close dirty reconcile latency: full_workspace={baseline_elapsed:?}, scoped={scoped_elapsed:?}"
+        );
+
+        assert_eq!(scoped_st.tabs.len(), 3);
+        for tab in &scoped_st.tabs {
+            assert!(tab.as_document().unwrap().needs_dirty_reconcile());
+        }
+        for tab in &scoped_st.other_windows["win-2"].tabs {
+            assert!(tab.as_document().unwrap().needs_dirty_reconcile());
+        }
+    }
+
     #[test]
     fn document_undo_and_redo_work_across_typing_splits_selections_slash_tables_and_source() {
         let initial = "# Title\n\nFirst para\n\nSecond para\n\n| A | B |\n|:--|:--|\n| 1 | 2 |\n";
