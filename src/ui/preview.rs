@@ -354,8 +354,9 @@ fn rich_focused_field(
                 doc.commit_edit_snapshot(block_id, None, !full_refresh);
             }
         })
-        .on_input_paste(move |s: &mut State, content, _| {
+        .on_input_paste(move |s: &mut State, content, tx| {
             let lang = s.appearance.language;
+            let tab_id = s.active_tab().id;
             let doc_path = s
                 .active_document()
                 .and_then(|d| d.path().map(ToOwned::to_owned));
@@ -363,11 +364,15 @@ fn rich_focused_field(
                 return false;
             };
             doc.ensure_edit_snapshot(block_id, None);
-            let outcome = {
+            let (outcome, insert_offset) = {
                 let Some((_, _, edit)) = find_rich_block_mut(&mut doc.blocks, block_id) else {
                     return false;
                 };
-                handle_smart_paste(edit, content, doc_path.as_deref(), lang)
+                let insert_offset = edit.anchor.min(edit.focus).min(edit.text.len());
+                (
+                    handle_smart_paste(edit, content, doc_path.as_deref(), lang),
+                    insert_offset,
+                )
             };
             match outcome {
                 SmartPasteOutcome::NotHandled => false,
@@ -387,6 +392,20 @@ fn rich_focused_field(
                     doc.mark_block_modified(block_id);
                     doc.commit_edit_snapshot(block_id, None, false);
                     s.error = None;
+                    true
+                }
+                SmartPasteOutcome::DeferredImageSave { image, doc_path } => {
+                    s.enqueue_pasted_image_save(
+                        crate::app::PendingImageSave {
+                            tab_id,
+                            block_id,
+                            table_cell: None,
+                            insert_offset,
+                            doc_path,
+                            image,
+                        },
+                        tx,
+                    );
                     true
                 }
                 SmartPasteOutcome::Error(msg) => {
