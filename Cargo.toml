@@ -10,6 +10,7 @@ dev-scenes = []
 [dependencies]
 flate2 = "1"
 pulldown-cmark = { version = "=0.13.6", default-features = false }
+regex = "1"
 rune = { git = "https://github.com/anomalyco/rune", rev = "8e1b520d4b2a3127c18b0819eafb609ee5cfe5fe", features = ["native-file-dialog", "segmenter-dictionaries"] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "8e1b520d4b2a3127c18b0819eafb609ee5cfe5fe", features = ["markdown", "mermaid"] }
 semver = "1"
@@ -23,7 +24,7 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-registry = "0.6"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 lto = "thin"
