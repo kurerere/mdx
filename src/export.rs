@@ -1,0 +1,1375 @@
+use std::collections::{HashMap, VecDeque};
+use std::ffi::OsString;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use pulldown_cmark::{CowStr, Event, HeadingLevel, Parser, Tag, TagEnd, html};
+
+use crate::app::{State, file_name};
+use crate::doc_store::FingerprintSnapshot;
+use crate::i18n::{
+    Language, error_export_browser_failed, error_export_browser_launch,
+    error_export_browser_timeout, error_export_empty_output, error_export_write_file, strings,
+};
+use crate::rich_md::markdown_options;
+use crate::settings::{DEFAULT_BASE_FONT, DEFAULT_CODE_FONT};
+use crate::ui::PROSE_MAX_WIDTH;
+
+const PDF_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
+const PDF_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExportFormat {
+    Html,
+    Pdf,
+}
+
+impl ExportFormat {
+    pub(crate) const fn extension(self) -> &'static str {
+        match self {
+            Self::Html => "html",
+            Self::Pdf => "pdf",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExportNotice {
+    pub(crate) message: String,
+    pub(crate) open_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HtmlExportOptions {
+    pub(crate) title: String,
+    pub(crate) dark: bool,
+    pub(crate) lang: Language,
+    pub(crate) base_font: String,
+    pub(crate) code_font: String,
+    pub(crate) include_outline: bool,
+}
+
+impl HtmlExportOptions {
+    pub(crate) fn new(
+        title: impl Into<String>,
+        dark: bool,
+        lang: Language,
+        base_font: Option<&str>,
+        code_font: Option<&str>,
+    ) -> Self {
+        Self {
+            title: title.into(),
+            dark,
+            lang,
+            base_font: base_font
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|f| format!("\"{}\", {}", f.replace('"', ""), DEFAULT_BASE_FONT))
+                .unwrap_or_else(|| DEFAULT_BASE_FONT.to_owned()),
+            code_font: code_font
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|f| format!("\"{}\", {}", f.replace('"', ""), DEFAULT_CODE_FONT))
+                .unwrap_or_else(|| DEFAULT_CODE_FONT.to_owned()),
+            include_outline: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OutlineHeading {
+    pub(crate) level: u8,
+    pub(crate) id: String,
+    pub(crate) text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RenderedHtml {
+    pub(crate) html: String,
+    pub(crate) headings: Vec<OutlineHeading>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExportError {
+    Io(String),
+    BrowserLaunch(String),
+    BrowserFailed { code: Option<i32>, stderr: String },
+    BrowserTimeout,
+    EmptyOutput,
+}
+
+impl ExportError {
+    pub(crate) fn localized_message(&self, lang: Language, path: &Path) -> String {
+        let name = file_name(path);
+        match self {
+            Self::Io(err) => error_export_write_file(lang, &name, err),
+            Self::BrowserLaunch(err) => error_export_browser_launch(lang, err),
+            Self::BrowserFailed { code, stderr } => {
+                error_export_browser_failed(lang, *code, stderr)
+            }
+            Self::BrowserTimeout => error_export_browser_timeout(lang),
+            Self::EmptyOutput => error_export_empty_output(lang, &name),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ExportOutcome {
+    Exported { path: PathBuf, format: ExportFormat },
+    PdfFallbackReady { html_path: PathBuf },
+    Failed(ExportError),
+}
+
+pub(crate) fn default_export_file_name(doc_title: &str, format: ExportFormat) -> String {
+    let trimmed = doc_title.trim();
+    let stem = Path::new(trimmed)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("document");
+    format!("{stem}.{}", format.extension())
+}
+
+pub(crate) fn escape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub(crate) fn slugify_heading(text: &str) -> String {
+    let mut slug = String::with_capacity(text.len());
+    let mut prev_dash = false;
+    for ch in text.trim().chars() {
+        if ch.is_alphanumeric() {
+            for lower in ch.to_lowercase() {
+                slug.push(lower);
+            }
+            prev_dash = false;
+        } else if (ch.is_whitespace() || ch == '-' || ch == '_' || ch == '/')
+            && !prev_dash
+            && !slug.is_empty()
+        {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        "section".to_owned()
+    } else {
+        slug
+    }
+}
+
+fn heading_level_num(level: HeadingLevel) -> u8 {
+    match level {
+        HeadingLevel::H1 => 1,
+        HeadingLevel::H2 => 2,
+        HeadingLevel::H3 => 3,
+        HeadingLevel::H4 => 4,
+        HeadingLevel::H5 => 5,
+        HeadingLevel::H6 => 6,
+    }
+}
+
+struct ActiveHeading<'a> {
+    level: HeadingLevel,
+    classes: Vec<CowStr<'a>>,
+    attrs: Vec<(CowStr<'a>, Option<CowStr<'a>>)>,
+    inner_events: Vec<Event<'a>>,
+    plain_text: String,
+}
+
+pub(crate) fn render_markdown_to_html_document(
+    markdown: &str,
+    options: &HtmlExportOptions,
+) -> RenderedHtml {
+    let parser = Parser::new_ext(markdown, markdown_options());
+    let mut processed_events: Vec<Event<'_>> = Vec::new();
+    let mut headings: Vec<OutlineHeading> = Vec::new();
+    let mut slug_counts: HashMap<String, usize> = HashMap::new();
+
+    let mut active_heading: Option<ActiveHeading<'_>> = None;
+
+    for event in parser {
+        if let Some(mut active) = active_heading.take() {
+            match event {
+                Event::End(TagEnd::Heading(end_level)) if end_level == active.level => {
+                    let base_slug = slugify_heading(&active.plain_text);
+                    let count = slug_counts.entry(base_slug.clone()).or_insert(0);
+                    let unique_id = if *count == 0 {
+                        base_slug
+                    } else {
+                        format!("{base_slug}-{}", *count)
+                    };
+                    *count += 1;
+
+                    let heading_text = active.plain_text.trim().to_owned();
+                    headings.push(OutlineHeading {
+                        level: heading_level_num(active.level),
+                        id: unique_id.clone(),
+                        text: heading_text,
+                    });
+
+                    processed_events.push(Event::Start(Tag::Heading {
+                        level: active.level,
+                        id: Some(CowStr::from(unique_id)),
+                        classes: active.classes,
+                        attrs: active.attrs,
+                    }));
+                    processed_events.extend(active.inner_events);
+                    processed_events.push(Event::End(TagEnd::Heading(end_level)));
+                }
+                other => {
+                    match &other {
+                        Event::Text(t) | Event::Code(t) => active.plain_text.push_str(t),
+                        Event::SoftBreak | Event::HardBreak => active.plain_text.push(' '),
+                        _ => {}
+                    }
+                    active.inner_events.push(other);
+                    active_heading = Some(active);
+                }
+            }
+            continue;
+        }
+
+        if let Event::Start(Tag::Heading {
+            level,
+            classes,
+            attrs,
+            ..
+        }) = event
+        {
+            active_heading = Some(ActiveHeading {
+                level,
+                classes,
+                attrs,
+                inner_events: Vec::new(),
+                plain_text: String::new(),
+            });
+        } else {
+            processed_events.push(event);
+        }
+    }
+
+    // Flush any unclosed heading defensively.
+    if let Some(active) = active_heading {
+        processed_events.push(Event::Start(Tag::Heading {
+            level: active.level,
+            id: None,
+            classes: active.classes,
+            attrs: active.attrs,
+        }));
+        processed_events.extend(active.inner_events);
+    }
+
+    let mut body_html = String::new();
+    html::push_html(&mut body_html, processed_events.into_iter());
+
+    let outline_html = if options.include_outline && !headings.is_empty() {
+        render_outline_nav(&headings, options.lang)
+    } else {
+        String::new()
+    };
+
+    let html_lang = match options.lang {
+        Language::Zh => "zh-CN",
+        Language::En => "en",
+    };
+    let escaped_title = escape_html(&options.title);
+    let css = build_export_css(options);
+
+    let full_html = format!(
+        concat!(
+            "<!DOCTYPE html>\n",
+            "<html lang=\"{lang}\" data-theme=\"{theme}\">\n",
+            "<head>\n",
+            "  <meta charset=\"utf-8\">\n",
+            "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n",
+            "  <title>{title}</title>\n",
+            "  <style>\n{css}\n  </style>\n",
+            "</head>\n",
+            "<body>\n",
+            "  <main class=\"mdx-document\">\n",
+            "{outline}",
+            "    <article class=\"mdx-prose\">\n",
+            "{body}",
+            "    </article>\n",
+            "  </main>\n",
+            "</body>\n",
+            "</html>\n",
+        ),
+        lang = html_lang,
+        theme = if options.dark { "dark" } else { "light" },
+        title = escaped_title,
+        css = css,
+        outline = outline_html,
+        body = body_html,
+    );
+
+    RenderedHtml {
+        html: full_html,
+        headings,
+    }
+}
+
+fn render_outline_nav(headings: &[OutlineHeading], lang: Language) -> String {
+    let t = strings(lang);
+    let mut out = String::new();
+    out.push_str(&format!(
+        "    <nav class=\"mdx-outline\" aria-label=\"{}\">\n",
+        escape_html(t.outline_minimap)
+    ));
+    out.push_str(&format!(
+        "      <div class=\"mdx-outline-title\">{}</div>\n",
+        escape_html(t.outline)
+    ));
+    out.push_str("      <ul>\n");
+    for h in headings {
+        let level = h.level.clamp(1, 6);
+        out.push_str(&format!(
+            "        <li class=\"mdx-outline-l{level}\"><a href=\"#{id}\">{text}</a></li>\n",
+            id = escape_html(&h.id),
+            text = escape_html(&h.text),
+        ));
+    }
+    out.push_str("      </ul>\n");
+    out.push_str("    </nav>\n");
+    out
+}
+
+fn build_export_css(options: &HtmlExportOptions) -> String {
+    let prose_w = PROSE_MAX_WIDTH as u32;
+    let (bg, surface, fg, fg_muted, border, soft_fill, code_bg, inline_code_bg, link, quote_border) =
+        if options.dark {
+            (
+                "#18181b",
+                "#202024",
+                "#f4f4f5",
+                "#a1a1aa",
+                "rgba(244, 244, 245, 0.16)",
+                "rgba(244, 244, 245, 0.075)",
+                "rgba(244, 244, 245, 0.09)",
+                "rgba(244, 244, 245, 0.12)",
+                "#60a5fa",
+                "rgba(244, 244, 245, 0.28)",
+            )
+        } else {
+            (
+                "#ffffff",
+                "#fafafa",
+                "#18181b",
+                "#52525b",
+                "rgba(24, 24, 27, 0.11)",
+                "rgba(24, 24, 27, 0.04)",
+                "rgba(24, 24, 27, 0.036)",
+                "rgba(24, 24, 27, 0.06)",
+                "#2563eb",
+                "rgba(24, 24, 27, 0.22)",
+            )
+        };
+
+    format!(
+        r#"    :root {{
+      color-scheme: {scheme};
+      --mdx-bg: {bg};
+      --mdx-surface: {surface};
+      --mdx-fg: {fg};
+      --mdx-fg-muted: {fg_muted};
+      --mdx-border: {border};
+      --mdx-soft-fill: {soft_fill};
+      --mdx-code-bg: {code_bg};
+      --mdx-inline-code-bg: {inline_code_bg};
+      --mdx-link: {link};
+      --mdx-quote-border: {quote_border};
+      --mdx-font-sans: {base_font};
+      --mdx-font-mono: {code_font};
+    }}
+    * {{
+      box-sizing: border-box;
+    }}
+    html, body {{
+      margin: 0;
+      padding: 0;
+      background: var(--mdx-bg);
+      color: var(--mdx-fg);
+      font-family: var(--mdx-font-sans);
+      font-size: 16px;
+      line-height: 1.7;
+      -webkit-font-smoothing: antialiased;
+    }}
+    .mdx-document {{
+      max-width: {prose_w}px;
+      margin: 0 auto;
+      padding: 48px 24px 72px;
+    }}
+    .mdx-outline {{
+      margin: 0 0 28px;
+      padding: 14px 18px;
+      background: var(--mdx-surface);
+      border: 1px solid var(--mdx-border);
+      border-radius: 10px;
+    }}
+    .mdx-outline-title {{
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--mdx-fg-muted);
+      margin-bottom: 8px;
+    }}
+    .mdx-outline ul {{
+      list-style: none;
+      margin: 0;
+      padding: 0;
+    }}
+    .mdx-outline li {{
+      margin: 3px 0;
+      font-size: 14px;
+      line-height: 1.45;
+    }}
+    .mdx-outline li.mdx-outline-l2 {{ padding-left: 14px; }}
+    .mdx-outline li.mdx-outline-l3 {{ padding-left: 28px; }}
+    .mdx-outline li.mdx-outline-l4 {{ padding-left: 42px; }}
+    .mdx-outline li.mdx-outline-l5 {{ padding-left: 56px; }}
+    .mdx-outline li.mdx-outline-l6 {{ padding-left: 70px; }}
+    .mdx-outline a {{
+      color: var(--mdx-fg);
+      text-decoration: none;
+    }}
+    .mdx-outline a:hover {{
+      color: var(--mdx-link);
+      text-decoration: underline;
+    }}
+    .mdx-prose h1, .mdx-prose h2, .mdx-prose h3,
+    .mdx-prose h4, .mdx-prose h5, .mdx-prose h6 {{
+      font-weight: 650;
+      line-height: 1.3;
+      color: var(--mdx-fg);
+      scroll-margin-top: 20px;
+    }}
+    .mdx-prose h1 {{ font-size: 2rem; margin: 12px 0 16px; }}
+    .mdx-prose h2 {{
+      font-size: 1.5rem;
+      margin: 30px 0 12px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid var(--mdx-border);
+    }}
+    .mdx-prose h3 {{ font-size: 1.25rem; margin: 24px 0 10px; }}
+    .mdx-prose h4 {{ font-size: 1.05rem; margin: 20px 0 8px; }}
+    .mdx-prose h5, .mdx-prose h6 {{ font-size: 0.95rem; margin: 16px 0 8px; color: var(--mdx-fg-muted); }}
+    .mdx-prose p {{
+      margin: 0 0 14px;
+    }}
+    .mdx-prose a {{
+      color: var(--mdx-link);
+      text-decoration: underline;
+      text-underline-offset: 2px;
+    }}
+    .mdx-prose ul, .mdx-prose ol {{
+      margin: 4px 0 14px;
+      padding-left: 24px;
+    }}
+    .mdx-prose li {{
+      margin: 4px 0;
+    }}
+    .mdx-prose li > input[type="checkbox"] {{
+      margin-right: 8px;
+      vertical-align: middle;
+    }}
+    .mdx-prose blockquote {{
+      margin: 12px 0 18px;
+      padding: 4px 16px;
+      border-left: 3px solid var(--mdx-quote-border);
+      color: var(--mdx-fg-muted);
+    }}
+    .mdx-prose blockquote > :last-child {{
+      margin-bottom: 0;
+    }}
+    .mdx-prose code {{
+      font-family: var(--mdx-font-mono);
+      font-size: 0.875em;
+      background: var(--mdx-inline-code-bg);
+      padding: 2px 5px;
+      border-radius: 5px;
+    }}
+    .mdx-prose pre {{
+      margin: 12px 0 22px;
+      padding: 14px 16px;
+      background: var(--mdx-code-bg);
+      border: 1px solid var(--mdx-border);
+      border-radius: 8px;
+      overflow-x: auto;
+      line-height: 1.55;
+    }}
+    .mdx-prose pre code {{
+      background: transparent;
+      padding: 0;
+      border-radius: 0;
+      font-size: 0.875rem;
+    }}
+    .mdx-prose table {{
+      width: 100%;
+      border-collapse: collapse;
+      margin: 14px 0 20px;
+      border: 1px solid var(--mdx-border);
+      font-size: 0.95rem;
+    }}
+    .mdx-prose thead {{
+      background: var(--mdx-soft-fill);
+    }}
+    .mdx-prose th, .mdx-prose td {{
+      padding: 8px 12px;
+      border: 1px solid var(--mdx-border);
+      text-align: left;
+      vertical-align: top;
+    }}
+    .mdx-prose th {{
+      font-weight: 600;
+    }}
+    .mdx-prose hr {{
+      border: none;
+      border-top: 1px solid var(--mdx-border);
+      margin: 24px 0;
+    }}
+    .mdx-prose img {{
+      max-width: 100%;
+      height: auto;
+      border-radius: 6px;
+    }}
+    .mdx-prose del {{
+      opacity: 0.72;
+    }}
+    @page {{
+      margin: 18mm 16mm;
+    }}
+    @media print {{
+      html, body {{
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+        background: var(--mdx-bg);
+        color: var(--mdx-fg);
+      }}
+      .mdx-document {{
+        max-width: none;
+        padding: 0;
+      }}
+      .mdx-outline {{
+        break-inside: avoid;
+        page-break-inside: avoid;
+      }}
+      .mdx-prose h1, .mdx-prose h2, .mdx-prose h3,
+      .mdx-prose h4, .mdx-prose h5, .mdx-prose h6 {{
+        break-after: avoid;
+        page-break-after: avoid;
+      }}
+      .mdx-prose pre, .mdx-prose blockquote, .mdx-prose table,
+      .mdx-prose figure, .mdx-prose img {{
+        break-inside: avoid;
+        page-break-inside: avoid;
+      }}
+      .mdx-prose thead {{
+        display: table-header-group;
+      }}
+      .mdx-prose tr {{
+        break-inside: avoid;
+        page-break-inside: avoid;
+      }}
+      .mdx-prose pre {{
+        white-space: pre-wrap;
+        word-break: break-word;
+      }}
+    }}"#,
+        scheme = if options.dark { "dark" } else { "light" },
+        bg = bg,
+        surface = surface,
+        fg = fg,
+        fg_muted = fg_muted,
+        border = border,
+        soft_fill = soft_fill,
+        code_bg = code_bg,
+        inline_code_bg = inline_code_bg,
+        link = link,
+        quote_border = quote_border,
+        base_font = options.base_font,
+        code_font = options.code_font,
+        prose_w = prose_w,
+    )
+}
+
+fn encode_file_uri_from_str(raw: &str) -> String {
+    let normalized = raw.strip_prefix(r"\\?\").unwrap_or(raw).replace('\\', "/");
+
+    let mut out = String::from("file://");
+    if !normalized.starts_with('/') {
+        out.push('/');
+    }
+    for byte in normalized.bytes() {
+        let keep =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~' | b':');
+        if keep {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+pub(crate) fn file_path_to_uri(path: &Path) -> String {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    encode_file_uri_from_str(&abs.to_string_lossy())
+}
+
+pub(crate) fn build_pdf_browser_args(html_path: &Path, pdf_path: &Path) -> Vec<OsString> {
+    let mut print_arg = OsString::from("--print-to-pdf=");
+    print_arg.push(pdf_path.as_os_str());
+    vec![
+        OsString::from("--headless"),
+        OsString::from("--disable-gpu"),
+        OsString::from("--no-pdf-header-footer"),
+        print_arg,
+        OsString::from(file_path_to_uri(html_path)),
+    ]
+}
+
+fn find_in_path(binary_name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(binary_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub(crate) fn discover_headless_browser() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let candidates = [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        ];
+        for path in candidates {
+            let p = PathBuf::from(path);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        for bin in ["google-chrome", "chromium", "microsoft-edge"] {
+            if let Some(found) = find_in_path(bin) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let env_roots = [
+            std::env::var_os("PROGRAMFILES"),
+            std::env::var_os("PROGRAMFILES(X86)"),
+            std::env::var_os("LOCALAPPDATA"),
+        ];
+        let rel_paths = [
+            r"Google\Chrome\Application\chrome.exe",
+            r"Microsoft\Edge\Application\msedge.exe",
+            r"Chromium\Application\chrome.exe",
+            r"BraveSoftware\Brave-Browser\Application\brave.exe",
+        ];
+        for root in env_roots.into_iter().flatten() {
+            let base = PathBuf::from(root);
+            for rel in rel_paths {
+                let candidate = base.join(rel);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        for bin in ["chrome.exe", "msedge.exe", "chromium.exe"] {
+            if let Some(found) = find_in_path(bin) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        for bin in [
+            "google-chrome",
+            "google-chrome-stable",
+            "chromium",
+            "chromium-browser",
+            "microsoft-edge",
+            "microsoft-edge-stable",
+        ] {
+            if let Some(found) = find_in_path(bin) {
+                return Some(found);
+            }
+        }
+        let absolute_candidates = [
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/snap/bin/chromium",
+            "/usr/bin/microsoft-edge",
+        ];
+        for path in absolute_candidates {
+            let p = PathBuf::from(path);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        None
+    }
+}
+
+fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".mdx-export-")
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+    tmp.as_file_mut().write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+pub(crate) fn fallback_print_html_path(pdf_path: &Path) -> PathBuf {
+    let stem = pdf_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("document");
+    let file_name = format!("{stem}.print.html");
+    match pdf_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => parent.join(file_name),
+        None => PathBuf::from(file_name),
+    }
+}
+
+pub(crate) fn render_pdf_with_browser(
+    browser: &Path,
+    html_content: &str,
+    pdf_path: &Path,
+    timeout: Duration,
+) -> Result<(), ExportError> {
+    let mut html_tmp = tempfile::Builder::new()
+        .prefix("mdx-export-")
+        .suffix(".html")
+        .tempfile()
+        .map_err(|e| ExportError::Io(e.to_string()))?;
+    html_tmp
+        .as_file_mut()
+        .write_all(html_content.as_bytes())
+        .map_err(|e| ExportError::Io(e.to_string()))?;
+    html_tmp
+        .as_file_mut()
+        .flush()
+        .map_err(|e| ExportError::Io(e.to_string()))?;
+    let html_tmp_path = html_tmp.into_temp_path();
+
+    let parent = pdf_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let pdf_tmp = tempfile::Builder::new()
+        .prefix(".mdx-pdf-")
+        .suffix(".pdf")
+        .tempfile_in(parent)
+        .map_err(|e| ExportError::Io(e.to_string()))?;
+    let pdf_tmp_path = pdf_tmp.into_temp_path();
+    let pdf_tmp_buf = pdf_tmp_path.to_path_buf();
+    let pdf_tmp_abs = if pdf_tmp_buf.is_absolute() {
+        pdf_tmp_buf.clone()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&pdf_tmp_buf))
+            .unwrap_or_else(|_| pdf_tmp_buf.clone())
+    };
+
+    let args = build_pdf_browser_args(html_tmp_path.as_ref(), &pdf_tmp_abs);
+    let mut child = Command::new(browser)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| ExportError::BrowserLaunch(e.to_string()))?;
+
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = io::Read::read_to_end(&mut pipe, &mut buf);
+            buf
+        })
+    });
+
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stderr_bytes = stderr_reader
+                    .and_then(|handle| handle.join().ok())
+                    .unwrap_or_default();
+                if !status.success() {
+                    let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+                    return Err(ExportError::BrowserFailed {
+                        code: status.code(),
+                        stderr,
+                    });
+                }
+                break;
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(handle) = stderr_reader {
+                        let _ = handle.join();
+                    }
+                    return Err(ExportError::BrowserTimeout);
+                }
+                std::thread::sleep(PDF_POLL_INTERVAL);
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(handle) = stderr_reader {
+                    let _ = handle.join();
+                }
+                return Err(ExportError::Io(e.to_string()));
+            }
+        }
+    }
+
+    let meta = std::fs::metadata(&pdf_tmp_buf).map_err(|_| ExportError::EmptyOutput)?;
+    if meta.len() == 0 {
+        return Err(ExportError::EmptyOutput);
+    }
+    pdf_tmp_path
+        .persist(pdf_path)
+        .map_err(|e| ExportError::Io(e.error.to_string()))?;
+    Ok(())
+}
+
+pub(crate) struct ExportJob {
+    pub(crate) tab_id: u64,
+    pub(crate) window_key: String,
+    pub(crate) format: ExportFormat,
+    pub(crate) path: PathBuf,
+    pub(crate) snapshot: FingerprintSnapshot,
+    pub(crate) options: HtmlExportOptions,
+    pub(crate) wake_handle: Option<rune::AppHandle<State>>,
+    #[cfg(test)]
+    pub(crate) browser_override: Option<Option<PathBuf>>,
+}
+
+pub(crate) struct ExportResult {
+    pub(crate) tab_id: u64,
+    pub(crate) window_key: String,
+    pub(crate) path: PathBuf,
+    pub(crate) outcome: ExportOutcome,
+}
+
+struct ExportWorkerInner {
+    pending: VecDeque<ExportJob>,
+    completed: VecDeque<ExportResult>,
+    in_flight: bool,
+    shutdown: bool,
+    #[cfg(test)]
+    jobs_completed: usize,
+    #[cfg(test)]
+    last_worker_thread_id: Option<std::thread::ThreadId>,
+}
+
+pub(crate) struct ExportWorker {
+    shared: Arc<(Mutex<ExportWorkerInner>, Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Default for ExportWorker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ExportWorker {
+    pub(crate) fn new() -> Self {
+        Self {
+            shared: Arc::new((
+                Mutex::new(ExportWorkerInner {
+                    pending: VecDeque::new(),
+                    completed: VecDeque::new(),
+                    in_flight: false,
+                    shutdown: false,
+                    #[cfg(test)]
+                    jobs_completed: 0,
+                    #[cfg(test)]
+                    last_worker_thread_id: None,
+                }),
+                Condvar::new(),
+            )),
+            worker: None,
+        }
+    }
+
+    pub(crate) fn enqueue(&mut self, job: ExportJob) {
+        let mut fallback = None;
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            inner.pending.push_back(job);
+
+            if self.worker.is_none() {
+                let shared = Arc::clone(&self.shared);
+                match std::thread::Builder::new()
+                    .name("mdx-export".to_owned())
+                    .spawn(move || export_worker_loop(shared))
+                {
+                    Ok(handle) => {
+                        self.worker = Some(handle);
+                    }
+                    Err(_) => {
+                        fallback = inner.pending.pop_front();
+                    }
+                }
+            }
+            cvar.notify_all();
+        }
+
+        if let Some(job) = fallback {
+            let (result, wake_handle) = execute_export_job(job);
+            {
+                let (lock, cvar) = &*self.shared;
+                let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+                inner.completed.push_back(result);
+                #[cfg(test)]
+                {
+                    inner.jobs_completed += 1;
+                }
+                cvar.notify_all();
+            }
+            if let Some(handle) = wake_handle {
+                handle.update_if(|s, tx| s.apply_completed_exports(tx));
+            }
+        }
+    }
+
+    pub(crate) fn drain_completed(&mut self) -> Vec<ExportResult> {
+        let (lock, _) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        inner.completed.drain(..).collect()
+    }
+
+    pub(crate) fn has_pending_or_in_flight(&self) -> bool {
+        let (lock, _) = &*self.shared;
+        let inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        inner.in_flight || !inner.pending.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush(&self) {
+        let (lock, cvar) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while inner.in_flight || !inner.pending.is_empty() {
+            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_worker_thread_id(&self) -> Option<std::thread::ThreadId> {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_worker_thread_id
+    }
+}
+
+impl Drop for ExportWorker {
+    fn drop(&mut self) {
+        let Some(handle) = self.worker.take() else {
+            return;
+        };
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            inner.shutdown = true;
+            cvar.notify_all();
+        }
+        let _ = handle.join();
+    }
+}
+
+fn execute_export_job(job: ExportJob) -> (ExportResult, Option<rune::AppHandle<State>>) {
+    let ExportJob {
+        tab_id,
+        window_key,
+        format,
+        path,
+        snapshot,
+        options,
+        wake_handle,
+        #[cfg(test)]
+        browser_override,
+    } = job;
+
+    let outcome = (|| -> ExportOutcome {
+        let markdown_bytes = match snapshot.write_io(Vec::new()) {
+            Ok((buf, _)) => buf,
+            Err(e) => return ExportOutcome::Failed(ExportError::Io(e.to_string())),
+        };
+        let markdown = String::from_utf8_lossy(&markdown_bytes);
+        let rendered = render_markdown_to_html_document(&markdown, &options);
+
+        match format {
+            ExportFormat::Html => match write_atomic_bytes(&path, rendered.html.as_bytes()) {
+                Ok(()) => ExportOutcome::Exported {
+                    path: path.clone(),
+                    format,
+                },
+                Err(e) => ExportOutcome::Failed(ExportError::Io(e.to_string())),
+            },
+            ExportFormat::Pdf => {
+                #[cfg(test)]
+                let browser = match browser_override {
+                    Some(overridden) => overridden,
+                    None => discover_headless_browser(),
+                };
+                #[cfg(not(test))]
+                let browser = discover_headless_browser();
+
+                match browser {
+                    Some(browser_path) => {
+                        match render_pdf_with_browser(
+                            &browser_path,
+                            &rendered.html,
+                            &path,
+                            PDF_RENDER_TIMEOUT,
+                        ) {
+                            Ok(()) => ExportOutcome::Exported {
+                                path: path.clone(),
+                                format,
+                            },
+                            Err(err) => ExportOutcome::Failed(err),
+                        }
+                    }
+                    None => {
+                        let fallback_path = fallback_print_html_path(&path);
+                        match write_atomic_bytes(&fallback_path, rendered.html.as_bytes()) {
+                            Ok(()) => ExportOutcome::PdfFallbackReady {
+                                html_path: fallback_path,
+                            },
+                            Err(_) => {
+                                let temp_fallback = std::env::temp_dir().join(
+                                    fallback_path.file_name().unwrap_or_else(|| {
+                                        std::ffi::OsStr::new("document.print.html")
+                                    }),
+                                );
+                                match write_atomic_bytes(&temp_fallback, rendered.html.as_bytes()) {
+                                    Ok(()) => ExportOutcome::PdfFallbackReady {
+                                        html_path: temp_fallback,
+                                    },
+                                    Err(e) => ExportOutcome::Failed(ExportError::Io(e.to_string())),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })();
+
+    (
+        ExportResult {
+            tab_id,
+            window_key,
+            path,
+            outcome,
+        },
+        wake_handle,
+    )
+}
+
+fn export_worker_loop(shared: Arc<(Mutex<ExportWorkerInner>, Condvar)>) {
+    let (lock, cvar) = &*shared;
+    loop {
+        let job = {
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(job) = inner.pending.pop_front() {
+                    inner.in_flight = true;
+                    break Some(job);
+                }
+                if inner.shutdown {
+                    break None;
+                }
+                inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let Some(job) = job else {
+            break;
+        };
+        let (result, wake_handle) = execute_export_job(job);
+        {
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            inner.completed.push_back(result);
+            inner.in_flight = false;
+            #[cfg(test)]
+            {
+                inner.jobs_completed += 1;
+                inner.last_worker_thread_id = Some(std::thread::current().id());
+            }
+            if inner.pending.is_empty() {
+                cvar.notify_all();
+            }
+        }
+        if let Some(handle) = wake_handle {
+            handle.update_if(|s, tx| s.apply_completed_exports(tx));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn html_escaping_escapes_special_characters() {
+        assert_eq!(
+            escape_html(r#"A & B <script>"alert('x')"</script>"#),
+            "A &amp; B &lt;script&gt;&quot;alert(&#39;x&#39;)&quot;&lt;/script&gt;"
+        );
+    }
+
+    #[test]
+    fn heading_anchor_generation_is_deterministic_and_deduplicated() {
+        let md =
+            "# Intro\n\n## Intro\n\n### Intro\n\n## C++ / Rust & Go\n\n## 中文 标题\n\n## !!!\n";
+        let opts = HtmlExportOptions::new("Doc <Title> & More", false, Language::En, None, None);
+        let rendered = render_markdown_to_html_document(md, &opts);
+
+        let ids: Vec<&str> = rendered.headings.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "intro",
+                "intro-1",
+                "intro-2",
+                "c-rust-go",
+                "中文-标题",
+                "section"
+            ]
+        );
+
+        assert!(
+            rendered
+                .html
+                .contains("<title>Doc &lt;Title&gt; &amp; More</title>")
+        );
+        assert!(rendered.html.contains("<h1 id=\"intro\">Intro</h1>"));
+        assert!(rendered.html.contains("<h2 id=\"intro-1\">Intro</h2>"));
+        assert!(rendered.html.contains("<h3 id=\"intro-2\">Intro</h3>"));
+        assert!(rendered.html.contains("<nav class=\"mdx-outline\""));
+        assert!(rendered.html.contains("href=\"#intro-1\""));
+        assert!(rendered.html.contains("href=\"#c-rust-go\""));
+    }
+
+    #[test]
+    fn outline_can_be_omitted_via_options() {
+        let md = "# Title\n\nParagraph.\n";
+        let mut opts = HtmlExportOptions::new("Title", false, Language::En, None, None);
+        opts.include_outline = false;
+        let rendered = render_markdown_to_html_document(md, &opts);
+        assert!(!rendered.html.contains("<nav class=\"mdx-outline\""));
+        assert!(rendered.html.contains("<h1 id=\"title\">Title</h1>"));
+    }
+
+    #[test]
+    fn gfm_tables_strikethrough_tasklists_and_code_blocks_render_offline() {
+        let md = concat!(
+            "# Report\n\n",
+            "~~deprecated~~ text.\n\n",
+            "- [x] Done item\n",
+            "- [ ] Todo item\n\n",
+            "| Feature | Status |\n",
+            "| --- | ---: |\n",
+            "| HTML | Ready |\n",
+            "| PDF | Ready |\n\n",
+            "```rust\nfn main() { println!(\"hi\"); }\n```\n",
+        );
+
+        for dark in [false, true] {
+            let opts = HtmlExportOptions::new("Report", dark, Language::En, None, None);
+            let rendered = render_markdown_to_html_document(md, &opts);
+
+            assert!(rendered.html.starts_with("<!DOCTYPE html>\n"));
+            assert!(rendered.html.contains(if dark {
+                "data-theme=\"dark\""
+            } else {
+                "data-theme=\"light\""
+            }));
+            assert!(rendered.html.contains("max-width: 760px;"));
+            assert!(rendered.html.contains("@media print"));
+            assert!(rendered.html.contains("print-color-adjust: exact;"));
+            assert!(rendered.html.contains("<del>deprecated</del>"));
+            assert!(rendered.html.contains("type=\"checkbox\""));
+            assert!(rendered.html.contains("checked=\"\""));
+            assert!(rendered.html.contains("<table>"));
+            assert!(rendered.html.contains("<thead>"));
+            assert!(rendered.html.contains("<th>Feature</th>"));
+            assert!(rendered.html.contains("<td>HTML</td>"));
+            assert!(
+                rendered
+                    .html
+                    .contains("<pre><code class=\"language-rust\">")
+            );
+            // Must be completely offline with no external stylesheet or font URLs.
+            assert!(!rendered.html.contains("http://"));
+            assert!(!rendered.html.contains("https://"));
+        }
+    }
+
+    #[test]
+    fn default_export_file_name_replaces_markdown_extension() {
+        assert_eq!(
+            default_export_file_name("README.md", ExportFormat::Html),
+            "README.html"
+        );
+        assert_eq!(
+            default_export_file_name("notes.markdown", ExportFormat::Pdf),
+            "notes.pdf"
+        );
+        assert_eq!(
+            default_export_file_name("未命名.md", ExportFormat::Pdf),
+            "未命名.pdf"
+        );
+    }
+
+    #[test]
+    fn pdf_browser_args_and_file_uri_handle_special_characters_without_shell() {
+        #[cfg(windows)]
+        let (html_path, pdf_path, expected_print_arg, expected_uri) = (
+            Path::new(r"C:\tmp\my doc #1\report (final).html"),
+            Path::new(r"C:\tmp\out dir\my report; rm -rf.pdf"),
+            r"--print-to-pdf=C:\tmp\out dir\my report; rm -rf.pdf",
+            "file:///C:/tmp/my%20doc%20%231/report%20%28final%29.html",
+        );
+        #[cfg(not(windows))]
+        let (html_path, pdf_path, expected_print_arg, expected_uri) = (
+            Path::new("/tmp/my doc #1/report (final).html"),
+            Path::new("/tmp/out dir/my report; rm -rf.pdf"),
+            "--print-to-pdf=/tmp/out dir/my report; rm -rf.pdf",
+            "file:///tmp/my%20doc%20%231/report%20%28final%29.html",
+        );
+
+        let args = build_pdf_browser_args(html_path, pdf_path);
+
+        assert_eq!(args.len(), 5);
+        assert_eq!(args[0], OsString::from("--headless"));
+        assert_eq!(args[1], OsString::from("--disable-gpu"));
+        assert_eq!(args[2], OsString::from("--no-pdf-header-footer"));
+        assert_eq!(args[3], OsString::from(expected_print_arg));
+        assert_eq!(args[4], OsString::from(expected_uri));
+    }
+
+    #[test]
+    fn encode_file_uri_from_str_handles_unix_and_windows_paths() {
+        assert_eq!(
+            encode_file_uri_from_str("/tmp/my doc #1/report (final).html"),
+            "file:///tmp/my%20doc%20%231/report%20%28final%29.html"
+        );
+        assert_eq!(
+            encode_file_uri_from_str(r"C:\Users\me\my doc #1\report (final).html"),
+            "file:///C:/Users/me/my%20doc%20%231/report%20%28final%29.html"
+        );
+        assert_eq!(
+            encode_file_uri_from_str(r"\\?\C:\Users\me\my doc #1\report (final).html"),
+            "file:///C:/Users/me/my%20doc%20%231/report%20%28final%29.html"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn render_pdf_with_browser_does_not_deadlock_on_large_stderr() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("mdx-pdf-stderr-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let script = dir.join("fake-browser.sh");
+        std::fs::write(
+            &script,
+            concat!(
+                "#!/bin/sh\n",
+                "for arg in \"$@\"; do\n",
+                "  case \"$arg\" in\n",
+                "    --print-to-pdf=*) out=\"${arg#--print-to-pdf=}\" ;;\n",
+                "  esac\n",
+                "done\n",
+                "i=0\n",
+                "while [ $i -lt 2000 ]; do\n",
+                "  echo \"verbose headless browser warning line 0123456789abcdef0123456789abcdef\" >&2\n",
+                "  i=$((i + 1))\n",
+                "done\n",
+                "printf '%%PDF-1.4\\n' > \"$out\"\n",
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let pdf_out = dir.join("out.pdf");
+        render_pdf_with_browser(
+            &script,
+            "<!DOCTYPE html><html><body>hi</body></html>",
+            &pdf_out,
+            Duration::from_secs(5),
+        )
+        .expect("large stderr output must not deadlock PDF rendering");
+        let bytes = std::fs::read(&pdf_out).unwrap();
+        assert!(bytes.starts_with(b"%PDF-"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fallback_print_html_path_targets_sibling_file() {
+        let pdf_path = Path::new("/tmp/docs/guide.pdf");
+        assert_eq!(
+            fallback_print_html_path(pdf_path),
+            PathBuf::from("/tmp/docs/guide.print.html")
+        );
+    }
+}
