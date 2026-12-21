@@ -3,6 +3,7 @@
 - Rust is pinned by `rust-toolchain.toml` to 1.99.1 because Rune requires APIs newer than the machine's default stable toolchain.
 - Run the app with `cargo run`.
 - Verify with `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`.
+- Run ignored performance benchmarks locally with `cargo test --release -- --ignored --nocapture`.
 - Headless checks after `cargo build`:
   - `target/debug/mdx.exe --snap target/mdx-claude.png --settle`
   - `target/debug/mdx.exe --snap target/mdx-dark.png --scene dark --settle`
