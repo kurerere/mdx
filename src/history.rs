@@ -25,6 +25,7 @@ pub(crate) enum FocusAnchor {
         caret: usize,
     },
     Source {
+        anchor: usize,
         caret: usize,
     },
 }
@@ -1137,8 +1138,14 @@ mod tests {
                 removed: String::new(),
                 inserted: "a".to_owned(),
             },
-            before_focus: Some(FocusAnchor::Source { caret: 0 }),
-            after_focus: Some(FocusAnchor::Source { caret: 1 }),
+            before_focus: Some(FocusAnchor::Source {
+                anchor: 0,
+                caret: 0,
+            }),
+            after_focus: Some(FocusAnchor::Source {
+                anchor: 1,
+                caret: 1,
+            }),
             coalesce_key: None,
             timestamp_ms: 1000,
         });
@@ -1150,8 +1157,14 @@ mod tests {
                 removed: String::new(),
                 inserted: "b".to_owned(),
             },
-            before_focus: Some(FocusAnchor::Source { caret: 1 }),
-            after_focus: Some(FocusAnchor::Source { caret: 2 }),
+            before_focus: Some(FocusAnchor::Source {
+                anchor: 1,
+                caret: 1,
+            }),
+            after_focus: Some(FocusAnchor::Source {
+                anchor: 2,
+                caret: 2,
+            }),
             coalesce_key: None,
             timestamp_ms: 2000,
         });

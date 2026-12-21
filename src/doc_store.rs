@@ -3267,7 +3267,7 @@ fn map_block_anchor_to_markdown_offset(
     let slice = &markdown[start..end];
     let raw_offset = match anchor {
         None => start,
-        Some(crate::history::FocusAnchor::Source { caret }) => caret.min(markdown.len()),
+        Some(crate::history::FocusAnchor::Source { caret, .. }) => caret.min(markdown.len()),
         Some(crate::history::FocusAnchor::Rich { caret, .. }) => {
             let content_start = source_range
                 .map(|r| r.start.clamp(start, end))
