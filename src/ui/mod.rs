@@ -362,7 +362,24 @@ pub(crate) fn kit(dark: bool) -> Kit {
     kit_with_scale(dark, 1.0)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static VIEW_REBUILD_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_view_rebuild_count() {
+    VIEW_REBUILD_COUNT.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn view_rebuild_count() -> usize {
+    VIEW_REBUILD_COUNT.with(std::cell::Cell::get)
+}
+
 pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
+    #[cfg(test)]
+    VIEW_REBUILD_COUNT.with(|c| c.set(c.get() + 1));
     s.updater.set_reduced_motion(cx.is_reduced_motion());
     let dark = s.appearance.theme.is_dark(cx.system_dark());
     let text_scale =
