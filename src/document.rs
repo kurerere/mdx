@@ -70,10 +70,109 @@ pub(crate) struct BlockDragState {
     pub(crate) moved: bool,
 }
 
+const SOURCE_WINDOW_GUARD_BYTES: usize = 512;
+const SOURCE_WINDOW_LINE_EXPAND_CAP: usize = 4096;
+const SOURCE_WINDOW_VERIFY_GUARD_BYTES: usize = 64;
+const SOURCE_WINDOW_SMALL_DOC_BYTES: usize = SOURCE_WINDOW_LINE_EXPAND_CAP * 2;
+
 pub(crate) struct SourceSnapshot {
-    pub(crate) text: String,
+    pub(crate) window: String,
+    pub(crate) window_start: usize,
+    pub(crate) before_len: usize,
+    pub(crate) prefix_guard_len: usize,
+    pub(crate) suffix_guard_len: usize,
     pub(crate) caret: usize,
     pub(crate) rev: u64,
+}
+
+impl SourceSnapshot {
+    fn capture(text: &str, anchor: usize, focus: usize, rev: u64) -> Self {
+        let before_len = text.len();
+        let caret = focus.min(before_len);
+        if before_len <= SOURCE_WINDOW_SMALL_DOC_BYTES {
+            return Self {
+                window: text.to_owned(),
+                window_start: 0,
+                before_len,
+                prefix_guard_len: 0,
+                suffix_guard_len: 0,
+                caret,
+                rev,
+            };
+        }
+
+        let sel_start = text.floor_char_boundary(anchor.min(focus).min(before_len));
+        let sel_end = text.ceil_char_boundary(anchor.max(focus).min(before_len));
+        let bytes = text.as_bytes();
+
+        let min_start = sel_start.saturating_sub(SOURCE_WINDOW_LINE_EXPAND_CAP);
+        let guard_start = sel_start.saturating_sub(SOURCE_WINDOW_GUARD_BYTES);
+        let line_start = if guard_start == 0 {
+            0
+        } else if let Some(rel) = bytes[min_start..guard_start]
+            .iter()
+            .rposition(|&b| b == b'\n')
+        {
+            min_start + rel + 1
+        } else {
+            text.floor_char_boundary(min_start)
+        };
+        let window_start =
+            text.floor_char_boundary(line_start.saturating_sub(SOURCE_WINDOW_VERIFY_GUARD_BYTES));
+        let prefix_guard_len = if window_start == 0 {
+            0
+        } else {
+            line_start - window_start
+        };
+
+        let max_end = sel_end
+            .saturating_add(SOURCE_WINDOW_LINE_EXPAND_CAP)
+            .min(before_len);
+        let guard_end = sel_end
+            .saturating_add(SOURCE_WINDOW_GUARD_BYTES)
+            .min(before_len);
+        let line_end = if guard_end == before_len {
+            before_len
+        } else if let Some(rel) = bytes[guard_end..max_end].iter().position(|&b| b == b'\n') {
+            guard_end + rel + 1
+        } else {
+            text.ceil_char_boundary(max_end)
+        };
+        let window_end = text.ceil_char_boundary(
+            line_end
+                .saturating_add(SOURCE_WINDOW_VERIFY_GUARD_BYTES)
+                .min(before_len),
+        );
+        let suffix_guard_len = if window_end == before_len {
+            0
+        } else {
+            window_end - line_end
+        };
+
+        Self {
+            window: text[window_start..window_end].to_owned(),
+            window_start,
+            before_len,
+            prefix_guard_len,
+            suffix_guard_len,
+            caret,
+            rev,
+        }
+    }
+
+    fn contains_selection_with_margin(&self, sel_start: usize, sel_end: usize) -> bool {
+        let window_end = self.window_start + self.window.len();
+        let left_ok = self.window_start == 0
+            || sel_start
+                >= self
+                    .window_start
+                    .saturating_add(self.prefix_guard_len)
+                    .saturating_add(SOURCE_WINDOW_GUARD_BYTES);
+        let right_ok = window_end == self.before_len
+            || sel_end.saturating_add(SOURCE_WINDOW_GUARD_BYTES)
+                <= window_end.saturating_sub(self.suffix_guard_len);
+        left_ok && right_ok
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1298,17 +1397,31 @@ impl OpenDocument {
     }
 
     pub(crate) fn ensure_source_snapshot(&mut self) {
-        let caret = self.edit.focus.min(self.edit.text.len());
+        let len = self.edit.text.len();
+        let caret = self.edit.focus.min(len);
+        let sel_start = self
+            .edit
+            .text
+            .floor_char_boundary(self.edit.anchor.min(self.edit.focus).min(len));
+        let sel_end = self
+            .edit
+            .text
+            .ceil_char_boundary(self.edit.anchor.max(self.edit.focus).min(len));
         match &mut self.pending_source_snapshot {
-            Some(prev) if prev.rev == self.edit_rev => {
+            Some(prev)
+                if prev.rev == self.edit_rev
+                    && prev.before_len == len
+                    && prev.contains_selection_with_margin(sel_start, sel_end) =>
+            {
                 prev.caret = caret;
             }
             slot => {
-                *slot = Some(SourceSnapshot {
-                    text: self.edit.text.clone(),
-                    caret,
-                    rev: self.edit_rev,
-                });
+                *slot = Some(SourceSnapshot::capture(
+                    &self.edit.text,
+                    self.edit.anchor,
+                    self.edit.focus,
+                    self.edit_rev,
+                ));
             }
         }
     }
@@ -1319,43 +1432,142 @@ impl OpenDocument {
 
     pub(crate) fn commit_source_snapshot_with_coalesce(&mut self, coalesce: bool) {
         let before_rev = self.edit_rev;
+        let prev = self.pending_source_snapshot.take();
         self.mark_source_modified();
         let after_caret = self.edit.focus.min(self.edit.text.len());
-        match &mut self.pending_source_snapshot {
-            Some(prev) if prev.rev == before_rev => {
-                let before_caret = prev.caret;
-                let (start, removed, inserted) =
-                    history::diff_source_text(&prev.text, &self.edit.text);
-                if !removed.is_empty() || !inserted.is_empty() {
-                    prev.text
-                        .replace_range(start..start + removed.len(), &inserted);
-                    self.history.push(history::HistoryEntry {
-                        before_rev,
-                        after_rev: self.edit_rev,
-                        op: history::HistoryOp::SourceText {
-                            start,
-                            removed,
-                            inserted,
-                        },
-                        before_focus: Some(history::FocusAnchor::Source {
-                            caret: before_caret,
-                        }),
-                        after_focus: Some(history::FocusAnchor::Source { caret: after_caret }),
-                        coalesce_key: coalesce.then_some(u64::MAX),
-                        timestamp_ms: now_ms(),
-                    });
-                }
-                prev.caret = after_caret;
-                prev.rev = self.edit_rev;
-            }
-            slot => {
-                *slot = Some(SourceSnapshot {
-                    text: self.edit.text.clone(),
-                    caret: after_caret,
-                    rev: self.edit_rev,
-                });
-            }
+        let Some(prev) = prev else {
+            return;
+        };
+        if prev.rev != before_rev {
+            return;
         }
+        let before_window_end = prev.window_start + prev.window.len();
+        let before_suffix_len = prev.before_len.saturating_sub(before_window_end);
+        let after_len = self.edit.text.len();
+        let Some(after_window_end) = after_len.checked_sub(before_suffix_len) else {
+            return;
+        };
+        if after_window_end < prev.window_start
+            || !self.edit.text.is_char_boundary(prev.window_start)
+            || !self.edit.text.is_char_boundary(after_window_end)
+        {
+            return;
+        }
+        let after_window = &self.edit.text[prev.window_start..after_window_end];
+        if after_window.len() < prev.prefix_guard_len + prev.suffix_guard_len {
+            return;
+        }
+        let before_bytes = prev.window.as_bytes();
+        let after_bytes = after_window.as_bytes();
+        if prev.prefix_guard_len > 0
+            && after_bytes[..prev.prefix_guard_len] != before_bytes[..prev.prefix_guard_len]
+        {
+            return;
+        }
+        if prev.suffix_guard_len > 0
+            && after_bytes[after_bytes.len() - prev.suffix_guard_len..]
+                != before_bytes[before_bytes.len() - prev.suffix_guard_len..]
+        {
+            return;
+        }
+        let (local_start, removed, inserted) =
+            history::diff_source_text(&prev.window, after_window);
+        if !removed.is_empty() || !inserted.is_empty() {
+            let start = prev.window_start + local_start;
+            self.history.push(history::HistoryEntry {
+                before_rev,
+                after_rev: self.edit_rev,
+                op: history::HistoryOp::SourceText {
+                    start,
+                    removed,
+                    inserted,
+                },
+                before_focus: Some(history::FocusAnchor::Source { caret: prev.caret }),
+                after_focus: Some(history::FocusAnchor::Source { caret: after_caret }),
+                coalesce_key: coalesce.then_some(u64::MAX),
+                timestamp_ms: now_ms(),
+            });
+        }
+    }
+
+    pub(crate) fn record_source_delta(
+        &mut self,
+        start: usize,
+        removed: String,
+        inserted: String,
+        before_caret: usize,
+        after_caret: usize,
+        coalesce: bool,
+    ) {
+        let before_rev = self.edit_rev;
+        self.pending_source_snapshot = None;
+        self.mark_source_modified();
+        if removed != inserted {
+            self.history.push(history::HistoryEntry {
+                before_rev,
+                after_rev: self.edit_rev,
+                op: history::HistoryOp::SourceText {
+                    start,
+                    removed,
+                    inserted,
+                },
+                before_focus: Some(history::FocusAnchor::Source {
+                    caret: before_caret,
+                }),
+                after_focus: Some(history::FocusAnchor::Source { caret: after_caret }),
+                coalesce_key: coalesce.then_some(u64::MAX),
+                timestamp_ms: now_ms(),
+            });
+        }
+    }
+
+    pub(crate) fn replace_source_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        replacement: &str,
+        coalesce: bool,
+    ) -> bool {
+        if range.start > range.end
+            || range.end > self.edit.text.len()
+            || !self.edit.text.is_char_boundary(range.start)
+            || !self.edit.text.is_char_boundary(range.end)
+        {
+            return false;
+        }
+        let before_caret = self.edit.focus.min(self.edit.text.len());
+        let removed = self.edit.text[range.start..range.end].to_owned();
+        self.edit.set_selection(range.start, range.end);
+        self.edit.insert(replacement);
+        let after_caret = self.edit.focus.min(self.edit.text.len());
+        self.record_source_delta(
+            range.start,
+            removed,
+            replacement.to_owned(),
+            before_caret,
+            after_caret,
+            coalesce,
+        );
+        true
+    }
+
+    pub(crate) fn insert_source_text(&mut self, text: &str, coalesce: bool) {
+        let len = self.edit.text.len();
+        let start = self
+            .edit
+            .text
+            .floor_char_boundary(self.edit.anchor.min(self.edit.focus).min(len));
+        let end = self
+            .edit
+            .text
+            .ceil_char_boundary(self.edit.anchor.max(self.edit.focus).min(len));
+        let _ = self.replace_source_range(start..end, text, coalesce);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_source_snapshot_heap_bytes(&self) -> usize {
+        self.pending_source_snapshot
+            .as_ref()
+            .map_or(0, |snap| snap.window.capacity())
     }
 
     pub(crate) fn restore_focus_anchor(
@@ -1479,7 +1691,6 @@ impl OpenDocument {
         let before_rev = entry.before_rev;
         let before_focus = entry.before_focus;
         let mut bumped_block_ids = Vec::new();
-        let mut synced_source_snapshot = false;
         let mut fast_path_block: Option<(u64, bool)> = None;
         match (self.mode, &entry.op) {
             (
@@ -1666,19 +1877,6 @@ impl OpenDocument {
                     .text
                     .floor_char_boundary(self.edit.focus.min(self.edit.text.len()));
                 self.edit.set_caret(clamped);
-                if let Some(snap) = &mut self.pending_source_snapshot {
-                    if snap.rev == self.edit_rev
-                        && snap.text.len() == old_len
-                        && snap.text.is_char_boundary(*start)
-                        && snap.text.is_char_boundary(end)
-                    {
-                        snap.text.replace_range(*start..end, removed);
-                        snap.rev = before_rev;
-                        synced_source_snapshot = true;
-                    } else {
-                        self.pending_source_snapshot = None;
-                    }
-                }
             }
             _ => return false,
         }
@@ -1689,9 +1887,7 @@ impl OpenDocument {
         self.selection_drag = None;
         self.copied_block = None;
         self.pending_edit_snapshot = None;
-        if !synced_source_snapshot {
-            self.pending_source_snapshot = None;
-        }
+        self.pending_source_snapshot = None;
         self.edit_rev = before_rev;
         if self.mode == DocumentMode::Preview {
             if let Some((block_id, height_changed)) = fast_path_block {
@@ -1707,9 +1903,6 @@ impl OpenDocument {
             }
         }
         self.restore_focus_anchor(before_focus, tx);
-        if synced_source_snapshot && let Some(snap) = &mut self.pending_source_snapshot {
-            snap.caret = self.edit.focus.min(self.edit.text.len());
-        }
         self.refresh_dirty_after_edit();
         if let Some((block_id, _)) = fast_path_block {
             self.sync_find_matches_for_block(block_id);
@@ -1726,7 +1919,6 @@ impl OpenDocument {
         let after_rev = entry.after_rev;
         let after_focus = entry.after_focus;
         let mut bumped_block_ids = Vec::new();
-        let mut synced_source_snapshot = false;
         let mut fast_path_block: Option<(u64, bool)> = None;
         match (self.mode, &entry.op) {
             (
@@ -1913,19 +2105,6 @@ impl OpenDocument {
                     .text
                     .floor_char_boundary(self.edit.focus.min(self.edit.text.len()));
                 self.edit.set_caret(clamped);
-                if let Some(snap) = &mut self.pending_source_snapshot {
-                    if snap.rev == self.edit_rev
-                        && snap.text.len() == old_len
-                        && snap.text.is_char_boundary(*start)
-                        && snap.text.is_char_boundary(end)
-                    {
-                        snap.text.replace_range(*start..end, inserted);
-                        snap.rev = after_rev;
-                        synced_source_snapshot = true;
-                    } else {
-                        self.pending_source_snapshot = None;
-                    }
-                }
             }
             _ => return false,
         }
@@ -1936,9 +2115,7 @@ impl OpenDocument {
         self.selection_drag = None;
         self.copied_block = None;
         self.pending_edit_snapshot = None;
-        if !synced_source_snapshot {
-            self.pending_source_snapshot = None;
-        }
+        self.pending_source_snapshot = None;
         self.edit_rev = after_rev;
         if self.mode == DocumentMode::Preview {
             if let Some((block_id, height_changed)) = fast_path_block {
@@ -1954,9 +2131,6 @@ impl OpenDocument {
             }
         }
         self.restore_focus_anchor(after_focus, tx);
-        if synced_source_snapshot && let Some(snap) = &mut self.pending_source_snapshot {
-            snap.caret = self.edit.focus.min(self.edit.text.len());
-        }
         self.refresh_dirty_after_edit();
         if let Some((block_id, _)) = fast_path_block {
             self.sync_find_matches_for_block(block_id);
@@ -3757,16 +3931,10 @@ impl OpenDocument {
         match loc {
             MatchLocation::Source { range } => {
                 if self.mode != DocumentMode::Source
-                    || range.end > self.edit.text.len()
-                    || !self.edit.text.is_char_boundary(range.start)
-                    || !self.edit.text.is_char_boundary(range.end)
+                    || !self.replace_source_range(range.start..range.end, &replacement, false)
                 {
                     return false;
                 }
-                self.ensure_source_snapshot();
-                self.edit.set_selection(range.start, range.end);
-                self.edit.insert(&replacement);
-                self.commit_source_snapshot_with_coalesce(false);
                 let min_next = range.start + rep_len;
                 self.find_replace.current = self
                     .find_replace

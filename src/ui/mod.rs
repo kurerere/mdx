@@ -459,9 +459,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                             }
                         }
                     } else if doc.mode == DocumentMode::Source {
-                        doc.ensure_source_snapshot();
-                        doc.edit.insert(&md);
-                        doc.commit_source_snapshot();
+                        doc.insert_source_text(&md, true);
                     } else {
                         let pos = doc.blocks.len();
                         let tok = doc.begin_splice_history(pos, pos);

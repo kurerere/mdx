@@ -10735,6 +10735,278 @@ let c = 3;
     }
 
     #[test]
+    fn benchmark_source_mode_start_of_file_large_document_history() {
+        let line = "# Section Heading\n\nLorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor.\n\n";
+        let mut fixture = String::with_capacity(2 * 1024 * 1024 + 1024);
+        while fixture.len() < 2 * 1024 * 1024 {
+            fixture.push_str(line);
+        }
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let mut doc = OpenDocument::new(fixture.clone(), DocumentOrigin::Untitled);
+            doc.edit.set_caret(0);
+            doc.ensure_source_snapshot();
+            let pre_commit_bytes = doc.pending_source_snapshot_heap_bytes();
+            assert!(
+                pre_commit_bytes > 0 && pre_commit_bytes < 16 * 1024,
+                "expected bounded pre-edit window < 16 KB, got {pre_commit_bytes} bytes"
+            );
+            *open_document_mut(s) = doc;
+        });
+
+        let t0 = std::time::Instant::now();
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            for _ in 0..500 {
+                doc.ensure_source_snapshot();
+                doc.edit.insert("a");
+                doc.commit_source_snapshot();
+            }
+            assert_eq!(
+                doc.pending_source_snapshot_heap_bytes(),
+                0,
+                "pending_source_snapshot must retain 0 bytes after commit"
+            );
+        });
+        let start_of_file_elapsed = t0.elapsed();
+
+        // Baseline: full-document duplicate buffer + full diff_source_text + replace_range at offset 0.
+        let baseline_elapsed = {
+            let mut base_doc = OpenDocument::new(fixture.clone(), DocumentOrigin::Untitled);
+            base_doc.edit.set_caret(0);
+            let t_base = std::time::Instant::now();
+            let mut dup = base_doc.edit.text.clone();
+            for _ in 0..500 {
+                base_doc.edit.insert("a");
+                base_doc.mark_source_modified();
+                let (start, removed, inserted) =
+                    crate::history::diff_source_text(&dup, &base_doc.edit.text);
+                dup.replace_range(start..start + removed.len(), &inserted);
+            }
+            assert_eq!(dup.len(), base_doc.edit.text.len());
+            t_base.elapsed()
+        };
+
+        let expected_after = format!("{}{}", "a".repeat(500), fixture);
+        assert_eq!(open_document(&rt.state).markdown_text(), expected_after);
+
+        let t1 = std::time::Instant::now();
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            assert!(doc.apply_undo(tx));
+            assert_eq!(doc.pending_source_snapshot_heap_bytes(), 0);
+            assert_eq!(doc.edit.text, fixture);
+            assert!(doc.apply_redo(tx));
+            assert_eq!(doc.pending_source_snapshot_heap_bytes(), 0);
+            assert_eq!(doc.edit.text, expected_after);
+        });
+        let undo_redo_elapsed = t1.elapsed();
+
+        eprintln!(
+            "BENCHMARK 2MB START-OF-FILE: bounded_500_keystrokes={start_of_file_elapsed:?}, baseline_500_keystrokes={baseline_elapsed:?}, undo_redo={undo_redo_elapsed:?}, retained_snapshot_bytes=0"
+        );
+        assert!(
+            start_of_file_elapsed < baseline_elapsed,
+            "expected bounded start-of-file keystrokes ({start_of_file_elapsed:?}) to be faster than full-buffer baseline ({baseline_elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn source_mode_bounded_window_handles_start_middle_end_utf8_crlf_and_large_selection() {
+        let mut initial = String::new();
+        for i in 0..400 {
+            initial.push_str(&format!(
+                "Line {i:04}: Café 🌍 你好 alpha beta gamma delta epsilon.\r\n"
+            ));
+        }
+        assert!(initial.len() > 20 * 1024);
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            *open_document_mut(s) = OpenDocument::new(initial.clone(), DocumentOrigin::Untitled);
+        });
+
+        // 1. Start-of-file typing + backspace (coalesced).
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.edit.set_caret(0);
+            doc.ensure_source_snapshot();
+            assert!(doc.pending_source_snapshot_heap_bytes() < 16 * 1024);
+            doc.edit.insert("你");
+            doc.commit_source_snapshot();
+            assert_eq!(doc.pending_source_snapshot_heap_bytes(), 0);
+
+            doc.ensure_source_snapshot();
+            doc.edit.insert("好");
+            doc.commit_source_snapshot();
+            assert_eq!(doc.pending_source_snapshot_heap_bytes(), 0);
+
+            // Backspace the second CJK char.
+            doc.ensure_source_snapshot();
+            let focus = doc.edit.focus;
+            let prev = doc.edit.text.floor_char_boundary(focus - 1);
+            doc.edit.set_selection(prev, focus);
+            doc.edit.insert("");
+            doc.commit_source_snapshot();
+            assert_eq!(doc.pending_source_snapshot_heap_bytes(), 0);
+        });
+        let after_start = open_document(&rt.state).markdown_text();
+        assert!(after_start.starts_with("你Line 0000:"));
+
+        // 2. Middle-of-file forward delete + UTF-8 insert (non-coalesced).
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            let mid = doc.edit.text.find("Line 0200:").unwrap();
+            doc.edit.set_caret(mid);
+            doc.ensure_source_snapshot();
+            assert!(doc.pending_source_snapshot_heap_bytes() < 16 * 1024);
+            // Forward delete "Line "
+            doc.edit.set_selection(mid, mid + 5);
+            doc.edit.insert("Row 🌍 ");
+            doc.commit_source_snapshot_with_coalesce(false);
+            assert_eq!(doc.pending_source_snapshot_heap_bytes(), 0);
+        });
+        let after_mid = open_document(&rt.state).markdown_text();
+        assert!(after_mid.contains("Row 🌍 0200:"));
+
+        // 3. End-of-file append + direct delta image drop + find/replace.
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            let end = doc.edit.text.len();
+            doc.edit.set_caret(end);
+            doc.insert_source_text("![drop](img.png)\r\n", false);
+            assert_eq!(doc.pending_source_snapshot_heap_bytes(), 0);
+
+            doc.open_find_replace(true, tx);
+            doc.find_replace.query = rune::TextEdit::new("Line 0350:");
+            doc.find_replace.replacement = rune::TextEdit::new("Replaced 0350:");
+            doc.sync_find_matches();
+            assert!(doc.replace_current_match(tx));
+            assert_eq!(doc.pending_source_snapshot_heap_bytes(), 0);
+        });
+        let after_direct = open_document(&rt.state).markdown_text();
+        assert!(after_direct.ends_with("![drop](img.png)\r\n"));
+        assert!(after_direct.contains("Replaced 0350:"));
+
+        // 4. Large selection deletion (~10 KB in the middle).
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            let sel_start = doc.edit.text.find("Line 0050:").unwrap();
+            let sel_end = doc.edit.text.find("Line 0220:").unwrap();
+            assert!(sel_end - sel_start > 8 * 1024);
+            doc.edit.set_selection(sel_start, sel_end);
+            doc.ensure_source_snapshot();
+            doc.edit.insert("[TRIMMED]\r\n");
+            doc.commit_source_snapshot_with_coalesce(false);
+            assert_eq!(doc.pending_source_snapshot_heap_bytes(), 0);
+        });
+        let after_large_del = open_document(&rt.state).markdown_text();
+        assert!(after_large_del.contains("[TRIMMED]\r\n"));
+        assert!(!after_large_del.contains("Line 0100:"));
+
+        // 5. Full-document replacement (Ctrl+A + paste).
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            let full_len = doc.edit.text.len();
+            doc.edit.set_selection(0, full_len);
+            doc.ensure_source_snapshot();
+            doc.edit.insert("fresh doc");
+            doc.commit_source_snapshot_with_coalesce(false);
+            assert_eq!(doc.pending_source_snapshot_heap_bytes(), 0);
+        });
+        assert_eq!(open_document(&rt.state).markdown_text(), "fresh doc");
+
+        // Undo all 6 steps back to initial.
+        let expected_states = [
+            after_large_del.as_str(),
+            after_direct.as_str(),
+            // before replace_current_match (after insert_source_text)
+        ];
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            assert!(doc.apply_undo(tx));
+            assert_eq!(doc.edit.text, expected_states[0]);
+            assert_eq!(doc.pending_source_snapshot_heap_bytes(), 0);
+
+            assert!(doc.apply_undo(tx));
+            assert_eq!(doc.edit.text, expected_states[1]);
+
+            assert!(doc.apply_undo(tx)); // undo replace_current_match
+            assert!(doc.apply_undo(tx)); // undo insert_source_text
+            assert_eq!(doc.edit.text, after_mid);
+
+            assert!(doc.apply_undo(tx)); // undo mid edit
+            assert_eq!(doc.edit.text, after_start);
+
+            assert!(doc.apply_undo(tx)); // undo start burst
+            assert_eq!(doc.edit.text, initial);
+            assert!(!doc.is_dirty());
+
+            // Redo all 6 steps back to "fresh doc".
+            for _ in 0..6 {
+                assert!(doc.apply_redo(tx));
+                assert_eq!(doc.pending_source_snapshot_heap_bytes(), 0);
+            }
+            assert_eq!(doc.edit.text, "fresh doc");
+        });
+    }
+
+    #[test]
+    fn source_mode_out_of_window_mutation_drops_stale_window_safely() {
+        let mut initial = String::new();
+        for i in 0..400 {
+            initial.push_str(&format!("Unique line {i:04}: payload-{i:04}-abcdefghij.\n"));
+        }
+        assert!(initial.len() > 16 * 1024);
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let mut doc = OpenDocument::new(initial.clone(), DocumentOrigin::Untitled);
+            // Record one valid edit so we can confirm existing history stays intact.
+            doc.edit.set_caret(0);
+            doc.ensure_source_snapshot();
+            doc.edit.insert("X");
+            doc.commit_source_snapshot_with_coalesce(false);
+            assert_eq!(doc.history.undo_len(), 1);
+
+            // Capture window at start of document, then mutate far past window_end.
+            doc.edit.set_caret(0);
+            doc.ensure_source_snapshot();
+            let far_pos = doc.edit.text.len() - 10;
+            doc.edit.text.insert_str(far_pos, "OUT_OF_WINDOW");
+            let expected_after_far = doc.edit.text.clone();
+            doc.commit_source_snapshot_with_coalesce(false);
+
+            assert_eq!(doc.pending_source_snapshot_heap_bytes(), 0);
+            assert_eq!(doc.edit.text, expected_after_far);
+            assert_eq!(
+                doc.history.undo_len(),
+                1,
+                "out-of-window suffix mutation must not push a corrupted delta"
+            );
+
+            // Capture window at end of document, then mutate at byte 0 (before window_start).
+            let end = doc.edit.text.len();
+            doc.edit.set_caret(end);
+            doc.ensure_source_snapshot();
+            doc.edit.text.insert_str(0, "PREFIX_MUTATION");
+            let expected_after_prefix = doc.edit.text.clone();
+            doc.commit_source_snapshot_with_coalesce(false);
+
+            assert_eq!(doc.pending_source_snapshot_heap_bytes(), 0);
+            assert_eq!(doc.edit.text, expected_after_prefix);
+            assert_eq!(
+                doc.history.undo_len(),
+                1,
+                "out-of-window prefix mutation must not push a corrupted delta"
+            );
+
+            *open_document_mut(s) = doc;
+        });
+    }
+
+    #[test]
     fn config_writer_coalesces_rapid_burst_and_persists_final_snapshot() {
         let dir = std::env::temp_dir().join(format!("mdx-cfg-coalesce-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
