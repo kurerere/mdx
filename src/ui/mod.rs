@@ -458,8 +458,12 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let viewport = cx
         .layout_size("app")
         .unwrap_or([DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT]);
-    settings_dialog(s, &k, cx.system_dark(), viewport, &mut overlays);
-    unsaved_confirm_dialog(s, &k, &mut overlays);
-    updater::update_dialog(s, &k, viewport, &mut overlays);
+    if s.unsaved_confirm.is_some() {
+        unsaved_confirm_dialog(s, &k, &mut overlays);
+    } else if s.settings.is_some() {
+        settings_dialog(s, &k, cx.system_dark(), viewport, &mut overlays);
+    } else {
+        updater::update_dialog(s, &k, viewport, &mut overlays);
+    }
     rune_kit::root(base, overlays)
 }

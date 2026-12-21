@@ -4,7 +4,7 @@ use crate::app::*;
 use crate::document::*;
 use crate::i18n::{Language, jump_to_heading, strings};
 use rune::{
-    Color, Cursor, Curve, Easing, El, Orientation, Phase, ScrollSpec, Spring, SpringPair,
+    Color, Cursor, Curve, Easing, El, Key, Orientation, Phase, ScrollSpec, Spring, SpringPair,
     Transition, Tx, Vec2, col, el, memo, row, text,
 };
 use rune_kit::{Kit, ScrollBar};
@@ -327,6 +327,7 @@ pub(crate) fn outline_minimap(
                             .role("button")
                             .label(label)
                             .focusable(true)
+                            .press_on_return()
                             .cursor(Cursor::Pointer)
                             .w_full()
                             .h(28.0)
@@ -336,11 +337,25 @@ pub(crate) fn outline_minimap(
                             .radius(6.0)
                             .hover(c.hover)
                             .press(c.pressed)
+                            .on_focus_change(|s: &mut State, focused, tx| {
+                                if !focused
+                                    && !s.outline_minimap_hovered
+                                    && !tx.focus_within("outline-minimap-anchor")
+                                {
+                                    s.outline_minimap_open = false;
+                                    s.clear_overlay_focus(OverlayKind::OutlineMinimap);
+                                }
+                            })
                             .on_press(move |s: &mut State, tx: &mut Tx| {
                                 if let Some(doc) = s.active_document_mut() {
                                     doc.active_heading = Some(key_for_state.clone());
                                 }
                                 tx.scroll_key_to(key_for_scroll.clone(), 24.0);
+                                if !s.has_overlay_focus(OverlayKind::OutlineMinimap)
+                                    && s.outline_minimap_hovered
+                                {
+                                    tx.blur();
+                                }
                             })
                             .child(dash_slot)
                             .child(
@@ -440,16 +455,43 @@ pub(crate) fn outline_minimap(
                 dashes
             },
         );
-        crate::ui::ensure_min_target(
-            col()
-                .key("outline-minimap")
-                .px(6.0)
-                .py(8.0)
-                .max_h((body_h - 140.0).max(160.0))
-                .clip_soft(0.0)
-                .cursor(Cursor::Pointer)
-                .transition(dash_transition)
-                .child(dashes),
+        let t = strings(lang);
+        crate::ui::focusable_button_ring(
+            crate::ui::ensure_min_target(
+                col()
+                    .key("outline-minimap")
+                    .role("button")
+                    .label(t.outline_minimap)
+                    .focusable(true)
+                    .px(6.0)
+                    .py(8.0)
+                    .max_h((body_h - 140.0).max(160.0))
+                    .clip_soft(0.0)
+                    .cursor(Cursor::Pointer)
+                    .transition(dash_transition)
+                    .on_key(|s: &mut State, ev, tx| {
+                        let activate =
+                            ev.key == Key::Enter || matches!(&ev.key, Key::Text(t) if t == " ");
+                        if !activate {
+                            return false;
+                        }
+                        if s.outline_minimap_open {
+                            s.dismiss_outline_minimap(tx);
+                        } else {
+                            s.open_outline_minimap_keyboard(tx);
+                        }
+                        true
+                    })
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        if !s.outline_minimap_open {
+                            s.outline_minimap_open = true;
+                            s.outline_minimap_dismissed_while_hovered = false;
+                            tx.live_only();
+                        }
+                    })
+                    .child(dashes),
+            ),
+            k,
         )
     };
 
@@ -463,10 +505,21 @@ pub(crate) fn outline_minimap(
         )
         .hover_delays(Duration::from_millis(40), Duration::from_millis(120))
         .on_hover_change(|s: &mut State, inside, tx| {
-            if s.outline_minimap_open != inside {
-                s.outline_minimap_open = inside;
+            s.outline_minimap_hovered = inside;
+            if inside {
+                if !s.outline_minimap_dismissed_while_hovered && !s.outline_minimap_open {
+                    s.outline_minimap_open = true;
+                } else {
+                    tx.live_only();
+                }
             } else {
-                tx.live_only();
+                s.outline_minimap_dismissed_while_hovered = false;
+                if s.outline_minimap_open && !tx.focus_within("outline-minimap-anchor") {
+                    s.outline_minimap_open = false;
+                    s.clear_overlay_focus(OverlayKind::OutlineMinimap);
+                } else {
+                    tx.live_only();
+                }
             }
         })
         .transition(Transition::none())

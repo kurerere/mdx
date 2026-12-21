@@ -3,6 +3,7 @@ use rune::{
 };
 use rune_kit::{Kit, ScrollBar};
 
+use crate::app::OverlayKind;
 use crate::i18n::{Language, strings};
 use crate::rich_md::EditorBlock;
 use crate::{DocumentMode, State};
@@ -604,21 +605,16 @@ fn option_key(choice: &CodeLangChoice) -> String {
     }
 }
 
-fn restore_code_editor_focus_if_active(s: &mut State, block_id: u64, tx: &mut Tx) {
-    let Some(doc) = s.active_document_mut() else {
-        return;
-    };
-    if doc.active_code_block == Some(block_id) {
-        if let Some(EditorBlock::Code { edit, .. }) = doc.blocks.materialize_by_id_mut(block_id) {
-            edit.focused = true;
-        }
-        tx.focus(format!("code-editor-{block_id}/input"), false);
-    }
-}
-
-pub(crate) fn close_code_lang_picker(s: &mut State) {
-    if let Some(doc) = s.active_document_mut() {
-        doc.code_lang_picker = None;
+pub(crate) fn restore_code_lang_picker_focus(s: &mut State, block_id: u64, tx: &mut Tx) {
+    let active_matches = s
+        .active_document()
+        .is_some_and(|doc| doc.active_code_block == Some(block_id));
+    if active_matches {
+        s.clear_overlay_focus(OverlayKind::CodeLangPicker);
+        s.focus_validated_target(format!("code-editor-{block_id}/input"), false, tx);
+    } else {
+        let fallback = format!("code-lang-{block_id}");
+        s.restore_overlay_focus(OverlayKind::CodeLangPicker, Some(&fallback), tx);
     }
 }
 
@@ -627,7 +623,7 @@ fn apply_code_language(s: &mut State, block_id: u64, lang_id: &str, tx: &mut Tx)
         doc.set_code_block_language(block_id, lang_id);
         doc.code_lang_picker = None;
     }
-    restore_code_editor_focus_if_active(s, block_id, tx);
+    restore_code_lang_picker_focus(s, block_id, tx);
 }
 
 pub(crate) fn code_lang_trigger(
@@ -676,8 +672,8 @@ pub(crate) fn code_lang_trigger(
         true,
         k,
         move |s: &mut State, tx: &mut Tx| {
-            let mut reopen_editor = None;
-            let mut opened = false;
+            let mut closed = false;
+            let mut opened_focus = None;
             if let Some(doc) = s.active_document_mut() {
                 if doc
                     .code_lang_picker
@@ -685,21 +681,20 @@ pub(crate) fn code_lang_trigger(
                     .is_some_and(|p| p.block_id == block_id)
                 {
                     doc.code_lang_picker = None;
-                    if doc.active_code_block == Some(block_id) {
-                        reopen_editor = Some(block_id);
-                    }
+                    closed = true;
                 } else {
-                    doc.block_menu = None;
-                    doc.link_popover = None;
-                    doc.format_block_picker = false;
-                    doc.code_lang_picker = Some(CodeLangPickerState::new(block_id));
-                    opened = true;
+                    opened_focus = Some(doc.open_code_lang_picker(block_id));
                 }
             }
-            if opened {
-                tx.focus("code-lang-search", false);
-            } else if let Some(eid) = reopen_editor {
-                restore_code_editor_focus_if_active(s, eid, tx);
+            if let Some(focus_key) = opened_focus {
+                s.push_overlay_focus(
+                    OverlayKind::CodeLangPicker,
+                    format!("code-lang-{block_id}"),
+                    true,
+                );
+                tx.focus(focus_key, false);
+            } else if closed {
+                restore_code_lang_picker_focus(s, block_id, tx);
             }
         },
     )
@@ -814,8 +809,7 @@ pub(crate) fn code_lang_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
                     true
                 }
                 Key::Escape => {
-                    close_code_lang_picker(s);
-                    restore_code_editor_focus_if_active(s, block_id, tx);
+                    s.dismiss_code_lang_picker(tx);
                     true
                 }
                 _ => false,
@@ -913,7 +907,9 @@ pub(crate) fn code_lang_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
             Align::Start,
             4.0,
         )
-        .modal(true, close_code_lang_picker);
+        .modal_tx(true, |s: &mut State, tx: &mut Tx| {
+            s.dismiss_code_lang_picker(tx);
+        });
     overlays.push(anchored);
 }
 
