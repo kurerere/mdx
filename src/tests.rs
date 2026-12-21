@@ -400,15 +400,22 @@ mod suite {
     }
 
     #[test]
-    fn the_outline_shortcut_returns_from_source_to_preview() {
+    fn the_outline_toggle_opens_outline_in_source_mode_without_switching_modes() {
         let mut rt = runtime();
         click(&mut rt, "mode-toggle");
         assert!(rt.find("source-editor").is_some());
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            let len = doc.edit.text.len();
+            assert!(doc.replace_source_range(len..len, "\n## Added\n", false));
+        });
+        assert!(open_document(&rt.state).history.undo_len() > 0);
         click(&mut rt, "outline-toggle");
-        assert_eq!(open_document(&rt.state).mode, DocumentMode::Preview);
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
         assert!(open_document(&rt.state).outline_open);
+        assert!(open_document(&rt.state).history.undo_len() > 0);
         assert!(rt.find("outline-panel").is_some());
-        assert!(rt.find("markdown-preview").is_some());
+        assert!(rt.find("source-editor").is_some());
     }
 
     #[test]
@@ -21330,5 +21337,258 @@ Tail paragraph
                 "expected incremental splice p95 ({inc_p95:?}) to beat full rebuild p95 ({full_p95:?}) at scale={scale}"
             );
         }
+    }
+
+    #[test]
+    fn mode_switch_preserves_undo_and_redo_stacks_without_clearing() {
+        let mut doc = OpenDocument::blank();
+        let mut tx = rune::Tx::default();
+        assert_eq!(doc.mode, DocumentMode::Source);
+
+        assert!(doc.replace_source_range(0..0, "# Title\n\nFirst", false));
+        let len = doc.edit.text.len();
+        assert!(doc.replace_source_range(len..len, " edit", false));
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.edit.text, "# Title\n\nFirst");
+        assert!(doc.history.undo_len() > 0);
+        assert!(doc.history.redo_len() > 0);
+
+        // Switching Source -> Preview -> Source must not empty either stack.
+        doc.switch_to_preview_with_tx(&mut tx);
+        assert_eq!(doc.mode, DocumentMode::Preview);
+        assert!(doc.history.undo_len() > 0);
+        assert!(doc.history.redo_len() > 0);
+
+        doc.switch_to_source_with_tx(&mut tx);
+        assert_eq!(doc.mode, DocumentMode::Source);
+        assert!(doc.history.undo_len() > 0);
+        assert!(doc.history.redo_len() > 0);
+
+        // Redo and Undo still work after round-tripping modes.
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.edit.text, "# Title\n\nFirst edit");
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.edit.text, "# Title\n\nFirst");
+    }
+
+    #[test]
+    fn cross_mode_undo_and_redo_source_then_preview_restores_text_and_caret() {
+        let mut doc = OpenDocument::blank();
+        let mut tx = rune::Tx::default();
+        assert_eq!(doc.mode, DocumentMode::Source);
+
+        assert!(doc.replace_source_range(0..0, "# Heading\n\nHello", false));
+        let len = doc.edit.text.len();
+        assert!(doc.replace_source_range(len..len, " source", false));
+        assert_eq!(doc.edit.text, "# Heading\n\nHello source");
+
+        // Switch to Preview and make a rich edit to the paragraph block.
+        doc.switch_to_preview_with_tx(&mut tx);
+        assert_eq!(doc.mode, DocumentMode::Preview);
+        let para_id = doc.blocks.id_at(1).expect("paragraph block");
+        doc.focus_rich_block(para_id, Some(12));
+        doc.ensure_edit_snapshot(para_id, None);
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(para_id) {
+            edit.text.push_str(" preview");
+            edit.set_caret(edit.text.len());
+        }
+        doc.mark_block_modified(para_id);
+        doc.commit_edit_snapshot(para_id, None, false);
+        assert!(doc.markdown_text().contains("Hello source preview"));
+
+        // Undo #1: reverts Preview edit first, stays in Preview.
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.mode, DocumentMode::Preview);
+        assert!(doc.markdown_text().contains("Hello source"));
+        assert!(!doc.markdown_text().contains("preview"));
+
+        // Undo #2: crosses mode boundary back to Source and reverts Source edit + caret.
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.mode, DocumentMode::Source);
+        assert_eq!(doc.edit.text, "# Heading\n\nHello");
+        assert_eq!(doc.edit.focus, "# Heading\n\nHello".len());
+
+        // Redo #1: redoes Source edit in Source mode.
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.mode, DocumentMode::Source);
+        assert_eq!(doc.edit.text, "# Heading\n\nHello source");
+
+        // Redo #2: crosses mode boundary to Preview and redoes Preview edit.
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.mode, DocumentMode::Preview);
+        assert!(doc.markdown_text().contains("Hello source preview"));
+    }
+
+    #[test]
+    fn cross_mode_undo_and_redo_preview_then_source_restores_preview_block_ids() {
+        let mut doc = OpenDocument::file(
+            "# Title\n\nAlpha\n\nBeta\n".to_owned(),
+            PathBuf::from("cross_mode_preview.md"),
+        );
+        let mut tx = rune::Tx::default();
+        assert_eq!(doc.mode, DocumentMode::Preview);
+
+        let alpha_id = doc.blocks.id_at(1).unwrap();
+        doc.focus_rich_block(alpha_id, Some(5));
+        doc.ensure_edit_snapshot(alpha_id, None);
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(alpha_id) {
+            edit.text.push('!');
+            edit.set_caret(6);
+        }
+        doc.mark_block_modified(alpha_id);
+        doc.commit_edit_snapshot(alpha_id, None, false);
+
+        // Switch to Source and make a Source edit.
+        doc.switch_to_source_with_tx(&mut tx);
+        assert_eq!(doc.mode, DocumentMode::Source);
+        let end = doc.edit.text.len();
+        assert!(doc.replace_source_range(end..end, "\nGamma\n", false));
+
+        // Undo #1: reverts Source edit.
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.mode, DocumentMode::Source);
+        assert!(!doc.edit.text.contains("Gamma"));
+
+        // Undo #2: crosses back to Preview and reverts the Preview RichText edit.
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.mode, DocumentMode::Preview);
+        assert_eq!(doc.blocks.id_at(1), Some(alpha_id));
+        assert_eq!(doc.focused_block, Some(alpha_id));
+        assert!(!doc.markdown_text().contains("Alpha!"));
+        assert!(doc.markdown_text().contains("Alpha"));
+
+        // Redo #1 and #2: reapplies both edits across the boundary.
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.mode, DocumentMode::Preview);
+        assert!(doc.markdown_text().contains("Alpha!"));
+
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.mode, DocumentMode::Source);
+        assert!(doc.edit.text.contains("Gamma"));
+    }
+
+    #[test]
+    fn mode_switch_maps_caret_between_preview_blocks_and_source_offsets() {
+        let md = "# Top Heading\n\nFirst paragraph.\n\n## Second Section\n\nTarget paragraph here.\n\n```rust\nlet value = 42;\n```\n";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("caret_map.md"));
+        let mut tx = rune::Tx::default();
+
+        // Focus "Target paragraph here." at offset 7 ("Target |paragraph here.")
+        let target_block_id = doc.blocks.id_at(3).expect("target paragraph block");
+        doc.focus_rich_block(target_block_id, Some(7));
+        doc.switch_to_source_with_tx(&mut tx);
+        assert_eq!(doc.mode, DocumentMode::Source);
+        let expected_offset = md.find("Target paragraph here.").unwrap() + 7;
+        assert_eq!(
+            doc.edit.focus, expected_offset,
+            "Preview -> Source should map caret to the matching Markdown byte offset"
+        );
+
+        // Move caret inside the fenced code block in Source mode and switch back to Preview.
+        let code_offset = doc.edit.text.find("value = 42").unwrap();
+        doc.edit.set_caret(code_offset);
+        doc.switch_to_preview_with_tx(&mut tx);
+        assert_eq!(doc.mode, DocumentMode::Preview);
+        let code_block_id = doc.blocks.id_at(4).expect("code block");
+        assert_eq!(
+            doc.focused_block,
+            Some(code_block_id),
+            "Source -> Preview should focus the block matching the Source caret offset"
+        );
+        assert_eq!(doc.active_code_block, Some(code_block_id));
+        let caret_in_code = doc
+            .blocks
+            .with_block_by_id(code_block_id, doc.focused_block, |b| match b {
+                EditorBlock::Code { edit, .. } => Some(edit.focus),
+                _ => None,
+            })
+            .flatten()
+            .unwrap();
+        assert_eq!(caret_in_code, "let ".len());
+    }
+
+    #[test]
+    fn outline_stays_open_across_mode_switches_and_navigates_in_source_mode() {
+        let mut md = String::from("# Intro\n\n");
+        for i in 0..40 {
+            md.push_str(&format!("Filler line {i} for scrolling.\n\n"));
+        }
+        md.push_str("## Deep Target Heading\n\nFinal body paragraph.\n");
+
+        settings::register_bundled_fonts();
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut state = State::default();
+        state.open_document_in_tab(OpenDocument::file(md, PathBuf::from("outline_source.md")));
+        let mut rt = Runtime::new(state, view, DEFAULT_WINDOW_SIZE, env);
+        rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
+        rt.frame(0.0);
+        // Open outline in Preview, toggle to Source, toggle back to Preview: outline stays open.
+        click(&mut rt, "outline-toggle");
+        assert!(open_document(&rt.state).outline_open);
+        assert!(rt.find("outline-panel").is_some());
+
+        click(&mut rt, "mode-toggle");
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+        assert!(
+            open_document(&rt.state).outline_open,
+            "outline_open must be preserved when switching to Source mode"
+        );
+        assert!(rt.find("outline-panel").is_some());
+
+        // Record a Source edit so undo history is non-empty.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            assert!(doc.replace_source_range(0..0, "<!-- note -->\n", false));
+        });
+        let undo_before = open_document(&rt.state).history.undo_len();
+        assert!(undo_before > 0);
+
+        // Click the second heading in the outline panel while in Source mode.
+        let deep_heading = open_document(&rt.state)
+            .cached_headings
+            .iter()
+            .find(|h| h.text == "Deep Target Heading")
+            .cloned()
+            .expect("Deep Target Heading in Source cached_headings");
+        assert!(
+            deep_heading.offset > 0,
+            "Source mode headings must carry non-zero byte offsets"
+        );
+        click(&mut rt, &format!("outline-row-{}", deep_heading.key));
+        rt.frame(1.0 / 60.0);
+
+        let doc = open_document(&rt.state);
+        assert_eq!(
+            doc.mode,
+            DocumentMode::Source,
+            "clicking outline heading in Source mode must stay in Source mode"
+        );
+        assert_eq!(
+            doc.history.undo_len(),
+            undo_before,
+            "clicking outline heading in Source mode must preserve undo history"
+        );
+        assert_eq!(
+            doc.edit.focus, deep_heading.offset,
+            "clicking outline heading in Source mode must jump caret to heading offset"
+        );
+        let scroll_y = rt
+            .scroll_offset_f64("source-scroll")
+            .map(|(_, y)| y)
+            .unwrap_or(0.0);
+        assert!(
+            scroll_y > 0.0,
+            "clicking deep outline heading in Source mode must scroll source editor (got {scroll_y})"
+        );
+
+        // Toggle back to Preview: outline remains open and focuses the matching heading block.
+        click(&mut rt, "mode-toggle");
+        let doc = open_document(&rt.state);
+        assert_eq!(doc.mode, DocumentMode::Preview);
+        assert!(doc.outline_open);
+        assert!(doc.focused_block.is_some());
     }
 }

@@ -656,16 +656,13 @@ pub(crate) fn outline_toggle(document: &OpenDocument, lang: Language, k: &Kit) -
         document.outline_open,
         true,
         k,
-        |s: &mut State, tx: &mut Tx| {
+        |s: &mut State, _tx: &mut Tx| {
             s.outline_drag = None;
             s.reset_outline_minimap_state();
             if let Some(document) = s.active_document_mut() {
-                if document.mode == DocumentMode::Source {
-                    document.switch_to_preview();
-                    document.outline_open = true;
-                    tx.instant();
-                } else {
-                    document.outline_open = !document.outline_open;
+                document.outline_open = !document.outline_open;
+                if document.outline_open && document.mode == DocumentMode::Source {
+                    document.refresh_source_headings();
                 }
             }
         },

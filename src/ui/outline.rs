@@ -165,6 +165,17 @@ pub(crate) fn outline_panel(
                                 move |s: &mut State, tx: &mut Tx| {
                                     if let Some(doc) = s.active_document_mut() {
                                         doc.active_heading = Some(key_for_state.clone());
+                                        if doc.mode == DocumentMode::Source {
+                                            if let Some(offset) = doc
+                                                .cached_headings
+                                                .iter()
+                                                .find(|h| h.key == key_for_state)
+                                                .map(|h| h.offset)
+                                            {
+                                                doc.jump_to_source_offset(offset, tx);
+                                            }
+                                            return;
+                                        }
                                     }
                                     tx.scroll_key_to(key.clone(), 24.0);
                                 },

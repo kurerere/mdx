@@ -7,13 +7,13 @@ use crate::settings::ShortcutRecordingError;
 use crate::shortcuts::{ShortcutAction, chord_from_event};
 use rune::{Key, KeyEvent, Tx};
 
-pub(crate) fn toggle_document_mode(s: &mut State) {
+pub(crate) fn toggle_document_mode(s: &mut State, tx: &mut Tx) {
     s.outline_drag = None;
     s.reset_outline_minimap_state();
     if let Some(document) = s.active_document_mut() {
         match document.mode {
-            DocumentMode::Preview => document.switch_to_source(),
-            DocumentMode::Source => document.switch_to_preview(),
+            DocumentMode::Preview => document.switch_to_source_with_tx(tx),
+            DocumentMode::Source => document.switch_to_preview_with_tx(tx),
         }
     }
 }
@@ -361,7 +361,7 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if s.shortcuts.matches(ShortcutAction::ToggleMode, ev, tx) {
         if s.active_document().is_some() {
-            toggle_document_mode(s);
+            toggle_document_mode(s, tx);
             return true;
         }
         return false;
