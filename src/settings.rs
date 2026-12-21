@@ -1,13 +1,13 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use rune::text::{InstalledFamily, installed_families};
-use rune::{Color, El, Family, Icon, ScrollSpec, TextStyle, Tx, col, icon, rich, row, text};
+use rune::{Chord, Color, El, Family, Icon, ScrollSpec, TextStyle, Tx, col, icon, rich, row, text};
 use rune_kit::syntax::{Highlighter, SyntaxTheme};
 use rune_kit::{
     Button, ButtonVariant, Combobox, ComboboxOption, ComboboxState, ControlSize, Dialog,
@@ -16,8 +16,9 @@ use rune_kit::{
 
 use crate::default_editor::DefaultEditorStatus;
 use crate::i18n::{
-    Language, error_set_default_editor, shortcut_conflict_message, shortcut_invalid_key_message,
-    shortcut_recording_label, strings,
+    Language, error_set_default_editor, shortcut_clear_label, shortcut_conflict_message,
+    shortcut_conflict_replace_label, shortcut_conflict_swap_label, shortcut_instructions,
+    shortcut_invalid_key_message, shortcut_recording_label, strings,
 };
 use crate::shortcuts::{ShortcutAction, ShortcutConfig};
 use crate::{State, horizontal_rule, kit, vertical_rule};
@@ -253,9 +254,128 @@ pub fn default_config_path() -> Option<PathBuf> {
     }
 }
 
-pub fn load_config_from(path: &Path) -> Option<PersistedConfig> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConfigLoadOutcome {
+    Loaded(Box<PersistedConfig>),
+    Missing,
+    Corrupt(String),
+    Unreadable(String),
+}
+
+impl ConfigLoadOutcome {
+    pub fn as_loaded(&self) -> Option<&PersistedConfig> {
+        match self {
+            Self::Loaded(cfg) => Some(cfg),
+            Self::Missing | Self::Corrupt(_) | Self::Unreadable(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn into_loaded(self) -> Option<PersistedConfig> {
+        match self {
+            Self::Loaded(cfg) => Some(*cfg),
+            Self::Missing | Self::Corrupt(_) | Self::Unreadable(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_missing(&self) -> bool {
+        matches!(self, Self::Missing)
+    }
+}
+
+pub fn load_config_from(path: &Path) -> ConfigLoadOutcome {
+    let raw = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return ConfigLoadOutcome::Missing;
+        }
+        Err(err) => return ConfigLoadOutcome::Unreadable(err.to_string()),
+    };
+    match serde_json::from_slice(&raw) {
+        Ok(cfg) => ConfigLoadOutcome::Loaded(Box::new(cfg)),
+        Err(err) => ConfigLoadOutcome::Corrupt(err.to_string()),
+    }
+}
+
+fn config_backup_candidate(path: &Path, timestamp_secs: u64, attempt: usize) -> PathBuf {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("config");
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty());
+    let suffix = if attempt == 0 {
+        format!("corrupt-{timestamp_secs}")
+    } else {
+        format!("corrupt-{timestamp_secs}-{attempt}")
+    };
+    let file_name = match ext {
+        Some(ext) => format!("{stem}.{suffix}.{ext}"),
+        None => format!("{stem}.{suffix}"),
+    };
+    parent.join(file_name)
+}
+
+pub fn backup_config_file(path: &Path) -> std::io::Result<PathBuf> {
+    let timestamp_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    match std::fs::File::open(path) {
+        Ok(mut src) => {
+            for attempt in 0..10_000 {
+                let candidate = config_backup_candidate(path, timestamp_secs, attempt);
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&candidate)
+                {
+                    Ok(mut dst) => {
+                        let copy_result = (|| -> std::io::Result<()> {
+                            std::io::copy(&mut src, &mut dst)?;
+                            dst.flush()?;
+                            dst.sync_all()?;
+                            Ok(())
+                        })();
+                        match copy_result {
+                            Ok(()) => return Ok(candidate),
+                            Err(err) => {
+                                drop(dst);
+                                let _ = std::fs::remove_file(&candidate);
+                                return Err(err);
+                            }
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "could not allocate unique config backup filename",
+            ))
+        }
+        Err(open_err) => {
+            for attempt in 0..10_000 {
+                let candidate = config_backup_candidate(path, timestamp_secs, attempt);
+                match std::fs::hard_link(path, &candidate) {
+                    Ok(()) => return Ok(candidate),
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(_) => return Err(open_err),
+                }
+            }
+            Err(open_err)
+        }
+    }
 }
 
 pub fn save_config_to(path: &Path, cfg: &PersistedConfig) -> std::io::Result<()> {
@@ -281,8 +401,21 @@ pub fn save_config_to(path: &Path, cfg: &PersistedConfig) -> std::io::Result<()>
     Ok(())
 }
 
+struct ConfigWriteJob {
+    path: PathBuf,
+    cfg: PersistedConfig,
+    wake_handle: Option<rune::AppHandle<State>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ConfigWriteResult {
+    pub(crate) cfg: PersistedConfig,
+    pub(crate) outcome: Result<(), String>,
+}
+
 struct ConfigWriterInner {
-    pending: Option<(PathBuf, PersistedConfig)>,
+    pending: Option<ConfigWriteJob>,
+    completed: VecDeque<ConfigWriteResult>,
     in_flight: bool,
     shutdown: bool,
     #[cfg(test)]
@@ -321,6 +454,7 @@ impl ConfigWriter {
             shared: Arc::new((
                 Mutex::new(ConfigWriterInner {
                     pending: None,
+                    completed: VecDeque::new(),
                     in_flight: false,
                     shutdown: false,
                     #[cfg(test)]
@@ -332,12 +466,26 @@ impl ConfigWriter {
         }
     }
 
-    pub(crate) fn enqueue(&mut self, path: PathBuf, cfg: PersistedConfig) {
+    pub(crate) fn enqueue(
+        &mut self,
+        path: PathBuf,
+        cfg: PersistedConfig,
+        mut wake_handle: Option<rune::AppHandle<State>>,
+    ) {
         let mut fallback = None;
         {
             let (lock, cvar) = &*self.shared;
             let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.pending = Some((path, cfg));
+            if wake_handle.is_none()
+                && let Some(prev) = inner.pending.take()
+            {
+                wake_handle = prev.wake_handle;
+            }
+            inner.pending = Some(ConfigWriteJob {
+                path,
+                cfg,
+                wake_handle,
+            });
             if self.worker.is_none() {
                 let shared = Arc::clone(&self.shared);
                 match std::thread::Builder::new()
@@ -354,15 +502,37 @@ impl ConfigWriter {
             }
             cvar.notify_all();
         }
-        if let Some((path, cfg)) = fallback {
-            let _ = save_config_to(&path, &cfg);
-            #[cfg(test)]
+        if let Some(job) = fallback {
+            let outcome = save_config_to(&job.path, &job.cfg).map_err(|e| e.to_string());
             {
-                let (lock, _) = &*self.shared;
+                let (lock, cvar) = &*self.shared;
                 let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-                inner.writes_completed += 1;
+                inner.completed.push_back(ConfigWriteResult {
+                    cfg: job.cfg,
+                    outcome,
+                });
+                #[cfg(test)]
+                {
+                    inner.writes_completed += 1;
+                }
+                cvar.notify_all();
+            }
+            if let Some(handle) = job.wake_handle {
+                handle.update_if(|s, _tx| s.apply_completed_config_writes());
             }
         }
+    }
+
+    pub(crate) fn drain_completed(&self) -> Vec<ConfigWriteResult> {
+        let (lock, _) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        inner.completed.drain(..).collect()
+    }
+
+    pub(crate) fn has_pending_or_in_flight(&self) -> bool {
+        let (lock, _) = &*self.shared;
+        let inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        inner.in_flight || inner.pending.is_some()
     }
 
     pub(crate) fn flush_handle(&self) -> ConfigFlushHandle {
@@ -408,18 +578,27 @@ fn config_writer_loop(shared: Arc<(Mutex<ConfigWriterInner>, Condvar)>) {
                 inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
             }
         };
-        let Some((path, cfg)) = job else {
+        let Some(job) = job else {
             break;
         };
-        let _ = save_config_to(&path, &cfg);
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        inner.in_flight = false;
-        #[cfg(test)]
+        let outcome = save_config_to(&job.path, &job.cfg).map_err(|e| e.to_string());
         {
-            inner.writes_completed += 1;
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            inner.completed.push_back(ConfigWriteResult {
+                cfg: job.cfg,
+                outcome,
+            });
+            inner.in_flight = false;
+            #[cfg(test)]
+            {
+                inner.writes_completed += 1;
+            }
+            if inner.pending.is_none() {
+                cvar.notify_all();
+            }
         }
-        if inner.pending.is_none() {
-            cvar.notify_all();
+        if let Some(handle) = job.wake_handle {
+            handle.update_if(|s, _tx| s.apply_completed_config_writes());
         }
     }
 }
@@ -475,8 +654,20 @@ pub fn apply_fonts(appearance: &AppearanceSettings, tx: &mut Tx) {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShortcutRecordingError {
-    Conflict(ShortcutAction, ShortcutAction),
+    Conflict {
+        action: ShortcutAction,
+        owner: ShortcutAction,
+        chord: Chord,
+    },
     InvalidKey(ShortcutAction),
+}
+
+impl ShortcutRecordingError {
+    pub const fn action(self) -> ShortcutAction {
+        match self {
+            Self::Conflict { action, .. } | Self::InvalidKey(action) => action,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1469,36 +1660,12 @@ pub fn settings_dialog(
                             .child(reset_all_btn),
                     )
                     .child(
-                        text(t.shortcut_instructions)
+                        text(shortcut_instructions(lang))
                             .key("shortcuts-instructions")
                             .font(k.ty.small)
                             .color(k.c.text_muted),
                     ),
             );
-
-            if let Some(err) = dialog.shortcut_error {
-                let (banner_key, err_msg) = match err {
-                    ShortcutRecordingError::Conflict(_, owner) => (
-                        "shortcut-conflict",
-                        shortcut_conflict_message(lang, owner.label(lang)),
-                    ),
-                    ShortcutRecordingError::InvalidKey(action) => (
-                        "shortcut-invalid",
-                        shortcut_invalid_key_message(lang, action.label(lang)),
-                    ),
-                };
-                page = page.child(crate::ui::alert_banner(
-                    row()
-                        .key(banner_key)
-                        .label(err_msg.clone())
-                        .w_full()
-                        .px(10.0)
-                        .py(6.0)
-                        .radius(6.0)
-                        .fill(k.c.danger.bg)
-                        .child(text(err_msg).font(k.ty.ui_compact).color(k.c.danger.fg)),
-                ));
-            }
 
             let hairline = crate::ui::control_border(k);
             let recording_bg = k.alpha(k.c.border_focus, if k.dark { 0.14 } else { 0.08 });
@@ -1517,6 +1684,7 @@ pub fn settings_dialog(
                     let is_recording = dialog.recording_shortcut == Some(action);
                     let is_default = s.shortcuts.is_default(action);
                     let caps = s.shortcuts.keycaps(action);
+                    let is_bound = !caps.is_empty();
 
                     let mut right = row().center_y().gap(6.0);
                     if !is_default {
@@ -1536,6 +1704,25 @@ pub fn settings_dialog(
                             .build(k)
                             .key(format!("shortcut-reset-{}", action.id()));
                         right = right.child(reset_btn);
+                    }
+                    if is_bound {
+                        let clear_btn = Button::new(t.shortcut_clear)
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut State| {
+                                s.shortcuts.set(action, None);
+                                if let Some(dialog) = &mut s.settings {
+                                    if dialog.recording_shortcut == Some(action) {
+                                        dialog.recording_shortcut = None;
+                                    }
+                                    dialog.shortcut_error = None;
+                                }
+                                s.persist_config();
+                            })
+                            .build(k)
+                            .key(format!("shortcut-clear-{}", action.id()))
+                            .label(shortcut_clear_label(lang, action.label(lang)));
+                        right = right.child(clear_btn);
                     }
 
                     let bind_content = if is_recording {
@@ -1615,6 +1802,101 @@ pub fn settings_dialog(
                             )
                             .child(right),
                     );
+
+                    if let Some(err) = dialog.shortcut_error
+                        && err.action() == action
+                    {
+                        let notice = match err {
+                            ShortcutRecordingError::Conflict { owner, chord, .. } => {
+                                let err_msg = shortcut_conflict_message(lang, owner.label(lang));
+                                let mut actions_row = row().center_y().gap(6.0);
+                                let replace_btn = Button::new(t.shortcut_conflict_replace)
+                                    .variant(ButtonVariant::Outline)
+                                    .control_size(ControlSize::Small)
+                                    .on_press(move |s: &mut State| {
+                                        s.shortcuts.set(owner, None);
+                                        s.shortcuts.set(action, Some(chord));
+                                        if let Some(dialog) = &mut s.settings {
+                                            dialog.recording_shortcut = None;
+                                            dialog.shortcut_error = None;
+                                        }
+                                        s.persist_config();
+                                    })
+                                    .build(k)
+                                    .key("shortcut-conflict-replace")
+                                    .label(shortcut_conflict_replace_label(
+                                        lang,
+                                        owner.label(lang),
+                                    ));
+                                actions_row = actions_row.child(replace_btn);
+                                if is_bound {
+                                    let swap_btn = Button::new(t.shortcut_conflict_swap)
+                                        .variant(ButtonVariant::Outline)
+                                        .control_size(ControlSize::Small)
+                                        .on_press(move |s: &mut State| {
+                                            if let Some(previous_chord) = s.shortcuts.chord(action)
+                                            {
+                                                s.shortcuts.set(owner, Some(previous_chord));
+                                                s.shortcuts.set(action, Some(chord));
+                                            }
+                                            if let Some(dialog) = &mut s.settings {
+                                                dialog.recording_shortcut = None;
+                                                dialog.shortcut_error = None;
+                                            }
+                                            s.persist_config();
+                                        })
+                                        .build(k)
+                                        .key("shortcut-conflict-swap")
+                                        .label(shortcut_conflict_swap_label(
+                                            lang,
+                                            owner.label(lang),
+                                        ));
+                                    actions_row = actions_row.child(swap_btn);
+                                }
+                                crate::ui::alert_banner(
+                                    row()
+                                        .key("shortcut-conflict")
+                                        .label(err_msg.clone())
+                                        .w_full()
+                                        .px(10.0)
+                                        .py(6.0)
+                                        .radius(6.0)
+                                        .fill(k.c.danger.bg)
+                                        .center_y()
+                                        .justify_between()
+                                        .gap(8.0)
+                                        .child(
+                                            text(err_msg)
+                                                .grow(1.0)
+                                                .min_w(0.0)
+                                                .font(k.ty.ui_compact)
+                                                .color(k.c.danger.fg),
+                                        )
+                                        .child(actions_row),
+                                )
+                            }
+                            ShortcutRecordingError::InvalidKey(_) => {
+                                let err_msg =
+                                    shortcut_invalid_key_message(lang, action.label(lang));
+                                crate::ui::alert_banner(
+                                    row()
+                                        .key("shortcut-invalid")
+                                        .label(err_msg.clone())
+                                        .w_full()
+                                        .px(10.0)
+                                        .py(6.0)
+                                        .radius(6.0)
+                                        .fill(k.c.danger.bg)
+                                        .child(
+                                            text(err_msg)
+                                                .font(k.ty.ui_compact)
+                                                .color(k.c.danger.fg),
+                                        ),
+                                )
+                            }
+                        };
+                        group_col = group_col.child(notice);
+                    }
                 }
                 page = page.child(group_col);
             }
@@ -1963,7 +2245,7 @@ mod tests {
             recent: vec![PathBuf::from("README.md")],
         };
         save_config_to(&path, &cfg).expect("save config");
-        let loaded = load_config_from(&path).expect("load config");
+        let loaded = load_config_from(&path).into_loaded().expect("load config");
         assert_eq!(loaded, cfg);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2051,7 +2333,10 @@ mod tests {
             !canary.exists(),
             "dangling temp symlink must not be followed"
         );
-        assert_eq!(load_config_from(&cfg_path), Some(cfg));
+        assert_eq!(
+            load_config_from(&cfg_path),
+            ConfigLoadOutcome::Loaded(Box::new(cfg))
+        );
     }
 
     #[test]
@@ -2071,12 +2356,97 @@ mod tests {
             outline_width: 288.0,
             ..PersistedConfig::default()
         };
-        writer.enqueue(path.clone(), cfg.clone());
+        writer.enqueue(path.clone(), cfg.clone(), None);
         assert!(writer.has_worker());
         drop(writer);
 
-        let loaded = load_config_from(&path).expect("config drained on drop");
+        let loaded = load_config_from(&path)
+            .into_loaded()
+            .expect("config drained on drop");
         assert_eq!(loaded, cfg);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_config_from_distinguishes_missing_corrupt_and_unreadable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let missing_path = dir.path().join("missing.json");
+        assert_eq!(load_config_from(&missing_path), ConfigLoadOutcome::Missing);
+
+        let corrupt_path = dir.path().join("corrupt.json");
+        std::fs::write(&corrupt_path, "{ not valid json").expect("write corrupt");
+        assert!(matches!(
+            load_config_from(&corrupt_path),
+            ConfigLoadOutcome::Corrupt(msg) if !msg.is_empty()
+        ));
+
+        let unreadable_dir = dir.path().join("is-a-dir.json");
+        std::fs::create_dir_all(&unreadable_dir).expect("create dir");
+        assert!(matches!(
+            load_config_from(&unreadable_dir),
+            ConfigLoadOutcome::Unreadable(msg) if !msg.is_empty()
+        ));
+    }
+
+    #[test]
+    fn backup_config_file_preserves_contents_without_clobbering_previous_backups() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        std::fs::write(&cfg_path, "{ broken 1").expect("write first corrupt");
+
+        let first_backup = backup_config_file(&cfg_path).expect("first backup");
+        assert_ne!(first_backup, cfg_path);
+        assert_eq!(first_backup.parent(), cfg_path.parent());
+        assert_eq!(
+            std::fs::read_to_string(&first_backup).expect("read first backup"),
+            "{ broken 1"
+        );
+
+        std::fs::write(&cfg_path, "{ broken 2").expect("write second corrupt");
+        let second_backup = backup_config_file(&cfg_path).expect("second backup");
+        assert_ne!(second_backup, first_backup);
+        assert_eq!(
+            std::fs::read_to_string(&first_backup).expect("first backup preserved"),
+            "{ broken 1"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&second_backup).expect("second backup preserved"),
+            "{ broken 2"
+        );
+    }
+
+    #[test]
+    fn config_writer_records_write_failure_and_subsequent_success() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "not a directory").expect("create blocker file");
+        let blocked_path = blocker.join("config.json");
+
+        let mut writer = ConfigWriter::new();
+        let cfg = PersistedConfig {
+            theme: Theme::Dark,
+            ..PersistedConfig::default()
+        };
+        writer.enqueue(blocked_path, cfg.clone(), None);
+        writer.flush();
+
+        let failed = writer.drain_completed();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].cfg, cfg);
+        assert!(failed[0].outcome.is_err());
+
+        let valid_path = dir.path().join("config.json");
+        writer.enqueue(valid_path.clone(), cfg.clone(), None);
+        writer.flush();
+
+        let succeeded = writer.drain_completed();
+        assert_eq!(succeeded.len(), 1);
+        assert_eq!(succeeded[0].cfg, cfg);
+        assert!(succeeded[0].outcome.is_ok());
+        assert_eq!(
+            load_config_from(&valid_path),
+            ConfigLoadOutcome::Loaded(Box::new(cfg))
+        );
     }
 }

@@ -1,4 +1,7 @@
-use std::hash::Hash;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 use rune::{El, ScrollSpec, TextStyle, col, memo, row, text};
 use rune_kit::{Kit, MarkdownStyle, ScrollBar};
@@ -7,6 +10,18 @@ use crate::i18n::{Language, mermaid_diagram_label, strings};
 use crate::table::subtle_scrollbar_style;
 
 pub(crate) const DEFAULT_MERMAID_TEMPLATE: &str = "flowchart LR\n    A[Start] --> B[End]";
+pub(crate) const MERMAID_WIDTH_MIN: f32 = 240.0;
+pub(crate) const MERMAID_WIDTH_MAX: f32 = 758.0;
+pub(crate) const MERMAID_WIDTH_BUCKET: f32 = 32.0;
+
+pub(crate) fn quantize_mermaid_width(max_width: f32) -> f32 {
+    let clamped = max_width.clamp(MERMAID_WIDTH_MIN, MERMAID_WIDTH_MAX);
+    if clamped >= MERMAID_WIDTH_MAX {
+        return MERMAID_WIDTH_MAX;
+    }
+    let steps = ((clamped - MERMAID_WIDTH_MIN) / MERMAID_WIDTH_BUCKET).floor();
+    (MERMAID_WIDTH_MIN + steps * MERMAID_WIDTH_BUCKET).clamp(MERMAID_WIDTH_MIN, MERMAID_WIDTH_MAX)
+}
 
 pub(crate) fn is_mermaid_language(language: Option<&str>) -> bool {
     language.is_some_and(|lang| {
@@ -142,6 +157,10 @@ pub(crate) fn mermaid_draw_count() -> usize {
     MERMAID_DRAW_COUNT.with(std::cell::Cell::get)
 }
 
+thread_local! {
+    static MERMAID_ERROR_STATE: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
+}
+
 pub(crate) fn render_mermaid_drawing(
     block_id: u64,
     body: &str,
@@ -149,7 +168,7 @@ pub(crate) fn render_mermaid_drawing(
     lang: Language,
     k: &Kit,
 ) -> Result<El, String> {
-    let avail = max_width.max(240.0);
+    let avail = quantize_mermaid_width(max_width);
     let inner_max_w = (avail - 32.0).max(200.0);
     let style = mermaid_style(k, inner_max_w);
     #[cfg(test)]
@@ -187,29 +206,54 @@ pub(crate) fn render_mermaid_memo<V, F>(
     max_width: f32,
     lang: Language,
     k: &Kit,
-    extra_version: V,
+    content_version: V,
     error_footer: Option<F>,
 ) -> El
 where
     V: Hash,
     F: FnOnce() -> El,
 {
-    memo(
-        memo_key,
-        (body, max_width.to_bits(), k.dark, lang, extra_version),
-        || match render_mermaid_drawing(block_id, body, max_width, lang, k) {
-            Ok(diagram) => col().w_full().child(diagram),
+    let quantized_w = quantize_mermaid_width(max_width);
+    let quantized_w_bits = quantized_w.to_bits();
+    let mut hasher = DefaultHasher::new();
+    content_version.hash(&mut hasher);
+    quantized_w_bits.hash(&mut hasher);
+    k.dark.hash(&mut hasher);
+    lang.hash(&mut hasher);
+    let version_hash = hasher.finish();
+
+    let diagram_el = memo(
+        memo_key.clone(),
+        (content_version, quantized_w_bits, k.dark, lang),
+        || match render_mermaid_drawing(block_id, body, quantized_w, lang, k) {
+            Ok(diagram) => {
+                MERMAID_ERROR_STATE.with(|state| {
+                    state.borrow_mut().remove(&memo_key);
+                });
+                col().w_full().child(diagram)
+            }
             Err(err_msg) => {
-                let mut container = col()
+                MERMAID_ERROR_STATE.with(|state| {
+                    state.borrow_mut().insert(memo_key.clone(), version_hash);
+                });
+                col()
                     .w_full()
-                    .child(render_mermaid_error_banner(block_id, &err_msg, k));
-                if let Some(build_footer) = error_footer {
-                    container = container.child(build_footer());
-                }
-                container
+                    .child(render_mermaid_error_banner(block_id, &err_msg, k))
             }
         },
-    )
+    );
+
+    let is_error = MERMAID_ERROR_STATE.with(|state| {
+        state
+            .borrow()
+            .get(&memo_key)
+            .is_some_and(|&h| h == version_hash)
+    });
+    if is_error && let Some(build_footer) = error_footer {
+        col().w_full().child(diagram_el).child(build_footer())
+    } else {
+        diagram_el
+    }
 }
 
 pub(crate) fn render_mermaid_error_banner(block_id: u64, message: &str, k: &Kit) -> El {
