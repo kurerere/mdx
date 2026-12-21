@@ -20988,6 +20988,163 @@ let c = 3;
     }
 
     #[test]
+    fn table_inline_format_shortcuts_record_table_cell_history_with_zero_table_clones() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(
+                    "| H1 | H2 | H3 |\n|:--|:--|:--|\n| a1 | target | c1 |\n| a2 | b2 | c2 |\n"
+                        .to_owned(),
+                    PathBuf::from("table-fmt-shortcut.md"),
+                ),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let table_id = open_document(&rt.state)
+            .blocks
+            .first_table_id()
+            .expect("document has table");
+        let cell_has_mark = |rt: &Runtime<State>, mark: rune::Mark| -> bool {
+            open_document(&rt.state)
+                .blocks
+                .with_block_by_id(
+                    table_id,
+                    open_document(&rt.state).focused_block,
+                    |b| match b {
+                        EditorBlock::Table { table, .. } => {
+                            table.cell(1, 1).is_some_and(|cell| cell.has_mark(&mark))
+                        }
+                        _ => unreachable!(),
+                    },
+                )
+                .unwrap_or(false)
+        };
+
+        // Focus cell (1, 1) and select its full text ("target").
+        click(&mut rt, &table::cell_key(table_id, 1, 1));
+        rt.key(KeyEvent {
+            key: Key::Command('a'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+
+        let shortcuts = [
+            (
+                KeyEvent {
+                    key: Key::Command('b'),
+                    mods: Mods {
+                        cmd: true,
+                        ..Mods::default()
+                    },
+                },
+                rune::Mark::Bold,
+                "Cmd+B (bold)",
+            ),
+            (
+                KeyEvent {
+                    key: Key::Command('i'),
+                    mods: Mods {
+                        cmd: true,
+                        ..Mods::default()
+                    },
+                },
+                rune::Mark::Italic,
+                "Cmd+I (italic)",
+            ),
+            (
+                KeyEvent {
+                    key: Key::Command('e'),
+                    mods: Mods {
+                        cmd: true,
+                        ..Mods::default()
+                    },
+                },
+                rune::Mark::Code,
+                "Cmd+E (code)",
+            ),
+            (
+                KeyEvent {
+                    key: Key::Command('x'),
+                    mods: Mods {
+                        cmd: true,
+                        shift: true,
+                        ..Mods::default()
+                    },
+                },
+                rune::Mark::Strike,
+                "Cmd+Shift+X (strikethrough)",
+            ),
+        ];
+
+        crate::table::reset_table_clone_counters();
+        for (idx, (ev, mark, label)) in shortcuts.iter().enumerate() {
+            rt.key(ev.clone());
+            rt.frame(1.0 / 60.0);
+            assert_eq!(
+                crate::table::table_state_clones(),
+                0,
+                "{label} must not clone TableEditState"
+            );
+            assert!(
+                cell_has_mark(&rt, mark.clone()),
+                "{label} must apply mark to cell (1, 1)"
+            );
+            assert_eq!(
+                open_document(&rt.state).history.undo_len(),
+                idx + 1,
+                "{label} must push a non-coalescing history entry"
+            );
+            assert!(
+                matches!(
+                    open_document(&rt.state).history.top_undo_op(),
+                    Some(crate::history::HistoryOp::TableCell {
+                        block_id,
+                        cell: (1, 1),
+                        ..
+                    }) if *block_id == table_id
+                ),
+                "{label} must record HistoryOp::TableCell for (1, 1)"
+            );
+        }
+
+        // Undo each formatting step in reverse order without cloning TableEditState.
+        for (_, mark, label) in shortcuts.iter().rev() {
+            rt.update(|s, tx| assert!(open_document_mut(s).apply_undo(tx)));
+            rt.frame(1.0 / 60.0);
+            assert!(
+                !cell_has_mark(&rt, mark.clone()),
+                "undo of {label} must remove mark"
+            );
+            assert_eq!(
+                crate::table::table_state_clones(),
+                0,
+                "undo of {label} must not clone TableEditState"
+            );
+        }
+
+        // Redo each formatting step cleanly without cloning TableEditState.
+        for (_, mark, label) in &shortcuts {
+            rt.update(|s, tx| assert!(open_document_mut(s).apply_redo(tx)));
+            rt.frame(1.0 / 60.0);
+            assert!(
+                cell_has_mark(&rt, mark.clone()),
+                "redo of {label} must restore mark"
+            );
+            assert_eq!(
+                crate::table::table_state_clones(),
+                0,
+                "redo of {label} must not clone TableEditState"
+            );
+        }
+    }
+
+    #[test]
     fn header_only_table_navigation_snapshots_only_when_appending_first_body_row() {
         let mut rt = runtime();
         rt.update(|s, _| {
@@ -21648,5 +21805,175 @@ Tail paragraph
                 "expected incremental splice p95 ({inc_p95:?}) to beat full rebuild p95 ({full_p95:?}) at scale={scale}"
             );
         }
+    }
+
+    #[test]
+    fn drop_hover_over_open_document_triggers_zero_view_rebuilds() {
+        let mut rt = runtime();
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.active_document().is_some());
+        assert!(!rt.state.drag_over);
+
+        // 12 enter/leave cycles = 24 drop-hover callbacks (12 true + 12 false) over an open document.
+        reset_view_rebuild_count();
+        for _ in 0..12 {
+            rt.drag_files(vec![PathBuf::from("hover.md")], Some((500.0, 360.0)));
+            rt.frame(0.001);
+            rt.drag_files_leave();
+            rt.frame(0.001);
+        }
+        let open_doc_rebuilds = view_rebuild_count();
+        assert_eq!(
+            open_doc_rebuilds, 0,
+            "24 drop-hover events over an open document must schedule zero view rebuilds, got {open_doc_rebuilds}"
+        );
+        assert!(
+            !rt.state.drag_over,
+            "drag_over must remain false while hovering over an open document"
+        );
+
+        // Repeated identical true and false events over an open document also trigger zero rebuilds.
+        reset_view_rebuild_count();
+        for _ in 0..24 {
+            rt.drag_files(vec![PathBuf::from("hover.md")], Some((500.0, 360.0)));
+            rt.frame(0.001);
+        }
+        for _ in 0..24 {
+            rt.drag_files_leave();
+            rt.frame(0.001);
+        }
+        assert_eq!(
+            view_rebuild_count(),
+            0,
+            "repeated drop-hover true/false events over an open document must schedule zero view rebuilds"
+        );
+        assert!(!rt.state.drag_over);
+
+        // Dropping a file onto the open document still opens it via on_drop_files.
+        let path = temp_markdown("open-doc-drop", "# Dropped onto open doc\n");
+        let tabs_before = rt.state.tabs.len();
+        rt.drop_files(vec![path.clone()], Some((500.0, 360.0)));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(rt.state.tabs.len(), tabs_before + 1);
+        assert!(!rt.state.drag_over);
+    }
+
+    #[test]
+    fn drop_hover_over_open_document_clears_stale_drag_over_and_avoids_rebuilds() {
+        let path = temp_markdown("drop-hover-stale-open", "# Opened while hovering\n");
+        let mut rt = runtime();
+        close_active_tab_button(&mut rt);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.active_document().is_none());
+
+        // Enter drop-hover on the empty state so drag_over becomes true.
+        rt.drag_files(vec![PathBuf::from("hover.md")], Some((500.0, 360.0)));
+        rt.frame(0.001);
+        assert!(rt.state.drag_over);
+        assert!(rt.find("drop-indicator").is_some());
+
+        // Open a document while drag_over is true -> clears drag_over immediately.
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.001);
+        std::fs::remove_file(&path).unwrap();
+        assert!(rt.state.active_document().is_some());
+        assert!(
+            !rt.state.drag_over,
+            "opening a document while drag_over is true must clear drag_over"
+        );
+
+        // Subsequent drag-hover leave/enter over the open document triggers zero rebuilds
+        // once the empty-state hover target is cleared.
+        rt.drag_files_leave();
+        rt.frame(0.001);
+        reset_view_rebuild_count();
+        for _ in 0..12 {
+            rt.drag_files(vec![PathBuf::from("hover.md")], Some((500.0, 360.0)));
+            rt.frame(0.001);
+            rt.drag_files_leave();
+            rt.frame(0.001);
+        }
+        assert_eq!(
+            view_rebuild_count(),
+            0,
+            "drop-hover over an open document must schedule zero view rebuilds"
+        );
+        assert!(!rt.state.drag_over);
+
+        // Closing the tab returns to empty state without a stuck drop-indicator.
+        close_active_tab_button(&mut rt);
+        assert!(rt.state.active_document().is_none());
+        assert!(!rt.state.drag_over);
+        assert!(rt.find("drop-indicator").is_none());
+    }
+
+    #[test]
+    fn drop_hover_on_empty_state_rebuilds_only_on_transitions() {
+        let mut rt = runtime();
+        close_active_tab_button(&mut rt);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.active_document().is_none());
+        assert!(rt.find("empty-state").is_some());
+        assert!(rt.find("drop-indicator").is_none());
+        assert!(!rt.state.drag_over);
+
+        // Hover entry transitions false -> true: exactly 1 view rebuild, shows drop-indicator.
+        reset_view_rebuild_count();
+        rt.drag_files(vec![PathBuf::from("hover.md")], Some((500.0, 360.0)));
+        rt.frame(0.001);
+        assert_eq!(
+            view_rebuild_count(),
+            1,
+            "empty-state drop-hover entry should trigger exactly one view rebuild"
+        );
+        assert!(rt.state.drag_over);
+        assert!(rt.find("drop-indicator").is_some());
+
+        // 24 repeated true hover events: 0 view rebuilds, drop-indicator stays visible.
+        reset_view_rebuild_count();
+        for _ in 0..24 {
+            rt.drag_files(vec![PathBuf::from("hover.md")], Some((500.0, 360.0)));
+            rt.frame(0.001);
+        }
+        assert_eq!(
+            view_rebuild_count(),
+            0,
+            "24 repeated drop-hover true events on empty state must schedule zero view rebuilds"
+        );
+        assert!(rt.state.drag_over);
+        assert!(rt.find("drop-indicator").is_some());
+
+        // Hover exit transitions true -> false: exactly 1 view rebuild, hides drop-indicator.
+        reset_view_rebuild_count();
+        rt.drag_files_leave();
+        rt.frame(0.001);
+        assert_eq!(
+            view_rebuild_count(),
+            1,
+            "empty-state drop-hover exit should trigger exactly one view rebuild"
+        );
+        assert!(!rt.state.drag_over);
+        assert!(rt.find("drop-indicator").is_none());
+
+        // 24 repeated false hover events: 0 view rebuilds, drop-indicator stays hidden.
+        reset_view_rebuild_count();
+        for _ in 0..24 {
+            rt.drag_files_leave();
+            rt.frame(0.001);
+        }
+        assert_eq!(
+            view_rebuild_count(),
+            0,
+            "24 repeated drop-hover false events on empty state must schedule zero view rebuilds"
+        );
+        assert!(!rt.state.drag_over);
+        assert!(rt.find("drop-indicator").is_none());
     }
 }
