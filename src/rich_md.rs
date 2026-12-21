@@ -666,13 +666,13 @@ fn wrap_inline_code_segment(slice: &str) -> String {
     }
 }
 
-#[derive(Clone, Default, PartialEq, Eq)]
-struct ActiveSpanFlags<'a> {
-    link: Option<&'a str>,
-    bold: bool,
-    italic: bool,
-    strike: bool,
-    code: bool,
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ActiveSpanFlags<'a> {
+    pub(crate) link: Option<&'a str>,
+    pub(crate) bold: bool,
+    pub(crate) italic: bool,
+    pub(crate) strike: bool,
+    pub(crate) code: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -797,14 +797,22 @@ impl<'a> ActiveMarkCounts<'a> {
     }
 }
 
-pub(crate) fn serialize_inline_markdown(edit: &TextEdit) -> String {
-    let marks = edit.marks();
-    if marks.is_empty() {
-        return edit.text.clone();
-    }
-
+pub(crate) fn for_each_marked_segment<'a>(
+    edit: &'a TextEdit,
+    mut visit: impl FnMut(&'a str, ActiveSpanFlags<'a>),
+) {
     let text = edit.text.as_str();
     let len = text.len();
+    if len == 0 {
+        return;
+    }
+
+    let marks = edit.marks();
+    if marks.is_empty() {
+        visit(text, ActiveSpanFlags::default());
+        return;
+    }
+
     let mut events = Vec::with_capacity(marks.len() * 2);
     for (idx, m) in marks.iter().enumerate() {
         let s = text.floor_char_boundary(m.start.min(len));
@@ -836,72 +844,80 @@ pub(crate) fn serialize_inline_markdown(edit: &TextEdit) -> String {
     }
     events.sort_unstable_by_key(|ev| ev.offset);
 
-    let mut out = String::with_capacity(len);
-    let mut open_stack: Vec<OpenInlineTag<'_>> = Vec::new();
     let mut active = ActiveMarkCounts::default();
     let mut event_idx = 0usize;
-    let mut line_start = 0usize;
-
-    for (line_idx, line) in text.split('\n').enumerate() {
-        if line_idx > 0 {
-            out.push('\n');
+    let mut cur = 0usize;
+    while cur < len {
+        while event_idx < events.len() && events[event_idx].offset <= cur {
+            active.apply(events[event_idx]);
+            event_idx += 1;
         }
-        let line_end = line_start + line.len();
-        if line_start < line_end {
-            let mut cur = line_start;
-            while cur < line_end {
-                while event_idx < events.len() && events[event_idx].offset <= cur {
-                    active.apply(events[event_idx]);
-                    event_idx += 1;
+        let seg_end = if event_idx < events.len() {
+            events[event_idx].offset
+        } else {
+            len
+        };
+        visit(&text[cur..seg_end], active.flags());
+        cur = seg_end;
+    }
+}
+
+pub(crate) fn serialize_inline_markdown(edit: &TextEdit) -> String {
+    if edit.marks().is_empty() {
+        return edit.text.clone();
+    }
+
+    let mut out = String::with_capacity(edit.text.len());
+    let mut open_stack: Vec<OpenInlineTag<'_>> = Vec::new();
+
+    for_each_marked_segment(edit, |seg, next| {
+        for (part_idx, part) in seg.split('\n').enumerate() {
+            if part_idx > 0 {
+                while let Some(tag) = open_stack.pop() {
+                    tag.write_close(&mut out);
                 }
-                let seg_end = if event_idx < events.len() && events[event_idx].offset < line_end {
-                    events[event_idx].offset
-                } else {
-                    line_end
-                };
+                out.push('\n');
+            }
+            if part.is_empty() {
+                continue;
+            }
 
-                let next = active.flags();
-
-                if let Some(cut) = open_stack.iter().position(|tag| !tag.is_active_in(&next)) {
-                    while open_stack.len() > cut {
-                        if let Some(tag) = open_stack.pop() {
-                            tag.write_close(&mut out);
-                        }
+            if let Some(cut) = open_stack.iter().position(|tag| !tag.is_active_in(&next)) {
+                while open_stack.len() > cut {
+                    if let Some(tag) = open_stack.pop() {
+                        tag.write_close(&mut out);
                     }
                 }
+            }
 
-                if let Some(url) = next.link
-                    && !open_stack.contains(&OpenInlineTag::Link(url))
-                {
-                    let tag = OpenInlineTag::Link(url);
+            if let Some(url) = next.link
+                && !open_stack.contains(&OpenInlineTag::Link(url))
+            {
+                let tag = OpenInlineTag::Link(url);
+                tag.write_open(&mut out);
+                open_stack.push(tag);
+            }
+            for (is_active, tag) in [
+                (next.bold, OpenInlineTag::Bold),
+                (next.italic, OpenInlineTag::Italic),
+                (next.strike, OpenInlineTag::Strike),
+            ] {
+                if is_active && !open_stack.contains(&tag) {
                     tag.write_open(&mut out);
                     open_stack.push(tag);
                 }
-                for (is_active, tag) in [
-                    (next.bold, OpenInlineTag::Bold),
-                    (next.italic, OpenInlineTag::Italic),
-                    (next.strike, OpenInlineTag::Strike),
-                ] {
-                    if is_active && !open_stack.contains(&tag) {
-                        tag.write_open(&mut out);
-                        open_stack.push(tag);
-                    }
-                }
-
-                let seg = &text[cur..seg_end];
-                if next.code {
-                    out.push_str(&wrap_inline_code_segment(seg));
-                } else {
-                    out.push_str(seg);
-                }
-                cur = seg_end;
             }
 
-            while let Some(tag) = open_stack.pop() {
-                tag.write_close(&mut out);
+            if next.code {
+                out.push_str(&wrap_inline_code_segment(part));
+            } else {
+                out.push_str(part);
             }
         }
-        line_start = line_end + 1;
+    });
+
+    while let Some(tag) = open_stack.pop() {
+        tag.write_close(&mut out);
     }
 
     out
