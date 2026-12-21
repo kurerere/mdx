@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,6 +16,11 @@ use crate::folder_tree::{
     FolderScanJob, FolderScanWorker, FolderTreeState, SidebarMode, create_new_markdown_file,
 };
 use crate::i18n::{Language, export_pdf_fallback_message, export_succeeded_message, strings};
+use crate::session::{
+    self, PersistedDocumentMode, PersistedFingerprint, PersistedTab, PersistedTabKind,
+    PersistedWindow, RECOVERY_SNAPSHOT_DEBOUNCE_SECS, SESSION_MANIFEST_DEBOUNCE_SECS,
+    SESSION_MANIFEST_VERSION, SessionManifest, SessionRecoveryJob, SessionRecoveryWorker,
+};
 use crate::settings::{self, AppearanceSettings, SettingsDialogState};
 use crate::shortcuts::ShortcutConfig;
 use crate::ui::outline::*;
@@ -174,6 +179,7 @@ pub(crate) enum OverlayKind {
     OutlineMinimap,
     Settings,
     UnsavedConfirm,
+    RecoveryPrompt,
     UpdaterDialog,
     UpdaterChangelog,
 }
@@ -228,6 +234,47 @@ impl PendingAfterSave {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RecoveryConflict {
+    pub(crate) window_key: String,
+    pub(crate) tab_id: u64,
+    pub(crate) path: PathBuf,
+    pub(crate) draft_id: String,
+    pub(crate) recovered_contents: String,
+    pub(crate) disk_fingerprint: ContentFingerprint,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RecoveredTabRef {
+    pub(crate) window_key: String,
+    pub(crate) tab_id: u64,
+    pub(crate) draft_id: String,
+    pub(crate) is_untitled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RecoveryPromptState {
+    pub(crate) recovered_tabs: Vec<RecoveredTabRef>,
+    pub(crate) conflicts: Vec<RecoveryConflict>,
+}
+
+impl RecoveryPromptState {
+    pub(crate) fn untitled_count(&self) -> usize {
+        self.recovered_tabs.iter().filter(|t| t.is_untitled).count()
+    }
+
+    pub(crate) fn clean_file_count(&self) -> usize {
+        self.recovered_tabs
+            .iter()
+            .filter(|t| !t.is_untitled)
+            .count()
+    }
+
+    pub(crate) fn conflict_names(&self) -> Vec<String> {
+        self.conflicts.iter().map(|c| file_name(&c.path)).collect()
+    }
+}
+
 pub(crate) struct State {
     pub(crate) tabs: Vec<Tab>,
     pub(crate) active: usize,
@@ -257,6 +304,9 @@ pub(crate) struct State {
     pub(crate) unsaved_confirm: Option<UnsavedConfirmAction>,
     pub(crate) pending_after_save: Option<PendingAfterSave>,
     pub(crate) appearance: AppearanceSettings,
+    pub(crate) auto_save_enabled: bool,
+    pub(crate) auto_save_interval_secs: u64,
+    pub(crate) restore_session_on_startup: bool,
     pub(crate) last_system_text_scale: AtomicU32,
     pub(crate) last_system_dark: AtomicBool,
     pub(crate) shortcuts: ShortcutConfig,
@@ -281,6 +331,12 @@ pub(crate) struct State {
     pub(crate) doc_save_worker: DocumentSaveWorker,
     pub(crate) export_worker: ExportWorker,
     pub(crate) image_save_worker: ImageSaveWorker,
+    pub(crate) session_worker: SessionRecoveryWorker,
+    pub(crate) session_manifest_dirty: bool,
+    pub(crate) session_manifest_save_at: Option<f64>,
+    pub(crate) last_persisted_session: Option<SessionManifest>,
+    pub(crate) last_closed_session: Option<SessionManifest>,
+    pub(crate) recovery_prompt: Option<RecoveryPromptState>,
     pub(crate) folder_scan_worker: FolderScanWorker,
     pub(crate) next_open_batch_id: u64,
     pub(crate) pending_open_batches: BTreeMap<u64, OpenBatchState>,
@@ -518,7 +574,15 @@ pub(crate) struct DocumentSaveJob {
     pub(crate) edit_rev: u64,
     pub(crate) path: PathBuf,
     pub(crate) snapshot: FingerprintSnapshot,
+    pub(crate) expected_disk_fingerprint: Option<ContentFingerprint>,
+    pub(crate) is_auto_save: bool,
     pub(crate) wake_handle: Option<rune::AppHandle<State>>,
+}
+
+pub(crate) enum DocumentSaveOutcome {
+    Saved(ContentFingerprint),
+    ExternalConflict,
+    IoError(std::io::Error),
 }
 
 pub(crate) struct DocumentSaveResult {
@@ -527,7 +591,8 @@ pub(crate) struct DocumentSaveResult {
     pub(crate) edit_rev: u64,
     pub(crate) path: PathBuf,
     pub(crate) canonical_path: Option<PathBuf>,
-    pub(crate) outcome: std::io::Result<ContentFingerprint>,
+    pub(crate) is_auto_save: bool,
+    pub(crate) outcome: DocumentSaveOutcome,
 }
 
 pub(crate) struct DocumentSaveQueue {
@@ -574,15 +639,21 @@ impl WorkerPolicy for DocumentSavePolicy {
         job.job_id = job_id;
 
         // Coalesce duplicate pending jobs for the same (tab_id, path) while
-        // preserving execution order for distinct paths.
+        // preserving execution order for distinct paths. Never downgrade a
+        // pending manual save into an auto-save.
         if let Some(pos) = queue
             .pending
             .iter()
             .position(|existing| existing.tab_id == job.tab_id && existing.path == job.path)
             && let Some(prev) = queue.pending.remove(pos)
-            && job.wake_handle.is_none()
         {
-            job.wake_handle = prev.wake_handle;
+            if job.wake_handle.is_none() {
+                job.wake_handle = prev.wake_handle;
+            }
+            if !prev.is_auto_save && job.is_auto_save {
+                job.is_auto_save = false;
+                job.expected_disk_fingerprint = None;
+            }
         }
         queue.pending.push_back(job);
         job_id
@@ -609,6 +680,8 @@ fn execute_document_save_job(
         edit_rev,
         path,
         snapshot,
+        expected_disk_fingerprint,
+        is_auto_save,
         wake_handle,
     } = job;
 
@@ -619,12 +692,61 @@ fn execute_document_save_job(
         path.clone()
     };
 
+    if let Some(expected_fp) = expected_disk_fingerprint {
+        match std::fs::read(&target_path) {
+            Ok(disk_bytes) => {
+                if ContentFingerprint::of_bytes(&disk_bytes) != expected_fp {
+                    return (
+                        DocumentSaveResult {
+                            job_id,
+                            tab_id,
+                            edit_rev,
+                            path,
+                            canonical_path: None,
+                            is_auto_save,
+                            outcome: DocumentSaveOutcome::ExternalConflict,
+                        },
+                        wake_handle,
+                    );
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return (
+                    DocumentSaveResult {
+                        job_id,
+                        tab_id,
+                        edit_rev,
+                        path,
+                        canonical_path: None,
+                        is_auto_save,
+                        outcome: DocumentSaveOutcome::ExternalConflict,
+                    },
+                    wake_handle,
+                );
+            }
+            Err(e) => {
+                return (
+                    DocumentSaveResult {
+                        job_id,
+                        tab_id,
+                        edit_rev,
+                        path,
+                        canonical_path: None,
+                        is_auto_save,
+                        outcome: DocumentSaveOutcome::IoError(e),
+                    },
+                    wake_handle,
+                );
+            }
+        }
+    }
+
     let parent = target_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
-    let outcome: std::io::Result<ContentFingerprint> = (|| {
+    let outcome = match (|| -> std::io::Result<ContentFingerprint> {
         let mut tmp = tempfile::Builder::new()
             .prefix(".mdx-save-")
             .suffix(".tmp")
@@ -645,9 +767,12 @@ fn execute_document_save_job(
         }
         tmp.persist(&target_path).map_err(|e| e.error)?;
         Ok(fp)
-    })();
+    })() {
+        Ok(fp) => DocumentSaveOutcome::Saved(fp),
+        Err(e) => DocumentSaveOutcome::IoError(e),
+    };
 
-    let canonical_path = if outcome.is_ok() {
+    let canonical_path = if matches!(outcome, DocumentSaveOutcome::Saved(_)) {
         crate::windows::canonicalize_path(&path)
     } else {
         None
@@ -660,6 +785,7 @@ fn execute_document_save_job(
             edit_rev,
             path,
             canonical_path,
+            is_auto_save,
             outcome,
         },
         wake_handle,
@@ -766,6 +892,9 @@ impl Default for State {
             unsaved_confirm: None,
             pending_after_save: None,
             appearance: AppearanceSettings::default(),
+            auto_save_enabled: false,
+            auto_save_interval_secs: settings::AUTO_SAVE_INTERVAL_DEFAULT_SECS,
+            restore_session_on_startup: true,
             last_system_text_scale: AtomicU32::new(1.0_f32.to_bits()),
             last_system_dark: AtomicBool::new(false),
             shortcuts: ShortcutConfig::default(),
@@ -790,6 +919,12 @@ impl Default for State {
             doc_save_worker: DocumentSaveWorker::new(),
             export_worker: ExportWorker::new(),
             image_save_worker: ImageSaveWorker::new(),
+            session_worker: SessionRecoveryWorker::new(),
+            session_manifest_dirty: false,
+            session_manifest_save_at: None,
+            last_persisted_session: None,
+            last_closed_session: None,
+            recovery_prompt: None,
             folder_scan_worker: FolderScanWorker::new(),
             next_open_batch_id: 1,
             pending_open_batches: BTreeMap::new(),
@@ -879,6 +1014,53 @@ impl State {
             last_seen_version: self.last_seen_version.clone(),
             pending_changelog: self.pending_changelog.clone(),
             recent: self.recent.clone(),
+            auto_save_enabled: self.auto_save_enabled,
+            auto_save_interval_secs: settings::sanitize_auto_save_interval_secs(
+                self.auto_save_interval_secs,
+            ),
+            restore_session_on_startup: self.restore_session_on_startup,
+        }
+    }
+
+    pub(crate) fn set_auto_save_enabled(&mut self, enabled: bool) {
+        if self.auto_save_enabled == enabled {
+            return;
+        }
+        self.auto_save_enabled = enabled;
+        self.reset_auto_save_timers();
+        self.persist_config();
+    }
+
+    pub(crate) fn set_auto_save_interval_secs(&mut self, secs: u64) {
+        let sanitized = settings::sanitize_auto_save_interval_secs(secs);
+        if self.auto_save_interval_secs == sanitized {
+            return;
+        }
+        self.auto_save_interval_secs = sanitized;
+        self.reset_auto_save_timers();
+        self.persist_config();
+    }
+
+    pub(crate) fn set_restore_session_on_startup(&mut self, enabled: bool) {
+        if self.restore_session_on_startup == enabled {
+            return;
+        }
+        self.restore_session_on_startup = enabled;
+        self.persist_config();
+    }
+
+    fn reset_auto_save_timers(&mut self) {
+        for tab in &mut self.tabs {
+            if let Some(doc) = tab.as_document_mut() {
+                doc.auto_save_at = None;
+            }
+        }
+        for slot in self.other_windows.values_mut() {
+            for tab in &mut slot.tabs {
+                if let Some(doc) = tab.as_document_mut() {
+                    doc.auto_save_at = None;
+                }
+            }
         }
     }
 
@@ -1079,6 +1261,10 @@ impl State {
         self.pending_changelog = cfg.pending_changelog;
         self.recent = cfg.recent;
         self.recent.truncate(MAX_RECENT_FILES);
+        self.auto_save_enabled = cfg.auto_save_enabled;
+        self.auto_save_interval_secs =
+            settings::sanitize_auto_save_interval_secs(cfg.auto_save_interval_secs);
+        self.restore_session_on_startup = cfg.restore_session_on_startup;
         self.last_persisted_config = Some(self.snapshot_config());
         if let Some(tx) = tx {
             settings::apply_fonts(&self.appearance, tx);
@@ -1787,6 +1973,9 @@ impl State {
                 self.create_file_in_root();
             }
             AppError::ExportDocument { .. } => {}
+            AppError::AutoSaveConflict { tab_id, .. } => {
+                request_save_as_for_tab(self, tab_id, tx);
+            }
         }
     }
 
@@ -1847,6 +2036,10 @@ impl State {
         let Some(idx) = self.tabs.iter().position(|t| t.key_id() == id) else {
             return;
         };
+        if let Some(doc) = self.tabs[idx].as_document() {
+            let draft_id = doc.recovery_id.clone();
+            self.delete_recovery_draft_by_id(&draft_id);
+        }
         let closing_tab_id = self.tabs[idx].id;
         if self.tabs.len() > 1 {
             self.tabs.remove(idx);
@@ -1857,10 +2050,12 @@ impl State {
             }
             self.sync_active_document_text_scale();
             self.errors.clear_for_tab_save(closing_tab_id);
+            self.mark_session_manifest_dirty();
         } else if !self.tabs[0].is_empty() {
             self.tabs[0].content = TabContent::Empty;
             self.active = 0;
             self.errors.clear_for_tab_save(closing_tab_id);
+            self.mark_session_manifest_dirty();
         }
     }
 
@@ -1876,10 +2071,19 @@ impl State {
             self.commit_active_document_block();
         }
         let keep = self.tabs.remove(idx);
+        let removed: Vec<String> = self
+            .tabs
+            .iter()
+            .filter_map(|t| t.as_document().map(|d| d.recovery_id.clone()))
+            .collect();
         self.tabs.clear();
         self.tabs.push(keep);
         self.active = 0;
         self.sync_active_document_text_scale();
+        for draft_id in removed {
+            self.delete_recovery_draft_by_id(&draft_id);
+        }
+        self.mark_session_manifest_dirty();
     }
 
     pub(crate) fn close_tabs_to_left(&mut self, id: &str) {
@@ -1893,9 +2097,17 @@ impl State {
         if self.active < idx {
             self.commit_active_document_block();
         }
-        self.tabs.drain(0..idx);
+        let removed: Vec<String> = self
+            .tabs
+            .drain(0..idx)
+            .filter_map(|t| t.as_document().map(|d| d.recovery_id.clone()))
+            .collect();
         self.active = self.active.saturating_sub(idx);
         self.sync_active_document_text_scale();
+        for draft_id in removed {
+            self.delete_recovery_draft_by_id(&draft_id);
+        }
+        self.mark_session_manifest_dirty();
     }
 
     pub(crate) fn close_tabs_to_right(&mut self, id: &str) {
@@ -1909,9 +2121,17 @@ impl State {
         if self.active > idx {
             self.commit_active_document_block();
         }
-        self.tabs.truncate(idx + 1);
+        let removed: Vec<String> = self
+            .tabs
+            .drain(idx + 1..)
+            .filter_map(|t| t.as_document().map(|d| d.recovery_id.clone()))
+            .collect();
         self.active = self.active.min(idx);
         self.sync_active_document_text_scale();
+        for draft_id in removed {
+            self.delete_recovery_draft_by_id(&draft_id);
+        }
+        self.mark_session_manifest_dirty();
     }
 
     pub(crate) fn affected_tab_ids(&self, action: UnsavedConfirmAction) -> Vec<u64> {
@@ -2217,8 +2437,13 @@ impl State {
             changed = true;
             let tab_window = self.find_window_for_tab(res.tab_id);
             let save_err = match &res.outcome {
-                Ok(_) => None,
-                Err(e) => Some(AppError::save_file(res.path.clone(), e, res.tab_id)),
+                DocumentSaveOutcome::Saved(_) => None,
+                DocumentSaveOutcome::ExternalConflict => {
+                    Some(AppError::auto_save_conflict(res.path.clone(), res.tab_id))
+                }
+                DocumentSaveOutcome::IoError(e) => {
+                    Some(AppError::save_file(res.path.clone(), e, res.tab_id))
+                }
             };
 
             if let Some(win_key) = tab_window {
@@ -2226,19 +2451,28 @@ impl State {
                 let canonical_path = res.canonical_path.clone();
                 let tab_id = res.tab_id;
                 let edit_rev = res.edit_rev;
+                let is_auto_save = res.is_auto_save;
+                let mut draft_to_delete: Option<String> = None;
+                let mut conflict_snapshot: Option<(String, FingerprintSnapshot)> = None;
                 self.with_window_slot(&win_key, |s| match &res.outcome {
-                    Ok(fp) => {
+                    DocumentSaveOutcome::Saved(fp) => {
                         if let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id)
                             && let Some(doc) = s.tabs[tab_idx].as_document_mut()
                         {
                             doc.saved_fingerprint = *fp;
                             doc.set_file_path(path.clone(), canonical_path.clone());
+                            doc.auto_save_at = None;
+                            doc.auto_save_in_flight_rev = None;
+                            doc.auto_save_conflict_rev = None;
                             if doc.edit_rev == edit_rev {
                                 doc.saved_rev = Some(doc.edit_rev);
                                 doc.cached_dirty = false;
                                 doc.dirty_reconcile_pending = false;
                                 doc.dirty_reconcile_at = None;
                                 doc.dirty_reconcile_in_flight = None;
+                                doc.recovery_snapshot_at = None;
+                                doc.recovery_written_rev = None;
+                                draft_to_delete = Some(doc.recovery_id.clone());
                             } else {
                                 doc.saved_rev = None;
                                 doc.cached_dirty = true;
@@ -2279,12 +2513,44 @@ impl State {
                         s.persist_config();
                         s.errors.clear_for_tab_save(tab_id);
                     }
-                    Err(_) => {
+                    DocumentSaveOutcome::ExternalConflict => {
+                        if let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id)
+                            && let Some(doc) = s.tabs[tab_idx].as_document_mut()
+                        {
+                            doc.auto_save_in_flight_rev = None;
+                            doc.auto_save_at = None;
+                            doc.auto_save_conflict_rev = Some(doc.edit_rev);
+                            doc.recovery_written_rev = Some(doc.edit_rev);
+                            doc.recovery_snapshot_at = None;
+                            conflict_snapshot =
+                                Some((doc.recovery_id.clone(), doc.fingerprint_snapshot()));
+                        }
+                        if let Some(err) = save_err.clone() {
+                            s.push_error(err);
+                        }
+                    }
+                    DocumentSaveOutcome::IoError(_) => {
+                        if let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id)
+                            && let Some(doc) = s.tabs[tab_idx].as_document_mut()
+                        {
+                            doc.auto_save_in_flight_rev = None;
+                            if is_auto_save {
+                                doc.auto_save_at = None;
+                            }
+                        }
                         if let Some(err) = save_err.clone() {
                             s.push_error(err);
                         }
                     }
                 });
+                if let Some(draft_id) = draft_to_delete {
+                    self.delete_recovery_draft_by_id(&draft_id);
+                    self.mark_session_manifest_dirty();
+                }
+                if let Some((draft_id, snapshot)) = conflict_snapshot {
+                    self.write_recovery_draft_now(&draft_id, snapshot);
+                    self.mark_session_manifest_dirty();
+                }
             } else if let Some(err) = &save_err {
                 self.push_error(err.clone());
             }
@@ -2635,6 +2901,563 @@ impl State {
         changed
     }
 
+    pub(crate) fn mark_session_manifest_dirty(&mut self) {
+        if self.config_path.is_some() {
+            self.session_manifest_dirty = true;
+        }
+    }
+
+    pub(crate) fn delete_recovery_draft_by_id(&mut self, draft_id: &str) {
+        let Some(cfg_path) = self.config_path.as_deref() else {
+            return;
+        };
+        let path = session::recovery_draft_path(cfg_path, draft_id);
+        self.session_worker
+            .enqueue(SessionRecoveryJob::DeleteDraft { path });
+    }
+
+    fn write_recovery_draft_now(&mut self, draft_id: &str, snapshot: FingerprintSnapshot) {
+        let Some(cfg_path) = self.config_path.as_deref() else {
+            return;
+        };
+        let path = session::recovery_draft_path(cfg_path, draft_id);
+        self.session_worker
+            .enqueue(SessionRecoveryJob::WriteDraft { path, snapshot });
+    }
+
+    pub(crate) fn snapshot_session_manifest(&self, clean_shutdown: bool) -> SessionManifest {
+        let mut windows = Vec::new();
+        for key in self.open_window_keys_ordered() {
+            let Some((tabs, active)) = (if key == self.loaded_window {
+                Some((&self.tabs, self.active))
+            } else {
+                self.other_windows
+                    .get(&key)
+                    .map(|slot| (&slot.tabs, slot.active))
+            }) else {
+                continue;
+            };
+            let persisted_tabs: Vec<PersistedTab> = tabs
+                .iter()
+                .map(|tab| match tab.as_document() {
+                    None => PersistedTab {
+                        kind: PersistedTabKind::Empty,
+                        mode: PersistedDocumentMode::Preview,
+                        recovery_id: None,
+                        base_fingerprint: None,
+                    },
+                    Some(doc) => {
+                        let dirty = doc.is_dirty();
+                        let recovery_id = if dirty && !clean_shutdown {
+                            Some(doc.recovery_id.clone())
+                        } else {
+                            None
+                        };
+                        let base_fingerprint = if dirty && !clean_shutdown {
+                            Some(PersistedFingerprint::from(doc.saved_fingerprint))
+                        } else {
+                            None
+                        };
+                        let kind = match &doc.origin {
+                            DocumentOrigin::Untitled => PersistedTabKind::Untitled,
+                            DocumentOrigin::File(path) => {
+                                PersistedTabKind::File { path: path.clone() }
+                            }
+                        };
+                        PersistedTab {
+                            kind,
+                            mode: PersistedDocumentMode::from(doc.mode),
+                            recovery_id,
+                            base_fingerprint,
+                        }
+                    }
+                })
+                .collect();
+            let active = if persisted_tabs.is_empty() {
+                0
+            } else {
+                active.min(persisted_tabs.len() - 1)
+            };
+            windows.push(PersistedWindow {
+                key,
+                active,
+                tabs: persisted_tabs,
+            });
+        }
+        SessionManifest {
+            version: SESSION_MANIFEST_VERSION,
+            clean_shutdown,
+            windows,
+        }
+    }
+
+    pub(crate) fn capture_last_closed_session(&mut self) {
+        if self.config_path.is_none() {
+            return;
+        }
+        self.last_closed_session = Some(self.snapshot_session_manifest(true));
+    }
+
+    pub(crate) fn persist_session_manifest(&mut self, clean_shutdown: bool) {
+        let Some(cfg_path) = self.config_path.as_deref() else {
+            return;
+        };
+        let manifest = self.snapshot_session_manifest(clean_shutdown);
+        if self.last_persisted_session.as_ref() == Some(&manifest) {
+            return;
+        }
+        self.last_persisted_session = Some(manifest.clone());
+        let path = session::session_manifest_path(cfg_path);
+        self.session_worker
+            .enqueue(SessionRecoveryJob::WriteManifest { path, manifest });
+    }
+
+    pub(crate) fn flush_clean_shutdown_session_sync(&mut self) {
+        let mut dummy_tx = Tx::default();
+        self.apply_completed_document_saves(&mut dummy_tx);
+        let Some(cfg_path) = self.config_path.clone() else {
+            return;
+        };
+        let manifest = if self.open_window_count() == 0 {
+            self.last_closed_session
+                .take()
+                .unwrap_or_else(|| self.snapshot_session_manifest(true))
+        } else {
+            self.snapshot_session_manifest(true)
+        };
+        let recovery_dir = session::recovery_dir_path(&cfg_path);
+        self.session_worker
+            .enqueue(SessionRecoveryJob::PruneRecoveryDir {
+                dir: recovery_dir,
+                keep_file_names: HashSet::new(),
+            });
+        let manifest_path = session::session_manifest_path(&cfg_path);
+        self.last_persisted_session = Some(manifest.clone());
+        self.session_worker
+            .enqueue(SessionRecoveryJob::WriteManifest {
+                path: manifest_path,
+                manifest,
+            });
+        self.session_worker.flush();
+    }
+
+    pub(crate) fn poll_auto_save_and_recovery(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let auto_save_enabled = self.auto_save_enabled;
+        let auto_save_interval =
+            settings::sanitize_auto_save_interval_secs(self.auto_save_interval_secs) as f64;
+        let has_config_path = self.config_path.is_some();
+        let wake_handle = self.primary_handle.clone();
+
+        let mut auto_save_jobs: Vec<DocumentSaveJob> = Vec::new();
+        let mut drafts_to_write: Vec<(String, FingerprintSnapshot)> = Vec::new();
+        let mut drafts_to_delete: Vec<String> = Vec::new();
+        let mut manifest_changed = false;
+
+        let mut inspect_tab = |tab: &mut Tab| {
+            let tab_id = tab.id;
+            let Some(doc) = tab.as_document_mut() else {
+                return;
+            };
+            if !doc.is_dirty() {
+                doc.auto_save_at = None;
+                doc.recovery_snapshot_at = None;
+                if doc.recovery_written_rev.take().is_some() {
+                    drafts_to_delete.push(doc.recovery_id.clone());
+                    manifest_changed = true;
+                }
+                return;
+            }
+
+            if auto_save_enabled
+                && let DocumentOrigin::File(path) = &doc.origin
+                && doc.auto_save_in_flight_rev != Some(doc.edit_rev)
+                && doc.auto_save_conflict_rev != Some(doc.edit_rev)
+            {
+                match doc.auto_save_at {
+                    None => {
+                        let due = now + auto_save_interval;
+                        doc.auto_save_at = Some(due);
+                        tx.wake_at(due);
+                    }
+                    Some(due) if now >= due => {
+                        doc.auto_save_at = None;
+                        doc.auto_save_in_flight_rev = Some(doc.edit_rev);
+                        auto_save_jobs.push(DocumentSaveJob {
+                            job_id: 0,
+                            tab_id,
+                            edit_rev: doc.edit_rev,
+                            path: path.clone(),
+                            snapshot: doc.fingerprint_snapshot(),
+                            expected_disk_fingerprint: Some(doc.saved_fingerprint),
+                            is_auto_save: true,
+                            wake_handle: wake_handle.clone(),
+                        });
+                    }
+                    Some(due) => {
+                        tx.wake_at(due);
+                    }
+                }
+            } else {
+                doc.auto_save_at = None;
+            }
+
+            if has_config_path && doc.recovery_written_rev != Some(doc.edit_rev) {
+                match doc.recovery_snapshot_at {
+                    None => {
+                        let due = now + RECOVERY_SNAPSHOT_DEBOUNCE_SECS;
+                        doc.recovery_snapshot_at = Some(due);
+                        tx.wake_at(due);
+                    }
+                    Some(due) if now >= due => {
+                        doc.recovery_snapshot_at = None;
+                        doc.recovery_written_rev = Some(doc.edit_rev);
+                        drafts_to_write.push((doc.recovery_id.clone(), doc.fingerprint_snapshot()));
+                        manifest_changed = true;
+                    }
+                    Some(due) => {
+                        tx.wake_at(due);
+                    }
+                }
+            }
+        };
+
+        if self.is_window_open(&self.loaded_window) {
+            for tab in &mut self.tabs {
+                inspect_tab(tab);
+            }
+        }
+        for (key, slot) in &mut self.other_windows {
+            if !self.window_meta.get(key).is_some_and(|m| m.open) {
+                continue;
+            }
+            for tab in &mut slot.tabs {
+                inspect_tab(tab);
+            }
+        }
+
+        let enqueued_auto_save = !auto_save_jobs.is_empty();
+        for job in auto_save_jobs {
+            self.doc_save_worker.enqueue(job);
+        }
+        for (draft_id, snapshot) in drafts_to_write {
+            self.write_recovery_draft_now(&draft_id, snapshot);
+        }
+        for draft_id in drafts_to_delete {
+            self.delete_recovery_draft_by_id(&draft_id);
+        }
+        if manifest_changed {
+            self.mark_session_manifest_dirty();
+        }
+
+        if has_config_path && self.session_manifest_dirty {
+            match self.session_manifest_save_at {
+                None => {
+                    let due = now + SESSION_MANIFEST_DEBOUNCE_SECS;
+                    self.session_manifest_save_at = Some(due);
+                    tx.wake_at(due);
+                }
+                Some(due) if now >= due => {
+                    self.session_manifest_dirty = false;
+                    self.session_manifest_save_at = None;
+                    self.persist_session_manifest(false);
+                }
+                Some(due) => {
+                    tx.wake_at(due);
+                }
+            }
+        }
+
+        enqueued_auto_save
+    }
+
+    pub(crate) fn restore_startup_session(&mut self, tx: &mut Tx) {
+        let Some(cfg_path) = self.config_path.clone() else {
+            return;
+        };
+        let manifest_path = session::session_manifest_path(&cfg_path);
+        let Some(manifest) = session::load_session_manifest(&manifest_path) else {
+            self.persist_session_manifest(false);
+            return;
+        };
+
+        let unclean = !manifest.clean_shutdown;
+        if !unclean && !self.restore_session_on_startup {
+            let recovery_dir = session::recovery_dir_path(&cfg_path);
+            self.session_worker
+                .enqueue(SessionRecoveryJob::PruneRecoveryDir {
+                    dir: recovery_dir,
+                    keep_file_names: HashSet::new(),
+                });
+            self.persist_session_manifest(false);
+            return;
+        }
+
+        let text_scale = self.effective_text_scale();
+        let mut recovered_tabs: Vec<RecoveredTabRef> = Vec::new();
+        let mut conflicts: Vec<RecoveryConflict> = Vec::new();
+        let mut keep_recovery_files: HashSet<String> = HashSet::new();
+        let mut restored_windows: Vec<(String, Vec<Tab>, usize)> = Vec::new();
+        let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+
+        for win in &manifest.windows {
+            let mut new_tabs: Vec<Tab> = Vec::new();
+            let mut restored_active: usize = 0;
+
+            for (orig_idx, ptab) in win.tabs.iter().enumerate() {
+                let target_mode = DocumentMode::from(ptab.mode);
+                let maybe_draft = if unclean {
+                    ptab.recovery_id.as_deref().and_then(|id| {
+                        let dpath = session::recovery_draft_path(&cfg_path, id);
+                        std::fs::read_to_string(&dpath)
+                            .ok()
+                            .map(|text| (id.to_owned(), dpath, text))
+                    })
+                } else {
+                    None
+                };
+
+                let built_tab: Option<Tab> = match &ptab.kind {
+                    PersistedTabKind::Empty => {
+                        if self.restore_session_on_startup && win.tabs.len() == 1 {
+                            Some(Tab::empty(self.alloc_tab_id()))
+                        } else {
+                            None
+                        }
+                    }
+                    PersistedTabKind::Untitled => {
+                        if let Some((draft_id, dpath, draft_text)) = maybe_draft {
+                            if let Some(fname) = dpath.file_name().and_then(|n| n.to_str()) {
+                                keep_recovery_files.insert(fname.to_owned());
+                            }
+                            let tab_id = self.alloc_tab_id();
+                            let mut doc = OpenDocument::new_with_text_scale(
+                                String::new(),
+                                DocumentOrigin::Untitled,
+                                text_scale,
+                            );
+                            doc.recovery_id = draft_id.clone();
+                            doc.set_mode_for_restore(target_mode);
+                            doc.apply_recovered_contents(
+                                draft_text,
+                                ContentFingerprint::of_str(""),
+                            );
+                            recovered_tabs.push(RecoveredTabRef {
+                                window_key: win.key.clone(),
+                                tab_id,
+                                draft_id,
+                                is_untitled: true,
+                            });
+                            Some(Tab::document(tab_id, doc))
+                        } else {
+                            None
+                        }
+                    }
+                    PersistedTabKind::File { path } => {
+                        let canonical = crate::windows::canonicalize_path(path);
+                        let dedup_key = canonical.clone().unwrap_or_else(|| path.clone());
+                        if !seen_paths.insert(dedup_key) {
+                            continue;
+                        }
+                        if !self.restore_session_on_startup && maybe_draft.is_none() {
+                            continue;
+                        }
+                        match std::fs::read_to_string(path) {
+                            Ok(disk_contents) => {
+                                let disk_fp = ContentFingerprint::of_str(&disk_contents);
+                                let tab_id = self.alloc_tab_id();
+                                let mut doc = OpenDocument::file_with_canonical_path(
+                                    disk_contents,
+                                    path.clone(),
+                                    canonical,
+                                    text_scale,
+                                );
+                                doc.set_mode_for_restore(target_mode);
+
+                                if let Some((draft_id, dpath, draft_text)) = maybe_draft {
+                                    if let Some(fname) = dpath.file_name().and_then(|n| n.to_str())
+                                    {
+                                        keep_recovery_files.insert(fname.to_owned());
+                                    }
+                                    doc.recovery_id = draft_id.clone();
+                                    let base_matches = ptab
+                                        .base_fingerprint
+                                        .map(ContentFingerprint::from)
+                                        .is_some_and(|base_fp| base_fp == disk_fp);
+                                    if base_matches {
+                                        doc.apply_recovered_contents(draft_text, disk_fp);
+                                        recovered_tabs.push(RecoveredTabRef {
+                                            window_key: win.key.clone(),
+                                            tab_id,
+                                            draft_id,
+                                            is_untitled: false,
+                                        });
+                                    } else {
+                                        conflicts.push(RecoveryConflict {
+                                            window_key: win.key.clone(),
+                                            tab_id,
+                                            path: path.clone(),
+                                            draft_id,
+                                            recovered_contents: draft_text,
+                                            disk_fingerprint: disk_fp,
+                                        });
+                                    }
+                                }
+                                Some(Tab::document(tab_id, doc))
+                            }
+                            Err(_) => {
+                                if let Some((draft_id, dpath, draft_text)) = maybe_draft {
+                                    if let Some(fname) = dpath.file_name().and_then(|n| n.to_str())
+                                    {
+                                        keep_recovery_files.insert(fname.to_owned());
+                                    }
+                                    let tab_id = self.alloc_tab_id();
+                                    let mut doc = OpenDocument::new_with_text_scale(
+                                        String::new(),
+                                        DocumentOrigin::Untitled,
+                                        text_scale,
+                                    );
+                                    doc.recovery_id = draft_id.clone();
+                                    doc.set_mode_for_restore(target_mode);
+                                    doc.apply_recovered_contents(
+                                        draft_text,
+                                        ContentFingerprint::of_str(""),
+                                    );
+                                    recovered_tabs.push(RecoveredTabRef {
+                                        window_key: win.key.clone(),
+                                        tab_id,
+                                        draft_id,
+                                        is_untitled: true,
+                                    });
+                                    Some(Tab::document(tab_id, doc))
+                                } else {
+                                    None
+                                }
+                            }
+                        }
+                    }
+                };
+
+                if let Some(tab) = built_tab {
+                    if orig_idx == win.active {
+                        restored_active = new_tabs.len();
+                    }
+                    new_tabs.push(tab);
+                }
+            }
+
+            if !new_tabs.is_empty() {
+                restored_windows.push((win.key.clone(), new_tabs, restored_active));
+            }
+        }
+
+        let mut primary_restored = false;
+        for (win_key, tabs, active) in restored_windows {
+            if !primary_restored {
+                self.tabs = tabs;
+                self.active = active.min(self.tabs.len().saturating_sub(1));
+                primary_restored = true;
+            } else {
+                let new_key = format!("win-{}", self.next_window_id);
+                self.next_window_id += 1;
+                for r in &mut recovered_tabs {
+                    if r.window_key == win_key {
+                        r.window_key = new_key.clone();
+                    }
+                }
+                for c in &mut conflicts {
+                    if c.window_key == win_key {
+                        c.window_key = new_key.clone();
+                    }
+                }
+                let size = self.window_size.unwrap_or(DEFAULT_WINDOW_SIZE);
+                self.other_windows
+                    .insert(new_key.clone(), WindowSlot::with_tabs(tabs, active));
+                let spec = crate::windows::build_secondary_window_spec(new_key.clone(), size, None);
+                let handle = tx.open_shared_window(spec);
+                let focus_seq = self.next_focus_seq;
+                self.next_focus_seq += 1;
+                self.window_meta.insert(
+                    new_key,
+                    WindowMeta {
+                        open: true,
+                        handle: Some(handle),
+                        placement: None,
+                        tab_bar_rect: None,
+                        focus_seq,
+                    },
+                );
+            }
+        }
+
+        if !recovered_tabs.is_empty() || !conflicts.is_empty() {
+            self.recovery_prompt = Some(RecoveryPromptState {
+                recovered_tabs,
+                conflicts,
+            });
+        }
+
+        let recovery_dir = session::recovery_dir_path(&cfg_path);
+        self.session_worker
+            .enqueue(SessionRecoveryJob::PruneRecoveryDir {
+                dir: recovery_dir,
+                keep_file_names: keep_recovery_files,
+            });
+        self.persist_session_manifest(false);
+    }
+
+    pub(crate) fn accept_recovery_prompt(&mut self, tx: &mut Tx) {
+        let Some(prompt) = self.recovery_prompt.take() else {
+            return;
+        };
+        self.clear_overlay_focus(OverlayKind::RecoveryPrompt);
+        for conflict in prompt.conflicts {
+            let win_key = self
+                .find_window_for_tab(conflict.tab_id)
+                .unwrap_or(conflict.window_key);
+            self.with_window_slot(&win_key, |s| {
+                if let Some(tab) = s.tabs.iter_mut().find(|t| t.id == conflict.tab_id)
+                    && let Some(doc) = tab.as_document_mut()
+                {
+                    doc.apply_recovered_contents(
+                        conflict.recovered_contents,
+                        conflict.disk_fingerprint,
+                    );
+                }
+            });
+        }
+        self.mark_session_manifest_dirty();
+        let _ = tx;
+    }
+
+    pub(crate) fn discard_recovery_prompt(&mut self, tx: &mut Tx) {
+        let Some(prompt) = self.recovery_prompt.take() else {
+            return;
+        };
+        self.clear_overlay_focus(OverlayKind::RecoveryPrompt);
+        if !prompt.conflicts.is_empty() {
+            for conflict in prompt.conflicts {
+                self.delete_recovery_draft_by_id(&conflict.draft_id);
+            }
+        } else {
+            for rec in prompt.recovered_tabs {
+                self.delete_recovery_draft_by_id(&rec.draft_id);
+                let Some(win_key) = self.find_window_for_tab(rec.tab_id) else {
+                    continue;
+                };
+                if rec.is_untitled {
+                    self.with_window_slot(&win_key, |s| {
+                        s.close_tab_by_id(&rec.tab_id.to_string());
+                    });
+                } else {
+                    self.with_window_slot(&win_key, |s| {
+                        reload_tab_from_disk_force(s, rec.tab_id, tx);
+                    });
+                }
+            }
+        }
+        self.mark_session_manifest_dirty();
+    }
+
     pub(crate) fn reconcile_all_dirty_flags(&mut self) {
         self.apply_completed_dirty_reconciles();
         for tab in &mut self.tabs {
@@ -2791,6 +3614,7 @@ impl State {
         if let Some(idx) = self.tabs.iter().position(|t| t.id == active_id) {
             self.active = idx;
         }
+        self.mark_session_manifest_dirty();
     }
 
     pub(crate) fn cycle_tab(&mut self, delta: isize) {
@@ -2805,6 +3629,7 @@ impl State {
         self.active = (self.active as isize + delta).rem_euclid(len as isize) as usize;
         self.sync_active_document_text_scale();
         self.sync_auto_folder_root();
+        self.mark_session_manifest_dirty();
     }
 
     pub(crate) fn open_document_in_tab(&mut self, doc: OpenDocument) {
@@ -2833,6 +3658,7 @@ impl State {
                 **existing = doc;
             }
             self.active = idx;
+            self.mark_session_manifest_dirty();
             self.sync_active_document_text_scale();
             self.sync_auto_folder_root();
             return;
@@ -2845,6 +3671,7 @@ impl State {
             self.tabs.push(Tab::document(id, doc));
             self.active = self.tabs.len() - 1;
         }
+        self.mark_session_manifest_dirty();
         self.sync_active_document_text_scale();
         self.sync_auto_folder_root();
     }
@@ -3153,7 +3980,26 @@ pub(crate) fn open_initial_paths(s: &mut State, paths: &[PathBuf]) {
             s.open_folder(path);
             continue;
         }
-        load_file_with_persist_policy(s, path, OpenPersistPolicy::Batch(batch_id));
+        let canonical = crate::windows::canonicalize_path(path);
+        if let Some((win_key, idx)) =
+            s.find_open_file_cached_across_windows(path, canonical.as_deref())
+        {
+            s.with_window_slot(&win_key, |s| {
+                s.tab_context_menu = None;
+                s.commit_active_document_block();
+                s.active = idx;
+                record_recent(&mut s.recent, path.clone());
+                s.note_open_batch_sync_loaded(batch_id);
+                s.errors.clear_for_path(path);
+            });
+            continue;
+        }
+        load_file_with_persist_policy_and_scope(
+            s,
+            path,
+            OpenPersistPolicy::Batch(batch_id),
+            OpenScope::AcrossWindows,
+        );
     }
     s.finish_open_batch_enqueue(batch_id);
 }
@@ -3235,6 +4081,8 @@ pub(crate) fn enqueue_document_save_for_tab(
         edit_rev,
         path,
         snapshot,
+        expected_disk_fingerprint: None,
+        is_auto_save: false,
         wake_handle,
     });
     Some(job_id)
@@ -3531,13 +4379,16 @@ pub(crate) fn reload_tab_from_disk_force(s: &mut State, tab_id: u64, tx: &mut Tx
             let prepared =
                 PreparedReload::from_contents(contents, expected_mode, start_block_id, text_scale);
             if let Some(doc) = s.tabs[tab_idx].as_document_mut() {
+                let draft_id = doc.recovery_id.clone();
                 doc.apply_prepared_reload_for_scale(prepared, text_scale);
                 doc.canonical_path = crate::windows::canonicalize_path(&path);
                 if doc.find_replace_open() {
                     doc.scroll_to_current_find_match(tx);
                 }
+                s.delete_recovery_draft_by_id(&draft_id);
             }
             s.errors.clear_for_path(&path);
+            s.mark_session_manifest_dirty();
             true
         }
         Err(e) => {
@@ -3701,6 +4552,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx.wake_after(Duration::from_millis(16));
     }
     let dirty_changed = s.poll_dirty_reconciles(now, tx);
+    let auto_save_changed = s.poll_auto_save_and_recovery(now, tx);
     let mermaid_changed = s.poll_mermaid_preview_debounces(now);
     s.poll_stale_tab_tear();
     let default_editor_changed = s.poll_default_editor(tx);
@@ -3712,6 +4564,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         || image_save_changed
         || folder_scan_changed
         || dirty_changed
+        || auto_save_changed
         || mermaid_changed
         || default_editor_changed
         || updater_changed
