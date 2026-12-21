@@ -20663,4 +20663,401 @@ Tail paragraph
             );
         }
     }
+
+    fn assert_doc_synced_to_scale(doc: &OpenDocument, expected_scale: f32) {
+        assert!(
+            (doc.cached_text_scale - expected_scale).abs() < 1e-4,
+            "expected cached_text_scale={expected_scale}, got {}",
+            doc.cached_text_scale
+        );
+        let expected_heights = doc.blocks.all_row_heights(expected_scale);
+        assert_eq!(doc.cached_row_heights, expected_heights);
+        assert_eq!(doc.cached_row_offsets.len(), expected_heights.len() + 1);
+        let mut acc = 0.0f32;
+        for (i, &h) in expected_heights.iter().enumerate() {
+            assert!(
+                (doc.cached_row_offsets[i] - acc).abs() < 1e-2,
+                "offset mismatch at {i}: got {}, expected {acc}",
+                doc.cached_row_offsets[i]
+            );
+            acc += h;
+        }
+        assert!(
+            (doc.cached_row_offsets[expected_heights.len()] - acc).abs() < 1e-2,
+            "final offset mismatch: got {}, expected {acc}",
+            doc.cached_row_offsets[expected_heights.len()]
+        );
+    }
+
+    #[test]
+    fn zoom_syncs_only_active_preview_tab_across_tabs_and_windows() {
+        let md = generate_markdown_of_size(64 * 1024);
+        let mut state = State::default();
+
+        // Populate 4 Preview tabs in primary window.
+        for i in 0..4 {
+            let doc = OpenDocument::new_with_text_scale(
+                md.clone(),
+                DocumentOrigin::File(PathBuf::from(format!("primary-{i}.md"))),
+                1.0,
+            );
+            assert_eq!(doc.mode, DocumentMode::Preview);
+            state.open_document_in_tab(doc);
+        }
+        assert_eq!(state.tabs.len(), 4);
+        assert_eq!(state.active, 3);
+
+        // Populate 3 Preview tabs in a secondary window.
+        let mut other_tabs = Vec::new();
+        for i in 0..3 {
+            let id = state.alloc_tab_id();
+            let doc = OpenDocument::new_with_text_scale(
+                md.clone(),
+                DocumentOrigin::File(PathBuf::from(format!("win1-{i}.md"))),
+                1.0,
+            );
+            assert_eq!(doc.mode, DocumentMode::Preview);
+            other_tabs.push(Tab::document(id, doc));
+        }
+        state.other_windows.insert(
+            "win-1".to_owned(),
+            crate::windows::WindowSlot::with_tabs(other_tabs, 0),
+        );
+
+        let before_set = crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+        assert!(state.set_text_scale(1.25));
+        let after_set = crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+        assert_eq!(
+            after_set - before_set,
+            1,
+            "set_text_scale must recompute row heights only for the active Preview tab"
+        );
+
+        let before_zoom = crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+        assert!(state.zoom_in());
+        let after_zoom = crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+        assert_eq!(
+            after_zoom - before_zoom,
+            1,
+            "zoom_in must recompute row heights only for the active Preview tab"
+        );
+
+        let expected_active = state.effective_text_scale();
+        assert!(
+            (state
+                .active_document()
+                .expect("active doc")
+                .cached_text_scale
+                - expected_active)
+                .abs()
+                < 1e-4
+        );
+        for (i, tab) in state.tabs.iter().enumerate() {
+            if i != state.active {
+                let doc = tab.as_document().expect("hidden doc");
+                assert!(
+                    (doc.cached_text_scale - 1.0).abs() < 1e-4,
+                    "hidden tab {i} should stay at old scale until activated"
+                );
+            }
+        }
+        for tab in &state.other_windows["win-1"].tabs {
+            let doc = tab.as_document().expect("other window doc");
+            assert!(
+                (doc.cached_text_scale - 1.0).abs() < 1e-4,
+                "secondary window tab should stay at old scale until focused"
+            );
+        }
+
+        // Source-mode active tab must not call all_row_heights on zoom.
+        state.active_document_mut().expect("active doc").mode = DocumentMode::Source;
+        let before_source_zoom =
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+        assert!(state.zoom_in());
+        assert_eq!(
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+            before_source_zoom,
+            "Source-mode active tab must not recompute Preview row heights on zoom"
+        );
+    }
+
+    #[test]
+    fn zoom_and_apply_loaded_config_use_effective_text_scale_under_system_scaling() {
+        let md = generate_markdown_of_size(64 * 1024);
+        let mut rt = Runtime::new(
+            State::default(),
+            view,
+            DEFAULT_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.set_system_text_scale(1.25);
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|s, _| {
+            let eff = s.effective_text_scale();
+            assert!((eff - 1.25).abs() < 1e-4);
+            let doc = OpenDocument::new_with_text_scale(
+                md.clone(),
+                DocumentOrigin::File(PathBuf::from("system-scale.md")),
+                eff,
+            );
+            assert_eq!(doc.mode, DocumentMode::Preview);
+            s.open_document_in_tab(doc);
+        });
+        rt.frame(1.0 / 60.0);
+
+        // 1. zoom_in + preview layout under system_text_scale = 1.25 recomputes row heights once.
+        let before_zoom = crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+        rt.update(|s, _| {
+            assert!(s.zoom_in());
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let after_zoom = crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+        assert!(
+            after_zoom - before_zoom <= 1,
+            "zoom_in + preview frame under system_text_scale=1.25 must run all_row_heights at most once, ran {}",
+            after_zoom - before_zoom
+        );
+        let expected_after_zoom = rt.state.effective_text_scale();
+        assert!(
+            (rt.state
+                .active_document()
+                .expect("active doc")
+                .cached_text_scale
+                - expected_after_zoom)
+                .abs()
+                < 1e-4
+        );
+
+        // 2. apply_loaded_config + preview layout under system_text_scale = 1.25 recomputes once.
+        let cfg = crate::settings::PersistedConfig {
+            text_scale: 1.5,
+            ..Default::default()
+        };
+        let before_cfg = crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+        rt.update(|s, tx| {
+            s.apply_loaded_config(
+                std::env::temp_dir().join("mdx-test-scale-config.toml"),
+                Some(cfg.clone()),
+                Some(tx),
+            );
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let after_cfg = crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+        assert!(
+            after_cfg - before_cfg <= 1,
+            "apply_loaded_config + preview frame under system_text_scale=1.25 must run all_row_heights at most once, ran {}",
+            after_cfg - before_cfg
+        );
+        let expected_after_cfg = rt.state.effective_text_scale();
+        assert!((expected_after_cfg - 1.875).abs() < 1e-4);
+        assert!(
+            (rt.state
+                .active_document()
+                .expect("active doc")
+                .cached_text_scale
+                - expected_after_cfg)
+                .abs()
+                < 1e-4
+        );
+    }
+
+    #[test]
+    fn lazy_tab_and_window_activation_syncs_cached_scale_heights_and_offsets() {
+        let md = generate_markdown_of_size(64 * 1024);
+        let mut state = State::default();
+        state.set_system_text_scale(1.25);
+
+        // Open 3 Preview tabs in primary window at initial scale 1.0.
+        for i in 0..3 {
+            let doc = OpenDocument::new_with_text_scale(
+                md.clone(),
+                DocumentOrigin::File(PathBuf::from(format!("lazy-primary-{i}.md"))),
+                1.0,
+            );
+            assert_eq!(doc.mode, DocumentMode::Preview);
+            state.open_document_in_tab(doc);
+        }
+        // Reset tabs 0 and 1 back to 1.0 to simulate tabs created before system scaling or zoom.
+        for i in 0..2 {
+            state.tabs[i]
+                .as_document_mut()
+                .expect("doc")
+                .sync_text_scale(1.0);
+        }
+
+        // Open 2 Preview tabs in a secondary window at scale 1.0.
+        let mut win1_tabs = Vec::new();
+        for i in 0..2 {
+            let id = state.alloc_tab_id();
+            let doc = OpenDocument::new_with_text_scale(
+                md.clone(),
+                DocumentOrigin::File(PathBuf::from(format!("lazy-win1-{i}.md"))),
+                1.0,
+            );
+            assert_eq!(doc.mode, DocumentMode::Preview);
+            win1_tabs.push(Tab::document(id, doc));
+        }
+        state.other_windows.insert(
+            "win-1".to_owned(),
+            crate::windows::WindowSlot::with_tabs(win1_tabs, 0),
+        );
+
+        assert!(state.set_text_scale(1.5));
+        let effective = state.effective_text_scale();
+        assert!((effective - 1.875).abs() < 1e-4);
+
+        // 1. select_tab_by_id syncs newly selected hidden tab.
+        let tab0_key = state.tabs[0].key_id();
+        state.select_tab_by_id(&tab0_key);
+        assert_doc_synced_to_scale(state.active_document().expect("tab 0"), effective);
+
+        // 2. close_tab_by_id exposes hidden tab 1 and syncs it.
+        state.close_tab_by_id(&tab0_key);
+        assert_doc_synced_to_scale(state.active_document().expect("tab 1"), effective);
+
+        // 3. swap_loaded_window syncs incoming window's active tab, leaving its hidden tab lazy.
+        state.swap_loaded_window("win-1");
+        assert_doc_synced_to_scale(state.active_document().expect("win-1 active"), effective);
+        let win1_hidden = state.tabs[1].as_document().expect("win-1 hidden");
+        assert!(
+            (win1_hidden.cached_text_scale - 1.0).abs() < 1e-4,
+            "secondary window hidden tab should remain unsynced until selected"
+        );
+    }
+
+    #[test]
+    fn background_hidden_tab_reload_adopts_effective_text_scale_without_ui_rescan() {
+        let dir =
+            std::env::temp_dir().join(format!("mdx-lazy-bg-reload-scale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path0 = dir.join("tab0.md");
+        let path1 = dir.join("tab1.md");
+        let md = generate_markdown_of_size(64 * 1024);
+        std::fs::write(&path0, &md).expect("write tab0");
+        std::fs::write(&path1, &md).expect("write tab1");
+
+        let mut state = State {
+            force_async_doc_io: true,
+            ..Default::default()
+        };
+        let mut tx = Tx::default();
+
+        load_file(&mut state, &path0);
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+
+        load_file(&mut state, &path1);
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+
+        let tab0_key = state.tabs[0].key_id();
+        let tab1_id = state.tabs[1].id;
+        state.select_tab_by_id(&tab0_key);
+
+        // Zoom while tab 1 is hidden: tab 0 syncs to 1.5, tab 1 stays at 1.0.
+        assert!(state.set_text_scale(1.5));
+        assert!(
+            (state.tabs[1]
+                .as_document()
+                .expect("hidden tab 1")
+                .cached_text_scale
+                - 1.0)
+                .abs()
+                < 1e-4
+        );
+
+        // Reload hidden tab 1 from disk; worker should compute metadata at effective scale 1.5.
+        std::fs::write(&path1, format!("{md}\n\n## Reloaded\n\nBody.\n")).expect("update tab1");
+        assert!(reload_tab_from_disk_force(&mut state, tab1_id, &mut tx));
+        state.doc_io_worker.flush();
+
+        let heights_before =
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+            heights_before,
+            "background reload at current effective scale must not rescan row heights on UI thread"
+        );
+        let tab1_doc = state.tabs[1].as_document().expect("reloaded hidden tab 1");
+        assert_doc_synced_to_scale(tab1_doc, 1.5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "repeatable performance benchmark; run with --ignored --nocapture"]
+    fn zoom_ten_large_tabs_across_two_windows_benchmark() {
+        let md = generate_markdown_of_size(256 * 1024);
+
+        let build_state = || {
+            let mut state = State::default();
+            for i in 0..5 {
+                let doc = OpenDocument::new_with_text_scale(
+                    md.clone(),
+                    DocumentOrigin::File(PathBuf::from(format!("bench-primary-{i}.md"))),
+                    1.0,
+                );
+                assert_eq!(doc.mode, DocumentMode::Preview);
+                state.open_document_in_tab(doc);
+            }
+            let mut other_tabs = Vec::new();
+            for i in 0..5 {
+                let id = state.alloc_tab_id();
+                let doc = OpenDocument::new_with_text_scale(
+                    md.clone(),
+                    DocumentOrigin::File(PathBuf::from(format!("bench-win1-{i}.md"))),
+                    1.0,
+                );
+                assert_eq!(doc.mode, DocumentMode::Preview);
+                other_tabs.push(Tab::document(id, doc));
+            }
+            state.other_windows.insert(
+                "win-1".to_owned(),
+                crate::windows::WindowSlot::with_tabs(other_tabs, 0),
+            );
+            state
+        };
+
+        // Baseline (BEFORE): eager all-tab, all-window sync_text_scale(1.25).
+        let mut eager_state = build_state();
+        let t_eager = std::time::Instant::now();
+        for tab in &mut eager_state.tabs {
+            if let Some(doc) = tab.as_document_mut() {
+                doc.sync_text_scale(1.25);
+            }
+        }
+        for slot in eager_state.other_windows.values_mut() {
+            for tab in &mut slot.tabs {
+                if let Some(doc) = tab.as_document_mut() {
+                    doc.sync_text_scale(1.25);
+                }
+            }
+        }
+        let eager_elapsed = t_eager.elapsed();
+
+        // Optimized (AFTER): lazy active-tab-only set_text_scale(1.25).
+        let mut lazy_state = build_state();
+        let heights_before =
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+        let t_lazy = std::time::Instant::now();
+        assert!(lazy_state.set_text_scale(1.25));
+        let lazy_elapsed = t_lazy.elapsed();
+        let heights_after = crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+
+        assert_eq!(heights_after - heights_before, 1);
+        eprintln!(
+            "BENCH ZOOM (10 x 256KiB tabs across 2 windows, scale=1.25): eager={:.3}ms lazy={:.3}ms speedup={:.2}x",
+            eager_elapsed.as_secs_f64() * 1000.0,
+            lazy_elapsed.as_secs_f64() * 1000.0,
+            eager_elapsed.as_secs_f64() / lazy_elapsed.as_secs_f64().max(1e-9),
+        );
+    }
 }

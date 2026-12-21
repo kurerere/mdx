@@ -4614,10 +4614,20 @@ impl OpenDocument {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn apply_prepared_reload(
         &mut self,
         prepared: PreparedReload,
     ) -> Option<RetiredReloadData> {
+        self.apply_prepared_reload_for_scale(prepared, self.cached_text_scale)
+    }
+
+    pub(crate) fn apply_prepared_reload_for_scale(
+        &mut self,
+        prepared: PreparedReload,
+        effective_scale: f32,
+    ) -> Option<RetiredReloadData> {
+        let target_scale = sanitize_effective_text_scale(effective_scale);
         self.line_ending = prepared.line_ending;
         self.saved_fingerprint = prepared.saved_fingerprint;
         self.selection = None;
@@ -4636,6 +4646,7 @@ impl OpenDocument {
             PreparedReloadBody::Source { edit } => {
                 self.edit = edit;
                 let old_blocks = std::mem::replace(&mut self.blocks, BlockStore::empty());
+                self.cached_text_scale = target_scale;
                 Some(RetiredReloadData {
                     _blocks: old_blocks,
                     _headings: std::mem::take(&mut self.cached_headings),
@@ -4682,8 +4693,8 @@ impl OpenDocument {
                         metadata.row_offsets,
                     ),
                 };
-                if (self.cached_text_scale - text_scale).abs() >= 1e-4 {
-                    let row_heights = self.blocks.all_row_heights(self.cached_text_scale);
+                if (target_scale - text_scale).abs() >= 1e-4 {
+                    let row_heights = self.blocks.all_row_heights(target_scale);
                     let mut row_offsets = Vec::with_capacity(row_heights.len() + 1);
                     row_offsets.push(0.0);
                     let mut acc = 0.0f32;
@@ -4693,6 +4704,9 @@ impl OpenDocument {
                     }
                     self.cached_row_heights = row_heights;
                     self.cached_row_offsets = row_offsets;
+                    self.cached_text_scale = target_scale;
+                } else {
+                    self.cached_text_scale = text_scale;
                 }
                 self.structure_rev = self.structure_rev.wrapping_add(1);
                 Some(retired)
