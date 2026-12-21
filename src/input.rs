@@ -19,7 +19,7 @@ pub(crate) fn toggle_document_mode(s: &mut State) {
 }
 
 pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.updater.has_open_dialog() || s.unsaved_confirm.is_some() {
+    if s.updater.has_open_dialog() || s.unsaved_confirm.is_some() || s.save_conflict.is_some() {
         return false;
     }
 

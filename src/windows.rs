@@ -8,9 +8,10 @@ use rune_kit::shell::{TabDragState, TabTearMove, TabTearOut};
 
 use crate::app::{
     DEFAULT_WINDOW_SIZE, MIN_WINDOW_SIZE, OpenPersistPolicy, OpenScope, OutlineDragState,
-    OverlayFocusEntry, OverlayKind, PendingAfterSave, State, TITLEBAR_HEIGHT, Tab,
-    TabContextMenuState, UnsavedConfirmAction, handle_close_request, handle_window_placement,
-    load_file_with_persist_policy_and_scope, logical_window_size, poll_app,
+    OverlayFocusEntry, OverlayKind, PendingAfterSave, SaveConflictDialogState, State,
+    TITLEBAR_HEIGHT, Tab, TabContextMenuState, UnsavedConfirmAction, handle_close_request,
+    handle_window_placement, load_file_with_persist_policy_and_scope, logical_window_size,
+    poll_app,
 };
 use crate::document::OpenDocument;
 use crate::i18n::Language;
@@ -30,6 +31,7 @@ pub(crate) struct WindowSlot {
     pub(crate) outline_minimap_dismissed_while_hovered: bool,
     pub(crate) overlay_focus_stack: Vec<OverlayFocusEntry>,
     pub(crate) unsaved_confirm: Option<UnsavedConfirmAction>,
+    pub(crate) save_conflict: Option<SaveConflictDialogState>,
     pub(crate) pending_after_save: Option<PendingAfterSave>,
     pub(crate) settings: Option<SettingsDialogState>,
     pub(crate) drag_over: bool,
@@ -58,6 +60,7 @@ impl WindowSlot {
             outline_minimap_dismissed_while_hovered: false,
             overlay_focus_stack: Vec::new(),
             unsaved_confirm: None,
+            save_conflict: None,
             pending_after_save: None,
             settings: None,
             drag_over: false,
@@ -139,6 +142,7 @@ impl State {
             outline_minimap_dismissed_while_hovered: self.outline_minimap_dismissed_while_hovered,
             overlay_focus_stack: std::mem::take(&mut self.overlay_focus_stack),
             unsaved_confirm: self.unsaved_confirm.take(),
+            save_conflict: self.save_conflict.take(),
             pending_after_save: self.pending_after_save.take(),
             settings: self.settings.take(),
             drag_over: self.drag_over,
@@ -161,6 +165,7 @@ impl State {
             incoming.outline_minimap_dismissed_while_hovered;
         self.overlay_focus_stack = incoming.overlay_focus_stack;
         self.unsaved_confirm = incoming.unsaved_confirm;
+        self.save_conflict = incoming.save_conflict;
         self.pending_after_save = incoming.pending_after_save;
         self.settings = incoming.settings;
         self.drag_over = incoming.drag_over;
@@ -548,6 +553,7 @@ pub(crate) fn move_tab_to_window(
         s.outline_drag = None;
         s.outline_minimap_open = false;
         s.unsaved_confirm = None;
+        s.save_conflict = None;
         s.pending_after_save = None;
         s.error = None;
         if let Some(meta) = s.window_meta.get_mut(&source_key) {
@@ -702,6 +708,7 @@ pub(crate) fn handle_window_focus(s: &mut State, focused: bool, tx: &mut Tx) {
         s.refresh_default_editor_status();
         let key = tx.window_key().unwrap_or(PRIMARY_WINDOW_KEY).to_owned();
         s.note_window_focus(&key);
+        s.check_focused_window_freshness(&key, tx);
     }
 }
 
@@ -728,6 +735,7 @@ pub(crate) fn handle_window_close(s: &mut State, tx: &mut Tx) {
         s.outline_drag = None;
         s.outline_minimap_open = false;
         s.unsaved_confirm = None;
+        s.save_conflict = None;
         s.pending_after_save = None;
         s.settings = None;
         s.drag_over = false;

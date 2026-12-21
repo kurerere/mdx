@@ -140,6 +140,77 @@ pub(crate) fn unsaved_confirm_dialog(s: &State, k: &Kit, overlays: &mut Vec<El>)
         .build(k, overlays);
 }
 
+pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, overlays: &mut Vec<El>) {
+    let Some(conflict) = &s.save_conflict else {
+        return;
+    };
+    let lang = s.appearance.language;
+    let t = strings(lang);
+    let name = s
+        .tabs
+        .iter()
+        .find(|tab| tab.id == conflict.tab_id)
+        .map(|tab| tab.title(lang))
+        .unwrap_or_else(|| file_name(&conflict.path));
+    let desc = i18n::save_conflict_description(lang, &name);
+
+    let footer = row()
+        .gap(8.0)
+        .center_y()
+        .child(
+            Button::new(t.unsaved_cancel)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.close_save_conflict(tx);
+                })
+                .build(k)
+                .key("save-conflict-cancel"),
+        )
+        .child(
+            Button::new(t.save_conflict_save_as)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.resolve_save_conflict_save_as(tx);
+                })
+                .build(k)
+                .key("save-conflict-save-as"),
+        )
+        .child(
+            Button::new(t.save_conflict_reload)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.resolve_save_conflict_reload(tx);
+                })
+                .build(k)
+                .key("save-conflict-reload"),
+        )
+        .child(
+            Button::new(t.save_conflict_overwrite)
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.resolve_save_conflict_overwrite(tx);
+                })
+                .build(k)
+                .key("save-conflict-overwrite"),
+        );
+
+    Dialog::new("save-conflict", t.save_conflict_title)
+        .open(true)
+        .width(520.0)
+        .fit()
+        .description(desc)
+        .close_label(t.unsaved_cancel)
+        .on_close_tx(|s: &mut State, tx: &mut Tx| {
+            s.close_save_conflict(tx);
+        })
+        .footer(footer)
+        .build(k, overlays);
+}
+
 pub(crate) fn tab_bar(
     s: &State,
     insets: ChromeInsets,
