@@ -244,6 +244,7 @@ pub(crate) fn outline_resize_handle(
     body_w: f32,
     dragging: bool,
     drawer_spring: Spring,
+    reduced_motion: bool,
     lang: Language,
     k: &Kit,
 ) -> El {
@@ -257,10 +258,13 @@ pub(crate) fn outline_resize_handle(
         .a11y_hidden()
         .transition(Transition::none());
     if !dragging {
-        indicator = indicator.group_opacity(0.0, 1.0).group_motion(
-            Curve::tween(0.10, Easing::EASE_OUT),
-            Curve::tween(0.14, Easing::EASE_IN_OUT),
-        );
+        indicator = indicator.group_opacity(0.0, 1.0);
+        if !reduced_motion {
+            indicator = indicator.group_motion(
+                Curve::tween(0.10, Easing::EASE_OUT),
+                Curve::tween(0.14, Easing::EASE_IN_OUT),
+            );
+        }
     }
 
     let handle = el()
@@ -440,54 +444,58 @@ pub(crate) fn outline_minimap(
                     };
 
                     rows = rows.child(crate::ui::focusable_button_ring(
-                        row()
-                            .key(row_key)
-                            .role("button")
-                            .label(label)
-                            .focusable(true)
-                            .press_on_return()
-                            .cursor(Cursor::Pointer)
-                            .w_full()
-                            .h(28.0)
-                            .px(8.0)
-                            .gap(8.0)
-                            .center_y()
-                            .radius(6.0)
-                            .hover(c.hover)
-                            .press(c.pressed)
-                            .on_focus_change(|s: &mut State, focused, tx| {
-                                if !focused
-                                    && !s.outline_minimap_hovered
-                                    && !tx.focus_within("outline-minimap-anchor")
-                                {
-                                    s.outline_minimap_open = false;
-                                    s.clear_overlay_focus(OverlayKind::OutlineMinimap);
-                                }
-                            })
-                            .on_press(move |s: &mut State, tx: &mut Tx| {
-                                if let Some(doc) = s.active_document_mut() {
-                                    doc.active_heading = Some(key_for_state.clone());
-                                }
-                                tx.scroll_key_to(key_for_scroll.clone(), 24.0);
-                                if !s.has_overlay_focus(OverlayKind::OutlineMinimap)
-                                    && s.outline_minimap_hovered
-                                {
-                                    tx.blur();
-                                }
-                            })
-                            .child(dash_slot)
-                            .child(
-                                text(h.text.clone())
-                                    .font(if h.level == 1 || is_active {
-                                        minimap_kit.ty.ui_medium
-                                    } else {
-                                        minimap_kit.ty.ui_compact
-                                    })
-                                    .color(if is_active { c.text_base } else { c.text_muted })
-                                    .truncate()
-                                    .grow(1.0)
-                                    .min_w(0.0),
-                            ),
+                        crate::ui::scaled_row_height(
+                            row()
+                                .key(row_key)
+                                .role("button")
+                                .label(label)
+                                .focusable(true)
+                                .press_on_return()
+                                .cursor(Cursor::Pointer)
+                                .w_full(),
+                            &minimap_kit,
+                            28.0,
+                            3.0,
+                        )
+                        .px(8.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(6.0)
+                        .hover(c.hover)
+                        .press(c.pressed)
+                        .on_focus_change(|s: &mut State, focused, tx| {
+                            if !focused
+                                && !s.outline_minimap_hovered
+                                && !tx.focus_within("outline-minimap-anchor")
+                            {
+                                s.outline_minimap_open = false;
+                                s.clear_overlay_focus(OverlayKind::OutlineMinimap);
+                            }
+                        })
+                        .on_press(move |s: &mut State, tx: &mut Tx| {
+                            if let Some(doc) = s.active_document_mut() {
+                                doc.active_heading = Some(key_for_state.clone());
+                            }
+                            tx.scroll_key_to(key_for_scroll.clone(), 24.0);
+                            if !s.has_overlay_focus(OverlayKind::OutlineMinimap)
+                                && s.outline_minimap_hovered
+                            {
+                                tx.blur();
+                            }
+                        })
+                        .child(dash_slot)
+                        .child(
+                            text(h.text.clone())
+                                .font(if h.level == 1 || is_active {
+                                    minimap_kit.ty.ui_medium
+                                } else {
+                                    minimap_kit.ty.ui_compact
+                                })
+                                .color(if is_active { c.text_base } else { c.text_muted })
+                                .truncate()
+                                .grow(1.0)
+                                .min_w(0.0),
+                        ),
                         &minimap_kit,
                     ));
                 }

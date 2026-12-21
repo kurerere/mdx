@@ -144,6 +144,7 @@ pub struct Strings {
     pub add_col: &'static str,
     pub del_row: &'static str,
     pub del_col: &'static str,
+    pub table_toolbar: &'static str,
 
     pub change_code_language: &'static str,
     pub search_language: &'static str,
@@ -364,6 +365,7 @@ pub static ZH: Strings = Strings {
     add_col: "+ 列",
     del_row: "删行",
     del_col: "删列",
+    table_toolbar: "表格操作",
 
     change_code_language: "切换代码语言",
     search_language: "搜索语言",
@@ -580,6 +582,7 @@ pub static EN: Strings = Strings {
     add_col: "+ Col",
     del_row: "Del Row",
     del_col: "Del Col",
+    table_toolbar: "Table actions",
 
     change_code_language: "Change code language",
     search_language: "Search languages",
@@ -694,10 +697,35 @@ pub fn jump_to_heading(lang: Language, heading: &str) -> String {
     }
 }
 
-pub fn table_cell_label(lang: Language, row: usize, col: usize) -> String {
+pub fn table_label(lang: Language, rows: usize, cols: usize) -> String {
     match lang {
-        Language::Zh => format!("表格第{row}行第{col}列"),
-        Language::En => format!("Table row {row}, column {col}"),
+        Language::Zh => format!("表格，{rows}行{cols}列"),
+        Language::En => format!("Table, {rows} rows, {cols} columns"),
+    }
+}
+
+pub fn table_cell_label(
+    lang: Language,
+    row: usize,
+    col: usize,
+    is_header: bool,
+    column_header: Option<&str>,
+) -> String {
+    let header_text = column_header.map(str::trim).filter(|s| !s.is_empty());
+    if is_header {
+        match (lang, header_text) {
+            (Language::Zh, Some(header)) => format!("列标题，第{col}列：{header}"),
+            (Language::Zh, None) => format!("列标题，第{col}列"),
+            (Language::En, Some(header)) => format!("Column header, column {col}: {header}"),
+            (Language::En, None) => format!("Column header, column {col}"),
+        }
+    } else {
+        match (lang, header_text) {
+            (Language::Zh, Some(header)) => format!("第{row}行，{header}（第{col}列）"),
+            (Language::Zh, None) => format!("表格第{row}行第{col}列"),
+            (Language::En, Some(header)) => format!("Row {row}, {header}, column {col}"),
+            (Language::En, None) => format!("Table row {row}, column {col}"),
+        }
     }
 }
 

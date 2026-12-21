@@ -2342,6 +2342,7 @@ pub(crate) fn source_content(
     k: &Kit,
     height: f32,
     drawer_spring: Spring,
+    reduced_motion: bool,
 ) -> El {
     let t = strings(lang);
     let c = &k.c;
@@ -2386,6 +2387,9 @@ pub(crate) fn source_content(
     if !hls.is_empty() {
         field = field.text_highlights(hls);
     }
+    if !reduced_motion {
+        field = field.animate_edit_layout();
+    }
     let viewport = col()
         .key("scroll")
         .w_full()
@@ -2395,7 +2399,7 @@ pub(crate) fn source_content(
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .child(field.animate_edit_layout());
+        .child(field);
     let scrolled = ScrollBar::scroll_bar(viewport, k);
     let field_metrics = k.metrics.field.unwrap_or_else(|| FieldMetrics::kit(k));
     let shell = col()

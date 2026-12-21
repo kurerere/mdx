@@ -2,8 +2,8 @@ use crate::app::*;
 use crate::i18n::strings;
 use crate::shortcuts::ShortcutAction;
 use crate::ui::*;
-use rune::{Color, Cursor, El, Icon, TextStyle, col, el, icon, row, text};
-use rune_kit::{Kit, glyphs};
+use rune::{Color, Cursor, El, Icon, ScrollSpec, TextStyle, col, el, icon, row, text};
+use rune_kit::{Kit, ScrollBar, glyphs};
 
 pub(crate) fn empty_surface_tokens(k: &Kit) -> (Color, Color, Color) {
     let hairline = control_border(k);
@@ -229,12 +229,11 @@ pub(crate) fn empty_state(s: &State, k: &Kit) -> El {
             .child(hero_logo)
             .child(action_group);
 
-        let top_spacer = el().w_full().h(0.0).grow(1.0).min_h(0.0);
+        let top_spacer = el().w_full().h(0.0).grow(1.0).min_h(24.0);
         let mut bottom_slot = col()
             .w_full()
-            .h(0.0)
             .grow(1.18)
-            .min_h(0.0)
+            .min_h(24.0)
             .items_center()
             .px(24.0);
 
@@ -243,6 +242,7 @@ pub(crate) fn empty_state(s: &State, k: &Kit) -> El {
                 .key("recent-files")
                 .w(320.0)
                 .pt(24.0)
+                .pb(24.0)
                 .gap(6.0)
                 .child(horizontal_rule(k))
                 .child(
@@ -258,32 +258,30 @@ pub(crate) fn empty_state(s: &State, k: &Kit) -> El {
                 let accessible_label =
                     crate::i18n::recent_file_label(s.appearance.language, &name, parent.as_deref());
                 let target = path.clone();
-                let mut item_row = row()
-                    .key(format!("recent-{index}"))
-                    .w_full()
-                    .h(34.0)
-                    .px(8.0)
-                    .center_y()
-                    .justify_between()
-                    .gap(12.0)
-                    .radius(6.0)
-                    .hover(c.hover)
-                    .press(c.pressed)
-                    .child(
-                        row()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .center_y()
-                            .gap(8.0)
-                            .a11y_hidden()
-                            .child(icon(&glyphs::FILE_TEXT, 14.0).color(c.icon_muted))
-                            .child(
-                                text(name)
-                                    .font(k.ty.ui_compact)
-                                    .color(c.text_base)
-                                    .truncate(),
-                            ),
-                    );
+                let mut item_row =
+                    scaled_row_height(row().key(format!("recent-{index}")).w_full(), k, 34.0, 4.0)
+                        .px(8.0)
+                        .center_y()
+                        .justify_between()
+                        .gap(12.0)
+                        .radius(6.0)
+                        .hover(c.hover)
+                        .press(c.pressed)
+                        .child(
+                            row()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .center_y()
+                                .gap(8.0)
+                                .a11y_hidden()
+                                .child(icon(&glyphs::FILE_TEXT, 14.0).color(c.icon_muted))
+                                .child(
+                                    text(name)
+                                        .font(k.ty.ui_compact)
+                                        .color(c.text_base)
+                                        .truncate(),
+                                ),
+                        );
                 if let Some(dir) = parent {
                     item_row = item_row.child(
                         text(dir)
@@ -307,8 +305,6 @@ pub(crate) fn empty_state(s: &State, k: &Kit) -> El {
 
         col()
             .w_full()
-            .grow(1.0)
-            .min_h(0.0)
             .items_center()
             .child(top_spacer)
             .child(hero_group)
@@ -321,6 +317,9 @@ pub(crate) fn empty_state(s: &State, k: &Kit) -> El {
         .grow(1.0)
         .min_h(0.0)
         .fill(c.page)
-        .clip_soft(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
         .child(foreground)
+        .scroll_bar(k)
 }
