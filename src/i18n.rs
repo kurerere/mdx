@@ -73,6 +73,12 @@ pub struct Strings {
     pub recent_files: &'static str,
     pub open_markdown_title: &'static str,
     pub save_markdown_title: &'static str,
+    pub export_html_title: &'static str,
+    pub export_pdf_title: &'static str,
+    pub export_html: &'static str,
+    pub export_pdf: &'static str,
+    pub open_in_browser: &'static str,
+    pub dismiss_notice: &'static str,
     pub all_files_filter: &'static str,
 
     pub appearance: &'static str,
@@ -296,6 +302,12 @@ pub static ZH: Strings = Strings {
     recent_files: "最近打开",
     open_markdown_title: "打开 Markdown",
     save_markdown_title: "保存 Markdown",
+    export_html_title: "导出 HTML",
+    export_pdf_title: "导出 PDF",
+    export_html: "导出 HTML",
+    export_pdf: "导出 PDF",
+    open_in_browser: "在浏览器中打开",
+    dismiss_notice: "关闭提示",
     all_files_filter: "所有文件",
 
     appearance: "外观",
@@ -515,6 +527,12 @@ pub static EN: Strings = Strings {
     recent_files: "Recent Files",
     open_markdown_title: "Open Markdown",
     save_markdown_title: "Save Markdown",
+    export_html_title: "Export HTML",
+    export_pdf_title: "Export PDF",
+    export_html: "Export HTML",
+    export_pdf: "Export PDF",
+    open_in_browser: "Open in Browser",
+    dismiss_notice: "Dismiss notice",
     all_files_filter: "All Files",
 
     appearance: "Appearance",
@@ -766,6 +784,65 @@ pub fn error_save_dialog(lang: Language, err: &dyn Display) -> String {
     match lang {
         Language::Zh => format!("无法打开保存对话框：{err}"),
         Language::En => format!("Failed to open save dialog: {err}"),
+    }
+}
+
+pub fn error_export_write_file(lang: Language, name: &str, err: &str) -> String {
+    match lang {
+        Language::Zh => format!("无法导出 {name}：{err}"),
+        Language::En => format!("Failed to export {name}: {err}"),
+    }
+}
+
+pub fn error_export_browser_launch(lang: Language, err: &str) -> String {
+    match lang {
+        Language::Zh => format!("无法启动浏览器以生成 PDF：{err}"),
+        Language::En => format!("Failed to launch browser for PDF export: {err}"),
+    }
+}
+
+pub fn error_export_browser_failed(lang: Language, code: Option<i32>, stderr: &str) -> String {
+    let detail = if stderr.is_empty() {
+        code.map(|c| format!("exit code {c}"))
+            .unwrap_or_else(|| "unknown error".to_owned())
+    } else {
+        stderr.chars().take(180).collect()
+    };
+    match lang {
+        Language::Zh => format!("PDF 导出失败（浏览器退出异常）：{detail}"),
+        Language::En => format!("PDF export failed (browser exited with error): {detail}"),
+    }
+}
+
+pub fn error_export_browser_timeout(lang: Language) -> String {
+    match lang {
+        Language::Zh => "PDF 导出超时：浏览器进程未在限定时间内完成".to_owned(),
+        Language::En => "PDF export timed out waiting for the browser process".to_owned(),
+    }
+}
+
+pub fn error_export_empty_output(lang: Language, name: &str) -> String {
+    match lang {
+        Language::Zh => format!("PDF 导出失败：未能生成有效的 {name}"),
+        Language::En => format!("PDF export failed: did not produce a valid {name}"),
+    }
+}
+
+pub fn export_succeeded_message(lang: Language, name: &str) -> String {
+    match lang {
+        Language::Zh => format!("已导出至 {name}"),
+        Language::En => format!("Exported to {name}"),
+    }
+}
+
+pub fn export_pdf_fallback_message(lang: Language, name: &str) -> String {
+    match lang {
+        Language::Zh => format!(
+            "未检测到 Chrome、Edge 或 Chromium，已生成可打印 HTML（{name}）。可在系统浏览器中打开并打印为 PDF。"
+        ),
+        Language::En => format!(
+            "No Chrome, Edge, or Chromium browser found. Generated print-ready HTML ({name}) — open it in your browser to save as PDF."
+        ),
     }
 }
 

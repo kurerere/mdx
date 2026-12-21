@@ -89,11 +89,12 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.key == Key::Escape
-        && s.error.is_some()
+        && (s.error.is_some() || s.export_notice.is_some())
         && s.active_document()
             .is_none_or(|d| d.focused_block.is_none() && d.active_code_block.is_none())
     {
         s.error = None;
+        s.export_notice = None;
         return true;
     }
 
@@ -333,6 +334,20 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.shortcuts.matches(ShortcutAction::SaveAs, ev, tx) {
         if s.active_document().is_some() {
             request_save_as(s, tx);
+            return true;
+        }
+        return false;
+    }
+    if s.shortcuts.matches(ShortcutAction::ExportHtml, ev, tx) {
+        if s.active_document().is_some() {
+            request_export_active_document(s, crate::export::ExportFormat::Html, tx);
+            return true;
+        }
+        return false;
+    }
+    if s.shortcuts.matches(ShortcutAction::ExportPdf, ev, tx) {
+        if s.active_document().is_some() {
+            request_export_active_document(s, crate::export::ExportFormat::Pdf, tx);
             return true;
         }
         return false;

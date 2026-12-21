@@ -13,6 +13,7 @@ use crate::app::{
     load_file_with_persist_policy_and_scope, logical_window_size, poll_app,
 };
 use crate::document::OpenDocument;
+use crate::export::ExportNotice;
 use crate::i18n::Language;
 use crate::settings::SettingsDialogState;
 
@@ -34,6 +35,7 @@ pub(crate) struct WindowSlot {
     pub(crate) settings: Option<SettingsDialogState>,
     pub(crate) drag_over: bool,
     pub(crate) error: Option<String>,
+    pub(crate) export_notice: Option<ExportNotice>,
 }
 
 impl WindowSlot {
@@ -62,6 +64,7 @@ impl WindowSlot {
             settings: None,
             drag_over: false,
             error: None,
+            export_notice: None,
         }
     }
 }
@@ -143,6 +146,7 @@ impl State {
             settings: self.settings.take(),
             drag_over: self.drag_over,
             error: self.error.take(),
+            export_notice: self.export_notice.take(),
         };
         self.other_windows.insert(outgoing_key, outgoing);
 
@@ -165,6 +169,7 @@ impl State {
         self.settings = incoming.settings;
         self.drag_over = incoming.drag_over;
         self.error = incoming.error;
+        self.export_notice = incoming.export_notice;
         self.ensure_loaded_tabs_non_empty();
     }
 

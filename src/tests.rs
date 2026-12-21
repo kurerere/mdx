@@ -21331,4 +21331,216 @@ Tail paragraph
             );
         }
     }
+
+    #[test]
+    fn export_entry_points_exist_in_action_rail_tab_context_menu_and_shortcuts() {
+        let initial = "# Export Entry Points\n\nHello export.\n";
+        let path = temp_markdown("export-ui", initial);
+        std::fs::write(&path, initial).unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(1.0 / 60.0);
+
+        let vp = DEFAULT_WINDOW_SIZE;
+        let reload_btn = element_info(&rt, "action-reload");
+        let export_html_btn = element_info(&rt, "action-export-html");
+        let export_pdf_btn = element_info(&rt, "action-export-pdf");
+
+        for info in [&export_html_btn, &export_pdf_btn] {
+            assert_in_viewport(info, vp);
+            assert!(info.focusable);
+        }
+        assert!(export_html_btn.rect[1] >= reload_btn.rect[1] + reload_btn.rect[3] + 4.0);
+        assert!(export_pdf_btn.rect[1] >= export_html_btn.rect[1] + export_html_btn.rect[3] + 4.0);
+
+        // Open tab context menu for the document tab: export items must be enabled.
+        let doc_tab_id = rt.state.active_tab().id;
+        rt.update(|s, _| {
+            s.tab_context_menu = Some(TabContextMenuState {
+                tab_id: doc_tab_id,
+                x: 80.0,
+                y: 36.0,
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!element_info(&rt, "tab-ctx-export-html").disabled);
+        assert!(!element_info(&rt, "tab-ctx-export-pdf").disabled);
+
+        // Open tab context menu for an empty tab: export items must be disabled.
+        rt.update(|s, _| {
+            s.new_empty_tab();
+            let empty_id = s.active_tab().id;
+            s.tab_context_menu = Some(TabContextMenuState {
+                tab_id: empty_id,
+                x: 120.0,
+                y: 36.0,
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(element_info(&rt, "tab-ctx-export-html").disabled);
+        assert!(element_info(&rt, "tab-ctx-export-pdf").disabled);
+
+        // Verify default shortcut specs have no conflicts and parse cleanly.
+        let cfg = crate::shortcuts::ShortcutConfig::default();
+        assert_eq!(
+            cfg.spec(crate::shortcuts::ShortcutAction::ExportHtml),
+            "mod+shift+e"
+        );
+        assert_eq!(
+            cfg.spec(crate::shortcuts::ShortcutAction::ExportPdf),
+            "mod+shift+p"
+        );
+        assert!(
+            cfg.chord(crate::shortcuts::ShortcutAction::ExportHtml)
+                .is_some()
+        );
+        assert!(
+            cfg.chord(crate::shortcuts::ShortcutAction::ExportPdf)
+                .is_some()
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn export_worker_runs_off_ui_thread_for_html_and_handles_pdf_fallback_and_errors() {
+        let dir =
+            std::env::temp_dir().join(format!("mdx-export-worker-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let md = "# Exported Doc\n\n- [x] Ship HTML\n- [ ] Ship PDF\n\n| A | B |\n|---|---|\n| 1 | 2 |\n";
+        let src_path = dir.join("sample.md");
+        std::fs::write(&src_path, md).unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.appearance.theme = crate::settings::Theme::Dark;
+            load_file(s, &src_path);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let tab_id = rt.state.active_tab().id;
+        let html_out = dir.join("sample.html");
+        let main_thread_id = std::thread::current().id();
+
+        rt.update(|s, _| {
+            assert!(enqueue_export_for_tab(
+                s,
+                tab_id,
+                crate::export::ExportFormat::Html,
+                html_out.clone(),
+                None,
+            ));
+        });
+        rt.state.export_worker.flush();
+        assert_ne!(
+            rt.state.export_worker.last_worker_thread_id(),
+            Some(main_thread_id),
+            "export must execute on background worker thread"
+        );
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_exports(tx));
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert!(rt.state.error.is_none());
+        let notice = rt
+            .state
+            .export_notice
+            .as_ref()
+            .expect("export notice shown after HTML export");
+        assert!(notice.message.contains("sample.html"));
+        assert!(notice.open_path.is_none());
+        assert!(rt.find("export-notice-bar").is_some());
+        assert!(rt.find("export-notice-open-browser").is_none());
+
+        let written_html = std::fs::read_to_string(&html_out).unwrap();
+        assert!(written_html.contains("data-theme=\"dark\""));
+        assert!(written_html.contains("<h1 id=\"exported-doc\">Exported Doc</h1>"));
+        assert!(written_html.contains("<table>"));
+
+        // Dismiss notice via close button.
+        click(&mut rt, "export-notice-close");
+        assert!(rt.state.export_notice.is_none());
+
+        // PDF export when no headless browser is found writes print-ready HTML fallback and offers Open in Browser.
+        let pdf_out = dir.join("sample.pdf");
+        rt.update(|s, _| {
+            assert!(enqueue_export_for_tab(
+                s,
+                tab_id,
+                crate::export::ExportFormat::Pdf,
+                pdf_out.clone(),
+                Some(None),
+            ));
+        });
+        rt.state.export_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_exports(tx));
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.state.error.is_none());
+        let fallback_notice = rt
+            .state
+            .export_notice
+            .as_ref()
+            .expect("fallback notice shown when no browser is available");
+        let fallback_path = fallback_notice
+            .open_path
+            .as_ref()
+            .expect("fallback notice provides printable HTML path");
+        assert!(fallback_path.is_file());
+        assert!(rt.find("export-notice-open-browser").is_some());
+
+        // Exporting to an unwritable/non-existent directory fails cleanly with s.error.
+        let bad_out = dir.join("nonexistent-subdir").join("out.html");
+        rt.update(|s, _| {
+            assert!(enqueue_export_for_tab(
+                s,
+                tab_id,
+                crate::export::ExportFormat::Html,
+                bad_out.clone(),
+                None,
+            ));
+        });
+        rt.state.export_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_exports(tx));
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.state.export_notice.is_none());
+        assert!(
+            rt.state
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Failed to export"))
+        );
+
+        // If a real headless browser is installed in this environment, verify real PDF export too.
+        if let Some(browser) = crate::export::discover_headless_browser() {
+            let real_pdf = dir.join("real-output.pdf");
+            let rendered = crate::export::render_markdown_to_html_document(
+                md,
+                &crate::export::HtmlExportOptions::new("Sample", false, Language::En, None, None),
+            );
+            crate::export::render_pdf_with_browser(
+                &browser,
+                &rendered.html,
+                &real_pdf,
+                std::time::Duration::from_secs(30),
+            )
+            .expect("headless browser should render a valid PDF");
+            let bytes = std::fs::read(&real_pdf).unwrap();
+            assert!(bytes.starts_with(b"%PDF-"), "expected PDF header");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

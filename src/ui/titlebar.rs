@@ -286,6 +286,7 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
     };
     let t = strings(s.appearance.language);
     let only_empty = s.tabs.len() == 1 && s.tabs[0].is_empty();
+    let is_document_tab = !s.tabs[idx].is_empty();
     let can_move_left = s.tabs.len() > 1 && idx > 0;
     let can_move_right = s.tabs.len() > 1 && idx + 1 < s.tabs.len();
     let can_move_new_window = s.tabs.len() > 1;
@@ -353,6 +354,23 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
                     if let Some(cur) = s.tabs.iter().position(|tab| tab.id == tab_id) {
                         let _ = detach_tab_to_new_window(s, cur, None, None, tx);
                     }
+                }),
+        )
+        .separator()
+        .item(
+            MenuItem::new(t.export_html)
+                .key("tab-ctx-export-html")
+                .disabled(!is_document_tab)
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    request_export_for_tab(s, tab_id, crate::export::ExportFormat::Html, tx);
+                }),
+        )
+        .item(
+            MenuItem::new(t.export_pdf)
+                .key("tab-ctx-export-pdf")
+                .disabled(!is_document_tab)
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    request_export_for_tab(s, tab_id, crate::export::ExportFormat::Pdf, tx);
                 }),
         )
         .separator()
@@ -615,6 +633,42 @@ pub(crate) fn document_action_rail(
         },
     );
 
+    let export_html_btn = rail_icon_button(
+        s,
+        RailButtonSpec {
+            key: "action-export-html",
+            label: t.export_html,
+            action: ShortcutAction::ExportHtml,
+            glyph: &EXPORT_HTML_ICON,
+            glyph_size: 16.0,
+            active: false,
+            expandable: false,
+            enabled: true,
+        },
+        k,
+        |s: &mut State, tx| {
+            request_export_active_document(s, crate::export::ExportFormat::Html, tx);
+        },
+    );
+
+    let export_pdf_btn = rail_icon_button(
+        s,
+        RailButtonSpec {
+            key: "action-export-pdf",
+            label: t.export_pdf,
+            action: ShortcutAction::ExportPdf,
+            glyph: &EXPORT_PDF_ICON,
+            glyph_size: 16.0,
+            active: false,
+            expandable: false,
+            enabled: true,
+        },
+        k,
+        |s: &mut State, tx| {
+            request_export_active_document(s, crate::export::ExportFormat::Pdf, tx);
+        },
+    );
+
     col()
         .key("document-action-rail")
         .pin(None, Some(48.0), Some(14.0), None)
@@ -622,6 +676,8 @@ pub(crate) fn document_action_rail(
         .child(find_btn)
         .child(replace_btn)
         .child(reload_btn)
+        .child(export_html_btn)
+        .child(export_pdf_btn)
 }
 
 pub(crate) fn outline_toggle(document: &OpenDocument, lang: Language, k: &Kit) -> El {
