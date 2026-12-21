@@ -321,6 +321,18 @@ impl State {
         None
     }
 
+    pub(crate) fn find_tab_any_window_mut(&mut self, tab_id: u64) -> Option<&mut Tab> {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            return Some(tab);
+        }
+        for slot in self.other_windows.values_mut() {
+            if let Some(tab) = slot.tabs.iter_mut().find(|t| t.id == tab_id) {
+                return Some(tab);
+            }
+        }
+        None
+    }
+
     pub(crate) fn tab_title_any_window(&self, id: u64, lang: Language) -> Option<String> {
         self.find_tab_any_window(id).map(|t| t.title(lang))
     }

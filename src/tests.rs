@@ -7649,7 +7649,10 @@ mod suite {
             sdoc.edit.text.push_str("modified");
             sdoc.mark_source_modified();
             assert!(sdoc.is_dirty());
-            assert!(sdoc.dirty_reconcile_pending);
+            assert_eq!(
+                sdoc.dirty_reconcile_pending,
+                expected_ending == LineEnding::CrLf
+            );
 
             let mut st2 = State {
                 tabs: vec![Tab::document(2, sdoc)],
@@ -7828,7 +7831,7 @@ mod suite {
                 edit_rev: i + 1,
                 generation: i + 1,
                 snapshot: FingerprintSnapshot::Source {
-                    text: format!("snapshot {i}"),
+                    text: std::sync::Arc::from(format!("snapshot {i}")),
                     line_ending: LineEnding::Lf,
                 },
                 wake_handle: None,
@@ -7860,6 +7863,7 @@ mod suite {
             None => {
                 let mut d = OpenDocument::blank();
                 d.mode = DocumentMode::Source;
+                d.line_ending = LineEnding::CrLf;
                 d.edit.text = md.repeat(10);
                 d.mark_source_modified();
                 if in_flight {
@@ -15151,7 +15155,7 @@ let c = 3;
         let source_text = "# Heading\n\nParagraph line 1\nParagraph line 2\n";
         for ending in [LineEnding::Lf, LineEnding::CrLf] {
             let snap = FingerprintSnapshot::Source {
-                text: source_text.to_owned(),
+                text: std::sync::Arc::from(source_text),
                 line_ending: ending,
             };
             let (out, fp) = snap.write_io(Vec::new()).expect("write_io source");
@@ -15163,7 +15167,7 @@ let c = 3;
 
         // 2. UntouchedRaw preview document
         let raw_md = "# Raw Title\r\n\r\nBody paragraph.\r\n";
-        let untouched = OpenDocument::file(raw_md.to_owned(), PathBuf::from("raw.md"));
+        let mut untouched = OpenDocument::file(raw_md.to_owned(), PathBuf::from("raw.md"));
         let snap = untouched.fingerprint_snapshot();
         assert!(matches!(snap, FingerprintSnapshot::UntouchedRaw { .. }));
         let (out, fp) = snap.write_io(Vec::new()).expect("write_io untouched");
@@ -15189,6 +15193,244 @@ let c = 3;
             assert_eq!(out, expected);
             assert_eq!(fp, snap.compute());
         }
+    }
+
+    #[test]
+    fn source_lf_length_change_skips_async_dirty_reconcile_while_same_length_and_crlf_reconcile() {
+        let base_lf = "# Large Heading\n\nParagraph text for dirty reconcile.\n".repeat(300);
+        assert!(base_lf.len() > crate::document::INLINE_FINGERPRINT_MAX_BYTES);
+
+        // 1. Large LF Source doc: length-changing edit marks dirty immediately without async reconcile.
+        let mut doc = OpenDocument::file(base_lf.clone(), PathBuf::from("large-lf.md"));
+        doc.switch_to_source();
+        assert_eq!(doc.line_ending, LineEnding::Lf);
+        assert!(!doc.is_dirty());
+        assert!(!doc.needs_dirty_reconcile());
+
+        doc.edit.text.push('!');
+        doc.mark_source_modified();
+        assert!(doc.is_dirty());
+        assert!(!doc.needs_dirty_reconcile());
+        assert!(doc.dirty_reconcile_at.is_none());
+
+        // 2. Large LF Source doc: same-length edit still requires async reconciliation.
+        doc.edit.text.pop();
+        doc.edit.text.replace_range(0..1, "X");
+        assert_eq!(doc.edit.text.len(), base_lf.len());
+        doc.mark_source_modified();
+        assert!(doc.is_dirty());
+        assert!(doc.needs_dirty_reconcile());
+        let (rev, generation, snap) = doc.prepare_async_dirty_reconcile();
+        let fp = snap.compute();
+        doc.apply_dirty_fingerprint(rev, generation, fp);
+        assert!(doc.is_dirty());
+        assert!(!doc.needs_dirty_reconcile());
+
+        // 3. Reverting same-length edit back to saved bytes clears dirty after async reconciliation.
+        doc.edit.text.replace_range(0..1, "#");
+        assert_eq!(doc.edit.text, base_lf);
+        doc.mark_source_modified();
+        assert!(doc.needs_dirty_reconcile());
+        let (rev, generation, snap) = doc.prepare_async_dirty_reconcile();
+        let fp = snap.compute();
+        doc.apply_dirty_fingerprint(rev, generation, fp);
+        assert!(!doc.is_dirty());
+        assert!(!doc.needs_dirty_reconcile());
+
+        // 4. Large CRLF Source doc: length-changing edit bypasses LF fast path and reconciles async.
+        let base_crlf = base_lf.replace('\n', "\r\n");
+        let mut crlf_doc = OpenDocument::file(base_crlf, PathBuf::from("large-crlf.md"));
+        crlf_doc.switch_to_source();
+        assert_eq!(crlf_doc.line_ending, LineEnding::CrLf);
+        crlf_doc.edit.text.push('!');
+        crlf_doc.mark_source_modified();
+        assert!(crlf_doc.is_dirty());
+        assert!(crlf_doc.needs_dirty_reconcile());
+        let (rev, generation, snap) = crlf_doc.prepare_async_dirty_reconcile();
+        let fp = snap.compute();
+        crlf_doc.apply_dirty_fingerprint(rev, generation, fp);
+        assert!(crlf_doc.is_dirty());
+        assert!(!crlf_doc.needs_dirty_reconcile());
+    }
+
+    #[test]
+    fn source_fingerprint_snapshot_reuses_arc_at_same_rev_and_invalidates_on_undo_mode_and_reload()
+    {
+        use crate::doc_store::FingerprintSnapshot;
+        use std::sync::Arc;
+
+        let base = "# Cached Snapshot\n\nBody text line.\n".repeat(300);
+        let mut doc = OpenDocument::new(base.clone(), DocumentOrigin::Untitled);
+        assert_eq!(doc.mode, DocumentMode::Source);
+
+        // 1. Repeated snapshots at the same edit_rev share the exact same Arc<str> allocation.
+        let (_, _, snap1) = doc.prepare_async_dirty_reconcile();
+        let snap2 = doc.fingerprint_snapshot();
+        let (arc1, arc2) = match (snap1, snap2) {
+            (
+                FingerprintSnapshot::Source { text: a, .. },
+                FingerprintSnapshot::Source { text: b, .. },
+            ) => (a, b),
+            _ => panic!("expected Source snapshots"),
+        };
+        assert!(Arc::ptr_eq(&arc1, &arc2));
+        assert_eq!(&*arc1, base.as_str());
+
+        // 2. Undo followed by a new edit that reuses the same edit_rev never returns a stale snapshot.
+        let end = doc.edit.text.len();
+        doc.edit.set_caret(end);
+        doc.ensure_source_snapshot();
+        doc.edit.insert("FIRST");
+        doc.commit_source_snapshot_with_coalesce(false);
+        let rev_first = doc.edit_rev;
+        let first_snap = match doc.fingerprint_snapshot() {
+            FingerprintSnapshot::Source { text, .. } => text,
+            _ => panic!("expected Source snapshot"),
+        };
+        assert!(first_snap.ends_with("FIRST"));
+
+        let mut tx = Tx::default();
+        assert!(doc.apply_undo(&mut tx));
+        assert!(doc.cached_source_snapshot.is_none());
+
+        let end = doc.edit.text.len();
+        doc.edit.set_caret(end);
+        doc.ensure_source_snapshot();
+        doc.edit.insert("SECOND");
+        doc.commit_source_snapshot_with_coalesce(false);
+        assert_eq!(doc.edit_rev, rev_first);
+        let second_snap = match doc.fingerprint_snapshot() {
+            FingerprintSnapshot::Source { text, .. } => text,
+            _ => panic!("expected Source snapshot"),
+        };
+        assert!(!Arc::ptr_eq(&first_snap, &second_snap));
+        assert!(second_snap.ends_with("SECOND"));
+
+        // 3. Mode switch clears cached_source_snapshot.
+        doc.switch_to_preview();
+        assert!(doc.cached_source_snapshot.is_none());
+        doc.switch_to_source();
+        assert!(doc.cached_source_snapshot.is_none());
+
+        // 4. Reload clears cached_source_snapshot.
+        let _ = doc.fingerprint_snapshot();
+        assert!(doc.cached_source_snapshot.is_some());
+        let prepared = crate::document::PreparedReload::from_contents(
+            "# Reloaded\n".to_owned(),
+            DocumentMode::Source,
+            doc.next_block_id,
+            1.0,
+        );
+        let _ = doc.apply_prepared_reload(prepared);
+        assert!(doc.cached_source_snapshot.is_none());
+    }
+
+    #[test]
+    #[ignore = "repeatable 1 MiB Source snapshot and LF dirty-reconcile benchmark; run with --ignored --nocapture"]
+    fn bench_source_1mb_typing_pause_and_save_before_vs_after() {
+        use crate::doc_store::FingerprintSnapshot;
+        use std::hint::black_box;
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        let line = "# Section Heading\n\nSome markdown paragraph content for 1 MiB benchmark.\n";
+        let mut base = String::with_capacity(1024 * 1024 + 128);
+        while base.len() < 1024 * 1024 {
+            base.push_str(line);
+        }
+
+        // 1. 100 typing-pause edits on a 1 MiB LF Source document.
+        // Baseline (before): every >8 KiB edit queued async dirty reconcile and cloned edit.text
+        // into an owned String on the UI thread after the 350ms debounce.
+        let mut before_doc = OpenDocument::file(base.clone(), PathBuf::from("bench-before.md"));
+        before_doc.switch_to_source();
+        let t0 = Instant::now();
+        for _ in 0..100 {
+            before_doc.edit.text.push('a');
+            before_doc.mark_source_modified();
+            let cloned = before_doc.edit.text.clone();
+            black_box(cloned);
+        }
+        let before_typing_pause = t0.elapsed();
+
+        // After: LF length-changing edits skip async dirty reconcile in O(1) without cloning.
+        let mut after_doc = OpenDocument::file(base.clone(), PathBuf::from("bench-after.md"));
+        after_doc.switch_to_source();
+        let mut st = State {
+            tabs: vec![Tab::document(1, after_doc)],
+            active: 0,
+            ..Default::default()
+        };
+        let mut tx = Tx::default();
+        let t1 = Instant::now();
+        for i in 0..100 {
+            let now = (i as f64) * 1.0;
+            {
+                let d = open_document_mut(&mut st);
+                d.edit.text.push('a');
+                d.mark_source_modified();
+                assert!(d.is_dirty());
+                assert!(!d.needs_dirty_reconcile());
+            }
+            st.poll_dirty_reconciles(now, &mut tx);
+            st.poll_dirty_reconciles(now + DIRTY_RECONCILE_DEBOUNCE_SECS + 0.05, &mut tx);
+        }
+        let after_typing_pause = t1.elapsed();
+        assert!(!st.dirty_worker.has_worker());
+
+        // 2. Dirty-check + save sequence at the same edit_rev (100 iterations on 1 MiB Source doc).
+        let mut seq_doc = OpenDocument::file(base, PathBuf::from("bench-save.md"));
+        seq_doc.switch_to_source();
+        // Make a same-length edit so dirty check actually runs.
+        seq_doc.edit.text.replace_range(0..1, "X");
+        seq_doc.mark_source_modified();
+
+        // Baseline (before): two full String clones on the UI thread (dirty check + save).
+        let t2 = Instant::now();
+        for _ in 0..100 {
+            let snap_dirty = seq_doc.edit.text.clone();
+            let snap_save = seq_doc.edit.text.clone();
+            black_box((snap_dirty, snap_save));
+        }
+        let before_dirty_plus_save = t2.elapsed();
+
+        // After: dirty check allocates Arc<str> once; save reuses cached Arc<str> in O(1).
+        let mut first_total = std::time::Duration::ZERO;
+        let mut second_total = std::time::Duration::ZERO;
+        for _ in 0..100 {
+            seq_doc.cached_source_snapshot = None;
+            let s0 = Instant::now();
+            let (_, _, snap1) = seq_doc.prepare_async_dirty_reconcile();
+            let d1 = s0.elapsed();
+            let s1 = Instant::now();
+            let snap2 = seq_doc.fingerprint_snapshot();
+            let d2 = s1.elapsed();
+            first_total += d1;
+            second_total += d2;
+            match (snap1, snap2) {
+                (
+                    FingerprintSnapshot::Source { text: a, .. },
+                    FingerprintSnapshot::Source { text: b, .. },
+                ) => {
+                    assert!(Arc::ptr_eq(&a, &b));
+                    black_box((a, b));
+                }
+                _ => panic!("expected Source snapshots"),
+            }
+        }
+        let after_dirty_plus_save = first_total + second_total;
+
+        eprintln!(
+            "1 MiB Source benchmark (100 iters):\n  \
+             typing-pause edits: before={:?}, after={:?}\n  \
+             dirty-check+save:   before={:?}, after={:?} (1st_alloc={:?}, 2nd_arc_clone={:?})",
+            before_typing_pause,
+            after_typing_pause,
+            before_dirty_plus_save,
+            after_dirty_plus_save,
+            first_total,
+            second_total,
+        );
     }
 
     #[test]

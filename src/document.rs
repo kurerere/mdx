@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::app::{TITLEBAR_HEIGHT, file_name, scaled_titlebar_height};
 use crate::blocks::{self, FenceKind};
@@ -611,6 +612,7 @@ pub(crate) struct OpenDocument {
     pub(crate) cached_row_offsets: Vec<f32>,
     pub(crate) cached_text_scale: f32,
     pub(crate) cached_dirty: bool,
+    pub(crate) cached_source_snapshot: Option<(u64, Arc<str>)>,
     pub(crate) edit_rev: u64,
     pub(crate) saved_rev: Option<u64>,
     pub(crate) dirty_reconcile_pending: bool,
@@ -699,6 +701,7 @@ impl OpenDocument {
             cached_row_offsets: Vec::new(),
             cached_text_scale,
             cached_dirty: false,
+            cached_source_snapshot: None,
             edit_rev: 0,
             saved_rev: Some(0),
             dirty_reconcile_pending: false,
@@ -1151,12 +1154,22 @@ impl OpenDocument {
         self.dirty_reconcile_pending || self.dirty_reconcile_in_flight.is_some()
     }
 
-    pub(crate) fn fingerprint_snapshot(&self) -> FingerprintSnapshot {
+    pub(crate) fn fingerprint_snapshot(&mut self) -> FingerprintSnapshot {
         match self.mode {
-            DocumentMode::Source => FingerprintSnapshot::Source {
-                text: self.edit.text.clone(),
-                line_ending: self.line_ending,
-            },
+            DocumentMode::Source => {
+                let text = match &self.cached_source_snapshot {
+                    Some((rev, text)) if *rev == self.edit_rev => Arc::clone(text),
+                    _ => {
+                        let text: Arc<str> = Arc::from(self.edit.text.as_str());
+                        self.cached_source_snapshot = Some((self.edit_rev, Arc::clone(&text)));
+                        text
+                    }
+                };
+                FingerprintSnapshot::Source {
+                    text,
+                    line_ending: self.line_ending,
+                }
+            }
             DocumentMode::Preview => self.blocks.fingerprint_snapshot(self.line_ending),
         }
     }
@@ -1217,6 +1230,7 @@ impl OpenDocument {
     }
 
     pub(crate) fn refresh_dirty_after_edit(&mut self) {
+        self.cached_source_snapshot = None;
         self.dirty_reconcile_in_flight = None;
         if self.saved_rev == Some(self.edit_rev) {
             self.cached_dirty = false;
@@ -1226,6 +1240,13 @@ impl OpenDocument {
         }
         if self.is_small_document_for_inline_fingerprint() {
             self.reconcile_dirty_flag();
+        } else if self.mode == DocumentMode::Source
+            && self.line_ending == LineEnding::Lf
+            && self.edit.text.len() != self.saved_fingerprint.byte_len()
+        {
+            self.cached_dirty = true;
+            self.dirty_reconcile_pending = false;
+            self.dirty_reconcile_at = None;
         } else {
             self.cached_dirty = true;
             self.dirty_reconcile_pending = true;
@@ -2429,6 +2450,7 @@ impl OpenDocument {
         self.selection_drag = None;
         self.clear_editor_focus();
         self.clear_history();
+        self.cached_source_snapshot = None;
         let text = self.blocks.to_markdown();
         self.edit = TextEdit::new(text);
         self.blocks.clear();
@@ -2446,6 +2468,7 @@ impl OpenDocument {
         self.selection_drag = None;
         self.clear_editor_focus();
         self.clear_history();
+        self.cached_source_snapshot = None;
         let text = std::mem::take(&mut self.edit.text);
         self.edit = TextEdit::new("");
         self.blocks = BlockStore::from_markdown(text, &mut self.next_block_id);
@@ -4702,6 +4725,7 @@ impl OpenDocument {
         self.edit_rev = self.edit_rev.wrapping_add(1);
         self.saved_rev = Some(self.edit_rev);
         self.cached_dirty = false;
+        self.cached_source_snapshot = None;
         self.dirty_reconcile_pending = false;
         self.dirty_reconcile_at = None;
         self.dirty_reconcile_in_flight = None;
