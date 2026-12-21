@@ -104,9 +104,21 @@ impl Default for ContentFingerprint {
 
 impl ContentFingerprint {
     pub(crate) fn of_str(s: &str) -> Self {
+        Self::of_bytes(s.as_bytes())
+    }
+
+    pub(crate) fn of_bytes(bytes: &[u8]) -> Self {
         let mut hasher = FingerprintHasher::new();
-        hasher.update(s.as_bytes());
+        hasher.update(bytes);
         hasher.finish()
+    }
+
+    pub(crate) fn raw_parts(self) -> (usize, u64, u64) {
+        (self.len, self.h1, self.h2)
+    }
+
+    pub(crate) fn from_raw_parts(len: usize, h1: u64, h2: u64) -> Self {
+        Self { len, h1, h2 }
     }
 
     pub(crate) fn byte_len(&self) -> usize {
