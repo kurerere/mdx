@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -226,6 +227,7 @@ pub(crate) struct State {
     pub(crate) unsaved_confirm: Option<UnsavedConfirmAction>,
     pub(crate) pending_after_save: Option<PendingAfterSave>,
     pub(crate) appearance: AppearanceSettings,
+    pub(crate) last_system_text_scale: AtomicU32,
     pub(crate) shortcuts: ShortcutConfig,
     pub(crate) settings: Option<SettingsDialogState>,
     pub(crate) default_editor_backend: Arc<dyn default_editor::DefaultEditorBackend>,
@@ -464,6 +466,7 @@ pub(crate) enum DocumentIoJob {
         path: PathBuf,
         window_key: String,
         persist: OpenPersistPolicy,
+        text_scale: f32,
         wake_handle: Option<rune::AppHandle<State>>,
     },
     Reload {
@@ -472,6 +475,7 @@ pub(crate) enum DocumentIoJob {
         expected_mode: DocumentMode,
         expected_edit_rev: u64,
         start_block_id: u64,
+        text_scale: f32,
         generation: u64,
         wake_handle: Option<rune::AppHandle<State>>,
     },
@@ -488,6 +492,7 @@ pub(crate) enum DocumentIoResult {
     Reload {
         tab_id: u64,
         path: PathBuf,
+        canonical_path: Option<PathBuf>,
         expected_mode: DocumentMode,
         expected_edit_rev: u64,
         generation: u64,
@@ -633,10 +638,18 @@ fn execute_document_io_job(
             path,
             window_key,
             persist,
+            text_scale,
             wake_handle,
         } => {
-            let outcome = std::fs::read_to_string(&path)
-                .map(|contents| Box::new(OpenDocument::file(contents, path.clone())));
+            let outcome = std::fs::read_to_string(&path).map(|contents| {
+                let canonical_path = crate::windows::canonicalize_path(&path);
+                Box::new(OpenDocument::file_with_canonical_path(
+                    contents,
+                    path.clone(),
+                    canonical_path,
+                    text_scale,
+                ))
+            });
             Some((
                 DocumentIoResult::Open {
                     path,
@@ -653,20 +666,24 @@ fn execute_document_io_job(
             expected_mode,
             expected_edit_rev,
             start_block_id,
+            text_scale,
             generation,
             wake_handle,
         } => {
+            let canonical_path = crate::windows::canonicalize_path(&path);
             let outcome = std::fs::read_to_string(&path).map(|contents| {
                 Box::new(PreparedReload::from_contents(
                     contents,
                     expected_mode,
                     start_block_id,
+                    text_scale,
                 ))
             });
             Some((
                 DocumentIoResult::Reload {
                     tab_id,
                     path,
+                    canonical_path,
                     expected_mode,
                     expected_edit_rev,
                     generation,
@@ -767,6 +784,7 @@ pub(crate) struct DocumentSaveResult {
     pub(crate) tab_id: u64,
     pub(crate) edit_rev: u64,
     pub(crate) path: PathBuf,
+    pub(crate) canonical_path: Option<PathBuf>,
     pub(crate) outcome: std::io::Result<ContentFingerprint>,
 }
 
@@ -951,7 +969,7 @@ fn execute_document_save_job(
 
     let target_path = if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
     {
-        std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone())
+        crate::windows::canonicalize_path(&path).unwrap_or_else(|| path.clone())
     } else {
         path.clone()
     };
@@ -984,12 +1002,19 @@ fn execute_document_save_job(
         Ok(fp)
     })();
 
+    let canonical_path = if outcome.is_ok() {
+        crate::windows::canonicalize_path(&path)
+    } else {
+        None
+    };
+
     (
         DocumentSaveResult {
             job_id,
             tab_id,
             edit_rev,
             path,
+            canonical_path,
             outcome,
         },
         wake_handle,
@@ -1323,6 +1348,7 @@ impl Default for State {
             unsaved_confirm: None,
             pending_after_save: None,
             appearance: AppearanceSettings::default(),
+            last_system_text_scale: AtomicU32::new(1.0_f32.to_bits()),
             shortcuts: ShortcutConfig::default(),
             settings: None,
             default_editor_backend: Arc::new(default_editor::NoopDefaultEditorBackend),
@@ -1352,6 +1378,24 @@ impl Default for State {
 }
 
 impl State {
+    pub(crate) fn set_system_text_scale(&self, scale: f32) {
+        let sanitized = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        self.last_system_text_scale
+            .store(sanitized.to_bits(), Ordering::Relaxed);
+    }
+
+    pub(crate) fn system_text_scale(&self) -> f32 {
+        f32::from_bits(self.last_system_text_scale.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn effective_text_scale(&self) -> f32 {
+        settings::effective_text_scale(self.system_text_scale(), self.appearance.text_scale)
+    }
+
     pub(crate) fn alloc_tab_id(&mut self) -> u64 {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
@@ -1953,10 +1997,7 @@ impl State {
 
     pub(crate) fn open_outline_minimap_keyboard(&mut self, tx: &mut Tx) {
         let first_row = self.active_document().and_then(|doc| {
-            let key = doc
-                .active_heading_key()
-                .filter(|active| doc.cached_headings.iter().any(|h| h.key == *active))
-                .or_else(|| doc.cached_headings.first().map(|h| h.key.as_str()))?;
+            let key = doc.active_heading_key()?;
             Some(format!("minimap-row-{key}"))
         });
         let Some(first_row) = first_row else {
@@ -1965,7 +2006,8 @@ impl State {
         self.outline_minimap_open = true;
         self.outline_minimap_dismissed_while_hovered = false;
         self.push_overlay_focus(OverlayKind::OutlineMinimap, "outline-minimap", true);
-        tx.focus(first_row, true);
+        tx.scroll_key_to(first_row.clone(), 24.0);
+        tx.focus_when_shown(first_row, true);
     }
 
     pub(crate) fn dismiss_outline_minimap(&mut self, tx: &mut Tx) -> bool {
@@ -2431,6 +2473,7 @@ impl State {
                 DocumentIoResult::Reload {
                     tab_id,
                     path,
+                    canonical_path,
                     expected_mode,
                     expected_edit_rev,
                     generation,
@@ -2452,15 +2495,21 @@ impl State {
                         if doc.reload_gen != generation
                             || doc.mode != expected_mode
                             || doc.edit_rev != expected_edit_rev
-                            || doc
-                                .path()
-                                .is_none_or(|p| !crate::windows::paths_match(p, &path))
+                            || doc.path().is_none_or(|p| {
+                                !crate::windows::cached_paths_match(
+                                    p,
+                                    doc.canonical_path(),
+                                    &path,
+                                    canonical_path.as_deref(),
+                                )
+                            })
                         {
                             return (false, None);
                         }
                         let retired = match outcome {
                             Ok(prepared) => {
                                 let retired = doc.apply_prepared_reload(*prepared);
+                                doc.canonical_path = canonical_path;
                                 if doc.find_replace_open() {
                                     doc.scroll_to_current_find_match(tx);
                                 }
@@ -2509,6 +2558,7 @@ impl State {
 
             if let Some(win_key) = tab_window {
                 let path = res.path.clone();
+                let canonical_path = res.canonical_path.clone();
                 let tab_id = res.tab_id;
                 let edit_rev = res.edit_rev;
                 self.with_window_slot(&win_key, |s| match &res.outcome {
@@ -2517,7 +2567,7 @@ impl State {
                             && let Some(doc) = s.tabs[tab_idx].as_document_mut()
                         {
                             doc.saved_fingerprint = *fp;
-                            doc.origin = DocumentOrigin::File(path.clone());
+                            doc.set_file_path(path.clone(), canonical_path.clone());
                             if doc.edit_rev == edit_rev {
                                 doc.saved_rev = Some(doc.edit_rev);
                                 doc.cached_dirty = false;
@@ -2536,10 +2586,16 @@ impl State {
                         let mut i = 0usize;
                         while i < s.tabs.len() {
                             let duplicate = s.tabs[i].id != tab_id
-                                && s.tabs[i]
-                                    .as_document()
-                                    .and_then(OpenDocument::path)
-                                    .is_some_and(|p| p == path.as_path());
+                                && s.tabs[i].as_document().is_some_and(|d| {
+                                    d.path().is_some_and(|p| {
+                                        crate::windows::cached_paths_match(
+                                            p,
+                                            d.canonical_path(),
+                                            path.as_path(),
+                                            canonical_path.as_deref(),
+                                        )
+                                    })
+                                });
                             if duplicate {
                                 s.tabs.remove(i);
                             } else {
@@ -2890,6 +2946,26 @@ impl State {
         }
     }
 
+    pub(crate) fn reconcile_dirty_flags_for(&mut self, action: UnsavedConfirmAction) {
+        if matches!(action, UnsavedConfirmAction::QuitApp) {
+            self.reconcile_all_dirty_flags();
+            return;
+        }
+        self.apply_completed_dirty_reconciles();
+        let affected = self.affected_tab_ids(action);
+        if affected.is_empty() {
+            return;
+        }
+        for tab in &mut self.tabs {
+            if affected.contains(&tab.id)
+                && let Some(doc) = tab.as_document_mut()
+                && doc.needs_dirty_reconcile()
+            {
+                doc.reconcile_dirty_flag();
+            }
+        }
+    }
+
     pub(crate) fn dirty_tabs_for(&self, action: UnsavedConfirmAction) -> Vec<u64> {
         if matches!(action, UnsavedConfirmAction::QuitApp) {
             let mut ids = Vec::new();
@@ -2925,11 +3001,11 @@ impl State {
     }
 
     pub(crate) fn request_close_tab_by_id(&mut self, id: &str) {
-        self.reconcile_all_dirty_flags();
-        let Some(tab) = self.tabs.iter().find(|t| t.key_id() == id) else {
+        let Some(tab_id) = self.tabs.iter().find(|t| t.key_id() == id).map(|t| t.id) else {
             return;
         };
-        let action = UnsavedConfirmAction::CloseTab(tab.id);
+        let action = UnsavedConfirmAction::CloseTab(tab_id);
+        self.reconcile_dirty_flags_for(action);
         if self.dirty_tabs_for(action).is_empty() {
             self.close_tab_by_id(id);
         } else {
@@ -2938,11 +3014,11 @@ impl State {
     }
 
     pub(crate) fn request_close_other_tabs(&mut self, id: &str) {
-        self.reconcile_all_dirty_flags();
-        let Some(tab) = self.tabs.iter().find(|t| t.key_id() == id) else {
+        let Some(tab_id) = self.tabs.iter().find(|t| t.key_id() == id).map(|t| t.id) else {
             return;
         };
-        let action = UnsavedConfirmAction::CloseOtherTabs(tab.id);
+        let action = UnsavedConfirmAction::CloseOtherTabs(tab_id);
+        self.reconcile_dirty_flags_for(action);
         if self.dirty_tabs_for(action).is_empty() {
             self.close_other_tabs(id);
         } else {
@@ -2951,11 +3027,11 @@ impl State {
     }
 
     pub(crate) fn request_close_tabs_to_left(&mut self, id: &str) {
-        self.reconcile_all_dirty_flags();
-        let Some(tab) = self.tabs.iter().find(|t| t.key_id() == id) else {
+        let Some(tab_id) = self.tabs.iter().find(|t| t.key_id() == id).map(|t| t.id) else {
             return;
         };
-        let action = UnsavedConfirmAction::CloseTabsToLeft(tab.id);
+        let action = UnsavedConfirmAction::CloseTabsToLeft(tab_id);
+        self.reconcile_dirty_flags_for(action);
         if self.dirty_tabs_for(action).is_empty() {
             self.close_tabs_to_left(id);
         } else {
@@ -2964,11 +3040,11 @@ impl State {
     }
 
     pub(crate) fn request_close_tabs_to_right(&mut self, id: &str) {
-        self.reconcile_all_dirty_flags();
-        let Some(tab) = self.tabs.iter().find(|t| t.key_id() == id) else {
+        let Some(tab_id) = self.tabs.iter().find(|t| t.key_id() == id).map(|t| t.id) else {
             return;
         };
-        let action = UnsavedConfirmAction::CloseTabsToRight(tab.id);
+        let action = UnsavedConfirmAction::CloseTabsToRight(tab_id);
+        self.reconcile_dirty_flags_for(action);
         if self.dirty_tabs_for(action).is_empty() {
             self.close_tabs_to_right(id);
         } else {
@@ -3018,10 +3094,16 @@ impl State {
         self.outline_minimap_open = false;
         if let DocumentOrigin::File(ref path) = doc.origin
             && let Some(idx) = self.tabs.iter().position(|t| {
-                matches!(
-                    &t.content,
-                    TabContent::Document(d) if matches!(&d.origin, DocumentOrigin::File(p) if crate::windows::paths_match(p, path))
-                )
+                t.as_document().is_some_and(|d| {
+                    d.path().is_some_and(|p| {
+                        crate::windows::cached_paths_match(
+                            p,
+                            d.canonical_path(),
+                            path,
+                            doc.canonical_path(),
+                        )
+                    })
+                })
             })
         {
             self.commit_active_document_block();
@@ -3087,15 +3169,32 @@ pub(crate) fn load_file_with_persist_policy(
 
     // Early deduplication: if this file is already open with unsaved edits in the
     // target window, activate it immediately without disk I/O or reparsing.
-    if let Some(idx) = s.tabs.iter().position(|t| {
-        matches!(
-            &t.content,
-            TabContent::Document(d) if matches!(&d.origin, DocumentOrigin::File(p) if crate::windows::paths_match(p, path))
-        )
-    }) && s.tabs[idx]
-        .as_document()
-        .is_some_and(OpenDocument::is_dirty)
+    let mut dirty_match_idx = None;
+    let mut any_dirty_with_canonical = false;
+    for (idx, tab) in s.tabs.iter().enumerate() {
+        if let Some(doc) = tab.as_document()
+            && doc.is_dirty()
+        {
+            if doc.path() == Some(path) {
+                dirty_match_idx = Some(idx);
+                break;
+            }
+            if doc.canonical_path().is_some() {
+                any_dirty_with_canonical = true;
+            }
+        }
+    }
+    if dirty_match_idx.is_none()
+        && any_dirty_with_canonical
+        && let Some(target_canonical) = crate::windows::canonicalize_path(path)
     {
+        dirty_match_idx = s.tabs.iter().position(|t| {
+            t.as_document().is_some_and(|d| {
+                d.is_dirty() && d.canonical_path() == Some(target_canonical.as_path())
+            })
+        });
+    }
+    if let Some(idx) = dirty_match_idx {
         s.tab_context_menu = None;
         s.commit_active_document_block();
         s.active = idx;
@@ -3109,6 +3208,7 @@ pub(crate) fn load_file_with_persist_policy(
         return true;
     }
 
+    let text_scale = s.effective_text_scale();
     if s.should_use_async_doc_io() {
         if let OpenPersistPolicy::Batch(batch_id) = persist {
             s.note_open_batch_enqueued(batch_id);
@@ -3117,6 +3217,7 @@ pub(crate) fn load_file_with_persist_policy(
             path: path.to_path_buf(),
             window_key: s.loaded_window.clone(),
             persist,
+            text_scale,
             wake_handle: s.primary_handle.clone(),
         };
         s.doc_io_worker.enqueue(job);
@@ -3126,7 +3227,13 @@ pub(crate) fn load_file_with_persist_policy(
     match std::fs::read_to_string(path) {
         Ok(contents) => {
             let path_buf = path.to_path_buf();
-            s.open_document_in_tab(OpenDocument::file(contents, path_buf.clone()));
+            let canonical_path = crate::windows::canonicalize_path(&path_buf);
+            s.open_document_in_tab(OpenDocument::file_with_canonical_path(
+                contents,
+                path_buf.clone(),
+                canonical_path,
+                text_scale,
+            ));
             record_recent(&mut s.recent, path_buf);
             match persist {
                 OpenPersistPolicy::None => {}
@@ -3332,15 +3439,22 @@ pub(crate) fn reload_tab_from_disk_force(s: &mut State, tab_id: u64, tx: &mut Tx
     let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id) else {
         return false;
     };
-    let Some((path, expected_mode, expected_edit_rev, start_block_id, generation)) =
+    let effective_scale = s.effective_text_scale();
+    let Some((path, expected_mode, expected_edit_rev, start_block_id, text_scale, generation)) =
         s.tabs[tab_idx].as_document_mut().and_then(|doc| {
             let path = doc.path()?.to_path_buf();
             doc.reload_gen = doc.reload_gen.wrapping_add(1);
+            let text_scale = if doc.cached_text_scale.is_finite() && doc.cached_text_scale > 0.0 {
+                doc.cached_text_scale
+            } else {
+                effective_scale
+            };
             Some((
                 path,
                 doc.mode,
                 doc.edit_rev,
                 doc.next_block_id,
+                text_scale,
                 doc.reload_gen,
             ))
         })
@@ -3355,6 +3469,7 @@ pub(crate) fn reload_tab_from_disk_force(s: &mut State, tab_id: u64, tx: &mut Tx
             expected_mode,
             expected_edit_rev,
             start_block_id,
+            text_scale,
             generation,
             wake_handle: s.primary_handle.clone(),
         };
@@ -3364,9 +3479,11 @@ pub(crate) fn reload_tab_from_disk_force(s: &mut State, tab_id: u64, tx: &mut Tx
 
     match std::fs::read_to_string(&path) {
         Ok(contents) => {
-            let prepared = PreparedReload::from_contents(contents, expected_mode, start_block_id);
+            let prepared =
+                PreparedReload::from_contents(contents, expected_mode, start_block_id, text_scale);
             if let Some(doc) = s.tabs[tab_idx].as_document_mut() {
                 doc.apply_prepared_reload(prepared);
+                doc.canonical_path = crate::windows::canonicalize_path(&path);
                 if doc.find_replace_open() {
                     doc.scroll_to_current_find_match(tx);
                 }
@@ -3386,17 +3503,17 @@ pub(crate) fn reload_tab_from_disk_force(s: &mut State, tab_id: u64, tx: &mut Tx
 }
 
 pub(crate) fn request_reload_active_document(s: &mut State, tx: &mut Tx) -> bool {
-    if s.active_document().is_none() {
-        return false;
-    }
-    s.reconcile_all_dirty_flags();
-    let tab_id = s.active_tab().id;
     let Some(doc) = s.active_document() else {
         return false;
     };
     if doc.path().is_none() {
         return true;
     }
+    let tab_id = s.active_tab().id;
+    s.reconcile_dirty_flags_for(UnsavedConfirmAction::ReloadTab(tab_id));
+    let Some(doc) = s.active_document() else {
+        return false;
+    };
     if doc.is_dirty() {
         s.open_unsaved_confirm(UnsavedConfirmAction::ReloadTab(tab_id));
         return true;
@@ -3459,7 +3576,7 @@ pub(crate) fn continue_pending_save_and_close(
 }
 
 pub(crate) fn handle_close_request(s: &mut State, _tx: &mut Tx) -> CloseResponse {
-    s.reconcile_all_dirty_flags();
+    s.reconcile_dirty_flags_for(UnsavedConfirmAction::CloseWindow);
     if s.has_unsaved_documents() {
         s.open_unsaved_confirm(UnsavedConfirmAction::CloseWindow);
         CloseResponse::Defer

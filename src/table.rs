@@ -407,6 +407,7 @@ pub(crate) struct TableEditState {
     pub(crate) rows: Vec<Vec<TextEdit>>,
     pub(crate) active_cell: (usize, usize),
     pub(crate) row_revs: Vec<u64>,
+    committed_header_label_rev: std::cell::Cell<u64>,
     dirty_cells: std::cell::RefCell<Vec<(usize, usize)>>,
     cached_metrics: std::cell::RefCell<Option<CachedTableMetrics>>,
 }
@@ -421,6 +422,7 @@ impl Clone for TableEditState {
             rows: self.rows.clone(),
             active_cell: self.active_cell,
             row_revs: self.row_revs.clone(),
+            committed_header_label_rev: std::cell::Cell::new(self.row_rev(0)),
             dirty_cells: std::cell::RefCell::new(Vec::new()),
             cached_metrics: std::cell::RefCell::new(None),
         }
@@ -639,12 +641,14 @@ pub(crate) fn parse_gfm_table(raw: &str) -> Option<TableEditState> {
     }
 
     let row_revs = vec![0; 1 + rows.len()];
+    let committed_header_label_rev = row_revs.first().copied().unwrap_or(0);
     Some(TableEditState {
         alignments,
         headers,
         rows,
         active_cell: (0, 0),
         row_revs,
+        committed_header_label_rev: std::cell::Cell::new(committed_header_label_rev),
         dirty_cells: std::cell::RefCell::new(Vec::new()),
         cached_metrics: std::cell::RefCell::new(None),
     })
@@ -746,6 +750,7 @@ impl TableEditState {
             rows: vec![vec![new_cell_edit("", false), new_cell_edit("", false)]],
             active_cell: (0, 0),
             row_revs: vec![0; 2],
+            committed_header_label_rev: std::cell::Cell::new(0),
             dirty_cells: std::cell::RefCell::new(Vec::new()),
             cached_metrics: std::cell::RefCell::new(None),
         }
@@ -1853,6 +1858,13 @@ pub(crate) fn render_table_block(
         rich_style,
         font_epoch: rune::text::font_epoch(),
     };
+    let header_label_rev = if focused_in_table && table.active_cell.0 == 0 {
+        table.committed_header_label_rev.get()
+    } else {
+        let rev = table.row_rev(0);
+        table.committed_header_label_rev.set(rev);
+        rev
+    };
     let table_layout_sig = {
         let mut h = DefaultHasher::new();
         doc_tab_id.hash(&mut h);
@@ -1864,10 +1876,9 @@ pub(crate) fn render_table_block(
         table.alignments.hash(&mut h);
         k.dark.hash(&mut h);
         lang.hash(&mut h);
-        table.row_rev(0).hash(&mut h);
+        header_label_rev.hash(&mut h);
         style_fp.hash_into(&mut h);
         full_remeasure_rev.hash(&mut h);
-        table.row_rev(0).hash(&mut h);
         h.finish()
     };
 
@@ -3259,5 +3270,350 @@ mod tests {
         header_only.active_cell = (0, 1);
         assert!(header_only.will_move_next_append_row());
         assert!(header_only.will_move_down_append_row());
+    }
+
+    #[test]
+    fn header_edit_defers_body_row_label_refresh_and_updates_on_exit_100x10() {
+        let _fonts = isolate_test_fonts();
+        use std::time::Instant;
+
+        let cols = 10usize;
+        let data_rows = 100usize;
+        let total_cells = (1 + data_rows) * cols;
+
+        let mut md = String::new();
+        md.push('|');
+        for c in 0..cols {
+            md.push_str(&format!(" Header {c} |"));
+        }
+        md.push('\n');
+        md.push('|');
+        for _ in 0..cols {
+            md.push_str(":--|");
+        }
+        md.push('\n');
+        for r in 0..data_rows {
+            md.push('|');
+            for c in 0..cols {
+                md.push_str(&format!(" row {r} col {c} |"));
+            }
+            md.push('\n');
+        }
+
+        let mut state = State::default();
+        state.open_document_in_tab(crate::document::OpenDocument::file(
+            md,
+            std::path::PathBuf::from("header_bench.md"),
+        ));
+        let block_id = {
+            let doc = state.active_document_mut().expect("active document");
+            let id = doc.blocks.id_at(0).expect("table block");
+            doc.focused_block = Some(id);
+            if let Some(table) = find_table_mut(&mut doc.blocks, id) {
+                table.focus_cell(id, 0, 3);
+            }
+            doc.bump_block_rev(id);
+            id
+        };
+
+        let mut rt = rune::Runtime::new(
+            state,
+            |s: &State, _cx| {
+                let k = crate::kit(false);
+                let rich = RichStyle::default();
+                let Some(doc) = s.active_document() else {
+                    return el();
+                };
+                let block_id = doc.blocks.id_at(0).unwrap_or(1);
+                let block_rev = doc.block_revs.get(&block_id).copied().unwrap_or(0);
+                let focused = doc.focused_block == Some(block_id);
+                doc.blocks
+                    .with_block_by_id(block_id, doc.focused_block, |b| match b {
+                        EditorBlock::Table { table, .. } => render_table_block(
+                            s.active_tab().id,
+                            block_id,
+                            block_rev,
+                            table,
+                            rich,
+                            focused,
+                            crate::selection::TableVisualSelection::None,
+                            &[],
+                            760.0,
+                            Language::En,
+                            &k,
+                        ),
+                        _ => el(),
+                    })
+                    .unwrap_or_else(el)
+            },
+            (900.0, 700.0),
+            rune::Env::default(),
+        );
+
+        let find_label = |rt: &rune::Runtime<State>, key: &str| -> Option<String> {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .and_then(|e| e.label)
+        };
+
+        // Prime initial frame and memo cache.
+        reset_test_counters();
+        rt.frame(0.0);
+        assert_eq!(render_cell_wrap_calls(), total_cells);
+        assert_eq!(
+            find_label(&rt, &cell_key(block_id, 1, 3)).as_deref(),
+            Some("Row 2, Header 3, column 4")
+        );
+
+        // 50 consecutive edits to header cell (0, 3) while focus remains in row 0.
+        reset_test_counters();
+        let t_edits = Instant::now();
+        for _ in 0..50usize {
+            rt.update(|s, _| {
+                let doc = s.active_document_mut().expect("active document");
+                if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
+                    if let Some(cell) = table.cell_mut(0, 3) {
+                        cell.insert("x");
+                    }
+                    table.mark_cell_dirty(0, 3);
+                }
+                doc.bump_block_rev(block_id);
+            });
+            rt.frame(1.0 / 60.0);
+        }
+        let header_edits_elapsed = t_edits.elapsed();
+        let header_edit_cell_builds = render_cell_wrap_calls();
+        assert_eq!(
+            header_edit_cell_builds,
+            50 * cols,
+            "50 header edits should build only 50 * {cols} cells, got {header_edit_cell_builds}"
+        );
+
+        let edited_header = format!("Header 3{}", "x".repeat(50));
+        assert_eq!(
+            find_label(&rt, &cell_key(block_id, 0, 3)).as_deref(),
+            Some(format!("Column header, column 4: {edited_header}").as_str())
+        );
+
+        // Moving focus from (0, 3) to body cell (1, 3) refreshes body accessibility labels once.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active document");
+            if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
+                table.focus_cell(block_id, 1, 3);
+            }
+            doc.bump_block_rev(block_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            find_label(&rt, &cell_key(block_id, 1, 3)).as_deref(),
+            Some(format!("Row 2, {edited_header}, column 4").as_str())
+        );
+        assert_eq!(
+            find_label(&rt, &cell_key(block_id, 2, 3)).as_deref(),
+            Some(format!("Row 3, {edited_header}, column 4").as_str())
+        );
+
+        // Edit header again, then blur the table; body labels must refresh on blur.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active document");
+            if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
+                table.focus_cell(block_id, 0, 3);
+            }
+            doc.bump_block_rev(block_id);
+        });
+        rt.frame(1.0 / 60.0);
+
+        reset_test_counters();
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active document");
+            if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
+                if let Some(cell) = table.cell_mut(0, 3) {
+                    cell.insert("_blur");
+                }
+                table.mark_cell_dirty(0, 3);
+            }
+            doc.bump_block_rev(block_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            render_cell_wrap_calls(),
+            cols,
+            "single header edit while focused in row 0 should rebuild only row 0"
+        );
+
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active document");
+            if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
+                table.clear_focus();
+            }
+            doc.focused_block = None;
+            doc.bump_block_rev(block_id);
+        });
+        rt.frame(1.0 / 60.0);
+        let blurred_header = format!("{edited_header}_blur");
+        assert_eq!(
+            find_label(&rt, &cell_key(block_id, 1, 3)).as_deref(),
+            Some(format!("Row 2, {blurred_header}, column 4").as_str())
+        );
+        assert_eq!(
+            find_label(&rt, &cell_key(block_id, 2, 3)).as_deref(),
+            Some(format!("Row 3, {blurred_header}, column 4").as_str())
+        );
+
+        eprintln!(
+            "101x10 header-edit benchmark: 50 edits cell_builds={header_edit_cell_builds} (baseline={}) in {:?}",
+            50 * total_cells,
+            header_edits_elapsed
+        );
+    }
+
+    #[test]
+    fn header_edit_structural_mutations_and_undo_keep_body_labels_in_sync() {
+        let _fonts = isolate_test_fonts();
+
+        let md = "| Alpha | Beta |\n|:--|:--|\n| a1 | b1 |\n| a2 | b2 |\n";
+        let mut state = State::default();
+        state.open_document_in_tab(crate::document::OpenDocument::file(
+            md.to_string(),
+            std::path::PathBuf::from("header_sync.md"),
+        ));
+        let block_id = {
+            let doc = state.active_document_mut().expect("active document");
+            let id = doc.blocks.id_at(0).expect("table block");
+            doc.focused_block = Some(id);
+            if let Some(table) = find_table_mut(&mut doc.blocks, id) {
+                table.focus_cell(id, 0, 1);
+            }
+            doc.bump_block_rev(id);
+            id
+        };
+
+        let mut rt = rune::Runtime::new(
+            state,
+            |s: &State, _cx| {
+                let k = crate::kit(false);
+                let rich = RichStyle::default();
+                let Some(doc) = s.active_document() else {
+                    return el();
+                };
+                let block_id = doc.blocks.id_at(0).unwrap_or(1);
+                let block_rev = doc.block_revs.get(&block_id).copied().unwrap_or(0);
+                let focused = doc.focused_block == Some(block_id);
+                doc.blocks
+                    .with_block_by_id(block_id, doc.focused_block, |b| match b {
+                        EditorBlock::Table { table, .. } => render_table_block(
+                            s.active_tab().id,
+                            block_id,
+                            block_rev,
+                            table,
+                            rich,
+                            focused,
+                            crate::selection::TableVisualSelection::None,
+                            &[],
+                            760.0,
+                            Language::En,
+                            &k,
+                        ),
+                        _ => el(),
+                    })
+                    .unwrap_or_else(el)
+            },
+            (900.0, 700.0),
+            rune::Env::default(),
+        );
+
+        let find_label = |rt: &rune::Runtime<State>, key: &str| -> Option<String> {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .and_then(|e| e.label)
+        };
+
+        rt.frame(0.0);
+        assert_eq!(
+            find_label(&rt, &cell_key(block_id, 1, 1)).as_deref(),
+            Some("Row 2, Beta, column 2")
+        );
+
+        // Edit header (0, 1) with undo snapshot, then verify clone initializes committed_header_label_rev.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active document");
+            doc.ensure_edit_snapshot(block_id, Some((0, 1)));
+            if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
+                if let Some(cell) = table.cell_mut(0, 1) {
+                    cell.insert("2");
+                }
+                table.mark_cell_dirty(0, 1);
+            }
+            doc.bump_block_rev(block_id);
+            doc.commit_edit_snapshot(block_id, Some((0, 1)), true);
+        });
+        rt.frame(1.0 / 60.0);
+        {
+            let doc = rt.state.active_document().expect("active document");
+            doc.blocks
+                .with_block_by_id(block_id, doc.focused_block, |b| {
+                    if let EditorBlock::Table { table, .. } = b {
+                        assert_ne!(table.committed_header_label_rev.get(), table.row_rev(0));
+                        let cloned = table.clone();
+                        assert_eq!(cloned.committed_header_label_rev.get(), table.row_rev(0));
+                    }
+                });
+        }
+
+        // Undo the header edit and blur the table: header and body labels must revert to "Beta".
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().expect("active document");
+            assert!(doc.apply_undo(tx));
+            if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
+                table.clear_focus();
+            }
+            doc.focused_block = None;
+            doc.bump_block_rev(block_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            find_label(&rt, &cell_key(block_id, 0, 1)).as_deref(),
+            Some("Column header, column 2: Beta")
+        );
+        assert_eq!(
+            find_label(&rt, &cell_key(block_id, 1, 1)).as_deref(),
+            Some("Row 2, Beta, column 2")
+        );
+
+        // Insert a column, cycle alignment, and delete a column while focused in row 0.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active document");
+            doc.focused_block = Some(block_id);
+            if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
+                table.focus_cell(block_id, 0, 0);
+                table.insert_col_right(block_id, Language::En);
+            }
+            doc.bump_block_rev(block_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            find_label(&rt, &cell_key(block_id, 1, 1)).as_deref(),
+            Some("Row 2, Column 3, column 2")
+        );
+        assert_eq!(
+            find_label(&rt, &cell_key(block_id, 1, 2)).as_deref(),
+            Some("Row 2, Beta, column 3")
+        );
+
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active document");
+            if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
+                table.cycle_active_col_align();
+                table.delete_active_col(block_id);
+            }
+            doc.bump_block_rev(block_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            find_label(&rt, &cell_key(block_id, 1, 1)).as_deref(),
+            Some("Row 2, Beta, column 2")
+        );
     }
 }

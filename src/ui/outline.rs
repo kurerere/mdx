@@ -1,11 +1,12 @@
+use std::borrow::Cow;
 use std::time::Duration;
 
 use crate::app::*;
 use crate::document::*;
 use crate::i18n::{Language, jump_to_heading, strings};
 use rune::{
-    Color, Cursor, Curve, Easing, El, Key, Orientation, Phase, ScrollSpec, Spring, SpringPair,
-    Transition, Tx, Vec2, col, el, memo, row, text,
+    Color, Cursor, Curve, Easing, El, GrowthSpec, Key, Orientation, Phase, ScrollSpec, Spring,
+    SpringPair, Transition, Tx, Vec2, col, el, memo, row, text,
 };
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar, glyphs};
 
@@ -45,7 +46,6 @@ pub(crate) fn outline_surface_bg(k: &Kit) -> Color {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn outline_panel(
     headings: &[Heading],
-    active_key: Option<&str>,
     tab_id: u64,
     structure_rev: u64,
     width: f32,
@@ -57,91 +57,123 @@ pub(crate) fn outline_panel(
     let c = &k.c;
     let dark = k.dark;
     let text_scale_bits = k.text_scale().to_bits();
-    let panel_kit = k.clone();
-    let active_owned = active_key.map(str::to_owned);
-    let list = memo(
-        format!("outline-list-{tab_id}"),
-        (
-            structure_rev,
-            active_owned.clone(),
-            lang,
-            dark,
-            text_scale_bits,
-        ),
-        || {
-            let c = &panel_kit.c;
-            let mut list = col().w_full().gap(2.0).padding(8.0).pb(48.0);
-            if headings.is_empty() {
-                list = list.child(
-                    row()
-                        .w_full()
-                        .min_h(panel_kit.text_size(32.0).round())
-                        .px(10.0)
-                        .py(4.0)
-                        .center_y()
-                        .child(
-                            text(t.no_headings)
-                                .font(panel_kit.ty.small)
-                                .color(c.text_faint),
+    let list = if headings.is_empty() {
+        col()
+            .key(format!("outline-list-empty-{tab_id}"))
+            .w_full()
+            .gap(2.0)
+            .padding(8.0)
+            .pb(48.0)
+            .child(
+                row()
+                    .w_full()
+                    .min_h(k.text_size(32.0).round())
+                    .px(10.0)
+                    .py(4.0)
+                    .center_y()
+                    .child(text(t.no_headings).font(k.ty.small).color(c.text_faint)),
+            )
+    } else {
+        let panel_kit = k.clone();
+        let row_height = k.text_size(30.0).round();
+        col()
+            .key(format!("outline-list-{tab_id}"))
+            .w_full()
+            .gap(2.0)
+            .padding(8.0)
+            .pb(48.0)
+            .growth(GrowthSpec::default())
+            .virtual_overscan(0.5, 0.5)
+            .virtual_rows_version((tab_id, structure_rev, lang, dark, text_scale_bits))
+            .virtual_rows(
+                headings.len(),
+                row_height,
+                |s: &State, i: usize| -> Cow<'_, str> {
+                    let Some(doc) = s.active_document() else {
+                        return Cow::Borrowed("empty-outline-row");
+                    };
+                    if let Some(h) = doc.cached_headings.get(i) {
+                        Cow::Owned(format!("outline-row-{}", h.key))
+                    } else {
+                        Cow::Borrowed("empty-outline-row")
+                    }
+                },
+                move |s: &State, idx: usize| -> El {
+                    let Some(doc) = s.active_document() else {
+                        return el().key("empty-outline-row");
+                    };
+                    let Some(h) = doc.cached_headings.get(idx) else {
+                        return el().key("empty-outline-row");
+                    };
+                    let doc_tab_id = s.active_tab().id;
+                    let is_active = doc.active_heading_key() == Some(h.key.as_str());
+                    let row_key = format!("outline-row-{}", h.key);
+                    memo(
+                        row_key,
+                        (
+                            doc_tab_id,
+                            doc.structure_rev,
+                            is_active,
+                            lang,
+                            dark,
+                            text_scale_bits,
                         ),
-                );
-                return list;
-            }
-            for h in headings {
-                let is_active = active_owned.as_deref() == Some(h.key.as_str());
-                let key_for_state = h.key.clone();
-                let key = h.key.clone();
-                let row_key = format!("outline-row-{}", h.key);
-                let label = jump_to_heading(lang, &h.text);
-                let indent = 10.0 + (h.level.saturating_sub(1) as f32) * 14.0;
-                let active_fill = if is_active {
-                    panel_kit.alpha(c.text_base, if dark { 0.10 } else { 0.06 })
-                } else {
-                    Color::TRANSPARENT
-                };
-                list = list.child(crate::ui::accessible_option_button(
-                    row()
-                        .key(row_key)
-                        .w_full()
-                        .min_h(panel_kit.text_size(30.0).round())
-                        .pl(indent)
-                        .pr(8.0)
-                        .py(3.0)
-                        .center_y()
-                        .radius(5.0)
-                        .fill(active_fill)
-                        .hover(c.hover)
-                        .press(c.pressed)
-                        .child(
-                            text(h.text.clone())
-                                .font(if h.level == 1 || is_active {
-                                    panel_kit.ty.ui_medium
-                                } else {
-                                    panel_kit.ty.ui_compact
-                                })
-                                .color(if h.level == 1 || is_active {
-                                    c.text_base
-                                } else {
-                                    c.text_muted
-                                })
-                                .truncate()
-                                .a11y_hidden(),
-                        ),
-                    label,
-                    is_active,
-                    true,
-                    &panel_kit,
-                    move |s: &mut State, tx: &mut Tx| {
-                        if let Some(doc) = s.active_document_mut() {
-                            doc.active_heading = Some(key_for_state.clone());
-                        }
-                        tx.scroll_key_to(key.clone(), 24.0);
-                    },
-                ));
-            }
-            list
-        },
-    );
+                        || {
+                            #[cfg(test)]
+                            OUTLINE_PANEL_ROWS_REBUILDS.with(|count| count.set(count.get() + 1));
+                            let c = &panel_kit.c;
+                            let key_for_state = h.key.clone();
+                            let key = h.key.clone();
+                            let label = jump_to_heading(lang, &h.text);
+                            let indent = 10.0 + (h.level.saturating_sub(1) as f32) * 14.0;
+                            let active_fill = if is_active {
+                                panel_kit.alpha(c.text_base, if dark { 0.10 } else { 0.06 })
+                            } else {
+                                Color::TRANSPARENT
+                            };
+                            crate::ui::accessible_option_button(
+                                row()
+                                    .w_full()
+                                    .min_h(row_height)
+                                    .pl(indent)
+                                    .pr(8.0)
+                                    .py(3.0)
+                                    .center_y()
+                                    .radius(5.0)
+                                    .fill(active_fill)
+                                    .hover(c.hover)
+                                    .press(c.pressed)
+                                    .child(
+                                        text(h.text.clone())
+                                            .font(if h.level == 1 || is_active {
+                                                panel_kit.ty.ui_medium
+                                            } else {
+                                                panel_kit.ty.ui_compact
+                                            })
+                                            .color(if h.level == 1 || is_active {
+                                                c.text_base
+                                            } else {
+                                                c.text_muted
+                                            })
+                                            .truncate()
+                                            .a11y_hidden(),
+                                    ),
+                                label,
+                                is_active,
+                                true,
+                                &panel_kit,
+                                move |s: &mut State, tx: &mut Tx| {
+                                    if let Some(doc) = s.active_document_mut() {
+                                        doc.active_heading = Some(key_for_state.clone());
+                                    }
+                                    tx.scroll_key_to(key.clone(), 24.0);
+                                },
+                            )
+                        },
+                    )
+                },
+            )
+    };
 
     let clamped_w = clamp_outline_width(width, body_w);
     let max_w = outline_max_width(body_w);
@@ -364,6 +396,7 @@ pub(crate) fn outline_resize_handle(
 std::thread_local! {
     static MINIMAP_DASHES_REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MINIMAP_ROWS_REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OUTLINE_PANEL_ROWS_REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -377,6 +410,28 @@ pub(crate) fn outline_minimap_rebuild_counts() -> (usize, usize) {
     let dashes = MINIMAP_DASHES_REBUILDS.with(|c| c.get());
     let rows = MINIMAP_ROWS_REBUILDS.with(|c| c.get());
     (dashes, rows)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_outline_panel_rebuild_count() {
+    OUTLINE_PANEL_ROWS_REBUILDS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn outline_panel_rebuild_count() -> usize {
+    OUTLINE_PANEL_ROWS_REBUILDS.with(|c| c.get())
+}
+
+pub(crate) fn collapsed_minimap_dash_limit(heading_count: usize, body_h: f32) -> usize {
+    if heading_count == 0 {
+        return 0;
+    }
+    let max_h = (body_h - 140.0).max(160.0);
+    let gap = if heading_count > 24 { 4.0 } else { 6.0 };
+    let inner_h = (max_h - 16.0).max(0.0);
+    let min_step = 1.5 + gap;
+    let max_visible = ((inner_h + gap) / min_step).ceil() as usize + 4;
+    heading_count.min(max_visible)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -393,115 +448,144 @@ pub(crate) fn outline_minimap(
 ) -> El {
     let c = &k.c;
     let dark = k.dark;
-    let active_owned = active_key.map(str::to_owned);
 
     let child = if expanded {
         let minimap_kit = k.clone();
         let text_scale_bits = k.text_scale().to_bits();
-        let rows = memo(
-            format!("outline-minimap-rows-{tab_id}"),
-            (
-                structure_rev,
-                active_owned.clone(),
-                lang,
-                dark,
-                text_scale_bits,
-            ),
-            || {
-                #[cfg(test)]
-                MINIMAP_ROWS_REBUILDS.with(|count| count.set(count.get() + 1));
-                let c = &minimap_kit.c;
-                let h1_dash = minimap_kit.alpha(c.text_base, if dark { 0.36 } else { 0.30 });
-                let row_sub_dash = minimap_kit.alpha(c.text_base, if dark { 0.24 } else { 0.20 });
-                let mut rows = col().w_full().gap(1.0).padding(6.0);
-                for h in headings {
-                    let is_active = active_owned.as_deref() == Some(h.key.as_str());
-                    let key_for_state = h.key.clone();
-                    let key_for_scroll = h.key.clone();
-                    let row_key = format!("minimap-row-{}", h.key);
-                    let label = jump_to_heading(lang, &h.text);
-                    let indent_extra = (h.level.saturating_sub(2).min(3) as f32) * 10.0;
-                    let slot_w = 14.0 + indent_extra;
-                    let dash_slot = if is_active {
-                        let w = if h.level <= 2 { 12.0 } else { 8.0 };
-                        row()
-                            .w(slot_w)
-                            .pl(indent_extra)
-                            .center_y()
-                            .child(el().w(w).h(2.0).radius(1.0).fill(c.border_focus))
-                    } else if h.level == 1 {
-                        row()
-                            .w(slot_w)
-                            .center_y()
-                            .child(el().w(12.0).h(1.5).radius(0.75).fill(h1_dash))
-                    } else if h.level == 2 {
-                        row()
-                            .w(slot_w)
-                            .center_y()
-                            .child(el().w(10.0).h(1.5).radius(0.75).fill(row_sub_dash))
-                    } else {
-                        row().w(slot_w)
+        let row_height = crate::ui::scaled_height(k, 28.0);
+        let rows = col()
+            .key(format!("outline-minimap-rows-{tab_id}"))
+            .w_full()
+            .gap(1.0)
+            .padding(6.0)
+            .growth(GrowthSpec::default())
+            .virtual_overscan(0.5, 0.5)
+            .virtual_rows_version((tab_id, structure_rev, lang, dark, text_scale_bits))
+            .virtual_rows(
+                headings.len(),
+                row_height,
+                |s: &State, i: usize| -> Cow<'_, str> {
+                    let Some(doc) = s.active_document() else {
+                        return Cow::Borrowed("empty-minimap-row");
                     };
-
-                    rows = rows.child(crate::ui::focusable_button_ring(
-                        crate::ui::scaled_row_height(
-                            row()
-                                .key(row_key)
-                                .role("button")
-                                .label(label)
-                                .focusable(true)
-                                .press_on_return()
-                                .cursor(Cursor::Pointer)
-                                .w_full(),
-                            &minimap_kit,
-                            28.0,
-                            3.0,
-                        )
-                        .px(8.0)
-                        .gap(8.0)
-                        .center_y()
-                        .radius(6.0)
-                        .hover(c.hover)
-                        .press(c.pressed)
-                        .on_focus_change(|s: &mut State, focused, tx| {
-                            if !focused
-                                && !s.outline_minimap_hovered
-                                && !tx.focus_within("outline-minimap-anchor")
-                            {
-                                s.outline_minimap_open = false;
-                                s.clear_overlay_focus(OverlayKind::OutlineMinimap);
-                            }
-                        })
-                        .on_press(move |s: &mut State, tx: &mut Tx| {
-                            if let Some(doc) = s.active_document_mut() {
-                                doc.active_heading = Some(key_for_state.clone());
-                            }
-                            tx.scroll_key_to(key_for_scroll.clone(), 24.0);
-                            if !s.has_overlay_focus(OverlayKind::OutlineMinimap)
-                                && s.outline_minimap_hovered
-                            {
-                                tx.blur();
-                            }
-                        })
-                        .child(dash_slot)
-                        .child(
-                            text(h.text.clone())
-                                .font(if h.level == 1 || is_active {
-                                    minimap_kit.ty.ui_medium
-                                } else {
-                                    minimap_kit.ty.ui_compact
-                                })
-                                .color(if is_active { c.text_base } else { c.text_muted })
-                                .truncate()
-                                .grow(1.0)
-                                .min_w(0.0),
+                    if let Some(h) = doc.cached_headings.get(i) {
+                        Cow::Owned(format!("minimap-row-{}", h.key))
+                    } else {
+                        Cow::Borrowed("empty-minimap-row")
+                    }
+                },
+                move |s: &State, idx: usize| -> El {
+                    let Some(doc) = s.active_document() else {
+                        return el().key("empty-minimap-row");
+                    };
+                    let Some(h) = doc.cached_headings.get(idx) else {
+                        return el().key("empty-minimap-row");
+                    };
+                    let doc_tab_id = s.active_tab().id;
+                    let is_active = doc.active_heading_key() == Some(h.key.as_str());
+                    let row_key = format!("minimap-row-{}", h.key);
+                    memo(
+                        row_key,
+                        (
+                            doc_tab_id,
+                            doc.structure_rev,
+                            is_active,
+                            lang,
+                            dark,
+                            text_scale_bits,
                         ),
-                        &minimap_kit,
-                    ));
-                }
-                rows
-            },
-        );
+                        || {
+                            #[cfg(test)]
+                            MINIMAP_ROWS_REBUILDS.with(|count| count.set(count.get() + 1));
+                            let c = &minimap_kit.c;
+                            let h1_dash =
+                                minimap_kit.alpha(c.text_base, if dark { 0.36 } else { 0.30 });
+                            let row_sub_dash =
+                                minimap_kit.alpha(c.text_base, if dark { 0.24 } else { 0.20 });
+                            let key_for_state = h.key.clone();
+                            let key_for_scroll = h.key.clone();
+                            let label = jump_to_heading(lang, &h.text);
+                            let indent_extra = (h.level.saturating_sub(2).min(3) as f32) * 10.0;
+                            let slot_w = 14.0 + indent_extra;
+                            let dash_slot = if is_active {
+                                let w = if h.level <= 2 { 12.0 } else { 8.0 };
+                                row()
+                                    .w(slot_w)
+                                    .pl(indent_extra)
+                                    .center_y()
+                                    .child(el().w(w).h(2.0).radius(1.0).fill(c.border_focus))
+                            } else if h.level == 1 {
+                                row()
+                                    .w(slot_w)
+                                    .center_y()
+                                    .child(el().w(12.0).h(1.5).radius(0.75).fill(h1_dash))
+                            } else if h.level == 2 {
+                                row()
+                                    .w(slot_w)
+                                    .center_y()
+                                    .child(el().w(10.0).h(1.5).radius(0.75).fill(row_sub_dash))
+                            } else {
+                                row().w(slot_w)
+                            };
+
+                            crate::ui::focusable_button_ring(
+                                crate::ui::scaled_row_height(
+                                    row()
+                                        .role("button")
+                                        .label(label)
+                                        .focusable(true)
+                                        .press_on_return()
+                                        .cursor(Cursor::Pointer)
+                                        .w_full(),
+                                    &minimap_kit,
+                                    28.0,
+                                    3.0,
+                                )
+                                .px(8.0)
+                                .gap(8.0)
+                                .center_y()
+                                .radius(6.0)
+                                .hover(c.hover)
+                                .press(c.pressed)
+                                .on_focus_change(|s: &mut State, focused, tx| {
+                                    if !focused
+                                        && !s.outline_minimap_hovered
+                                        && !tx.focus_within("outline-minimap-anchor")
+                                    {
+                                        s.outline_minimap_open = false;
+                                        s.clear_overlay_focus(OverlayKind::OutlineMinimap);
+                                    }
+                                })
+                                .on_press(move |s: &mut State, tx: &mut Tx| {
+                                    if let Some(doc) = s.active_document_mut() {
+                                        doc.active_heading = Some(key_for_state.clone());
+                                    }
+                                    tx.scroll_key_to(key_for_scroll.clone(), 24.0);
+                                    if !s.has_overlay_focus(OverlayKind::OutlineMinimap)
+                                        && s.outline_minimap_hovered
+                                    {
+                                        tx.blur();
+                                    }
+                                })
+                                .child(dash_slot)
+                                .child(
+                                    text(h.text.clone())
+                                        .font(if h.level == 1 || is_active {
+                                            minimap_kit.ty.ui_medium
+                                        } else {
+                                            minimap_kit.ty.ui_compact
+                                        })
+                                        .color(if is_active { c.text_base } else { c.text_muted })
+                                        .truncate()
+                                        .grow(1.0)
+                                        .min_w(0.0),
+                                ),
+                                &minimap_kit,
+                            )
+                        },
+                    )
+                },
+            );
 
         let card_transition = if reduced_motion {
             Transition::none()
@@ -537,7 +621,6 @@ pub(crate) fn outline_minimap(
             &k.elevation.floating,
         )
     } else {
-        let minimap_kit = k.clone();
         let dash_transition = if reduced_motion {
             Transition::none()
         } else {
@@ -546,41 +629,34 @@ pub(crate) fn outline_minimap(
                 exit: Spring::new(0.10, 0.0),
             })
         };
-        let dashes = memo(
-            format!("outline-minimap-dashes-{tab_id}"),
-            (structure_rev, active_owned, dark),
-            || {
-                #[cfg(test)]
-                MINIMAP_DASHES_REBUILDS.with(|count| count.set(count.get() + 1));
-                let c = &minimap_kit.c;
-                let h1_dash = minimap_kit.alpha(c.text_base, if dark { 0.36 } else { 0.30 });
-                let sub_dash = minimap_kit.alpha(c.text_base, if dark { 0.22 } else { 0.18 });
-                let mut dashes = col().gap(if headings.len() > 24 { 4.0 } else { 6.0 });
-                for h in headings {
-                    let is_active = active_key == Some(h.key.as_str());
-                    let (w, height, radius) = match h.level {
-                        1 => (16.0, 2.5, 1.25),
-                        2 => (11.0, 2.0, 1.0),
-                        _ => (7.0, 1.5, 0.75),
-                    };
-                    let color = if is_active {
-                        c.border_focus
-                    } else if h.level == 1 {
-                        h1_dash
-                    } else {
-                        sub_dash
-                    };
-                    dashes = dashes.child(
-                        el().key(format!("minimap-dash-{}", h.key))
-                            .w(w)
-                            .h(height)
-                            .radius(radius)
-                            .fill(color),
-                    );
-                }
-                dashes
-            },
-        );
+        let visible_count = collapsed_minimap_dash_limit(headings.len(), body_h);
+        let h1_dash = k.alpha(c.text_base, if dark { 0.36 } else { 0.30 });
+        let sub_dash = k.alpha(c.text_base, if dark { 0.22 } else { 0.18 });
+        let mut dashes = col().gap(if headings.len() > 24 { 4.0 } else { 6.0 });
+        for h in &headings[..visible_count] {
+            let is_active = active_key == Some(h.key.as_str());
+            let (w, height, radius) = match h.level {
+                1 => (16.0, 2.5, 1.25),
+                2 => (11.0, 2.0, 1.0),
+                _ => (7.0, 1.5, 0.75),
+            };
+            let color = if is_active {
+                c.border_focus
+            } else if h.level == 1 {
+                h1_dash
+            } else {
+                sub_dash
+            };
+            dashes = dashes.child(memo(
+                format!("minimap-dash-{}", h.key),
+                (tab_id, structure_rev, is_active, dark),
+                || {
+                    #[cfg(test)]
+                    MINIMAP_DASHES_REBUILDS.with(|count| count.set(count.get() + 1));
+                    el().w(w).h(height).radius(radius).fill(color)
+                },
+            ));
+        }
         let t = strings(lang);
         crate::ui::focusable_button_ring(
             crate::ui::ensure_min_target(

@@ -4156,10 +4156,12 @@ mod suite {
 
         assert!(rt.find("outline-minimap").is_some());
         assert!(rt.find("outline-minimap-card").is_none());
+        let heading_count_a = open_document(&rt.state).cached_headings.len();
+        assert_eq!(heading_count_a, 3);
         let (dashes, rows) = outline_minimap_rebuild_counts();
         assert_eq!(
-            dashes, 1,
-            "initial collapsed render should build dashes once"
+            dashes, heading_count_a,
+            "initial collapsed render should build each visible dash once"
         );
         assert_eq!(rows, 0, "collapsed mode must not build expanded rows");
 
@@ -4190,7 +4192,7 @@ mod suite {
             "language change should not rebuild collapsed dashes"
         );
 
-        // Active heading change rebuilds collapsed dashes exactly once.
+        // Active heading change rebuilds only the two affected collapsed dashes.
         let second_key = open_document(&rt.state).cached_headings[1].key.clone();
         reset_outline_minimap_rebuild_counts();
         rt.update(|s, _| {
@@ -4199,13 +4201,14 @@ mod suite {
             }
         });
         rt.frame(1.0 / 60.0);
-        assert_eq!(
-            outline_minimap_rebuild_counts(),
-            (1, 0),
-            "active heading change should rebuild collapsed dashes once"
+        let (active_dashes, active_rows) = outline_minimap_rebuild_counts();
+        assert!(
+            active_dashes <= 2 && active_dashes > 0,
+            "active heading change should rebuild at most 2 collapsed dashes, got {active_dashes}"
         );
+        assert_eq!(active_rows, 0);
 
-        // structure_rev edit rebuilds collapsed dashes exactly once.
+        // structure_rev edit rebuilds all visible collapsed dashes once.
         reset_outline_minimap_rebuild_counts();
         rt.update(|s, _| {
             if let Some(doc) = s.active_document_mut() {
@@ -4217,18 +4220,18 @@ mod suite {
         rt.frame(1.0 / 60.0);
         assert_eq!(
             outline_minimap_rebuild_counts(),
-            (1, 0),
-            "heading structure_rev change should rebuild collapsed dashes once"
+            (heading_count_a, 0),
+            "heading structure_rev change should rebuild visible collapsed dashes once"
         );
 
-        // Theme toggle rebuilds collapsed dashes exactly once.
+        // Theme toggle rebuilds all visible collapsed dashes once.
         reset_outline_minimap_rebuild_counts();
         rt.update(|s, _| s.appearance.theme = Theme::Dark);
         rt.frame(1.0 / 60.0);
         assert_eq!(
             outline_minimap_rebuild_counts(),
-            (1, 0),
-            "theme toggle should rebuild collapsed dashes once"
+            (heading_count_a, 0),
+            "theme toggle should rebuild visible collapsed dashes once"
         );
 
         // Expand minimap and verify expanded rows memoization.
@@ -4238,8 +4241,8 @@ mod suite {
         assert!(rt.find("outline-minimap-card").is_some());
         assert_eq!(
             outline_minimap_rebuild_counts(),
-            (0, 1),
-            "initial expanded render should build rows once"
+            (0, heading_count_a),
+            "initial expanded render should build each visible row once"
         );
 
         // Steady-state frames and window resizes must not rebuild expanded rows.
@@ -4262,7 +4265,7 @@ mod suite {
             "steady-state frames and window resizes must not rebuild expanded rows"
         );
 
-        // Active heading change rebuilds expanded rows exactly once.
+        // Active heading change rebuilds only the two affected expanded rows.
         let third_key = open_document(&rt.state).cached_headings[2].key.clone();
         reset_outline_minimap_rebuild_counts();
         rt.update(|s, _| {
@@ -4271,13 +4274,14 @@ mod suite {
             }
         });
         rt.frame(1.0 / 60.0);
-        assert_eq!(
-            outline_minimap_rebuild_counts(),
-            (0, 1),
-            "active heading change should rebuild expanded rows once"
+        let (exp_active_dashes, exp_active_rows) = outline_minimap_rebuild_counts();
+        assert_eq!(exp_active_dashes, 0);
+        assert!(
+            exp_active_rows <= 2 && exp_active_rows > 0,
+            "active heading change should rebuild at most 2 expanded rows, got {exp_active_rows}"
         );
 
-        // structure_rev edit rebuilds expanded rows exactly once.
+        // structure_rev edit rebuilds all visible expanded rows once.
         reset_outline_minimap_rebuild_counts();
         rt.update(|s, _| {
             if let Some(doc) = s.active_document_mut() {
@@ -4289,28 +4293,28 @@ mod suite {
         rt.frame(1.0 / 60.0);
         assert_eq!(
             outline_minimap_rebuild_counts(),
-            (0, 1),
-            "structure_rev edit should rebuild expanded rows once"
+            (0, heading_count_a),
+            "structure_rev edit should rebuild visible expanded rows once"
         );
 
-        // Theme toggle rebuilds expanded rows exactly once.
+        // Theme toggle rebuilds all visible expanded rows once.
         reset_outline_minimap_rebuild_counts();
         rt.update(|s, _| s.appearance.theme = Theme::Light);
         rt.frame(1.0 / 60.0);
         assert_eq!(
             outline_minimap_rebuild_counts(),
-            (0, 1),
-            "theme toggle should rebuild expanded rows once"
+            (0, heading_count_a),
+            "theme toggle should rebuild visible expanded rows once"
         );
 
-        // Language change rebuilds expanded rows exactly once (updates jump_to_heading labels).
+        // Language change rebuilds all visible expanded rows once (updates jump_to_heading labels).
         reset_outline_minimap_rebuild_counts();
         rt.update(|s, _| s.appearance.language = Language::Zh);
         rt.frame(1.0 / 60.0);
         assert_eq!(
             outline_minimap_rebuild_counts(),
-            (0, 1),
-            "language change should rebuild expanded rows once"
+            (0, heading_count_a),
+            "language change should rebuild visible expanded rows once"
         );
 
         // Tab switch uses a separate per-tab memo key and builds once for the new tab.
@@ -4319,9 +4323,11 @@ mod suite {
             s.open_document_in_tab(OpenDocument::file(md_b.to_owned(), PathBuf::from("b.md")));
         });
         rt.frame(1.0 / 60.0);
+        let heading_count_b = open_document(&rt.state).cached_headings.len();
+        assert_eq!(heading_count_b, 2);
         assert_eq!(
             outline_minimap_rebuild_counts(),
-            (1, 0),
+            (heading_count_b, 0),
             "opening a new tab should build collapsed dashes once for that tab"
         );
         assert!(
@@ -4341,7 +4347,7 @@ mod suite {
             "steady-state frame on second tab should not rebuild dashes"
         );
 
-        // Switching tabs in expanded mode builds once for the new tab and stays cached.
+        // Switching tabs in expanded mode builds at most the visible rows for the new tab and stays cached.
         rt.update(|s, _| s.outline_minimap_open = true);
         rt.frame(1.0 / 60.0);
         reset_outline_minimap_rebuild_counts();
@@ -4352,8 +4358,8 @@ mod suite {
         rt.frame(1.0 / 60.0);
         let (_, tab_switch_rows) = outline_minimap_rebuild_counts();
         assert!(
-            tab_switch_rows <= 1,
-            "switching back to tab 0 should rebuild at most once, got {tab_switch_rows}"
+            tab_switch_rows <= heading_count_a,
+            "switching back to tab 0 should rebuild at most {heading_count_a} rows, got {tab_switch_rows}"
         );
         reset_outline_minimap_rebuild_counts();
         rt.update(|_, _| {});
@@ -4362,6 +4368,337 @@ mod suite {
             outline_minimap_rebuild_counts(),
             (0, 0),
             "steady-state frame after tab switch should not rebuild rows"
+        );
+    }
+
+    #[test]
+    fn outline_panel_and_minimap_virtualize_500_headings_and_rebuild_only_changed_active_rows() {
+        let mut md = String::with_capacity(64 * 1024);
+        for i in 0..500 {
+            let hashes = match i % 3 {
+                0 => "#",
+                1 => "##",
+                _ => "###",
+            };
+            md.push_str(&format!(
+                "{hashes} Heading {i:03} Section Overview\n\nBody paragraph for heading {i:03}.\n\n"
+            ));
+        }
+
+        settings::register_bundled_fonts();
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut state = State::default();
+        state.open_document_in_tab(OpenDocument::file(md, PathBuf::from("500-headings.md")));
+        let mut rt = Runtime::new(state, view, DEFAULT_WINDOW_SIZE, env);
+        rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let heading_keys: Vec<String> = open_document(&rt.state)
+            .cached_headings
+            .iter()
+            .map(|h| h.key.clone())
+            .collect();
+        assert_eq!(heading_keys.len(), 500);
+
+        // 1. Collapsed minimap dashes are bounded strictly below 500 and active-heading changes rebuild <= 2.
+        let mounted_dashes = rt
+            .elements()
+            .iter()
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("minimap-dash-"))
+            })
+            .count();
+        assert!(
+            mounted_dashes > 0 && mounted_dashes < 500,
+            "collapsed minimap should mount a bounded subset of 500 dashes, got {mounted_dashes}"
+        );
+
+        reset_outline_minimap_rebuild_counts();
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.active_heading = Some(heading_keys[1].clone());
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        let (dash_rebuilds, _) = outline_minimap_rebuild_counts();
+        assert!(
+            dash_rebuilds <= 2 && dash_rebuilds > 0,
+            "collapsed minimap active heading change should rebuild at most 2 dashes, got {dash_rebuilds}"
+        );
+
+        // 2. Expanded minimap virtualizes rows strictly below 500 and active-heading changes rebuild <= 2.
+        rt.update(|s, _| s.outline_minimap_open = true);
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+        let mounted_minimap_rows = rt
+            .elements()
+            .iter()
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("minimap-row-"))
+            })
+            .count();
+        assert!(
+            mounted_minimap_rows > 0 && mounted_minimap_rows < 500,
+            "expanded minimap should virtualize 500 rows, got {mounted_minimap_rows}"
+        );
+
+        reset_outline_minimap_rebuild_counts();
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.active_heading = Some(heading_keys[2].clone());
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        let (_, minimap_row_rebuilds) = outline_minimap_rebuild_counts();
+        assert!(
+            minimap_row_rebuilds <= 2 && minimap_row_rebuilds > 0,
+            "expanded minimap active heading change should rebuild at most 2 rows, got {minimap_row_rebuilds}"
+        );
+
+        // 3. Outline sidebar virtualizes rows strictly below 500 and active-heading changes rebuild <= 2.
+        rt.update(|s, _| {
+            s.outline_minimap_open = false;
+            if let Some(doc) = s.active_document_mut() {
+                doc.outline_open = true;
+            }
+        });
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+        let mounted_outline_rows = rt
+            .elements()
+            .iter()
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("outline-row-"))
+            })
+            .count();
+        assert!(
+            mounted_outline_rows > 0 && mounted_outline_rows < 500,
+            "outline sidebar should virtualize 500 rows, got {mounted_outline_rows}"
+        );
+
+        reset_outline_panel_rebuild_count();
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.active_heading = Some(heading_keys[3].clone());
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        let outline_row_rebuilds = outline_panel_rebuild_count();
+        assert!(
+            outline_row_rebuilds <= 2 && outline_row_rebuilds > 0,
+            "outline sidebar active heading change should rebuild at most 2 rows, got {outline_row_rebuilds}"
+        );
+    }
+
+    #[test]
+    fn open_outline_minimap_keyboard_scrolls_and_focuses_offscreen_active_heading() {
+        let mut md = String::with_capacity(64 * 1024);
+        for i in 0..500 {
+            md.push_str(&format!("## Heading {i:03}\n\nParagraph {i:03}.\n\n"));
+        }
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md, PathBuf::from("minimap-offscreen-focus.md")),
+            )];
+            s.active = 0;
+        });
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let target_heading_key = open_document(&rt.state).cached_headings[250].key.clone();
+        let target_row_key = format!("minimap-row-{target_heading_key}");
+
+        rt.update(|s, tx| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.active_heading = Some(target_heading_key.clone());
+            }
+            tx.focus("outline-minimap", true);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("outline-minimap"));
+
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert!(rt.state.outline_minimap_open);
+        assert!(
+            rt.find(&target_row_key).is_some(),
+            "keyboard activation should scroll and mount offscreen active heading row"
+        );
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some(target_row_key.as_str()),
+            "keyboard activation should focus the offscreen active minimap row"
+        );
+    }
+
+    #[test]
+    fn active_heading_key_index_tracks_edits_reloads_and_direct_mutations() {
+        let mut doc = OpenDocument::file(
+            "# Alpha\n\nBody.\n\n## Beta\n\nTail.\n".to_owned(),
+            PathBuf::from("index-check.md"),
+        );
+        let first_key = doc.cached_headings[0].key.clone();
+        let second_key = doc.cached_headings[1].key.clone();
+        let second_block_id = doc.cached_headings[1].block_id;
+
+        assert_eq!(doc.active_heading_key(), Some(first_key.as_str()));
+
+        // Direct active_heading mutation resolves in O(1) via cached_heading_keys.
+        doc.active_heading = Some(second_key.clone());
+        assert_eq!(doc.active_heading_key(), Some(second_key.as_str()));
+
+        // Invalid direct mutation falls back to the first heading.
+        doc.active_heading = Some("h2-nonexistent-0".to_owned());
+        assert_eq!(doc.active_heading_key(), Some(first_key.as_str()));
+
+        // Single-block heading rename updates cached_heading_keys in place.
+        doc.active_heading = Some(second_key.clone());
+        if let Some(EditorBlock::Rich { edit, .. }) =
+            doc.blocks.materialize_by_id_mut(second_block_id)
+        {
+            edit.text = "Beta Renamed".to_owned();
+        }
+        doc.refresh_single_block_metadata(second_block_id);
+        let renamed_key = doc.cached_headings[1].key.clone();
+        assert_ne!(renamed_key, second_key);
+        assert!(doc.cached_heading_keys.contains(&renamed_key));
+        assert!(!doc.cached_heading_keys.contains(&second_key));
+        assert_eq!(
+            doc.active_heading_key(),
+            Some(first_key.as_str()),
+            "stale active_heading after rename should fall back to first heading"
+        );
+        doc.active_heading = Some(renamed_key.clone());
+        assert_eq!(doc.active_heading_key(), Some(renamed_key.as_str()));
+
+        // Reload in Preview mode replaces cached_heading_keys cleanly.
+        let prepared = PreparedReload::from_contents(
+            "# Gamma\n\nNew content.\n".to_owned(),
+            DocumentMode::Preview,
+            doc.next_block_id,
+            doc.cached_text_scale,
+        );
+        let _retired = doc.apply_prepared_reload(prepared);
+        let gamma_key = doc.cached_headings[0].key.clone();
+        assert_eq!(doc.cached_heading_keys.len(), 1);
+        assert!(doc.cached_heading_keys.contains(&gamma_key));
+        assert_eq!(doc.active_heading_key(), Some(gamma_key.as_str()));
+
+        // Reload in Source mode clears cached_heading_keys.
+        let prepared_src = PreparedReload::from_contents(
+            "# Source\n".to_owned(),
+            DocumentMode::Source,
+            doc.next_block_id,
+            doc.cached_text_scale,
+        );
+        let _retired_src = doc.apply_prepared_reload(prepared_src);
+        assert!(doc.cached_heading_keys.is_empty());
+        assert_eq!(doc.active_heading_key(), None);
+    }
+
+    #[test]
+    #[ignore = "repeatable performance benchmark; run with --ignored --nocapture"]
+    fn outline_500_headings_scroll_spy_crossing_benchmark() {
+        let mut md = String::with_capacity(64 * 1024);
+        for i in 0..500 {
+            let hashes = match i % 3 {
+                0 => "#",
+                1 => "##",
+                _ => "###",
+            };
+            md.push_str(&format!(
+                "{hashes} Heading {i:03} Section Overview\n\nBody paragraph for heading {i:03}.\n\n"
+            ));
+        }
+
+        settings::register_bundled_fonts();
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut state = State::default();
+        state.open_document_in_tab(OpenDocument::file(
+            md,
+            PathBuf::from("bench-500-scroll-spy.md"),
+        ));
+        let mut rt = Runtime::new(state, view, DEFAULT_WINDOW_SIZE, env);
+        rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        let keys: Vec<String> = open_document(&rt.state)
+            .cached_headings
+            .iter()
+            .map(|h| h.key.clone())
+            .collect();
+        assert_eq!(keys.len(), 500);
+
+        let measure_crossings = |rt: &mut Runtime<State>| -> (f64, f64, usize) {
+            let mut samples_us = Vec::with_capacity(60);
+            for i in 0..60 {
+                let next_key = keys[i % 20].clone();
+                let t0 = std::time::Instant::now();
+                rt.update(|s, _| {
+                    if let Some(doc) = s.active_document_mut() {
+                        doc.active_heading = Some(next_key.clone());
+                    }
+                });
+                rt.frame(1.0 / 60.0);
+                samples_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+            }
+            samples_us.sort_by(|a, b| a.total_cmp(b));
+            let mean_us = samples_us.iter().sum::<f64>() / samples_us.len() as f64;
+            let p95_idx = ((samples_us.len() as f64 * 0.95).ceil() as usize)
+                .saturating_sub(1)
+                .min(samples_us.len() - 1);
+            (mean_us, samples_us[p95_idx], rt.elements().len())
+        };
+
+        let (c_mean, c_p95, c_els) = measure_crossings(&mut rt);
+
+        rt.update(|s, _| s.outline_minimap_open = true);
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (e_mean, e_p95, e_els) = measure_crossings(&mut rt);
+
+        rt.update(|s, _| {
+            s.outline_minimap_open = false;
+            if let Some(doc) = s.active_document_mut() {
+                doc.outline_open = true;
+            }
+        });
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (p_mean, p_p95, p_els) = measure_crossings(&mut rt);
+
+        println!(
+            "outline_500_headings_scroll_spy_crossing: collapsed mean={c_mean:.1}us p95={c_p95:.1}us els={c_els} | expanded mean={e_mean:.1}us p95={e_p95:.1}us els={e_els} | panel mean={p_mean:.1}us p95={p_p95:.1}us els={p_els}"
         );
     }
 
@@ -7503,6 +7840,572 @@ mod suite {
         let results = st.dirty_worker.drain_completed();
         assert!(!results.is_empty());
         assert_eq!(results.last().unwrap().edit_rev, 20);
+    }
+
+    fn large_dirty_reconcile_doc(
+        path: Option<PathBuf>,
+        revert_to_saved: bool,
+        in_flight: bool,
+    ) -> OpenDocument {
+        let mut md = String::new();
+        for i in 0..80 {
+            if i > 0 {
+                md.push_str("\n\n");
+            }
+            md.push_str(&format!("# Heading {i}"));
+        }
+        md.push('\n');
+        let mut doc = match path {
+            Some(path) => OpenDocument::file(md, path),
+            None => {
+                let mut d = OpenDocument::blank();
+                d.mode = DocumentMode::Source;
+                d.edit.text = md.repeat(10);
+                d.mark_source_modified();
+                if in_flight {
+                    let _ = d.prepare_async_dirty_reconcile();
+                }
+                assert!(d.needs_dirty_reconcile());
+                return d;
+            }
+        };
+        let target_id = doc.blocks.id_at(0).unwrap();
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(target_id) {
+            edit.text.push_str(" Changed");
+        }
+        doc.mark_blocks_modified();
+        if revert_to_saved {
+            if let Some(EditorBlock::Rich { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(target_id)
+            {
+                edit.text.truncate(edit.text.len() - " Changed".len());
+            }
+            doc.mark_blocks_modified();
+        }
+        if in_flight {
+            let _ = doc.prepare_async_dirty_reconcile();
+        }
+        assert!(doc.needs_dirty_reconcile());
+        doc
+    }
+
+    fn attach_open_other_window(st: &mut State, key: &str, tabs: Vec<Tab>) {
+        st.other_windows
+            .insert(key.to_owned(), windows::WindowSlot::with_tabs(tabs, 0));
+        st.window_meta.insert(
+            key.to_owned(),
+            windows::WindowMeta {
+                open: true,
+                ..Default::default()
+            },
+        );
+    }
+
+    #[test]
+    fn scoped_dirty_reconcile_close_tab_by_id_and_edge_cases() {
+        // 1. Closing a reverted-to-saved tab reconciles only that tab and closes it immediately,
+        //    leaving unrelated pending/in-flight tabs in self.tabs and other_windows untouched.
+        let mut st = State {
+            tabs: vec![
+                Tab::document(
+                    1,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("close-clean.md")), true, false),
+                ),
+                Tab::document(
+                    2,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("bg-pending.md")), false, false),
+                ),
+                Tab::document(
+                    3,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("bg-inflight.md")), false, true),
+                ),
+            ],
+            active: 0,
+            ..Default::default()
+        };
+        attach_open_other_window(
+            &mut st,
+            "win-2",
+            vec![
+                Tab::document(
+                    10,
+                    large_dirty_reconcile_doc(
+                        Some(PathBuf::from("other-pending.md")),
+                        false,
+                        false,
+                    ),
+                ),
+                Tab::document(
+                    11,
+                    large_dirty_reconcile_doc(
+                        Some(PathBuf::from("other-inflight.md")),
+                        false,
+                        true,
+                    ),
+                ),
+            ],
+        );
+
+        let key1 = st.tabs[0].key_id();
+        st.request_close_tab_by_id(&key1);
+        assert!(st.unsaved_confirm.is_none());
+        assert_eq!(st.tabs.len(), 2);
+        assert_eq!(st.tabs[0].id, 2);
+        assert_eq!(st.tabs[1].id, 3);
+        assert!(st.tabs[0].as_document().unwrap().needs_dirty_reconcile());
+        assert!(st.tabs[1].as_document().unwrap().needs_dirty_reconcile());
+        let other = &st.other_windows["win-2"];
+        assert!(other.tabs[0].as_document().unwrap().needs_dirty_reconcile());
+        assert!(other.tabs[1].as_document().unwrap().needs_dirty_reconcile());
+
+        // 2. Closing a truly dirty tab reconciles only that tab and opens the unsaved prompt.
+        let key2 = st.tabs[0].key_id();
+        st.request_close_tab_by_id(&key2);
+        assert_eq!(st.unsaved_confirm, Some(UnsavedConfirmAction::CloseTab(2)));
+        assert!(!st.tabs[0].as_document().unwrap().needs_dirty_reconcile());
+        assert!(st.tabs[0].as_document().unwrap().is_dirty());
+        assert!(st.tabs[1].as_document().unwrap().needs_dirty_reconcile());
+        let other = &st.other_windows["win-2"];
+        assert!(other.tabs[0].as_document().unwrap().needs_dirty_reconcile());
+        assert!(other.tabs[1].as_document().unwrap().needs_dirty_reconcile());
+
+        // 3. Missing tab ID returns early without draining completed reconciles or hashing.
+        st.unsaved_confirm = None;
+        let (edit_rev, generation, snapshot) = st.tabs[1]
+            .as_document_mut()
+            .unwrap()
+            .prepare_async_dirty_reconcile();
+        st.dirty_worker.enqueue(DirtyReconcileJob {
+            tab_id: 3,
+            edit_rev,
+            generation,
+            snapshot,
+            wake_handle: None,
+        });
+        st.dirty_worker.flush();
+        st.request_close_tab_by_id("tab-9999");
+        assert!(st.tabs[1].as_document().unwrap().needs_dirty_reconcile());
+        st.apply_completed_dirty_reconciles();
+        assert!(!st.tabs[1].as_document().unwrap().needs_dirty_reconcile());
+
+        // 4. Closing a single empty tab produces an empty affected list and hashes nothing.
+        let mut empty_st = State {
+            tabs: vec![Tab::empty(1)],
+            active: 0,
+            ..Default::default()
+        };
+        attach_open_other_window(
+            &mut empty_st,
+            "win-2",
+            vec![Tab::document(
+                20,
+                large_dirty_reconcile_doc(Some(PathBuf::from("other-empty.md")), true, false),
+            )],
+        );
+        let empty_key = empty_st.tabs[0].key_id();
+        empty_st.request_close_tab_by_id(&empty_key);
+        assert!(
+            empty_st.other_windows["win-2"].tabs[0]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+    }
+
+    #[test]
+    fn scoped_dirty_reconcile_bulk_tab_close_actions() {
+        // CloseOtherTabs: anchor tab and other_windows keep needs_dirty_reconcile() == true.
+        let mut st = State {
+            tabs: vec![
+                Tab::document(
+                    1,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("left-clean.md")), true, false),
+                ),
+                Tab::document(
+                    2,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("anchor.md")), false, false),
+                ),
+                Tab::document(
+                    3,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("right-dirty.md")), false, true),
+                ),
+            ],
+            active: 1,
+            ..Default::default()
+        };
+        attach_open_other_window(
+            &mut st,
+            "win-2",
+            vec![Tab::document(
+                10,
+                large_dirty_reconcile_doc(Some(PathBuf::from("other-win.md")), false, true),
+            )],
+        );
+        let anchor_key = st.tabs[1].key_id();
+        st.request_close_other_tabs(&anchor_key);
+        assert_eq!(
+            st.unsaved_confirm,
+            Some(UnsavedConfirmAction::CloseOtherTabs(2))
+        );
+        // Affected tabs (1 and 3) were reconciled; anchor tab (2) and other_windows (10) were not.
+        assert!(!st.tabs[0].as_document().unwrap().needs_dirty_reconcile());
+        assert!(!st.tabs[0].as_document().unwrap().is_dirty());
+        assert!(st.tabs[1].as_document().unwrap().needs_dirty_reconcile());
+        assert!(!st.tabs[2].as_document().unwrap().needs_dirty_reconcile());
+        assert!(st.tabs[2].as_document().unwrap().is_dirty());
+        assert!(
+            st.other_windows["win-2"].tabs[0]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+
+        // CloseTabsToLeft: only tabs strictly left of anchor are reconciled.
+        let mut st_left = State {
+            tabs: vec![
+                Tab::document(
+                    1,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("left-clean.md")), true, false),
+                ),
+                Tab::document(
+                    2,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("anchor.md")), false, false),
+                ),
+                Tab::document(
+                    3,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("right-pending.md")), false, true),
+                ),
+            ],
+            active: 1,
+            ..Default::default()
+        };
+        attach_open_other_window(
+            &mut st_left,
+            "win-2",
+            vec![Tab::document(
+                10,
+                large_dirty_reconcile_doc(Some(PathBuf::from("other-win.md")), false, false),
+            )],
+        );
+        let left_anchor = st_left.tabs[1].key_id();
+        st_left.request_close_tabs_to_left(&left_anchor);
+        assert!(st_left.unsaved_confirm.is_none());
+        assert_eq!(st_left.tabs.len(), 2);
+        assert_eq!(st_left.tabs[0].id, 2);
+        assert_eq!(st_left.tabs[1].id, 3);
+        assert!(
+            st_left.tabs[0]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+        assert!(
+            st_left.tabs[1]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+        assert!(
+            st_left.other_windows["win-2"].tabs[0]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+
+        // CloseTabsToRight: only tabs strictly right of anchor are reconciled.
+        let mut st_right = State {
+            tabs: vec![
+                Tab::document(
+                    1,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("left-pending.md")), false, true),
+                ),
+                Tab::document(
+                    2,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("anchor.md")), false, false),
+                ),
+                Tab::document(
+                    3,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("right-clean.md")), true, true),
+                ),
+            ],
+            active: 1,
+            ..Default::default()
+        };
+        attach_open_other_window(
+            &mut st_right,
+            "win-2",
+            vec![Tab::document(
+                10,
+                large_dirty_reconcile_doc(Some(PathBuf::from("other-win.md")), false, false),
+            )],
+        );
+        let right_anchor = st_right.tabs[1].key_id();
+        st_right.request_close_tabs_to_right(&right_anchor);
+        assert!(st_right.unsaved_confirm.is_none());
+        assert_eq!(st_right.tabs.len(), 2);
+        assert_eq!(st_right.tabs[0].id, 1);
+        assert_eq!(st_right.tabs[1].id, 2);
+        assert!(
+            st_right.tabs[0]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+        assert!(
+            st_right.tabs[1]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+        assert!(
+            st_right.other_windows["win-2"].tabs[0]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+    }
+
+    #[test]
+    fn scoped_dirty_reconcile_reload_active_document() {
+        let mut tx = Tx::default();
+
+        // 1. File-backed active tab that was reverted to saved reconciles to clean and reloads,
+        //    leaving background tabs and other_windows untouched.
+        let path = temp_markdown("scoped-reload-clean", "# Reloaded\n");
+        let active_doc = large_dirty_reconcile_doc(Some(path.clone()), true, false);
+        let mut st = State {
+            tabs: vec![
+                Tab::document(1, active_doc),
+                Tab::document(
+                    2,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("bg-pending.md")), false, false),
+                ),
+                Tab::document(
+                    3,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("bg-inflight.md")), false, true),
+                ),
+            ],
+            active: 0,
+            ..Default::default()
+        };
+        attach_open_other_window(
+            &mut st,
+            "win-2",
+            vec![Tab::document(
+                10,
+                large_dirty_reconcile_doc(Some(PathBuf::from("other-win.md")), false, true),
+            )],
+        );
+
+        assert!(request_reload_active_document(&mut st, &mut tx));
+        let _ = std::fs::remove_file(&path);
+        assert!(st.unsaved_confirm.is_none());
+        assert!(!st.tabs[0].as_document().unwrap().needs_dirty_reconcile());
+        assert!(!st.tabs[0].as_document().unwrap().is_dirty());
+        assert!(st.tabs[1].as_document().unwrap().needs_dirty_reconcile());
+        assert!(st.tabs[2].as_document().unwrap().needs_dirty_reconcile());
+        assert!(
+            st.other_windows["win-2"].tabs[0]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+
+        // 2. Untitled active document returns true immediately without reconciling any tab.
+        let mut untitled_st = State {
+            tabs: vec![
+                Tab::document(1, large_dirty_reconcile_doc(None, false, false)),
+                Tab::document(
+                    2,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("bg-pending.md")), false, true),
+                ),
+            ],
+            active: 0,
+            ..Default::default()
+        };
+        attach_open_other_window(
+            &mut untitled_st,
+            "win-2",
+            vec![Tab::document(
+                10,
+                large_dirty_reconcile_doc(Some(PathBuf::from("other-win.md")), false, false),
+            )],
+        );
+
+        assert!(request_reload_active_document(&mut untitled_st, &mut tx));
+        assert!(untitled_st.unsaved_confirm.is_none());
+        assert!(
+            untitled_st.tabs[0]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+        assert!(
+            untitled_st.tabs[1]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+        assert!(
+            untitled_st.other_windows["win-2"].tabs[0]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+    }
+
+    #[test]
+    fn scoped_dirty_reconcile_close_window_and_quit_app() {
+        let mut tx = Tx::default();
+
+        // handle_close_request reconciles self.tabs only, leaving open other_windows untouched.
+        let mut st = State {
+            tabs: vec![
+                Tab::document(
+                    1,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("win1-clean.md")), true, false),
+                ),
+                Tab::document(
+                    2,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("win1-clean2.md")), true, true),
+                ),
+            ],
+            active: 0,
+            ..Default::default()
+        };
+        attach_open_other_window(
+            &mut st,
+            "win-2",
+            vec![
+                Tab::document(
+                    10,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("win2-pending.md")), true, false),
+                ),
+                Tab::document(
+                    11,
+                    large_dirty_reconcile_doc(Some(PathBuf::from("win2-inflight.md")), false, true),
+                ),
+            ],
+        );
+
+        assert_eq!(handle_close_request(&mut st, &mut tx), CloseResponse::Close);
+        assert!(!st.tabs[0].as_document().unwrap().needs_dirty_reconcile());
+        assert!(!st.tabs[1].as_document().unwrap().needs_dirty_reconcile());
+        assert!(
+            st.other_windows["win-2"].tabs[0]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+        assert!(
+            st.other_windows["win-2"].tabs[1]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+
+        // handle_quit_request reconciles all open windows (both self.tabs and other_windows).
+        assert_eq!(handle_quit_request(&mut st, &mut tx), QuitResponse::Defer);
+        assert_eq!(st.unsaved_confirm, Some(UnsavedConfirmAction::QuitApp));
+        assert!(
+            !st.other_windows["win-2"].tabs[0]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+        assert!(
+            !st.other_windows["win-2"].tabs[0]
+                .as_document()
+                .unwrap()
+                .is_dirty()
+        );
+        assert!(
+            !st.other_windows["win-2"].tabs[1]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+        assert!(
+            st.other_windows["win-2"].tabs[1]
+                .as_document()
+                .unwrap()
+                .is_dirty()
+        );
+    }
+
+    #[test]
+    fn scoped_dirty_reconcile_single_tab_close_latency_measurement() {
+        let make_heavy_pending_doc = |name: &str| {
+            let mut md = String::new();
+            for i in 0..1500 {
+                if i > 0 {
+                    md.push_str("\n\n");
+                }
+                md.push_str(&format!(
+                    "Paragraph {i}: The quick brown fox jumps over the lazy dog."
+                ));
+            }
+            md.push('\n');
+            let mut doc = OpenDocument::file(md, PathBuf::from(name));
+            let target_id = doc.blocks.id_at(0).unwrap();
+            if let Some(EditorBlock::Rich { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(target_id)
+            {
+                edit.text.push_str(" edited");
+            }
+            doc.mark_blocks_modified();
+            assert!(doc.needs_dirty_reconcile());
+            doc
+        };
+
+        let build_state = || {
+            let mut st = State {
+                tabs: vec![
+                    Tab::document(
+                        1,
+                        OpenDocument::file("# Small\n".to_owned(), PathBuf::from("small.md")),
+                    ),
+                    Tab::document(2, make_heavy_pending_doc("bg-1.md")),
+                    Tab::document(3, make_heavy_pending_doc("bg-2.md")),
+                    Tab::document(4, make_heavy_pending_doc("bg-3.md")),
+                ],
+                active: 0,
+                ..Default::default()
+            };
+            attach_open_other_window(
+                &mut st,
+                "win-2",
+                vec![
+                    Tab::document(10, make_heavy_pending_doc("win2-1.md")),
+                    Tab::document(11, make_heavy_pending_doc("win2-2.md")),
+                    Tab::document(12, make_heavy_pending_doc("win2-3.md")),
+                ],
+            );
+            st
+        };
+
+        let mut baseline_st = build_state();
+        let baseline_start = std::time::Instant::now();
+        baseline_st.reconcile_all_dirty_flags();
+        let baseline_elapsed = baseline_start.elapsed();
+
+        let mut scoped_st = build_state();
+        let close_key = scoped_st.tabs[0].key_id();
+        let scoped_start = std::time::Instant::now();
+        scoped_st.request_close_tab_by_id(&close_key);
+        let scoped_elapsed = scoped_start.elapsed();
+
+        eprintln!(
+            "single-tab close dirty reconcile latency: full_workspace={baseline_elapsed:?}, scoped={scoped_elapsed:?}"
+        );
+
+        assert_eq!(scoped_st.tabs.len(), 3);
+        for tab in &scoped_st.tabs {
+            assert!(tab.as_document().unwrap().needs_dirty_reconcile());
+        }
+        for tab in &scoped_st.other_windows["win-2"].tabs {
+            assert!(tab.as_document().unwrap().needs_dirty_reconcile());
+        }
     }
 
     #[test]
@@ -11949,6 +12852,273 @@ let c = 3;
     }
 
     #[test]
+    fn worker_propagates_text_scale_on_open_and_reload_without_ui_rescan() {
+        let dir =
+            std::env::temp_dir().join(format!("mdx-doc-io-text-scale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let big_md = generate_markdown_of_size(2 * 1024 * 1024);
+        let updated_md = format!("{big_md}\n\n## Appended Reload Section\n\nReloaded body.\n");
+
+        for (case_idx, (app_scale, system_scale)) in
+            [(1.5_f32, 1.0_f32), (1.0_f32, 2.0_f32), (1.5_f32, 2.0_f32)]
+                .into_iter()
+                .enumerate()
+        {
+            let expected_scale = crate::settings::effective_text_scale(system_scale, app_scale);
+            let path = dir.join(format!("scaled-{case_idx}.md"));
+            std::fs::write(&path, &big_md).expect("write initial big md");
+
+            let mut rt = Runtime::new(
+                State {
+                    force_async_doc_io: true,
+                    ..Default::default()
+                },
+                view,
+                DEFAULT_WINDOW_SIZE,
+                Env {
+                    system_dark: false,
+                    scale: 1.0,
+                },
+            );
+            rt.set_system_text_scale(system_scale);
+            rt.update(|s, _| {
+                s.appearance.text_scale = app_scale;
+            });
+            // Run one view pass so State caches system_text_scale from Cx.
+            rt.frame(1.0 / 60.0);
+            assert!(
+                (rt.state.effective_text_scale() - expected_scale).abs() < 1e-4,
+                "case {case_idx}: cached effective_text_scale mismatch"
+            );
+
+            let parses_before = crate::doc_store::block_store_parse_count_on_current_thread();
+            let heights_before =
+                crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+
+            // 1. Async open at active effective text scale.
+            rt.update(|s, _| {
+                load_file(s, &path);
+            });
+            rt.state.doc_io_worker.flush();
+            rt.update(|s, tx| {
+                assert!(s.apply_completed_document_io(tx));
+            });
+            // First preview layout passes must not rescan row heights on the UI thread.
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+
+            assert_eq!(
+                crate::doc_store::block_store_parse_count_on_current_thread(),
+                parses_before,
+                "case {case_idx}: open must not parse on UI thread"
+            );
+            assert_eq!(
+                crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+                heights_before,
+                "case {case_idx}: open + first preview layout must not rescan row heights on UI thread"
+            );
+            let tab_id = rt.state.active_tab().id;
+            {
+                let doc = rt.state.active_document().expect("opened doc");
+                assert!((doc.cached_text_scale - expected_scale).abs() < 1e-4);
+            }
+
+            // 2. Async reload from disk at the same active effective text scale.
+            std::fs::write(&path, &updated_md).expect("write updated big md");
+            rt.update(|s, tx| {
+                assert!(reload_tab_from_disk_force(s, tab_id, tx));
+            });
+            rt.state.doc_io_worker.flush();
+            rt.update(|s, tx| {
+                assert!(s.apply_completed_document_io(tx));
+            });
+            rt.frame(1.0 / 60.0);
+
+            assert_eq!(
+                crate::doc_store::block_store_parse_count_on_current_thread(),
+                parses_before,
+                "case {case_idx}: reload must not parse on UI thread"
+            );
+            assert_eq!(
+                crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+                heights_before,
+                "case {case_idx}: reload + preview layout must not rescan row heights on UI thread"
+            );
+
+            // Verify worker-computed row heights and offsets match expected_scale.
+            let doc = rt.state.active_document().expect("reloaded doc");
+            assert!((doc.cached_text_scale - expected_scale).abs() < 1e-4);
+            let expected_heights = doc.blocks.all_row_heights(expected_scale);
+            assert_eq!(doc.cached_row_heights, expected_heights);
+            assert_eq!(doc.cached_row_offsets.len(), expected_heights.len() + 1);
+            let mut acc = 0.0f32;
+            for (i, &h) in expected_heights.iter().enumerate() {
+                assert!((doc.cached_row_offsets[i] - acc).abs() < 1e-2);
+                acc += h;
+            }
+            assert!((doc.cached_row_offsets[expected_heights.len()] - acc).abs() < 1e-2);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_recomputes_row_heights_when_zoom_changes_mid_flight_and_sanitizes_scales() {
+        let dir =
+            std::env::temp_dir().join(format!("mdx-doc-io-midflight-scale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("midflight.md");
+        let md = generate_markdown_of_size(256 * 1024);
+        std::fs::write(&path, &md).expect("write initial md");
+
+        let mut state = State {
+            force_async_doc_io: true,
+            ..Default::default()
+        };
+        state.appearance.text_scale = 1.5;
+        let mut tx = Tx::default();
+
+        load_file(&mut state, &path);
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+        let tab_id = state.active_tab().id;
+        assert!((state.active_document().expect("doc").cached_text_scale - 1.5).abs() < 1e-4);
+
+        // Start async reload at 1.5, let worker finish, then change zoom to 1.75 before apply.
+        std::fs::write(&path, format!("{md}\n\n## Updated\n\nNew content.\n"))
+            .expect("write updated md");
+        assert!(reload_tab_from_disk_force(&mut state, tab_id, &mut tx));
+        state.doc_io_worker.flush();
+
+        state.appearance.text_scale = 1.75;
+        assert!(
+            state
+                .active_document_mut()
+                .expect("doc")
+                .sync_text_scale(1.75)
+        );
+
+        let heights_before =
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+            heights_before + 1,
+            "mid-flight zoom change must trigger fallback row height recomputation on apply"
+        );
+        let doc = state.active_document().expect("doc");
+        assert!((doc.cached_text_scale - 1.75).abs() < 1e-4);
+        let expected_heights = doc.blocks.all_row_heights(1.75);
+        assert_eq!(doc.cached_row_heights, expected_heights);
+
+        // Non-finite and non-positive scales fall back to 1.0.
+        for bad_scale in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -1.5] {
+            let doc = OpenDocument::new_with_text_scale(
+                "# Heading\n\nBody\n".to_owned(),
+                DocumentOrigin::File(path.clone()),
+                bad_scale,
+            );
+            assert!((doc.cached_text_scale - 1.0).abs() < 1e-6);
+
+            let prepared = PreparedReload::from_contents(
+                "# Heading\n\nBody\n".to_owned(),
+                DocumentMode::Preview,
+                1,
+                bad_scale,
+            );
+            match prepared.body {
+                PreparedReloadBody::Preview { text_scale, .. } => {
+                    assert!((text_scale - 1.0).abs() < 1e-6);
+                }
+                PreparedReloadBody::Source { .. } => panic!("expected preview reload"),
+            }
+        }
+
+        // Source-mode reload skips block height computation.
+        let heights_before_source =
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+        let source_prepared = PreparedReload::from_contents(
+            "# Heading\n\nBody\n".to_owned(),
+            DocumentMode::Source,
+            1,
+            2.0,
+        );
+        assert!(matches!(
+            source_prepared.body,
+            PreparedReloadBody::Source { .. }
+        ));
+        assert_eq!(
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+            heights_before_source
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_scaled_reload_ui_commit_before_vs_after() {
+        let dir =
+            std::env::temp_dir().join(format!("mdx-bench-scaled-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("big-5mb.md");
+        let big_md = generate_markdown_of_size(5 * 1024 * 1024);
+        std::fs::write(&path, &big_md).expect("write 5MB fixture");
+
+        for (label, scale) in [("1.5x_app", 1.5_f32), ("2.0x_system", 2.0_f32)] {
+            // Simulate BEFORE: worker prepared reload at hardcoded 1.0 while doc is at `scale`.
+            let mut doc_before =
+                OpenDocument::file_with_text_scale(big_md.clone(), path.clone(), scale);
+            let prepared_before = PreparedReload::from_contents(
+                big_md.clone(),
+                DocumentMode::Preview,
+                doc_before.next_block_id,
+                1.0,
+            );
+            let heights_before_count =
+                crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+            let t_before = std::time::Instant::now();
+            let _retired = doc_before.apply_prepared_reload(prepared_before);
+            let before_ui_commit = t_before.elapsed();
+            assert_eq!(
+                crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+                heights_before_count + 1
+            );
+
+            // Measure AFTER: worker prepares reload at active `scale`.
+            let mut doc_after =
+                OpenDocument::file_with_text_scale(big_md.clone(), path.clone(), scale);
+            let prepared_after = PreparedReload::from_contents(
+                big_md.clone(),
+                DocumentMode::Preview,
+                doc_after.next_block_id,
+                scale,
+            );
+            let heights_after_count =
+                crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+            let t_after = std::time::Instant::now();
+            let _retired = doc_after.apply_prepared_reload(prepared_after);
+            let after_ui_commit = t_after.elapsed();
+            assert_eq!(
+                crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+                heights_after_count
+            );
+
+            eprintln!(
+                "BENCH SCALED RELOAD ({label}, 5MB): before_ui_commit={:.3}ms after_ui_commit={:.3}ms",
+                before_ui_commit.as_secs_f64() * 1000.0,
+                after_ui_commit.as_secs_f64() * 1000.0,
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn open_external_paths_async_batches_config_and_discards_closed_window() {
         let dir = std::env::temp_dir().join(format!("mdx-doc-io-ext-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -11998,6 +13168,363 @@ let c = 3;
         assert_eq!(state.tabs.len(), 3);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_external_paths_scaling_avoids_quadratic_ui_canonicalize() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+
+        let mut initial_files = Vec::new();
+        for i in 0..16 {
+            let p = dir.path().join(format!("existing-{i}.md"));
+            std::fs::write(&p, format!("# Existing {i}\n")).expect("write existing");
+            initial_files.push(p);
+        }
+        let mut new_files = Vec::new();
+        for i in 0..8 {
+            let p = dir.path().join(format!("new-{i}.md"));
+            std::fs::write(&p, format!("# New {i}\n")).expect("write new");
+            new_files.push(p);
+        }
+
+        let mut state = State {
+            force_async_doc_io: true,
+            ..Default::default()
+        };
+        state.load_config(cfg_path, None);
+        let mut tx = Tx::default();
+
+        // Opening the first batch when no tabs have cached canonical paths yet
+        // should perform zero UI-thread canonicalize calls.
+        let before_initial = windows::canonicalize_count_on_current_thread();
+        windows::open_external_paths(&mut state, &initial_files, &mut tx);
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_initial,
+            "initial open_external_paths with no open file tabs should not canonicalize on UI thread"
+        );
+        state.doc_io_worker.flush();
+        let before_apply_initial = windows::canonicalize_count_on_current_thread();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_apply_initial,
+            "apply_completed_document_io must not canonicalize on UI thread"
+        );
+        assert_eq!(state.tabs.len(), initial_files.len());
+        for tab in &state.tabs {
+            assert!(
+                tab.as_document()
+                    .and_then(OpenDocument::canonical_path)
+                    .is_some(),
+                "worker-opened documents should cache canonical_path"
+            );
+        }
+
+        // Opening N new files across T open tabs should canonicalize each
+        // incoming path at most once (O(N), not O(N * T)).
+        let before_new = windows::canonicalize_count_on_current_thread();
+        windows::open_external_paths(&mut state, &new_files, &mut tx);
+        let ui_canon_calls = windows::canonicalize_count_on_current_thread() - before_new;
+        assert!(
+            ui_canon_calls <= new_files.len(),
+            "expected at most {} UI-thread canonicalize calls, got {ui_canon_calls}",
+            new_files.len()
+        );
+        state.doc_io_worker.flush();
+        let before_apply_new = windows::canonicalize_count_on_current_thread();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_apply_new,
+            "open_document_in_tab via apply_completed_document_io must perform zero UI-thread canonicalize calls"
+        );
+        assert_eq!(state.tabs.len(), initial_files.len() + new_files.len());
+
+        // Re-opening already open files by exact raw path should perform zero UI-thread canonicalize calls.
+        let before_raw = windows::canonicalize_count_on_current_thread();
+        windows::open_external_paths(&mut state, &initial_files, &mut tx);
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_raw,
+            "raw-path deduplication must not canonicalize on UI thread"
+        );
+        assert_eq!(state.tabs.len(), initial_files.len() + new_files.len());
+
+        // Clean-tab load_file_with_persist_policy must check is_dirty before path matching
+        // and perform zero UI-thread canonicalize calls.
+        let extra = dir.path().join("extra.md");
+        std::fs::write(&extra, "# Extra\n").expect("write extra");
+        let before_clean_load = windows::canonicalize_count_on_current_thread();
+        assert!(load_file_with_persist_policy(
+            &mut state,
+            &extra,
+            OpenPersistPolicy::None
+        ));
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_clean_load,
+            "load_file_with_persist_policy with only clean tabs must not canonicalize on UI thread"
+        );
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(state.tabs.len(), initial_files.len() + new_files.len() + 1);
+    }
+
+    #[test]
+    fn canonical_path_deduplicates_aliases_and_symlinks_across_clean_and_dirty_tabs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).expect("create sub dir");
+
+        let real_doc = dir.path().join("note.md");
+        std::fs::write(&real_doc, "# Original\n").expect("write real doc");
+        let alias_doc = sub.join("..").join("note.md");
+
+        #[cfg(unix)]
+        let link_doc = {
+            let link = dir.path().join("note-link.md");
+            std::os::unix::fs::symlink(&real_doc, &link).expect("create symlink");
+            link
+        };
+
+        let mut state = State {
+            force_async_doc_io: true,
+            ..Default::default()
+        };
+        let mut tx = Tx::default();
+
+        // Open real_doc asynchronously so worker populates canonical_path.
+        assert!(load_file_with_persist_policy(
+            &mut state,
+            &real_doc,
+            OpenPersistPolicy::None
+        ));
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(
+            state.tabs[0]
+                .as_document()
+                .and_then(OpenDocument::canonical_path),
+            std::fs::canonicalize(&real_doc).ok().as_deref()
+        );
+
+        // open_external_paths with alias (and symlink on unix) deduplicates to the existing tab.
+        windows::open_external_paths(&mut state, std::slice::from_ref(&alias_doc), &mut tx);
+        assert_eq!(state.tabs.len(), 1);
+        #[cfg(unix)]
+        {
+            windows::open_external_paths(&mut state, std::slice::from_ref(&link_doc), &mut tx);
+            assert_eq!(state.tabs.len(), 1);
+        }
+
+        // Clean tab: load_file_with_persist_policy with alias reloads via worker with zero UI canonicalize.
+        std::fs::write(&real_doc, "# Disk Update\n").expect("update real doc");
+        let before_clean = windows::canonicalize_count_on_current_thread();
+        #[cfg(unix)]
+        let clean_target = &link_doc;
+        #[cfg(not(unix))]
+        let clean_target = &alias_doc;
+        assert!(load_file_with_persist_policy(
+            &mut state,
+            clean_target,
+            OpenPersistPolicy::None
+        ));
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_clean,
+            "clean-tab load_file_with_persist_policy must perform zero UI canonicalize calls"
+        );
+        state.doc_io_worker.flush();
+        let before_apply = windows::canonicalize_count_on_current_thread();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_apply,
+            "open_document_in_tab deduplication must perform zero UI canonicalize calls"
+        );
+        assert_eq!(state.tabs.len(), 1);
+        assert!(
+            state.tabs[0]
+                .as_document()
+                .unwrap()
+                .markdown_text()
+                .contains("Disk Update")
+        );
+
+        // Dirty tab: load_file_with_persist_policy with alias/symlink activates existing dirty tab
+        // immediately without enqueueing worker I/O and preserves unsaved edits.
+        {
+            let doc = state.tabs[0].as_document_mut().unwrap();
+            doc.mode = DocumentMode::Source;
+            doc.edit.text = "# Unsaved Edits\n".to_owned();
+            doc.edit_rev += 1;
+            doc.cached_dirty = true;
+        }
+        let other = dir.path().join("other.md");
+        std::fs::write(&other, "# Other\n").expect("write other");
+        assert!(load_file_with_persist_policy(
+            &mut state,
+            &other,
+            OpenPersistPolicy::None
+        ));
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(state.tabs.len(), 2);
+        assert_eq!(state.active, 1);
+
+        let jobs_before = state.doc_io_worker.jobs_completed();
+        let before_dirty = windows::canonicalize_count_on_current_thread();
+        assert!(load_file_with_persist_policy(
+            &mut state,
+            &alias_doc,
+            OpenPersistPolicy::None
+        ));
+        assert!(
+            windows::canonicalize_count_on_current_thread() - before_dirty <= 1,
+            "dirty-tab alias match should canonicalize incoming path at most once"
+        );
+        assert_eq!(state.active, 0, "should activate the dirty tab");
+        assert_eq!(state.tabs.len(), 2);
+        assert!(
+            !state.doc_io_worker.has_pending_or_in_flight(),
+            "dirty-tab activation must not enqueue disk I/O"
+        );
+        assert_eq!(state.doc_io_worker.jobs_completed(), jobs_before);
+        assert_eq!(
+            state.tabs[0].as_document().unwrap().markdown_text(),
+            "# Unsaved Edits\n"
+        );
+    }
+
+    #[test]
+    fn save_as_updates_cached_canonical_path_and_deduplicates_subsequent_opens() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).expect("create sub dir");
+
+        let saved_path = dir.path().join("saved.md");
+        let alias_path = sub.join("..").join("saved.md");
+
+        let mut state = State {
+            force_async_doc_io: true,
+            ..Default::default()
+        };
+        let mut tx = Tx::default();
+
+        // Start with an untitled document and save it to saved_path.
+        open_blank_document(&mut state);
+        {
+            let doc = state.tabs[0].as_document_mut().unwrap();
+            doc.edit.text = "# Saved Doc\n".to_owned();
+            doc.edit_rev += 1;
+            doc.cached_dirty = true;
+        }
+        let tab_id = state.tabs[0].id;
+        assert!(write_document_to_path_for_tab(
+            &mut state,
+            tab_id,
+            saved_path.clone()
+        ));
+        state.doc_save_worker.flush();
+        let before_apply = windows::canonicalize_count_on_current_thread();
+        assert!(state.apply_completed_document_saves(&mut tx));
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_apply,
+            "apply_completed_document_saves must not canonicalize on UI thread"
+        );
+        assert_eq!(
+            state.tabs[0]
+                .as_document()
+                .and_then(OpenDocument::canonical_path),
+            std::fs::canonicalize(&saved_path).ok().as_deref()
+        );
+
+        // Opening via alias deduplicates to the saved tab.
+        windows::open_external_paths(&mut state, std::slice::from_ref(&alias_path), &mut tx);
+        assert_eq!(state.tabs.len(), 1);
+
+        // Saving a second tab onto the alias path removes the duplicate tab with zero UI canonicalize.
+        open_blank_document(&mut state);
+        assert_eq!(state.tabs.len(), 2);
+        let second_tab_id = state.tabs[1].id;
+        {
+            let doc = state.tabs[1].as_document_mut().unwrap();
+            doc.edit.text = "# Overwritten\n".to_owned();
+            doc.edit_rev += 1;
+            doc.cached_dirty = true;
+        }
+        assert!(write_document_to_path_for_tab(
+            &mut state,
+            second_tab_id,
+            alias_path
+        ));
+        state.doc_save_worker.flush();
+        let before_dedup_save = windows::canonicalize_count_on_current_thread();
+        assert!(state.apply_completed_document_saves(&mut tx));
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_dedup_save,
+            "Save As duplicate-tab removal must not canonicalize on UI thread"
+        );
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(state.tabs[0].id, second_tab_id);
+        assert_eq!(
+            state.tabs[0]
+                .as_document()
+                .and_then(OpenDocument::canonical_path),
+            std::fs::canonicalize(&saved_path).ok().as_deref()
+        );
+    }
+
+    #[test]
+    fn reload_completion_uses_cached_canonical_path_with_zero_ui_canonicalize() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("reload.md");
+        std::fs::write(&file, "# V1\n").expect("write v1");
+
+        let mut state = State {
+            force_async_doc_io: true,
+            ..Default::default()
+        };
+        let mut tx = Tx::default();
+
+        assert!(load_file_with_persist_policy(
+            &mut state,
+            &file,
+            OpenPersistPolicy::None
+        ));
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+        let tab_id = state.tabs[0].id;
+
+        std::fs::write(&file, "# V2\n").expect("write v2");
+        assert!(reload_tab_from_disk_force(&mut state, tab_id, &mut tx));
+        state.doc_io_worker.flush();
+
+        let before_reload_apply = windows::canonicalize_count_on_current_thread();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_reload_apply,
+            "reload completion must not canonicalize on UI thread"
+        );
+        assert!(
+            state.tabs[0]
+                .as_document()
+                .unwrap()
+                .markdown_text()
+                .contains("V2")
+        );
+        assert_eq!(
+            state.tabs[0]
+                .as_document()
+                .and_then(OpenDocument::canonical_path),
+            std::fs::canonicalize(&file).ok().as_deref()
+        );
     }
 
     #[test]
@@ -18556,5 +20083,584 @@ let c = 3;
         rt.update(|s, tx| assert!(open_document_mut(s).apply_undo(tx)));
         rt.frame(1.0 / 60.0);
         assert_eq!(table_total_rows(&rt), 1);
+    }
+
+    fn assert_doc_metadata_matches_full_rebuild(doc: &OpenDocument, context: &str) {
+        let expected = crate::document::compute_block_metadata(&doc.blocks, doc.cached_text_scale);
+        assert_eq!(
+            doc.cached_headings, expected.headings,
+            "cached_headings mismatch after {context}"
+        );
+        assert_eq!(
+            doc.cached_row_keys, expected.row_keys,
+            "cached_row_keys mismatch after {context}"
+        );
+        assert_eq!(
+            doc.cached_ordered_nums, expected.ordered_nums,
+            "cached_ordered_nums mismatch after {context}"
+        );
+        assert_eq!(
+            doc.cached_code_indices, expected.code_indices,
+            "cached_code_indices mismatch after {context}"
+        );
+        assert_eq!(
+            doc.cached_row_heights, expected.row_heights,
+            "cached_row_heights mismatch after {context}"
+        );
+        assert_eq!(
+            doc.cached_row_offsets, expected.row_offsets,
+            "cached_row_offsets mismatch after {context}"
+        );
+    }
+
+    #[test]
+    fn incremental_metadata_splice_matches_full_rebuild_across_all_structural_ops() {
+        let initial = "\
+# Intro
+
+Alpha paragraph
+
+1. First item
+2. Second item
+
+```rust
+let a = 1;
+```
+
+| Col A | Col B |
+| --- | --- |
+| 1 | 2 |
+
+Tail paragraph
+";
+        let path = temp_markdown("incremental-splice-ops", initial);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        rt.frame(0.0);
+
+        assert_doc_metadata_matches_full_rebuild(open_document(&rt.state), "initial load");
+
+        // 1. Enter split on "Alpha paragraph"
+        let alpha_id = open_document(&rt.state).blocks.id_at(1).unwrap();
+        click(&mut rt, &format!("rich-block-{alpha_id}"));
+        rt.key(KeyEvent {
+            key: Key::Home,
+            mods: Mods::default(),
+        });
+        for _ in 0..5 {
+            rt.key(KeyEvent {
+                key: Key::Right,
+                mods: Mods::default(),
+            });
+        }
+        let rev_before = open_document(&rt.state).structure_rev;
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ne!(open_document(&rt.state).structure_rev, rev_before);
+        assert_doc_metadata_matches_full_rebuild(open_document(&rt.state), "Enter split");
+
+        // 2. Backspace merge on the newly split paragraph
+        let split_right_id = open_document(&rt.state).blocks.id_at(2).unwrap();
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.block_revs.insert(split_right_id, 7);
+            doc.block_rects
+                .insert(split_right_id, [0.0, 0.0, 100.0, 20.0]);
+            doc.rich_field_doc_rects
+                .insert(split_right_id, [0.0, 0.0, 100.0, 20.0]);
+            doc.table_cell_doc_rects
+                .insert(split_right_id, Default::default());
+            doc.block_doc_y.insert(split_right_id, 42.0);
+        });
+        rt.key(KeyEvent {
+            key: Key::Backspace,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        {
+            let doc = open_document(&rt.state);
+            assert_doc_metadata_matches_full_rebuild(doc, "Backspace merge");
+            assert!(!doc.block_revs.contains_key(&split_right_id));
+            assert!(!doc.block_rects.contains_key(&split_right_id));
+            assert!(!doc.rich_field_doc_rects.contains_key(&split_right_id));
+            assert!(!doc.table_cell_doc_rects.contains_key(&split_right_id));
+            assert!(!doc.block_doc_y.contains_key(&split_right_id));
+        }
+
+        // 3. Tab indent & Backspace outdent on second numbered list item
+        let second_item_id = open_document(&rt.state).blocks.id_at(3).unwrap();
+        click(&mut rt, &format!("rich-block-{second_item_id}"));
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_doc_metadata_matches_full_rebuild(open_document(&rt.state), "Tab list indent");
+
+        rt.key(KeyEvent {
+            key: Key::Home,
+            mods: Mods::default(),
+        });
+        rt.key(KeyEvent {
+            key: Key::Backspace,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_doc_metadata_matches_full_rebuild(open_document(&rt.state), "Backspace outdent");
+
+        // 4. Rule conversion (`---` + Enter) and Fence conversion (`` ```py `` + Enter)
+        let tail_idx = open_document(&rt.state).blocks.len() - 1;
+        let tail_id = open_document(&rt.state).blocks.id_at(tail_idx).unwrap();
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(tail_id)
+            {
+                edit.text = "---".to_owned();
+                edit.set_caret(3);
+            }
+            doc.focus_rich_block(tail_id, Some(3));
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_doc_metadata_matches_full_rebuild(open_document(&rt.state), "Rule conversion");
+
+        let after_rule_id = open_document(&rt.state)
+            .blocks
+            .id_at(open_document(&rt.state).blocks.len() - 1)
+            .unwrap();
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            if let Some(EditorBlock::Rich { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(after_rule_id)
+            {
+                edit.text = "```py".to_owned();
+                edit.set_caret(5);
+            }
+            doc.focus_rich_block(after_rule_id, Some(5));
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_doc_metadata_matches_full_rebuild(open_document(&rt.state), "Fence conversion");
+
+        // 5. Slash command, format change, table row add, block move, duplicate, delete, splice undo/redo
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+
+            // Slash command on block 1 -> Heading 2
+            let b1_id = doc.blocks.id_at(1).unwrap();
+            doc.apply_slash_command(
+                b1_id,
+                crate::slash::SlashCommand::Heading2,
+                crate::i18n::Language::En,
+                tx,
+            );
+            assert_doc_metadata_matches_full_rebuild(doc, "slash command");
+
+            // Format change back to Paragraph
+            if let Some(EditorBlock::Rich { kind, .. }) = doc.blocks.materialize_mut(1) {
+                *kind = RichBlockKind::Paragraph;
+            }
+            doc.refresh_block_metadata();
+            assert_doc_metadata_matches_full_rebuild(doc, "format change");
+
+            // Table row add
+            let table_id = doc.blocks.first_table_id().unwrap();
+            if let Some(EditorBlock::Table { table, .. }) =
+                doc.blocks.materialize_by_id_mut(table_id)
+            {
+                let cols = table.headers.len();
+                table
+                    .rows
+                    .push((0..cols).map(|_| rune::TextEdit::new("cell")).collect());
+            }
+            doc.refresh_block_metadata();
+            assert_doc_metadata_matches_full_rebuild(doc, "table row add");
+
+            // Block move
+            let rev_before_move = doc.structure_rev;
+            doc.move_block_slot(1, 3);
+            assert_ne!(doc.structure_rev, rev_before_move);
+            assert_doc_metadata_matches_full_rebuild(doc, "block move");
+
+            // Block duplicate
+            doc.duplicate_editor_block(1);
+            assert_doc_metadata_matches_full_rebuild(doc, "block duplicate");
+
+            // Block delete
+            doc.delete_editor_block(1);
+            assert_doc_metadata_matches_full_rebuild(doc, "block delete");
+
+            // Multi-block splice + undo + redo
+            let tok = doc.begin_splice_history(1, 3);
+            let new_h_id = doc.alloc_block_id();
+            doc.blocks.splice_blocks(
+                1,
+                2,
+                vec![EditorBlock::Rich {
+                    id: new_h_id,
+                    kind: RichBlockKind::Heading(2),
+                    edit: crate::rich_md::new_rich_edit("Spliced Heading", Vec::new()),
+                }],
+            );
+            doc.refresh_block_metadata();
+            doc.mark_blocks_modified();
+            doc.finish_splice_history(tok, 2);
+            assert_doc_metadata_matches_full_rebuild(doc, "multi-block splice");
+
+            assert!(doc.apply_undo(tx));
+            assert_doc_metadata_matches_full_rebuild(doc, "splice undo");
+
+            assert!(doc.apply_redo(tx));
+            assert_doc_metadata_matches_full_rebuild(doc, "splice redo");
+        });
+    }
+
+    #[test]
+    fn incremental_metadata_splice_preserves_untouched_row_keys_and_skips_raw_rescans_at_scale_125()
+    {
+        let mut md = String::new();
+        for i in 0..50 {
+            md.push_str(&format!(
+                "## Section {i}\n\nParagraph {i} with some text content.\n\n1. Item {i}a\n2. Item {i}b\n\n"
+            ));
+        }
+
+        let mut doc = OpenDocument::file(md, PathBuf::from("scaled-splice.md"));
+        assert_eq!(doc.blocks.len(), 200);
+        assert!(doc.sync_text_scale(1.25));
+        assert_doc_metadata_matches_full_rebuild(&doc, "initial scale 1.25");
+
+        let untouched_before_idx = 10;
+        let untouched_after_idx = 180;
+
+        // 1. Enter split at index 101 (Paragraph 25)
+        let split_idx = 101;
+        let key_ptr_before = doc.cached_row_keys[untouched_before_idx].as_ptr();
+        let key_ptr_after = doc.cached_row_keys[untouched_after_idx].as_ptr();
+        doc.blocks.reset_raw_height_scan_count();
+
+        let new_id = doc.alloc_block_id();
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(split_idx) {
+            let (left, right) = crate::rich_md::split_rich_edit(edit, 9);
+            *edit = left;
+            doc.blocks.insert_block(
+                split_idx + 1,
+                EditorBlock::Rich {
+                    id: new_id,
+                    kind: RichBlockKind::Paragraph,
+                    edit: right,
+                },
+            );
+        }
+        doc.refresh_block_metadata();
+
+        assert_eq!(
+            doc.cached_row_keys[untouched_before_idx].as_ptr(),
+            key_ptr_before,
+            "Enter split must not reallocate untouched row keys before the edit"
+        );
+        assert_eq!(
+            doc.cached_row_keys[untouched_after_idx + 1].as_ptr(),
+            key_ptr_after,
+            "Enter split must not reallocate untouched row keys after the edit"
+        );
+        assert!(
+            doc.blocks.raw_height_scan_count() <= 1,
+            "Enter split rescanned {} Raw blocks at scale 1.25 (expected <= 1 for adjacent new_end)",
+            doc.blocks.raw_height_scan_count()
+        );
+        assert_doc_metadata_matches_full_rebuild(&doc, "Enter split at scale 1.25");
+
+        // 2. Backspace merge at index 102 back into 101
+        let key_ptr_before = doc.cached_row_keys[untouched_before_idx].as_ptr();
+        let key_ptr_after = doc.cached_row_keys[untouched_after_idx + 1].as_ptr();
+        doc.blocks.reset_raw_height_scan_count();
+
+        let removed = doc.blocks.remove_block_taking(split_idx + 1);
+        if let (
+            Some(EditorBlock::Rich { edit: left, .. }),
+            Some(EditorBlock::Rich { edit: right, .. }),
+        ) = (doc.blocks.materialize_mut(split_idx), removed)
+        {
+            crate::rich_md::merge_rich_edits(left, &right);
+        }
+        doc.refresh_block_metadata();
+
+        assert_eq!(
+            doc.cached_row_keys[untouched_before_idx].as_ptr(),
+            key_ptr_before,
+            "Backspace merge must not reallocate untouched row keys before the edit"
+        );
+        assert_eq!(
+            doc.cached_row_keys[untouched_after_idx].as_ptr(),
+            key_ptr_after,
+            "Backspace merge must not reallocate untouched row keys after the edit"
+        );
+        assert!(
+            doc.blocks.raw_height_scan_count() <= 1,
+            "Backspace merge rescanned {} Raw blocks at scale 1.25 (expected <= 1)",
+            doc.blocks.raw_height_scan_count()
+        );
+        assert_doc_metadata_matches_full_rebuild(&doc, "Backspace merge at scale 1.25");
+
+        // 3. Tab indent at index 103 (numbered list item)
+        let list_idx = 103;
+        let vec_ptr_before = doc.cached_row_keys.as_ptr();
+        let key_ptr_before = doc.cached_row_keys[untouched_before_idx].as_ptr();
+        let key_ptr_after = doc.cached_row_keys[untouched_after_idx].as_ptr();
+        doc.blocks.reset_raw_height_scan_count();
+
+        if let Some(EditorBlock::Rich { kind, .. }) = doc.blocks.materialize_mut(list_idx)
+            && let Some(lvl) = kind.list_level()
+        {
+            *kind = kind.with_list_level(lvl + 1);
+        }
+        doc.refresh_block_metadata();
+
+        assert_eq!(
+            doc.cached_row_keys.as_ptr(),
+            vec_ptr_before,
+            "Tab indent must update cached_row_keys in place without reallocating the Vec"
+        );
+        assert_eq!(
+            doc.cached_row_keys[untouched_before_idx].as_ptr(),
+            key_ptr_before
+        );
+        assert_eq!(
+            doc.cached_row_keys[untouched_after_idx].as_ptr(),
+            key_ptr_after
+        );
+        assert!(
+            doc.blocks.raw_height_scan_count() <= 1,
+            "Tab indent rescanned {} Raw blocks at scale 1.25 (expected <= 1)",
+            doc.blocks.raw_height_scan_count()
+        );
+        assert_doc_metadata_matches_full_rebuild(&doc, "Tab indent at scale 1.25");
+    }
+
+    #[test]
+    fn incremental_metadata_splice_edge_cases() {
+        // 1. Heading collision suffixes (h2-...-0, h2-...-1, h2-...-2)
+        let md = "## Dup\n\nPara\n\n## Dup\n\n```rs\nlet x = 1;\n```\n\n1. A\n2. B\n\nMiddle\n\n1. C\n2. D\n\n```rs\nlet y = 2;\n```\n";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("edge-cases.md"));
+        assert_doc_metadata_matches_full_rebuild(&doc, "edge cases initial");
+        assert!(doc.cached_headings[0].key.ends_with("-0"));
+        assert!(doc.cached_headings[1].key.ends_with("-1"));
+
+        // Insert another "## Dup" at index 0 -> shifts existing -0/-1 to -1/-2
+        let new_h = doc.alloc_block_id();
+        doc.blocks.insert_block(
+            0,
+            EditorBlock::Rich {
+                id: new_h,
+                kind: RichBlockKind::Heading(2),
+                edit: crate::rich_md::new_rich_edit("Dup", Vec::new()),
+            },
+        );
+        doc.refresh_block_metadata();
+        assert_eq!(doc.cached_headings.len(), 3);
+        assert!(doc.cached_headings[0].key.ends_with("-0"));
+        assert!(doc.cached_headings[1].key.ends_with("-1"));
+        assert!(doc.cached_headings[2].key.ends_with("-2"));
+        assert_doc_metadata_matches_full_rebuild(&doc, "insert colliding heading");
+
+        // Remove first colliding heading -> shifts -1/-2 back to -0/-1
+        doc.blocks.remove_block(0);
+        doc.refresh_block_metadata();
+        assert_eq!(doc.cached_headings.len(), 2);
+        assert!(doc.cached_headings[0].key.ends_with("-0"));
+        assert!(doc.cached_headings[1].key.ends_with("-1"));
+        assert_doc_metadata_matches_full_rebuild(&doc, "remove colliding heading");
+
+        // 2. Adjacent gap change at new_end: convert heading at idx 0 to paragraph (changes gap before Para at idx 1)
+        if let Some(EditorBlock::Rich { kind, .. }) = doc.blocks.materialize_mut(0) {
+            *kind = RichBlockKind::Paragraph;
+        }
+        doc.refresh_block_metadata();
+        assert_doc_metadata_matches_full_rebuild(&doc, "adjacent gap change at new_end");
+
+        // 3. Ordered list counter resets across non-list blocks:
+        // Remove "Middle" (now at idx 6) so [1. A, 2. B] and [1. C, 2. D] merge into [1, 2, 3, 4]
+        assert_eq!(doc.cached_ordered_nums[4], Some(1));
+        assert_eq!(doc.cached_ordered_nums[5], Some(2));
+        assert_eq!(doc.cached_ordered_nums[6], None);
+        assert_eq!(doc.cached_ordered_nums[7], Some(1));
+        assert_eq!(doc.cached_ordered_nums[8], Some(2));
+
+        doc.blocks.remove_block(6);
+        doc.refresh_block_metadata();
+        assert_eq!(
+            &doc.cached_ordered_nums[4..8],
+            &[Some(1), Some(2), Some(3), Some(4)]
+        );
+        assert_doc_metadata_matches_full_rebuild(
+            &doc,
+            "ordered list merge across removed non-list",
+        );
+
+        // Re-insert a non-list paragraph at idx 6 -> splits back into [1, 2] and [1, 2]
+        let sep_id = doc.alloc_block_id();
+        doc.blocks.insert_block(
+            6,
+            EditorBlock::Rich {
+                id: sep_id,
+                kind: RichBlockKind::Paragraph,
+                edit: crate::rich_md::new_rich_edit("Separator", Vec::new()),
+            },
+        );
+        doc.refresh_block_metadata();
+        assert_eq!(
+            &doc.cached_ordered_nums[4..9],
+            &[Some(1), Some(2), None, Some(1), Some(2)]
+        );
+        assert_doc_metadata_matches_full_rebuild(&doc, "ordered list split by inserted non-list");
+
+        // 4. Code index shifts after inserting and deleting a code block
+        let code_idx_first = 3;
+        let code_idx_last = doc.blocks.len() - 1;
+        assert_eq!(doc.cached_code_indices[code_idx_first], Some(0));
+        assert_eq!(doc.cached_code_indices[code_idx_last], Some(1));
+
+        let new_code_id = doc.alloc_block_id();
+        doc.blocks.insert_block(
+            0,
+            EditorBlock::Code {
+                id: new_code_id,
+                language: Some("rs".to_owned()),
+                fence: crate::blocks::FenceKind::Fenced {
+                    marker: '`',
+                    len: 3,
+                    info: "rs".to_owned(),
+                    indent: String::new(),
+                },
+                edit: rune::TextEdit::new("let z = 3;"),
+            },
+        );
+        doc.refresh_block_metadata();
+        assert_eq!(doc.cached_code_indices[0], Some(0));
+        assert_eq!(doc.cached_code_indices[code_idx_first + 1], Some(1));
+        assert_eq!(doc.cached_code_indices[code_idx_last + 1], Some(2));
+        assert_doc_metadata_matches_full_rebuild(&doc, "insert code block shift");
+
+        doc.blocks.remove_block(0);
+        doc.refresh_block_metadata();
+        assert_eq!(doc.cached_code_indices[code_idx_first], Some(0));
+        assert_eq!(doc.cached_code_indices[code_idx_last], Some(1));
+        assert_doc_metadata_matches_full_rebuild(&doc, "remove code block shift");
+
+        // 5. refresh_single_block_metadata clears matching single-block delta
+        let para_id = doc.blocks.id_at(1).unwrap();
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(para_id) {
+            edit.text.push_str(" edited");
+        }
+        doc.refresh_single_block_metadata(para_id);
+        assert_eq!(
+            doc.blocks.take_pending_metadata_delta(),
+            crate::doc_store::PendingMetadataDelta::None
+        );
+
+        // 6. clear() falls back to full rebuild cleanly
+        doc.blocks.clear();
+        doc.refresh_block_metadata();
+        assert_doc_metadata_matches_full_rebuild(&doc, "after clear");
+    }
+
+    #[test]
+    fn incremental_splice_metadata_refresh_outperforms_full_rebuild_on_large_doc() {
+        let mut md = String::new();
+        for i in 0..500 {
+            md.push_str(&format!(
+                "# Heading {i}\n\nParagraph {i} body text for benchmark.\n\n1. Numbered {i}a\n2. Numbered {i}b\n\n"
+            ));
+        }
+
+        let measure = |scale: f32,
+                       use_full_rebuild: bool|
+         -> (std::time::Duration, std::time::Duration) {
+            let mut doc = OpenDocument::file(md.clone(), PathBuf::from("large_splice_bench.md"));
+            assert_eq!(doc.blocks.len(), 2000);
+            if (scale - 1.0).abs() >= 1e-4 {
+                doc.sync_text_scale(scale);
+            }
+            let target_idx = 1001; // Paragraph in the middle
+            let mut samples = Vec::with_capacity(120);
+
+            for i in 0..120 {
+                if i % 2 == 0 {
+                    // Simulate Enter split (materialize_mut + insert_block)
+                    let new_id = doc.alloc_block_id();
+                    if let Some(EditorBlock::Rich { edit, .. }) =
+                        doc.blocks.materialize_mut(target_idx)
+                    {
+                        let (left, right) =
+                            crate::rich_md::split_rich_edit(edit, 9.min(edit.text.len()));
+                        *edit = left;
+                        doc.blocks.insert_block(
+                            target_idx + 1,
+                            EditorBlock::Rich {
+                                id: new_id,
+                                kind: RichBlockKind::Paragraph,
+                                edit: right,
+                            },
+                        );
+                    }
+                } else {
+                    // Simulate Backspace merge (remove_block_taking + materialize_mut)
+                    let removed = doc.blocks.remove_block_taking(target_idx + 1);
+                    if let (
+                        Some(EditorBlock::Rich { edit: left, .. }),
+                        Some(EditorBlock::Rich { edit: right, .. }),
+                    ) = (doc.blocks.materialize_mut(target_idx), removed)
+                    {
+                        crate::rich_md::merge_rich_edits(left, &right);
+                    }
+                }
+
+                let start = std::time::Instant::now();
+                if use_full_rebuild {
+                    let metadata =
+                        crate::document::compute_block_metadata(&doc.blocks, doc.cached_text_scale);
+                    doc.apply_block_metadata(metadata);
+                } else {
+                    doc.refresh_block_metadata();
+                }
+                samples.push(start.elapsed());
+            }
+
+            samples.sort_unstable();
+            let median = samples[samples.len() / 2];
+            let p95 = samples[(samples.len() * 95) / 100];
+            (median, p95)
+        };
+
+        for scale in [1.0f32, 1.25f32] {
+            let (full_median, full_p95) = measure(scale, true);
+            let (inc_median, inc_p95) = measure(scale, false);
+            eprintln!(
+                "2000-block splice metadata refresh (scale={scale}, 120 ops): \
+                 full median={full_median:?} p95={full_p95:?} | \
+                 incremental median={inc_median:?} p95={inc_p95:?}"
+            );
+            assert!(
+                inc_median < full_median,
+                "expected incremental splice refresh ({inc_median:?}) to beat full rebuild ({full_median:?}) at scale={scale}"
+            );
+            assert!(
+                inc_p95 < full_p95,
+                "expected incremental splice p95 ({inc_p95:?}) to beat full rebuild p95 ({full_p95:?}) at scale={scale}"
+            );
+        }
     }
 }

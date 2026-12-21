@@ -2,7 +2,7 @@ use std::borrow::Cow;
 #[cfg(test)]
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::io;
 use std::ops::Range;
@@ -22,15 +22,22 @@ use crate::table::{TableEditState, parse_gfm_table, scan_gfm_table_metrics};
 use crate::{COLLAPSE_LINE_COUNT, COLLAPSED_CODE_HEIGHT};
 
 pub(crate) const MAX_CACHED_LIVE_BLOCKS: usize = 192;
+pub(crate) const MAX_CACHED_SEARCH_BYTES: usize = 2 * 1024 * 1024;
 
 #[cfg(test)]
 thread_local! {
     static RECORD_PARSE_ON_THREAD: Cell<usize> = const { Cell::new(0) };
+    static RECORD_ALL_ROW_HEIGHTS_ON_THREAD: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
 pub(crate) fn block_store_parse_count_on_current_thread() -> usize {
     RECORD_PARSE_ON_THREAD.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn block_store_all_row_heights_count_on_current_thread() -> usize {
+    RECORD_ALL_ROW_HEIGHTS_ON_THREAD.with(Cell::get)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -629,6 +636,118 @@ impl CachedSearchText {
             Self::Html(text) => SearchableBlock::Html { id, text },
         }
     }
+
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Rich(text) | Self::Code(text) | Self::Html(text) => text.len(),
+            Self::Table { headers, rows } => {
+                let header_bytes: usize = headers.iter().map(String::len).sum();
+                let row_bytes: usize = rows
+                    .iter()
+                    .flat_map(|row| row.iter())
+                    .map(String::len)
+                    .sum();
+                header_bytes + row_bytes
+            }
+        }
+    }
+}
+
+struct CachedSearchEntry {
+    text: CachedSearchText,
+    bytes: usize,
+    last_tick: u64,
+}
+
+struct SearchTextCache {
+    entries: HashMap<u64, CachedSearchEntry>,
+    total_bytes: usize,
+    max_bytes: usize,
+    tick: u64,
+}
+
+impl Default for SearchTextCache {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            max_bytes: MAX_CACHED_SEARCH_BYTES,
+            tick: 0,
+        }
+    }
+}
+
+impl SearchTextCache {
+    fn touch(&mut self, block_id: u64) -> bool {
+        if let Some(entry) = self.entries.get_mut(&block_id) {
+            self.tick = self.tick.wrapping_add(1);
+            entry.last_tick = self.tick;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn insert(&mut self, block_id: u64, text: CachedSearchText) {
+        let bytes = text.byte_len();
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        if let Some(prev) = self.entries.insert(
+            block_id,
+            CachedSearchEntry {
+                text,
+                bytes,
+                last_tick: tick,
+            },
+        ) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.evict_over_budget(Some(block_id));
+    }
+
+    fn evict_over_budget(&mut self, protected_id: Option<u64>) {
+        while self.total_bytes > self.max_bytes {
+            let evict_id = self
+                .entries
+                .iter()
+                .filter(|&(&cid, _)| Some(cid) != protected_id)
+                .min_by_key(|(_, entry)| entry.last_tick)
+                .map(|(&cid, _)| cid);
+            let Some(eid) = evict_id else {
+                break;
+            };
+            self.remove(eid);
+        }
+    }
+
+    fn remove(&mut self, block_id: u64) {
+        if let Some(removed) = self.entries.remove(&block_id) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+        self.tick = 0;
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, block_id: u64) -> bool {
+        self.entries.contains_key(&block_id)
+    }
+
+    #[cfg(test)]
+    fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes;
+        self.evict_over_budget(None);
+    }
 }
 
 pub(crate) enum SearchableTable<'a> {
@@ -696,19 +815,40 @@ impl<'a> SearchableBlock<'a> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MetadataSpliceDelta {
+    pub(crate) start: usize,
+    pub(crate) old_end: usize,
+    pub(crate) new_end: usize,
+    pub(crate) removed_ids: Vec<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PendingMetadataDelta {
+    None,
+    Full,
+    Splice(MetadataSpliceDelta),
+}
+
 pub(crate) struct BlockStore {
     raw_source: Arc<str>,
     ref_defs: String,
     ref_map: LinkRefMap,
     slots: Vec<BlockSlot>,
     id_to_index: HashMap<u64, usize>,
+    focused_candidates: HashSet<u64>,
     live_cache: RefCell<LazyBlockCache>,
-    search_cache: RefCell<HashMap<u64, CachedSearchText>>,
+    search_cache: RefCell<SearchTextCache>,
     touched: bool,
+    pending_metadata_delta: PendingMetadataDelta,
     #[cfg(test)]
     raw_materializations: Cell<usize>,
     #[cfg(test)]
     searchable_block_visits: Cell<usize>,
+    #[cfg(test)]
+    raw_height_scans: Cell<usize>,
+    #[cfg(test)]
+    focus_clear_visits: Cell<usize>,
 }
 
 impl BlockStore {
@@ -719,13 +859,19 @@ impl BlockStore {
             ref_map: LinkRefMap::default(),
             slots: Vec::new(),
             id_to_index: HashMap::new(),
+            focused_candidates: HashSet::new(),
             live_cache: RefCell::new(LazyBlockCache::default()),
-            search_cache: RefCell::new(HashMap::new()),
+            search_cache: RefCell::new(SearchTextCache::default()),
             touched: false,
+            pending_metadata_delta: PendingMetadataDelta::Full,
             #[cfg(test)]
             raw_materializations: Cell::new(0),
             #[cfg(test)]
             searchable_block_visits: Cell::new(0),
+            #[cfg(test)]
+            raw_height_scans: Cell::new(0),
+            #[cfg(test)]
+            focus_clear_visits: Cell::new(0),
         }
     }
 
@@ -1435,13 +1581,62 @@ impl BlockStore {
             ref_map,
             slots,
             id_to_index,
+            focused_candidates: HashSet::new(),
             live_cache: RefCell::new(LazyBlockCache::default()),
-            search_cache: RefCell::new(HashMap::new()),
+            search_cache: RefCell::new(SearchTextCache::default()),
             touched: false,
+            pending_metadata_delta: PendingMetadataDelta::Full,
             #[cfg(test)]
             raw_materializations: Cell::new(0),
             #[cfg(test)]
             searchable_block_visits: Cell::new(0),
+            #[cfg(test)]
+            raw_height_scans: Cell::new(0),
+            #[cfg(test)]
+            focus_clear_visits: Cell::new(0),
+        }
+    }
+
+    fn record_splice(&mut self, start: usize, old_end: usize, new_end: usize, removed_ids: &[u64]) {
+        match &mut self.pending_metadata_delta {
+            PendingMetadataDelta::Full => {}
+            PendingMetadataDelta::None => {
+                self.pending_metadata_delta = PendingMetadataDelta::Splice(MetadataSpliceDelta {
+                    start,
+                    old_end,
+                    new_end,
+                    removed_ids: removed_ids.to_vec(),
+                });
+            }
+            PendingMetadataDelta::Splice(prev) => {
+                let c_start = prev.start.min(start);
+                let l1_end = prev.new_end.max(old_end);
+                let c_old_end = prev.old_end + (l1_end - prev.new_end);
+                let c_new_end = new_end + (l1_end - old_end);
+                prev.start = c_start;
+                prev.old_end = c_old_end;
+                prev.new_end = c_new_end;
+                prev.removed_ids.extend_from_slice(removed_ids);
+            }
+        }
+    }
+
+    pub(crate) fn take_pending_metadata_delta(&mut self) -> PendingMetadataDelta {
+        std::mem::replace(&mut self.pending_metadata_delta, PendingMetadataDelta::None)
+    }
+
+    pub(crate) fn clear_pending_metadata_delta(&mut self) {
+        self.pending_metadata_delta = PendingMetadataDelta::None;
+    }
+
+    pub(crate) fn clear_matching_single_block_delta(&mut self, idx: usize) {
+        if let PendingMetadataDelta::Splice(delta) = &self.pending_metadata_delta
+            && delta.start == idx
+            && delta.old_end == idx + 1
+            && delta.new_end == idx + 1
+            && delta.removed_ids.is_empty()
+        {
+            self.pending_metadata_delta = PendingMetadataDelta::None;
         }
     }
 
@@ -1457,9 +1652,25 @@ impl BlockStore {
         self.ref_map.clear();
         self.slots.clear();
         self.id_to_index.clear();
+        self.focused_candidates.clear();
         self.live_cache.borrow_mut().clear();
         self.search_cache.borrow_mut().clear();
         self.touched = false;
+        self.pending_metadata_delta = PendingMetadataDelta::Full;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn raw_height_scan_count(&self) -> usize {
+        self.raw_height_scans.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_raw_height_scan_count(&self) {
+        self.raw_height_scans.set(0);
+    }
+
+    pub(crate) fn clear_search_cache(&self) {
+        self.search_cache.borrow_mut().clear();
     }
 
     #[cfg(test)]
@@ -1483,13 +1694,33 @@ impl BlockStore {
     }
 
     #[cfg(test)]
+    pub(crate) fn focus_clear_visit_count(&self) -> usize {
+        self.focus_clear_visits.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_focus_clear_visit_count(&self) {
+        self.focus_clear_visits.set(0);
+    }
+
+    #[cfg(test)]
     pub(crate) fn search_cache_len(&self) -> usize {
         self.search_cache.borrow().len()
     }
 
     #[cfg(test)]
     pub(crate) fn search_cache_contains(&self, block_id: u64) -> bool {
-        self.search_cache.borrow().contains_key(&block_id)
+        self.search_cache.borrow().contains_key(block_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn search_cache_bytes(&self) -> usize {
+        self.search_cache.borrow().total_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_search_cache_max_bytes(&self, max_bytes: usize) {
+        self.search_cache.borrow_mut().set_max_bytes(max_bytes);
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -1526,6 +1757,10 @@ impl BlockStore {
 
     pub(crate) fn is_table_at(&self, idx: usize) -> bool {
         self.slots.get(idx).is_some_and(BlockSlot::is_table)
+    }
+
+    pub(crate) fn is_list_at(&self, idx: usize) -> bool {
+        self.slots.get(idx).is_some_and(BlockSlot::is_list)
     }
 
     pub(crate) fn list_level_at(&self, idx: usize) -> Option<u8> {
@@ -1590,31 +1825,59 @@ impl BlockStore {
             .find_map(|s| s.is_rich().then_some(s.id()))
     }
 
+    fn step_ordered_counter(slot: &BlockSlot, counters: &mut [usize; 4]) -> Option<usize> {
+        if let Some(lvl) = slot.numbered_level() {
+            let s = (lvl as usize).min(3);
+            for counter in counters.iter_mut().skip(s + 1) {
+                *counter = 0;
+            }
+            counters[s] += 1;
+            Some(counters[s])
+        } else if slot.is_list() {
+            if let Some(lvl) = slot.list_level() {
+                let s = (lvl as usize).min(3);
+                for counter in counters.iter_mut().skip(s) {
+                    *counter = 0;
+                }
+            }
+            None
+        } else {
+            *counters = [0; 4];
+            None
+        }
+    }
+
     pub(crate) fn compute_ordered_numbers(&self) -> Vec<Option<usize>> {
         let mut nums = Vec::with_capacity(self.slots.len());
         let mut counters = [0usize; 4];
         for slot in &self.slots {
-            if let Some(lvl) = slot.numbered_level() {
-                let s = (lvl as usize).min(3);
-                for counter in counters.iter_mut().skip(s + 1) {
-                    *counter = 0;
-                }
-                counters[s] += 1;
-                nums.push(Some(counters[s]));
-            } else if slot.is_list() {
-                if let Some(lvl) = slot.list_level() {
-                    let s = (lvl as usize).min(3);
-                    for counter in counters.iter_mut().skip(s) {
-                        *counter = 0;
-                    }
-                }
-                nums.push(None);
-            } else {
-                counters = [0; 4];
-                nums.push(None);
-            }
+            nums.push(Self::step_ordered_counter(slot, &mut counters));
         }
         nums
+    }
+
+    pub(crate) fn update_ordered_numbers_range(
+        &self,
+        nums: &mut [Option<usize>],
+        start: usize,
+        end: usize,
+    ) {
+        let len = self.slots.len().min(nums.len());
+        let mut run_start = start.min(len);
+        while run_start > 0 && self.is_list_at(run_start - 1) {
+            run_start -= 1;
+        }
+        let mut run_end = end.min(len);
+        while run_end < len && self.is_list_at(run_end) {
+            run_end += 1;
+        }
+        let mut counters = [0usize; 4];
+        for (slot, num) in self.slots[run_start..run_end]
+            .iter()
+            .zip(&mut nums[run_start..run_end])
+        {
+            *num = Self::step_ordered_counter(slot, &mut counters);
+        }
     }
 
     pub(crate) fn collapsed_gap_at(&self, idx: usize) -> f32 {
@@ -1632,10 +1895,16 @@ impl BlockStore {
         let Some(slot) = self.slots.get(idx) else {
             return 0.0;
         };
+        #[cfg(test)]
+        if matches!(slot, BlockSlot::Raw(_)) && (sanitize_height_scale(scale) - 1.0).abs() >= 1e-4 {
+            self.raw_height_scans.set(self.raw_height_scans.get() + 1);
+        }
         self.collapsed_gap_at(idx) + slot.content_height(&self.raw_source, expanded_code, scale)
     }
 
     pub(crate) fn all_row_heights(&self, scale: f32) -> Vec<f32> {
+        #[cfg(test)]
+        RECORD_ALL_ROW_HEIGHTS_ON_THREAD.with(|c| c.set(c.get() + 1));
         (0..self.slots.len())
             .map(|i| self.estimate_slot_height(i, false, scale))
             .collect()
@@ -1758,8 +2027,11 @@ impl BlockStore {
                     }
                     return;
                 }
-                if let Some(cached) = self.search_cache.borrow().get(&meta.id) {
-                    visit(cached.as_searchable(meta.id));
+                if self.search_cache.borrow_mut().touch(meta.id) {
+                    let cache = self.search_cache.borrow();
+                    if let Some(entry) = cache.entries.get(&meta.id) {
+                        visit(entry.text.as_searchable(meta.id));
+                    }
                     return;
                 }
                 let raw = self.raw_source.get(meta.block_range.clone()).unwrap_or("");
@@ -1773,9 +2045,15 @@ impl BlockStore {
                         .set(self.raw_materializations.get() + 1);
                     let block = materialize_raw_block(meta, &self.raw_source, &self.ref_map);
                     if let Some(cached) = CachedSearchText::from_editor_block(block) {
-                        self.search_cache.borrow_mut().insert(meta.id, cached);
-                        if let Some(entry) = self.search_cache.borrow().get(&meta.id) {
-                            visit(entry.as_searchable(meta.id));
+                        let fits_budget = cached.byte_len() <= self.search_cache.borrow().max_bytes;
+                        if fits_budget {
+                            self.search_cache.borrow_mut().insert(meta.id, cached);
+                            let cache = self.search_cache.borrow();
+                            if let Some(entry) = cache.entries.get(&meta.id) {
+                                visit(entry.text.as_searchable(meta.id));
+                            }
+                        } else {
+                            visit(cached.as_searchable(meta.id));
                         }
                     }
                 }
@@ -1804,9 +2082,13 @@ impl BlockStore {
     }
 
     pub(crate) fn materialize_mut(&mut self, idx: usize) -> Option<&mut EditorBlock> {
-        let slot = self.slots.get_mut(idx)?;
+        if idx >= self.slots.len() {
+            return None;
+        }
+        self.record_splice(idx, idx + 1, idx + 1, &[]);
+        let slot = &mut self.slots[idx];
         if let BlockSlot::Raw(meta) = slot {
-            self.search_cache.borrow_mut().remove(&meta.id);
+            self.search_cache.borrow_mut().remove(meta.id);
             let block = self
                 .live_cache
                 .borrow_mut()
@@ -1817,7 +2099,12 @@ impl BlockStore {
             *slot = BlockSlot::Edited(Box::new(block));
         }
         match slot {
-            BlockSlot::Edited(block) => Some(block),
+            BlockSlot::Edited(block) => {
+                if is_focusable_block(block) {
+                    self.focused_candidates.insert(block.id());
+                }
+                Some(block)
+            }
             BlockSlot::Raw(_) => unreachable!(),
         }
     }
@@ -1854,34 +2141,52 @@ impl BlockStore {
             for slot in self.slots.drain(pos..end) {
                 let id = slot.id();
                 cache.entries.remove(&id);
-                search_cache.remove(&id);
+                search_cache.remove(id);
                 self.id_to_index.remove(&id);
+                self.focused_candidates.remove(&id);
                 removed_ids.push(id);
             }
         }
+        let replacement_len = replacement.len();
         let replacement_slots: Vec<BlockSlot> = replacement
             .into_iter()
-            .map(|b| BlockSlot::Edited(Box::new(b)))
+            .map(|b| {
+                if block_has_focus(&b) {
+                    self.focused_candidates.insert(b.id());
+                }
+                BlockSlot::Edited(Box::new(b))
+            })
             .collect();
         self.slots.splice(pos..pos, replacement_slots);
         self.reindex_from(pos);
         self.touched = true;
+        if end != pos || replacement_len > 0 {
+            self.record_splice(pos, end, pos + replacement_len, &removed_ids);
+        }
         removed_ids
     }
 
     pub(crate) fn insert_block(&mut self, idx: usize, block: EditorBlock) {
         let pos = idx.min(self.slots.len());
+        if block_has_focus(&block) {
+            self.focused_candidates.insert(block.id());
+        }
         self.slots.insert(pos, BlockSlot::Edited(Box::new(block)));
         self.reindex_from(pos);
         self.touched = true;
+        self.record_splice(pos, pos, pos + 1, &[]);
     }
 
     pub(crate) fn push_block(&mut self, block: EditorBlock) {
         let pos = self.slots.len();
         let id = block.id();
+        if block_has_focus(&block) {
+            self.focused_candidates.insert(id);
+        }
         self.slots.push(BlockSlot::Edited(Box::new(block)));
         self.id_to_index.insert(id, pos);
         self.touched = true;
+        self.record_splice(pos, pos, pos + 1, &[]);
     }
 
     pub(crate) fn replace_block(&mut self, idx: usize, block: EditorBlock) -> Option<u64> {
@@ -1890,13 +2195,24 @@ impl BlockStore {
         self.live_cache.borrow_mut().entries.remove(&old_id);
         {
             let mut search_cache = self.search_cache.borrow_mut();
-            search_cache.remove(&old_id);
-            search_cache.remove(&new_id);
+            search_cache.remove(old_id);
+            search_cache.remove(new_id);
         }
         self.id_to_index.remove(&old_id);
+        self.focused_candidates.remove(&old_id);
+        if block_has_focus(&block) {
+            self.focused_candidates.insert(new_id);
+        } else {
+            self.focused_candidates.remove(&new_id);
+        }
         self.slots[idx] = BlockSlot::Edited(Box::new(block));
         self.id_to_index.insert(new_id, idx);
         self.touched = true;
+        if old_id != new_id {
+            self.record_splice(idx, idx + 1, idx + 1, &[old_id]);
+        } else {
+            self.record_splice(idx, idx + 1, idx + 1, &[]);
+        }
         Some(old_id)
     }
 
@@ -1906,10 +2222,12 @@ impl BlockStore {
         }
         let id = self.slots.remove(idx).id();
         self.live_cache.borrow_mut().entries.remove(&id);
-        self.search_cache.borrow_mut().remove(&id);
+        self.search_cache.borrow_mut().remove(id);
         self.id_to_index.remove(&id);
+        self.focused_candidates.remove(&id);
         self.reindex_from(idx);
         self.touched = true;
+        self.record_splice(idx, idx + 1, idx, &[id]);
         Some(id)
     }
 
@@ -1919,10 +2237,12 @@ impl BlockStore {
         }
         let slot = self.slots.remove(idx);
         let id = slot.id();
-        self.search_cache.borrow_mut().remove(&id);
+        self.search_cache.borrow_mut().remove(id);
         self.id_to_index.remove(&id);
+        self.focused_candidates.remove(&id);
         self.reindex_from(idx);
         self.touched = true;
+        self.record_splice(idx, idx + 1, idx, &[id]);
         match slot {
             BlockSlot::Edited(block) => Some(*block),
             BlockSlot::Raw(meta) => Some(
@@ -1943,6 +2263,11 @@ impl BlockStore {
         self.slots.insert(dest, item);
         self.reindex_from(from.min(dest));
         self.touched = true;
+        if from != dest {
+            let lo = from.min(dest);
+            let hi = from.max(dest) + 1;
+            self.record_splice(lo, hi, hi, &[]);
+        }
     }
 
     pub(crate) fn duplicate_block(&mut self, idx: usize, new_id: u64) -> bool {
@@ -1964,6 +2289,7 @@ impl BlockStore {
         self.slots.insert(idx + 1, copy);
         self.reindex_from(idx + 1);
         self.touched = true;
+        self.record_splice(idx + 1, idx + 1, idx + 2, &[]);
         true
     }
 
@@ -1972,18 +2298,23 @@ impl BlockStore {
     }
 
     pub(crate) fn clear_focus_except(&mut self, keep_id: Option<u64>) {
-        for slot in &mut self.slots {
-            if let BlockSlot::Edited(block) = slot
-                && Some(block.id()) != keep_id
+        for id in self.focused_candidates.drain() {
+            if Some(id) == keep_id {
+                continue;
+            }
+            if let Some(&idx) = self.id_to_index.get(&id)
+                && let Some(BlockSlot::Edited(block)) = self.slots.get_mut(idx)
             {
+                #[cfg(test)]
+                self.focus_clear_visits
+                    .set(self.focus_clear_visits.get() + 1);
                 clear_editor_block_focus(block);
             }
         }
-        let mut cache = self.live_cache.borrow_mut();
-        for (&id, entry) in &mut cache.entries {
-            if Some(id) != keep_id {
-                clear_editor_block_focus(&mut entry.block);
-            }
+        if let Some(id) = keep_id
+            && self.id_to_index.contains_key(&id)
+        {
+            self.focused_candidates.insert(id);
         }
     }
 
@@ -2494,6 +2825,24 @@ impl<W: fmt::Write> fmt::Write for TailNewlineWriter<'_, W> {
             self.ends_with_newline = s.ends_with('\n');
         }
         self.inner.write_str(s)
+    }
+}
+
+fn is_focusable_block(block: &EditorBlock) -> bool {
+    matches!(
+        block,
+        EditorBlock::Rich { .. } | EditorBlock::Code { .. } | EditorBlock::Table { .. }
+    )
+}
+
+fn block_has_focus(block: &EditorBlock) -> bool {
+    match block {
+        EditorBlock::Rich { edit, .. } | EditorBlock::Code { edit, .. } => edit.focused,
+        EditorBlock::Table { table, .. } => {
+            table.headers.iter().any(|c| c.focused)
+                || table.rows.iter().any(|row| row.iter().any(|c| c.focused))
+        }
+        EditorBlock::Rule { .. } | EditorBlock::Html { .. } => false,
     }
 }
 
@@ -3299,6 +3648,576 @@ mod tests {
                     .saturating_mul(15)
                     .max(std::time::Duration::from_millis(250)),
             "materialization scaled poorly with ref_defs size: small={small_elapsed:?}, large={large_elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn clear_focus_except_clears_rich_code_table_inserted_and_duplicated_blocks() {
+        let md = concat!(
+            "First paragraph\n\n",
+            "```rust\nlet x = 1;\n```\n\n",
+            "| A | B |\n| --- | --- |\n| 1 | 2 |\n\n",
+            "---\n\n",
+            "<div>raw html</div>\n",
+        );
+        let mut next_id = 1u64;
+        let mut store = BlockStore::from_markdown(md.to_owned(), &mut next_id);
+
+        let rich_id = store.id_at(0).unwrap();
+        let code_id = store.id_at(1).unwrap();
+        let table_id = store.id_at(2).unwrap();
+
+        // Focus rich, code, and table blocks via materialize_by_id_mut.
+        if let Some(EditorBlock::Rich { edit, .. }) = store.materialize_by_id_mut(rich_id) {
+            edit.focused = true;
+        }
+        if let Some(EditorBlock::Code { edit, .. }) = store.materialize_by_id_mut(code_id) {
+            edit.focused = true;
+        }
+        if let Some(EditorBlock::Table { table, .. }) = store.materialize_by_id_mut(table_id) {
+            table.focus_cell_at(table_id, 1, 0, 0);
+        }
+
+        // Keep table focused, clear rich and code.
+        store.clear_focus_except(Some(table_id));
+        assert!(
+            !store
+                .with_block_by_id(rich_id, None, block_has_focus)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .with_block_by_id(code_id, None, block_has_focus)
+                .unwrap()
+        );
+        assert!(
+            store
+                .with_block_by_id(table_id, None, block_has_focus)
+                .unwrap()
+        );
+
+        // Duplicating a focused table must produce an unfocused clone.
+        let dup_table_id = next_id;
+        next_id += 1;
+        let table_idx = store.position_by_id(table_id).unwrap();
+        assert!(store.duplicate_block(table_idx, dup_table_id));
+        assert!(
+            !store
+                .with_block_by_id(dup_table_id, None, block_has_focus)
+                .unwrap(),
+            "duplicated table must not retain cell focus"
+        );
+
+        // Clearing all focus clears the original focused table.
+        store.clear_focus();
+        assert!(
+            !store
+                .with_block_by_id(table_id, None, block_has_focus)
+                .unwrap()
+        );
+
+        // Pre-focused block via insert_block (e.g. TableEditState::default_new).
+        let inserted_table_id = next_id;
+        next_id += 1;
+        let prefocused_table = EditorBlock::Table {
+            id: inserted_table_id,
+            table: Box::new(TableEditState::default_new(crate::i18n::Language::En)),
+        };
+        assert!(block_has_focus(&prefocused_table));
+        store.insert_block(0, prefocused_table);
+
+        // Pre-focused block via push_block.
+        let pushed_rich_id = next_id;
+        next_id += 1;
+        let mut pushed_edit = new_rich_edit("pushed", Vec::new());
+        pushed_edit.focused = true;
+        store.push_block(EditorBlock::Rich {
+            id: pushed_rich_id,
+            kind: RichBlockKind::Paragraph,
+            edit: pushed_edit,
+        });
+
+        // Pre-focused block via replace_block.
+        let replaced_code_id = next_id;
+        next_id += 1;
+        let mut replaced_code_edit = TextEdit::new("fn main() {}".to_owned());
+        replaced_code_edit.focused = true;
+        let code_idx = store.position_by_id(code_id).unwrap();
+        store.replace_block(
+            code_idx,
+            EditorBlock::Code {
+                id: replaced_code_id,
+                language: Some("rust".to_owned()),
+                fence: crate::blocks::FenceKind::Fenced {
+                    marker: '`',
+                    len: 3,
+                    indent: String::new(),
+                    info: "rust".to_owned(),
+                },
+                edit: replaced_code_edit,
+            },
+        );
+
+        // Pre-focused block via splice_blocks.
+        let spliced_rich_id = next_id;
+        let mut spliced_edit = new_rich_edit("spliced", Vec::new());
+        spliced_edit.focused = true;
+        store.splice_blocks(
+            1,
+            0,
+            vec![EditorBlock::Rich {
+                id: spliced_rich_id,
+                kind: RichBlockKind::Paragraph,
+                edit: spliced_edit,
+            }],
+        );
+
+        // Keep spliced_rich_id, clear all other pre-focused blocks.
+        store.clear_focus_except(Some(spliced_rich_id));
+        assert!(
+            !store
+                .with_block_by_id(inserted_table_id, None, block_has_focus)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .with_block_by_id(pushed_rich_id, None, block_has_focus)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .with_block_by_id(replaced_code_id, None, block_has_focus)
+                .unwrap()
+        );
+        assert!(
+            store
+                .with_block_by_id(spliced_rich_id, None, block_has_focus)
+                .unwrap()
+        );
+
+        // Removing the tracked focused block cleans up focused_candidates.
+        let spliced_idx = store.position_by_id(spliced_rich_id).unwrap();
+        assert!(store.remove_block(spliced_idx).is_some());
+        store.reset_focus_clear_visit_count();
+        store.clear_focus();
+        assert_eq!(store.focus_clear_visit_count(), 0);
+    }
+
+    #[test]
+    fn clear_focus_except_scales_o1_on_large_document_with_cache_and_tables() {
+        let mut md = String::new();
+        for i in 0..320 {
+            match i % 10 {
+                0 => md.push_str(&format!(
+                    "| Col A {i} | Col B {i} |\n| --- | --- |\n| r1a | r1b |\n| r2a | r2b |\n\n"
+                )),
+                5 => md.push_str(&format!("```rust\nlet v_{i} = {i};\n```\n\n")),
+                _ => md.push_str(&format!("Paragraph number {i} with sample text.\n\n")),
+            }
+        }
+
+        let mut next_id = 1u64;
+        let mut store = BlockStore::from_markdown(md, &mut next_id);
+        assert_eq!(store.len(), 320);
+
+        // Populate live_cache with >100 blocks (including tables, code, and rich blocks).
+        for idx in 0..160 {
+            assert!(store.with_block(idx, None, |_| true).unwrap_or(false));
+        }
+        assert!(store.live_cache_len() >= 150);
+
+        // Materialize and edit several unrelated tables and paragraphs so they live in Edited slots.
+        for idx in [0usize, 10, 20, 30, 40, 1, 2, 3, 4] {
+            assert!(store.materialize_mut(idx).is_some());
+        }
+        store.clear_focus();
+
+        // Now perform normal focus transitions across rich, code, and table blocks.
+        let rich_a = store.id_at(11).unwrap();
+        let code_b = store.id_at(15).unwrap();
+        let table_c = store.id_at(50).unwrap();
+        let rich_d = store.id_at(299).unwrap();
+
+        store.reset_focus_clear_visit_count();
+
+        // Transition 1: nothing focused -> focus rich_a.
+        store.clear_focus_except(Some(rich_a));
+        if let Some(EditorBlock::Rich { edit, .. }) = store.materialize_by_id_mut(rich_a) {
+            edit.focused = true;
+        }
+        assert_eq!(store.focus_clear_visit_count(), 0);
+
+        // Transition 2: rich_a -> code_b (should visit only rich_a).
+        store.clear_focus_except(Some(code_b));
+        if let Some(EditorBlock::Code { edit, .. }) = store.materialize_by_id_mut(code_b) {
+            edit.focused = true;
+        }
+        assert_eq!(store.focus_clear_visit_count(), 1);
+        assert!(
+            !store
+                .with_block_by_id(rich_a, None, block_has_focus)
+                .unwrap()
+        );
+        assert!(
+            store
+                .with_block_by_id(code_b, None, block_has_focus)
+                .unwrap()
+        );
+
+        // Transition 3: code_b -> table_c (should visit only code_b).
+        store.clear_focus_except(Some(table_c));
+        if let Some(EditorBlock::Table { table, .. }) = store.materialize_by_id_mut(table_c) {
+            table.focus_cell_at(table_c, 0, 1, 0);
+        }
+        assert_eq!(store.focus_clear_visit_count(), 2);
+        assert!(
+            !store
+                .with_block_by_id(code_b, None, block_has_focus)
+                .unwrap()
+        );
+        assert!(
+            store
+                .with_block_by_id(table_c, None, block_has_focus)
+                .unwrap()
+        );
+
+        // Transition 4: simulate restore_focus_anchor (clear_focus + clear_focus_except(Some(rich_d))).
+        store.clear_focus();
+        assert_eq!(store.focus_clear_visit_count(), 3);
+        assert!(
+            !store
+                .with_block_by_id(table_c, None, block_has_focus)
+                .unwrap()
+        );
+        store.clear_focus_except(Some(rich_d));
+        if let Some(EditorBlock::Rich { edit, .. }) = store.materialize_by_id_mut(rich_d) {
+            edit.focused = true;
+        }
+        // Second call visited 0 blocks.
+        assert_eq!(store.focus_clear_visit_count(), 3);
+        assert!(
+            store
+                .with_block_by_id(rich_d, None, block_has_focus)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn non_matching_query_on_300_formatted_blocks_triggers_zero_materializations() {
+        let mut md = String::new();
+        for i in 0..250 {
+            md.push_str(&format!(
+                "Paragraph {i} with **bold**, *italic*, `code`, ~~strike~~, and [ref link][docs].\n\n"
+            ));
+        }
+        for i in 0..50 {
+            md.push_str(&format!(
+                "| **Header {i}** | `Value` |\n| --- | --- |\n| *cell* | [link](https://example.com) |\n\n"
+            ));
+        }
+        md.push_str("[docs]: https://example.com/docs\n");
+
+        let mut next_id = 1u64;
+        let store = BlockStore::from_markdown(md, &mut next_id);
+        assert_eq!(store.len(), 300);
+
+        for query in ["zzz_nonexistent_query", "q"] {
+            store.reset_raw_materialization_count();
+            let q = crate::find_replace::PreparedQuery::new(query, false, false);
+            let mut hits = 0usize;
+            store.for_each_searchable_block(
+                |raw, allow| q.raw_slice_might_match(raw, allow),
+                |_, block| match block {
+                    SearchableBlock::Rich { text, .. }
+                    | SearchableBlock::Code { text, .. }
+                    | SearchableBlock::Html { text, .. } => {
+                        hits += q.find_matches(text).len();
+                    }
+                    SearchableBlock::Table { table, .. } => {
+                        table.for_each_cell(|_, _, cell| {
+                            hits += q.find_matches(cell).len();
+                        });
+                    }
+                },
+            );
+            assert_eq!(hits, 0, "expected 0 hits for query {query:?}");
+            assert_eq!(
+                store.raw_materialization_count(),
+                0,
+                "expected 0 raw materializations for non-matching query {query:?}"
+            );
+            assert_eq!(store.search_cache_len(), 0);
+            assert_eq!(store.search_cache_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn search_cache_evicts_lru_when_exceeding_byte_budget_and_tracks_bytes_on_mutation() {
+        let mut md = String::new();
+        for i in 0..20 {
+            // Each rendered paragraph is ~60 bytes
+            md.push_str(&format!(
+                "Block {i:02} with **formatted** searchable payload for cache eviction.\n\n"
+            ));
+        }
+
+        let mut next_id = 1u64;
+        let mut store = BlockStore::from_markdown(md, &mut next_id);
+        assert_eq!(store.len(), 20);
+
+        // Allow ~3 blocks (~200 bytes) in search_cache.
+        let cap = 200usize;
+        store.set_search_cache_max_bytes(cap);
+
+        let q = crate::find_replace::PreparedQuery::new("payload", false, false);
+        // Visit blocks 0, 1, 2 (fits in cap).
+        for idx in 0..3 {
+            store.visit_searchable_block(
+                idx,
+                |raw, allow| q.raw_slice_might_match(raw, allow),
+                |_| {},
+            );
+        }
+        let id0 = store.id_at(0).unwrap();
+        let id1 = store.id_at(1).unwrap();
+        let id2 = store.id_at(2).unwrap();
+        assert!(store.search_cache_contains(id0));
+        assert!(store.search_cache_contains(id1));
+        assert!(store.search_cache_contains(id2));
+        assert!(store.search_cache_bytes() <= cap);
+
+        // Touch block 0 so block 1 becomes the least-recently-used entry.
+        store.visit_searchable_block(0, |raw, allow| q.raw_slice_might_match(raw, allow), |_| {});
+
+        // Visiting block 3 exceeds cap and must evict block 1 (LRU), keeping block 0.
+        store.visit_searchable_block(3, |raw, allow| q.raw_slice_might_match(raw, allow), |_| {});
+        let id3 = store.id_at(3).unwrap();
+        assert!(store.search_cache_bytes() <= cap);
+        assert!(store.search_cache_contains(id0));
+        assert!(!store.search_cache_contains(id1));
+        assert!(store.search_cache_contains(id3));
+
+        // Scanning all 20 blocks must keep total cached bytes <= cap.
+        store
+            .for_each_searchable_block(|raw, allow| q.raw_slice_might_match(raw, allow), |_, _| {});
+        assert!(store.search_cache_bytes() <= cap);
+        assert!(store.search_cache_len() < 20);
+
+        // Mutations invalidate cached entries and accurately decrement total_bytes.
+        let cached_before = store.search_cache_bytes();
+        let last_idx = store.len() - 1;
+        let last_id = store.id_at(last_idx).unwrap();
+        assert!(store.search_cache_contains(last_id));
+        let _ = store.materialize_mut(last_idx);
+        assert!(!store.search_cache_contains(last_id));
+        assert!(store.search_cache_bytes() < cached_before);
+
+        // Oversized block (> cap) is still searchable without exceeding cap.
+        let tiny_cap = 10usize;
+        store.set_search_cache_max_bytes(tiny_cap);
+        assert_eq!(store.search_cache_len(), 0);
+        assert_eq!(store.search_cache_bytes(), 0);
+        let mut oversized_hits = 0usize;
+        store.visit_searchable_block(
+            0,
+            |raw, allow| q.raw_slice_might_match(raw, allow),
+            |block| {
+                if let SearchableBlock::Rich { text, .. } = block {
+                    oversized_hits += q.find_matches(text).len();
+                }
+            },
+        );
+        assert_eq!(oversized_hits, 1);
+        assert_eq!(store.search_cache_len(), 0);
+        assert_eq!(store.search_cache_bytes(), 0);
+    }
+
+    #[test]
+    fn document_close_find_replace_clears_search_cache() {
+        let mut md = String::new();
+        for i in 0..100 {
+            md.push_str(&format!(
+                "Paragraph {i} with **bold** and `code` mentioning markdown.\n\n"
+            ));
+        }
+
+        let mut doc = crate::document::OpenDocument::file(
+            md,
+            std::path::PathBuf::from("close-find-cache.md"),
+        );
+        assert_eq!(doc.blocks.len(), 100);
+        assert_eq!(doc.blocks.search_cache_len(), 0);
+
+        doc.find_replace.open = true;
+        doc.find_replace.query = TextEdit::new("markdown");
+        doc.refresh_find_matches();
+        assert_eq!(doc.find_replace.matches.len(), 100);
+        assert_eq!(doc.blocks.search_cache_len(), 100);
+        assert!(doc.blocks.search_cache_bytes() > 0);
+
+        let mut tx = rune::Tx::default();
+        doc.close_find_replace(&mut tx);
+        assert_eq!(doc.blocks.search_cache_len(), 0);
+        assert_eq!(doc.blocks.search_cache_bytes(), 0);
+        assert!(doc.find_replace.matches.is_empty());
+    }
+
+    #[test]
+    fn preview_find_prefilter_preserves_exact_match_parity() {
+        let md = concat!(
+            "Split **foo**bar and *FOO*BAR and `foo`bar.\n\n",
+            "Entity &copy; 2026 and escape foo\\*bar.\n\n",
+            "Reference image ![logo][img] here.\n\n",
+            "Break line1<br>line2 and line3<BR />line4.\n\n",
+            "Unicode **K**elvin, **k**elvin, **i**\u{0307}, and **搜索**测试.\n\n",
+            "| **Col**A | `ColB` |\n| --- | --- |\n| *foo*bar | &copy; |\n\n",
+            "[img]: https://example.com/logo.png\n",
+        );
+
+        let queries = [
+            "foobar",
+            "foo*bar",
+            "©",
+            "https://example.com/logo.png",
+            "line1\nline2",
+            "line3\nline4",
+            "kelvin",
+            "Kelvin",
+            "İ",
+            "搜索测试",
+            "ColA",
+            "z",
+            "nonexistent",
+        ];
+
+        for query in queries {
+            for case_sensitive in [false, true] {
+                for whole_word in [false, true] {
+                    let mut id_pref = 1u64;
+                    let store_pref = BlockStore::from_markdown(md.to_owned(), &mut id_pref);
+                    let mut id_full = 1u64;
+                    let store_full = BlockStore::from_markdown(md.to_owned(), &mut id_full);
+
+                    let q =
+                        crate::find_replace::PreparedQuery::new(query, case_sensitive, whole_word);
+                    let collect = |store: &BlockStore, use_prefilter: bool| {
+                        let mut out = Vec::new();
+                        store.for_each_searchable_block(
+                            |raw, allow| !use_prefilter || q.raw_slice_might_match(raw, allow),
+                            |idx, block| match block {
+                                SearchableBlock::Rich { text, .. }
+                                | SearchableBlock::Code { text, .. }
+                                | SearchableBlock::Html { text, .. } => {
+                                    for r in q.find_matches(text) {
+                                        out.push((idx, 0usize, 0usize, r));
+                                    }
+                                }
+                                SearchableBlock::Table { table, .. } => {
+                                    table.for_each_cell(|r_idx, c_idx, cell| {
+                                        for r in q.find_matches(cell) {
+                                            out.push((idx, r_idx + 1, c_idx + 1, r));
+                                        }
+                                    });
+                                }
+                            },
+                        );
+                        out
+                    };
+
+                    assert_eq!(
+                        collect(&store_pref, true),
+                        collect(&store_full, false),
+                        "parity mismatch for query={query:?} cs={case_sensitive} ww={whole_word}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark for query-aware prefilter and bounded search cache"]
+    fn bench_preview_find_prefilter_and_search_cache() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut md = String::new();
+        for i in 0..1_000 {
+            if i == 250 || i == 600 || i == 900 {
+                md.push_str(&format!(
+                    "Paragraph {i} with **needle**target and `code_span` and [docs][ref-docs].\n\n"
+                ));
+            } else {
+                md.push_str(&format!(
+                    "Paragraph {i} with **bold text**, *italic emphasis*, `inline_code`, and [reference link][ref-docs].\n\n"
+                ));
+            }
+        }
+        for i in 0..200 {
+            md.push_str(&format!(
+                "| **Column A {i}** | `Column B` | *Column C* |\n| --- | --- | --- |\n| value 1 | value 2 | [link](https://example.com/{i}) |\n\n"
+            ));
+        }
+        md.push_str("[ref-docs]: https://example.com/docs\n");
+
+        let measure_query = |query: &str| -> (u128, usize, usize, usize, usize, usize) {
+            let mut samples = [0u128; 7];
+            let mut last_matches = 0usize;
+            let mut last_mats = 0usize;
+            let mut last_cache_len = 0usize;
+            let mut last_cache_bytes = 0usize;
+            let mut post_close_len = 0usize;
+            for slot in &mut samples {
+                let mut doc = crate::document::OpenDocument::file(
+                    md.clone(),
+                    std::path::PathBuf::from("bench.md"),
+                );
+                doc.find_replace.open = true;
+                doc.find_replace.query = TextEdit::new(query);
+                let t0 = Instant::now();
+                doc.refresh_find_matches();
+                *slot = t0.elapsed().as_nanos();
+                black_box(&doc.find_replace.matches);
+                last_matches = doc.find_replace.matches.len();
+                last_mats = doc.blocks.raw_materialization_count();
+                last_cache_len = doc.blocks.search_cache_len();
+                last_cache_bytes = doc.blocks.search_cache_bytes();
+                let mut tx = rune::Tx::default();
+                doc.close_find_replace(&mut tx);
+                post_close_len = doc.blocks.search_cache_len();
+            }
+            samples.sort_unstable();
+            (
+                samples[samples.len() / 2],
+                last_matches,
+                last_mats,
+                last_cache_len,
+                last_cache_bytes,
+                post_close_len,
+            )
+        };
+
+        let (miss_ns, miss_hits, miss_mats, miss_len, miss_bytes, miss_post) =
+            measure_query("zzz_no_match_here");
+        let (sel_ns, sel_hits, sel_mats, sel_len, sel_bytes, sel_post) =
+            measure_query("needletarget");
+
+        eprintln!(
+            "1200-block formatted doc (non-matching): median={:.3}ms matches={} materializations={} cache_len={} cache_bytes={} post_close_len={}",
+            miss_ns as f64 / 1e6,
+            miss_hits,
+            miss_mats,
+            miss_len,
+            miss_bytes,
+            miss_post,
+        );
+        eprintln!(
+            "1200-block formatted doc (selective 3 hits): median={:.3}ms matches={} materializations={} cache_len={} cache_bytes={} post_close_len={}",
+            sel_ns as f64 / 1e6,
+            sel_hits,
+            sel_mats,
+            sel_len,
+            sel_bytes,
+            sel_post,
         );
     }
 }
