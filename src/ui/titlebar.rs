@@ -2,7 +2,7 @@ use crate::app::*;
 use crate::document::*;
 use crate::i18n;
 use crate::i18n::{Language, strings, tab_words};
-use crate::input::{toggle_document_mode, toggle_outline};
+use crate::input::toggle_document_mode;
 use crate::settings::SETTINGS_ICON;
 use crate::shortcuts::ShortcutAction;
 use crate::ui::*;
@@ -624,10 +624,10 @@ pub(crate) fn document_action_rail(
         .child(reload_btn)
 }
 
-pub(crate) fn outline_toggle(s: &State, document: &OpenDocument, lang: Language, k: &Kit) -> El {
+pub(crate) fn outline_toggle(s: &State, lang: Language, k: &Kit) -> El {
     let t = strings(lang);
     let c = &k.c;
-    let open = document.outline_open;
+    let open = s.sidebar_open;
     let fill = if open {
         c.layer_02
     } else {
@@ -636,7 +636,7 @@ pub(crate) fn outline_toggle(s: &State, document: &OpenDocument, lang: Language,
     let border = control_border(k);
     let mut button = row()
         .key("outline-toggle")
-        .help(t.outline)
+        .help(t.shortcut_toggle_sidebar)
         .help_side(Side::Right)
         .absolute(10.0, 10.0)
         .w(32.0)
@@ -652,9 +652,18 @@ pub(crate) fn outline_toggle(s: &State, document: &OpenDocument, lang: Language,
                 .color(if open { c.text_base } else { c.icon_muted })
                 .a11y_hidden(),
         );
-    let help_keys = s.shortcuts.help_keys(ShortcutAction::ToggleOutline);
+    let help_keys = s.shortcuts.help_keys(ShortcutAction::ToggleSidebar);
     if !help_keys.is_empty() {
         button = button.help_keys(help_keys);
     }
-    accessible_expandable_button(button, t.outline, open, true, k, toggle_outline)
+    accessible_expandable_button(
+        button,
+        t.shortcut_toggle_sidebar,
+        open,
+        true,
+        k,
+        |s: &mut State, tx: &mut Tx| {
+            s.toggle_sidebar(tx);
+        },
+    )
 }

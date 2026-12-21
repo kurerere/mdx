@@ -406,7 +406,7 @@ mod suite {
         assert!(rt.find("source-editor").is_some());
         click(&mut rt, "outline-toggle");
         assert_eq!(open_document(&rt.state).mode, DocumentMode::Preview);
-        assert!(open_document(&rt.state).outline_open);
+        assert!(rt.state.sidebar_open);
         assert!(rt.find("outline-panel").is_some());
         assert!(rt.find("markdown-preview").is_some());
     }
@@ -440,7 +440,7 @@ mod suite {
 
         assert!(rt.state.active_document().is_none());
         assert!(rt.find("mode-toggle").is_none());
-        assert!(rt.find("outline-toggle").is_none());
+        assert!(rt.find("outline-toggle").is_some());
         assert!(rt.find("markdown-preview").is_none());
         assert!(rt.find("empty-toolbar").is_none());
         assert!(rt.find("empty-state").is_some());
@@ -630,7 +630,10 @@ mod suite {
 
         assert!(rt.find("markdown-preview").is_some());
         assert!(rt.find("outline-toggle").is_some());
-        assert!(rt.find("outline-panel").is_none());
+        // Sidebar visibility is per-window so it stays open across tabs, while per-document
+        // active heading state does not leak into the next document.
+        assert!(rt.find("outline-panel").is_some());
+        assert!(open_document(&rt.state).active_heading.is_none());
     }
 
     #[test]
@@ -4468,9 +4471,7 @@ mod suite {
         // 3. Outline sidebar virtualizes rows strictly below 500 and active-heading changes rebuild <= 2.
         rt.update(|s, _| {
             s.outline_minimap_open = false;
-            if let Some(doc) = s.active_document_mut() {
-                doc.outline_open = true;
-            }
+            s.sidebar_open = true;
         });
         for _ in 0..15 {
             rt.frame(1.0 / 60.0);
@@ -4688,9 +4689,7 @@ mod suite {
 
         rt.update(|s, _| {
             s.outline_minimap_open = false;
-            if let Some(doc) = s.active_document_mut() {
-                doc.outline_open = true;
-            }
+            s.sidebar_open = true;
         });
         for _ in 0..15 {
             rt.frame(1.0 / 60.0);
@@ -10281,8 +10280,8 @@ let c = 3;
 
         // Open outline and Find bar so we can verify both survive reload cleanly.
         rt.update(|s, _| {
+            s.sidebar_open = true;
             let doc = open_document_mut(s);
-            doc.outline_open = true;
             doc.find_replace.open = true;
             doc.find_replace.query = rune::TextEdit::new("alpha");
             doc.refresh_find_matches();
@@ -10301,7 +10300,7 @@ let c = 3;
         ));
         assert!(rt.state.unsaved_confirm.is_none());
         assert!(!open_document(&rt.state).is_dirty());
-        assert!(open_document(&rt.state).outline_open);
+        assert!(rt.state.sidebar_open);
         assert_eq!(open_document(&rt.state).markdown_text(), disk_v2);
         assert_eq!(open_document(&rt.state).find_replace.matches.len(), 2);
 
@@ -11095,7 +11094,7 @@ let c = 3;
         };
 
         // Press mod+shift+o to open outline in preview mode, then again to close it.
-        assert!(!open_document(&rt.state).outline_open);
+        assert!(!rt.state.sidebar_open);
         assert!(dispatch_key(
             &mut rt,
             KeyEvent {
@@ -11103,7 +11102,7 @@ let c = 3;
                 mods: outline_mods,
             },
         ));
-        assert!(open_document(&rt.state).outline_open);
+        assert!(rt.state.sidebar_open);
 
         assert!(dispatch_key(
             &mut rt,
@@ -11112,7 +11111,7 @@ let c = 3;
                 mods: outline_mods,
             },
         ));
-        assert!(!open_document(&rt.state).outline_open);
+        assert!(!rt.state.sidebar_open);
 
         // From Source mode, pressing the outline shortcut switches to Preview and opens outline.
         rt.update(|s, _| toggle_document_mode(s));
@@ -11126,7 +11125,7 @@ let c = 3;
             },
         ));
         assert_eq!(open_document(&rt.state).mode, DocumentMode::Preview);
-        assert!(open_document(&rt.state).outline_open);
+        assert!(rt.state.sidebar_open);
 
         // Verify the row appears under the View group in Settings -> Shortcuts.
         click(&mut rt, "settings-button");
@@ -19673,7 +19672,7 @@ let c = 3;
 
         let toggle = element_info(&rt, "outline-toggle");
         assert!(toggle.rect[2] >= 32.0 && toggle.rect[3] >= 32.0);
-        assert!(!open_document(&rt.state).outline_open);
+        assert!(!rt.state.sidebar_open);
         assert!(
             !rt.state
                 .shortcuts
@@ -19696,27 +19695,35 @@ let c = 3;
             assert!(handle_key(s, &mod_shift_o, tx));
         });
         rt.frame(1.0 / 60.0);
-        assert!(open_document(&rt.state).outline_open);
+        assert!(rt.state.sidebar_open);
+        assert_eq!(
+            rt.state.sidebar_mode,
+            crate::folder_tree::SidebarMode::Outline
+        );
         assert_eq!(open_document(&rt.state).mode, DocumentMode::Preview);
 
         rt.update(|s, tx| {
             assert!(handle_key(s, &mod_shift_o, tx));
         });
         rt.frame(1.0 / 60.0);
-        assert!(!open_document(&rt.state).outline_open);
+        assert!(!rt.state.sidebar_open);
 
         // In Source mode, mod+shift+o switches to Preview mode and opens the outline.
         rt.update(|s, _| toggle_document_mode(s));
         rt.frame(1.0 / 60.0);
         assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
-        assert!(!open_document(&rt.state).outline_open);
+        assert!(!rt.state.sidebar_open);
 
         rt.update(|s, tx| {
             assert!(handle_key(s, &mod_shift_o, tx));
         });
         rt.frame(1.0 / 60.0);
         assert_eq!(open_document(&rt.state).mode, DocumentMode::Preview);
-        assert!(open_document(&rt.state).outline_open);
+        assert!(rt.state.sidebar_open);
+        assert_eq!(
+            rt.state.sidebar_mode,
+            crate::folder_tree::SidebarMode::Outline
+        );
     }
 
     #[test]
@@ -19740,8 +19747,9 @@ let c = 3;
                     OpenDocument::new(TEST_SAMPLE.to_owned(), DocumentOrigin::Untitled),
                 )];
                 s.active = 0;
+                s.sidebar_open = true;
+                s.sidebar_mode = crate::folder_tree::SidebarMode::Outline;
                 if let Some(doc) = s.active_document_mut() {
-                    doc.outline_open = true;
                     doc.open_find_replace(replace_open, tx);
                 }
             });
@@ -23070,6 +23078,235 @@ Tail paragraph
         }
     }
 
+    fn empty_runtime() -> Runtime<State> {
+        settings::register_bundled_fonts();
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(State::default(), view, DEFAULT_WINDOW_SIZE, env);
+        rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn per_window_sidebar_and_folder_tree_swap_cleanly_in_window_slot() {
+        let tmp_a = tempfile::tempdir().unwrap();
+        let tmp_b = tempfile::tempdir().unwrap();
+        std::fs::write(tmp_a.path().join("a.md"), "# A\n").unwrap();
+        std::fs::write(tmp_b.path().join("b.md"), "# B\n").unwrap();
+
+        let mut state = State::default();
+        state.open_folder(tmp_a.path());
+        state.folder_scan_worker.flush();
+        assert!(state.apply_completed_folder_scans());
+        assert!(state.sidebar_open);
+        assert_eq!(state.folder_tree.root.as_deref(), Some(tmp_a.path()));
+
+        // Switch to secondary window: starts with closed sidebar and no folder root.
+        state.window_meta.insert(
+            "win-2".to_owned(),
+            crate::windows::WindowMeta {
+                open: true,
+                ..Default::default()
+            },
+        );
+        state.swap_loaded_window("win-2");
+        assert!(!state.sidebar_open);
+        assert!(state.folder_tree.root.is_none());
+
+        state.open_folder(tmp_b.path());
+        state.folder_scan_worker.flush();
+        assert!(state.apply_completed_folder_scans());
+        assert!(state.sidebar_open);
+        assert_eq!(state.folder_tree.root.as_deref(), Some(tmp_b.path()));
+
+        // Swapping back to primary window restores window A's sidebar and folder root.
+        state.swap_loaded_window(crate::windows::PRIMARY_WINDOW_KEY);
+        assert!(state.sidebar_open);
+        assert_eq!(state.folder_tree.root.as_deref(), Some(tmp_a.path()));
+        assert_eq!(state.folder_tree.flat_rows.len(), 1);
+        assert_eq!(state.folder_tree.flat_rows[0].name, "a.md");
+
+        // Swapping back to win-2 restores window B's folder root.
+        state.swap_loaded_window("win-2");
+        assert!(state.sidebar_open);
+        assert_eq!(state.folder_tree.root.as_deref(), Some(tmp_b.path()));
+        assert_eq!(state.folder_tree.flat_rows.len(), 1);
+        assert_eq!(state.folder_tree.flat_rows[0].name, "b.md");
+    }
+
+    #[test]
+    fn dual_mode_sidebar_auto_loads_parent_folder_preserves_width_and_opens_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let sub = root.join("guides");
+        std::fs::create_dir(&sub).unwrap();
+        let f1 = root.join("intro.md");
+        let f2 = root.join("second.md");
+        let f3 = sub.join("deep.md");
+        std::fs::write(&f1, "# Intro\n\nBody\n").unwrap();
+        std::fs::write(&f2, "# Second\n\nBody\n").unwrap();
+        std::fs::write(&f3, "# Deep\n\nBody\n").unwrap();
+
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            load_file(s, &f1);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Opening a file auto-populates its parent directory when unpinned.
+        assert!(!rt.state.folder_tree.pinned);
+        assert_eq!(
+            rt.state.folder_tree.root_canonical,
+            std::fs::canonicalize(root).ok()
+        );
+
+        // Toggle sidebar open via ToggleSidebar shortcut (mod+shift+b) and widen it.
+        let toggle_ev = KeyEvent {
+            key: Key::Command('b'),
+            mods: Mods {
+                cmd: true,
+                shift: true,
+                ..Mods::default()
+            },
+        };
+        assert!(dispatch_key(&mut rt, toggle_ev.clone()));
+        assert!(rt.state.sidebar_open);
+        rt.update(|s, _| {
+            s.outline_width = 300.0;
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        // Switch to Files mode via sidebar tab button: sidebar width is preserved.
+        click(&mut rt, "sidebar-tab-files");
+        assert_eq!(
+            rt.state.sidebar_mode,
+            crate::folder_tree::SidebarMode::Files
+        );
+        assert_eq!(rt.state.outline_width, 300.0);
+        assert!(rt.find("files-tree-list").is_some());
+
+        // Click second.md in the tree: opens it in a tab.
+        let second_key = format!(
+            "tree-file-{}",
+            rt.state
+                .folder_tree
+                .root
+                .as_ref()
+                .unwrap()
+                .join("second.md")
+                .to_string_lossy()
+        );
+        click(&mut rt, &second_key);
+        assert_eq!(rt.state.tabs.len(), 2);
+        assert_eq!(
+            open_document(&rt.state).path().and_then(|p| p.file_name()),
+            Some(std::ffi::OsStr::new("second.md"))
+        );
+
+        // Clicking intro.md again focuses the existing tab instead of duplicating it.
+        let intro_key = format!(
+            "tree-file-{}",
+            rt.state
+                .folder_tree
+                .root
+                .as_ref()
+                .unwrap()
+                .join("intro.md")
+                .to_string_lossy()
+        );
+        click(&mut rt, &intro_key);
+        assert_eq!(rt.state.tabs.len(), 2);
+        assert_eq!(
+            open_document(&rt.state).path().and_then(|p| p.file_name()),
+            Some(std::ffi::OsStr::new("intro.md"))
+        );
+
+        // Switch back to Outline mode: width stays 300.0 and headings render.
+        click(&mut rt, "sidebar-tab-outline");
+        assert_eq!(
+            rt.state.sidebar_mode,
+            crate::folder_tree::SidebarMode::Outline
+        );
+        assert_eq!(rt.state.outline_width, 300.0);
+
+        // Toggle sidebar closed via shortcut.
+        assert!(dispatch_key(&mut rt, toggle_ev));
+        assert!(!rt.state.sidebar_open);
+    }
+
+    #[test]
+    fn sidebar_works_on_empty_tab_and_open_initial_paths_opens_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("hello.md"), "# Hello\n").unwrap();
+
+        let mut rt = empty_runtime();
+        assert!(rt.find("open-folder-button").is_some());
+        assert!(rt.find("outline-toggle").is_some());
+
+        // Toggling sidebar on an empty tab opens it cleanly.
+        click(&mut rt, "outline-toggle");
+        assert!(rt.state.sidebar_open);
+        assert!(rt.find("outline-panel").is_some());
+
+        // Opening a directory via open_initial_paths pins it and switches to Files mode.
+        rt.update(|s, _| {
+            open_initial_paths(s, &[tmp.path().to_path_buf()]);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.state.sidebar_open);
+        assert!(rt.state.folder_tree.pinned);
+        assert_eq!(
+            rt.state.sidebar_mode,
+            crate::folder_tree::SidebarMode::Files
+        );
+        assert_eq!(rt.state.folder_tree.flat_rows.len(), 1);
+        assert_eq!(rt.state.folder_tree.flat_rows[0].name, "hello.md");
+
+        // Creating a new file in the root folder creates untitled.md and opens it in a tab.
+        click(&mut rt, "files-new-file");
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(tmp.path().join("untitled.md").exists());
+        assert_eq!(
+            open_document(&rt.state).path().and_then(|p| p.file_name()),
+            Some(std::ffi::OsStr::new("untitled.md"))
+        );
+
+        // Refresh on window focus picks up externally created files.
+        std::fs::write(tmp.path().join("external.md"), "# Ext\n").unwrap();
+        rt.update(|s, tx| {
+            crate::windows::handle_window_focus(s, true, tx);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        assert!(
+            rt.state
+                .folder_tree
+                .flat_rows
+                .iter()
+                .any(|r| r.name == "external.md")
+        );
+    }
+
     fn assert_doc_synced_to_scale(doc: &OpenDocument, expected_scale: f32) {
         assert!(
             (doc.cached_text_scale - expected_scale).abs() < 1e-4,
@@ -23185,6 +23422,35 @@ Tail paragraph
             before_source_zoom,
             "Source-mode active tab must not recompute Preview row heights on zoom"
         );
+    }
+
+    #[test]
+    fn open_folder_and_toggle_sidebar_shortcuts_dispatch_and_handle_missing_root() {
+        let mut rt = empty_runtime();
+        // OpenFolder shortcut (mod+alt+o) is handled by handle_key.
+        let open_folder_ev = KeyEvent {
+            key: Key::Command('o'),
+            mods: Mods {
+                cmd: cfg!(target_os = "macos"),
+                ctrl: !cfg!(target_os = "macos"),
+                alt: true,
+                ..Mods::default()
+            },
+        };
+        assert!(dispatch_key(&mut rt, open_folder_ev));
+
+        // Opening a non-existent folder shows inline status error without panicking.
+        let missing = std::env::temp_dir().join("mdx-definitely-missing-folder-999999");
+        rt.update(|s, _| {
+            s.open_folder(&missing);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.folder_tree.status_error.is_some());
+        assert!(rt.find("files-root-error").is_some());
     }
 
     #[test]
@@ -23952,7 +24218,7 @@ Tail paragraph
         // Resizing the outline panel while pane_w < 884px must also skip Rich and Rule rebuilds.
         rt.set_viewport((860.0, 1200.0), 2.0);
         rt.update(|s, tx| {
-            open_document_mut(s).outline_open = true;
+            s.sidebar_open = true;
             s.outline_width = 200.0;
             tx.instant();
         });
