@@ -106,6 +106,10 @@ impl ContentFingerprint {
         hasher.update(s.as_bytes());
         hasher.finish()
     }
+
+    pub(crate) fn byte_len(&self) -> usize {
+        self.len
+    }
 }
 
 pub(crate) struct FingerprintHasher {
@@ -2645,7 +2649,7 @@ impl FingerprintSlot {
 
 pub(crate) enum FingerprintSnapshot {
     Source {
-        text: String,
+        text: Arc<str>,
         line_ending: LineEnding,
     },
     UntouchedRaw {

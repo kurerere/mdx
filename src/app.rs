@@ -3404,7 +3404,9 @@ pub(crate) fn enqueue_document_save_for_tab(
 ) -> Option<u64> {
     let wake_handle = s.primary_handle.clone();
     let (edit_rev, snapshot) = {
-        let doc = s.find_tab_any_window(tab_id).and_then(Tab::as_document)?;
+        let doc = s
+            .find_tab_any_window_mut(tab_id)
+            .and_then(Tab::as_document_mut)?;
         (doc.edit_rev, doc.fingerprint_snapshot())
     };
     let job_id = s.doc_save_worker.enqueue(DocumentSaveJob {
