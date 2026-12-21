@@ -386,6 +386,7 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
     };
     let t = strings(s.appearance.language);
     let only_empty = s.tabs.len() == 1 && s.tabs[0].is_empty();
+    let is_document_tab = !s.tabs[idx].is_empty();
     let can_move_left = s.tabs.len() > 1 && idx > 0;
     let can_move_right = s.tabs.len() > 1 && idx + 1 < s.tabs.len();
     let can_move_new_window = s.tabs.len() > 1;
@@ -453,6 +454,23 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
                     if let Some(cur) = s.tabs.iter().position(|tab| tab.id == tab_id) {
                         let _ = detach_tab_to_new_window(s, cur, None, None, tx);
                     }
+                }),
+        )
+        .separator()
+        .item(
+            MenuItem::new(t.export_html)
+                .key("tab-ctx-export-html")
+                .disabled(!is_document_tab)
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    request_export_for_tab(s, tab_id, crate::export::ExportFormat::Html, tx);
+                }),
+        )
+        .item(
+            MenuItem::new(t.export_pdf)
+                .key("tab-ctx-export-pdf")
+                .disabled(!is_document_tab)
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    request_export_for_tab(s, tab_id, crate::export::ExportFormat::Pdf, tx);
                 }),
         )
         .separator()
@@ -575,6 +593,38 @@ pub(crate) fn mode_toggle(s: &State, document: &OpenDocument, lang: Language, k:
         button = button.help_keys(help_keys);
     }
     accessible_toggle_button(button, label, source_mode, true, k, toggle_document_mode)
+}
+
+pub(crate) fn word_count_pill(document: &OpenDocument, lang: Language, k: &Kit) -> El {
+    let c = &k.c;
+    let stats = document.text_stats();
+    let minutes = stats.estimated_reading_minutes();
+    let compact = i18n::word_count_pill_label(lang, stats.words);
+    let details = i18n::word_count_details(lang, stats.words, stats.chars, minutes);
+    let fill = k.alpha(c.bg_base, 0.92);
+    let border = control_border(k);
+    let pill = row()
+        .key("word-count-pill")
+        .label(details.clone())
+        .help(details)
+        .help_side(Side::Left)
+        .pin(None, None, Some(14.0), Some(10.0))
+        .min_h(k.text_size(26.0).round().max(26.0))
+        .px(10.0)
+        .py(4.0)
+        .center()
+        .radius(8.0)
+        .fill(fill)
+        .border(1.0, border)
+        .hover(c.hover)
+        .hit()
+        .child(
+            text(compact)
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .a11y_hidden(),
+        );
+    status_region(pill)
 }
 
 struct RailButtonSpec {
@@ -751,6 +801,48 @@ pub(crate) fn document_action_rail(
         },
     );
 
+    let export_html_btn = rail_icon_button(
+        s,
+        RailButtonSpec {
+            key: "action-export-html",
+            label: t.export_html,
+            action: ShortcutAction::ExportHtml,
+            glyph: &EXPORT_HTML_ICON,
+            glyph_size: 16.0,
+            active: false,
+            expandable: false,
+            enabled: true,
+            busy: false,
+            attention_dot: false,
+            reduced_motion,
+        },
+        k,
+        |s: &mut State, tx| {
+            request_export_active_document(s, crate::export::ExportFormat::Html, tx);
+        },
+    );
+
+    let export_pdf_btn = rail_icon_button(
+        s,
+        RailButtonSpec {
+            key: "action-export-pdf",
+            label: t.export_pdf,
+            action: ShortcutAction::ExportPdf,
+            glyph: &EXPORT_PDF_ICON,
+            glyph_size: 16.0,
+            active: false,
+            expandable: false,
+            enabled: true,
+            busy: false,
+            attention_dot: false,
+            reduced_motion,
+        },
+        k,
+        |s: &mut State, tx| {
+            request_export_active_document(s, crate::export::ExportFormat::Pdf, tx);
+        },
+    );
+
     col()
         .key("document-action-rail")
         .pin(None, Some(48.0), Some(14.0), None)
@@ -758,6 +850,8 @@ pub(crate) fn document_action_rail(
         .child(find_btn)
         .child(save_btn)
         .child(reload_btn)
+        .child(export_html_btn)
+        .child(export_pdf_btn)
 }
 
 pub(crate) fn outline_toggle(s: &State, lang: Language, k: &Kit) -> El {

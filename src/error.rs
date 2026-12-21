@@ -1,6 +1,8 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use crate::export::ExportError;
+
 pub(crate) const MAX_ERROR_QUEUE: usize = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,6 +41,11 @@ pub enum AppError {
         kind: ErrorKind,
         detail: String,
     },
+    ExportDocument {
+        path: PathBuf,
+        error: ExportError,
+        tab_id: u64,
+    },
     AutoSaveConflict {
         path: PathBuf,
         tab_id: u64,
@@ -72,6 +79,10 @@ enum ErrorDedupKey {
     CreateFile {
         dir: PathBuf,
         kind: ErrorKind,
+    },
+    ExportDocument {
+        path: PathBuf,
+        tab_id: u64,
     },
     AutoSaveConflict {
         path: PathBuf,
@@ -138,6 +149,14 @@ impl AppError {
         }
     }
 
+    pub fn export_document(path: PathBuf, error: ExportError, tab_id: u64) -> Self {
+        Self::ExportDocument {
+            path,
+            error,
+            tab_id,
+        }
+    }
+
     pub fn auto_save_conflict(path: PathBuf, tab_id: u64) -> Self {
         Self::AutoSaveConflict { path, tab_id }
     }
@@ -153,6 +172,15 @@ impl AppError {
                 let trimmed = detail.trim();
                 (!trimmed.is_empty()).then_some(trimmed)
             }
+            Self::ExportDocument { error, .. } => match error {
+                ExportError::Io(detail)
+                | ExportError::BrowserLaunch(detail)
+                | ExportError::BrowserFailed { stderr: detail, .. } => {
+                    let trimmed = detail.trim();
+                    (!trimmed.is_empty()).then_some(trimmed)
+                }
+                ExportError::BrowserTimeout | ExportError::EmptyOutput => None,
+            },
             Self::PasteImageRequiresSavedDoc { .. } | Self::AutoSaveConflict { .. } => None,
         }
     }
@@ -177,7 +205,8 @@ impl AppError {
             Self::ReadFile { .. }
             | Self::OpenDialog { .. }
             | Self::SaveDialog { .. }
-            | Self::CreateFile { .. } => None,
+            | Self::CreateFile { .. }
+            | Self::ExportDocument { .. } => None,
         }
     }
 
@@ -222,6 +251,10 @@ impl AppError {
             Self::CreateFile { dir, kind, .. } => ErrorDedupKey::CreateFile {
                 dir: dir.clone(),
                 kind: *kind,
+            },
+            Self::ExportDocument { path, tab_id, .. } => ErrorDedupKey::ExportDocument {
+                path: path.clone(),
+                tab_id: *tab_id,
             },
             Self::AutoSaveConflict { path, tab_id } => ErrorDedupKey::AutoSaveConflict {
                 path: path.clone(),
@@ -308,6 +341,13 @@ impl ErrorQueue {
             | AppError::SaveDialog { tab_id: id, .. }
             | AppError::PasteImageRequiresSavedDoc { tab_id: id }
             | AppError::AutoSaveConflict { tab_id: id, .. } => *id != tab_id,
+            _ => true,
+        });
+    }
+
+    pub fn clear_for_export(&mut self, tab_id: u64) {
+        self.items.retain(|item| match &item.error {
+            AppError::ExportDocument { tab_id: id, .. } => *id != tab_id,
             _ => true,
         });
     }
