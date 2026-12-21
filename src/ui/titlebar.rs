@@ -38,9 +38,8 @@ pub(crate) fn unsaved_confirm_dialog(s: &State, k: &Kit, overlays: &mut Vec<El>)
                 Button::new(t.unsaved_cancel)
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Regular)
-                    .on_press(|s: &mut State| {
-                        s.unsaved_confirm = None;
-                        s.pending_after_save = None;
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        s.close_unsaved_confirm(tx);
                     })
                     .build(k)
                     .key("unsaved-confirm-cancel"),
@@ -63,9 +62,8 @@ pub(crate) fn unsaved_confirm_dialog(s: &State, k: &Kit, overlays: &mut Vec<El>)
             .fit()
             .description(desc)
             .close_label(t.unsaved_cancel)
-            .on_close(|s: &mut State| {
-                s.unsaved_confirm = None;
-                s.pending_after_save = None;
+            .on_close_tx(|s: &mut State, tx: &mut Tx| {
+                s.close_unsaved_confirm(tx);
             })
             .footer(footer)
             .build(k, overlays);
@@ -93,9 +91,8 @@ pub(crate) fn unsaved_confirm_dialog(s: &State, k: &Kit, overlays: &mut Vec<El>)
             Button::new(t.unsaved_cancel)
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Regular)
-                .on_press(|s: &mut State| {
-                    s.unsaved_confirm = None;
-                    s.pending_after_save = None;
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.close_unsaved_confirm(tx);
                 })
                 .build(k)
                 .key("unsaved-confirm-cancel"),
@@ -132,9 +129,8 @@ pub(crate) fn unsaved_confirm_dialog(s: &State, k: &Kit, overlays: &mut Vec<El>)
         .fit()
         .description(desc)
         .close_label(t.unsaved_cancel)
-        .on_close(|s: &mut State| {
-            s.unsaved_confirm = None;
-            s.pending_after_save = None;
+        .on_close_tx(|s: &mut State, tx: &mut Tx| {
+            s.close_unsaved_confirm(tx);
         })
         .footer(footer)
         .build(k, overlays);
@@ -173,6 +169,7 @@ pub(crate) fn tab_bar(
             .marked(ctx_tab_id == Some(tab_id))
             .decorate(move |el, _| {
                 el.on_secondary_press(move |s: &mut State, press, _| {
+                    s.push_overlay_focus(OverlayKind::TabContextMenu, format!("t-{tab_id}"), false);
                     s.tab_context_menu = Some(TabContextMenuState {
                         tab_id,
                         x: press.x,
@@ -261,8 +258,8 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
         .min_width(176.0)
         .open(true)
         .modal_secondary_repost(true)
-        .on_close(|s: &mut State| {
-            s.tab_context_menu = None;
+        .on_close_tx(|s: &mut State, tx: &mut Tx| {
+            s.dismiss_tab_context_menu(tx);
         })
         .item(
             MenuItem::new(t.close_tab)
@@ -319,10 +316,11 @@ pub(crate) fn settings_button(s: &State, k: &Kit) -> El {
         .border(1.0, border)
         .hover(c.hover)
         .press(c.pressed)
-        .on_press(|s: &mut State| {
+        .on_press(|s: &mut State, tx: &mut Tx| {
             if s.settings.is_some() {
-                s.settings = None;
+                s.close_settings(tx);
             } else {
+                s.push_overlay_focus(OverlayKind::Settings, "settings-button", true);
                 s.open_settings();
             }
         })
@@ -560,7 +558,7 @@ pub(crate) fn outline_toggle(document: &OpenDocument, lang: Language, k: &Kit) -
         .press(c.pressed)
         .on_press(|s: &mut State, tx: &mut Tx| {
             s.outline_drag = None;
-            s.outline_minimap_open = false;
+            s.reset_outline_minimap_state();
             if let Some(document) = s.active_document_mut() {
                 if document.mode == DocumentMode::Source {
                     document.switch_to_preview();
