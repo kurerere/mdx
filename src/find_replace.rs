@@ -128,6 +128,8 @@ pub(crate) struct FindReplaceState {
     pub(crate) replacement: TextEdit,
     pub(crate) case_sensitive: bool,
     pub(crate) whole_word: bool,
+    pub(crate) use_regex: bool,
+    pub(crate) regex_error: Option<String>,
     pub(crate) matches: Vec<MatchLocation>,
     block_index: HashMap<u64, BlockMatchIndex>,
     pub(crate) current: usize,
@@ -485,10 +487,48 @@ pub(crate) struct PreparedQuery<'a> {
     has_newline: bool,
     case_sensitive: bool,
     whole_word: bool,
+    use_regex: bool,
+    regex: Option<regex::Regex>,
+    regex_error: Option<String>,
 }
 
 impl<'a> PreparedQuery<'a> {
-    pub(crate) fn new(query: &'a str, case_sensitive: bool, whole_word: bool) -> Self {
+    pub(crate) fn new(
+        query: &'a str,
+        case_sensitive: bool,
+        whole_word: bool,
+        use_regex: bool,
+    ) -> Self {
+        if use_regex {
+            let (regex, regex_error) = if query.is_empty() {
+                (None, None)
+            } else {
+                match regex::RegexBuilder::new(query)
+                    .case_insensitive(!case_sensitive)
+                    .build()
+                {
+                    Ok(re) => (Some(re), None),
+                    Err(err) => (None, Some(err.to_string())),
+                }
+            };
+            return Self {
+                query,
+                query_lower: String::new(),
+                query_chars: Vec::new(),
+                lps: Vec::new(),
+                query_is_ascii: false,
+                caseless_exact_fast_path: false,
+                ascii_byte_fast_path: false,
+                is_single_char: false,
+                has_newline: false,
+                case_sensitive,
+                whole_word,
+                use_regex: true,
+                regex,
+                regex_error,
+            };
+        }
+
         let query_is_ascii = query.is_ascii();
         let has_newline = query.contains('\n');
         let caseless_exact_fast_path =
@@ -543,14 +583,52 @@ impl<'a> PreparedQuery<'a> {
             has_newline,
             case_sensitive,
             whole_word,
+            use_regex: false,
+            regex: None,
+            regex_error: None,
         }
     }
 
+    pub(crate) fn regex_error(&self) -> Option<&str> {
+        self.regex_error.as_deref()
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
+        if self.use_regex {
+            return self.regex.is_none();
+        }
         self.query.is_empty()
             || (!self.case_sensitive
                 && !self.caseless_exact_fast_path
                 && self.query_lower.is_empty())
+    }
+
+    pub(crate) fn expand_replacement(
+        &self,
+        haystack: &str,
+        range: Range<usize>,
+        replacement: &str,
+    ) -> String {
+        let Some(re) = &self.regex else {
+            return replacement.to_owned();
+        };
+        if range.start > range.end
+            || range.end > haystack.len()
+            || !haystack.is_char_boundary(range.start)
+            || !haystack.is_char_boundary(range.end)
+        {
+            return replacement.to_owned();
+        }
+        let caps = re
+            .captures_at(haystack, range.start)
+            .filter(|c| c.get(0).is_some_and(|m| m.range() == range))
+            .or_else(|| re.captures(&haystack[range]));
+        let Some(caps) = caps else {
+            return replacement.to_owned();
+        };
+        let mut out = String::new();
+        caps.expand(replacement, &mut out);
+        out
     }
 
     fn scan_ascii_bytes(
@@ -720,6 +798,21 @@ impl<'a> PreparedQuery<'a> {
             return Vec::new();
         }
 
+        if let Some(re) = &self.regex {
+            let mut matches = Vec::new();
+            for m in re.find_iter(haystack) {
+                let s = m.start();
+                let e = m.end();
+                if s == e {
+                    continue;
+                }
+                if !self.whole_word || passes_whole_word(haystack, s, e) {
+                    matches.push(s..e);
+                }
+            }
+            return matches;
+        }
+
         let mut matches = Vec::new();
         if self.case_sensitive || self.caseless_exact_fast_path {
             for (s, part) in haystack.match_indices(self.query) {
@@ -753,6 +846,10 @@ impl<'a> PreparedQuery<'a> {
     pub(crate) fn contains_match(&self, haystack: &str) -> bool {
         if self.is_empty() || haystack.is_empty() {
             return false;
+        }
+
+        if let Some(re) = &self.regex {
+            return re.find_iter(haystack).any(|m| m.start() < m.end());
         }
 
         if self.case_sensitive || self.caseless_exact_fast_path {
@@ -849,6 +946,9 @@ impl<'a> PreparedQuery<'a> {
         if self.is_empty() {
             return false;
         }
+        if self.use_regex {
+            return true;
+        }
         if self.contains_match(raw) {
             return true;
         }
@@ -878,7 +978,7 @@ fn find_matches_in_str(
     case_sensitive: bool,
     whole_word: bool,
 ) -> Vec<Range<usize>> {
-    PreparedQuery::new(query, case_sensitive, whole_word).find_matches(haystack)
+    PreparedQuery::new(query, case_sensitive, whole_word, false).find_matches(haystack)
 }
 
 #[cfg(test)]
@@ -888,7 +988,7 @@ fn raw_slice_might_match(
     case_sensitive: bool,
     allow_inline_fallback: bool,
 ) -> bool {
-    PreparedQuery::new(query, case_sensitive, false)
+    PreparedQuery::new(query, case_sensitive, false, false)
         .raw_slice_might_match(raw, allow_inline_fallback)
 }
 
@@ -930,7 +1030,7 @@ fn option_toggle_button(
     let c = &k.c;
     let active_bg = k.alpha(c.border_focus, if k.dark { 0.24 } else { 0.16 });
     let active_border = k.alpha(c.border_focus, if k.dark { 0.65 } else { 0.55 });
-    let min_size = k.text_size(22.0).round().max(crate::ui::MIN_TARGET_SIZE);
+    let min_size = crate::ui::MIN_TARGET_SIZE;
     let mut btn = crate::ui::hit_target(content)
         .key(key)
         .help(label)
@@ -985,7 +1085,9 @@ pub(crate) fn find_replace_bar(
     let c = &k.c;
     let hairline = crate::ui::control_border(k);
     let input_bg = k.alpha(c.text_base, if k.dark { 0.08 } else { 0.04 });
-    let find_border = if fr.query.focused {
+    let find_border = if fr.regex_error.is_some() {
+        c.danger.fg
+    } else if fr.query.focused {
         c.border_focus
     } else {
         hairline
@@ -1132,7 +1234,7 @@ pub(crate) fn find_replace_bar(
         "find-word-toggle",
         t.whole_word,
         fr.whole_word,
-        icon(&WHOLE_WORD_ICON, k.text_size(14.0).min(24.0))
+        icon(&WHOLE_WORD_ICON, k.text_size(14.0).min(18.0))
             .color(if fr.whole_word {
                 c.text_base
             } else {
@@ -1149,11 +1251,33 @@ pub(crate) fn find_replace_bar(
         },
     );
 
+    let regex_btn = option_toggle_button(
+        "find-regex-toggle",
+        t.use_regex,
+        fr.use_regex,
+        text(".*")
+            .font(k.text(TextStyle::new(11.0, 600.0).lh(13.0)))
+            .color(if fr.use_regex {
+                c.text_base
+            } else {
+                c.text_muted
+            })
+            .a11y_hidden(),
+        k,
+        |s, tx| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.find_replace.use_regex = !doc.find_replace.use_regex;
+                doc.refresh_find_matches();
+                doc.scroll_to_current_find_match(tx);
+            }
+        },
+    );
+
     let row_min_h = k.text_size(28.0).round();
     let toggle_spacer_w = (24.0 + (k.text_size(14.0).min(24.0) - 14.0).max(0.0)).round();
-    let count_min_w = k.text_size(38.0).round();
+    let count_min_w = k.text_size(38.0).min(44.0).round();
     let max_bar_w = (pane_w - 54.0 - 12.0).max(0.0);
-    let base_shell_w = (216.0 * k.text_scale().clamp(1.0, 1.25)).round();
+    let base_shell_w = (244.0 * k.text_scale().clamp(1.0, 1.25)).round();
     let find_chrome_w = toggle_spacer_w * 4.0 + count_min_w + 20.0 + 18.0;
     let replace_chrome_w = toggle_spacer_w + k.text_size(98.0).round() + 12.0 + 18.0;
     let row_chrome_w = if fr.replace_open {
@@ -1177,7 +1301,8 @@ pub(crate) fn find_replace_bar(
         .border(1.0, find_border)
         .child(find_input)
         .child(case_btn)
-        .child(word_btn);
+        .child(word_btn)
+        .child(regex_btn);
 
     let mut count_row = row()
         .key("find-count")
@@ -1522,7 +1647,7 @@ mod tests {
         for (haystack, query) in cases {
             for case_sensitive in [false, true] {
                 for whole_word in [false, true] {
-                    let prepared = PreparedQuery::new(query, case_sensitive, whole_word);
+                    let prepared = PreparedQuery::new(query, case_sensitive, whole_word, false);
                     let expected = find_matches_in_str(haystack, query, case_sensitive, whole_word);
                     assert_eq!(
                         prepared.find_matches(haystack),
@@ -1530,7 +1655,7 @@ mod tests {
                         "mismatch for haystack={haystack:?} query={query:?} cs={case_sensitive} ww={whole_word}"
                     );
                 }
-                let prepared_prefilter = PreparedQuery::new(query, case_sensitive, false);
+                let prepared_prefilter = PreparedQuery::new(query, case_sensitive, false, false);
                 let expected_contains =
                     !find_matches_in_str(haystack, query, case_sensitive, false).is_empty();
                 assert_eq!(
@@ -2260,7 +2385,7 @@ mod tests {
         for (haystack, query) in cases {
             for case_sensitive in [false, true] {
                 for whole_word in [false, true] {
-                    let prepared = PreparedQuery::new(query, case_sensitive, whole_word);
+                    let prepared = PreparedQuery::new(query, case_sensitive, whole_word, false);
                     let actual = prepared.find_matches(haystack);
                     let expected =
                         legacy_find_matches_non_ascii(haystack, query, case_sensitive, whole_word);
@@ -2269,7 +2394,7 @@ mod tests {
                         "find_matches mismatch for haystack={haystack:?} query={query:?} cs={case_sensitive} ww={whole_word}"
                     );
                 }
-                let prepared = PreparedQuery::new(query, case_sensitive, false);
+                let prepared = PreparedQuery::new(query, case_sensitive, false, false);
                 let actual_contains = prepared.contains_match(haystack);
                 let expected_contains =
                     legacy_contains_match_non_ascii(haystack, query, case_sensitive);
@@ -2297,8 +2422,8 @@ mod tests {
         let hay_small_ascii = format!("文{}z", "a".repeat(4_096));
         let hay_large_ascii = format!("文{}z", "a".repeat(32_768));
 
-        let q_unicode = PreparedQuery::new(&query_unicode, false, false);
-        let q_ascii = PreparedQuery::new(&query_ascii, false, false);
+        let q_unicode = PreparedQuery::new(&query_unicode, false, false, false);
+        let q_ascii = PreparedQuery::new(&query_ascii, false, false, false);
         assert!(
             !q_unicode.caseless_exact_fast_path && !q_unicode.ascii_byte_fast_path,
             "query_unicode must exercise scan_unicode_case_insensitive"
@@ -2390,10 +2515,10 @@ mod tests {
         let missing_cjk_query = "不存在的查询";
         let missing_mixed_query = "nonexistentneedle";
 
-        let q_cjk = PreparedQuery::new(cjk_query, false, false);
-        let q_mixed = PreparedQuery::new(mixed_query, false, false);
-        let q_missing_cjk = PreparedQuery::new(missing_cjk_query, false, false);
-        let q_missing_mixed = PreparedQuery::new(missing_mixed_query, false, false);
+        let q_cjk = PreparedQuery::new(cjk_query, false, false, false);
+        let q_mixed = PreparedQuery::new(mixed_query, false, false, false);
+        let q_missing_cjk = PreparedQuery::new(missing_cjk_query, false, false, false);
+        let q_missing_mixed = PreparedQuery::new(missing_mixed_query, false, false, false);
 
         // Sanity-check parity before timing.
         assert_eq!(
@@ -2499,5 +2624,76 @@ mod tests {
             mixed_contains_speedup >= 5.0,
             "expected >=5x speedup on 1MB mixed contains_match, got {mixed_contains_speedup:.1}x"
         );
+    }
+
+    #[test]
+    fn regex_find_matches_respects_case_whole_word_and_skips_zero_length() {
+        let q_ci = PreparedQuery::new(r"foo\d+", false, false, true);
+        assert!(q_ci.regex_error().is_none());
+        assert_eq!(
+            q_ci.find_matches("Foo1 foo22 bar_foo3"),
+            vec![0..4, 5..10, 15..19]
+        );
+
+        let q_cs = PreparedQuery::new(r"foo\d+", true, false, true);
+        assert_eq!(
+            q_cs.find_matches("Foo1 foo22 bar_foo3"),
+            vec![5..10, 15..19]
+        );
+
+        let q_ww = PreparedQuery::new(r"foo\d+", false, true, true);
+        assert_eq!(q_ww.find_matches("Foo1 foo22 bar_foo3"), vec![0..4, 5..10]);
+
+        // Zero-length matches must be skipped while non-empty matches from the same regex are kept.
+        let q_anchor = PreparedQuery::new("^", false, false, true);
+        assert!(q_anchor.regex_error().is_none());
+        assert!(q_anchor.find_matches("hello\nworld").is_empty());
+        assert!(!q_anchor.contains_match("hello\nworld"));
+
+        let q_star = PreparedQuery::new("a*", false, false, true);
+        assert!(q_star.regex_error().is_none());
+        assert_eq!(q_star.find_matches("baaab"), vec![1..4]);
+        assert!(q_star.contains_match("baaab"));
+        assert!(!q_star.contains_match("bbb"));
+    }
+
+    #[test]
+    fn regex_invalid_pattern_sets_error_and_returns_no_matches() {
+        let q = PreparedQuery::new("(unclosed", false, false, true);
+        assert!(q.regex_error().is_some());
+        assert!(q.is_empty());
+        assert!(q.find_matches("unclosed").is_empty());
+        assert!(!q.contains_match("unclosed"));
+        assert!(!q.raw_slice_might_match("unclosed", true));
+
+        let empty = PreparedQuery::new("", false, false, true);
+        assert!(empty.regex_error().is_none());
+        assert!(empty.is_empty());
+        assert!(empty.find_matches("anything").is_empty());
+    }
+
+    #[test]
+    fn regex_expand_replacement_supports_capture_groups_and_literal_dollar() {
+        let q = PreparedQuery::new(r"(\w+)-(\d+)", false, false, true);
+        let haystack = "prefix item-42 suffix";
+        let ranges = q.find_matches(haystack);
+        assert_eq!(ranges, vec![7..14]);
+        assert_eq!(
+            q.expand_replacement(haystack, ranges[0].clone(), "[$0 => $1#$2 $$]"),
+            "[item-42 => item#42 $]"
+        );
+
+        let literal = PreparedQuery::new("item-42", false, false, false);
+        assert_eq!(
+            literal.expand_replacement(haystack, 7..14, "$0-$1"),
+            "$0-$1"
+        );
+    }
+
+    #[test]
+    fn regex_raw_slice_prefilter_bypasses_literal_subsequence_checks() {
+        let q = PreparedQuery::new(r"^Heading", false, false, true);
+        assert!(q.raw_slice_might_match("# Heading", true));
+        assert!(q.raw_slice_might_match("```rs\nHeading\n```", false));
     }
 }
