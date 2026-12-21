@@ -21655,8 +21655,10 @@ let c = 3;
                     after_rev: step as u64 + 1,
                     op: crate::history::HistoryOp::SpliceBlocks {
                         index: legacy_table_idx,
-                        before: vec![before_block],
-                        after: vec![after_block.clone()],
+                        before: vec![crate::doc_store::BlockSlotSnapshot::Edited(before_block)],
+                        after: vec![crate::doc_store::BlockSlotSnapshot::Edited(
+                            after_block.clone(),
+                        )],
                     },
                     before_focus: None,
                     after_focus: None,
@@ -21725,8 +21727,10 @@ let c = 3;
                     after_rev: step as u64 + 1,
                     op: crate::history::HistoryOp::SpliceBlocks {
                         index: legacy_code_idx,
-                        before: vec![before_block],
-                        after: vec![after_block.clone()],
+                        before: vec![crate::doc_store::BlockSlotSnapshot::Edited(before_block)],
+                        after: vec![crate::doc_store::BlockSlotSnapshot::Edited(
+                            after_block.clone(),
+                        )],
                     },
                     before_focus: None,
                     after_focus: None,
@@ -24835,5 +24839,279 @@ Tail paragraph
             outline_builds, 3,
             "expected only Code, Table, and Html blocks to rebuild on outline resize, got {outline_builds} (built_ids={outline_built_ids:?})"
         );
+    }
+
+    #[test]
+    #[ignore = "benchmark for lazy raw-slot splice history"]
+    fn bench_lazy_raw_slot_splice_history() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut md = String::new();
+        for i in 0..2_000 {
+            match i % 20 {
+                0 => md.push_str(&format!("# Section Heading {i}\n\n")),
+                5 => md.push_str(&format!(
+                    "```rust\nfn sample_{i}(x: usize) -> usize {{ x * 2 + {i} }}\n```\n\n"
+                )),
+                10 => md.push_str(&format!(
+                    "| **Col A {i}** | `Col B` | *Col C* |\n| --- | --- | --- |\n| val 1 | val 2 | [link](https://example.com/{i}) |\n\n"
+                )),
+                15 => md.push_str(&format!("- Bullet item **{i}** with `inline_code` and *emphasis*\n\n")),
+                _ => md.push_str(&format!(
+                    "Paragraph {i} with **bold text**, *italic emphasis*, `code_span`, and [link](https://example.com/{i}).\n\n"
+                )),
+            }
+        }
+
+        let mut samples_ns = [0u128; 7];
+        let mut last_mats = 0usize;
+        let mut last_heap_bytes = 0usize;
+        let mut last_raw_after_undo = 0usize;
+        let mut last_total_blocks = 0usize;
+
+        for slot in &mut samples_ns {
+            let mut doc = OpenDocument::file(md.clone(), PathBuf::from("bench-splice.md"));
+            let mut tx = rune::Tx::default();
+            // Warm first 20 viewport blocks in live_cache.
+            for idx in 0..20 {
+                doc.blocks.with_block(idx, None, |b| black_box(b.id()));
+            }
+            doc.blocks.reset_raw_materialization_count();
+
+            let t0 = Instant::now();
+            assert!(doc.select_all_blocks(&mut tx));
+            doc.delete_selection(&mut tx);
+            let heap_bytes = doc.history.history_heap_bytes();
+            assert!(doc.apply_undo(&mut tx));
+            *slot = t0.elapsed().as_nanos();
+
+            last_mats = doc.blocks.raw_materialization_count();
+            last_heap_bytes = heap_bytes;
+            last_total_blocks = doc.blocks.len();
+            last_raw_after_undo = (0..doc.blocks.len())
+                .filter(|&i| doc.blocks.is_raw_at(i))
+                .count();
+            black_box(doc.blocks.len());
+        }
+
+        samples_ns.sort_unstable();
+        let median_ms = samples_ns[samples_ns.len() / 2] as f64 / 1e6;
+        eprintln!(
+            "2000-block select_all+delete+undo: median={median_ms:.3}ms raw_materializations={last_mats} history_heap_bytes={last_heap_bytes} raw_after_undo={last_raw_after_undo}/{last_total_blocks}"
+        );
+    }
+
+    #[test]
+    fn lazy_raw_slot_splice_history_preserves_cache_and_restores_raw_slots() {
+        let mut md = String::new();
+        for i in 0..600 {
+            match i % 20 {
+                0 => md.push_str(&format!("# Heading {i}\n\n")),
+                5 => md.push_str(&format!(
+                    "```rust\nfn example_{i}(n: usize) -> usize {{ n + {i} }}\n```\n\n"
+                )),
+                10 => md.push_str(&format!(
+                    "| **Col A {i}** | `Col B` |\n| --- | --- |\n| row 1 | row 2 |\n\n"
+                )),
+                15 => md.push_str(&format!(
+                    "- List item **{i}** with `code` and *emphasis*\n\n"
+                )),
+                _ => md.push_str(&format!(
+                    "Paragraph {i} with **bold**, *italic*, `inline_code`, and [link](https://example.com/{i}) padding text.\n\n"
+                )),
+            }
+        }
+
+        let md = format!("{}\n", md.trim_end());
+        let mut doc = OpenDocument::file(md.clone(), PathBuf::from("lazy-splice.md"));
+        let mut tx = rune::Tx::default();
+        let total_blocks = doc.blocks.len();
+        assert!(total_blocks >= 500);
+        let original_md = doc.blocks.to_markdown();
+        assert_eq!(original_md, md);
+
+        // Warm visible viewport blocks (indices 0..20) in live_cache.
+        let mut warmed_ids = Vec::new();
+        for idx in 0..20 {
+            let id = doc
+                .blocks
+                .with_block(idx, None, |b| b.id())
+                .expect("warm viewport block");
+            warmed_ids.push(id);
+            assert!(doc.blocks.live_cache_contains(id));
+            assert!(doc.blocks.is_raw_at(idx));
+        }
+
+        // Snapshotting the full document via begin_splice_history must trigger zero
+        // raw materializations and must not evict any warmed viewport entries.
+        doc.blocks.reset_raw_materialization_count();
+        let snap_tok = doc.begin_splice_history(0, total_blocks);
+        assert_eq!(snap_tok.1.len(), total_blocks);
+        assert_eq!(
+            doc.blocks.raw_materialization_count(),
+            0,
+            "snapshotting raw slots must not materialize any raw block"
+        );
+        for &id in &warmed_ids {
+            assert!(
+                doc.blocks.live_cache_contains(id),
+                "warmed viewport block {id} was evicted by full-span snapshotting"
+            );
+        }
+
+        // 1. Delete flow: select_all_blocks + delete_selection.
+        assert!(doc.select_all_blocks(&mut tx));
+        // select_all_blocks only inspects the last block to find its end offset.
+        assert_eq!(doc.blocks.raw_materialization_count(), 1);
+        doc.blocks.reset_raw_materialization_count();
+
+        doc.delete_selection(&mut tx);
+        assert_eq!(
+            doc.blocks.raw_materialization_count(),
+            0,
+            "delete_selection must not materialize any untouched raw blocks"
+        );
+        let deleted_md = doc.blocks.to_markdown();
+        assert_ne!(deleted_md, original_md);
+
+        // History heap bytes should only reflect RawBlockMeta overhead (heading_text
+        // strings for the 30 headings) + the single remaining edited block, far below
+        // the full document text size (>50 KB).
+        let heap_bytes = doc.history.history_heap_bytes();
+        assert!(
+            heap_bytes < 2_000,
+            "expected compact raw-slot history heap bytes, got {heap_bytes} (doc len={})",
+            original_md.len()
+        );
+
+        // Undo restores all previously raw blocks as BlockSlot::Raw and preserves exact Markdown.
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.blocks.len(), total_blocks);
+        assert_eq!(doc.blocks.to_markdown(), original_md);
+        for idx in 0..total_blocks {
+            assert!(
+                doc.blocks.is_raw_at(idx),
+                "block {idx} should remain BlockSlot::Raw after undo"
+            );
+        }
+
+        // Repeated redo/undo cycles on delete.
+        for _ in 0..2 {
+            assert!(doc.apply_redo(&mut tx));
+            assert_eq!(doc.blocks.to_markdown(), deleted_md);
+            assert!(doc.apply_undo(&mut tx));
+            assert_eq!(doc.blocks.to_markdown(), original_md);
+            assert!(doc.blocks.is_raw_at(0));
+            assert!(doc.blocks.is_raw_at(total_blocks / 2));
+            assert!(doc.blocks.is_raw_at(total_blocks - 1));
+        }
+
+        // 2. Cut flow (clipboard extraction + delete_selection).
+        assert!(doc.select_all_blocks(&mut tx));
+        let sel = doc.selection.expect("selection after select_all_blocks");
+        let clip = crate::selection::extract_preview_selection_clipboard(&doc.blocks, sel);
+        assert!(clip.is_some());
+        doc.blocks.reset_raw_materialization_count();
+        doc.delete_selection(&mut tx);
+        // Only boundary block 0 (restored as Raw by undo) is read for start_prefix;
+        // all 598 untouched interior raw blocks incur zero materializations.
+        assert_eq!(doc.blocks.raw_materialization_count(), 1);
+        let cut_md = doc.blocks.to_markdown();
+        for _ in 0..2 {
+            assert!(doc.apply_undo(&mut tx));
+            assert_eq!(doc.blocks.to_markdown(), original_md);
+            assert!(doc.blocks.is_raw_at(100));
+            assert!(doc.apply_redo(&mut tx));
+            assert_eq!(doc.blocks.to_markdown(), cut_md);
+        }
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.blocks.to_markdown(), original_md);
+
+        // 3. Replace flow (single-line typing over full selection).
+        assert!(doc.select_all_blocks(&mut tx));
+        doc.blocks.reset_raw_materialization_count();
+        assert!(doc.replace_selection_with_text("Replaced content", &mut tx));
+        assert_eq!(doc.blocks.raw_materialization_count(), 1);
+        let replaced_md = doc.blocks.to_markdown();
+        assert!(replaced_md.contains("Replaced content"));
+        for _ in 0..2 {
+            assert!(doc.apply_undo(&mut tx));
+            assert_eq!(doc.blocks.to_markdown(), original_md);
+            assert!(doc.blocks.is_raw_at(250));
+            assert!(doc.apply_redo(&mut tx));
+            assert_eq!(doc.blocks.to_markdown(), replaced_md);
+        }
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.blocks.to_markdown(), original_md);
+
+        // 4. Paste flow (multi-line replace_selection_with_text).
+        assert!(doc.select_all_blocks(&mut tx));
+        doc.blocks.reset_raw_materialization_count();
+        assert!(doc.replace_selection_with_text("First line\nSecond line\nThird line", &mut tx));
+        assert_eq!(doc.blocks.raw_materialization_count(), 1);
+        let pasted_md = doc.blocks.to_markdown();
+        assert!(pasted_md.contains("First line"));
+        assert!(pasted_md.contains("Third line"));
+        for _ in 0..2 {
+            assert!(doc.apply_undo(&mut tx));
+            assert_eq!(doc.blocks.to_markdown(), original_md);
+            assert!(doc.blocks.is_raw_at(350));
+            assert!(doc.apply_redo(&mut tx));
+            assert_eq!(doc.blocks.to_markdown(), pasted_md);
+        }
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.blocks.to_markdown(), original_md);
+
+        // 5. Enter flow over full selection (matches input.rs Enter-over-selection path).
+        assert!(doc.select_all_blocks(&mut tx));
+        let sel = doc.selection.expect("selection for enter");
+        let (span_start, span_end) = doc.selection_block_span(sel).expect("span");
+        doc.blocks.reset_raw_materialization_count();
+        let old_len = doc.blocks.len();
+        let tok = doc.begin_splice_history(span_start, span_end);
+        if let Some((target_id, at)) = doc.delete_selection_inner(&mut tx)
+            && let Some(idx) = doc.blocks.position_by_id(target_id)
+        {
+            let split = doc
+                .blocks
+                .with_block(idx, doc.focused_block, |b| {
+                    b.rich_edit()
+                        .map(|e| crate::rich_md::split_rich_edit(e, at))
+                })
+                .flatten();
+            if let Some((left, right)) = split {
+                if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(idx) {
+                    *edit = left;
+                }
+                let next_id = doc.alloc_block_id();
+                doc.blocks.insert_block(
+                    idx + 1,
+                    EditorBlock::Rich {
+                        id: next_id,
+                        kind: RichBlockKind::Paragraph,
+                        edit: right,
+                    },
+                );
+                doc.focus_rich_block(next_id, Some(0));
+                doc.bump_block_rev(target_id);
+                doc.refresh_block_metadata();
+                doc.mark_blocks_modified();
+            }
+        }
+        let removed_span = span_end - span_start;
+        let after_count = doc.blocks.len() + removed_span - old_len;
+        doc.finish_splice_history(tok, span_start + after_count);
+        assert_eq!(doc.blocks.raw_materialization_count(), 1);
+        let enter_md = doc.blocks.to_markdown();
+        for _ in 0..2 {
+            assert!(doc.apply_undo(&mut tx));
+            assert_eq!(doc.blocks.to_markdown(), original_md);
+            assert!(doc.blocks.is_raw_at(450));
+            assert!(doc.apply_redo(&mut tx));
+            assert_eq!(doc.blocks.to_markdown(), enter_md);
+        }
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.blocks.to_markdown(), original_md);
     }
 }
