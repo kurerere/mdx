@@ -404,7 +404,7 @@ fn rich_focused_field(
                     }
                     doc.mark_block_modified(block_id);
                     doc.commit_edit_snapshot(block_id, None, false);
-                    s.error = None;
+                    s.errors.clear_for_clipboard_image(tab_id);
                     true
                 }
                 SmartPasteOutcome::DeferredImageSave { image, doc_path } => {
@@ -422,8 +422,10 @@ fn rich_focused_field(
                     );
                     true
                 }
-                SmartPasteOutcome::Error(msg) => {
-                    s.error = Some(msg);
+                SmartPasteOutcome::RequiresSavedDocument => {
+                    s.push_error(crate::error::AppError::paste_image_requires_saved_doc(
+                        tab_id,
+                    ));
                     true
                 }
             }
@@ -2201,6 +2203,7 @@ pub(crate) fn markdown_document(
                                                 expanded: expanded_here,
                                                 copied: copied_here,
                                                 picker_open: lang_picker_here,
+                                                find_sig,
                                                 find_ranges: &find_linear,
                                                 lang,
                                             },
@@ -2913,7 +2916,7 @@ pub(crate) fn source_content(
                 SmartPasteOutcome::NotHandled => false,
                 SmartPasteOutcome::Applied => {
                     doc.commit_source_snapshot();
-                    s.error = None;
+                    s.errors.clear_for_clipboard_image(tab_id);
                     true
                 }
                 SmartPasteOutcome::DeferredImageSave { image, doc_path } => {
@@ -2931,8 +2934,10 @@ pub(crate) fn source_content(
                     );
                     true
                 }
-                SmartPasteOutcome::Error(msg) => {
-                    s.error = Some(msg);
+                SmartPasteOutcome::RequiresSavedDocument => {
+                    s.push_error(crate::error::AppError::paste_image_requires_saved_doc(
+                        tab_id,
+                    ));
                     true
                 }
             }

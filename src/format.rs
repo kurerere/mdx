@@ -470,7 +470,7 @@ pub(crate) enum SmartPasteOutcome {
         doc_path: Option<PathBuf>,
     },
     #[allow(dead_code)]
-    Error(String),
+    RequiresSavedDocument,
 }
 
 pub(crate) fn handle_smart_paste(

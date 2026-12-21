@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 
 use rune::{MarkRange, TextEdit};
 
+use crate::doc_store::BlockSlotSnapshot;
 use crate::rich_md::EditorBlock;
 
 pub(crate) const MAX_HISTORY_ENTRIES: usize = 200;
@@ -31,8 +32,8 @@ pub(crate) enum FocusAnchor {
 pub(crate) enum HistoryOp {
     SpliceBlocks {
         index: usize,
-        before: Vec<EditorBlock>,
-        after: Vec<EditorBlock>,
+        before: Vec<BlockSlotSnapshot>,
+        after: Vec<BlockSlotSnapshot>,
     },
     PatchBlocks {
         patches: Vec<(usize, EditorBlock, EditorBlock)>,
@@ -435,13 +436,20 @@ impl DocumentHistory {
             }
         }
 
+        fn slot_snapshot_bytes(slot: &BlockSlotSnapshot) -> usize {
+            match slot {
+                BlockSlotSnapshot::Raw(meta) => meta.heap_bytes(),
+                BlockSlotSnapshot::Edited(block) => block_bytes(block),
+            }
+        }
+
         self.undo_stack
             .iter()
             .chain(self.redo_stack.iter())
             .map(|entry| match &entry.op {
                 HistoryOp::SpliceBlocks { before, after, .. } => {
-                    before.iter().map(block_bytes).sum::<usize>()
-                        + after.iter().map(block_bytes).sum::<usize>()
+                    before.iter().map(slot_snapshot_bytes).sum::<usize>()
+                        + after.iter().map(slot_snapshot_bytes).sum::<usize>()
                 }
                 HistoryOp::PatchBlocks { patches } => patches
                     .iter()
@@ -495,8 +503,8 @@ mod tests {
             after_rev: 1,
             op: HistoryOp::SpliceBlocks {
                 index: 0,
-                before: vec![rich_block(1, "")],
-                after: vec![rich_block(1, "a")],
+                before: vec![BlockSlotSnapshot::Edited(rich_block(1, ""))],
+                after: vec![BlockSlotSnapshot::Edited(rich_block(1, "a"))],
             },
             before_focus: Some(FocusAnchor::Rich {
                 block_id: 1,
@@ -514,8 +522,8 @@ mod tests {
             after_rev: 2,
             op: HistoryOp::SpliceBlocks {
                 index: 0,
-                before: vec![rich_block(1, "a")],
-                after: vec![rich_block(1, "ab")],
+                before: vec![BlockSlotSnapshot::Edited(rich_block(1, "a"))],
+                after: vec![BlockSlotSnapshot::Edited(rich_block(1, "ab"))],
             },
             before_focus: Some(FocusAnchor::Rich {
                 block_id: 1,
@@ -536,8 +544,8 @@ mod tests {
             after_rev: 3,
             op: HistoryOp::SpliceBlocks {
                 index: 0,
-                before: vec![rich_block(1, "ab")],
-                after: vec![rich_block(1, "abc")],
+                before: vec![BlockSlotSnapshot::Edited(rich_block(1, "ab"))],
+                after: vec![BlockSlotSnapshot::Edited(rich_block(1, "abc"))],
             },
             before_focus: Some(FocusAnchor::Rich {
                 block_id: 1,
