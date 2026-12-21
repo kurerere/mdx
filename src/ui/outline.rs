@@ -7,7 +7,7 @@ use rune::{
     Color, Cursor, Curve, Easing, El, Key, Orientation, Phase, ScrollSpec, Spring, SpringPair,
     Transition, Tx, Vec2, col, el, memo, row, text,
 };
-use rune_kit::{Kit, ScrollBar};
+use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar, glyphs};
 
 pub(crate) const OUTLINE_PANEL_WIDTH: f32 = 236.0;
 pub(crate) const OUTLINE_MIN_WIDTH: f32 = 160.0;
@@ -16,15 +16,21 @@ pub(crate) const OUTLINE_MIN_CONTENT_WIDTH: f32 = 320.0;
 pub(crate) const OUTLINE_DIVIDER_WIDTH: f32 = 1.0;
 pub(crate) const OUTLINE_HANDLE_WIDTH: f32 = crate::ui::MIN_TARGET_SIZE;
 pub(crate) const OUTLINE_DIVIDER_ACTIVE_WIDTH: f32 = 2.0;
+pub(crate) const OUTLINE_KEY_STEP: f32 = 16.0;
+pub(crate) const OUTLINE_KEY_STEP_LARGE: f32 = 48.0;
 pub(crate) const OUTLINE_DRAWER_SPRING: Spring = Spring::new(0.28, 0.0);
 pub(crate) const OUTLINE_MINIMAP_LEFT: f32 = 12.0;
 pub(crate) const OUTLINE_MINIMAP_TOP: f32 = 62.0;
 pub(crate) const OUTLINE_MINIMAP_CARD_WIDTH: f32 = 248.0;
 pub(crate) const OUTLINE_SCROLL_SPY_OFFSET: f32 = 96.0;
 
+pub(crate) fn outline_max_width(body_w: f32) -> f32 {
+    (body_w - OUTLINE_DIVIDER_WIDTH - OUTLINE_MIN_CONTENT_WIDTH)
+        .clamp(OUTLINE_MIN_WIDTH, OUTLINE_MAX_WIDTH)
+}
+
 pub(crate) fn clamp_outline_width(width: f32, body_w: f32) -> f32 {
-    let max_w = (body_w - OUTLINE_DIVIDER_WIDTH - OUTLINE_MIN_CONTENT_WIDTH)
-        .clamp(OUTLINE_MIN_WIDTH, OUTLINE_MAX_WIDTH);
+    let max_w = outline_max_width(body_w);
     width.round().clamp(OUTLINE_MIN_WIDTH, max_w)
 }
 
@@ -36,12 +42,14 @@ pub(crate) fn outline_surface_bg(k: &Kit) -> Color {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn outline_panel(
     headings: &[Heading],
     active_key: Option<&str>,
     tab_id: u64,
     structure_rev: u64,
     width: f32,
+    body_w: f32,
     lang: Language,
     k: &Kit,
 ) -> El {
@@ -135,6 +143,64 @@ pub(crate) fn outline_panel(
         },
     );
 
+    let clamped_w = clamp_outline_width(width, body_w);
+    let max_w = outline_max_width(body_w);
+    let at_min = clamped_w <= OUTLINE_MIN_WIDTH + 0.5;
+    let at_max = clamped_w >= max_w - 0.5;
+
+    let width_controls = row()
+        .gap(2.0)
+        .center_y()
+        .child(
+            IconButton::new(&glyphs::CHEVRON_LEFT)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Regular)
+                .label(t.outline_narrower)
+                .help(t.outline_narrower)
+                .disabled(at_min)
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    s.outline_drag = None;
+                    s.outline_width =
+                        clamp_outline_width(s.outline_width - OUTLINE_KEY_STEP, body_w);
+                    s.persist_config();
+                    tx.instant();
+                })
+                .build(k)
+                .key("outline-narrower"),
+        )
+        .child(
+            IconButton::new(&glyphs::CHEVRON_RIGHT)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Regular)
+                .label(t.outline_wider)
+                .help(t.outline_wider)
+                .disabled(at_max)
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    s.outline_drag = None;
+                    s.outline_width =
+                        clamp_outline_width(s.outline_width + OUTLINE_KEY_STEP, body_w);
+                    s.persist_config();
+                    tx.instant();
+                })
+                .build(k)
+                .key("outline-wider"),
+        )
+        .child(
+            IconButton::new(&crate::ui::REFRESH_ICON)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Regular)
+                .label(t.outline_reset_width)
+                .help(t.outline_reset_width)
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    s.outline_drag = None;
+                    s.outline_width = clamp_outline_width(OUTLINE_PANEL_WIDTH, body_w);
+                    s.persist_config();
+                    tx.instant();
+                })
+                .build(k)
+                .key("outline-reset-width"),
+        );
+
     col()
         .key("outline-panel")
         .w(width)
@@ -144,11 +210,20 @@ pub(crate) fn outline_panel(
             row()
                 .w_full()
                 .min_h(k.text_size(52.0).round())
-                .pl(50.0)
-                .pr(14.0)
+                .pl(48.0)
+                .pr(8.0)
                 .py(8.0)
+                .gap(4.0)
                 .center_y()
-                .child(text(t.outline).font(k.ty.small_medium).color(c.text_muted)),
+                .child(
+                    text(t.outline)
+                        .font(k.ty.small_medium)
+                        .color(c.text_muted)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(width_controls),
         )
         .child(
             col()
@@ -192,10 +267,12 @@ pub(crate) fn outline_resize_handle(
         }
     }
 
-    el().key("outline-resize-handle")
+    let handle = el()
+        .key("outline-resize-handle")
         .role("separator")
         .orientation(Orientation::Vertical)
         .label(strings(lang).resize_outline)
+        .focusable(true)
         .cursor(Cursor::ResizeColumn)
         .pin(Some(outline_w - overhang), Some(0.0), None, Some(0.0))
         .w(OUTLINE_HANDLE_WIDTH)
@@ -203,6 +280,46 @@ pub(crate) fn outline_resize_handle(
         .hover_group_pointer()
         .motion(drawer_spring)
         .transition(Transition::none())
+        .on_key(move |s: &mut State, ev, tx| {
+            if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
+                return false;
+            }
+            let next = match &ev.key {
+                Key::Left => {
+                    let step = if ev.mods.shift {
+                        OUTLINE_KEY_STEP_LARGE
+                    } else {
+                        OUTLINE_KEY_STEP
+                    };
+                    Some(clamp_outline_width(s.outline_width - step, body_w))
+                }
+                Key::Right => {
+                    let step = if ev.mods.shift {
+                        OUTLINE_KEY_STEP_LARGE
+                    } else {
+                        OUTLINE_KEY_STEP
+                    };
+                    Some(clamp_outline_width(s.outline_width + step, body_w))
+                }
+                Key::Home if !ev.mods.shift => Some(clamp_outline_width(OUTLINE_MIN_WIDTH, body_w)),
+                Key::End if !ev.mods.shift => Some(outline_max_width(body_w)),
+                Key::Enter if !ev.mods.shift => {
+                    Some(clamp_outline_width(OUTLINE_PANEL_WIDTH, body_w))
+                }
+                Key::Text(t) if !ev.mods.shift && t == " " => {
+                    Some(clamp_outline_width(OUTLINE_PANEL_WIDTH, body_w))
+                }
+                _ => None,
+            };
+            let Some(next) = next else {
+                return false;
+            };
+            s.outline_drag = None;
+            s.outline_width = next;
+            s.persist_config();
+            tx.instant();
+            true
+        })
         .on_drag(move |s: &mut State, d, tx| match d.phase {
             Phase::Down => {
                 let start_width = clamp_outline_width(s.outline_width, body_w);
@@ -239,7 +356,8 @@ pub(crate) fn outline_resize_handle(
             s.outline_width = OUTLINE_PANEL_WIDTH;
             s.persist_config();
         })
-        .child(indicator)
+        .child(indicator);
+    k.focus_ring(handle, 2.0, 2.0)
 }
 
 #[cfg(test)]
