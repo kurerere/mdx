@@ -30,7 +30,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 objc2-uniform-type-identifiers = { version = "0.3", default-features = false, features = ["std", "UTType"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-registry = "0.6"
+windows-registry = "0.101"
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
