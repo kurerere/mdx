@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -179,9 +179,16 @@ pub(crate) enum OverlayKind {
     OutlineMinimap,
     Settings,
     UnsavedConfirm,
+    SaveConflict,
     RecoveryPrompt,
     UpdaterDialog,
     UpdaterChangelog,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SaveConflictDialogState {
+    pub(crate) tab_id: u64,
+    pub(crate) path: PathBuf,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -226,11 +233,12 @@ pub(crate) struct PendingAfterSave {
     pub(crate) action: UnsavedConfirmAction,
     pub(crate) waiting_saves: BTreeMap<u64, u64>,
     pub(crate) awaiting_save_as: bool,
+    pub(crate) paused_for_conflict: bool,
 }
 
 impl PendingAfterSave {
     pub(crate) fn is_ready_to_advance(&self) -> bool {
-        self.waiting_saves.is_empty() && !self.awaiting_save_as
+        self.waiting_saves.is_empty() && !self.awaiting_save_as && !self.paused_for_conflict
     }
 }
 
@@ -302,6 +310,7 @@ pub(crate) struct State {
     pub(crate) last_seen_version: Option<String>,
     pub(crate) pending_changelog: Option<updater::PendingChangelog>,
     pub(crate) unsaved_confirm: Option<UnsavedConfirmAction>,
+    pub(crate) save_conflict: Option<SaveConflictDialogState>,
     pub(crate) pending_after_save: Option<PendingAfterSave>,
     pub(crate) appearance: AppearanceSettings,
     pub(crate) auto_save_enabled: bool,
@@ -437,9 +446,28 @@ pub(crate) enum DocumentIoJob {
         start_block_id: u64,
         text_scale: f32,
         generation: u64,
+        manual: bool,
+        wake_handle: Option<rune::AppHandle<State>>,
+    },
+    CheckFreshness {
+        tab_id: u64,
+        path: PathBuf,
+        expected_fingerprint: ContentFingerprint,
+        reload_gen: u64,
         wake_handle: Option<rune::AppHandle<State>>,
     },
     DropRetired(Box<RetiredReloadData>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FreshnessStatus {
+    Unchanged {
+        disk_metadata: DiskMetadata,
+    },
+    Changed {
+        disk_fingerprint: ContentFingerprint,
+        disk_metadata: DiskMetadata,
+    },
 }
 
 pub(crate) enum DocumentIoResult {
@@ -457,7 +485,14 @@ pub(crate) enum DocumentIoResult {
         expected_mode: DocumentMode,
         expected_edit_rev: u64,
         generation: u64,
+        manual: bool,
         outcome: std::io::Result<Box<PreparedReload>>,
+    },
+    Freshness {
+        tab_id: u64,
+        path: PathBuf,
+        reload_gen: u64,
+        status: FreshnessStatus,
     },
 }
 
@@ -474,6 +509,15 @@ impl WorkerPolicy for DocumentIoPolicy {
     const CLEAR_PENDING_ON_DROP: bool = true;
 
     fn enqueue(queue: &mut Self::Queue, job: Self::Job) {
+        if let DocumentIoJob::CheckFreshness { tab_id, .. } = &job {
+            let target_tab_id = *tab_id;
+            queue.retain(|existing| {
+                !matches!(
+                    existing,
+                    DocumentIoJob::CheckFreshness { tab_id, .. } if *tab_id == target_tab_id
+                )
+            });
+        }
         queue.push_back(job);
     }
     fn execute(job: Self::Job) -> Option<(Self::Result, Self::Wake)> {
@@ -502,12 +546,16 @@ fn execute_document_io_job(
         } => {
             let outcome = std::fs::read_to_string(&path).map(|contents| {
                 let canonical_path = crate::windows::canonicalize_path(&path);
-                Box::new(OpenDocument::file_with_canonical_path(
-                    contents,
-                    path.clone(),
-                    canonical_path,
-                    text_scale,
-                ))
+                let disk_metadata = DiskMetadata::read_path(&path);
+                Box::new(
+                    OpenDocument::file_with_canonical_path(
+                        contents,
+                        path.clone(),
+                        canonical_path,
+                        text_scale,
+                    )
+                    .with_disk_metadata(disk_metadata),
+                )
             });
             Some((
                 DocumentIoResult::Open {
@@ -528,16 +576,21 @@ fn execute_document_io_job(
             start_block_id,
             text_scale,
             generation,
+            manual,
             wake_handle,
         } => {
             let canonical_path = crate::windows::canonicalize_path(&path);
             let outcome = std::fs::read_to_string(&path).map(|contents| {
-                Box::new(PreparedReload::from_contents(
-                    contents,
-                    expected_mode,
-                    start_block_id,
-                    text_scale,
-                ))
+                let disk_metadata = DiskMetadata::read_path(&path);
+                Box::new(
+                    PreparedReload::from_contents(
+                        contents,
+                        expected_mode,
+                        start_block_id,
+                        text_scale,
+                    )
+                    .with_disk_metadata(disk_metadata),
+                )
             });
             Some((
                 DocumentIoResult::Reload {
@@ -547,10 +600,47 @@ fn execute_document_io_job(
                     expected_mode,
                     expected_edit_rev,
                     generation,
+                    manual,
                     outcome,
                 },
                 wake_handle,
             ))
+        }
+        DocumentIoJob::CheckFreshness {
+            tab_id,
+            path,
+            expected_fingerprint,
+            reload_gen,
+            wake_handle,
+        } => {
+            let target_path =
+                if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+                    crate::windows::canonicalize_path(&path).unwrap_or_else(|| path.clone())
+                } else {
+                    path.clone()
+                };
+            match read_disk_fingerprint_and_metadata(&target_path) {
+                Ok(Some((disk_fingerprint, disk_metadata))) => {
+                    let status = if disk_fingerprint == expected_fingerprint {
+                        FreshnessStatus::Unchanged { disk_metadata }
+                    } else {
+                        FreshnessStatus::Changed {
+                            disk_fingerprint,
+                            disk_metadata,
+                        }
+                    };
+                    Some((
+                        DocumentIoResult::Freshness {
+                            tab_id,
+                            path,
+                            reload_gen,
+                            status,
+                        },
+                        wake_handle,
+                    ))
+                }
+                Ok(None) | Err(_) => None,
+            }
         }
         DocumentIoJob::DropRetired(retired) => {
             drop(retired);
@@ -577,13 +667,20 @@ pub(crate) struct DocumentSaveJob {
     pub(crate) snapshot: FingerprintSnapshot,
     pub(crate) staged_dirs: Vec<Arc<tempfile::TempDir>>,
     pub(crate) expected_disk_fingerprint: Option<ContentFingerprint>,
+    pub(crate) force_overwrite: bool,
     pub(crate) is_auto_save: bool,
     pub(crate) wake_handle: Option<rune::AppHandle<State>>,
 }
 
 pub(crate) enum DocumentSaveOutcome {
-    Saved(ContentFingerprint),
-    ExternalConflict,
+    Saved {
+        fingerprint: ContentFingerprint,
+        disk_metadata: Option<DiskMetadata>,
+    },
+    Conflict {
+        disk_fingerprint: Option<ContentFingerprint>,
+        disk_metadata: Option<DiskMetadata>,
+    },
     IoError(std::io::Error),
 }
 
@@ -650,19 +747,25 @@ impl WorkerPolicy for DocumentSavePolicy {
             .position(|existing| existing.tab_id == job.tab_id && existing.path == job.path)
             && let Some(prev) = queue.pending.remove(pos)
         {
+            job.force_overwrite |= prev.force_overwrite;
             if job.wake_handle.is_none() {
                 job.wake_handle = prev.wake_handle;
             }
             if !prev.is_auto_save && job.is_auto_save {
                 job.is_auto_save = false;
-                job.expected_disk_fingerprint = None;
+                if prev.expected_disk_fingerprint.is_none() {
+                    job.expected_disk_fingerprint = None;
+                }
             }
         }
         queue.pending.push_back(job);
         job_id
     }
     fn execute(job: Self::Job) -> Option<(Self::Result, Self::Wake)> {
-        Some(execute_document_save_job(job))
+        Some(DOCUMENT_SAVE_SELF_CHAIN.with(|chain| {
+            let mut chain = chain.borrow_mut();
+            execute_document_save_job(job, Some(&mut chain))
+        }))
     }
     fn wake(wake: Self::Wake) {
         if let Some(handle) = wake {
@@ -671,11 +774,19 @@ impl WorkerPolicy for DocumentSavePolicy {
     }
 }
 
+type SelfSaveChain = HashMap<(u64, PathBuf), (ContentFingerprint, ContentFingerprint)>;
+
+thread_local! {
+    static DOCUMENT_SAVE_SELF_CHAIN: std::cell::RefCell<SelfSaveChain> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
 pub(crate) type DocumentSaveFlushHandle = WorkerFlushHandle<DocumentSavePolicy>;
 pub(crate) type DocumentSaveWorker = SingleThreadWorker<DocumentSavePolicy>;
 
 fn execute_document_save_job(
     job: DocumentSaveJob,
+    self_chain: Option<&mut SelfSaveChain>,
 ) -> (DocumentSaveResult, Option<rune::AppHandle<State>>) {
     let DocumentSaveJob {
         job_id,
@@ -685,6 +796,7 @@ fn execute_document_save_job(
         snapshot,
         staged_dirs,
         expected_disk_fingerprint,
+        force_overwrite,
         is_auto_save,
         wake_handle,
     } = job;
@@ -696,26 +808,15 @@ fn execute_document_save_job(
         path.clone()
     };
 
-    if let Some(expected_fp) = expected_disk_fingerprint {
-        match std::fs::read(&target_path) {
-            Ok(disk_bytes) => {
-                if ContentFingerprint::of_bytes(&disk_bytes) != expected_fp {
-                    return (
-                        DocumentSaveResult {
-                            job_id,
-                            tab_id,
-                            edit_rev,
-                            path,
-                            canonical_path: None,
-                            migrated_images: Vec::new(),
-                            is_auto_save,
-                            outcome: DocumentSaveOutcome::ExternalConflict,
-                        },
-                        wake_handle,
-                    );
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+    let chain_key = (tab_id, target_path.clone());
+    if !force_overwrite && let Some(expected_fp) = expected_disk_fingerprint {
+        let effective_expected = self_chain
+            .as_deref()
+            .and_then(|chain| chain.get(&chain_key))
+            .filter(|&&(base, latest)| expected_fp == base || expected_fp == latest)
+            .map_or(expected_fp, |&(_, latest)| latest);
+        match read_disk_fingerprint_and_metadata(&target_path) {
+            Ok(Some((disk_fingerprint, disk_meta))) if disk_fingerprint != effective_expected => {
                 return (
                     DocumentSaveResult {
                         job_id,
@@ -725,12 +826,15 @@ fn execute_document_save_job(
                         canonical_path: None,
                         migrated_images: Vec::new(),
                         is_auto_save,
-                        outcome: DocumentSaveOutcome::ExternalConflict,
+                        outcome: DocumentSaveOutcome::Conflict {
+                            disk_fingerprint: Some(disk_fingerprint),
+                            disk_metadata: Some(disk_meta),
+                        },
                     },
                     wake_handle,
                 );
             }
-            Err(e) => {
+            Ok(None) if is_auto_save => {
                 return (
                     DocumentSaveResult {
                         job_id,
@@ -740,7 +844,26 @@ fn execute_document_save_job(
                         canonical_path: None,
                         migrated_images: Vec::new(),
                         is_auto_save,
-                        outcome: DocumentSaveOutcome::IoError(e),
+                        outcome: DocumentSaveOutcome::Conflict {
+                            disk_fingerprint: None,
+                            disk_metadata: None,
+                        },
+                    },
+                    wake_handle,
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                return (
+                    DocumentSaveResult {
+                        job_id,
+                        tab_id,
+                        edit_rev,
+                        path,
+                        canonical_path: None,
+                        migrated_images: Vec::new(),
+                        is_auto_save,
+                        outcome: DocumentSaveOutcome::IoError(err),
                     },
                     wake_handle,
                 );
@@ -754,7 +877,7 @@ fn execute_document_save_job(
         .unwrap_or_else(|| Path::new("."));
 
     let mut migrated_images = Vec::new();
-    let outcome = match (|| -> std::io::Result<ContentFingerprint> {
+    let write_res: std::io::Result<(ContentFingerprint, Option<DiskMetadata>)> = (|| {
         let mut tmp = tempfile::Builder::new()
             .prefix(".mdx-save-")
             .suffix(".tmp")
@@ -792,16 +915,32 @@ fn execute_document_save_job(
             let _ = tmp.as_file().set_permissions(meta.permissions());
         }
         tmp.persist(&target_path).map_err(|e| e.error)?;
-        Ok(fp)
-    })() {
-        Ok(fp) => DocumentSaveOutcome::Saved(fp),
-        Err(e) => DocumentSaveOutcome::IoError(e),
-    };
+        let disk_metadata = DiskMetadata::read_path(&target_path);
+        Ok((fp, disk_metadata))
+    })();
 
-    let canonical_path = if matches!(outcome, DocumentSaveOutcome::Saved(_)) {
-        crate::windows::canonicalize_path(&path)
-    } else {
-        None
+    let (outcome, canonical_path) = match write_res {
+        Ok((fingerprint, disk_metadata)) => {
+            if let Some(chain) = self_chain {
+                if let Some(expected_fp) = expected_disk_fingerprint {
+                    let base = chain
+                        .get(&chain_key)
+                        .filter(|&&(base, latest)| expected_fp == base || expected_fp == latest)
+                        .map_or(expected_fp, |&(base, _)| base);
+                    chain.insert(chain_key, (base, fingerprint));
+                } else {
+                    chain.insert(chain_key, (fingerprint, fingerprint));
+                }
+            }
+            (
+                DocumentSaveOutcome::Saved {
+                    fingerprint,
+                    disk_metadata,
+                },
+                crate::windows::canonicalize_path(&path),
+            )
+        }
+        Err(err) => (DocumentSaveOutcome::IoError(err), None),
     };
 
     (
@@ -941,6 +1080,7 @@ impl Default for State {
             last_seen_version: None,
             pending_changelog: None,
             unsaved_confirm: None,
+            save_conflict: None,
             pending_after_save: None,
             appearance: AppearanceSettings::default(),
             auto_save_enabled: false,
@@ -1848,8 +1988,143 @@ impl State {
         self.clear_overlay_focus(OverlayKind::TabContextMenu);
         self.settings = None;
         self.clear_overlay_focus(OverlayKind::Settings);
+        self.save_conflict = None;
+        self.clear_overlay_focus(OverlayKind::SaveConflict);
         self.close_updater_modals();
         self.unsaved_confirm = Some(action);
+    }
+
+    pub(crate) fn open_save_conflict(&mut self, conflict: SaveConflictDialogState) {
+        self.tab_context_menu = None;
+        self.clear_overlay_focus(OverlayKind::TabContextMenu);
+        self.settings = None;
+        self.clear_overlay_focus(OverlayKind::Settings);
+        self.unsaved_confirm = None;
+        self.clear_overlay_focus(OverlayKind::UnsavedConfirm);
+        self.close_updater_modals();
+        self.save_conflict = Some(conflict);
+    }
+
+    fn clear_paused_pending_after_save(&mut self) {
+        if self
+            .pending_after_save
+            .as_ref()
+            .is_some_and(|p| p.paused_for_conflict)
+        {
+            self.pending_after_save = None;
+        }
+        for slot in self.other_windows.values_mut() {
+            if slot
+                .pending_after_save
+                .as_ref()
+                .is_some_and(|p| p.paused_for_conflict)
+            {
+                slot.pending_after_save = None;
+            }
+        }
+    }
+
+    fn resume_paused_pending_after_save_with_job(&mut self, tab_id: u64, job_id: u64) {
+        if let Some(pending) = self.pending_after_save.as_mut()
+            && pending.paused_for_conflict
+        {
+            pending.paused_for_conflict = false;
+            pending.waiting_saves.insert(tab_id, job_id);
+        }
+        for slot in self.other_windows.values_mut() {
+            if let Some(pending) = slot.pending_after_save.as_mut()
+                && pending.paused_for_conflict
+            {
+                pending.paused_for_conflict = false;
+                pending.waiting_saves.insert(tab_id, job_id);
+            }
+        }
+    }
+
+    fn resume_paused_pending_after_save_for_save_as(&mut self) {
+        if let Some(pending) = self.pending_after_save.as_mut()
+            && pending.paused_for_conflict
+        {
+            pending.paused_for_conflict = false;
+            pending.awaiting_save_as = true;
+        }
+        for slot in self.other_windows.values_mut() {
+            if let Some(pending) = slot.pending_after_save.as_mut()
+                && pending.paused_for_conflict
+            {
+                pending.paused_for_conflict = false;
+                pending.awaiting_save_as = true;
+            }
+        }
+    }
+
+    pub(crate) fn close_save_conflict(&mut self, tx: &mut Tx) {
+        if self.save_conflict.take().is_some() {
+            self.clear_paused_pending_after_save();
+            self.restore_overlay_focus(OverlayKind::SaveConflict, None, tx);
+        }
+    }
+
+    pub(crate) fn resolve_save_conflict_overwrite(&mut self, tx: &mut Tx) {
+        let Some(conflict) = self.save_conflict.take() else {
+            return;
+        };
+        self.clear_overlay_focus(OverlayKind::SaveConflict);
+        if let Some(job_id) =
+            enqueue_document_save_for_tab_with_options(self, conflict.tab_id, conflict.path, true)
+        {
+            self.resume_paused_pending_after_save_with_job(conflict.tab_id, job_id);
+            if self.primary_handle.is_none() {
+                tx.wake_after(Duration::from_millis(16));
+            }
+        } else {
+            self.clear_paused_pending_after_save();
+        }
+    }
+
+    pub(crate) fn resolve_save_conflict_reload(&mut self, tx: &mut Tx) {
+        let Some(conflict) = self.save_conflict.take() else {
+            return;
+        };
+        self.clear_overlay_focus(OverlayKind::SaveConflict);
+        self.clear_paused_pending_after_save();
+        reload_tab_from_disk_force(self, conflict.tab_id, tx);
+    }
+
+    pub(crate) fn resolve_save_conflict_save_as(&mut self, tx: &mut Tx) {
+        let Some(conflict) = self.save_conflict.take() else {
+            return;
+        };
+        self.clear_overlay_focus(OverlayKind::SaveConflict);
+        self.resume_paused_pending_after_save_for_save_as();
+        request_save_as_for_tab(self, conflict.tab_id, tx);
+    }
+
+    pub(crate) fn check_focused_window_freshness(&mut self, window_key: &str, tx: &mut Tx) {
+        let wake_handle = self.primary_handle.clone();
+        let jobs: Vec<DocumentIoJob> = self.with_window_slot(window_key, |s| {
+            s.tabs
+                .iter()
+                .filter_map(|tab| {
+                    let doc = tab.as_document()?;
+                    let path = doc.path()?.to_path_buf();
+                    Some(DocumentIoJob::CheckFreshness {
+                        tab_id: tab.id,
+                        path,
+                        expected_fingerprint: doc.saved_fingerprint,
+                        reload_gen: doc.reload_gen,
+                        wake_handle: wake_handle.clone(),
+                    })
+                })
+                .collect()
+        });
+        let enqueued = !jobs.is_empty();
+        for job in jobs {
+            self.doc_io_worker.enqueue(job);
+        }
+        if enqueued && self.primary_handle.is_none() {
+            tx.wake_after(Duration::from_millis(16));
+        }
     }
 
     pub(crate) fn close_settings(&mut self, tx: &mut Tx) {
@@ -1870,8 +2145,10 @@ impl State {
         self.tab_context_menu = None;
         self.clear_overlay_focus(OverlayKind::TabContextMenu);
         self.unsaved_confirm = None;
+        self.save_conflict = None;
         self.pending_after_save = None;
         self.clear_overlay_focus(OverlayKind::UnsavedConfirm);
+        self.clear_overlay_focus(OverlayKind::SaveConflict);
         self.close_updater_modals();
         settings::preload_system_fonts(self.primary_handle.clone());
         let setting = self.default_editor_worker.is_setting();
@@ -2375,6 +2652,7 @@ impl State {
                     expected_mode,
                     expected_edit_rev,
                     generation,
+                    manual,
                     outcome,
                 } => {
                     let Some(win_key) = self.find_window_for_tab(tab_id) else {
@@ -2392,8 +2670,6 @@ impl State {
                             return (false, None);
                         };
                         if doc.reload_gen != generation
-                            || doc.mode != expected_mode
-                            || doc.edit_rev != expected_edit_rev
                             || doc.path().is_none_or(|p| {
                                 !crate::windows::cached_paths_match(
                                     p,
@@ -2403,6 +2679,24 @@ impl State {
                                 )
                             })
                         {
+                            return (false, None);
+                        }
+                        if doc.mode != expected_mode || doc.edit_rev != expected_edit_rev {
+                            if manual {
+                                doc.notice = Some(DocumentNotice::ReloadSkipped);
+                                return (true, None);
+                            }
+                            if let Ok(prepared) = outcome
+                                && doc.is_dirty()
+                                && doc.dismissed_external_fingerprint
+                                    != Some(prepared.saved_fingerprint)
+                            {
+                                doc.notice = Some(DocumentNotice::ExternalChange {
+                                    disk_fingerprint: prepared.saved_fingerprint,
+                                    disk_metadata: prepared.disk_metadata,
+                                });
+                                return (true, None);
+                            }
                             return (false, None);
                         }
                         let retired = match outcome {
@@ -2428,6 +2722,68 @@ impl State {
                             .enqueue(DocumentIoJob::DropRetired(Box::new(retired)));
                     }
                     if applied {
+                        changed = true;
+                    }
+                }
+                DocumentIoResult::Freshness {
+                    tab_id,
+                    path,
+                    reload_gen,
+                    status,
+                } => {
+                    let Some(win_key) = self.find_window_for_tab(tab_id) else {
+                        continue;
+                    };
+                    if !self.is_window_open(&win_key) {
+                        continue;
+                    }
+                    let freshness_changed = self.with_window_slot(&win_key, |s| {
+                        let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id) else {
+                            return false;
+                        };
+                        let Some(doc) = s.tabs[tab_idx].as_document_mut() else {
+                            return false;
+                        };
+                        if doc.reload_gen != reload_gen || doc.path() != Some(path.as_path()) {
+                            return false;
+                        }
+                        match status {
+                            FreshnessStatus::Unchanged { disk_metadata } => {
+                                doc.disk_metadata = Some(disk_metadata);
+                                if matches!(doc.notice, Some(DocumentNotice::ExternalChange { .. }))
+                                {
+                                    doc.notice = None;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            FreshnessStatus::Changed {
+                                disk_fingerprint,
+                                disk_metadata,
+                            } => {
+                                if !doc.is_dirty() {
+                                    reload_tab_from_disk_force_with_manual(s, tab_id, false, tx)
+                                } else if doc.dismissed_external_fingerprint
+                                    != Some(disk_fingerprint)
+                                {
+                                    let next_notice = DocumentNotice::ExternalChange {
+                                        disk_fingerprint,
+                                        disk_metadata: Some(disk_metadata),
+                                    };
+                                    if doc.notice.as_ref() != Some(&next_notice) {
+                                        doc.notice = Some(next_notice);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            }
+                        }
+                    });
+                    if freshness_changed {
                         changed = true;
                     }
                 }
@@ -2489,14 +2845,17 @@ impl State {
             changed = true;
             let tab_window = self.find_window_for_tab(res.tab_id);
             let save_err = match &res.outcome {
-                DocumentSaveOutcome::Saved(_) => None,
-                DocumentSaveOutcome::ExternalConflict => {
+                DocumentSaveOutcome::Saved { .. } => None,
+                DocumentSaveOutcome::Conflict { .. } if res.is_auto_save => {
                     Some(AppError::auto_save_conflict(res.path.clone(), res.tab_id))
                 }
+                DocumentSaveOutcome::Conflict { .. } => None,
                 DocumentSaveOutcome::IoError(e) => {
                     Some(AppError::save_file(res.path.clone(), e, res.tab_id))
                 }
             };
+            let is_conflict =
+                matches!(res.outcome, DocumentSaveOutcome::Conflict { .. }) && !res.is_auto_save;
 
             if let Some(win_key) = tab_window {
                 let path = res.path.clone();
@@ -2504,7 +2863,7 @@ impl State {
                 let tab_id = res.tab_id;
                 let edit_rev = res.edit_rev;
                 let migrated_images = res.migrated_images.clone();
-                if matches!(res.outcome, DocumentSaveOutcome::Saved(_)) {
+                if matches!(res.outcome, DocumentSaveOutcome::Saved { .. }) {
                     for m in &migrated_images {
                         self.image_loader
                             .rekey_local_entry(&m.old_path, &m.new_path);
@@ -2514,7 +2873,10 @@ impl State {
                 let mut draft_to_delete: Option<String> = None;
                 let mut conflict_snapshot: Option<(String, FingerprintSnapshot)> = None;
                 self.with_window_slot(&win_key, |s| match &res.outcome {
-                    DocumentSaveOutcome::Saved(fp) => {
+                    DocumentSaveOutcome::Saved {
+                        fingerprint,
+                        disk_metadata,
+                    } => {
                         if let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id)
                             && let Some(doc) = s.tabs[tab_idx].as_document_mut()
                         {
@@ -2525,7 +2887,10 @@ impl State {
                                     .collect();
                                 doc.rewrite_staged_image_urls(&replacements);
                             }
-                            doc.saved_fingerprint = *fp;
+                            doc.saved_fingerprint = *fingerprint;
+                            doc.disk_metadata = *disk_metadata;
+                            doc.notice = None;
+                            doc.dismissed_external_fingerprint = None;
                             doc.set_file_path(path.clone(), canonical_path.clone());
                             doc.auto_save_at = None;
                             doc.auto_save_in_flight_rev = None;
@@ -2548,6 +2913,10 @@ impl State {
                                 doc.dirty_reconcile_in_flight = None;
                             }
                         }
+                        if s.save_conflict.as_ref().is_some_and(|c| c.tab_id == tab_id) {
+                            s.save_conflict = None;
+                            s.clear_overlay_focus(OverlayKind::SaveConflict);
+                        }
                         let active_id = s.tabs[s.active].id;
                         let mut i = 0usize;
                         while i < s.tabs.len() {
@@ -2563,9 +2932,38 @@ impl State {
                                     })
                                 });
                             if duplicate {
-                                s.tabs.remove(i);
+                                let is_dirty =
+                                    s.tabs[i].as_document().is_some_and(OpenDocument::is_dirty);
+                                if is_dirty {
+                                    if let Some(doc) = s.tabs[i].as_document_mut() {
+                                        doc.detach_as_untitled_duplicate(path.clone());
+                                    }
+                                    i += 1;
+                                } else {
+                                    s.tabs.remove(i);
+                                }
                             } else {
                                 i += 1;
+                            }
+                        }
+                        for slot in s.other_windows.values_mut() {
+                            for tab in &mut slot.tabs {
+                                if tab.id == tab_id {
+                                    continue;
+                                }
+                                if let Some(doc) = tab.as_document_mut()
+                                    && doc.path().is_some_and(|p| {
+                                        crate::windows::cached_paths_match(
+                                            p,
+                                            doc.canonical_path(),
+                                            path.as_path(),
+                                            canonical_path.as_deref(),
+                                        )
+                                    })
+                                    && doc.is_dirty()
+                                {
+                                    doc.detach_as_untitled_duplicate(path.clone());
+                                }
                             }
                         }
                         s.active = s
@@ -2580,20 +2978,46 @@ impl State {
                         s.persist_config();
                         s.errors.clear_for_tab_save(tab_id);
                     }
-                    DocumentSaveOutcome::ExternalConflict => {
+                    DocumentSaveOutcome::Conflict {
+                        disk_fingerprint,
+                        disk_metadata,
+                    } => {
                         if let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id)
                             && let Some(doc) = s.tabs[tab_idx].as_document_mut()
                         {
                             doc.auto_save_in_flight_rev = None;
                             doc.auto_save_at = None;
                             doc.auto_save_conflict_rev = Some(doc.edit_rev);
-                            doc.recovery_written_rev = Some(doc.edit_rev);
-                            doc.recovery_snapshot_at = None;
-                            conflict_snapshot =
-                                Some((doc.recovery_id.clone(), doc.fingerprint_snapshot()));
+                            if is_auto_save {
+                                doc.recovery_written_rev = Some(doc.edit_rev);
+                                doc.recovery_snapshot_at = None;
+                                conflict_snapshot =
+                                    Some((doc.recovery_id.clone(), doc.fingerprint_snapshot()));
+                                if let Some(disk_fp) = *disk_fingerprint
+                                    && doc.dismissed_external_fingerprint != Some(disk_fp)
+                                {
+                                    doc.notice = Some(DocumentNotice::ExternalChange {
+                                        disk_fingerprint: disk_fp,
+                                        disk_metadata: *disk_metadata,
+                                    });
+                                }
+                            } else if let Some(disk_fp) = *disk_fingerprint {
+                                doc.dismissed_external_fingerprint = None;
+                                doc.notice = Some(DocumentNotice::ExternalChange {
+                                    disk_fingerprint: disk_fp,
+                                    disk_metadata: *disk_metadata,
+                                });
+                            }
                         }
-                        if let Some(err) = save_err.clone() {
-                            s.push_error(err);
+                        if is_auto_save {
+                            if let Some(err) = save_err.clone() {
+                                s.push_error(err);
+                            }
+                        } else if s.save_conflict.is_none() {
+                            s.open_save_conflict(SaveConflictDialogState {
+                                tab_id,
+                                path: path.clone(),
+                            });
                         }
                     }
                     DocumentSaveOutcome::IoError(_) => {
@@ -2622,7 +3046,20 @@ impl State {
                 self.push_error(err.clone());
             }
 
-            if let Some(err) = save_err {
+            if is_conflict {
+                if let Some(pending) = self.pending_after_save.as_mut()
+                    && pending.waiting_saves.remove(&res.tab_id).is_some()
+                {
+                    pending.paused_for_conflict = true;
+                }
+                for slot in self.other_windows.values_mut() {
+                    if let Some(pending) = slot.pending_after_save.as_mut()
+                        && pending.waiting_saves.remove(&res.tab_id).is_some()
+                    {
+                        pending.paused_for_conflict = true;
+                    }
+                }
+            } else if let Some(err) = save_err {
                 if self
                     .pending_after_save
                     .as_ref()
@@ -3233,6 +3670,7 @@ impl State {
                             snapshot: doc.fingerprint_snapshot(),
                             staged_dirs: doc.staged_assets_dirs.clone(),
                             expected_disk_fingerprint: Some(doc.saved_fingerprint),
+                            force_overwrite: false,
                             is_auto_save: true,
                             wake_handle: wake_handle.clone(),
                         });
@@ -4091,12 +4529,16 @@ pub(crate) fn load_file_with_persist_policy_and_scope(
         Ok(contents) => {
             let path_buf = path.to_path_buf();
             let canonical_path = crate::windows::canonicalize_path(&path_buf);
-            s.open_document_in_tab(OpenDocument::file_with_canonical_path(
-                contents,
-                path_buf.clone(),
-                canonical_path,
-                text_scale,
-            ));
+            let disk_metadata = DiskMetadata::read_path(&path_buf);
+            s.open_document_in_tab(
+                OpenDocument::file_with_canonical_path(
+                    contents,
+                    path_buf.clone(),
+                    canonical_path,
+                    text_scale,
+                )
+                .with_disk_metadata(disk_metadata),
+            );
             record_recent(&mut s.recent, path_buf);
             match persist {
                 OpenPersistPolicy::None => {}
@@ -4207,20 +4649,26 @@ pub(crate) fn open_blank_document(s: &mut State) {
     s.errors.clear();
 }
 
-pub(crate) fn enqueue_document_save_for_tab(
+pub(crate) fn enqueue_document_save_for_tab_with_options(
     s: &mut State,
     tab_id: u64,
     path: PathBuf,
+    force_overwrite: bool,
 ) -> Option<u64> {
     let wake_handle = s.primary_handle.clone();
-    let (edit_rev, snapshot, staged_dirs) = {
+    let (edit_rev, snapshot, staged_dirs, expected_disk_fingerprint) = {
         let doc = s
             .find_tab_any_window_mut(tab_id)
             .and_then(Tab::as_document_mut)?;
+        let saving_same_file = doc.path().is_some_and(|p| {
+            p == path.as_path() || doc.canonical_path().is_some_and(|cp| cp == path.as_path())
+        });
+        let expected_disk_fingerprint = saving_same_file.then_some(doc.saved_fingerprint);
         (
             doc.edit_rev,
             doc.fingerprint_snapshot(),
             doc.staged_assets_dirs.clone(),
+            expected_disk_fingerprint,
         )
     };
     let job_id = s.doc_save_worker.enqueue(DocumentSaveJob {
@@ -4230,11 +4678,20 @@ pub(crate) fn enqueue_document_save_for_tab(
         path,
         snapshot,
         staged_dirs,
-        expected_disk_fingerprint: None,
+        expected_disk_fingerprint,
+        force_overwrite,
         is_auto_save: false,
         wake_handle,
     });
     Some(job_id)
+}
+
+pub(crate) fn enqueue_document_save_for_tab(
+    s: &mut State,
+    tab_id: u64,
+    path: PathBuf,
+) -> Option<u64> {
+    enqueue_document_save_for_tab_with_options(s, tab_id, path, false)
 }
 
 pub(crate) fn write_document_to_path_for_tab(s: &mut State, tab_id: u64, path: PathBuf) -> bool {
@@ -4259,7 +4716,8 @@ pub(crate) fn save_dialog_result_for_tab(
 ) {
     match result {
         Ok(Some(path)) => {
-            if let Some(job_id) = enqueue_document_save_for_tab(s, tab_id, path) {
+            if let Some(job_id) = enqueue_document_save_for_tab_with_options(s, tab_id, path, true)
+            {
                 if let Some(pending) = s.pending_after_save.as_mut() {
                     pending.awaiting_save_as = false;
                     pending.waiting_saves.insert(tab_id, job_id);
@@ -4488,6 +4946,15 @@ pub(crate) fn execute_close_action_force(s: &mut State, action: UnsavedConfirmAc
 }
 
 pub(crate) fn reload_tab_from_disk_force(s: &mut State, tab_id: u64, tx: &mut Tx) -> bool {
+    reload_tab_from_disk_force_with_manual(s, tab_id, true, tx)
+}
+
+pub(crate) fn reload_tab_from_disk_force_with_manual(
+    s: &mut State,
+    tab_id: u64,
+    manual: bool,
+    tx: &mut Tx,
+) -> bool {
     let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id) else {
         return false;
     };
@@ -4517,6 +4984,7 @@ pub(crate) fn reload_tab_from_disk_force(s: &mut State, tab_id: u64, tx: &mut Tx
             start_block_id,
             text_scale,
             generation,
+            manual,
             wake_handle: s.primary_handle.clone(),
         };
         s.doc_io_worker.enqueue(job);
@@ -4525,8 +4993,10 @@ pub(crate) fn reload_tab_from_disk_force(s: &mut State, tab_id: u64, tx: &mut Tx
 
     match std::fs::read_to_string(&path) {
         Ok(contents) => {
+            let disk_metadata = DiskMetadata::read_path(&path);
             let prepared =
-                PreparedReload::from_contents(contents, expected_mode, start_block_id, text_scale);
+                PreparedReload::from_contents(contents, expected_mode, start_block_id, text_scale)
+                    .with_disk_metadata(disk_metadata);
             if let Some(doc) = s.tabs[tab_idx].as_document_mut() {
                 let draft_id = doc.recovery_id.clone();
                 doc.apply_prepared_reload_for_scale(prepared, text_scale);
@@ -4596,6 +5066,7 @@ pub(crate) fn continue_pending_save_and_close(
             action,
             waiting_saves,
             awaiting_save_as: false,
+            paused_for_conflict: false,
         });
         return;
     }
@@ -4614,6 +5085,7 @@ pub(crate) fn continue_pending_save_and_close(
             action,
             waiting_saves: BTreeMap::new(),
             awaiting_save_as: true,
+            paused_for_conflict: false,
         });
         request_save_as_for_tab(s, first_untitled_id, tx);
     } else {

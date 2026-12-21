@@ -52,7 +52,11 @@ pub(crate) fn toggle_outline(s: &mut State, tx: &mut Tx) {
 }
 
 pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.updater.has_open_dialog() || s.unsaved_confirm.is_some() || s.recovery_prompt.is_some() {
+    if s.updater.has_open_dialog()
+        || s.unsaved_confirm.is_some()
+        || s.save_conflict.is_some()
+        || s.recovery_prompt.is_some()
+    {
         return false;
     }
 

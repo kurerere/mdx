@@ -527,6 +527,153 @@ pub(crate) fn error_bar_stack(items: &[ErrorBannerItem], lang: Language, k: &Kit
     stack
 }
 
+pub(crate) fn document_notice_bar(
+    document: &OpenDocument,
+    tab_id: u64,
+    lang: Language,
+    k: &Kit,
+) -> Option<El> {
+    let notice = document.notice.as_ref()?;
+    let t = strings(lang);
+    let (message, actions) = match notice {
+        DocumentNotice::ExternalChange {
+            disk_fingerprint, ..
+        } => {
+            let fp = *disk_fingerprint;
+            let actions = row()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    Button::new(t.reload_confirm_action)
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                            reload_tab_from_disk_force(s, tab_id, tx);
+                        })
+                        .build(k)
+                        .key("notice-reload"),
+                )
+                .child(
+                    Button::new(t.save_conflict_save_as)
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                            request_save_as_for_tab(s, tab_id, tx);
+                        })
+                        .build(k)
+                        .key("notice-save-as"),
+                )
+                .child(
+                    IconButton::new(k.glyph.close)
+                        .variant(IconButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .label(t.dismiss_notice)
+                        .on_press(move |s: &mut State| {
+                            if let Some(tab) = s.tabs.iter_mut().find(|tab| tab.id == tab_id)
+                                && let Some(doc) = tab.as_document_mut()
+                            {
+                                doc.dismissed_external_fingerprint = Some(fp);
+                                doc.notice = None;
+                            }
+                        })
+                        .build(k)
+                        .key("notice-dismiss"),
+                );
+            (t.external_change_notice.to_owned(), actions)
+        }
+        DocumentNotice::ReloadSkipped => {
+            let actions = row()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    Button::new(t.reload_retry_action)
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                            if let Some(tab) = s.tabs.iter_mut().find(|tab| tab.id == tab_id)
+                                && let Some(doc) = tab.as_document_mut()
+                            {
+                                doc.notice = None;
+                            }
+                            reload_tab_from_disk_force(s, tab_id, tx);
+                        })
+                        .build(k)
+                        .key("notice-retry-reload"),
+                )
+                .child(
+                    IconButton::new(k.glyph.close)
+                        .variant(IconButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .label(t.dismiss_notice)
+                        .on_press(move |s: &mut State| {
+                            if let Some(tab) = s.tabs.iter_mut().find(|tab| tab.id == tab_id)
+                                && let Some(doc) = tab.as_document_mut()
+                            {
+                                doc.notice = None;
+                            }
+                        })
+                        .build(k)
+                        .key("notice-dismiss"),
+                );
+            (t.reload_skipped_notice.to_owned(), actions)
+        }
+        DocumentNotice::DetachedDuplicate { original_path } => {
+            let msg = crate::i18n::detached_duplicate_notice(lang, &file_name(original_path));
+            let actions = row()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    Button::new(t.save_conflict_save_as)
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                            request_save_as_for_tab(s, tab_id, tx);
+                        })
+                        .build(k)
+                        .key("notice-save-as"),
+                )
+                .child(
+                    IconButton::new(k.glyph.close)
+                        .variant(IconButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .label(t.dismiss_notice)
+                        .on_press(move |s: &mut State| {
+                            if let Some(tab) = s.tabs.iter_mut().find(|tab| tab.id == tab_id)
+                                && let Some(doc) = tab.as_document_mut()
+                            {
+                                doc.notice = None;
+                            }
+                        })
+                        .build(k)
+                        .key("notice-dismiss"),
+                );
+            (msg, actions)
+        }
+    };
+    Some(alert_banner(
+        row()
+            .key("document-notice-bar")
+            .label(message.clone())
+            .w_full()
+            .min_h(k.text_size(32.0).round())
+            .pl(14.0)
+            .pr(6.0)
+            .py(6.0)
+            .gap(8.0)
+            .center_y()
+            .justify_between()
+            .fill(k.c.warning.bg)
+            .child(
+                text(message)
+                    .font(k.ty.small)
+                    .color(k.c.warning.fg)
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(actions),
+    ))
+}
+
 pub(crate) fn export_notice_bar(
     notice: &crate::export::ExportNotice,
     lang: Language,
@@ -717,6 +864,12 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(config_alert_bar(alert, s.appearance.language, &k))
             .child(horizontal_rule(&k));
     }
+    if let Some(document) = s.active_document()
+        && let Some(notice_bar) =
+            document_notice_bar(document, s.active_tab().id, s.appearance.language, &k)
+    {
+        root = root.child(notice_bar).child(horizontal_rule(&k));
+    }
     let content = workspace_body(s, s.appearance.language, &k, cx);
     let mut base = root.child(content).child(settings_button(s, &k));
     if s.active_document().is_none() {
@@ -817,7 +970,9 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let viewport = cx
         .layout_size("app")
         .unwrap_or([DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT]);
-    if s.unsaved_confirm.is_some() {
+    if s.save_conflict.is_some() {
+        save_conflict_dialog(s, &k, &mut overlays);
+    } else if s.unsaved_confirm.is_some() {
         unsaved_confirm_dialog(s, &k, &mut overlays);
     } else if s.recovery_prompt.is_some() {
         recovery_prompt_dialog(s, &k, &mut overlays);
