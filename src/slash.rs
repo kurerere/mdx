@@ -591,7 +591,12 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
         .child(items);
     let menu = k
         .elevate(menu, &k.elevation.overlay)
-        .anchored_fit(format!("block-drag-{idx}"), Side::Bottom, Align::Start, 4.0)
+        .anchored_fit(
+            format!("block-drag-{block_id}"),
+            Side::Bottom,
+            Align::Start,
+            4.0,
+        )
         .modal(true, |s: &mut State| {
             if let Some(doc) = s.active_document_mut() {
                 doc.block_menu = None;

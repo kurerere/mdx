@@ -225,6 +225,35 @@ mod suite {
         format!("t-{}", s.active_tab().key_id())
     }
 
+    fn block_id_at(s: &State, idx: usize) -> u64 {
+        open_document(s)
+            .blocks
+            .id_at(idx)
+            .unwrap_or_else(|| panic!("missing block at idx {idx}"))
+    }
+
+    fn preview_block_key(s: &State, idx: usize) -> String {
+        format!("preview-block-{}", block_id_at(s, idx))
+    }
+
+    fn block_add_key(s: &State, idx: usize) -> String {
+        format!("block-add-{}", block_id_at(s, idx))
+    }
+
+    fn block_drag_key(s: &State, idx: usize) -> String {
+        format!("block-drag-{}", block_id_at(s, idx))
+    }
+
+    fn click_block_add(rt: &mut Runtime<State>, idx: usize) {
+        let key = block_add_key(&rt.state, idx);
+        click(rt, &key);
+    }
+
+    fn click_block_drag(rt: &mut Runtime<State>, idx: usize) {
+        let key = block_drag_key(&rt.state, idx);
+        click(rt, &key);
+    }
+
     fn close_active_tab_button(rt: &mut Runtime<State>) {
         let tab_key = active_tab_key(&rt.state);
         let tab_rect = rt
@@ -2365,7 +2394,7 @@ mod suite {
                 .map(|i| (i, doc.blocks.id_at(i).unwrap()))
                 .expect("sample has code block")
         };
-        let block_key = format!("preview-block-{code_idx}");
+        let block_key = preview_block_key(&rt.state, code_idx);
         rt.update(|_, tx| tx.scroll_key_to(block_key.clone(), 140.0));
         rt.frame(1.0 / 60.0);
 
@@ -2504,7 +2533,7 @@ mod suite {
         rt.frame(0.0);
         std::fs::remove_file(&path).unwrap();
 
-        click(&mut rt, "block-add-0");
+        click_block_add(&mut rt, 0);
         rt.key(KeyEvent {
             key: Key::Text("/".into()),
             mods: Mods::default(),
@@ -2538,7 +2567,7 @@ mod suite {
                 .contains("```\n```")
         );
 
-        click(&mut rt, "block-add-0");
+        click_block_add(&mut rt, 0);
         rt.key(KeyEvent {
             key: Key::Text("/h2".into()),
             mods: Mods::default(),
@@ -2574,7 +2603,7 @@ mod suite {
         rt.frame(0.0);
         std::fs::remove_file(&path).unwrap();
 
-        click(&mut rt, "block-add-0");
+        click_block_add(&mut rt, 0);
         rt.key(KeyEvent {
             key: Key::Text("[] Watch".into()),
             mods: Mods::default(),
@@ -2679,7 +2708,7 @@ mod suite {
                 .contains("`fmt` **bold**")
         );
 
-        click(&mut rt, "block-add-2");
+        click_block_add(&mut rt, 2);
         rt.key(KeyEvent {
             key: Key::Text("```rust".into()),
             mods: Mods::default(),
@@ -2705,7 +2734,7 @@ mod suite {
         rt.frame(0.0);
         std::fs::remove_file(&path).unwrap();
 
-        click(&mut rt, "block-add-0");
+        click_block_add(&mut rt, 0);
         rt.key(KeyEvent {
             key: Key::Text("Middle".into()),
             mods: Mods::default(),
@@ -2726,7 +2755,7 @@ mod suite {
         rt.frame(0.0);
         std::fs::remove_file(&path).unwrap();
 
-        click(&mut rt, "block-drag-1");
+        click_block_drag(&mut rt, 1);
         assert!(rt.find("block-menu").is_some());
         click(&mut rt, "block-convert-h2");
         assert_eq!(
@@ -2734,7 +2763,7 @@ mod suite {
             "# First\n\n## Second.\n"
         );
 
-        click(&mut rt, "block-drag-1");
+        click_block_drag(&mut rt, 1);
         click(&mut rt, "block-menu-up");
         assert!(rt.find("block-menu").is_none());
         assert_eq!(
@@ -2742,14 +2771,14 @@ mod suite {
             "## Second.\n\n# First\n"
         );
 
-        click(&mut rt, "block-drag-0");
+        click_block_drag(&mut rt, 0);
         click(&mut rt, "block-menu-duplicate");
         assert_eq!(
             open_document(&rt.state).markdown_text(),
             "## Second.\n\n## Second.\n\n# First\n"
         );
 
-        click(&mut rt, "block-drag-0");
+        click_block_drag(&mut rt, 0);
         click(&mut rt, "block-menu-delete");
         assert_eq!(
             open_document(&rt.state).markdown_text(),
@@ -2765,15 +2794,12 @@ mod suite {
         rt.frame(0.0);
         std::fs::remove_file(&path).unwrap();
 
-        let (x, y) = rt.find("block-drag-0").expect("block-drag-0 mounted");
-        let b1_y = rt
-            .find("preview-block-1")
-            .expect("preview-block-1 mounted")
-            .1;
-        let b2_y = rt
-            .find("preview-block-2")
-            .expect("preview-block-2 mounted")
-            .1;
+        let drag0_key = block_drag_key(&rt.state, 0);
+        let block1_key = preview_block_key(&rt.state, 1);
+        let block2_key = preview_block_key(&rt.state, 2);
+        let (x, y) = rt.find(&drag0_key).expect("block-drag-0 mounted");
+        let b1_y = rt.find(&block1_key).expect("preview-block-1 mounted").1;
+        let b2_y = rt.find(&block2_key).expect("preview-block-2 mounted").1;
         let drop_y = b2_y + 12.0;
 
         rt.pointer_down(x, y);
@@ -2994,7 +3020,7 @@ mod suite {
         rt.frame(1.0 / 60.0);
         assert!(rt.find("table-toolbar").is_none());
 
-        click(&mut rt, "block-add-0");
+        click_block_add(&mut rt, 0);
         for ch in ["/t", "a", "b", "l", "e"] {
             rt.key(KeyEvent {
                 key: Key::Text(ch.into()),
@@ -3025,7 +3051,8 @@ mod suite {
                 .map(|i| (i, doc.blocks.id_at(i).unwrap()))
                 .expect("sample has code block")
         };
-        rt.update(|_, tx| tx.scroll_key_to(format!("preview-block-{code_idx}"), 140.0));
+        let block_key = preview_block_key(&rt.state, code_idx);
+        rt.update(|_, tx| tx.scroll_key_to(block_key, 140.0));
         rt.frame(1.0 / 60.0);
 
         click(&mut rt, &format!("code-lang-{code_id}"));
@@ -3458,10 +3485,11 @@ mod suite {
     #[test]
     fn toggling_outline_preserves_prose_width_and_avoids_reflow() {
         let mut rt = runtime();
+        let block0_key = preview_block_key(&rt.state, 0);
         let w_closed = rt
             .elements()
             .into_iter()
-            .find(|e| e.key.as_deref() == Some("preview-block-0"))
+            .find(|e| e.key.as_deref() == Some(block0_key.as_str()))
             .expect("preview-block-0 mounted")
             .rect[2];
         assert!(
@@ -3475,7 +3503,7 @@ mod suite {
         let w_open = rt
             .elements()
             .into_iter()
-            .find(|e| e.key.as_deref() == Some("preview-block-0"))
+            .find(|e| e.key.as_deref() == Some(block0_key.as_str()))
             .expect("preview-block-0 mounted with outline open")
             .rect[2];
         assert!(
@@ -3488,7 +3516,7 @@ mod suite {
         let w_after_close = rt
             .elements()
             .into_iter()
-            .find(|e| e.key.as_deref() == Some("preview-block-0"))
+            .find(|e| e.key.as_deref() == Some(block0_key.as_str()))
             .expect("preview-block-0 mounted after outline close")
             .rect[2];
         assert!(
@@ -4587,7 +4615,7 @@ mod suite {
         click(&mut rt, "code-lang-opt-mermaid");
         assert!(rt.find(&format!("mermaid-diagram-{valid_id}")).is_some());
 
-        click(&mut rt, "block-add-0");
+        click_block_add(&mut rt, 0);
         for ch in ["/", "m", "e", "r", "m", "a", "i", "d"] {
             rt.key(KeyEvent {
                 key: Key::Text(ch.into()),
@@ -5045,7 +5073,7 @@ mod suite {
         rt.frame(0.0);
         std::fs::remove_file(&path).unwrap();
 
-        click(&mut rt, "block-add-0");
+        click_block_add(&mut rt, 0);
         for ch in ["#", "#", " ", "1", ".", " ", "First"] {
             rt.key(KeyEvent {
                 key: Key::Text(ch.into()),
@@ -5155,7 +5183,7 @@ mod suite {
         rt.frame(0.0);
 
         // Rich block menu: 156px compact width with 2x4 conversion grid.
-        click(&mut rt, "block-drag-1");
+        click_block_drag(&mut rt, 1);
         let rich_menu = rt
             .elements()
             .into_iter()
@@ -5174,7 +5202,7 @@ mod suite {
         assert!(rt.find("block-menu").is_none());
 
         // Code block menu: 140px compact width without conversion grid.
-        click(&mut rt, "block-drag-2");
+        click_block_drag(&mut rt, 2);
         let code_menu = rt
             .elements()
             .into_iter()
@@ -5192,7 +5220,7 @@ mod suite {
         rt.frame(0.0);
 
         // Slash query with zero matching commands still dismisses cleanly on Escape without blurring.
-        click(&mut rt, "block-add-0");
+        click_block_add(&mut rt, 0);
         rt.key(KeyEvent {
             key: Key::Text("/dev/container".into()),
             mods: Mods::default(),
@@ -5261,8 +5289,10 @@ mod suite {
         rt.frame(0.0);
         std::fs::remove_file(&path).unwrap();
 
-        let (x, y) = rt.find("block-drag-0").expect("block-drag-0 mounted");
-        let b2_y = rt.find("preview-block-2").expect("preview-block-2").1;
+        let drag0_key = block_drag_key(&rt.state, 0);
+        let block2_key = preview_block_key(&rt.state, 2);
+        let (x, y) = rt.find(&drag0_key).expect("block-drag-0 mounted");
+        let b2_y = rt.find(&block2_key).expect("preview-block-2").1;
         rt.pointer_down(x, y);
         rt.pointer_move(x, b2_y + 12.0);
         rt.frame(1.0 / 60.0);
@@ -6460,7 +6490,7 @@ mod suite {
         );
 
         // Open block menu on the table (block 1) and click "Copy Markdown".
-        click(&mut rt, "block-drag-1");
+        click_block_drag(&mut rt, 1);
         assert!(rt.find("block-menu-copy").is_some());
         click(&mut rt, "block-menu-copy");
         rt.frame(1.0 / 60.0);
@@ -9435,20 +9465,23 @@ let c = 3;
         assert_eq!(open_document(&rt.state).focused_block, None);
         assert_eq!(open_document(&rt.state).focused_gutter_block, None);
 
-        let (_, initial_opacity) = rt.presented("block-add-1").expect("block-add-1 presented");
+        let add1_key = block_add_key(&rt.state, 1);
+        let drag1_key = block_drag_key(&rt.state, 1);
+        let (_, initial_opacity) = rt.presented(&add1_key).expect("block-add-1 presented");
         assert!(
             initial_opacity < 0.05,
             "unfocused block gutter handle should start hidden, got opacity {initial_opacity}"
         );
 
-        rt.update(|_, tx| tx.focus("block-add-1", true));
+        let add1_focus = add1_key.clone();
+        rt.update(|_, tx| tx.focus(add1_focus, true));
         rt.frame(0.0);
         assert_eq!(
             open_document(&rt.state).focused_gutter_block,
             Some(block1_id)
         );
         let (_, add_focused_opacity) = rt
-            .presented("block-add-1")
+            .presented(&add1_key)
             .expect("block-add-1 presented while focused");
         assert!(
             add_focused_opacity > 0.95,
@@ -9470,7 +9503,7 @@ let c = 3;
             "moving focus from block-add to block-drag on the same block must keep focused_gutter_block set"
         );
         let (_, drag_focused_opacity) = rt
-            .presented("block-drag-1")
+            .presented(&drag1_key)
             .expect("block-drag-1 presented while focused");
         assert!(
             drag_focused_opacity > 0.95,
@@ -9484,7 +9517,7 @@ let c = 3;
         }
         assert_eq!(open_document(&rt.state).focused_gutter_block, None);
         let (_, blurred_opacity) = rt
-            .presented("block-add-1")
+            .presented(&add1_key)
             .expect("block-add-1 presented after blur");
         assert!(
             blurred_opacity < 0.05,
@@ -9741,7 +9774,7 @@ let c = 3;
 
         // 4. Slash menu items: focusable and keyboard-activatable.
         let mut rt_slash = runtime();
-        click(&mut rt_slash, "block-add-0");
+        click_block_add(&mut rt_slash, 0);
         rt_slash.key(KeyEvent {
             key: Key::Text("/".into()),
             mods: Mods::default(),
@@ -9761,7 +9794,8 @@ let c = 3;
                 .map(|i| (i, doc.blocks.id_at(i).unwrap()))
                 .expect("sample has code block")
         };
-        rt_code.update(|_, tx| tx.scroll_key_to(format!("preview-block-{code_idx}"), 140.0));
+        let code_block_key = preview_block_key(&rt_code.state, code_idx);
+        rt_code.update(|_, tx| tx.scroll_key_to(code_block_key, 140.0));
         rt_code.frame(1.0 / 60.0);
         click(&mut rt_code, &format!("code-lang-{code_id}"));
         assert!(rt_code.find("code-lang-opt-go").is_some());
@@ -11084,14 +11118,18 @@ let c = 3;
         let table_head_key = crate::table::cell_key(table_id, 0, 0);
         let table_body_key = crate::table::cell_key(table_id, 1, 0);
 
+        let add0_key = block_add_key(&rt.state, 0);
+        let drag0_key = block_drag_key(&rt.state, 0);
+        let add2_key = block_add_key(&rt.state, 2);
+        let drag2_key = block_drag_key(&rt.state, 2);
         for key in [
             task_key.as_str(),
             "find-case-toggle",
             "find-word-toggle",
-            "block-add-0",
-            "block-drag-0",
-            "block-add-2",
-            "block-drag-2",
+            add0_key.as_str(),
+            drag0_key.as_str(),
+            add2_key.as_str(),
+            drag2_key.as_str(),
             "outline-minimap",
             table_head_key.as_str(),
             table_body_key.as_str(),
@@ -11157,9 +11195,9 @@ let c = 3;
             rt.frame(0.0);
             let tab_id = rt.state.active_tab().id;
             for idx in 0..3 {
-                let block_id = open_document(&rt.state).blocks.id_at(idx).unwrap();
-                let add = element_info(&rt, &format!("block-add-{idx}"));
-                let drag = element_info(&rt, &format!("block-drag-{idx}"));
+                let block_id = block_id_at(&rt.state, idx);
+                let add = element_info(&rt, &block_add_key(&rt.state, idx));
+                let drag = element_info(&rt, &block_drag_key(&rt.state, idx));
                 let center = element_info(&rt, &format!("center-{tab_id}-{block_id}"));
                 assert!(
                     add.rect[2] >= crate::ui::MIN_TARGET_SIZE - 0.1
@@ -11917,7 +11955,7 @@ let c = 3;
         rt.frame(0.0);
         std::fs::remove_file(&path).unwrap();
 
-        click(&mut rt, "block-add-0");
+        click_block_add(&mut rt, 0);
         rt.key(KeyEvent {
             key: Key::Text("/".into()),
             mods: Mods::default(),
@@ -12465,5 +12503,212 @@ let c = 3;
             cursor > 0 && cursor < "Alpha beta gamma delta epsilon.".len(),
             "cursor at 200% scale should land inside the paragraph text, got {cursor}"
         );
+    }
+
+    #[test]
+    fn preview_row_memo_skips_unchanged_rows_on_insert_and_delete() {
+        use crate::ui::preview::{
+            preview_built_block_ids, preview_row_build_count, reset_preview_row_build_counter,
+        };
+
+        let mut md = String::new();
+        for i in 0..200usize {
+            md.push_str(&format!("Paragraph {i}: unchanged body content.\n\n"));
+        }
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.clone(), PathBuf::from("memo-regression-200.md")),
+            )];
+            s.active = 0;
+        });
+
+        // Prime initial frame so all visible and overscanned rows are cached in memo.
+        reset_preview_row_build_counter();
+        rt.frame(0.0);
+        let initial_window_rows = preview_row_build_count();
+        assert!(
+            initial_window_rows >= 12,
+            "expected >=12 materialized rows in initial virtual window, got {initial_window_rows}"
+        );
+
+        let above_ids: Vec<u64> = (0..4).map(|i| block_id_at(&rt.state, i)).collect();
+        let below_ids: Vec<u64> = (7..11).map(|i| block_id_at(&rt.state, i)).collect();
+
+        // Insert a paragraph at index 5: unchanged rows above and below must hit memo cache.
+        reset_preview_row_build_counter();
+        rt.update(|s, tx| {
+            open_document_mut(s).insert_paragraph_at(5, tx);
+        });
+        rt.frame(1.0 / 60.0);
+        let insert_builds = preview_row_build_count();
+        let insert_built_ids = preview_built_block_ids();
+        assert!(
+            insert_builds <= 4,
+            "inserting a block should rebuild only changed/re-spaced rows (O(1)), got {insert_builds} (initial window={initial_window_rows}, built_ids={insert_built_ids:?})"
+        );
+        for id in &above_ids {
+            assert!(
+                !insert_built_ids.contains(id),
+                "unchanged row above insertion (block_id={id}) must not rebuild (total must not be in RowVersion)"
+            );
+        }
+        for id in &below_ids {
+            assert!(
+                !insert_built_ids.contains(id),
+                "unchanged row below insertion (block_id={id}) must not rebuild (idx/total must not be in RowVersion)"
+            );
+        }
+
+        // Delete the inserted paragraph at index 5: unchanged rows above and below must hit memo cache.
+        reset_preview_row_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).delete_editor_block(5);
+        });
+        rt.frame(1.0 / 60.0);
+        let delete_builds = preview_row_build_count();
+        let delete_built_ids = preview_built_block_ids();
+        assert!(
+            delete_builds <= 4,
+            "deleting a block should rebuild only changed/re-spaced rows (O(1)), got {delete_builds} (initial window={initial_window_rows}, built_ids={delete_built_ids:?})"
+        );
+        for id in &above_ids {
+            assert!(
+                !delete_built_ids.contains(id),
+                "unchanged row above deletion (block_id={id}) must not rebuild (total must not be in RowVersion)"
+            );
+        }
+        for id in &below_ids {
+            assert!(
+                !delete_built_ids.contains(id),
+                "unchanged row below deletion (block_id={id}) must not rebuild (idx/total must not be in RowVersion)"
+            );
+        }
+    }
+
+    #[test]
+    fn preview_row_memo_benchmark_200_blocks_20_inserts_and_deletes() {
+        use crate::ui::preview::{preview_row_build_count, reset_preview_row_build_counter};
+        use std::time::Instant;
+
+        let mut md = String::new();
+        for i in 0..200usize {
+            md.push_str(&format!(
+                "Paragraph {i}: The quick brown fox jumps over the lazy dog with **bold** and `code_{i}`.\n\n"
+            ));
+        }
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.clone(), PathBuf::from("bench-200.md")),
+            )];
+            s.active = 0;
+        });
+
+        // Prime initial frame and memo cache.
+        reset_preview_row_build_counter();
+        rt.frame(0.0);
+        let initial_builds = preview_row_build_count();
+        assert!(
+            initial_builds >= 10,
+            "expected virtual window to materialize >=10 rows initially, got {initial_builds}"
+        );
+
+        // 20 block insertions + 20 block deletions in the visible viewport.
+        reset_preview_row_build_counter();
+        let t_start = Instant::now();
+        for _ in 0..20usize {
+            rt.update(|s, tx| {
+                let doc = s.active_document_mut().expect("active doc");
+                doc.insert_paragraph_at(5, tx);
+            });
+            rt.frame(1.0 / 60.0);
+            rt.update(|s, _| {
+                let doc = s.active_document_mut().expect("active doc");
+                doc.delete_editor_block(5);
+            });
+            rt.frame(1.0 / 60.0);
+        }
+        let elapsed = t_start.elapsed();
+        let total_builds = preview_row_build_count();
+        let naive_window_builds = initial_builds * 40;
+        assert!(
+            total_builds <= 40 * 3,
+            "expected O(1) row builds per structural edit (<=120 across 40 edits), got {total_builds} (naive O(V) baseline ~= {naive_window_builds})"
+        );
+        assert!(
+            naive_window_builds / total_builds.max(1) >= 8,
+            "expected >=8x reduction vs O(V) window rebuilds: total_builds={total_builds}, naive={naive_window_builds}"
+        );
+        eprintln!(
+            "200-block preview benchmark (20 inserts + 20 deletes = 40 structural edits): initial_window_rows={initial_builds}, total_build_row_calls={total_builds} ({:.2}/edit, naive_baseline~={naive_window_builds}), elapsed={elapsed:?}",
+            total_builds as f64 / 40.0
+        );
+    }
+
+    #[test]
+    fn block_menu_anchors_to_target_handle_after_insert_delete_and_reorder() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(
+                    "# First\n\nSecond paragraph.\n\nThird paragraph.\n\nFourth paragraph.\n"
+                        .to_owned(),
+                    PathBuf::from("menu-anchor.md"),
+                ),
+            )];
+            s.active = 0;
+        });
+        rt.frame(0.0);
+
+        let assert_menu_anchored_below = |rt: &mut Runtime<State>,
+                                          target_idx: usize,
+                                          step: &str| {
+            let drag_key = block_drag_key(&rt.state, target_idx);
+            click(rt, &drag_key);
+            let drag_rect = element_info(rt, &drag_key).rect;
+            let menu_rect = element_info(rt, "block-menu").rect;
+            let dy = menu_rect[1] - (drag_rect[1] + drag_rect[3]);
+            assert!(
+                (dy - 4.0).abs() <= 2.0,
+                "{step}: block-menu top ({}) should anchor ~4px below {drag_key} bottom ({}), dy={dy}",
+                menu_rect[1],
+                drag_rect[1] + drag_rect[3]
+            );
+            assert!(
+                (menu_rect[0] - drag_rect[0]).abs() <= 4.0,
+                "{step}: block-menu left ({}) should align with {drag_key} left ({})",
+                menu_rect[0],
+                drag_rect[0]
+            );
+            rt.update(|s, _| {
+                open_document_mut(s).block_menu = None;
+            });
+            rt.frame(1.0 / 60.0);
+        };
+
+        // Insert a block before target, shifting its index from 2 to 3 while keeping its block_id.
+        rt.update(|s, tx| {
+            open_document_mut(s).insert_paragraph_at(1, tx);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_menu_anchored_below(&mut rt, 3, "after insert");
+
+        // Delete a block before target, shifting its index back to 2.
+        rt.update(|s, _| {
+            open_document_mut(s).delete_editor_block(0);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_menu_anchored_below(&mut rt, 2, "after delete");
+
+        // Reorder block 2 down to index 3 and verify menu anchors to its moved handle.
+        rt.update(|s, _| {
+            open_document_mut(s).move_block_slot(2, 4);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_menu_anchored_below(&mut rt, 3, "after reorder");
     }
 }
