@@ -16312,4 +16312,483 @@ let c = 3;
             "expected linear rebuild ({after_elapsed:?}) to beat reverse insert loop ({before_elapsed:?})"
         );
     }
+
+    #[test]
+    fn compute_target_slot_handles_empty_measured_fallbacks_and_exact_midpoints() {
+        use crate::ui::preview::compute_target_slot;
+        use std::collections::HashMap;
+
+        // Empty document always returns slot 0.
+        let empty = BlockStore::empty();
+        let empty_rects = HashMap::new();
+        let empty_doc_y = HashMap::new();
+        assert_eq!(
+            compute_target_slot(&empty, &empty_rects, &empty_doc_y, &[], &[], 0.0, -50.0),
+            0
+        );
+        assert_eq!(
+            compute_target_slot(&empty, &empty_rects, &empty_doc_y, &[], &[], 100.0, 250.0),
+            0
+        );
+
+        let doc = OpenDocument::file(
+            "# Heading\n\nAlpha\n\nBeta\n\nGamma\n".to_owned(),
+            PathBuf::from("slot-test.md"),
+        );
+        assert_eq!(doc.blocks.len(), 4);
+        let ids: Vec<u64> = (0..4).map(|i| doc.blocks.id_at(i).unwrap()).collect();
+
+        // 1. Measured block_doc_y + block_rects heights with canvas_y offset.
+        let canvas_y = 20.0f32;
+        let mut block_doc_y = HashMap::new();
+        let mut block_rects = HashMap::new();
+        // Block top Ys in screen coords: 70, 120, 200, 260; heights: 40, 60, 40, 80.
+        // Midpoints: 90.0, 150.0, 220.0, 300.0.
+        let layout = [
+            (50.0f32, 40.0f32),
+            (100.0, 60.0),
+            (180.0, 40.0),
+            (240.0, 80.0),
+        ];
+        for (idx, &(dy, h)) in layout.iter().enumerate() {
+            block_doc_y.insert(ids[idx], dy);
+            block_rects.insert(ids[idx], [0.0, canvas_y + dy, 600.0, h]);
+        }
+        assert_eq!(
+            compute_target_slot(
+                &doc.blocks,
+                &block_rects,
+                &block_doc_y,
+                &[],
+                &[],
+                canvas_y,
+                0.0
+            ),
+            0
+        );
+        // Exact midpoints stay at slot i; strictly greater advances to i + 1.
+        for (idx, midpoint) in [90.0f32, 150.0, 220.0, 300.0].into_iter().enumerate() {
+            assert_eq!(
+                compute_target_slot(
+                    &doc.blocks,
+                    &block_rects,
+                    &block_doc_y,
+                    &[],
+                    &[],
+                    canvas_y,
+                    midpoint
+                ),
+                idx
+            );
+            assert_eq!(
+                compute_target_slot(
+                    &doc.blocks,
+                    &block_rects,
+                    &block_doc_y,
+                    &[],
+                    &[],
+                    canvas_y,
+                    midpoint + 0.01
+                ),
+                idx + 1
+            );
+        }
+        assert_eq!(
+            compute_target_slot(
+                &doc.blocks,
+                &block_rects,
+                &block_doc_y,
+                &[],
+                &[],
+                canvas_y,
+                500.0
+            ),
+            4
+        );
+
+        // 2. block_rects fallback when block_doc_y is absent.
+        let mut rects_only = HashMap::new();
+        // Screen Ys: 100, 150, 210, 290; heights: 40, 40, 60, 40.
+        // Midpoints: 120.0, 170.0, 240.0, 310.0.
+        for (idx, &(ry, rh)) in [
+            (100.0f32, 40.0f32),
+            (150.0, 40.0),
+            (210.0, 60.0),
+            (290.0, 40.0),
+        ]
+        .iter()
+        .enumerate()
+        {
+            rects_only.insert(ids[idx], [0.0, ry, 600.0, rh]);
+        }
+        assert_eq!(
+            compute_target_slot(
+                &doc.blocks,
+                &rects_only,
+                &empty_doc_y,
+                &[],
+                &[],
+                canvas_y,
+                120.0
+            ),
+            0
+        );
+        assert_eq!(
+            compute_target_slot(
+                &doc.blocks,
+                &rects_only,
+                &empty_doc_y,
+                &[],
+                &[],
+                canvas_y,
+                120.1
+            ),
+            1
+        );
+        assert_eq!(
+            compute_target_slot(
+                &doc.blocks,
+                &rects_only,
+                &empty_doc_y,
+                &[],
+                &[],
+                canvas_y,
+                240.1
+            ),
+            3
+        );
+        assert_eq!(
+            compute_target_slot(
+                &doc.blocks,
+                &rects_only,
+                &empty_doc_y,
+                &[],
+                &[],
+                canvas_y,
+                310.1
+            ),
+            4
+        );
+
+        // 3. Unmeasured cached_row_offsets + cached_row_heights fallback.
+        let heights = [30.0f32, 50.0, 70.0, 90.0];
+        let offsets = [0.0f32, 30.0, 80.0, 150.0, 240.0];
+        // Screen Y = canvas_y(20) + 48 + offset = 68, 98, 148, 218.
+        // Midpoints: 83.0, 123.0, 183.0, 263.0.
+        for (idx, midpoint) in [83.0f32, 123.0, 183.0, 263.0].into_iter().enumerate() {
+            assert_eq!(
+                compute_target_slot(
+                    &doc.blocks,
+                    &empty_rects,
+                    &empty_doc_y,
+                    &heights,
+                    &offsets,
+                    canvas_y,
+                    midpoint
+                ),
+                idx
+            );
+            assert_eq!(
+                compute_target_slot(
+                    &doc.blocks,
+                    &empty_rects,
+                    &empty_doc_y,
+                    &heights,
+                    &offsets,
+                    canvas_y,
+                    midpoint + 0.01
+                ),
+                idx + 1
+            );
+        }
+
+        // 4. Short/empty cached_row_offsets and cached_row_heights fall back safely to 48.0 * i and 48.0.
+        // Screen Y = 20 + 48 + 48*i = 68, 116, 164, 212; midpoints = 92, 140, 188, 236.
+        assert_eq!(
+            compute_target_slot(
+                &doc.blocks,
+                &empty_rects,
+                &empty_doc_y,
+                &[],
+                &[],
+                canvas_y,
+                92.0
+            ),
+            0
+        );
+        assert_eq!(
+            compute_target_slot(
+                &doc.blocks,
+                &empty_rects,
+                &empty_doc_y,
+                &[],
+                &[],
+                canvas_y,
+                140.1
+            ),
+            2
+        );
+        assert_eq!(
+            compute_target_slot(
+                &doc.blocks,
+                &empty_rects,
+                &empty_doc_y,
+                &[],
+                &[],
+                canvas_y,
+                236.1
+            ),
+            4
+        );
+    }
+
+    #[test]
+    fn preview_block_drag_gates_unchanged_moves_and_rebuilds_on_state_changes() {
+        use std::cell::Cell;
+
+        thread_local! {
+            static VIEW_CALLS: Cell<usize> = const { Cell::new(0) };
+        }
+        fn counting_view(s: &State, cx: &mut rune::Cx<State>) -> rune::El {
+            VIEW_CALLS.with(|c| c.set(c.get() + 1));
+            view(s, cx)
+        }
+        let reset_views = || VIEW_CALLS.with(|c| c.set(0));
+        let get_views = || VIEW_CALLS.with(Cell::get);
+
+        settings::register_bundled_fonts();
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let path = temp_markdown("drag-gate", "# First\n\nSecond.\n\nThird.\n");
+        let mut state = State::default();
+        load_file(&mut state, &path);
+        std::fs::remove_file(&path).unwrap();
+        let mut rt = Runtime::new(state, counting_view, DEFAULT_WINDOW_SIZE, env);
+        rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
+        rt.frame(0.0);
+
+        let drag0_key = block_drag_key(&rt.state, 0);
+        let block2_key = preview_block_key(&rt.state, 2);
+        let (x, y) = rt.find(&drag0_key).expect("block-drag-0 mounted");
+        let b2_y = rt.find(&block2_key).expect("preview-block-2").1;
+
+        rt.pointer_down(x, y);
+        rt.frame(1.0 / 60.0);
+
+        // Sub-threshold pointer moves (|dy| <= 4.0) must not trigger view() rebuilds.
+        reset_views();
+        for dy in [1.0f32, 2.0, 3.0, 3.5] {
+            rt.pointer_move(x, y + dy);
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            get_views(),
+            0,
+            "sub-threshold drag moves must not trigger view() rebuilds"
+        );
+        assert!(
+            !open_document(&rt.state)
+                .block_drag
+                .as_ref()
+                .expect("drag active")
+                .moved
+        );
+
+        // Crossing the 4 px threshold must rebuild and mark moved.
+        reset_views();
+        rt.pointer_move(x, y + 6.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            get_views() > 0,
+            "crossing drag threshold must trigger view() rebuild"
+        );
+        let drag_after_threshold = open_document(&rt.state)
+            .block_drag
+            .as_ref()
+            .expect("drag active");
+        assert!(drag_after_threshold.moved);
+        assert!(rt.find("block-drop-indicator").is_some());
+        let initial_slot = drag_after_threshold.target_slot;
+
+        // Micro-moves staying within the same target slot must not trigger view() rebuilds.
+        reset_views();
+        for dy in [6.2f32, 6.4, 6.6, 6.8] {
+            rt.pointer_move(x, y + dy);
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            open_document(&rt.state)
+                .block_drag
+                .as_ref()
+                .expect("drag active")
+                .target_slot,
+            initial_slot
+        );
+        assert_eq!(
+            get_views(),
+            0,
+            "same-slot drag moves must not trigger view() rebuilds"
+        );
+
+        // Even when moved and target_slot stay unchanged, dismissing an open block_menu must rebuild.
+        rt.state.active_document_mut().unwrap().block_menu = Some(0);
+        reset_views();
+        rt.pointer_move(x, y + 7.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state)
+                .block_drag
+                .as_ref()
+                .expect("drag active")
+                .target_slot,
+            initial_slot
+        );
+        assert!(open_document(&rt.state).block_menu.is_none());
+        assert!(
+            get_views() > 0,
+            "dismissing block_menu during drag move must trigger view() rebuild"
+        );
+
+        // Moving across block 2's midpoint changes target_slot and must rebuild.
+        reset_views();
+        rt.pointer_move(x, b2_y + 16.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            get_views() > 0,
+            "changing target_slot must trigger view() rebuild"
+        );
+        let moved_slot = open_document(&rt.state)
+            .block_drag
+            .as_ref()
+            .expect("drag active")
+            .target_slot;
+        assert_ne!(moved_slot, initial_slot);
+        assert!(rt.find("block-drop-indicator").is_some());
+
+        // Releasing completes the reorder.
+        rt.pointer_up(x, b2_y + 16.0);
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).block_drag.is_none());
+        assert_eq!(
+            open_document(&rt.state).markdown_text(),
+            "Second.\n\nThird.\n\n# First\n"
+        );
+    }
+
+    #[test]
+    #[ignore = "run in release mode with -- --ignored --nocapture to benchmark compute_target_slot O(log N) scaling"]
+    fn compute_target_slot_large_doc_log_n_bench() {
+        use crate::ui::preview::compute_target_slot;
+        use std::collections::HashMap;
+        use std::hint::black_box;
+
+        fn linear_compute_target_slot(
+            blocks: &BlockStore,
+            block_rects: &HashMap<u64, [f32; 4]>,
+            block_doc_y: &HashMap<u64, f32>,
+            cached_row_heights: &[f32],
+            canvas_y: f32,
+            y: f32,
+        ) -> usize {
+            let mut slot = 0usize;
+            let mut fallback_doc_y = 48.0f32;
+            for i in 0..blocks.len() {
+                let est_h = cached_row_heights.get(i).copied().unwrap_or(48.0);
+                if let Some(id) = blocks.id_at(i) {
+                    let block_y = block_doc_y
+                        .get(&id)
+                        .copied()
+                        .map(|dy| canvas_y + dy)
+                        .or_else(|| block_rects.get(&id).map(|r| r[1]))
+                        .unwrap_or(canvas_y + fallback_doc_y);
+                    let block_h = block_rects.get(&id).map(|r| r[3]).unwrap_or(est_h);
+                    if y > block_y + block_h * 0.5 {
+                        slot = i + 1;
+                    } else {
+                        break;
+                    }
+                }
+                fallback_doc_y += est_h;
+            }
+            slot
+        }
+
+        for n_blocks in [5_000usize, 20_000usize] {
+            let mut md = String::with_capacity(n_blocks * 16);
+            for i in 0..n_blocks {
+                md.push_str(&format!("Paragraph {i}\n\n"));
+            }
+            let doc = OpenDocument::file(md, PathBuf::from("large-slot-bench.md"));
+            assert_eq!(doc.blocks.len(), n_blocks);
+            let total_h = *doc.cached_row_offsets.last().unwrap();
+            let canvas_y = 0.0f32;
+            let queries: Vec<f32> = (0..500)
+                .map(|q| 48.0 + total_h * (0.75 + 0.25 * (q as f32 / 500.0)))
+                .collect();
+
+            // Verify exact agreement before timing.
+            for &y in &queries {
+                let expected = linear_compute_target_slot(
+                    &doc.blocks,
+                    &doc.block_rects,
+                    &doc.block_doc_y,
+                    &doc.cached_row_heights,
+                    canvas_y,
+                    y,
+                );
+                let actual = compute_target_slot(
+                    &doc.blocks,
+                    &doc.block_rects,
+                    &doc.block_doc_y,
+                    &doc.cached_row_heights,
+                    &doc.cached_row_offsets,
+                    canvas_y,
+                    y,
+                );
+                assert_eq!(actual, expected);
+            }
+
+            let before_start = std::time::Instant::now();
+            let mut before_sum = 0usize;
+            for &y in &queries {
+                before_sum += black_box(linear_compute_target_slot(
+                    &doc.blocks,
+                    &doc.block_rects,
+                    &doc.block_doc_y,
+                    &doc.cached_row_heights,
+                    canvas_y,
+                    black_box(y),
+                ));
+            }
+            let before_elapsed = before_start.elapsed();
+
+            let after_start = std::time::Instant::now();
+            let mut after_sum = 0usize;
+            for &y in &queries {
+                after_sum += black_box(compute_target_slot(
+                    &doc.blocks,
+                    &doc.block_rects,
+                    &doc.block_doc_y,
+                    &doc.cached_row_heights,
+                    &doc.cached_row_offsets,
+                    canvas_y,
+                    black_box(y),
+                ));
+            }
+            let after_elapsed = after_start.elapsed();
+            assert_eq!(after_sum, before_sum);
+
+            let speedup = before_elapsed.as_secs_f64() / after_elapsed.as_secs_f64().max(1e-9);
+            println!(
+                "BENCH compute_target_slot ({n_blocks} blocks, {} queries): before={before_elapsed:?}, after={after_elapsed:?}, speedup={speedup:.1}x",
+                queries.len()
+            );
+            assert!(
+                after_elapsed < before_elapsed,
+                "expected binary search ({after_elapsed:?}) to beat linear scan ({before_elapsed:?})"
+            );
+        }
+    }
 }
