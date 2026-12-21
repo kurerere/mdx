@@ -19271,4 +19271,583 @@ let c = 3;
             );
         }
     }
+
+    fn assert_doc_metadata_matches_full_rebuild(doc: &OpenDocument, context: &str) {
+        let expected = crate::document::compute_block_metadata(&doc.blocks, doc.cached_text_scale);
+        assert_eq!(
+            doc.cached_headings, expected.headings,
+            "cached_headings mismatch after {context}"
+        );
+        assert_eq!(
+            doc.cached_row_keys, expected.row_keys,
+            "cached_row_keys mismatch after {context}"
+        );
+        assert_eq!(
+            doc.cached_ordered_nums, expected.ordered_nums,
+            "cached_ordered_nums mismatch after {context}"
+        );
+        assert_eq!(
+            doc.cached_code_indices, expected.code_indices,
+            "cached_code_indices mismatch after {context}"
+        );
+        assert_eq!(
+            doc.cached_row_heights, expected.row_heights,
+            "cached_row_heights mismatch after {context}"
+        );
+        assert_eq!(
+            doc.cached_row_offsets, expected.row_offsets,
+            "cached_row_offsets mismatch after {context}"
+        );
+    }
+
+    #[test]
+    fn incremental_metadata_splice_matches_full_rebuild_across_all_structural_ops() {
+        let initial = "\
+# Intro
+
+Alpha paragraph
+
+1. First item
+2. Second item
+
+```rust
+let a = 1;
+```
+
+| Col A | Col B |
+| --- | --- |
+| 1 | 2 |
+
+Tail paragraph
+";
+        let path = temp_markdown("incremental-splice-ops", initial);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        rt.frame(0.0);
+
+        assert_doc_metadata_matches_full_rebuild(open_document(&rt.state), "initial load");
+
+        // 1. Enter split on "Alpha paragraph"
+        let alpha_id = open_document(&rt.state).blocks.id_at(1).unwrap();
+        click(&mut rt, &format!("rich-block-{alpha_id}"));
+        rt.key(KeyEvent {
+            key: Key::Home,
+            mods: Mods::default(),
+        });
+        for _ in 0..5 {
+            rt.key(KeyEvent {
+                key: Key::Right,
+                mods: Mods::default(),
+            });
+        }
+        let rev_before = open_document(&rt.state).structure_rev;
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ne!(open_document(&rt.state).structure_rev, rev_before);
+        assert_doc_metadata_matches_full_rebuild(open_document(&rt.state), "Enter split");
+
+        // 2. Backspace merge on the newly split paragraph
+        let split_right_id = open_document(&rt.state).blocks.id_at(2).unwrap();
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.block_revs.insert(split_right_id, 7);
+            doc.block_rects
+                .insert(split_right_id, [0.0, 0.0, 100.0, 20.0]);
+            doc.rich_field_doc_rects
+                .insert(split_right_id, [0.0, 0.0, 100.0, 20.0]);
+            doc.table_cell_doc_rects
+                .insert(split_right_id, Default::default());
+            doc.block_doc_y.insert(split_right_id, 42.0);
+        });
+        rt.key(KeyEvent {
+            key: Key::Backspace,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        {
+            let doc = open_document(&rt.state);
+            assert_doc_metadata_matches_full_rebuild(doc, "Backspace merge");
+            assert!(!doc.block_revs.contains_key(&split_right_id));
+            assert!(!doc.block_rects.contains_key(&split_right_id));
+            assert!(!doc.rich_field_doc_rects.contains_key(&split_right_id));
+            assert!(!doc.table_cell_doc_rects.contains_key(&split_right_id));
+            assert!(!doc.block_doc_y.contains_key(&split_right_id));
+        }
+
+        // 3. Tab indent & Backspace outdent on second numbered list item
+        let second_item_id = open_document(&rt.state).blocks.id_at(3).unwrap();
+        click(&mut rt, &format!("rich-block-{second_item_id}"));
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_doc_metadata_matches_full_rebuild(open_document(&rt.state), "Tab list indent");
+
+        rt.key(KeyEvent {
+            key: Key::Home,
+            mods: Mods::default(),
+        });
+        rt.key(KeyEvent {
+            key: Key::Backspace,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_doc_metadata_matches_full_rebuild(open_document(&rt.state), "Backspace outdent");
+
+        // 4. Rule conversion (`---` + Enter) and Fence conversion (`` ```py `` + Enter)
+        let tail_idx = open_document(&rt.state).blocks.len() - 1;
+        let tail_id = open_document(&rt.state).blocks.id_at(tail_idx).unwrap();
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(tail_id)
+            {
+                edit.text = "---".to_owned();
+                edit.set_caret(3);
+            }
+            doc.focus_rich_block(tail_id, Some(3));
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_doc_metadata_matches_full_rebuild(open_document(&rt.state), "Rule conversion");
+
+        let after_rule_id = open_document(&rt.state)
+            .blocks
+            .id_at(open_document(&rt.state).blocks.len() - 1)
+            .unwrap();
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            if let Some(EditorBlock::Rich { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(after_rule_id)
+            {
+                edit.text = "```py".to_owned();
+                edit.set_caret(5);
+            }
+            doc.focus_rich_block(after_rule_id, Some(5));
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_doc_metadata_matches_full_rebuild(open_document(&rt.state), "Fence conversion");
+
+        // 5. Slash command, format change, table row add, block move, duplicate, delete, splice undo/redo
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+
+            // Slash command on block 1 -> Heading 2
+            let b1_id = doc.blocks.id_at(1).unwrap();
+            doc.apply_slash_command(
+                b1_id,
+                crate::slash::SlashCommand::Heading2,
+                crate::i18n::Language::En,
+                tx,
+            );
+            assert_doc_metadata_matches_full_rebuild(doc, "slash command");
+
+            // Format change back to Paragraph
+            if let Some(EditorBlock::Rich { kind, .. }) = doc.blocks.materialize_mut(1) {
+                *kind = RichBlockKind::Paragraph;
+            }
+            doc.refresh_block_metadata();
+            assert_doc_metadata_matches_full_rebuild(doc, "format change");
+
+            // Table row add
+            let table_id = doc.blocks.first_table_id().unwrap();
+            if let Some(EditorBlock::Table { table, .. }) =
+                doc.blocks.materialize_by_id_mut(table_id)
+            {
+                let cols = table.headers.len();
+                table
+                    .rows
+                    .push((0..cols).map(|_| rune::TextEdit::new("cell")).collect());
+            }
+            doc.refresh_block_metadata();
+            assert_doc_metadata_matches_full_rebuild(doc, "table row add");
+
+            // Block move
+            let rev_before_move = doc.structure_rev;
+            doc.move_block_slot(1, 3);
+            assert_ne!(doc.structure_rev, rev_before_move);
+            assert_doc_metadata_matches_full_rebuild(doc, "block move");
+
+            // Block duplicate
+            doc.duplicate_editor_block(1);
+            assert_doc_metadata_matches_full_rebuild(doc, "block duplicate");
+
+            // Block delete
+            doc.delete_editor_block(1);
+            assert_doc_metadata_matches_full_rebuild(doc, "block delete");
+
+            // Multi-block splice + undo + redo
+            let tok = doc.begin_splice_history(1, 3);
+            let new_h_id = doc.alloc_block_id();
+            doc.blocks.splice_blocks(
+                1,
+                2,
+                vec![EditorBlock::Rich {
+                    id: new_h_id,
+                    kind: RichBlockKind::Heading(2),
+                    edit: crate::rich_md::new_rich_edit("Spliced Heading", Vec::new()),
+                }],
+            );
+            doc.refresh_block_metadata();
+            doc.mark_blocks_modified();
+            doc.finish_splice_history(tok, 2);
+            assert_doc_metadata_matches_full_rebuild(doc, "multi-block splice");
+
+            assert!(doc.apply_undo(tx));
+            assert_doc_metadata_matches_full_rebuild(doc, "splice undo");
+
+            assert!(doc.apply_redo(tx));
+            assert_doc_metadata_matches_full_rebuild(doc, "splice redo");
+        });
+    }
+
+    #[test]
+    fn incremental_metadata_splice_preserves_untouched_row_keys_and_skips_raw_rescans_at_scale_125()
+    {
+        let mut md = String::new();
+        for i in 0..50 {
+            md.push_str(&format!(
+                "## Section {i}\n\nParagraph {i} with some text content.\n\n1. Item {i}a\n2. Item {i}b\n\n"
+            ));
+        }
+
+        let mut doc = OpenDocument::file(md, PathBuf::from("scaled-splice.md"));
+        assert_eq!(doc.blocks.len(), 200);
+        assert!(doc.sync_text_scale(1.25));
+        assert_doc_metadata_matches_full_rebuild(&doc, "initial scale 1.25");
+
+        let untouched_before_idx = 10;
+        let untouched_after_idx = 180;
+
+        // 1. Enter split at index 101 (Paragraph 25)
+        let split_idx = 101;
+        let key_ptr_before = doc.cached_row_keys[untouched_before_idx].as_ptr();
+        let key_ptr_after = doc.cached_row_keys[untouched_after_idx].as_ptr();
+        doc.blocks.reset_raw_height_scan_count();
+
+        let new_id = doc.alloc_block_id();
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(split_idx) {
+            let (left, right) = crate::rich_md::split_rich_edit(edit, 9);
+            *edit = left;
+            doc.blocks.insert_block(
+                split_idx + 1,
+                EditorBlock::Rich {
+                    id: new_id,
+                    kind: RichBlockKind::Paragraph,
+                    edit: right,
+                },
+            );
+        }
+        doc.refresh_block_metadata();
+
+        assert_eq!(
+            doc.cached_row_keys[untouched_before_idx].as_ptr(),
+            key_ptr_before,
+            "Enter split must not reallocate untouched row keys before the edit"
+        );
+        assert_eq!(
+            doc.cached_row_keys[untouched_after_idx + 1].as_ptr(),
+            key_ptr_after,
+            "Enter split must not reallocate untouched row keys after the edit"
+        );
+        assert!(
+            doc.blocks.raw_height_scan_count() <= 1,
+            "Enter split rescanned {} Raw blocks at scale 1.25 (expected <= 1 for adjacent new_end)",
+            doc.blocks.raw_height_scan_count()
+        );
+        assert_doc_metadata_matches_full_rebuild(&doc, "Enter split at scale 1.25");
+
+        // 2. Backspace merge at index 102 back into 101
+        let key_ptr_before = doc.cached_row_keys[untouched_before_idx].as_ptr();
+        let key_ptr_after = doc.cached_row_keys[untouched_after_idx + 1].as_ptr();
+        doc.blocks.reset_raw_height_scan_count();
+
+        let removed = doc.blocks.remove_block_taking(split_idx + 1);
+        if let (
+            Some(EditorBlock::Rich { edit: left, .. }),
+            Some(EditorBlock::Rich { edit: right, .. }),
+        ) = (doc.blocks.materialize_mut(split_idx), removed)
+        {
+            crate::rich_md::merge_rich_edits(left, &right);
+        }
+        doc.refresh_block_metadata();
+
+        assert_eq!(
+            doc.cached_row_keys[untouched_before_idx].as_ptr(),
+            key_ptr_before,
+            "Backspace merge must not reallocate untouched row keys before the edit"
+        );
+        assert_eq!(
+            doc.cached_row_keys[untouched_after_idx].as_ptr(),
+            key_ptr_after,
+            "Backspace merge must not reallocate untouched row keys after the edit"
+        );
+        assert!(
+            doc.blocks.raw_height_scan_count() <= 1,
+            "Backspace merge rescanned {} Raw blocks at scale 1.25 (expected <= 1)",
+            doc.blocks.raw_height_scan_count()
+        );
+        assert_doc_metadata_matches_full_rebuild(&doc, "Backspace merge at scale 1.25");
+
+        // 3. Tab indent at index 103 (numbered list item)
+        let list_idx = 103;
+        let vec_ptr_before = doc.cached_row_keys.as_ptr();
+        let key_ptr_before = doc.cached_row_keys[untouched_before_idx].as_ptr();
+        let key_ptr_after = doc.cached_row_keys[untouched_after_idx].as_ptr();
+        doc.blocks.reset_raw_height_scan_count();
+
+        if let Some(EditorBlock::Rich { kind, .. }) = doc.blocks.materialize_mut(list_idx)
+            && let Some(lvl) = kind.list_level()
+        {
+            *kind = kind.with_list_level(lvl + 1);
+        }
+        doc.refresh_block_metadata();
+
+        assert_eq!(
+            doc.cached_row_keys.as_ptr(),
+            vec_ptr_before,
+            "Tab indent must update cached_row_keys in place without reallocating the Vec"
+        );
+        assert_eq!(
+            doc.cached_row_keys[untouched_before_idx].as_ptr(),
+            key_ptr_before
+        );
+        assert_eq!(
+            doc.cached_row_keys[untouched_after_idx].as_ptr(),
+            key_ptr_after
+        );
+        assert!(
+            doc.blocks.raw_height_scan_count() <= 1,
+            "Tab indent rescanned {} Raw blocks at scale 1.25 (expected <= 1)",
+            doc.blocks.raw_height_scan_count()
+        );
+        assert_doc_metadata_matches_full_rebuild(&doc, "Tab indent at scale 1.25");
+    }
+
+    #[test]
+    fn incremental_metadata_splice_edge_cases() {
+        // 1. Heading collision suffixes (h2-...-0, h2-...-1, h2-...-2)
+        let md = "## Dup\n\nPara\n\n## Dup\n\n```rs\nlet x = 1;\n```\n\n1. A\n2. B\n\nMiddle\n\n1. C\n2. D\n\n```rs\nlet y = 2;\n```\n";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("edge-cases.md"));
+        assert_doc_metadata_matches_full_rebuild(&doc, "edge cases initial");
+        assert!(doc.cached_headings[0].key.ends_with("-0"));
+        assert!(doc.cached_headings[1].key.ends_with("-1"));
+
+        // Insert another "## Dup" at index 0 -> shifts existing -0/-1 to -1/-2
+        let new_h = doc.alloc_block_id();
+        doc.blocks.insert_block(
+            0,
+            EditorBlock::Rich {
+                id: new_h,
+                kind: RichBlockKind::Heading(2),
+                edit: crate::rich_md::new_rich_edit("Dup", Vec::new()),
+            },
+        );
+        doc.refresh_block_metadata();
+        assert_eq!(doc.cached_headings.len(), 3);
+        assert!(doc.cached_headings[0].key.ends_with("-0"));
+        assert!(doc.cached_headings[1].key.ends_with("-1"));
+        assert!(doc.cached_headings[2].key.ends_with("-2"));
+        assert_doc_metadata_matches_full_rebuild(&doc, "insert colliding heading");
+
+        // Remove first colliding heading -> shifts -1/-2 back to -0/-1
+        doc.blocks.remove_block(0);
+        doc.refresh_block_metadata();
+        assert_eq!(doc.cached_headings.len(), 2);
+        assert!(doc.cached_headings[0].key.ends_with("-0"));
+        assert!(doc.cached_headings[1].key.ends_with("-1"));
+        assert_doc_metadata_matches_full_rebuild(&doc, "remove colliding heading");
+
+        // 2. Adjacent gap change at new_end: convert heading at idx 0 to paragraph (changes gap before Para at idx 1)
+        if let Some(EditorBlock::Rich { kind, .. }) = doc.blocks.materialize_mut(0) {
+            *kind = RichBlockKind::Paragraph;
+        }
+        doc.refresh_block_metadata();
+        assert_doc_metadata_matches_full_rebuild(&doc, "adjacent gap change at new_end");
+
+        // 3. Ordered list counter resets across non-list blocks:
+        // Remove "Middle" (now at idx 6) so [1. A, 2. B] and [1. C, 2. D] merge into [1, 2, 3, 4]
+        assert_eq!(doc.cached_ordered_nums[4], Some(1));
+        assert_eq!(doc.cached_ordered_nums[5], Some(2));
+        assert_eq!(doc.cached_ordered_nums[6], None);
+        assert_eq!(doc.cached_ordered_nums[7], Some(1));
+        assert_eq!(doc.cached_ordered_nums[8], Some(2));
+
+        doc.blocks.remove_block(6);
+        doc.refresh_block_metadata();
+        assert_eq!(
+            &doc.cached_ordered_nums[4..8],
+            &[Some(1), Some(2), Some(3), Some(4)]
+        );
+        assert_doc_metadata_matches_full_rebuild(
+            &doc,
+            "ordered list merge across removed non-list",
+        );
+
+        // Re-insert a non-list paragraph at idx 6 -> splits back into [1, 2] and [1, 2]
+        let sep_id = doc.alloc_block_id();
+        doc.blocks.insert_block(
+            6,
+            EditorBlock::Rich {
+                id: sep_id,
+                kind: RichBlockKind::Paragraph,
+                edit: crate::rich_md::new_rich_edit("Separator", Vec::new()),
+            },
+        );
+        doc.refresh_block_metadata();
+        assert_eq!(
+            &doc.cached_ordered_nums[4..9],
+            &[Some(1), Some(2), None, Some(1), Some(2)]
+        );
+        assert_doc_metadata_matches_full_rebuild(&doc, "ordered list split by inserted non-list");
+
+        // 4. Code index shifts after inserting and deleting a code block
+        let code_idx_first = 3;
+        let code_idx_last = doc.blocks.len() - 1;
+        assert_eq!(doc.cached_code_indices[code_idx_first], Some(0));
+        assert_eq!(doc.cached_code_indices[code_idx_last], Some(1));
+
+        let new_code_id = doc.alloc_block_id();
+        doc.blocks.insert_block(
+            0,
+            EditorBlock::Code {
+                id: new_code_id,
+                language: Some("rs".to_owned()),
+                fence: crate::blocks::FenceKind::Fenced {
+                    marker: '`',
+                    len: 3,
+                    info: "rs".to_owned(),
+                    indent: String::new(),
+                },
+                edit: rune::TextEdit::new("let z = 3;"),
+            },
+        );
+        doc.refresh_block_metadata();
+        assert_eq!(doc.cached_code_indices[0], Some(0));
+        assert_eq!(doc.cached_code_indices[code_idx_first + 1], Some(1));
+        assert_eq!(doc.cached_code_indices[code_idx_last + 1], Some(2));
+        assert_doc_metadata_matches_full_rebuild(&doc, "insert code block shift");
+
+        doc.blocks.remove_block(0);
+        doc.refresh_block_metadata();
+        assert_eq!(doc.cached_code_indices[code_idx_first], Some(0));
+        assert_eq!(doc.cached_code_indices[code_idx_last], Some(1));
+        assert_doc_metadata_matches_full_rebuild(&doc, "remove code block shift");
+
+        // 5. refresh_single_block_metadata clears matching single-block delta
+        let para_id = doc.blocks.id_at(1).unwrap();
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(para_id) {
+            edit.text.push_str(" edited");
+        }
+        doc.refresh_single_block_metadata(para_id);
+        assert_eq!(
+            doc.blocks.take_pending_metadata_delta(),
+            crate::doc_store::PendingMetadataDelta::None
+        );
+
+        // 6. clear() falls back to full rebuild cleanly
+        doc.blocks.clear();
+        doc.refresh_block_metadata();
+        assert_doc_metadata_matches_full_rebuild(&doc, "after clear");
+    }
+
+    #[test]
+    fn incremental_splice_metadata_refresh_outperforms_full_rebuild_on_large_doc() {
+        let mut md = String::new();
+        for i in 0..500 {
+            md.push_str(&format!(
+                "# Heading {i}\n\nParagraph {i} body text for benchmark.\n\n1. Numbered {i}a\n2. Numbered {i}b\n\n"
+            ));
+        }
+
+        let measure = |scale: f32,
+                       use_full_rebuild: bool|
+         -> (std::time::Duration, std::time::Duration) {
+            let mut doc = OpenDocument::file(md.clone(), PathBuf::from("large_splice_bench.md"));
+            assert_eq!(doc.blocks.len(), 2000);
+            if (scale - 1.0).abs() >= 1e-4 {
+                doc.sync_text_scale(scale);
+            }
+            let target_idx = 1001; // Paragraph in the middle
+            let mut samples = Vec::with_capacity(120);
+
+            for i in 0..120 {
+                if i % 2 == 0 {
+                    // Simulate Enter split (materialize_mut + insert_block)
+                    let new_id = doc.alloc_block_id();
+                    if let Some(EditorBlock::Rich { edit, .. }) =
+                        doc.blocks.materialize_mut(target_idx)
+                    {
+                        let (left, right) =
+                            crate::rich_md::split_rich_edit(edit, 9.min(edit.text.len()));
+                        *edit = left;
+                        doc.blocks.insert_block(
+                            target_idx + 1,
+                            EditorBlock::Rich {
+                                id: new_id,
+                                kind: RichBlockKind::Paragraph,
+                                edit: right,
+                            },
+                        );
+                    }
+                } else {
+                    // Simulate Backspace merge (remove_block_taking + materialize_mut)
+                    let removed = doc.blocks.remove_block_taking(target_idx + 1);
+                    if let (
+                        Some(EditorBlock::Rich { edit: left, .. }),
+                        Some(EditorBlock::Rich { edit: right, .. }),
+                    ) = (doc.blocks.materialize_mut(target_idx), removed)
+                    {
+                        crate::rich_md::merge_rich_edits(left, &right);
+                    }
+                }
+
+                let start = std::time::Instant::now();
+                if use_full_rebuild {
+                    let metadata =
+                        crate::document::compute_block_metadata(&doc.blocks, doc.cached_text_scale);
+                    doc.apply_block_metadata(metadata);
+                } else {
+                    doc.refresh_block_metadata();
+                }
+                samples.push(start.elapsed());
+            }
+
+            samples.sort_unstable();
+            let median = samples[samples.len() / 2];
+            let p95 = samples[(samples.len() * 95) / 100];
+            (median, p95)
+        };
+
+        for scale in [1.0f32, 1.25f32] {
+            let (full_median, full_p95) = measure(scale, true);
+            let (inc_median, inc_p95) = measure(scale, false);
+            eprintln!(
+                "2000-block splice metadata refresh (scale={scale}, 120 ops): \
+                 full median={full_median:?} p95={full_p95:?} | \
+                 incremental median={inc_median:?} p95={inc_p95:?}"
+            );
+            assert!(
+                inc_median < full_median,
+                "expected incremental splice refresh ({inc_median:?}) to beat full rebuild ({full_median:?}) at scale={scale}"
+            );
+            assert!(
+                inc_p95 < full_p95,
+                "expected incremental splice p95 ({inc_p95:?}) to beat full rebuild p95 ({full_p95:?}) at scale={scale}"
+            );
+        }
+    }
 }
