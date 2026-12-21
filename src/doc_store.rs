@@ -2326,115 +2326,7 @@ impl BlockStore {
         if !self.touched {
             return out.write_str(&self.raw_source);
         }
-        if self.slots.is_empty() && self.ref_defs.trim().is_empty() {
-            return Ok(());
-        }
-        if self.slots.len() == 1 && self.ref_defs.trim().is_empty() {
-            let empty_para = match &self.slots[0] {
-                BlockSlot::Edited(block) => matches!(
-                    block.as_ref(),
-                    EditorBlock::Rich {
-                        kind: RichBlockKind::Paragraph,
-                        edit,
-                        ..
-                    } if edit.text.is_empty()
-                ),
-                BlockSlot::Raw(RawBlockMeta {
-                    summary:
-                        RawBlockSummary::Rich {
-                            kind: RichBlockKind::Paragraph,
-                            ..
-                        },
-                    source_range,
-                    ..
-                }) => source_range.is_empty(),
-                _ => false,
-            };
-            if empty_para {
-                return Ok(());
-            }
-        }
-
-        let mut ordered_counters = [0usize; 4];
-        let mut prev_list = false;
-        let mut tail_tracker = TailNewlineWriter::new(out);
-
-        for (idx, slot) in self.slots.iter().enumerate() {
-            let cur_list = slot.is_list();
-            if idx > 0 {
-                if cur_list && prev_list {
-                    tail_tracker.write_char('\n')?;
-                } else {
-                    tail_tracker.write_str("\n\n")?;
-                }
-            }
-
-            match slot {
-                BlockSlot::Edited(block) => {
-                    write_editor_block_markdown(&mut tail_tracker, block, &mut ordered_counters)?;
-                }
-                BlockSlot::Raw(meta) => {
-                    if !cur_list {
-                        ordered_counters = [0; 4];
-                    }
-                    match &meta.summary {
-                        RawBlockSummary::Rich {
-                            kind: RichBlockKind::Bullet { level, .. },
-                            ..
-                        } => {
-                            let s = (*level as usize).min(3);
-                            for counter in ordered_counters.iter_mut().skip(s) {
-                                *counter = 0;
-                            }
-                            let slice = self.raw_source.get(meta.block_range.clone()).unwrap_or("");
-                            tail_tracker.write_str(slice)?;
-                        }
-                        RawBlockSummary::Rich {
-                            kind: RichBlockKind::Task { level, .. },
-                            ..
-                        } => {
-                            let s = (*level as usize).min(3);
-                            for counter in ordered_counters.iter_mut().skip(s) {
-                                *counter = 0;
-                            }
-                            let slice = self.raw_source.get(meta.block_range.clone()).unwrap_or("");
-                            tail_tracker.write_str(slice)?;
-                        }
-                        RawBlockSummary::Rich {
-                            kind: RichBlockKind::Numbered { level, .. },
-                            ..
-                        } => {
-                            let s = (*level as usize).min(3);
-                            for counter in ordered_counters.iter_mut().skip(s + 1) {
-                                *counter = 0;
-                            }
-                            ordered_counters[s] += 1;
-                            let n = ordered_counters[s];
-                            let indent = "    ".repeat((*level).min(MAX_LIST_LEVEL) as usize);
-                            let body = self.raw_source.get(meta.source_range.clone()).unwrap_or("");
-                            write!(tail_tracker, "{indent}{n}. {body}")?;
-                        }
-                        _ => {
-                            let slice = self.raw_source.get(meta.block_range.clone()).unwrap_or("");
-                            tail_tracker.write_str(slice)?;
-                        }
-                    }
-                }
-            }
-
-            prev_list = cur_list;
-        }
-
-        if !self.ref_defs.trim().is_empty() {
-            if tail_tracker.wrote_any {
-                tail_tracker.write_str("\n\n")?;
-            }
-            tail_tracker.write_str(self.ref_defs.trim())?;
-        }
-        if tail_tracker.wrote_any && !tail_tracker.ends_with_newline {
-            tail_tracker.write_char('\n')?;
-        }
-        Ok(())
+        write_slots_markdown(out, &self.raw_source, &self.ref_defs, &self.slots)
     }
 
     pub(crate) fn write_markdown_with_ending<W: fmt::Write>(
@@ -2575,20 +2467,6 @@ pub(crate) enum FingerprintSlot {
     Edited(Box<EditorBlock>),
 }
 
-impl FingerprintSlot {
-    fn is_list(&self) -> bool {
-        match self {
-            Self::Raw { kind, .. } => matches!(
-                kind,
-                RawFingerprintKind::Bullet { .. }
-                    | RawFingerprintKind::Task { .. }
-                    | RawFingerprintKind::Numbered { .. }
-            ),
-            Self::Edited(block) => matches!(block.kind_tag(), BlockKindTag::Rich(k) if k.is_list()),
-        }
-    }
-}
-
 pub(crate) enum FingerprintSnapshot {
     Source {
         text: String,
@@ -2619,11 +2497,11 @@ impl FingerprintSnapshot {
                 let mut hasher = FingerprintHasher::new();
                 match line_ending {
                     LineEnding::Lf => {
-                        let _ = write_fingerprint_slots(&mut hasher, raw_source, ref_defs, slots);
+                        let _ = write_slots_markdown(&mut hasher, raw_source, ref_defs, slots);
                     }
                     LineEnding::CrLf => {
                         let mut crlf = CrLfFmtWriter::new(&mut hasher);
-                        let _ = write_fingerprint_slots(&mut crlf, raw_source, ref_defs, slots);
+                        let _ = write_slots_markdown(&mut crlf, raw_source, ref_defs, slots);
                     }
                 }
                 hasher.finish()
@@ -2650,11 +2528,11 @@ impl FingerprintSnapshot {
                 let mut adapter = IoFmtAdapter::new(hashing);
                 match line_ending {
                     LineEnding::Lf => {
-                        let _ = write_fingerprint_slots(&mut adapter, raw_source, ref_defs, slots);
+                        let _ = write_slots_markdown(&mut adapter, raw_source, ref_defs, slots);
                     }
                     LineEnding::CrLf => {
                         let mut crlf = CrLfFmtWriter::new(&mut adapter);
-                        let _ = write_fingerprint_slots(&mut crlf, raw_source, ref_defs, slots);
+                        let _ = write_slots_markdown(&mut crlf, raw_source, ref_defs, slots);
                     }
                 }
                 adapter.into_result()?
@@ -2665,18 +2543,25 @@ impl FingerprintSnapshot {
     }
 }
 
-fn write_fingerprint_slots<W: fmt::Write>(
-    out: &mut W,
-    raw_source: &str,
-    ref_defs: &str,
-    slots: &[FingerprintSlot],
-) -> fmt::Result {
-    if slots.is_empty() && ref_defs.trim().is_empty() {
-        return Ok(());
+trait MarkdownSlotSource {
+    fn is_list(&self) -> bool;
+    fn is_empty_paragraph(&self) -> bool;
+    fn write_markdown<W: fmt::Write>(
+        &self,
+        out: &mut W,
+        raw_source: &str,
+        ordered_counters: &mut [usize; 4],
+    ) -> fmt::Result;
+}
+
+impl MarkdownSlotSource for BlockSlot {
+    fn is_list(&self) -> bool {
+        BlockSlot::is_list(self)
     }
-    if slots.len() == 1 && ref_defs.trim().is_empty() {
-        let empty_para = match &slots[0] {
-            FingerprintSlot::Edited(block) => matches!(
+
+    fn is_empty_paragraph(&self) -> bool {
+        match self {
+            Self::Edited(block) => matches!(
                 block.as_ref(),
                 EditorBlock::Rich {
                     kind: RichBlockKind::Paragraph,
@@ -2684,7 +2569,89 @@ fn write_fingerprint_slots<W: fmt::Write>(
                     ..
                 } if edit.text.is_empty()
             ),
-            FingerprintSlot::Raw {
+            Self::Raw(RawBlockMeta {
+                summary:
+                    RawBlockSummary::Rich {
+                        kind: RichBlockKind::Paragraph,
+                        ..
+                    },
+                source_range,
+                ..
+            }) => source_range.is_empty(),
+            _ => false,
+        }
+    }
+
+    fn write_markdown<W: fmt::Write>(
+        &self,
+        out: &mut W,
+        raw_source: &str,
+        ordered_counters: &mut [usize; 4],
+    ) -> fmt::Result {
+        match self {
+            Self::Edited(block) => write_editor_block_markdown(out, block, ordered_counters),
+            Self::Raw(meta) => match &meta.summary {
+                RawBlockSummary::Rich {
+                    kind: RichBlockKind::Bullet { level, .. } | RichBlockKind::Task { level, .. },
+                    ..
+                } => {
+                    let s = (*level as usize).min(3);
+                    for counter in ordered_counters.iter_mut().skip(s) {
+                        *counter = 0;
+                    }
+                    let slice = raw_source.get(meta.block_range.clone()).unwrap_or("");
+                    out.write_str(slice)
+                }
+                RawBlockSummary::Rich {
+                    kind: RichBlockKind::Numbered { level, .. },
+                    ..
+                } => {
+                    let s = (*level as usize).min(3);
+                    for counter in ordered_counters.iter_mut().skip(s + 1) {
+                        *counter = 0;
+                    }
+                    ordered_counters[s] += 1;
+                    let n = ordered_counters[s];
+                    for _ in 0..(*level).min(MAX_LIST_LEVEL) {
+                        out.write_str("    ")?;
+                    }
+                    let body = raw_source.get(meta.source_range.clone()).unwrap_or("");
+                    write!(out, "{n}. {body}")
+                }
+                _ => {
+                    *ordered_counters = [0; 4];
+                    let slice = raw_source.get(meta.block_range.clone()).unwrap_or("");
+                    out.write_str(slice)
+                }
+            },
+        }
+    }
+}
+
+impl MarkdownSlotSource for FingerprintSlot {
+    fn is_list(&self) -> bool {
+        match self {
+            Self::Raw { kind, .. } => matches!(
+                kind,
+                RawFingerprintKind::Bullet { .. }
+                    | RawFingerprintKind::Task { .. }
+                    | RawFingerprintKind::Numbered { .. }
+            ),
+            Self::Edited(block) => matches!(block.kind_tag(), BlockKindTag::Rich(k) if k.is_list()),
+        }
+    }
+
+    fn is_empty_paragraph(&self) -> bool {
+        match self {
+            Self::Edited(block) => matches!(
+                block.as_ref(),
+                EditorBlock::Rich {
+                    kind: RichBlockKind::Paragraph,
+                    edit,
+                    ..
+                } if edit.text.is_empty()
+            ),
+            Self::Raw {
                 kind:
                     RawFingerprintKind::Other {
                         is_empty_paragraph: true,
@@ -2692,10 +2659,60 @@ fn write_fingerprint_slots<W: fmt::Write>(
                 ..
             } => true,
             _ => false,
-        };
-        if empty_para {
-            return Ok(());
         }
+    }
+
+    fn write_markdown<W: fmt::Write>(
+        &self,
+        out: &mut W,
+        raw_source: &str,
+        ordered_counters: &mut [usize; 4],
+    ) -> fmt::Result {
+        match self {
+            Self::Edited(block) => write_editor_block_markdown(out, block, ordered_counters),
+            Self::Raw { kind, range } => match *kind {
+                RawFingerprintKind::Bullet { level } | RawFingerprintKind::Task { level } => {
+                    let s = (level as usize).min(3);
+                    for counter in ordered_counters.iter_mut().skip(s) {
+                        *counter = 0;
+                    }
+                    let slice = raw_source.get(range.clone()).unwrap_or("");
+                    out.write_str(slice)
+                }
+                RawFingerprintKind::Numbered { level } => {
+                    let s = (level as usize).min(3);
+                    for counter in ordered_counters.iter_mut().skip(s + 1) {
+                        *counter = 0;
+                    }
+                    ordered_counters[s] += 1;
+                    let n = ordered_counters[s];
+                    for _ in 0..level.min(MAX_LIST_LEVEL) {
+                        out.write_str("    ")?;
+                    }
+                    let body = raw_source.get(range.clone()).unwrap_or("");
+                    write!(out, "{n}. {body}")
+                }
+                RawFingerprintKind::Other { .. } => {
+                    *ordered_counters = [0; 4];
+                    let slice = raw_source.get(range.clone()).unwrap_or("");
+                    out.write_str(slice)
+                }
+            },
+        }
+    }
+}
+
+fn write_slots_markdown<W: fmt::Write, S: MarkdownSlotSource>(
+    out: &mut W,
+    raw_source: &str,
+    ref_defs: &str,
+    slots: &[S],
+) -> fmt::Result {
+    if slots.is_empty() && ref_defs.trim().is_empty() {
+        return Ok(());
+    }
+    if slots.len() == 1 && ref_defs.trim().is_empty() && slots[0].is_empty_paragraph() {
+        return Ok(());
     }
 
     let mut ordered_counters = [0usize; 4];
@@ -2712,42 +2729,7 @@ fn write_fingerprint_slots<W: fmt::Write>(
             }
         }
 
-        match slot {
-            FingerprintSlot::Edited(block) => {
-                write_editor_block_markdown(&mut tail_tracker, block, &mut ordered_counters)?;
-            }
-            FingerprintSlot::Raw { kind, range } => {
-                if !cur_list {
-                    ordered_counters = [0; 4];
-                }
-                match *kind {
-                    RawFingerprintKind::Bullet { level } | RawFingerprintKind::Task { level } => {
-                        let s = (level as usize).min(3);
-                        for counter in ordered_counters.iter_mut().skip(s) {
-                            *counter = 0;
-                        }
-                        let slice = raw_source.get(range.clone()).unwrap_or("");
-                        tail_tracker.write_str(slice)?;
-                    }
-                    RawFingerprintKind::Numbered { level } => {
-                        let s = (level as usize).min(3);
-                        for counter in ordered_counters.iter_mut().skip(s + 1) {
-                            *counter = 0;
-                        }
-                        ordered_counters[s] += 1;
-                        let n = ordered_counters[s];
-                        let indent = "    ".repeat(level.min(MAX_LIST_LEVEL) as usize);
-                        let body = raw_source.get(range.clone()).unwrap_or("");
-                        write!(tail_tracker, "{indent}{n}. {body}")?;
-                    }
-                    RawFingerprintKind::Other { .. } => {
-                        let slice = raw_source.get(range.clone()).unwrap_or("");
-                        tail_tracker.write_str(slice)?;
-                    }
-                }
-            }
-        }
-
+        slot.write_markdown(&mut tail_tracker, raw_source, &mut ordered_counters)?;
         prev_list = cur_list;
     }
 
