@@ -71,7 +71,10 @@ pub(crate) fn unsaved_confirm_dialog(s: &State, k: &Kit, overlays: &mut Vec<El>)
         return;
     }
     let dirty_ids = s.dirty_tabs_for(action);
-    let names: Vec<String> = if matches!(action, UnsavedConfirmAction::QuitApp) {
+    let names: Vec<String> = if matches!(
+        action,
+        UnsavedConfirmAction::QuitApp | UnsavedConfirmAction::RestartForUpdate
+    ) {
         dirty_ids
             .iter()
             .filter_map(|&id| s.tab_title_any_window(id, lang))

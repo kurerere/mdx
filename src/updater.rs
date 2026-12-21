@@ -449,6 +449,7 @@ impl UpdaterState {
                             if s.updater.dialog == Some(UpdateDialogKind::Downloading) {
                                 s.settings = None;
                                 s.clear_overlay_focus(crate::app::OverlayKind::Settings);
+                                s.reconcile_all_dirty_flags();
                                 s.updater.dialog = Some(UpdateDialogKind::ConfirmRestart);
                             }
                         });
@@ -616,6 +617,36 @@ impl UpdaterState {
     #[cfg(test)]
     pub fn has_staging_lock_for_test(&self) -> bool {
         self.staging_lock.is_some()
+    }
+}
+
+pub fn request_restart_for_update(s: &mut State, tx: &mut Tx) {
+    if !matches!(s.updater.phase, UpdatePhase::ReadyToRestart { .. }) {
+        return;
+    }
+    s.reconcile_all_dirty_flags();
+    if !s
+        .dirty_tabs_for(crate::app::UnsavedConfirmAction::RestartForUpdate)
+        .is_empty()
+    {
+        let updater_focus = s.remove_overlay_focus(crate::app::OverlayKind::UpdaterDialog);
+        s.open_unsaved_confirm(crate::app::UnsavedConfirmAction::RestartForUpdate);
+        if let Some(entry) = updater_focus {
+            s.push_overlay_focus(
+                crate::app::OverlayKind::UnsavedConfirm,
+                entry.trigger_key,
+                entry.keyboard,
+            );
+        } else {
+            s.push_overlay_focus(
+                crate::app::OverlayKind::UnsavedConfirm,
+                "update-indicator",
+                true,
+            );
+        }
+        tx.animated();
+    } else {
+        confirm_restart(s, tx);
     }
 }
 
@@ -3209,7 +3240,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                     }
                 });
 
-            if !restarting && s.has_unsaved_documents() {
+            if !restarting && s.has_unsaved_documents_any_window() {
                 dialog = dialog.child(
                     col()
                         .w_full()
@@ -3257,7 +3288,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                     .variant(ButtonVariant::Contrast)
                     .control_size(ControlSize::Regular)
                     .disabled(restarting)
-                    .on_press(confirm_restart)
+                    .on_press(request_restart_for_update)
                     .build(k)
                     .key("update-confirm-restart"),
                 );
