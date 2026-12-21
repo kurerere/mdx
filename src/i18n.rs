@@ -68,6 +68,9 @@ pub struct Strings {
     pub markdown_placeholder: &'static str,
 
     pub drop_to_open: &'static str,
+    pub drop_to_open_or_insert: &'static str,
+    pub drop_image_open_doc_first: &'static str,
+    pub drop_mixed_images_skipped: &'static str,
     pub open_file: &'static str,
     pub new_document: &'static str,
     pub recent_files: &'static str,
@@ -135,6 +138,7 @@ pub struct Strings {
     pub apply: &'static str,
     pub remove: &'static str,
     pub paste_image_save_first: &'static str,
+    pub paste_image_target_gone: &'static str,
 
     pub align_default: &'static str,
     pub align_left: &'static str,
@@ -291,6 +295,9 @@ pub static ZH: Strings = Strings {
     markdown_placeholder: "输入 Markdown…",
 
     drop_to_open: "释放以打开",
+    drop_to_open_or_insert: "释放以打开文件或插入图片",
+    drop_image_open_doc_first: "请先打开文档后再拖入图片",
+    drop_mixed_images_skipped: "已打开文档；拖入的图片未插入，请先打开文档后再拖入图片",
     open_file: "打开文件",
     new_document: "新建文档",
     recent_files: "最近打开",
@@ -358,6 +365,7 @@ pub static ZH: Strings = Strings {
     apply: "应用",
     remove: "移除",
     paste_image_save_first: "请先保存文档后再粘贴剪贴板图片",
+    paste_image_target_gone: "剪贴板图片粘贴未完成：目标标签页或内容块已不存在",
 
     align_default: "默认",
     align_left: "左对齐",
@@ -510,6 +518,9 @@ pub static EN: Strings = Strings {
     markdown_placeholder: "Type Markdown…",
 
     drop_to_open: "Drop to open",
+    drop_to_open_or_insert: "Drop files to open or images to insert",
+    drop_image_open_doc_first: "Open a document before dropping images",
+    drop_mixed_images_skipped: "Opened documents; dropped images were not inserted. Open a document first to embed images.",
     open_file: "Open File",
     new_document: "New Document",
     recent_files: "Recent Files",
@@ -577,6 +588,7 @@ pub static EN: Strings = Strings {
     apply: "Apply",
     remove: "Remove",
     paste_image_save_first: "Save the document before pasting clipboard images",
+    paste_image_target_gone: "Clipboard image paste did not complete because the target tab or block no longer exists",
 
     align_default: "Default",
     align_left: "Left",

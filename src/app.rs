@@ -2785,6 +2785,15 @@ impl State {
         None
     }
 
+    fn discard_orphaned_image_save(&mut self, saved_path: &Path, lang: Language) {
+        if let Err(err) = std::fs::remove_file(saved_path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            let _ = err;
+        }
+        self.error = Some(strings(lang).paste_image_target_gone.to_owned());
+    }
+
     pub(crate) fn apply_completed_image_saves(&mut self) -> bool {
         let results = self.image_save_worker.drain_completed();
         if results.is_empty() {
@@ -2798,6 +2807,8 @@ impl State {
                     let md =
                         crate::format::markdown_image_for_path(&saved_path, Some(&res.doc_path));
                     let Some(doc) = self.find_document_by_tab_id_mut(res.tab_id) else {
+                        self.discard_orphaned_image_save(&saved_path, lang);
+                        changed = true;
                         continue;
                     };
                     if let Some((r, c)) = res.table_cell {
@@ -2806,6 +2817,8 @@ impl State {
                                 .and_then(|table| table.cell(r, c))
                                 .is_some();
                         if !cell_exists {
+                            self.discard_orphaned_image_save(&saved_path, lang);
+                            changed = true;
                             continue;
                         }
                         doc.ensure_edit_snapshot(res.block_id, Some((r, c)));
@@ -2829,6 +2842,8 @@ impl State {
                         changed = true;
                     } else {
                         if find_rich_block_mut(&mut doc.blocks, res.block_id).is_none() {
+                            self.discard_orphaned_image_save(&saved_path, lang);
+                            changed = true;
                             continue;
                         }
                         doc.ensure_edit_snapshot(res.block_id, None);
