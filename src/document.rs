@@ -208,6 +208,7 @@ pub(crate) struct OpenDocument {
     pub(crate) next_block_id: u64,
     pub(crate) focused_block: Option<u64>,
     pub(crate) focused_gutter_block: Option<u64>,
+    pub(crate) focused_table_toolbar: Option<u64>,
     pub(crate) active_code_block: Option<u64>,
     pub(crate) slash_dismissed_block: Option<u64>,
     pub(crate) slash_selected: usize,
@@ -283,6 +284,7 @@ impl OpenDocument {
             next_block_id,
             focused_block: None,
             focused_gutter_block: None,
+            focused_table_toolbar: None,
             active_code_block: None,
             slash_dismissed_block: None,
             slash_selected: 0,
@@ -520,6 +522,16 @@ impl OpenDocument {
         self.dirty_reconcile_pending || self.dirty_reconcile_in_flight.is_some()
     }
 
+    pub(crate) fn fingerprint_snapshot(&self) -> FingerprintSnapshot {
+        match self.mode {
+            DocumentMode::Source => FingerprintSnapshot::Source {
+                text: self.edit.text.clone(),
+                line_ending: self.line_ending,
+            },
+            DocumentMode::Preview => self.blocks.fingerprint_snapshot(self.line_ending),
+        }
+    }
+
     pub(crate) fn prepare_async_dirty_reconcile(&mut self) -> (u64, u64, FingerprintSnapshot) {
         self.dirty_reconcile_gen = self.dirty_reconcile_gen.wrapping_add(1);
         let edit_rev = self.edit_rev;
@@ -527,13 +539,7 @@ impl OpenDocument {
         self.dirty_reconcile_pending = false;
         self.dirty_reconcile_at = None;
         self.dirty_reconcile_in_flight = Some((edit_rev, generation));
-        let snapshot = match self.mode {
-            DocumentMode::Source => FingerprintSnapshot::Source {
-                text: self.edit.text.clone(),
-                line_ending: self.line_ending,
-            },
-            DocumentMode::Preview => self.blocks.fingerprint_snapshot(self.line_ending),
-        };
+        let snapshot = self.fingerprint_snapshot();
         (edit_rev, generation, snapshot)
     }
 
@@ -1416,6 +1422,7 @@ impl OpenDocument {
         self.blocks.clear_focus();
         self.focused_block = None;
         self.focused_gutter_block = None;
+        self.focused_table_toolbar = None;
         self.active_code_block = None;
         self.close_floating_overlays();
         self.block_drag = None;
@@ -1465,11 +1472,73 @@ impl OpenDocument {
             }
         }
         self.focused_block = Some(block_id);
+        self.focused_table_toolbar = None;
         self.active_code_block = None;
         self.link_popover = None;
         self.format_block_picker = false;
         self.code_lang_picker = None;
         self.block_menu = None;
+    }
+
+    pub(crate) fn exit_table_focus(&mut self, block_id: u64, forward: bool, tx: &mut Tx) {
+        if let Some(table) = crate::table::find_table_mut(&mut self.blocks, block_id) {
+            table.clear_focus();
+        }
+        self.focused_block = None;
+        self.focused_table_toolbar = None;
+        self.link_popover = None;
+        self.format_block_picker = false;
+        self.bump_block_rev(block_id);
+
+        let target = self.blocks.position_by_id(block_id).and_then(|idx| {
+            let target_idx = if forward {
+                ((idx + 1)..self.blocks.len()).find(|&i| {
+                    self.blocks.is_rich_at(i)
+                        || self.blocks.is_code_at(i)
+                        || self.blocks.is_table_at(i)
+                })
+            } else {
+                (0..idx).rev().find(|&i| {
+                    self.blocks.is_rich_at(i)
+                        || self.blocks.is_code_at(i)
+                        || self.blocks.is_table_at(i)
+                })
+            }?;
+            let target_id = self.blocks.id_at(target_idx)?;
+            if self.blocks.is_rich_at(target_idx) {
+                Some((0u8, target_id))
+            } else if self.blocks.is_code_at(target_idx) {
+                Some((1u8, target_id))
+            } else if self.blocks.is_table_at(target_idx) {
+                Some((2u8, target_id))
+            } else {
+                None
+            }
+        });
+
+        match target {
+            Some((0, next_id)) => {
+                let caret = if forward { Some(0) } else { Some(usize::MAX) };
+                self.focus_rich_block(next_id, caret);
+                self.bump_block_rev(next_id);
+                let key = format!("rich-block-{next_id}");
+                tx.focus(key.clone(), false);
+                tx.scroll_into_view(key);
+            }
+            Some((1, next_id)) => {
+                let key = format!("code-block-{next_id}");
+                tx.focus(key.clone(), false);
+                tx.scroll_into_view(key);
+            }
+            Some((2, next_id)) => {
+                let key = format!("rich-table-{next_id}");
+                tx.focus(key.clone(), false);
+                tx.scroll_into_view(key);
+            }
+            _ => {
+                tx.focus(format!("rich-table-{block_id}"), false);
+            }
+        }
     }
 
     pub(crate) fn cleanup_removed_block(&mut self, removed_id: u64) {
@@ -1478,6 +1547,9 @@ impl OpenDocument {
         }
         if self.focused_gutter_block == Some(removed_id) {
             self.focused_gutter_block = None;
+        }
+        if self.focused_table_toolbar == Some(removed_id) {
+            self.focused_table_toolbar = None;
         }
         if self.active_code_block == Some(removed_id) {
             self.active_code_block = None;
@@ -1498,6 +1570,11 @@ impl OpenDocument {
             {
                 self.focused_block = None;
             }
+            if let Some(id) = self.focused_table_toolbar
+                && removed_ids.contains(&id)
+            {
+                self.focused_table_toolbar = None;
+            }
             if let Some(id) = self.active_code_block
                 && removed_ids.contains(&id)
             {
@@ -1515,6 +1592,11 @@ impl OpenDocument {
             && removed_set.contains(&id)
         {
             self.focused_block = None;
+        }
+        if let Some(id) = self.focused_table_toolbar
+            && removed_set.contains(&id)
+        {
+            self.focused_table_toolbar = None;
         }
         if let Some(id) = self.active_code_block
             && removed_set.contains(&id)

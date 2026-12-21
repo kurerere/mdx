@@ -448,6 +448,10 @@ impl BlockSlot {
         matches!(self.kind_tag(), BlockKindTag::Rule)
     }
 
+    fn is_table(&self) -> bool {
+        matches!(self.kind_tag(), BlockKindTag::Table)
+    }
+
     fn heading_info<'a>(&'a self, raw_source: &'a str) -> Option<(u64, usize, &'a str)> {
         let _ = raw_source;
         match self {
@@ -1515,6 +1519,10 @@ impl BlockStore {
         self.slots.get(idx).is_some_and(BlockSlot::is_rich)
     }
 
+    pub(crate) fn is_table_at(&self, idx: usize) -> bool {
+        self.slots.get(idx).is_some_and(BlockSlot::is_table)
+    }
+
     pub(crate) fn list_level_at(&self, idx: usize) -> Option<u8> {
         self.slots.get(idx).and_then(BlockSlot::list_level)
     }
@@ -2078,6 +2086,7 @@ impl BlockStore {
         self.write_markdown_io_with_ending(writer, LineEnding::Lf)
     }
 
+    #[cfg(test)]
     pub(crate) fn write_markdown_io_with_ending<W: io::Write>(
         &self,
         writer: W,
@@ -2250,6 +2259,39 @@ impl FingerprintSnapshot {
                 hasher.finish()
             }
         }
+    }
+
+    pub(crate) fn write_io<W: io::Write>(&self, writer: W) -> io::Result<(W, ContentFingerprint)> {
+        let mut hashing = HashingIoWriter::new(writer);
+        hashing = match self {
+            Self::Source { text, line_ending } => {
+                write_io_str_with_ending(hashing, text, *line_ending)?
+            }
+            Self::UntouchedRaw { raw_source } => {
+                io::Write::write_all(&mut hashing, raw_source.as_bytes())?;
+                hashing
+            }
+            Self::Blocks {
+                raw_source,
+                ref_defs,
+                slots,
+                line_ending,
+            } => {
+                let mut adapter = IoFmtAdapter::new(hashing);
+                match line_ending {
+                    LineEnding::Lf => {
+                        let _ = write_fingerprint_slots(&mut adapter, raw_source, ref_defs, slots);
+                    }
+                    LineEnding::CrLf => {
+                        let mut crlf = CrLfFmtWriter::new(&mut adapter);
+                        let _ = write_fingerprint_slots(&mut crlf, raw_source, ref_defs, slots);
+                    }
+                }
+                adapter.into_result()?
+            }
+        };
+        io::Write::flush(&mut hashing)?;
+        Ok(hashing.into_parts())
     }
 }
 
