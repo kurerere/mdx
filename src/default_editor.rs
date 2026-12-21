@@ -833,227 +833,189 @@ mod linux_impl {
 
 #[cfg(target_os = "macos")]
 mod macos_impl {
-    use std::ffi::c_void;
-    use std::os::raw::c_char;
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+
+    use block2::RcBlock;
+    use objc2::rc::Retained;
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::{NSBundle, NSError, NSString, NSURL};
+    use objc2_uniform_type_identifiers::UTType;
 
     use super::{DefaultEditorStatus, SetDefaultOutcome, macos_app_bundle_dir};
 
-    type CFTypeRef = *const c_void;
-    type CFBundleRef = *const c_void;
-    type CFStringRef = *const c_void;
-    type CFIndex = isize;
-    type Boolean = u8;
-    type OSStatus = i32;
-    type LSRolesMask = u32;
+    const COMPLETION_TIMEOUT: Duration = Duration::from_secs(10);
 
-    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-    const K_LS_ROLES_ALL: LSRolesMask = 0xFFFF_FFFF;
+    struct CurrentAppBundle {
+        bundle_id: String,
+        bundle_url: Retained<NSURL>,
+    }
 
-    #[allow(unsafe_code)]
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        fn CFBundleGetMainBundle() -> CFBundleRef;
-        fn CFBundleGetIdentifier(bundle: CFBundleRef) -> CFStringRef;
-        fn CFStringCreateWithBytes(
-            alloc: CFTypeRef,
-            bytes: *const u8,
-            num_bytes: CFIndex,
-            encoding: u32,
-            is_external_representation: Boolean,
-        ) -> CFStringRef;
-        fn CFStringGetLength(the_string: CFStringRef) -> CFIndex;
-        fn CFStringGetMaximumSizeForEncoding(length: CFIndex, encoding: u32) -> CFIndex;
-        fn CFStringGetCString(
-            the_string: CFStringRef,
-            buffer: *mut c_char,
-            buffer_size: CFIndex,
-            encoding: u32,
-        ) -> Boolean;
-        fn CFRelease(cf: CFTypeRef);
+    fn current_app_bundle() -> Option<CurrentAppBundle> {
+        let exe = std::env::current_exe().ok()?;
+        macos_app_bundle_dir(&exe)?;
+        let bundle = NSBundle::mainBundle();
+        let bundle_id = bundle.bundleIdentifier()?.to_string();
+        if bundle_id.trim().is_empty() {
+            return None;
+        }
+        let bundle_url = bundle.bundleURL();
+        Some(CurrentAppBundle {
+            bundle_id,
+            bundle_url,
+        })
+    }
+
+    fn preferred_ut_type_for_ext(ext: &str) -> Option<Retained<UTType>> {
+        let ext_ns = NSString::from_str(ext);
+        let ut_type = UTType::typeWithFilenameExtension(&ext_ns)?;
+        if ut_type.isDynamic() || ut_type.identifier().to_string().trim().is_empty() {
+            None
+        } else {
+            Some(ut_type)
+        }
+    }
+
+    fn markdown_fallback_ut_type() -> Option<Retained<UTType>> {
+        let ident = NSString::from_str("net.daringfireball.markdown");
+        UTType::typeWithIdentifier(&ident)
+    }
+
+    fn urls_refer_to_same_bundle(a: &NSURL, b: &NSURL) -> bool {
+        let normalize = |url: &NSURL| -> Option<String> {
+            let resolved = url
+                .URLByResolvingSymlinksInPath()
+                .or_else(|| url.URLByStandardizingPath());
+            let target = resolved.as_deref().unwrap_or(url);
+            target
+                .path()
+                .map(|p| p.to_string().trim_end_matches('/').to_owned())
+        };
+        match (normalize(a), normalize(b)) {
+            (Some(pa), Some(pb)) => pa == pb,
+            _ => false,
+        }
     }
 
     #[allow(unsafe_code)]
-    #[link(name = "CoreServices", kind = "framework")]
-    unsafe extern "C" {
-        fn LSCopyDefaultRoleHandlerForContentType(
-            in_content_type: CFStringRef,
-            in_role: LSRolesMask,
-        ) -> CFStringRef;
-        fn LSSetDefaultRoleHandlerForContentType(
-            in_content_type: CFStringRef,
-            in_role: LSRolesMask,
-            in_handler_bundle_id: CFStringRef,
-        ) -> OSStatus;
-        fn UTTypeCreatePreferredIdentifierForTag(
-            in_tag_class: CFStringRef,
-            in_tag: CFStringRef,
-            in_conforming_to_uti: CFStringRef,
-        ) -> CFStringRef;
+    fn error_from_nserror(error: *mut NSError) -> Option<super::DefaultEditorError> {
+        if error.is_null() {
+            return None;
+        }
+        // SAFETY: `NSWorkspace` invokes the completion handler with either a null pointer
+        // or a valid `NSError` pointer for the duration of the callback.
+        let err = unsafe { &*error };
+        Some(super::DefaultEditorError::LaunchServices {
+            code: i32::try_from(err.code()).ok(),
+            detail: err.localizedDescription().to_string(),
+        })
     }
 
-    struct CfRef(CFTypeRef);
-
-    impl Drop for CfRef {
-        #[allow(unsafe_code)]
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `CfRef` exclusively wraps owned non-null `Create`/`Copy` CF objects.
-                unsafe { CFRelease(self.0) };
+    fn set_default_for_content_type(
+        workspace: &NSWorkspace,
+        app_url: &NSURL,
+        content_type: &UTType,
+    ) -> Result<(), super::DefaultEditorError> {
+        let (tx, rx) = mpsc::channel::<Result<(), super::DefaultEditorError>>();
+        let sender = Mutex::new(Some(tx));
+        let completion = RcBlock::new(move |error: *mut NSError| {
+            let result = match error_from_nserror(error) {
+                Some(err) => Err(err),
+                None => Ok(()),
+            };
+            if let Ok(mut guard) = sender.lock()
+                && let Some(tx) = guard.take()
+            {
+                let _ = tx.send(result);
+            }
+        });
+        workspace.setDefaultApplicationAtURL_toOpenContentType_completionHandler(
+            app_url,
+            content_type,
+            Some(&completion),
+        );
+        match rx.recv_timeout(COMPLETION_TIMEOUT) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                Err(super::DefaultEditorError::LaunchServices {
+                    code: None,
+                    detail: "timed out waiting for NSWorkspace default application update"
+                        .to_owned(),
+                })
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(super::DefaultEditorError::LaunchServices {
+                    code: None,
+                    detail: "NSWorkspace completion handler dropped without result".to_owned(),
+                })
             }
         }
     }
 
-    #[allow(unsafe_code)]
-    fn create_cf_string(s: &str) -> Option<CfRef> {
-        let len = CFIndex::try_from(s.len()).ok()?;
-        // SAFETY: `s.as_ptr()` is valid for `len` UTF-8 bytes during the synchronous call.
-        let ptr = unsafe {
-            CFStringCreateWithBytes(
-                std::ptr::null(),
-                s.as_ptr(),
-                len,
-                K_CF_STRING_ENCODING_UTF8,
-                0,
-            )
-        };
-        (!ptr.is_null()).then_some(CfRef(ptr))
-    }
-
-    #[allow(unsafe_code)]
-    fn cfstring_to_string(s: CFStringRef) -> Option<String> {
-        if s.is_null() {
-            return None;
-        }
-        // SAFETY: `s` is a valid non-null `CFStringRef`.
-        let len = unsafe { CFStringGetLength(s) };
-        // SAFETY: `s` length is valid for UTF-8 size estimation.
-        let max_size = unsafe { CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) };
-        if max_size < 0 {
-            return None;
-        }
-        let buf_len = usize::try_from(max_size).ok()?.checked_add(1)?;
-        let mut buf = vec![0u8; buf_len];
-        let buf_cap = CFIndex::try_from(buf.len()).ok()?;
-        // SAFETY: `buf` is writable for `buf_cap` bytes; returns non-zero when NUL-terminated.
-        let ok = unsafe {
-            CFStringGetCString(
-                s,
-                buf.as_mut_ptr().cast::<c_char>(),
-                buf_cap,
-                K_CF_STRING_ENCODING_UTF8,
-            )
-        };
-        if ok == 0 {
-            return None;
-        }
-        let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        Some(String::from_utf8_lossy(&buf[..nul]).into_owned())
-    }
-
-    #[allow(unsafe_code)]
-    fn current_bundle_id() -> Option<String> {
-        let exe = std::env::current_exe().ok()?;
-        macos_app_bundle_dir(&exe)?;
-        // SAFETY: `CFBundleGetMainBundle` returns the borrowed main bundle (never CFRelease'd).
-        let bundle = unsafe { CFBundleGetMainBundle() };
-        if bundle.is_null() {
-            return None;
-        }
-        // SAFETY: `bundle` is non-null; `CFBundleGetIdentifier` returns a borrowed CFStringRef.
-        let ident = unsafe { CFBundleGetIdentifier(bundle) };
-        cfstring_to_string(ident).filter(|id| !id.trim().is_empty())
-    }
-
-    #[allow(unsafe_code)]
-    fn preferred_uti_for_ext(ext: &str) -> Option<String> {
-        let tag_class = create_cf_string("public.filename-extension")?;
-        let tag = create_cf_string(ext)?;
-        // SAFETY: Arguments are valid CFStringRefs (or null for optional conforming UTI).
-        let raw =
-            unsafe { UTTypeCreatePreferredIdentifierForTag(tag_class.0, tag.0, std::ptr::null()) };
-        if raw.is_null() {
-            return None;
-        }
-        let owned = CfRef(raw);
-        let uti = cfstring_to_string(owned.0)?;
-        if uti.starts_with("dyn.") || uti.trim().is_empty() {
-            None
-        } else {
-            Some(uti)
-        }
-    }
-
-    #[allow(unsafe_code)]
     pub fn status() -> DefaultEditorStatus {
-        let Some(bundle_id) = current_bundle_id() else {
+        let Some(current) = current_app_bundle() else {
             return DefaultEditorStatus::Unsupported;
         };
-        let target_uti =
-            preferred_uti_for_ext("md").unwrap_or_else(|| "net.daringfireball.markdown".to_owned());
-        let Some(uti_cf) = create_cf_string(&target_uti) else {
+        let Some(target_type) = preferred_ut_type_for_ext("md").or_else(markdown_fallback_ut_type)
+        else {
             return DefaultEditorStatus::NotDefault;
         };
-        // SAFETY: `uti_cf.0` is a valid CFStringRef and returned string is owned (`Copy` rule).
-        let handler_raw =
-            unsafe { LSCopyDefaultRoleHandlerForContentType(uti_cf.0, K_LS_ROLES_ALL) };
-        if handler_raw.is_null() {
+        let workspace = NSWorkspace::sharedWorkspace();
+        let Some(app_url) = workspace.URLForApplicationToOpenContentType(&target_type) else {
+            return DefaultEditorStatus::NotDefault;
+        };
+        if let Some(handler_id) = NSBundle::bundleWithURL(&app_url)
+            .and_then(|bundle| bundle.bundleIdentifier())
+            .map(|id| id.to_string())
+            .filter(|id| !id.trim().is_empty())
+        {
+            if handler_id.eq_ignore_ascii_case(&current.bundle_id) {
+                return DefaultEditorStatus::Default;
+            }
             return DefaultEditorStatus::NotDefault;
         }
-        let handler = CfRef(handler_raw);
-        let Some(current_handler) = cfstring_to_string(handler.0) else {
-            return DefaultEditorStatus::NotDefault;
-        };
-        if current_handler.eq_ignore_ascii_case(&bundle_id) {
+        if urls_refer_to_same_bundle(&app_url, &current.bundle_url) {
             DefaultEditorStatus::Default
         } else {
             DefaultEditorStatus::NotDefault
         }
     }
 
-    #[allow(unsafe_code)]
     pub fn set_as_default() -> Result<SetDefaultOutcome, super::DefaultEditorError> {
-        let Some(bundle_id) = current_bundle_id() else {
+        let Some(current) = current_app_bundle() else {
             return Ok(SetDefaultOutcome::Unsupported);
         };
-        let bundle_cf = create_cf_string(&bundle_id).ok_or_else(|| {
-            super::DefaultEditorError::LaunchServices {
-                code: None,
-                detail: "invalid bundle identifier".to_owned(),
+        let mut targets: Vec<Retained<UTType>> = Vec::new();
+        let push_unique = |targets: &mut Vec<Retained<UTType>>, candidate: Retained<UTType>| {
+            let candidate_id = candidate.identifier().to_string();
+            if !targets.iter().any(|t| {
+                t.identifier()
+                    .to_string()
+                    .eq_ignore_ascii_case(&candidate_id)
+            }) {
+                targets.push(candidate);
             }
-        })?;
-        let mut targets = Vec::new();
-        if let Some(uti) = preferred_uti_for_ext("md") {
-            targets.push(uti);
+        };
+
+        if let Some(ut_type) = preferred_ut_type_for_ext("md") {
+            push_unique(&mut targets, ut_type);
         }
-        if !targets
-            .iter()
-            .any(|u| u.eq_ignore_ascii_case("net.daringfireball.markdown"))
-        {
-            targets.push("net.daringfireball.markdown".to_owned());
+        if let Some(ut_type) = markdown_fallback_ut_type() {
+            push_unique(&mut targets, ut_type);
         }
-        if let Some(uti) = preferred_uti_for_ext("markdown")
-            && !targets.iter().any(|u| u.eq_ignore_ascii_case(&uti))
-        {
-            targets.push(uti);
+        if let Some(ut_type) = preferred_ut_type_for_ext("markdown") {
+            push_unique(&mut targets, ut_type);
+        }
+        if targets.is_empty() {
+            return Err(super::DefaultEditorError::LaunchServices {
+                code: None,
+                detail: "failed to resolve Markdown content type".to_owned(),
+            });
         }
 
-        for uti in targets {
-            let uti_cf = create_cf_string(&uti).ok_or_else(|| {
-                super::DefaultEditorError::LaunchServices {
-                    code: None,
-                    detail: format!("invalid UTI `{uti}`"),
-                }
-            })?;
-            // SAFETY: Both `uti_cf.0` and `bundle_cf.0` are valid CFStringRefs.
-            let rc = unsafe {
-                LSSetDefaultRoleHandlerForContentType(uti_cf.0, K_LS_ROLES_ALL, bundle_cf.0)
-            };
-            if rc != 0 {
-                return Err(super::DefaultEditorError::LaunchServices {
-                    code: Some(rc),
-                    detail: format!("LaunchServices error {rc}"),
-                });
-            }
+        let workspace = NSWorkspace::sharedWorkspace();
+        for ut_type in &targets {
+            set_default_for_content_type(&workspace, &current.bundle_url, ut_type)?;
         }
         Ok(SetDefaultOutcome::SetImmediately)
     }
