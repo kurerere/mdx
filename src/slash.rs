@@ -169,14 +169,25 @@ pub(crate) fn filter_commands(query: &str) -> Vec<SlashCommand> {
 }
 
 pub(crate) fn active_slash_query(block: &EditorBlock, dismissed_id: Option<u64>) -> Option<&str> {
-    let EditorBlock::Rich { id, edit, .. } = block else {
+    let EditorBlock::Rich {
+        id,
+        kind: RichBlockKind::Paragraph,
+        edit,
+    } = block
+    else {
         return None;
     };
-    if dismissed_id == Some(*id) {
+    if dismissed_id == Some(*id) || edit.anchor != edit.focus {
         return None;
     }
     let rest = edit.text.strip_prefix('/')?;
-    (!rest.contains('\n')).then_some(rest)
+    if rest.contains('\n')
+        || rest.contains('/')
+        || rest.chars().next().is_some_and(char::is_whitespace)
+    {
+        return None;
+    }
+    Some(rest)
 }
 
 pub(crate) fn slash_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
@@ -727,12 +738,82 @@ mod tests {
         };
         assert_eq!(active_slash_query(&block, None), Some("h2"));
         assert_eq!(active_slash_query(&block, Some(5)), None);
+        assert_eq!(active_slash_query(&block, Some(99)), Some("h2"));
+
+        let empty_slash = EditorBlock::Rich {
+            id: 6,
+            kind: RichBlockKind::Paragraph,
+            edit: new_rich_edit("/", Vec::new()),
+        };
+        assert_eq!(active_slash_query(&empty_slash, None), Some(""));
 
         let multiline = EditorBlock::Rich {
-            id: 6,
+            id: 7,
             kind: RichBlockKind::Paragraph,
             edit: new_rich_edit("/a\nb", Vec::new()),
         };
         assert_eq!(active_slash_query(&multiline, None), None);
+    }
+
+    #[test]
+    fn active_slash_query_gates_to_paragraphs_and_command_tokens() {
+        for kind in [
+            RichBlockKind::Heading(1),
+            RichBlockKind::Heading(2),
+            RichBlockKind::Bullet {
+                level: 0,
+                heading: None,
+            },
+            RichBlockKind::Numbered {
+                level: 0,
+                heading: None,
+            },
+            RichBlockKind::Task {
+                level: 0,
+                checked: false,
+            },
+            RichBlockKind::Quote { heading: None },
+        ] {
+            let block = EditorBlock::Rich {
+                id: 10,
+                kind,
+                edit: new_rich_edit("/h2", Vec::new()),
+            };
+            assert_eq!(
+                active_slash_query(&block, None),
+                None,
+                "non-paragraph kind {kind:?} must not trigger slash query"
+            );
+        }
+
+        for rejected in [
+            "/usr/local/bin",
+            "/api/v1/users",
+            "//",
+            "/ ",
+            "/ h2",
+            "/\tcode",
+        ] {
+            let block = EditorBlock::Rich {
+                id: 11,
+                kind: RichBlockKind::Paragraph,
+                edit: new_rich_edit(rejected, Vec::new()),
+            };
+            assert_eq!(
+                active_slash_query(&block, None),
+                None,
+                "input {rejected:?} must not trigger slash query"
+            );
+        }
+
+        let mut selected_edit = new_rich_edit("/note", Vec::new());
+        selected_edit.anchor = 1;
+        selected_edit.focus = 5;
+        let selected_block = EditorBlock::Rich {
+            id: 12,
+            kind: RichBlockKind::Paragraph,
+            edit: selected_edit,
+        };
+        assert_eq!(active_slash_query(&selected_block, None), None);
     }
 }
