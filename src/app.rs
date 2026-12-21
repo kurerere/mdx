@@ -716,10 +716,15 @@ fn execute_document_save_job(
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImageSaveTarget {
+    RichBlock { block_id: u64 },
+    TableCell { block_id: u64, cell: (usize, usize) },
+    Source,
+}
 pub(crate) struct PendingImageSave {
     pub(crate) tab_id: u64,
-    pub(crate) block_id: u64,
-    pub(crate) table_cell: Option<(usize, usize)>,
+    pub(crate) target: ImageSaveTarget,
     pub(crate) insert_offset: usize,
     pub(crate) doc_path: PathBuf,
     pub(crate) image: rune::clipboard::ClipboardImage,
@@ -727,8 +732,7 @@ pub(crate) struct PendingImageSave {
 
 pub(crate) struct ImageSaveJob {
     pub(crate) tab_id: u64,
-    pub(crate) block_id: u64,
-    pub(crate) table_cell: Option<(usize, usize)>,
+    pub(crate) target: ImageSaveTarget,
     pub(crate) insert_offset: usize,
     pub(crate) doc_path: PathBuf,
     pub(crate) image: rune::clipboard::ClipboardImage,
@@ -737,8 +741,7 @@ pub(crate) struct ImageSaveJob {
 
 pub(crate) struct ImageSaveResult {
     pub(crate) tab_id: u64,
-    pub(crate) block_id: u64,
-    pub(crate) table_cell: Option<(usize, usize)>,
+    pub(crate) target: ImageSaveTarget,
     pub(crate) insert_offset: usize,
     pub(crate) doc_path: PathBuf,
     pub(crate) outcome: std::io::Result<PathBuf>,
@@ -765,8 +768,7 @@ impl WorkerPolicy for ImageSavePolicy {
         Some((
             ImageSaveResult {
                 tab_id: job.tab_id,
-                block_id: job.block_id,
-                table_cell: job.table_cell,
+                target: job.target,
                 insert_offset: job.insert_offset,
                 doc_path: job.doc_path,
                 outcome,
@@ -2539,8 +2541,7 @@ impl State {
         let wake_handle = self.primary_handle.clone();
         self.image_save_worker.enqueue(ImageSaveJob {
             tab_id: req.tab_id,
-            block_id: req.block_id,
-            table_cell: req.table_cell,
+            target: req.target,
             insert_offset: req.insert_offset,
             doc_path: req.doc_path,
             image: req.image,
@@ -2590,61 +2591,82 @@ impl State {
                     let Some(doc) = self.find_document_by_tab_id_mut(res.tab_id) else {
                         continue;
                     };
-                    if let Some((r, c)) = res.table_cell {
-                        let cell_exists =
-                            crate::table::find_table_mut(&mut doc.blocks, res.block_id)
-                                .and_then(|table| table.cell(r, c))
-                                .is_some();
-                        if !cell_exists {
-                            continue;
+                    match res.target {
+                        ImageSaveTarget::TableCell {
+                            block_id,
+                            cell: (r, c),
+                        } => {
+                            let cell_exists =
+                                crate::table::find_table_mut(&mut doc.blocks, block_id)
+                                    .and_then(|table| table.cell(r, c))
+                                    .is_some();
+                            if !cell_exists {
+                                continue;
+                            }
+                            doc.ensure_edit_snapshot(block_id, Some((r, c)));
+                            if let Some(table) =
+                                crate::table::find_table_mut(&mut doc.blocks, block_id)
+                            {
+                                if let Some(edit) = table.cell_mut(r, c) {
+                                    let clamped = edit.text.floor_char_boundary(
+                                        res.insert_offset.min(edit.text.len()),
+                                    );
+                                    edit.set_caret(clamped);
+                                    edit.insert(&md);
+                                }
+                                table.mark_cell_dirty(r, c);
+                            }
+                            doc.bump_block_rev(block_id);
+                            doc.refresh_single_block_metadata(block_id);
+                            doc.mark_block_modified(block_id);
+                            doc.commit_edit_snapshot(block_id, Some((r, c)), false);
+                            self.errors.clear_for_clipboard_image(res.tab_id);
+                            changed = true;
                         }
-                        doc.ensure_edit_snapshot(res.block_id, Some((r, c)));
-                        if let Some(table) =
-                            crate::table::find_table_mut(&mut doc.blocks, res.block_id)
-                        {
-                            if let Some(edit) = table.cell_mut(r, c) {
+                        ImageSaveTarget::RichBlock { block_id } => {
+                            if find_rich_block_mut(&mut doc.blocks, block_id).is_none() {
+                                continue;
+                            }
+                            doc.ensure_edit_snapshot(block_id, None);
+                            let mut full_refresh = false;
+                            if let Some((_, kind, edit)) =
+                                find_rich_block_mut(&mut doc.blocks, block_id)
+                            {
                                 let clamped = edit
                                     .text
                                     .floor_char_boundary(res.insert_offset.min(edit.text.len()));
                                 edit.set_caret(clamped);
                                 edit.insert(&md);
+                                let prev_kind = *kind;
+                                crate::rich_md::apply_block_input_rule(kind, edit);
+                                full_refresh = *kind != prev_kind;
                             }
-                            table.mark_cell_dirty(r, c);
+                            doc.bump_block_rev(block_id);
+                            if full_refresh {
+                                doc.refresh_block_metadata();
+                            } else {
+                                doc.refresh_single_block_metadata(block_id);
+                            }
+                            doc.mark_block_modified(block_id);
+                            doc.commit_edit_snapshot(block_id, None, false);
+                            self.errors.clear_for_clipboard_image(res.tab_id);
+                            changed = true;
                         }
-                        doc.bump_block_rev(res.block_id);
-                        doc.refresh_single_block_metadata(res.block_id);
-                        doc.mark_block_modified(res.block_id);
-                        doc.commit_edit_snapshot(res.block_id, Some((r, c)), false);
-                        self.errors.clear_for_clipboard_image(res.tab_id);
-                        changed = true;
-                    } else {
-                        if find_rich_block_mut(&mut doc.blocks, res.block_id).is_none() {
-                            continue;
-                        }
-                        doc.ensure_edit_snapshot(res.block_id, None);
-                        let mut full_refresh = false;
-                        if let Some((_, kind, edit)) =
-                            find_rich_block_mut(&mut doc.blocks, res.block_id)
-                        {
-                            let clamped = edit
+                        ImageSaveTarget::Source => {
+                            if doc.mode != DocumentMode::Source {
+                                continue;
+                            }
+                            doc.ensure_source_snapshot();
+                            let clamped = doc
+                                .edit
                                 .text
-                                .floor_char_boundary(res.insert_offset.min(edit.text.len()));
-                            edit.set_caret(clamped);
-                            edit.insert(&md);
-                            let prev_kind = *kind;
-                            crate::rich_md::apply_block_input_rule(kind, edit);
-                            full_refresh = *kind != prev_kind;
+                                .floor_char_boundary(res.insert_offset.min(doc.edit.text.len()));
+                            doc.edit.set_caret(clamped);
+                            doc.edit.insert(&md);
+                            doc.commit_source_snapshot_with_coalesce(false);
+                            self.errors.clear_for_clipboard_image(res.tab_id);
+                            changed = true;
                         }
-                        doc.bump_block_rev(res.block_id);
-                        if full_refresh {
-                            doc.refresh_block_metadata();
-                        } else {
-                            doc.refresh_single_block_metadata(res.block_id);
-                        }
-                        doc.mark_block_modified(res.block_id);
-                        doc.commit_edit_snapshot(res.block_id, None, false);
-                        self.errors.clear_for_clipboard_image(res.tab_id);
-                        changed = true;
                     }
                 }
                 Err(err) => {
