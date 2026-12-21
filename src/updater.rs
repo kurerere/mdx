@@ -1904,8 +1904,8 @@ fn download_and_stage_update_with_config(
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn extract_binary_from_archive(
+#[cfg(test)]
+fn extract_binary_from_archive(
     archive_path: &Path,
     dest_path: &Path,
     windows_binary: bool,
@@ -2088,8 +2088,8 @@ fn safe_bundle_rel_path(path: &Path) -> Option<PathBuf> {
     (!rel.as_os_str().is_empty()).then_some(rel)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn extract_macos_app_bundle(archive_path: &Path, dest_app_dir: &Path) -> Result<(), String> {
+#[cfg(test)]
+fn extract_macos_app_bundle(archive_path: &Path, dest_app_dir: &Path) -> Result<(), String> {
     let file = File::open(archive_path).map_err(|e| format!("Open tar.gz failed: {e}"))?;
     extract_macos_app_bundle_from_file(file, dest_app_dir)
 }

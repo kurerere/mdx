@@ -229,15 +229,6 @@ fn with_hit_text_cache<R>(sans: &str, mono: &str, f: impl FnOnce(&mut HitTextCac
     })
 }
 
-#[allow(dead_code)]
-pub(crate) fn with_hit_text_system<R>(
-    sans: &str,
-    mono: &str,
-    f: impl FnOnce(&mut rune::text::TextSystem) -> R,
-) -> R {
-    with_hit_text_cache(sans, mono, |cache| f(&mut cache.ts))
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn hit_test_rich_edit(
     edit: &TextEdit,
