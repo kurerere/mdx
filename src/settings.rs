@@ -964,7 +964,7 @@ pub fn settings_dialog(
                 .variant(IconButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .label(t.close_settings)
-                .on_press(|s: &mut State| s.settings = None)
+                .on_press(|s: &mut State, tx: &mut Tx| s.close_settings(tx))
                 .build(k)
                 .key("settings-close"),
         );
@@ -1627,7 +1627,7 @@ pub fn settings_dialog(
         .header(false)
         .width(dialog_w)
         .height(dialog_h)
-        .on_close(|s: &mut State| s.settings = None)
+        .on_close_tx(|s: &mut State, tx: &mut Tx| s.close_settings(tx))
         .child(panel.grow(1.0).min_h(0.0))
         .build(k, overlays);
 
