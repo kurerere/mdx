@@ -25947,6 +25947,116 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn parse_headings_ignores_yaml_frontmatter_and_footnotes() {
+        let md = concat!(
+            "---\n",
+            "title: Frontmatter Title\n",
+            "# Not a heading comment\n",
+            "---\n\n",
+            "# Real Heading\n\n",
+            "Body text[^1].\n\n",
+            "[^1]: Footnote text.\n"
+        );
+        let parsed = parse_headings(md);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].level, 1);
+        assert_eq!(parsed[0].text, "Real Heading");
+    }
+
+    #[test]
+    fn block_store_preserves_untouched_frontmatter_math_and_footnotes_byte_for_byte() {
+        let md = concat!(
+            "---\n",
+            "title: Exact Preservation\n",
+            "author: Euler\n",
+            "---\n\n",
+            "# Overview\n\n",
+            "Inline $e^{i\\pi} + 1 = 0$ and note[^alpha].\n\n",
+            "$$\n",
+            "\\sum_{k=1}^{n} k = \\frac{n(n+1)}{2}\n",
+            "$$\n\n",
+            "[^alpha]: Note body.\n"
+        );
+        let mut next_id = 1u64;
+        let store = BlockStore::from_markdown(md.to_owned(), &mut next_id);
+        assert_eq!(store.len(), 5);
+        assert_eq!(store.to_markdown(), md);
+
+        // Verify footnote lookup works without materializing unrelated blocks.
+        let def_id = store.find_footnote_def_id("alpha");
+        let ref_id = store.find_footnote_ref_block_id("alpha");
+        assert!(def_id.is_some());
+        assert!(ref_id.is_some());
+        assert_ne!(def_id, ref_id);
+    }
+
+    #[test]
+    fn slash_commands_find_replace_and_undo_work_on_frontmatter_math_and_footnotes() {
+        let md = concat!(
+            "---\n",
+            "title: AlphaDoc\n",
+            "---\n\n",
+            "Body with AlphaRef[^n1].\n\n",
+            "$$\n",
+            "\\gamma + AlphaVar\n",
+            "$$\n\n",
+            "[^n1]: AlphaNote.\n"
+        );
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("test-math.md"));
+        assert_eq!(doc.blocks.len(), 4);
+
+        // Find/replace across frontmatter, rich, math, and footnote blocks.
+        let mut tx = Tx::default();
+        doc.find_replace.open = true;
+        doc.find_replace.query.text = "Alpha".to_owned();
+        doc.find_replace.replacement.text = "Beta".to_owned();
+        doc.refresh_find_matches();
+        assert_eq!(doc.find_replace.matches.len(), 4);
+
+        let replaced = doc.replace_all_matches(&mut tx);
+        assert_eq!(replaced, 4);
+        let after_replace = doc.blocks.to_markdown();
+        assert!(after_replace.contains("title: BetaDoc"));
+        assert!(after_replace.contains("BetaRef[^n1]"));
+        assert!(after_replace.contains("\\gamma + BetaVar"));
+        assert!(after_replace.contains("[^n1]: BetaNote."));
+
+        // Undo restores original text across all four block types.
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.blocks.to_markdown(), md);
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.blocks.to_markdown(), after_replace);
+
+        // Slash commands for MathBlock and Frontmatter.
+        let mut doc2 = OpenDocument::file("Hello world\n".to_owned(), PathBuf::from("slash.md"));
+        let first_id = doc2.blocks.id_at(0).unwrap();
+        doc2.apply_slash_command(
+            first_id,
+            crate::slash::SlashCommand::MathBlock,
+            Language::En,
+            &mut tx,
+        );
+        assert!(doc2.blocks.to_markdown().contains("$$\nE = mc^2\n$$"));
+        assert!(doc2.active_math_block.is_some());
+
+        // Insert frontmatter via slash command on a fresh doc.
+        let mut doc3 = OpenDocument::file("Body\n".to_owned(), PathBuf::from("slash-fm.md"));
+        let id3 = doc3.blocks.id_at(0).unwrap();
+        doc3.apply_slash_command(
+            id3,
+            crate::slash::SlashCommand::Frontmatter,
+            Language::En,
+            &mut tx,
+        );
+        assert!(
+            doc3.blocks
+                .to_markdown()
+                .starts_with("---\ntitle: Untitled")
+        );
+        assert!(doc3.active_frontmatter_block.is_some());
+    }
+
+    #[test]
     fn mode_switch_preserves_undo_and_redo_stacks_without_clearing() {
         let mut doc = OpenDocument::blank();
         let mut tx = rune::Tx::default();
@@ -29368,7 +29478,10 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                 EditorBlock::Code { .. } => code_id = Some(id),
                 EditorBlock::Table { .. } => table_id = Some(id),
                 EditorBlock::Html { .. } => html_id = Some(id),
-                EditorBlock::Image { .. } => {}
+                EditorBlock::Frontmatter { .. }
+                | EditorBlock::MathBlock { .. }
+                | EditorBlock::FootnoteDef { .. }
+                | EditorBlock::Image { .. } => {}
             });
         }
         assert!(

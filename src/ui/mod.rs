@@ -884,6 +884,9 @@ fn insert_dropped_images(s: &mut State, images: &[PathBuf]) {
                     EditorBlock::Code { .. }
                     | EditorBlock::Rule { .. }
                     | EditorBlock::Html { .. }
+                    | EditorBlock::Frontmatter { .. }
+                    | EditorBlock::MathBlock { .. }
+                    | EditorBlock::FootnoteDef { .. }
                     | EditorBlock::Image { .. } => {
                         insert_after_pos = Some(
                             doc.blocks

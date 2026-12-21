@@ -17,6 +17,7 @@ mod hit_test;
 mod i18n;
 mod image_loader;
 mod input;
+mod math;
 mod mermaid;
 mod rich_md;
 #[cfg(any(debug_assertions, test, feature = "dev-scenes"))]

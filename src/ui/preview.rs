@@ -12,6 +12,7 @@ use crate::format::{
 };
 use crate::hit_test::*;
 use crate::i18n::{Language, strings};
+use crate::math::{self, RichInlineToken};
 use crate::rich_md::{
     EditorBlock, RichBlockKind, apply_block_input_rule, apply_inline_input_rule, merge_rich_edits,
     split_rich_edit,
@@ -216,36 +217,47 @@ fn rich_unfocused_field(
     }
     hls.extend(highlights_for_ranges(find_ranges, &edit.text, k));
     if !edit.text.is_empty() {
-        let mut display = if edit.is_plain() {
-            text(edit.text.clone())
-                .font(font_style)
-                .color(text_color)
-                .wrap()
-                .wrap_anywhere()
-                .w_full()
-                .pixel_snap(false)
+        let inline_tokens = if hls.is_empty() {
+            math::scan_rich_inline_tokens(&edit.text, edit.marks())
         } else {
-            let (spans, strikes, _, _) = edit.rich_display_specs(font_style, rich_style);
-            let mut el = rich(edit.text.clone(), spans)
-                .font(font_style)
-                .color(text_color)
-                .rich_style(rich_style)
-                .wrap_anywhere()
-                .w_full()
-                .pixel_snap(false);
-            if !strikes.is_empty() {
-                el = el.strikes(
-                    strikes
-                        .into_iter()
-                        .map(|(s, e, clr)| (s as usize, e as usize, clr)),
-                );
-            }
-            el
+            None
         };
-        if !hls.is_empty() {
-            display = display.text_highlights(hls);
+        if let Some(tokens) = inline_tokens {
+            box_el = box_el.child(render_inline_rich_flow(
+                edit, &tokens, font_style, text_color, rich_style, lang, k,
+            ));
+        } else {
+            let mut display = if edit.is_plain() {
+                text(edit.text.clone())
+                    .font(font_style)
+                    .color(text_color)
+                    .wrap()
+                    .wrap_anywhere()
+                    .w_full()
+                    .pixel_snap(false)
+            } else {
+                let (spans, strikes, _, _) = edit.rich_display_specs(font_style, rich_style);
+                let mut el = rich(edit.text.clone(), spans)
+                    .font(font_style)
+                    .color(text_color)
+                    .rich_style(rich_style)
+                    .wrap_anywhere()
+                    .w_full()
+                    .pixel_snap(false);
+                if !strikes.is_empty() {
+                    el = el.strikes(
+                        strikes
+                            .into_iter()
+                            .map(|(s, e, clr)| (s as usize, e as usize, clr)),
+                    );
+                }
+                el
+            };
+            if !hls.is_empty() {
+                display = display.text_highlights(hls);
+            }
+            box_el = box_el.child(display);
         }
-        box_el = box_el.child(display);
     } else if selection.is_some() {
         box_el = box_el.child(
             el().w(6.0)
@@ -311,6 +323,8 @@ fn rich_focused_field(
                     doc.blocks.clear_focus_except(Some(block_id));
                     doc.focused_block = Some(block_id);
                     doc.active_code_block = None;
+                    doc.active_frontmatter_block = None;
+                    doc.active_math_block = None;
                     doc.block_menu = None;
                 } else if doc.slash_dismissed_block == Some(block_id) {
                     doc.slash_dismissed_block = None;
@@ -1098,6 +1112,888 @@ pub(crate) fn compute_target_slot(
     lo
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_inline_rich_flow(
+    edit: &TextEdit,
+    tokens: &[RichInlineToken],
+    font_style: TextStyle,
+    text_color: Color,
+    rich_style: RichStyle,
+    lang: Language,
+    k: &Kit,
+) -> El {
+    let t = strings(lang);
+    let c = &k.c;
+    let mut flow = row().w_full().flex_wrap().center_y();
+    let marks = edit.marks();
+
+    for token in tokens {
+        match token {
+            RichInlineToken::Text { start, end } => {
+                let slice = &edit.text[*start..*end];
+                if slice.is_empty() {
+                    continue;
+                }
+                // Split into word chunks so wrapping flows naturally around inline math and footnote badges.
+                let mut chunk_start = 0usize;
+                for (idx, ch) in slice.char_indices() {
+                    if ch == ' ' {
+                        let chunk_end = idx + ch.len_utf8();
+                        let seg = &slice[chunk_start..chunk_end];
+                        flow = flow.child(render_inline_text_segment(
+                            seg,
+                            *start + chunk_start,
+                            marks,
+                            font_style,
+                            text_color,
+                            rich_style,
+                        ));
+                        chunk_start = chunk_end;
+                    }
+                }
+                if chunk_start < slice.len() {
+                    let seg = &slice[chunk_start..];
+                    flow = flow.child(render_inline_text_segment(
+                        seg,
+                        *start + chunk_start,
+                        marks,
+                        font_style,
+                        text_color,
+                        rich_style,
+                    ));
+                }
+            }
+            RichInlineToken::InlineMath { tex, .. } => {
+                flow = flow.child(math::render_inline_math(
+                    tex,
+                    font_style.size,
+                    text_color,
+                    k,
+                ));
+            }
+            RichInlineToken::FootnoteRef { label, .. } => {
+                let jump_label = label.clone();
+                let badge_bg = k.alpha(c.border_focus, if k.dark { 0.18 } else { 0.10 });
+                let badge_hover = k.alpha(c.border_focus, if k.dark { 0.30 } else { 0.18 });
+                let sup_size = (font_style.size * 0.72).max(10.0);
+                let badge = row()
+                    .px(4.0)
+                    .py(1.0)
+                    .mx(1.0)
+                    .mb((font_style.size * 0.32).round())
+                    .radius(4.0)
+                    .fill(badge_bg)
+                    .hover(badge_hover)
+                    .cursor(Cursor::Pointer)
+                    .role("button")
+                    .label(format!("Footnote {label}"))
+                    .help(t.footnote_jump_def)
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        if let Some(doc) = s.active_document_mut() {
+                            doc.jump_to_footnote_def(&jump_label, tx);
+                        }
+                    })
+                    .child(
+                        text(label.clone())
+                            .font(TextStyle {
+                                size: sup_size,
+                                weight: 600.0,
+                                line_height: (sup_size * 1.2).ceil(),
+                                ..font_style
+                            })
+                            .color(c.border_focus)
+                            .pixel_snap(false),
+                    );
+                flow = flow.child(badge);
+            }
+        }
+    }
+    flow
+}
+
+fn render_inline_text_segment(
+    seg: &str,
+    abs_start: usize,
+    all_marks: &[rune::MarkRange],
+    font_style: TextStyle,
+    text_color: Color,
+    rich_style: RichStyle,
+) -> El {
+    let abs_end = abs_start + seg.len();
+    let local_marks: Vec<rune::MarkRange> = all_marks
+        .iter()
+        .filter_map(|m| {
+            let s = m.start.max(abs_start);
+            let e = m.end.min(abs_end);
+            (s < e).then(|| rune::MarkRange::new((s - abs_start)..(e - abs_start), m.mark.clone()))
+        })
+        .collect();
+    if local_marks.is_empty() {
+        text(seg.to_owned())
+            .font(font_style)
+            .color(text_color)
+            .pixel_snap(false)
+    } else {
+        let sub_edit = crate::rich_md::new_rich_edit(seg.to_owned(), local_marks);
+        let (spans, strikes, _, _) = sub_edit.rich_display_specs(font_style, rich_style);
+        let mut el = rich(sub_edit.text.clone(), spans)
+            .font(font_style)
+            .color(text_color)
+            .rich_style(rich_style)
+            .pixel_snap(false);
+        if !strikes.is_empty() {
+            el = el.strikes(
+                strikes
+                    .into_iter()
+                    .map(|(s, e, clr)| (s as usize, e as usize, clr)),
+            );
+        }
+        el
+    }
+}
+
+fn summarize_frontmatter_keys(yaml: &str) -> String {
+    let keys: Vec<&str> = yaml
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
+                return None;
+            }
+            let (k, _) = trimmed.split_once(':')?;
+            let k = k.trim();
+            (!k.is_empty()).then_some(k)
+        })
+        .take(4)
+        .collect();
+    keys.join(" · ")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_frontmatter_card(
+    block_id: u64,
+    edit: &TextEdit,
+    active: bool,
+    collapsed: bool,
+    find_ranges: &[(usize, usize, bool)],
+    lang: Language,
+    k: &Kit,
+) -> El {
+    let t = strings(lang);
+    let c = &k.c;
+    let card_bg = k.alpha(c.text_base, if k.dark { 0.08 } else { 0.032 });
+    let header_bg = k.alpha(c.text_base, if k.dark { 0.11 } else { 0.052 });
+    let border = if active {
+        c.border_focus
+    } else {
+        control_border(k)
+    };
+    let summary = summarize_frontmatter_keys(&edit.text);
+
+    let toggle_btn = row()
+        .px(7.0)
+        .py(3.0)
+        .radius(5.0)
+        .hover(c.hover)
+        .press(c.pressed)
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .label(if collapsed { t.expand } else { t.collapse })
+        .on_press(move |s: &mut State| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.toggle_frontmatter_collapsed(block_id);
+            }
+        })
+        .child(
+            text(if collapsed { t.expand } else { t.collapse })
+                .font(k.ty.ui_compact)
+                .color(c.text_muted),
+        );
+
+    let edit_btn = row()
+        .px(7.0)
+        .py(3.0)
+        .radius(5.0)
+        .hover(c.hover)
+        .press(c.pressed)
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .label(if active { t.done } else { t.edit })
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            if let Some(doc) = s.active_document_mut() {
+                if active {
+                    doc.active_frontmatter_block = None;
+                    doc.focused_block = None;
+                    doc.blocks.clear_focus();
+                    doc.bump_block_rev(block_id);
+                    tx.blur();
+                } else {
+                    doc.collapsed_frontmatter.retain(|id| *id != block_id);
+                    doc.clear_editor_focus();
+                    if let Some(EditorBlock::Frontmatter { edit, .. }) =
+                        doc.blocks.materialize_by_id_mut(block_id)
+                    {
+                        edit.focused = true;
+                    }
+                    doc.focused_block = Some(block_id);
+                    doc.active_frontmatter_block = Some(block_id);
+                    doc.bump_block_rev(block_id);
+                    tx.focus(format!("frontmatter-editor-{block_id}/input"), false);
+                }
+            }
+        })
+        .child(
+            text(if active { t.done } else { t.edit })
+                .font(k.ty.ui_compact)
+                .color(if active { c.border_focus } else { c.text_muted }),
+        );
+
+    let mut header = row()
+        .w_full()
+        .px(12.0)
+        .py(6.0)
+        .gap(8.0)
+        .center_y()
+        .fill(header_bg)
+        .child(
+            row()
+                .px(6.0)
+                .py(1.5)
+                .radius(4.0)
+                .fill(k.alpha(c.text_base, if k.dark { 0.09 } else { 0.06 }))
+                .child(
+                    text("YAML")
+                        .font(TextStyle {
+                            size: k.text_size(10.5),
+                            weight: 600.0,
+                            line_height: k.text_size(14.0),
+                            ..k.ty.mono
+                        })
+                        .color(c.text_muted),
+                ),
+        )
+        .child(
+            text(t.frontmatter_title)
+                .font(TextStyle {
+                    size: k.text_size(12.0),
+                    weight: 500.0,
+                    line_height: k.text_size(16.0),
+                    ..k.ty.ui_compact
+                })
+                .color(c.text_muted),
+        );
+    if collapsed && !summary.is_empty() {
+        header = header.child(
+            text(summary)
+                .font(TextStyle {
+                    size: k.text_size(11.5),
+                    line_height: k.text_size(16.0),
+                    ..k.ty.mono
+                })
+                .color(c.text_faint)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        );
+    } else {
+        header = header.child(el().grow(1.0));
+    }
+    header = header.child(edit_btn).child(toggle_btn);
+
+    let mut card = col()
+        .key(format!("frontmatter-card-{block_id}"))
+        .w_full()
+        .radius(8.0)
+        .fill(card_bg)
+        .border(if active { 1.25 } else { 0.75 }, border)
+        .clip_rounded(8.0)
+        .child(header);
+
+    if !collapsed {
+        let mono_style = TextStyle {
+            size: k.text_size(12.5),
+            line_height: k.text_size(20.0),
+            ..k.ty.mono
+        };
+        if active {
+            let mut field = text_input(edit, mono_style)
+                .key(format!("frontmatter-editor-{block_id}/input"))
+                .label(t.frontmatter_title)
+                .w_full()
+                .wrap_anywhere()
+                .color(c.text_base)
+                .caret(c.text_base, k.selection())
+                .placeholder(t.frontmatter_placeholder, c.text_faint)
+                .on_edit(move |s: &mut State| {
+                    let doc = s
+                        .active_document_mut()
+                        .expect("frontmatter edit requires open document");
+                    doc.ensure_edit_snapshot(block_id, None);
+                    if let Some(EditorBlock::Frontmatter { edit, .. }) =
+                        doc.blocks.materialize_by_id_mut(block_id)
+                    {
+                        edit
+                    } else {
+                        &mut doc.fallback_edit
+                    }
+                })
+                .on_focus_change(move |s: &mut State, focused, _| {
+                    if let Some(doc) = s.active_document_mut() {
+                        if focused {
+                            doc.focused_block = Some(block_id);
+                            doc.active_frontmatter_block = Some(block_id);
+                            doc.active_code_block = None;
+                            doc.active_math_block = None;
+                        } else if doc.active_frontmatter_block == Some(block_id) {
+                            doc.active_frontmatter_block = None;
+                            if doc.focused_block == Some(block_id) {
+                                doc.focused_block = None;
+                            }
+                            doc.bump_block_rev(block_id);
+                        }
+                    }
+                })
+                .on_input_change(move |s: &mut State, _| {
+                    if let Some(doc) = s.active_document_mut() {
+                        doc.bump_block_rev(block_id);
+                        doc.refresh_single_block_metadata(block_id);
+                        doc.mark_block_modified(block_id);
+                        doc.commit_edit_snapshot(block_id, None, true);
+                    }
+                })
+                .on_input_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+                    if ev.key == Key::Escape {
+                        if let Some(doc) = s.active_document_mut() {
+                            doc.active_frontmatter_block = None;
+                            doc.focused_block = None;
+                            doc.blocks.clear_focus();
+                            doc.bump_block_rev(block_id);
+                        }
+                        tx.blur();
+                        return true;
+                    }
+                    false
+                });
+            let hls = highlights_for_ranges(find_ranges, &edit.text, k);
+            if !hls.is_empty() {
+                field = field.text_highlights(hls);
+            }
+            card = card.child(
+                col()
+                    .w_full()
+                    .px(12.0)
+                    .py(10.0)
+                    .border_sides([0.5, 0.0, 0.0, 0.0], control_border(k))
+                    .child(field),
+            );
+        } else {
+            let mut body_col = col()
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .gap(4.0)
+                .border_sides([0.5, 0.0, 0.0, 0.0], control_border(k))
+                .cursor(Cursor::Text)
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    if let Some(doc) = s.active_document_mut() {
+                        doc.clear_editor_focus();
+                        if let Some(EditorBlock::Frontmatter { edit, .. }) =
+                            doc.blocks.materialize_by_id_mut(block_id)
+                        {
+                            edit.focused = true;
+                        }
+                        doc.focused_block = Some(block_id);
+                        doc.active_frontmatter_block = Some(block_id);
+                        doc.bump_block_rev(block_id);
+                        tx.focus(format!("frontmatter-editor-{block_id}/input"), false);
+                    }
+                })
+                .on_drag(move |s: &mut State, d: &mut Drag, tx| {
+                    if let Some(doc) = s.active_document_mut() {
+                        doc.atomic_drag_start(block_id, d, tx);
+                    } else {
+                        tx.live_only();
+                    }
+                });
+            if edit.text.trim().is_empty() {
+                body_col = body_col.child(
+                    text(t.frontmatter_placeholder)
+                        .font(mono_style)
+                        .color(c.text_faint),
+                );
+            } else {
+                for line in edit.text.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if !trimmed.starts_with('#')
+                        && !trimmed.starts_with('-')
+                        && let Some((key, val)) = line.split_once(':')
+                        && !key.trim().is_empty()
+                    {
+                        body_col = body_col.child(
+                            row()
+                                .w_full()
+                                .gap(10.0)
+                                .child(
+                                    text(key.trim().to_owned())
+                                        .font(TextStyle {
+                                            weight: 500.0,
+                                            ..mono_style
+                                        })
+                                        .color(c.text_muted)
+                                        .min_w(k.text_size(84.0)),
+                                )
+                                .child(
+                                    text(val.trim().to_owned())
+                                        .font(mono_style)
+                                        .color(c.text_base)
+                                        .wrap()
+                                        .wrap_anywhere()
+                                        .grow(1.0)
+                                        .min_w(0.0),
+                                ),
+                        );
+                    } else {
+                        body_col = body_col.child(
+                            text(line.to_owned())
+                                .font(mono_style)
+                                .color(c.text_muted)
+                                .wrap()
+                                .wrap_anywhere()
+                                .w_full(),
+                        );
+                    }
+                }
+            }
+            card = card.child(body_col);
+        }
+    }
+
+    card
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_math_block_card(
+    block_id: u64,
+    edit: &TextEdit,
+    active: bool,
+    find_ranges: &[(usize, usize, bool)],
+    prose_w: f32,
+    lang: Language,
+    k: &Kit,
+) -> El {
+    let t = strings(lang);
+    let c = &k.c;
+    let card_bg = k.alpha(c.text_base, if k.dark { 0.06 } else { 0.025 });
+    let border = if active {
+        c.border_focus
+    } else {
+        control_border(k)
+    };
+    let max_math_w = (prose_w - 28.0).max(240.0);
+
+    if active {
+        let mono_style = TextStyle {
+            size: k.text_size(13.0),
+            line_height: k.text_size(20.0),
+            ..k.ty.mono
+        };
+        let header = row()
+            .w_full()
+            .px(12.0)
+            .py(5.0)
+            .gap(8.0)
+            .center_y()
+            .fill(if k.dark {
+                k.alpha(c.text_base, 0.04)
+            } else {
+                k.alpha(c.text_base, 0.03)
+            })
+            .child(
+                text(t.math_block_title)
+                    .font(TextStyle {
+                        size: k.text_size(11.5),
+                        weight: 600.0,
+                        line_height: k.text_size(16.0),
+                        ..k.ty.mono
+                    })
+                    .color(c.text_muted),
+            )
+            .child(el().grow(1.0))
+            .child(
+                row()
+                    .px(8.0)
+                    .py(3.0)
+                    .radius(5.0)
+                    .hover(c.hover)
+                    .press(c.pressed)
+                    .cursor(Cursor::Pointer)
+                    .role("button")
+                    .label(t.done)
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        if let Some(doc) = s.active_document_mut() {
+                            doc.active_math_block = None;
+                            doc.focused_block = None;
+                            doc.blocks.clear_focus();
+                            doc.bump_block_rev(block_id);
+                        }
+                        tx.blur();
+                    })
+                    .child(text(t.done).font(k.ty.ui_compact).color(c.border_focus)),
+            );
+
+        let mut field = text_input(edit, mono_style)
+            .key(format!("math-editor-{block_id}/input"))
+            .label(t.math_block_title)
+            .w_full()
+            .wrap_anywhere()
+            .color(c.text_base)
+            .caret(c.text_base, k.selection())
+            .placeholder(t.math_placeholder, c.text_faint)
+            .on_edit(move |s: &mut State| {
+                let doc = s
+                    .active_document_mut()
+                    .expect("math edit requires open document");
+                doc.ensure_edit_snapshot(block_id, None);
+                if let Some(EditorBlock::MathBlock { edit, .. }) =
+                    doc.blocks.materialize_by_id_mut(block_id)
+                {
+                    edit
+                } else {
+                    &mut doc.fallback_edit
+                }
+            })
+            .on_focus_change(move |s: &mut State, focused, _| {
+                if let Some(doc) = s.active_document_mut() {
+                    if focused {
+                        doc.focused_block = Some(block_id);
+                        doc.active_math_block = Some(block_id);
+                        doc.active_code_block = None;
+                        doc.active_frontmatter_block = None;
+                    } else if doc.active_math_block == Some(block_id) {
+                        doc.active_math_block = None;
+                        if doc.focused_block == Some(block_id) {
+                            doc.focused_block = None;
+                        }
+                        doc.bump_block_rev(block_id);
+                    }
+                }
+            })
+            .on_input_change(move |s: &mut State, _| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.bump_block_rev(block_id);
+                    doc.refresh_single_block_metadata(block_id);
+                    doc.mark_block_modified(block_id);
+                    doc.commit_edit_snapshot(block_id, None, true);
+                }
+            })
+            .on_input_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+                if ev.key == Key::Escape {
+                    if let Some(doc) = s.active_document_mut() {
+                        doc.active_math_block = None;
+                        doc.focused_block = None;
+                        doc.blocks.clear_focus();
+                        doc.bump_block_rev(block_id);
+                    }
+                    tx.blur();
+                    return true;
+                }
+                false
+            });
+        let hls = highlights_for_ranges(find_ranges, &edit.text, k);
+        if !hls.is_empty() {
+            field = field.text_highlights(hls);
+        }
+
+        let live_preview = math::render_math_memo(
+            format!("math-live-{block_id}"),
+            block_id,
+            &edit.text,
+            max_math_w,
+            lang,
+            k,
+            1u8,
+        );
+
+        col()
+            .key(format!("math-card-edit-{block_id}"))
+            .w_full()
+            .radius(8.0)
+            .fill(card_bg)
+            .border(1.25, border)
+            .clip_rounded(8.0)
+            .child(header)
+            .child(
+                col()
+                    .w_full()
+                    .px(12.0)
+                    .py(10.0)
+                    .border_sides([0.5, 0.0, 0.0, 0.0], control_border(k))
+                    .child(field),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .border_sides([0.5, 0.0, 0.0, 0.0], control_border(k))
+                    .child(live_preview),
+            )
+    } else {
+        let preview = math::render_math_memo(
+            format!("math-view-{block_id}"),
+            block_id,
+            &edit.text,
+            max_math_w,
+            lang,
+            k,
+            0u8,
+        );
+        let mut card = col()
+            .key(format!("math-card-{block_id}"))
+            .w_full()
+            .radius(8.0)
+            .fill(card_bg)
+            .border(0.75, border)
+            .hover(k.alpha(c.text_base, if k.dark { 0.10 } else { 0.045 }))
+            .cursor(Cursor::Pointer)
+            .role("button")
+            .label(t.math_block_title)
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.clear_editor_focus();
+                    if let Some(EditorBlock::MathBlock { edit, .. }) =
+                        doc.blocks.materialize_by_id_mut(block_id)
+                    {
+                        edit.focused = true;
+                    }
+                    doc.focused_block = Some(block_id);
+                    doc.active_math_block = Some(block_id);
+                    doc.bump_block_rev(block_id);
+                    tx.focus(format!("math-editor-{block_id}/input"), false);
+                }
+            })
+            .on_drag(move |s: &mut State, d: &mut Drag, tx| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.atomic_drag_start(block_id, d, tx);
+                } else {
+                    tx.live_only();
+                }
+            })
+            .child(preview);
+        if !find_ranges.is_empty() {
+            let active_border = rune::oklch(0.76, 0.17, 65.0).alpha(0.60);
+            card = card.border(1.25, active_border);
+        }
+        card
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_footnote_def_block(
+    block_id: u64,
+    label: &str,
+    edit: &TextEdit,
+    rich_style: RichStyle,
+    focused_here: bool,
+    find_ranges: &[(usize, usize, bool)],
+    lang: Language,
+    k: &Kit,
+) -> El {
+    let t = strings(lang);
+    let c = &k.c;
+    let font_style = TextStyle {
+        size: k.text_size(13.5),
+        line_height: k.text_size(22.0),
+        ..k.ty.body
+    };
+    let back_label = label.to_owned();
+
+    let field = if focused_here {
+        let mut input = text_input(edit, font_style)
+            .key(format!("footnote-block-{block_id}"))
+            .label(format!("Footnote {label}"))
+            .w_full()
+            .wrap_anywhere()
+            .color(c.text_base)
+            .caret(c.text_base, k.selection())
+            .rich_style(rich_style)
+            .pixel_snap(false)
+            .on_edit(move |s: &mut State| {
+                let doc = s
+                    .active_document_mut()
+                    .expect("footnote edit requires open document");
+                doc.ensure_edit_snapshot(block_id, None);
+                if let Some(EditorBlock::FootnoteDef { edit, .. }) =
+                    doc.blocks.materialize_by_id_mut(block_id)
+                {
+                    edit
+                } else {
+                    &mut doc.fallback_edit
+                }
+            })
+            .on_focus_change(move |s: &mut State, focused, _| {
+                if focused && let Some(doc) = s.active_document_mut() {
+                    doc.blocks.clear_focus_except(Some(block_id));
+                    doc.focused_block = Some(block_id);
+                    doc.active_code_block = None;
+                    doc.active_frontmatter_block = None;
+                    doc.active_math_block = None;
+                }
+            })
+            .on_input_change(move |s: &mut State, _| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.bump_block_rev(block_id);
+                    doc.refresh_single_block_metadata(block_id);
+                    doc.mark_block_modified(block_id);
+                    doc.commit_edit_snapshot(block_id, None, true);
+                }
+            })
+            .on_input_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+                if ev.key == Key::Escape {
+                    if let Some(doc) = s.active_document_mut() {
+                        doc.clear_editor_focus();
+                    }
+                    tx.blur();
+                    return true;
+                }
+                false
+            });
+        let hls = highlights_for_ranges(find_ranges, &edit.text, k);
+        if !hls.is_empty() {
+            input = input.text_highlights(hls);
+        }
+        input
+    } else {
+        let hls = highlights_for_ranges(find_ranges, &edit.text, k);
+        let content = if !edit.text.is_empty() {
+            if hls.is_empty()
+                && let Some(tokens) = math::scan_rich_inline_tokens(&edit.text, edit.marks())
+            {
+                render_inline_rich_flow(
+                    edit,
+                    &tokens,
+                    font_style,
+                    c.text_muted,
+                    rich_style,
+                    lang,
+                    k,
+                )
+            } else {
+                let mut display = if edit.is_plain() {
+                    text(edit.text.clone())
+                        .font(font_style)
+                        .color(c.text_muted)
+                        .wrap()
+                        .wrap_anywhere()
+                        .w_full()
+                        .pixel_snap(false)
+                } else {
+                    let (spans, strikes, _, _) = edit.rich_display_specs(font_style, rich_style);
+                    let mut el = rich(edit.text.clone(), spans)
+                        .font(font_style)
+                        .color(c.text_muted)
+                        .rich_style(rich_style)
+                        .wrap_anywhere()
+                        .w_full()
+                        .pixel_snap(false);
+                    if !strikes.is_empty() {
+                        el = el.strikes(
+                            strikes
+                                .into_iter()
+                                .map(|(s, e, clr)| (s as usize, e as usize, clr)),
+                        );
+                    }
+                    el
+                };
+                if !hls.is_empty() {
+                    display = display.text_highlights(hls);
+                }
+                display
+            }
+        } else {
+            text(t.block_placeholder)
+                .font(font_style)
+                .color(c.text_faint)
+        };
+        col()
+            .key(format!("footnote-block-{block_id}"))
+            .w_full()
+            .min_h(font_style.line_height)
+            .cursor(Cursor::Text)
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.clear_editor_focus();
+                    if let Some(EditorBlock::FootnoteDef { edit, .. }) =
+                        doc.blocks.materialize_by_id_mut(block_id)
+                    {
+                        edit.focused = true;
+                    }
+                    doc.focused_block = Some(block_id);
+                    doc.bump_block_rev(block_id);
+                    tx.focus(format!("footnote-block-{block_id}"), false);
+                }
+            })
+            .child(content)
+    };
+
+    let backref_btn = row()
+        .px(5.0)
+        .py(2.0)
+        .radius(4.0)
+        .hover(c.hover)
+        .press(c.pressed)
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .label(t.footnote_backref)
+        .help(t.footnote_backref)
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.jump_to_footnote_ref(&back_label, tx);
+            }
+        })
+        .child(
+            text("↩")
+                .font(TextStyle {
+                    size: k.text_size(12.0),
+                    line_height: k.text_size(16.0),
+                    ..k.ty.ui_compact
+                })
+                .color(c.border_focus),
+        );
+
+    row()
+        .key(format!("footnote-def-{block_id}"))
+        .w_full()
+        .pl(12.0)
+        .py(3.0)
+        .gap(8.0)
+        .border_sides(
+            [0.0, 0.0, 0.0, 2.0],
+            k.alpha(c.border_focus, if k.dark { 0.35 } else { 0.28 }),
+        )
+        .child(
+            row()
+                .px(5.0)
+                .py(1.5)
+                .mt(2.0)
+                .radius(4.0)
+                .fill(k.alpha(c.border_focus, if k.dark { 0.16 } else { 0.10 }))
+                .child(
+                    text(label.to_owned())
+                        .font(TextStyle {
+                            size: k.text_size(11.0),
+                            weight: 600.0,
+                            line_height: k.text_size(15.0),
+                            ..k.ty.mono
+                        })
+                        .color(c.border_focus),
+                ),
+        )
+        .child(col().grow(1.0).min_w(0.0).child(field))
+        .child(backref_btn)
+}
+
 pub(crate) fn block_handle_top_offset(block: &EditorBlock) -> f32 {
     match block {
         EditorBlock::Rich { kind, .. } => match kind.heading_level() {
@@ -1106,6 +2002,9 @@ pub(crate) fn block_handle_top_offset(block: &EditorBlock) -> f32 {
             _ => 1.5,
         },
         EditorBlock::Code { .. } => 5.0,
+        EditorBlock::Frontmatter { .. } => 5.0,
+        EditorBlock::MathBlock { .. } => 5.0,
+        EditorBlock::FootnoteDef { .. } => 2.0,
         EditorBlock::Table { .. } => 7.0,
         EditorBlock::Rule { .. } => 0.0,
         EditorBlock::Html { .. } => 2.0,
@@ -2012,6 +2911,9 @@ pub(crate) fn markdown_document(
                     block_id,
                 );
                 let active_code_here = doc.active_code_block == Some(block_id);
+                let active_frontmatter_here = doc.active_frontmatter_block == Some(block_id);
+                let collapsed_frontmatter_here = doc.collapsed_frontmatter.contains(&block_id);
+                let active_math_here = doc.active_math_block == Some(block_id);
                 let expanded_here = doc.expanded_code.contains(&block_id);
                 let copied_here = doc.copied_block == Some(block_id);
                 let lang_picker_here = doc
@@ -2035,6 +2937,18 @@ pub(crate) fn markdown_document(
                                 (Some(edit_visual_sig(edit)), None)
                             }
                             EditorBlock::Code { .. } => (None, None),
+                            EditorBlock::Frontmatter { edit, .. } if active_frontmatter_here => {
+                                (Some(edit_visual_sig(edit)), None)
+                            }
+                            EditorBlock::Frontmatter { .. } => (None, None),
+                            EditorBlock::MathBlock { edit, .. } if active_math_here => {
+                                (Some(edit_visual_sig(edit)), None)
+                            }
+                            EditorBlock::MathBlock { .. } => (None, None),
+                            EditorBlock::FootnoteDef { edit, .. } if focused_here => {
+                                (Some(edit_visual_sig(edit)), None)
+                            }
+                            EditorBlock::FootnoteDef { .. } => (None, None),
                             EditorBlock::Table { table, .. } => {
                                 let active_sig = if focused_here {
                                     table
@@ -2118,8 +3032,12 @@ pub(crate) fn markdown_document(
                             EditorBlock::Rich { kind, .. } if kind.heading_level().is_some()
                         );
                         let row_prose_key = match block {
-                            EditorBlock::Rich { .. } | EditorBlock::Rule { .. } => 0,
+                            EditorBlock::Rich { .. }
+                            | EditorBlock::Rule { .. }
+                            | EditorBlock::Frontmatter { .. }
+                            | EditorBlock::FootnoteDef { .. } => 0,
                             EditorBlock::Code { .. }
+                            | EditorBlock::MathBlock { .. }
                             | EditorBlock::Table { .. }
                             | EditorBlock::Html { .. }
                             | EditorBlock::Image { .. } => prose_key,
@@ -2135,7 +3053,10 @@ pub(crate) fn markdown_document(
                             | (u16::from(drop_here) << 8)
                             | (u16::from(dark) << 9)
                             | (u16::from(gutter_focused_here) << 10)
-                            | (u16::from(is_heading) << 11);
+                            | (u16::from(is_heading) << 11)
+                            | (u16::from(active_frontmatter_here) << 12)
+                            | (u16::from(collapsed_frontmatter_here) << 13)
+                            | (u16::from(active_math_here) << 14);
                         let version = RowVersion {
                             block_rev,
                             top_gap_bits: top_gap.to_bits(),
@@ -2224,6 +3145,46 @@ pub(crate) fn markdown_document(
                                             &row_kit,
                                         )
                                     }
+                                }
+                                EditorBlock::Frontmatter { edit, .. } => {
+                                    let find_linear =
+                                        doc.find_replace.rich_or_code_ranges_for(block_id);
+                                    render_frontmatter_card(
+                                        block_id,
+                                        edit,
+                                        active_frontmatter_here,
+                                        collapsed_frontmatter_here,
+                                        &find_linear,
+                                        lang,
+                                        &row_kit,
+                                    )
+                                }
+                                EditorBlock::MathBlock { edit, .. } => {
+                                    let find_linear =
+                                        doc.find_replace.rich_or_code_ranges_for(block_id);
+                                    render_math_block_card(
+                                        block_id,
+                                        edit,
+                                        active_math_here,
+                                        &find_linear,
+                                        prose_w,
+                                        lang,
+                                        &row_kit,
+                                    )
+                                }
+                                EditorBlock::FootnoteDef { label, edit, .. } => {
+                                    let find_linear =
+                                        doc.find_replace.rich_or_code_ranges_for(block_id);
+                                    render_footnote_def_block(
+                                        block_id,
+                                        label,
+                                        edit,
+                                        rich_style,
+                                        focused_here,
+                                        &find_linear,
+                                        lang,
+                                        &row_kit,
+                                    )
                                 }
                                 EditorBlock::Table { table, .. } => {
                                     let find_table = doc.find_replace.table_ranges_for(block_id);
@@ -2446,6 +3407,8 @@ pub(crate) fn preview_content(
                         || doc.code_lang_picker.is_some()
                         || doc.link_popover.is_some()
                         || doc.active_code_block.is_some()
+                        || doc.active_frontmatter_block.is_some()
+                        || doc.active_math_block.is_some()
                     {
                         tx.live_only();
                         return;

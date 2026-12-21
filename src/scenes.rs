@@ -248,6 +248,71 @@ pub(crate) fn app_scenes() -> &'static [SceneEntry] {
             s.tabs = vec![Tab::document(1, doc)];
             s.active = 0;
         }),
+        ("math-frontmatter", |s| {
+            let md = concat!(
+                "---\n",
+                "title: Native Math, Frontmatter & Footnotes\n",
+                "author: Ada Lovelace\n",
+                "date: 2026-12-21\n",
+                "tags: [markdown, latex, yaml]\n",
+                "---\n\n",
+                "# Scientific Notes\n\n",
+                "Mass-energy equivalence $E = mc^2$ and Euler's identity $e^{i\\pi} + 1 = 0$ render inline[^1], while code spans like `$x + y$` stay verbatim[^2].\n\n",
+                "$$\n",
+                "\\int_0^\\infty e^{-x^2} \\, dx = \\frac{\\sqrt{\\pi}}{2}\n",
+                "$$\n\n",
+                "$$\n",
+                "\\sum_{k=1}^{n} k^2 = \\frac{n(n+1)(2n+1)}{6}\n",
+                "$$\n\n",
+                "$$\n",
+                "A = \\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}\n",
+                "$$\n\n",
+                "$$\n",
+                "\\frac{1}{2\n",
+                "$$\n\n",
+                "[^1]: Inline math is typeset natively without external webviews.\n\n",
+                "[^2]: Footnotes support bidirectional navigation and inline $a^2 + b^2 = c^2$ expressions.\n"
+            );
+            s.appearance.language = Language::En;
+            s.appearance.theme = Theme::Light;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.to_owned(), PathBuf::from("scientific-notes.md")),
+            )];
+            s.active = 0;
+            s.next_tab_id = 2;
+        }),
+        ("math-frontmatter-dark", |s| {
+            let md = concat!(
+                "---\n",
+                "title: Native Math, Frontmatter & Footnotes\n",
+                "author: Ada Lovelace\n",
+                "date: 2026-12-21\n",
+                "tags: [markdown, latex, yaml]\n",
+                "---\n\n",
+                "# Scientific Notes\n\n",
+                "Mass-energy equivalence $E = mc^2$ and Euler's identity $e^{i\\pi} + 1 = 0$ render inline[^1], while code spans like `$x + y$` stay verbatim[^2].\n\n",
+                "$$\n",
+                "\\int_0^\\infty e^{-x^2} \\, dx = \\frac{\\sqrt{\\pi}}{2}\n",
+                "$$\n\n",
+                "$$\n",
+                "\\sum_{k=1}^{n} k^2 = \\frac{n(n+1)(2n+1)}{6}\n",
+                "$$\n\n",
+                "$$\n",
+                "A = \\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}\n",
+                "$$\n\n",
+                "[^1]: Inline math is typeset natively without external webviews.\n\n",
+                "[^2]: Footnotes support bidirectional navigation and inline $a^2 + b^2 = c^2$ expressions.\n"
+            );
+            s.appearance.language = Language::En;
+            s.appearance.theme = Theme::Dark;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.to_owned(), PathBuf::from("scientific-notes.md")),
+            )];
+            s.active = 0;
+            s.next_tab_id = 2;
+        }),
         ("update-available", |s| {
             s.reset_to_empty();
             s.updater.set_available(scene_release_info());

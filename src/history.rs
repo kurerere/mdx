@@ -24,6 +24,18 @@ pub(crate) enum FocusAnchor {
         cell: (usize, usize),
         caret: usize,
     },
+    Frontmatter {
+        block_id: u64,
+        caret: usize,
+    },
+    MathBlock {
+        block_id: u64,
+        caret: usize,
+    },
+    FootnoteDef {
+        block_id: u64,
+        caret: usize,
+    },
     Source {
         anchor: usize,
         caret: usize,
@@ -563,6 +575,10 @@ impl DocumentHistory {
                 EditorBlock::Code { language, edit, .. } => {
                     edit.text.len() + language.as_ref().map_or(0, String::len)
                 }
+                EditorBlock::Frontmatter { edit, .. } | EditorBlock::MathBlock { edit, .. } => {
+                    edit.text.len()
+                }
+                EditorBlock::FootnoteDef { label, edit, .. } => label.len() + text_edit_bytes(edit),
                 EditorBlock::Table { table, .. } => {
                     let headers: usize = table.headers.iter().map(text_edit_bytes).sum();
                     let rows: usize = table

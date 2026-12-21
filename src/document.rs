@@ -22,8 +22,8 @@ use crate::rich_md::{
 use crate::slash::{SlashCommand, active_slash_query};
 use crate::table::{self, TableEditState};
 use crate::ui::outline::OUTLINE_SCROLL_SPY_OFFSET;
-use crate::{history, mermaid, selection};
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use crate::{history, math, mermaid, selection};
+use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use rune::{Align, Drag, Mark, MarkRange, Phase, RichStyle, TextEdit, Tx};
 use rune_kit::Kit;
 
@@ -33,6 +33,7 @@ pub(crate) const COLLAPSED_PREVIEW_LINES: usize = 14;
 pub(crate) const INLINE_FINGERPRINT_MAX_BLOCKS: usize = 64;
 pub(crate) const INLINE_FINGERPRINT_MAX_BYTES: usize = 8 * 1024;
 pub(crate) const DIRTY_RECONCILE_DEBOUNCE_SECS: f64 = 0.35;
+pub(crate) const DEFAULT_FRONTMATTER_TEMPLATE: &str = "title: Untitled\ndate: 2026-01-01";
 pub(crate) const MAX_INCREMENTAL_SOURCE_WINDOW_BYTES: usize = 64 * 1024;
 pub(crate) const MERMAID_PREVIEW_DEBOUNCE_SECS: f64 = 0.200;
 
@@ -297,6 +298,19 @@ pub(crate) enum PendingEditTarget {
     },
     Code {
         text: String,
+        caret: usize,
+    },
+    Frontmatter {
+        text: String,
+        caret: usize,
+    },
+    MathBlock {
+        text: String,
+        caret: usize,
+    },
+    FootnoteDef {
+        text: String,
+        marks: Vec<MarkRange>,
         caret: usize,
     },
     TableCell {
@@ -764,6 +778,9 @@ pub(crate) struct OpenDocument {
     pub(crate) focused_gutter_block: Option<u64>,
     pub(crate) focused_table_toolbar: Option<u64>,
     pub(crate) active_code_block: Option<u64>,
+    pub(crate) active_frontmatter_block: Option<u64>,
+    pub(crate) active_math_block: Option<u64>,
+    pub(crate) collapsed_frontmatter: Vec<u64>,
     pub(crate) slash_dismissed_block: Option<u64>,
     pub(crate) slash_selected: usize,
     pub(crate) link_popover: Option<LinkPopoverState>,
@@ -872,6 +889,9 @@ impl OpenDocument {
             focused_gutter_block: None,
             focused_table_toolbar: None,
             active_code_block: None,
+            active_frontmatter_block: None,
+            active_math_block: None,
+            collapsed_frontmatter: Vec::new(),
             slash_dismissed_block: None,
             slash_selected: 0,
             link_popover: None,
@@ -1688,6 +1708,18 @@ impl OpenDocument {
                     block_id: fid,
                     caret: edit.focus.min(edit.text.len()),
                 }),
+                EditorBlock::Frontmatter { edit, .. } => Some(history::FocusAnchor::Frontmatter {
+                    block_id: fid,
+                    caret: edit.focus.min(edit.text.len()),
+                }),
+                EditorBlock::MathBlock { edit, .. } => Some(history::FocusAnchor::MathBlock {
+                    block_id: fid,
+                    caret: edit.focus.min(edit.text.len()),
+                }),
+                EditorBlock::FootnoteDef { edit, .. } => Some(history::FocusAnchor::FootnoteDef {
+                    block_id: fid,
+                    caret: edit.focus.min(edit.text.len()),
+                }),
                 EditorBlock::Table { table, .. } => {
                     let (r, c) = table.active_cell;
                     let caret = table.cell(r, c).map_or(0, |e| e.focus.min(e.text.len()));
@@ -1752,6 +1784,64 @@ impl OpenDocument {
                     block_id,
                     target: PendingEditTarget::Code {
                         text: edit.text.clone(),
+                        caret,
+                    },
+                });
+            }
+            (EditorBlock::Frontmatter { edit, .. }, None) => {
+                let caret = edit.focus.min(edit.text.len());
+                if let Some(PendingEditSnapshot {
+                    block_id: snap_id,
+                    target: PendingEditTarget::Frontmatter { caret: c, .. },
+                }) = pending
+                    && *snap_id == block_id
+                {
+                    *c = caret;
+                    return;
+                }
+                *pending = Some(PendingEditSnapshot {
+                    block_id,
+                    target: PendingEditTarget::Frontmatter {
+                        text: edit.text.clone(),
+                        caret,
+                    },
+                });
+            }
+            (EditorBlock::MathBlock { edit, .. }, None) => {
+                let caret = edit.focus.min(edit.text.len());
+                if let Some(PendingEditSnapshot {
+                    block_id: snap_id,
+                    target: PendingEditTarget::MathBlock { caret: c, .. },
+                }) = pending
+                    && *snap_id == block_id
+                {
+                    *c = caret;
+                    return;
+                }
+                *pending = Some(PendingEditSnapshot {
+                    block_id,
+                    target: PendingEditTarget::MathBlock {
+                        text: edit.text.clone(),
+                        caret,
+                    },
+                });
+            }
+            (EditorBlock::FootnoteDef { edit, .. }, None) => {
+                let caret = edit.focus.min(edit.text.len());
+                if let Some(PendingEditSnapshot {
+                    block_id: snap_id,
+                    target: PendingEditTarget::FootnoteDef { caret: c, .. },
+                }) = pending
+                    && *snap_id == block_id
+                {
+                    *c = caret;
+                    return;
+                }
+                *pending = Some(PendingEditSnapshot {
+                    block_id,
+                    target: PendingEditTarget::FootnoteDef {
+                        text: edit.text.clone(),
+                        marks: edit.marks().to_vec(),
                         caret,
                     },
                 });
@@ -1948,6 +2038,166 @@ impl OpenDocument {
                         block_id,
                         target: PendingEditTarget::Code {
                             text: edit.text.clone(),
+                            caret: after_caret,
+                        },
+                    });
+                }
+            }
+            (EditorBlock::Frontmatter { edit, .. }, None) => {
+                let after_caret = edit.focus.min(edit.text.len());
+                let after_focus = Some(history::FocusAnchor::Frontmatter {
+                    block_id,
+                    caret: after_caret,
+                });
+                if let Some(PendingEditSnapshot {
+                    block_id: snap_id,
+                    target:
+                        PendingEditTarget::Frontmatter {
+                            text: before_text,
+                            caret: before_caret,
+                        },
+                }) = pending
+                    && *snap_id == block_id
+                {
+                    let (start, removed, inserted) =
+                        history::diff_source_text(before_text, &edit.text);
+                    if !removed.is_empty() || !inserted.is_empty() {
+                        before_text.replace_range(start..start + removed.len(), &inserted);
+                        history.push(history::HistoryEntry {
+                            before_rev,
+                            after_rev: edit_rev,
+                            op: history::HistoryOp::CodeText {
+                                index: idx,
+                                block_id,
+                                start,
+                                removed,
+                                inserted,
+                            },
+                            before_focus: Some(history::FocusAnchor::Frontmatter {
+                                block_id,
+                                caret: *before_caret,
+                            }),
+                            after_focus,
+                            coalesce_key: coalesce.then_some(block_id),
+                            timestamp_ms: now_ms(),
+                        });
+                    }
+                    *before_caret = after_caret;
+                } else {
+                    *pending = Some(PendingEditSnapshot {
+                        block_id,
+                        target: PendingEditTarget::Frontmatter {
+                            text: edit.text.clone(),
+                            caret: after_caret,
+                        },
+                    });
+                }
+            }
+            (EditorBlock::MathBlock { edit, .. }, None) => {
+                let after_caret = edit.focus.min(edit.text.len());
+                let after_focus = Some(history::FocusAnchor::MathBlock {
+                    block_id,
+                    caret: after_caret,
+                });
+                if let Some(PendingEditSnapshot {
+                    block_id: snap_id,
+                    target:
+                        PendingEditTarget::MathBlock {
+                            text: before_text,
+                            caret: before_caret,
+                        },
+                }) = pending
+                    && *snap_id == block_id
+                {
+                    let (start, removed, inserted) =
+                        history::diff_source_text(before_text, &edit.text);
+                    if !removed.is_empty() || !inserted.is_empty() {
+                        before_text.replace_range(start..start + removed.len(), &inserted);
+                        history.push(history::HistoryEntry {
+                            before_rev,
+                            after_rev: edit_rev,
+                            op: history::HistoryOp::CodeText {
+                                index: idx,
+                                block_id,
+                                start,
+                                removed,
+                                inserted,
+                            },
+                            before_focus: Some(history::FocusAnchor::MathBlock {
+                                block_id,
+                                caret: *before_caret,
+                            }),
+                            after_focus,
+                            coalesce_key: coalesce.then_some(block_id),
+                            timestamp_ms: now_ms(),
+                        });
+                    }
+                    *before_caret = after_caret;
+                } else {
+                    *pending = Some(PendingEditSnapshot {
+                        block_id,
+                        target: PendingEditTarget::MathBlock {
+                            text: edit.text.clone(),
+                            caret: after_caret,
+                        },
+                    });
+                }
+            }
+            (EditorBlock::FootnoteDef { edit, .. }, None) => {
+                let after_caret = edit.focus.min(edit.text.len());
+                let after_focus = Some(history::FocusAnchor::FootnoteDef {
+                    block_id,
+                    caret: after_caret,
+                });
+                if let Some(PendingEditSnapshot {
+                    block_id: snap_id,
+                    target:
+                        PendingEditTarget::FootnoteDef {
+                            text: before_text,
+                            marks: before_marks,
+                            caret: before_caret,
+                        },
+                }) = pending
+                    && *snap_id == block_id
+                {
+                    let (start, removed, inserted) =
+                        history::diff_source_text(before_text, &edit.text);
+                    let marks_changed = before_marks.as_slice() != edit.marks();
+                    if !removed.is_empty() || !inserted.is_empty() || marks_changed {
+                        before_text.replace_range(start..start + removed.len(), &inserted);
+                        let marks = if marks_changed {
+                            let prev = std::mem::replace(before_marks, edit.marks().to_vec());
+                            Some((prev, before_marks.clone()))
+                        } else {
+                            None
+                        };
+                        history.push(history::HistoryEntry {
+                            before_rev,
+                            after_rev: edit_rev,
+                            op: history::HistoryOp::RichText {
+                                index: idx,
+                                block_id,
+                                start,
+                                removed,
+                                inserted,
+                                marks,
+                            },
+                            before_focus: Some(history::FocusAnchor::FootnoteDef {
+                                block_id,
+                                caret: *before_caret,
+                            }),
+                            after_focus,
+                            coalesce_key: coalesce.then_some(block_id),
+                            timestamp_ms: now_ms(),
+                        });
+                    }
+                    *before_caret = after_caret;
+                } else {
+                    *pending = Some(PendingEditSnapshot {
+                        block_id,
+                        target: PendingEditTarget::FootnoteDef {
+                            text: edit.text.clone(),
+                            marks: edit.marks().to_vec(),
                             caret: after_caret,
                         },
                     });
@@ -2332,6 +2582,51 @@ impl OpenDocument {
                     None
                 }
             }
+            Some(history::FocusAnchor::Frontmatter { block_id, caret }) => {
+                if let Some(EditorBlock::Frontmatter { edit, .. }) =
+                    self.blocks.materialize_by_id_mut(block_id)
+                {
+                    let clamped = edit.text.floor_char_boundary(caret.min(edit.text.len()));
+                    edit.set_caret(clamped);
+                    edit.focused = true;
+                    self.collapsed_frontmatter.retain(|id| *id != block_id);
+                    self.focused_block = Some(block_id);
+                    self.active_frontmatter_block = Some(block_id);
+                    self.bump_block_rev(block_id);
+                    Some(format!("frontmatter-editor-{block_id}/input"))
+                } else {
+                    None
+                }
+            }
+            Some(history::FocusAnchor::MathBlock { block_id, caret }) => {
+                if let Some(EditorBlock::MathBlock { edit, .. }) =
+                    self.blocks.materialize_by_id_mut(block_id)
+                {
+                    let clamped = edit.text.floor_char_boundary(caret.min(edit.text.len()));
+                    edit.set_caret(clamped);
+                    edit.focused = true;
+                    self.focused_block = Some(block_id);
+                    self.active_math_block = Some(block_id);
+                    self.bump_block_rev(block_id);
+                    Some(format!("math-editor-{block_id}/input"))
+                } else {
+                    None
+                }
+            }
+            Some(history::FocusAnchor::FootnoteDef { block_id, caret }) => {
+                if let Some(EditorBlock::FootnoteDef { edit, .. }) =
+                    self.blocks.materialize_by_id_mut(block_id)
+                {
+                    let clamped = edit.text.floor_char_boundary(caret.min(edit.text.len()));
+                    edit.set_caret(clamped);
+                    edit.focused = true;
+                    self.focused_block = Some(block_id);
+                    self.bump_block_rev(block_id);
+                    Some(format!("footnote-block-{block_id}"))
+                } else {
+                    None
+                }
+            }
             Some(history::FocusAnchor::Table {
                 block_id,
                 cell: (r, c),
@@ -2543,6 +2838,9 @@ impl OpenDocument {
             Some(
                 history::FocusAnchor::Rich { block_id, .. }
                 | history::FocusAnchor::Code { block_id, .. }
+                | history::FocusAnchor::Frontmatter { block_id, .. }
+                | history::FocusAnchor::MathBlock { block_id, .. }
+                | history::FocusAnchor::FootnoteDef { block_id, .. }
                 | history::FocusAnchor::Table { block_id, .. },
             ) => {
                 if let Some(idx) = self.blocks.position_by_id(block_id)
@@ -2718,7 +3016,10 @@ impl OpenDocument {
                     *block_id,
                     self.cached_text_scale,
                     |block| {
-                        let EditorBlock::Code { edit, .. } = block else {
+                        let (EditorBlock::Code { edit, .. }
+                        | EditorBlock::Frontmatter { edit, .. }
+                        | EditorBlock::MathBlock { edit, .. }) = block
+                        else {
                             return false;
                         };
                         Self::apply_text_delta_to_edit(edit, *start, remove_len, insert, None)
@@ -2763,7 +3064,9 @@ impl OpenDocument {
                     *block_id,
                     self.cached_text_scale,
                     |block| {
-                        let EditorBlock::Rich { edit, .. } = block else {
+                        let (EditorBlock::Rich { edit, .. }
+                        | EditorBlock::FootnoteDef { edit, .. }) = block
+                        else {
                             return false;
                         };
                         Self::apply_text_delta_to_edit(
@@ -2870,6 +3173,9 @@ impl OpenDocument {
             Some(
                 history::FocusAnchor::Rich { block_id, .. }
                 | history::FocusAnchor::Code { block_id, .. }
+                | history::FocusAnchor::Frontmatter { block_id, .. }
+                | history::FocusAnchor::MathBlock { block_id, .. }
+                | history::FocusAnchor::FootnoteDef { block_id, .. }
                 | history::FocusAnchor::Table { block_id, .. },
             ) => self.blocks.position_by_id(block_id),
             Some(history::FocusAnchor::Source { .. }) | None => {
@@ -3192,8 +3498,52 @@ impl OpenDocument {
         self.focused_gutter_block = None;
         self.focused_table_toolbar = None;
         self.active_code_block = None;
+        self.active_frontmatter_block = None;
+        self.active_math_block = None;
         self.close_floating_overlays();
         self.block_drag = None;
+    }
+
+    pub(crate) fn toggle_frontmatter_collapsed(&mut self, block_id: u64) {
+        if let Some(pos) = self
+            .collapsed_frontmatter
+            .iter()
+            .position(|&id| id == block_id)
+        {
+            self.collapsed_frontmatter.remove(pos);
+        } else {
+            self.collapsed_frontmatter.push(block_id);
+            if self.active_frontmatter_block == Some(block_id) {
+                self.active_frontmatter_block = None;
+            }
+        }
+        self.bump_block_rev(block_id);
+    }
+
+    pub(crate) fn jump_to_footnote_def(&mut self, label: &str, tx: &mut Tx) -> bool {
+        let Some(block_id) = self.blocks.find_footnote_def_id(label) else {
+            return false;
+        };
+        if let Some(idx) = self.blocks.position_by_id(block_id)
+            && let Some(row_key) = self.cached_row_keys.get(idx).cloned()
+        {
+            tx.scroll_center_in("document-scroll", row_key);
+        }
+        self.bump_block_rev(block_id);
+        true
+    }
+
+    pub(crate) fn jump_to_footnote_ref(&mut self, label: &str, tx: &mut Tx) -> bool {
+        let Some(block_id) = self.blocks.find_footnote_ref_block_id(label) else {
+            return false;
+        };
+        if let Some(idx) = self.blocks.position_by_id(block_id)
+            && let Some(row_key) = self.cached_row_keys.get(idx).cloned()
+        {
+            tx.scroll_center_in("document-scroll", row_key);
+        }
+        self.bump_block_rev(block_id);
+        true
     }
 
     pub(crate) fn open_image_editor(&mut self, block_id: u64, field: ImageEditorField) -> bool {
@@ -3229,6 +3579,8 @@ impl OpenDocument {
         self.selection_drag = None;
         self.blocks.clear_focus();
         self.active_code_block = None;
+        self.active_frontmatter_block = None;
+        self.active_math_block = None;
         self.focused_gutter_block = None;
         self.focused_table_toolbar = None;
         self.close_floating_overlays();
@@ -3476,6 +3828,8 @@ impl OpenDocument {
         self.focused_block = Some(block_id);
         self.focused_table_toolbar = None;
         self.active_code_block = None;
+        self.active_frontmatter_block = None;
+        self.active_math_block = None;
         self.link_popover = None;
         self.format_block_picker = false;
         self.code_lang_picker = None;
@@ -3556,7 +3910,14 @@ impl OpenDocument {
         if self.active_code_block == Some(removed_id) {
             self.active_code_block = None;
         }
+        if self.active_frontmatter_block == Some(removed_id) {
+            self.active_frontmatter_block = None;
+        }
+        if self.active_math_block == Some(removed_id) {
+            self.active_math_block = None;
+        }
         self.expanded_code.retain(|id| *id != removed_id);
+        self.collapsed_frontmatter.retain(|id| *id != removed_id);
         if self.copied_block == Some(removed_id) {
             self.copied_block = None;
         }
@@ -3582,6 +3943,18 @@ impl OpenDocument {
             {
                 self.active_code_block = None;
             }
+            if let Some(id) = self.active_frontmatter_block
+                && removed_ids.contains(&id)
+            {
+                self.active_frontmatter_block = None;
+            }
+            if let Some(id) = self.active_math_block
+                && removed_ids.contains(&id)
+            {
+                self.active_math_block = None;
+            }
+            self.collapsed_frontmatter
+                .retain(|id| !removed_ids.contains(id));
             if let Some(id) = self.copied_block
                 && removed_ids.contains(&id)
             {
@@ -3605,7 +3978,19 @@ impl OpenDocument {
         {
             self.active_code_block = None;
         }
+        if let Some(id) = self.active_frontmatter_block
+            && removed_set.contains(&id)
+        {
+            self.active_frontmatter_block = None;
+        }
+        if let Some(id) = self.active_math_block
+            && removed_set.contains(&id)
+        {
+            self.active_math_block = None;
+        }
         self.expanded_code.retain(|id| !removed_set.contains(id));
+        self.collapsed_frontmatter
+            .retain(|id| !removed_set.contains(id));
         if let Some(id) = self.copied_block
             && removed_set.contains(&id)
         {
@@ -4746,6 +5131,85 @@ impl OpenDocument {
                 self.finish_splice_history(tok, idx + 1);
                 tx.focus(format!("code-editor-{code_id}/input"), false);
             }
+            SlashCommand::MathBlock => {
+                let math_id = self.alloc_block_id();
+                let mut edit = TextEdit::new(math::DEFAULT_MATH_TEMPLATE);
+                let len = edit.text.len();
+                edit.set_caret(len);
+                edit.focused = true;
+                self.blocks
+                    .replace_block(idx, EditorBlock::MathBlock { id: math_id, edit });
+                self.focused_block = Some(math_id);
+                self.active_code_block = None;
+                self.active_frontmatter_block = None;
+                self.active_math_block = Some(math_id);
+                self.refresh_block_metadata();
+                self.mark_blocks_modified();
+                self.finish_splice_history(tok, idx + 1);
+                tx.focus(format!("math-editor-{math_id}/input"), false);
+            }
+            SlashCommand::Frontmatter => {
+                // If the document already starts with YAML frontmatter, focus it and remove the slash trigger block if empty.
+                if let Some(existing_id) = self.blocks.id_at(0)
+                    && matches!(
+                        self.blocks.with_block(0, self.focused_block, |b| matches!(
+                            b,
+                            EditorBlock::Frontmatter { .. }
+                        )),
+                        Some(true)
+                    )
+                {
+                    if let Some(EditorBlock::Frontmatter { edit, .. }) =
+                        self.blocks.materialize_by_id_mut(existing_id)
+                    {
+                        edit.focused = true;
+                    }
+                    self.collapsed_frontmatter.retain(|id| *id != existing_id);
+                    self.focused_block = Some(existing_id);
+                    self.active_code_block = None;
+                    self.active_math_block = None;
+                    self.active_frontmatter_block = Some(existing_id);
+                    self.bump_block_rev(existing_id);
+                    self.finish_splice_history(tok, idx + 1);
+                    tx.focus(format!("frontmatter-editor-{existing_id}/input"), false);
+                    return;
+                }
+                let fm_id = self.alloc_block_id();
+                let mut edit = TextEdit::new(DEFAULT_FRONTMATTER_TEMPLATE);
+                let len = edit.text.len();
+                edit.set_caret(len);
+                edit.focused = true;
+                if idx == 0 {
+                    self.blocks
+                        .replace_block(0, EditorBlock::Frontmatter { id: fm_id, edit });
+                    self.focused_block = Some(fm_id);
+                    self.active_code_block = None;
+                    self.active_math_block = None;
+                    self.active_frontmatter_block = Some(fm_id);
+                    self.refresh_block_metadata();
+                    self.mark_blocks_modified();
+                    self.finish_splice_history(tok, 1);
+                } else {
+                    // Replace the slash trigger with an empty paragraph and insert frontmatter at the top.
+                    self.finish_splice_history(tok, idx + 1);
+                    let top_tok = self.begin_splice_history(0, 0);
+                    if let Some(EditorBlock::Rich { edit: r_edit, .. }) =
+                        self.blocks.materialize_mut(idx)
+                    {
+                        *r_edit = new_rich_edit("", Vec::new());
+                    }
+                    self.blocks
+                        .insert_block(0, EditorBlock::Frontmatter { id: fm_id, edit });
+                    self.focused_block = Some(fm_id);
+                    self.active_code_block = None;
+                    self.active_math_block = None;
+                    self.active_frontmatter_block = Some(fm_id);
+                    self.refresh_block_metadata();
+                    self.mark_blocks_modified();
+                    self.finish_splice_history(top_tok, 1);
+                }
+                tx.focus(format!("frontmatter-editor-{fm_id}/input"), false);
+            }
             SlashCommand::Rule => {
                 let rule_id = self.alloc_block_id();
                 self.blocks
@@ -4790,6 +5254,8 @@ impl OpenDocument {
                     SlashCommand::Quote => RichBlockKind::Quote { heading: None },
                     SlashCommand::CodeBlock
                     | SlashCommand::Mermaid
+                    | SlashCommand::MathBlock
+                    | SlashCommand::Frontmatter
                     | SlashCommand::Table
                     | SlashCommand::Rule => unreachable!(),
                 };
@@ -4970,7 +5436,11 @@ impl OpenDocument {
                 if let Some(fid) = self.focused_block {
                     self.blocks
                         .with_block_by_id(fid, self.focused_block, |b| match b {
-                            EditorBlock::Rich { edit, .. } | EditorBlock::Code { edit, .. } => {
+                            EditorBlock::Rich { edit, .. }
+                            | EditorBlock::Code { edit, .. }
+                            | EditorBlock::Frontmatter { edit, .. }
+                            | EditorBlock::MathBlock { edit, .. }
+                            | EditorBlock::FootnoteDef { edit, .. } => {
                                 let s = edit.selected();
                                 (!s.is_empty()).then(|| s.to_owned())
                             }
@@ -5270,6 +5740,22 @@ impl OpenDocument {
                     tx.scroll_center_highlight_in("document-scroll", row_key, "find-active-match");
                 }
             }
+            MatchLocation::Frontmatter {
+                block_id,
+                block_index,
+                ..
+            } => {
+                self.collapsed_frontmatter.retain(|id| *id != block_id);
+                if let Some(row_key) = self.cached_row_keys.get(block_index).cloned() {
+                    tx.scroll_center_in("document-scroll", row_key);
+                }
+            }
+            MatchLocation::MathBlock { block_index, .. }
+            | MatchLocation::FootnoteDef { block_index, .. } => {
+                if let Some(row_key) = self.cached_row_keys.get(block_index).cloned() {
+                    tx.scroll_center_in("document-scroll", row_key);
+                }
+            }
             MatchLocation::Rich { block_index, .. }
             | MatchLocation::TableCell { block_index, .. } => {
                 if let Some(row_key) = self.cached_row_keys.get(block_index).cloned() {
@@ -5369,6 +5855,21 @@ impl OpenDocument {
                 block_index,
                 range,
             }
+            | MatchLocation::Frontmatter {
+                block_id,
+                block_index,
+                range,
+            }
+            | MatchLocation::MathBlock {
+                block_id,
+                block_index,
+                range,
+            }
+            | MatchLocation::FootnoteDef {
+                block_id,
+                block_index,
+                range,
+            }
             | MatchLocation::Html {
                 block_id,
                 block_index,
@@ -5382,7 +5883,11 @@ impl OpenDocument {
                     return false;
                 };
                 let applied_len = match block {
-                    EditorBlock::Rich { edit, .. } | EditorBlock::Code { edit, .. } => {
+                    EditorBlock::Rich { edit, .. }
+                    | EditorBlock::Code { edit, .. }
+                    | EditorBlock::Frontmatter { edit, .. }
+                    | EditorBlock::MathBlock { edit, .. }
+                    | EditorBlock::FootnoteDef { edit, .. } => {
                         if range.end <= edit.text.len()
                             && edit.text.is_char_boundary(range.start)
                             && edit.text.is_char_boundary(range.end)
@@ -5592,6 +6097,9 @@ impl OpenDocument {
                     match (entry, loc) {
                         (BlockBatch::Linear(list), MatchLocation::Rich { range, .. })
                         | (BlockBatch::Linear(list), MatchLocation::Code { range, .. })
+                        | (BlockBatch::Linear(list), MatchLocation::Frontmatter { range, .. })
+                        | (BlockBatch::Linear(list), MatchLocation::MathBlock { range, .. })
+                        | (BlockBatch::Linear(list), MatchLocation::FootnoteDef { range, .. })
                         | (BlockBatch::Linear(list), MatchLocation::Html { range, .. }) => {
                             list.push(range.clone());
                         }
@@ -5625,7 +6133,10 @@ impl OpenDocument {
                     let mut changed = false;
                     match (block_mut, batch) {
                         (EditorBlock::Rich { edit, .. }, BlockBatch::Linear(ranges))
-                        | (EditorBlock::Code { edit, .. }, BlockBatch::Linear(ranges)) => {
+                        | (EditorBlock::Code { edit, .. }, BlockBatch::Linear(ranges))
+                        | (EditorBlock::Frontmatter { edit, .. }, BlockBatch::Linear(ranges))
+                        | (EditorBlock::MathBlock { edit, .. }, BlockBatch::Linear(ranges))
+                        | (EditorBlock::FootnoteDef { edit, .. }, BlockBatch::Linear(ranges)) => {
                             changed = replace_text_edit_ranges_linear_with(
                                 edit,
                                 &ranges,
@@ -5747,6 +6258,7 @@ impl OpenDocument {
         self.selection_drag = None;
         self.copied_block = None;
         self.expanded_code.clear();
+        self.collapsed_frontmatter.clear();
         self.slash_dismissed_block = None;
         self.slash_selected = 0;
         self.clear_editor_focus();
@@ -5966,8 +6478,7 @@ pub(crate) fn fnv1a(text: &str) -> u64 {
 }
 
 pub(crate) fn parse_headings(source: &str) -> Vec<ParsedHeading> {
-    let options =
-        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    let options = crate::rich_md::markdown_options();
     let mut found = Vec::new();
     let mut container_depth = 0usize;
     let mut current: Option<ParsedHeading> = None;
@@ -5982,8 +6493,20 @@ pub(crate) fn parse_headings(source: &str) -> Vec<ParsedHeading> {
                     offset,
                 });
             }
-            Event::Start(Tag::BlockQuote(_) | Tag::List(_) | Tag::Item) => container_depth += 1,
-            Event::End(TagEnd::BlockQuote(_) | TagEnd::List(_) | TagEnd::Item) => {
+            Event::Start(
+                Tag::BlockQuote(_)
+                | Tag::List(_)
+                | Tag::Item
+                | Tag::MetadataBlock(_)
+                | Tag::FootnoteDefinition(_),
+            ) => container_depth += 1,
+            Event::End(
+                TagEnd::BlockQuote(_)
+                | TagEnd::List(_)
+                | TagEnd::Item
+                | TagEnd::MetadataBlock(_)
+                | TagEnd::FootnoteDefinition,
+            ) => {
                 container_depth -= 1;
             }
             Event::End(TagEnd::Heading(_)) => {
@@ -6098,6 +6621,33 @@ fn collect_block_matches(
                     });
                 }
             });
+        }
+        SearchableBlock::Frontmatter { id, text } => {
+            for range in prepared.find_matches(text) {
+                out.push(MatchLocation::Frontmatter {
+                    block_id: id,
+                    block_index,
+                    range,
+                });
+            }
+        }
+        SearchableBlock::MathBlock { id, text } => {
+            for range in prepared.find_matches(text) {
+                out.push(MatchLocation::MathBlock {
+                    block_id: id,
+                    block_index,
+                    range,
+                });
+            }
+        }
+        SearchableBlock::FootnoteDef { id, text } => {
+            for range in prepared.find_matches(text) {
+                out.push(MatchLocation::FootnoteDef {
+                    block_id: id,
+                    block_index,
+                    range,
+                });
+            }
         }
         SearchableBlock::Html { id, text } => {
             for range in prepared.find_matches(text) {

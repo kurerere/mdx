@@ -505,6 +505,29 @@ fn editor_block_to_html(block: &EditorBlock) -> String {
             out.push_str("</code></pre>");
             out
         }
+        EditorBlock::Frontmatter { edit, .. } => {
+            let mut out = String::with_capacity(edit.text.len() + 40);
+            out.push_str("<pre><code class=\"language-yaml\">");
+            push_escaped_html(&mut out, &edit.text);
+            out.push_str("</code></pre>");
+            out
+        }
+        EditorBlock::MathBlock { edit, .. } => {
+            let mut out = String::with_capacity(edit.text.len() + 40);
+            out.push_str("<pre><code class=\"language-math\">");
+            push_escaped_html(&mut out, &edit.text);
+            out.push_str("</code></pre>");
+            out
+        }
+        EditorBlock::FootnoteDef { label, edit, .. } => {
+            let mut out = String::with_capacity(edit.text.len() + label.len() + 32);
+            out.push_str("<p><sup>");
+            push_escaped_html(&mut out, label);
+            out.push_str("</sup> ");
+            push_escaped_html(&mut out, &edit.text);
+            out.push_str("</p>");
+            out
+        }
         EditorBlock::Image {
             alt, url, title, ..
         } => {

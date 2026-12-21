@@ -49,6 +49,21 @@ pub(crate) enum MatchLocation {
         block_index: usize,
         range: Range<usize>,
     },
+    Frontmatter {
+        block_id: u64,
+        block_index: usize,
+        range: Range<usize>,
+    },
+    MathBlock {
+        block_id: u64,
+        block_index: usize,
+        range: Range<usize>,
+    },
+    FootnoteDef {
+        block_id: u64,
+        block_index: usize,
+        range: Range<usize>,
+    },
 }
 
 impl MatchLocation {
@@ -58,7 +73,10 @@ impl MatchLocation {
             Self::Rich { block_id, .. }
             | Self::Code { block_id, .. }
             | Self::TableCell { block_id, .. }
-            | Self::Html { block_id, .. } => Some(*block_id),
+            | Self::Html { block_id, .. }
+            | Self::Frontmatter { block_id, .. }
+            | Self::MathBlock { block_id, .. }
+            | Self::FootnoteDef { block_id, .. } => Some(*block_id),
         }
     }
 
@@ -68,7 +86,10 @@ impl MatchLocation {
             Self::Rich { block_index, .. }
             | Self::Code { block_index, .. }
             | Self::TableCell { block_index, .. }
-            | Self::Html { block_index, .. } => Some(*block_index),
+            | Self::Html { block_index, .. }
+            | Self::Frontmatter { block_index, .. }
+            | Self::MathBlock { block_index, .. }
+            | Self::FootnoteDef { block_index, .. } => Some(*block_index),
         }
     }
 
@@ -78,7 +99,10 @@ impl MatchLocation {
             | Self::Rich { range, .. }
             | Self::Code { range, .. }
             | Self::TableCell { range, .. }
-            | Self::Html { range, .. } => range.clone(),
+            | Self::Html { range, .. }
+            | Self::Frontmatter { range, .. }
+            | Self::MathBlock { range, .. }
+            | Self::FootnoteDef { range, .. } => range.clone(),
         }
     }
 }
@@ -100,6 +124,9 @@ fn match_sig_step(mut h: u64, loc: &MatchLocation) -> u64 {
             row, col, range, ..
         } => (3u64, *row, *col, range),
         MatchLocation::Html { range, .. } => (4u64, 0usize, 0usize, range),
+        MatchLocation::Frontmatter { range, .. } => (5u64, 0usize, 0usize, range),
+        MatchLocation::MathBlock { range, .. } => (6u64, 0usize, 0usize, range),
+        MatchLocation::FootnoteDef { range, .. } => (7u64, 0usize, 0usize, range),
         MatchLocation::Source { .. } => unreachable!(),
     };
     for val in [
@@ -405,7 +432,11 @@ impl FindReplaceState {
             .iter()
             .enumerate()
             .filter_map(|(offset, loc)| match loc {
-                MatchLocation::Rich { range, .. } | MatchLocation::Code { range, .. } => {
+                MatchLocation::Rich { range, .. }
+                | MatchLocation::Code { range, .. }
+                | MatchLocation::Frontmatter { range, .. }
+                | MatchLocation::MathBlock { range, .. }
+                | MatchLocation::FootnoteDef { range, .. } => {
                     Some((range.start, range.end, base + offset == self.current))
                 }
                 _ => None,
@@ -1948,6 +1979,9 @@ mod tests {
                     row, col, range, ..
                 } => (3u64, *row, *col, range),
                 MatchLocation::Html { range, .. } => (4u64, 0usize, 0usize, range),
+                MatchLocation::Frontmatter { range, .. } => (5u64, 0usize, 0usize, range),
+                MatchLocation::MathBlock { range, .. } => (6u64, 0usize, 0usize, range),
+                MatchLocation::FootnoteDef { range, .. } => (7u64, 0usize, 0usize, range),
                 MatchLocation::Source { .. } => unreachable!(),
             };
             for val in [
