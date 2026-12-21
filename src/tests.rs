@@ -11852,10 +11852,8 @@ let c = 3;
             doc.rich_field_doc_rects
                 .insert(trailing_id, [0.0, 240.0, 400.0, 24.0]);
 
-            doc.table_cell_doc_rects
-                .insert((table_id, 0, 0), [0.0, 150.0, 200.0, 30.0]);
-            doc.table_cell_doc_rects
-                .insert((trailing_id, 0, 0), [0.0, 240.0, 200.0, 30.0]);
+            doc.record_table_cell_doc_rect(table_id, 0, 0, [0.0, 150.0, 200.0, 30.0]);
+            doc.record_table_cell_doc_rect(trailing_id, 0, 0, [0.0, 240.0, 200.0, 30.0]);
 
             doc.block_doc_y.insert(heading_id, 0.0);
             doc.block_doc_y.insert(para_id, 40.0);
@@ -11889,7 +11887,7 @@ let c = 3;
         assert!(!doc.block_doc_y.contains_key(&para_id));
         assert!(doc.block_rects.contains_key(&trailing_id));
         assert!(doc.rich_field_doc_rects.contains_key(&trailing_id));
-        assert!(doc.table_cell_doc_rects.contains_key(&(table_id, 0, 0)));
+        assert!(doc.table_cell_window_rect(table_id, 0, 0).is_some());
         assert!(doc.block_doc_y.contains_key(&trailing_id));
         let matches_after_undo = doc.find_replace.matches.clone();
         doc.refresh_find_matches();
@@ -11944,8 +11942,10 @@ let c = 3;
         );
         assert!(!doc.block_rects.contains_key(&table_id));
         assert!(!doc.block_doc_y.contains_key(&table_id));
-        assert!(!doc.table_cell_doc_rects.contains_key(&(table_id, 0, 0)));
-        assert!(doc.table_cell_doc_rects.contains_key(&(trailing_id, 0, 0)));
+        assert!(!doc.table_cell_doc_rects.contains_key(&table_id));
+        assert!(doc.table_cell_window_rect(table_id, 0, 0).is_none());
+        assert!(doc.table_cell_doc_rects.contains_key(&trailing_id));
+        assert!(doc.table_cell_window_rect(trailing_id, 0, 0).is_some());
         assert!(doc.block_rects.contains_key(&trailing_id));
         let matches_after_table_undo = doc.find_replace.matches.clone();
         doc.refresh_find_matches();
@@ -16500,6 +16500,368 @@ let c = 3;
             0,
             "release after multi-cell drag must schedule zero view rebuilds"
         );
+    }
+
+    fn legacy_hit_test_table_cell(
+        flat: &std::collections::HashMap<(u64, usize, usize), [f32; 4]>,
+        canvas_y: f32,
+        block_id: u64,
+        wx: f32,
+        wy: f32,
+    ) -> Option<(usize, usize, [f32; 4])> {
+        let mut candidates: Vec<(usize, usize, [f32; 4])> = flat
+            .iter()
+            .filter(|((id, _, _), _)| *id == block_id)
+            .map(|((_, r, c), rect)| (*r, *c, [rect[0], rect[1] + canvas_y, rect[2], rect[3]]))
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        candidates.sort_unstable_by_key(|(r, c, _)| (*r, *c));
+        for &(r, c, rect) in &candidates {
+            if wx >= rect[0] && wx <= rect[0] + rect[2] && wy >= rect[1] && wy <= rect[1] + rect[3]
+            {
+                return Some((r, c, rect));
+            }
+        }
+        let mut best: Option<(f32, usize, usize, [f32; 4])> = None;
+        for (r, c, rect) in candidates {
+            let dx = (rect[0] - wx).max(wx - (rect[0] + rect[2])).max(0.0);
+            let dy = (rect[1] - wy).max(wy - (rect[1] + rect[3])).max(0.0);
+            let dist = dy * 1000.0 + dx;
+            if best.is_none_or(|(bd, ..)| dist < bd) {
+                best = Some((dist, r, c, rect));
+            }
+        }
+        best.map(|(_, r, c, rect)| (r, c, rect))
+    }
+
+    #[test]
+    fn table_cell_hit_test_matches_legacy_for_exact_dividers_and_out_of_bounds() {
+        let mut doc = OpenDocument::new(
+            "| A | B | C |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |\n".into(),
+            DocumentOrigin::File(PathBuf::from("test.md")),
+        );
+        doc.canvas_y = 40.0;
+        let block_id = 42u64;
+        let row_bounds: [[f32; 2]; 4] =
+            [[100.0, 30.0], [131.0, 28.0], [160.0, 44.0], [205.0, 28.0]];
+        let col_bounds: [[f32; 2]; 3] = [[50.0, 100.0], [151.0, 120.0], [272.0, 80.0]];
+
+        let mut flat = std::collections::HashMap::new();
+        for (r, &[y_doc, h]) in row_bounds.iter().enumerate() {
+            for (c, &[x, w]) in col_bounds.iter().enumerate() {
+                let rect = [x, y_doc, w, h];
+                doc.record_table_cell_doc_rect(block_id, r, c, rect);
+                flat.insert((block_id, r, c), rect);
+            }
+        }
+        assert!(
+            doc.table_cell_doc_rects[&block_id]
+                .rows
+                .is_binary_searchable()
+        );
+        assert!(
+            doc.table_cell_doc_rects[&block_id]
+                .cols
+                .is_binary_searchable()
+        );
+
+        // Check O(1) window rect reconstruction.
+        for (r, &[y_doc, h]) in row_bounds.iter().enumerate() {
+            for (c, &[x, w]) in col_bounds.iter().enumerate() {
+                assert_eq!(
+                    doc.table_cell_window_rect(block_id, r, c),
+                    Some([x, y_doc + doc.canvas_y, w, h])
+                );
+            }
+        }
+        assert_eq!(doc.table_cell_window_rect(block_id, 4, 0), None);
+        assert_eq!(doc.table_cell_window_rect(block_id, 0, 3), None);
+        assert_eq!(doc.table_cell_window_rect(999, 0, 0), None);
+
+        // Probe exact interiors, all boundaries, divider gaps (including exact midpoints),
+        // and out-of-bounds coordinates on all four sides and corners.
+        let xs = [
+            -20.0, 0.0, 49.5, 50.0, 100.0, 150.0, 150.25, 150.5, 150.75, 151.0, 200.0, 271.0,
+            271.5, 271.75, 272.0, 352.0, 400.0,
+        ];
+        let ys = [
+            0.0, 139.0, 140.0, 155.0, 170.0, 170.25, 170.5, 170.75, 171.0, 199.0, 199.5, 200.0,
+            244.0, 244.5, 244.75, 245.0, 273.0, 350.0,
+        ];
+        for &wx in &xs {
+            for &wy in &ys {
+                let got = doc.hit_test_table_cell(block_id, wx, wy);
+                let expected = legacy_hit_test_table_cell(&flat, doc.canvas_y, block_id, wx, wy);
+                assert_eq!(got, expected, "mismatch at ({wx}, {wy})");
+            }
+        }
+
+        // Verify equal-distance midpoint tie-breaking explicitly picks lowest (r, c).
+        let (r, c, _) = doc.hit_test_table_cell(block_id, 150.5, 170.5).unwrap();
+        assert_eq!((r, c), (0, 0));
+    }
+
+    #[test]
+    fn table_cell_hit_test_handles_horizontal_scroll_and_recovers_binary_search() {
+        let mut doc = OpenDocument::new(
+            "| A | B | C |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n".into(),
+            DocumentOrigin::File(PathBuf::from("scroll.md")),
+        );
+        doc.canvas_y = 32.0;
+        let block_id = 7u64;
+
+        // Initial un-scrolled layout pass.
+        for r in 0..2 {
+            let y_doc = r as f32 * 31.0;
+            for c in 0..3 {
+                let x = 20.0 + c as f32 * 101.0;
+                doc.record_table_cell_doc_rect(block_id, r, c, [x, y_doc, 100.0, 30.0]);
+            }
+        }
+        assert!(
+            doc.table_cell_doc_rects[&block_id]
+                .cols
+                .is_binary_searchable()
+        );
+
+        // Simulate scrolling right by 150px (so col 0 shifts to negative window X).
+        // Also simulate scrolling back left so cols temporarily violate order mid-pass
+        // before recovering to monotonic order once all columns finish updating.
+        let mut flat = std::collections::HashMap::new();
+        for &scroll_x in &[-150.0f32, 60.0f32] {
+            flat.clear();
+            for r in 0..2 {
+                let y_doc = r as f32 * 31.0;
+                for c in 0..3 {
+                    let x = 20.0 + c as f32 * 101.0 + scroll_x;
+                    let rect = [x, y_doc, 100.0, 30.0];
+                    doc.record_table_cell_doc_rect(block_id, r, c, rect);
+                    flat.insert((block_id, r, c), rect);
+                }
+            }
+            assert!(
+                doc.table_cell_doc_rects[&block_id]
+                    .cols
+                    .is_binary_searchable(),
+                "cols should recover binary-searchable state after full pass at scroll_x={scroll_x}"
+            );
+            for &wx in &[-200.0, -130.0, -29.5, 0.0, 50.0, 180.0, 400.0] {
+                for &wy in &[10.0, 40.0, 62.5, 80.0, 120.0] {
+                    assert_eq!(
+                        doc.hit_test_table_cell(block_id, wx, wy),
+                        legacy_hit_test_table_cell(&flat, doc.canvas_y, block_id, wx, wy),
+                        "mismatch at scroll_x={scroll_x}, ({wx}, {wy})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn table_cell_hit_test_handles_sparse_and_unsorted_synthetic_bounds() {
+        let mut doc = OpenDocument::new(
+            "| A | B |\n| --- | --- |\n| 1 | 2 |\n".into(),
+            DocumentOrigin::File(PathBuf::from("sparse.md")),
+        );
+        doc.canvas_y = 10.0;
+
+        // Sparse single-cell insertion at (2, 3).
+        let sparse_id = 10u64;
+        doc.record_table_cell_doc_rect(sparse_id, 2, 3, [300.0, 200.0, 80.0, 24.0]);
+        assert!(
+            !doc.table_cell_doc_rects[&sparse_id]
+                .rows
+                .is_binary_searchable()
+        );
+        assert!(
+            !doc.table_cell_doc_rects[&sparse_id]
+                .cols
+                .is_binary_searchable()
+        );
+        assert_eq!(doc.table_cell_window_rect(sparse_id, 0, 0), None);
+        assert_eq!(
+            doc.table_cell_window_rect(sparse_id, 2, 3),
+            Some([300.0, 210.0, 80.0, 24.0])
+        );
+        assert_eq!(
+            doc.hit_test_table_cell(sparse_id, 0.0, 0.0),
+            Some((2, 3, [300.0, 210.0, 80.0, 24.0]))
+        );
+
+        // Unsorted / reversed synthetic coordinates fall back to linear scan.
+        let unsorted_id = 11u64;
+        doc.record_table_cell_doc_rect(unsorted_id, 0, 0, [200.0, 100.0, 50.0, 20.0]);
+        doc.record_table_cell_doc_rect(unsorted_id, 1, 1, [50.0, 40.0, 50.0, 20.0]);
+        assert!(
+            !doc.table_cell_doc_rects[&unsorted_id]
+                .rows
+                .is_binary_searchable()
+        );
+        assert!(
+            !doc.table_cell_doc_rects[&unsorted_id]
+                .cols
+                .is_binary_searchable()
+        );
+        assert_eq!(
+            doc.hit_test_table_cell(unsorted_id, 75.0, 60.0),
+            Some((1, 1, [50.0, 50.0, 50.0, 20.0]))
+        );
+        assert_eq!(
+            doc.hit_test_table_cell(unsorted_id, 225.0, 120.0),
+            Some((0, 0, [200.0, 110.0, 50.0, 20.0]))
+        );
+    }
+
+    #[test]
+    fn table_layout_rects_shrink_and_evict_are_isolated_per_table() {
+        let mut doc = OpenDocument::new(
+            "| A | B | C |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |\n".into(),
+            DocumentOrigin::File(PathBuf::from("shrink.md")),
+        );
+        doc.canvas_y = 20.0;
+        let t1 = 100u64;
+        let t2 = 200u64;
+
+        for r in 0..4 {
+            for c in 0..3 {
+                doc.record_table_cell_doc_rect(
+                    t1,
+                    r,
+                    c,
+                    [c as f32 * 101.0, r as f32 * 31.0, 100.0, 30.0],
+                );
+                doc.record_table_cell_doc_rect(
+                    t2,
+                    r,
+                    c,
+                    [c as f32 * 101.0, 500.0 + r as f32 * 31.0, 100.0, 30.0],
+                );
+            }
+        }
+
+        // Shrink t1 to 2x2: trailing rows/cols are removed from t1 only.
+        doc.sync_table_layout_dims(t1, 2, 2);
+        assert_eq!(doc.table_cell_doc_rects[&t1].rows.len(), 2);
+        assert_eq!(doc.table_cell_doc_rects[&t1].cols.len(), 2);
+        assert!(doc.table_cell_doc_rects[&t1].rows.is_binary_searchable());
+        assert!(doc.table_cell_doc_rects[&t1].cols.is_binary_searchable());
+        assert_eq!(doc.table_cell_window_rect(t1, 2, 0), None);
+        assert_eq!(doc.table_cell_window_rect(t1, 0, 2), None);
+        // Hit-test far below/right of t1 now clamps to (1, 1), not stale (3, 2).
+        let (r, c, _) = doc.hit_test_table_cell(t1, 999.0, 999.0).unwrap();
+        assert_eq!((r, c), (1, 1));
+        // t2 is untouched.
+        assert_eq!(doc.table_cell_doc_rects[&t2].rows.len(), 4);
+        assert_eq!(doc.table_cell_doc_rects[&t2].cols.len(), 3);
+        assert!(doc.table_cell_window_rect(t2, 3, 2).is_some());
+
+        // Evict t1 in O(1): only t1 is removed, t2 stays intact.
+        doc.evict_block_layout_cache(t1);
+        assert!(!doc.table_cell_doc_rects.contains_key(&t1));
+        assert!(doc.hit_test_table_cell(t1, 10.0, 30.0).is_none());
+        assert!(doc.table_cell_doc_rects.contains_key(&t2));
+        assert!(doc.hit_test_table_cell(t2, 10.0, 530.0).is_some());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_table_cell_hit_test_workloads() {
+        let workloads: &[(&str, usize, usize, usize)] = &[
+            ("1 table of 5x5", 1, 5, 5),
+            ("1 table of 50x5", 1, 50, 5),
+            ("1 table of 100x10", 1, 100, 10),
+            ("5 tables of 100x10", 5, 100, 10),
+            ("10 tables of 100x10", 10, 100, 10),
+        ];
+
+        for &(label, n_tables, rows, cols) in workloads {
+            let mut doc = OpenDocument::new(
+                "| A | B |\n| --- | --- |\n| 1 | 2 |\n".into(),
+                DocumentOrigin::File(PathBuf::from("bench.md")),
+            );
+            doc.canvas_y = 40.0;
+            let mut flat = std::collections::HashMap::with_capacity(n_tables * rows * cols);
+
+            for t in 0..n_tables {
+                let block_id = (t + 1) as u64;
+                let base_y = t as f32 * (rows as f32 * 31.0 + 100.0);
+                for r in 0..rows {
+                    let y_doc = base_y + r as f32 * 31.0;
+                    for c in 0..cols {
+                        let x = 20.0 + c as f32 * 101.0;
+                        let rect = [x, y_doc, 100.0, 30.0];
+                        doc.record_table_cell_doc_rect(block_id, r, c, rect);
+                        flat.insert((block_id, r, c), rect);
+                    }
+                }
+            }
+
+            let target_id = n_tables as u64;
+            let target_base_y = (n_tables - 1) as f32 * (rows as f32 * 31.0 + 100.0);
+            let probes = [
+                // Exact hit near middle
+                (
+                    20.0 + (cols / 2) as f32 * 101.0 + 50.0,
+                    doc.canvas_y + target_base_y + (rows / 2) as f32 * 31.0 + 15.0,
+                ),
+                // Hairline divider gap
+                (
+                    20.0 + (cols / 2) as f32 * 101.0 - 0.5,
+                    doc.canvas_y + target_base_y + (rows / 2) as f32 * 31.0 - 0.5,
+                ),
+                // Outside table
+                (
+                    9999.0,
+                    doc.canvas_y + target_base_y + rows as f32 * 31.0 + 50.0,
+                ),
+            ];
+
+            for &(wx, wy) in &probes {
+                assert_eq!(
+                    doc.hit_test_table_cell(target_id, wx, wy),
+                    legacy_hit_test_table_cell(&flat, doc.canvas_y, target_id, wx, wy)
+                );
+            }
+
+            let legacy_iters = if n_tables * rows * cols >= 5_000 {
+                500
+            } else {
+                2_000
+            };
+            let new_iters = 50_000;
+
+            let t0 = std::time::Instant::now();
+            let mut acc_legacy = 0usize;
+            for i in 0..legacy_iters {
+                let (wx, wy) = probes[i % probes.len()];
+                if let Some((r, c, _)) =
+                    legacy_hit_test_table_cell(&flat, doc.canvas_y, target_id, wx, wy)
+                {
+                    acc_legacy = acc_legacy.wrapping_add(r + c);
+                }
+            }
+            let legacy_us = t0.elapsed().as_secs_f64() * 1e6 / legacy_iters as f64;
+
+            let t1 = std::time::Instant::now();
+            let mut acc_new = 0usize;
+            for i in 0..new_iters {
+                let (wx, wy) = probes[i % probes.len()];
+                if let Some((r, c, _)) =
+                    std::hint::black_box(doc.hit_test_table_cell(target_id, wx, wy))
+                {
+                    acc_new = acc_new.wrapping_add(r + c);
+                }
+            }
+            let new_us = t1.elapsed().as_secs_f64() * 1e6 / new_iters as f64;
+            std::hint::black_box((acc_legacy, acc_new));
+
+            println!(
+                "BENCH {label:20}: legacy={legacy_us:7.3} us, new={new_us:6.4} us, speedup={:.1}x",
+                legacy_us / new_us.max(1e-9)
+            );
+        }
     }
 
     fn build_large_table_markdown(data_rows: usize, cols: usize) -> String {
