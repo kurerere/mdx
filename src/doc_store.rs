@@ -2,7 +2,7 @@ use std::borrow::Cow;
 #[cfg(test)]
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::io;
 use std::ops::Range;
@@ -717,6 +717,7 @@ pub(crate) struct BlockStore {
     ref_map: LinkRefMap,
     slots: Vec<BlockSlot>,
     id_to_index: HashMap<u64, usize>,
+    focused_candidates: HashSet<u64>,
     live_cache: RefCell<LazyBlockCache>,
     search_cache: RefCell<HashMap<u64, CachedSearchText>>,
     touched: bool,
@@ -727,6 +728,8 @@ pub(crate) struct BlockStore {
     searchable_block_visits: Cell<usize>,
     #[cfg(test)]
     raw_height_scans: Cell<usize>,
+    #[cfg(test)]
+    focus_clear_visits: Cell<usize>,
 }
 
 impl BlockStore {
@@ -737,6 +740,7 @@ impl BlockStore {
             ref_map: LinkRefMap::default(),
             slots: Vec::new(),
             id_to_index: HashMap::new(),
+            focused_candidates: HashSet::new(),
             live_cache: RefCell::new(LazyBlockCache::default()),
             search_cache: RefCell::new(HashMap::new()),
             touched: false,
@@ -747,6 +751,8 @@ impl BlockStore {
             searchable_block_visits: Cell::new(0),
             #[cfg(test)]
             raw_height_scans: Cell::new(0),
+            #[cfg(test)]
+            focus_clear_visits: Cell::new(0),
         }
     }
 
@@ -1456,6 +1462,7 @@ impl BlockStore {
             ref_map,
             slots,
             id_to_index,
+            focused_candidates: HashSet::new(),
             live_cache: RefCell::new(LazyBlockCache::default()),
             search_cache: RefCell::new(HashMap::new()),
             touched: false,
@@ -1466,6 +1473,8 @@ impl BlockStore {
             searchable_block_visits: Cell::new(0),
             #[cfg(test)]
             raw_height_scans: Cell::new(0),
+            #[cfg(test)]
+            focus_clear_visits: Cell::new(0),
         }
     }
 
@@ -1524,6 +1533,7 @@ impl BlockStore {
         self.ref_map.clear();
         self.slots.clear();
         self.id_to_index.clear();
+        self.focused_candidates.clear();
         self.live_cache.borrow_mut().clear();
         self.search_cache.borrow_mut().clear();
         self.touched = false;
@@ -1558,6 +1568,16 @@ impl BlockStore {
     #[cfg(test)]
     pub(crate) fn reset_searchable_block_visit_count(&self) {
         self.searchable_block_visits.set(0);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn focus_clear_visit_count(&self) -> usize {
+        self.focus_clear_visits.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_focus_clear_visit_count(&self) {
+        self.focus_clear_visits.set(0);
     }
 
     #[cfg(test)]
@@ -1935,7 +1955,12 @@ impl BlockStore {
             *slot = BlockSlot::Edited(Box::new(block));
         }
         match slot {
-            BlockSlot::Edited(block) => Some(block),
+            BlockSlot::Edited(block) => {
+                if is_focusable_block(block) {
+                    self.focused_candidates.insert(block.id());
+                }
+                Some(block)
+            }
             BlockSlot::Raw(_) => unreachable!(),
         }
     }
@@ -1974,13 +1999,19 @@ impl BlockStore {
                 cache.entries.remove(&id);
                 search_cache.remove(&id);
                 self.id_to_index.remove(&id);
+                self.focused_candidates.remove(&id);
                 removed_ids.push(id);
             }
         }
         let replacement_len = replacement.len();
         let replacement_slots: Vec<BlockSlot> = replacement
             .into_iter()
-            .map(|b| BlockSlot::Edited(Box::new(b)))
+            .map(|b| {
+                if block_has_focus(&b) {
+                    self.focused_candidates.insert(b.id());
+                }
+                BlockSlot::Edited(Box::new(b))
+            })
             .collect();
         self.slots.splice(pos..pos, replacement_slots);
         self.reindex_from(pos);
@@ -1993,6 +2024,9 @@ impl BlockStore {
 
     pub(crate) fn insert_block(&mut self, idx: usize, block: EditorBlock) {
         let pos = idx.min(self.slots.len());
+        if block_has_focus(&block) {
+            self.focused_candidates.insert(block.id());
+        }
         self.slots.insert(pos, BlockSlot::Edited(Box::new(block)));
         self.reindex_from(pos);
         self.touched = true;
@@ -2002,6 +2036,9 @@ impl BlockStore {
     pub(crate) fn push_block(&mut self, block: EditorBlock) {
         let pos = self.slots.len();
         let id = block.id();
+        if block_has_focus(&block) {
+            self.focused_candidates.insert(id);
+        }
         self.slots.push(BlockSlot::Edited(Box::new(block)));
         self.id_to_index.insert(id, pos);
         self.touched = true;
@@ -2018,6 +2055,12 @@ impl BlockStore {
             search_cache.remove(&new_id);
         }
         self.id_to_index.remove(&old_id);
+        self.focused_candidates.remove(&old_id);
+        if block_has_focus(&block) {
+            self.focused_candidates.insert(new_id);
+        } else {
+            self.focused_candidates.remove(&new_id);
+        }
         self.slots[idx] = BlockSlot::Edited(Box::new(block));
         self.id_to_index.insert(new_id, idx);
         self.touched = true;
@@ -2037,6 +2080,7 @@ impl BlockStore {
         self.live_cache.borrow_mut().entries.remove(&id);
         self.search_cache.borrow_mut().remove(&id);
         self.id_to_index.remove(&id);
+        self.focused_candidates.remove(&id);
         self.reindex_from(idx);
         self.touched = true;
         self.record_splice(idx, idx + 1, idx, &[id]);
@@ -2051,6 +2095,7 @@ impl BlockStore {
         let id = slot.id();
         self.search_cache.borrow_mut().remove(&id);
         self.id_to_index.remove(&id);
+        self.focused_candidates.remove(&id);
         self.reindex_from(idx);
         self.touched = true;
         self.record_splice(idx, idx + 1, idx, &[id]);
@@ -2109,18 +2154,23 @@ impl BlockStore {
     }
 
     pub(crate) fn clear_focus_except(&mut self, keep_id: Option<u64>) {
-        for slot in &mut self.slots {
-            if let BlockSlot::Edited(block) = slot
-                && Some(block.id()) != keep_id
+        for id in self.focused_candidates.drain() {
+            if Some(id) == keep_id {
+                continue;
+            }
+            if let Some(&idx) = self.id_to_index.get(&id)
+                && let Some(BlockSlot::Edited(block)) = self.slots.get_mut(idx)
             {
+                #[cfg(test)]
+                self.focus_clear_visits
+                    .set(self.focus_clear_visits.get() + 1);
                 clear_editor_block_focus(block);
             }
         }
-        let mut cache = self.live_cache.borrow_mut();
-        for (&id, entry) in &mut cache.entries {
-            if Some(id) != keep_id {
-                clear_editor_block_focus(&mut entry.block);
-            }
+        if let Some(id) = keep_id
+            && self.id_to_index.contains_key(&id)
+        {
+            self.focused_candidates.insert(id);
         }
     }
 
@@ -2631,6 +2681,24 @@ impl<W: fmt::Write> fmt::Write for TailNewlineWriter<'_, W> {
             self.ends_with_newline = s.ends_with('\n');
         }
         self.inner.write_str(s)
+    }
+}
+
+fn is_focusable_block(block: &EditorBlock) -> bool {
+    matches!(
+        block,
+        EditorBlock::Rich { .. } | EditorBlock::Code { .. } | EditorBlock::Table { .. }
+    )
+}
+
+fn block_has_focus(block: &EditorBlock) -> bool {
+    match block {
+        EditorBlock::Rich { edit, .. } | EditorBlock::Code { edit, .. } => edit.focused,
+        EditorBlock::Table { table, .. } => {
+            table.headers.iter().any(|c| c.focused)
+                || table.rows.iter().any(|row| row.iter().any(|c| c.focused))
+        }
+        EditorBlock::Rule { .. } | EditorBlock::Html { .. } => false,
     }
 }
 
@@ -3436,6 +3504,257 @@ mod tests {
                     .saturating_mul(15)
                     .max(std::time::Duration::from_millis(250)),
             "materialization scaled poorly with ref_defs size: small={small_elapsed:?}, large={large_elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn clear_focus_except_clears_rich_code_table_inserted_and_duplicated_blocks() {
+        let md = concat!(
+            "First paragraph\n\n",
+            "```rust\nlet x = 1;\n```\n\n",
+            "| A | B |\n| --- | --- |\n| 1 | 2 |\n\n",
+            "---\n\n",
+            "<div>raw html</div>\n",
+        );
+        let mut next_id = 1u64;
+        let mut store = BlockStore::from_markdown(md.to_owned(), &mut next_id);
+
+        let rich_id = store.id_at(0).unwrap();
+        let code_id = store.id_at(1).unwrap();
+        let table_id = store.id_at(2).unwrap();
+
+        // Focus rich, code, and table blocks via materialize_by_id_mut.
+        if let Some(EditorBlock::Rich { edit, .. }) = store.materialize_by_id_mut(rich_id) {
+            edit.focused = true;
+        }
+        if let Some(EditorBlock::Code { edit, .. }) = store.materialize_by_id_mut(code_id) {
+            edit.focused = true;
+        }
+        if let Some(EditorBlock::Table { table, .. }) = store.materialize_by_id_mut(table_id) {
+            table.focus_cell_at(table_id, 1, 0, 0);
+        }
+
+        // Keep table focused, clear rich and code.
+        store.clear_focus_except(Some(table_id));
+        assert!(
+            !store
+                .with_block_by_id(rich_id, None, block_has_focus)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .with_block_by_id(code_id, None, block_has_focus)
+                .unwrap()
+        );
+        assert!(
+            store
+                .with_block_by_id(table_id, None, block_has_focus)
+                .unwrap()
+        );
+
+        // Duplicating a focused table must produce an unfocused clone.
+        let dup_table_id = next_id;
+        next_id += 1;
+        let table_idx = store.position_by_id(table_id).unwrap();
+        assert!(store.duplicate_block(table_idx, dup_table_id));
+        assert!(
+            !store
+                .with_block_by_id(dup_table_id, None, block_has_focus)
+                .unwrap(),
+            "duplicated table must not retain cell focus"
+        );
+
+        // Clearing all focus clears the original focused table.
+        store.clear_focus();
+        assert!(
+            !store
+                .with_block_by_id(table_id, None, block_has_focus)
+                .unwrap()
+        );
+
+        // Pre-focused block via insert_block (e.g. TableEditState::default_new).
+        let inserted_table_id = next_id;
+        next_id += 1;
+        let prefocused_table = EditorBlock::Table {
+            id: inserted_table_id,
+            table: Box::new(TableEditState::default_new(crate::i18n::Language::En)),
+        };
+        assert!(block_has_focus(&prefocused_table));
+        store.insert_block(0, prefocused_table);
+
+        // Pre-focused block via push_block.
+        let pushed_rich_id = next_id;
+        next_id += 1;
+        let mut pushed_edit = new_rich_edit("pushed", Vec::new());
+        pushed_edit.focused = true;
+        store.push_block(EditorBlock::Rich {
+            id: pushed_rich_id,
+            kind: RichBlockKind::Paragraph,
+            edit: pushed_edit,
+        });
+
+        // Pre-focused block via replace_block.
+        let replaced_code_id = next_id;
+        next_id += 1;
+        let mut replaced_code_edit = TextEdit::new("fn main() {}".to_owned());
+        replaced_code_edit.focused = true;
+        let code_idx = store.position_by_id(code_id).unwrap();
+        store.replace_block(
+            code_idx,
+            EditorBlock::Code {
+                id: replaced_code_id,
+                language: Some("rust".to_owned()),
+                fence: crate::blocks::FenceKind::Fenced {
+                    marker: '`',
+                    len: 3,
+                    indent: String::new(),
+                    info: "rust".to_owned(),
+                },
+                edit: replaced_code_edit,
+            },
+        );
+
+        // Pre-focused block via splice_blocks.
+        let spliced_rich_id = next_id;
+        let mut spliced_edit = new_rich_edit("spliced", Vec::new());
+        spliced_edit.focused = true;
+        store.splice_blocks(
+            1,
+            0,
+            vec![EditorBlock::Rich {
+                id: spliced_rich_id,
+                kind: RichBlockKind::Paragraph,
+                edit: spliced_edit,
+            }],
+        );
+
+        // Keep spliced_rich_id, clear all other pre-focused blocks.
+        store.clear_focus_except(Some(spliced_rich_id));
+        assert!(
+            !store
+                .with_block_by_id(inserted_table_id, None, block_has_focus)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .with_block_by_id(pushed_rich_id, None, block_has_focus)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .with_block_by_id(replaced_code_id, None, block_has_focus)
+                .unwrap()
+        );
+        assert!(
+            store
+                .with_block_by_id(spliced_rich_id, None, block_has_focus)
+                .unwrap()
+        );
+
+        // Removing the tracked focused block cleans up focused_candidates.
+        let spliced_idx = store.position_by_id(spliced_rich_id).unwrap();
+        assert!(store.remove_block(spliced_idx).is_some());
+        store.reset_focus_clear_visit_count();
+        store.clear_focus();
+        assert_eq!(store.focus_clear_visit_count(), 0);
+    }
+
+    #[test]
+    fn clear_focus_except_scales_o1_on_large_document_with_cache_and_tables() {
+        let mut md = String::new();
+        for i in 0..320 {
+            match i % 10 {
+                0 => md.push_str(&format!(
+                    "| Col A {i} | Col B {i} |\n| --- | --- |\n| r1a | r1b |\n| r2a | r2b |\n\n"
+                )),
+                5 => md.push_str(&format!("```rust\nlet v_{i} = {i};\n```\n\n")),
+                _ => md.push_str(&format!("Paragraph number {i} with sample text.\n\n")),
+            }
+        }
+
+        let mut next_id = 1u64;
+        let mut store = BlockStore::from_markdown(md, &mut next_id);
+        assert_eq!(store.len(), 320);
+
+        // Populate live_cache with >100 blocks (including tables, code, and rich blocks).
+        for idx in 0..160 {
+            assert!(store.with_block(idx, None, |_| true).unwrap_or(false));
+        }
+        assert!(store.live_cache_len() >= 150);
+
+        // Materialize and edit several unrelated tables and paragraphs so they live in Edited slots.
+        for idx in [0usize, 10, 20, 30, 40, 1, 2, 3, 4] {
+            assert!(store.materialize_mut(idx).is_some());
+        }
+        store.clear_focus();
+
+        // Now perform normal focus transitions across rich, code, and table blocks.
+        let rich_a = store.id_at(11).unwrap();
+        let code_b = store.id_at(15).unwrap();
+        let table_c = store.id_at(50).unwrap();
+        let rich_d = store.id_at(299).unwrap();
+
+        store.reset_focus_clear_visit_count();
+
+        // Transition 1: nothing focused -> focus rich_a.
+        store.clear_focus_except(Some(rich_a));
+        if let Some(EditorBlock::Rich { edit, .. }) = store.materialize_by_id_mut(rich_a) {
+            edit.focused = true;
+        }
+        assert_eq!(store.focus_clear_visit_count(), 0);
+
+        // Transition 2: rich_a -> code_b (should visit only rich_a).
+        store.clear_focus_except(Some(code_b));
+        if let Some(EditorBlock::Code { edit, .. }) = store.materialize_by_id_mut(code_b) {
+            edit.focused = true;
+        }
+        assert_eq!(store.focus_clear_visit_count(), 1);
+        assert!(
+            !store
+                .with_block_by_id(rich_a, None, block_has_focus)
+                .unwrap()
+        );
+        assert!(
+            store
+                .with_block_by_id(code_b, None, block_has_focus)
+                .unwrap()
+        );
+
+        // Transition 3: code_b -> table_c (should visit only code_b).
+        store.clear_focus_except(Some(table_c));
+        if let Some(EditorBlock::Table { table, .. }) = store.materialize_by_id_mut(table_c) {
+            table.focus_cell_at(table_c, 0, 1, 0);
+        }
+        assert_eq!(store.focus_clear_visit_count(), 2);
+        assert!(
+            !store
+                .with_block_by_id(code_b, None, block_has_focus)
+                .unwrap()
+        );
+        assert!(
+            store
+                .with_block_by_id(table_c, None, block_has_focus)
+                .unwrap()
+        );
+
+        // Transition 4: simulate restore_focus_anchor (clear_focus + clear_focus_except(Some(rich_d))).
+        store.clear_focus();
+        assert_eq!(store.focus_clear_visit_count(), 3);
+        assert!(
+            !store
+                .with_block_by_id(table_c, None, block_has_focus)
+                .unwrap()
+        );
+        store.clear_focus_except(Some(rich_d));
+        if let Some(EditorBlock::Rich { edit, .. }) = store.materialize_by_id_mut(rich_d) {
+            edit.focused = true;
+        }
+        // Second call visited 0 blocks.
+        assert_eq!(store.focus_clear_visit_count(), 3);
+        assert!(
+            store
+                .with_block_by_id(rich_d, None, block_has_focus)
+                .unwrap()
         );
     }
 }

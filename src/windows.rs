@@ -335,20 +335,44 @@ impl State {
                 ordered_keys.push(key.clone());
             }
         }
-        for key in ordered_keys {
-            let tabs = if key == self.loaded_window {
+        let mut any_cached_canonical = false;
+        for key in &ordered_keys {
+            let tabs = if key == &self.loaded_window {
                 &self.tabs
-            } else if let Some(slot) = self.other_windows.get(&key) {
+            } else if let Some(slot) = self.other_windows.get(key) {
+                &slot.tabs
+            } else {
+                continue;
+            };
+            for (idx, tab) in tabs.iter().enumerate() {
+                if let Some(doc) = tab.as_document() {
+                    if doc.path() == Some(path) {
+                        return Some((key.clone(), idx));
+                    }
+                    if doc.canonical_path().is_some() {
+                        any_cached_canonical = true;
+                    }
+                }
+            }
+        }
+        if !any_cached_canonical {
+            return None;
+        }
+        let target_canonical = canonicalize_path(path)?;
+        for key in &ordered_keys {
+            let tabs = if key == &self.loaded_window {
+                &self.tabs
+            } else if let Some(slot) = self.other_windows.get(key) {
                 &slot.tabs
             } else {
                 continue;
             };
             if let Some(idx) = tabs.iter().position(|t| {
                 t.as_document()
-                    .and_then(OpenDocument::path)
-                    .is_some_and(|p| paths_match(p, path))
+                    .and_then(OpenDocument::canonical_path)
+                    .is_some_and(|cp| cp == target_canonical.as_path())
             }) {
-                return Some((key, idx));
+                return Some((key.clone(), idx));
             }
         }
         None
@@ -372,14 +396,32 @@ impl State {
     }
 }
 
-pub(crate) fn paths_match(a: &Path, b: &Path) -> bool {
-    if a == b {
+#[cfg(test)]
+thread_local! {
+    static CANONICALIZE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn canonicalize_count_on_current_thread() -> usize {
+    CANONICALIZE_COUNT.with(std::cell::Cell::get)
+}
+
+pub(crate) fn canonicalize_path(path: &Path) -> Option<PathBuf> {
+    #[cfg(test)]
+    CANONICALIZE_COUNT.with(|c| c.set(c.get() + 1));
+    std::fs::canonicalize(path).ok()
+}
+
+pub(crate) fn cached_paths_match(
+    a_raw: &Path,
+    a_canonical: Option<&Path>,
+    b_raw: &Path,
+    b_canonical: Option<&Path>,
+) -> bool {
+    if a_raw == b_raw {
         return true;
     }
-    matches!(
-        (std::fs::canonicalize(a), std::fs::canonicalize(b)),
-        (Ok(ca), Ok(cb)) if ca == cb
-    )
+    matches!((a_canonical, b_canonical), (Some(ca), Some(cb)) if ca == cb)
 }
 
 fn work_area_for_point(
