@@ -2,7 +2,7 @@ use std::borrow::Cow;
 #[cfg(test)]
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::{self, Write as _};
 use std::io;
 use std::ops::Range;
@@ -105,6 +105,10 @@ impl ContentFingerprint {
         let mut hasher = FingerprintHasher::new();
         hasher.update(s.as_bytes());
         hasher.finish()
+    }
+
+    pub(crate) fn byte_len(&self) -> usize {
+        self.len
     }
 }
 
@@ -255,7 +259,24 @@ fn estimate_wrapped_code_lines(text: &str, avail_w: f32, scale: f32) -> usize {
         .max(1)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static ESTIMATE_WRAPPED_LINES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_estimate_wrapped_lines_calls() {
+    ESTIMATE_WRAPPED_LINES_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn estimate_wrapped_lines_calls() -> usize {
+    ESTIMATE_WRAPPED_LINES_CALLS.with(std::cell::Cell::get)
+}
+
 pub(crate) fn estimate_wrapped_lines(text: &str, font_size: f32, avail_w: f32) -> usize {
+    #[cfg(test)]
+    ESTIMATE_WRAPPED_LINES_CALLS.with(|c| c.set(c.get() + 1));
     let eff_w = avail_w.max(font_size);
     let ascii_w = font_size * 0.56;
     let wide_w = font_size * 1.02;
@@ -294,6 +315,8 @@ pub(crate) fn estimate_block_content_height(
         }
         EditorBlock::Table { table, .. } => {
             let cols = table.col_count().max(1);
+            let total_rows = table.total_rows();
+            let scale_bits = scale.to_bits();
             let col_w =
                 ((PROSE_W - 2.0 - cols.saturating_sub(1) as f32) / cols as f32 - 24.0).max(48.0);
             let cell_font = 13.5 * scale;
@@ -307,11 +330,46 @@ pub(crate) fn estimate_block_content_height(
                     .unwrap_or(1);
                 (max_lines as f32 * cell_lh + 16.0).max(min_row_h)
             };
-            let mut total_rows_h = row_height(&table.headers);
-            for row_cells in &table.rows {
-                total_rows_h += 1.0 + row_height(row_cells);
+
+            let mut cache_guard = table.cached_heights.borrow_mut();
+            if let Some(cached) = cache_guard.as_mut()
+                && cached.scale_bits == scale_bits
+                && cached.col_count == cols
+                && cached.row_heights.len() == total_rows
+            {
+                for r in cached.dirty_rows.drain(..) {
+                    if r < total_rows {
+                        let cells = if r == 0 {
+                            &table.headers
+                        } else {
+                            &table.rows[r - 1]
+                        };
+                        let new_h = row_height(cells);
+                        let old_h = cached.row_heights[r];
+                        cached.row_heights[r] = new_h;
+                        cached.total_row_height += f64::from(new_h) - f64::from(old_h);
+                    }
+                }
+                return cached.total_row_height as f32 + table.rows.len() as f32 + 2.0;
             }
-            total_rows_h + 2.0
+
+            let mut row_heights = Vec::with_capacity(total_rows);
+            let header_h = row_height(&table.headers);
+            let mut total_row_height = f64::from(header_h);
+            row_heights.push(header_h);
+            for row_cells in &table.rows {
+                let h = row_height(row_cells);
+                total_row_height += f64::from(h);
+                row_heights.push(h);
+            }
+            *cache_guard = Some(crate::table::CachedTableHeights {
+                scale_bits,
+                col_count: cols,
+                row_heights,
+                dirty_rows: Vec::new(),
+                total_row_height,
+            });
+            total_row_height as f32 + table.rows.len() as f32 + 2.0
         }
         EditorBlock::Rule { .. } => 21.0,
         EditorBlock::Html { raw, .. } => raw.lines().count().max(1) as f32 * (22.0 * scale) + 12.0,
@@ -661,6 +719,7 @@ struct CachedSearchEntry {
 
 struct SearchTextCache {
     entries: HashMap<u64, CachedSearchEntry>,
+    lru_queue: VecDeque<(u64, u64)>,
     total_bytes: usize,
     max_bytes: usize,
     tick: u64,
@@ -670,6 +729,7 @@ impl Default for SearchTextCache {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
+            lru_queue: VecDeque::new(),
             total_bytes: 0,
             max_bytes: MAX_CACHED_SEARCH_BYTES,
             tick: 0,
@@ -681,7 +741,10 @@ impl SearchTextCache {
     fn touch(&mut self, block_id: u64) -> bool {
         if let Some(entry) = self.entries.get_mut(&block_id) {
             self.tick = self.tick.wrapping_add(1);
-            entry.last_tick = self.tick;
+            let tick = self.tick;
+            entry.last_tick = tick;
+            self.lru_queue.push_back((block_id, tick));
+            self.maybe_compact_lru_queue();
             true
         } else {
             false
@@ -703,32 +766,59 @@ impl SearchTextCache {
             self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
         }
         self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.lru_queue.push_back((block_id, tick));
         self.evict_over_budget(Some(block_id));
     }
 
     fn evict_over_budget(&mut self, protected_id: Option<u64>) {
+        let mut deferred_protected = None;
         while self.total_bytes > self.max_bytes {
-            let evict_id = self
-                .entries
-                .iter()
-                .filter(|&(&cid, _)| Some(cid) != protected_id)
-                .min_by_key(|(_, entry)| entry.last_tick)
-                .map(|(&cid, _)| cid);
-            let Some(eid) = evict_id else {
+            let Some((cid, queued_tick)) = self.lru_queue.pop_front() else {
                 break;
             };
-            self.remove(eid);
+            let is_live = self
+                .entries
+                .get(&cid)
+                .is_some_and(|entry| entry.last_tick == queued_tick);
+            if !is_live {
+                continue;
+            }
+            if Some(cid) == protected_id {
+                deferred_protected = Some((cid, queued_tick));
+                continue;
+            }
+            self.remove(cid);
         }
+        if let Some(protected) = deferred_protected {
+            self.lru_queue.push_front(protected);
+        }
+        self.maybe_compact_lru_queue();
+    }
+
+    fn maybe_compact_lru_queue(&mut self) {
+        let limit = self.entries.len().saturating_mul(2).max(64);
+        if self.lru_queue.len() <= limit {
+            return;
+        }
+        self.lru_queue.retain(|&(cid, queued_tick)| {
+            self.entries
+                .get(&cid)
+                .is_some_and(|entry| entry.last_tick == queued_tick)
+        });
     }
 
     fn remove(&mut self, block_id: u64) {
         if let Some(removed) = self.entries.remove(&block_id) {
             self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            if self.entries.is_empty() {
+                self.lru_queue.clear();
+            }
         }
     }
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.lru_queue.clear();
         self.total_bytes = 0;
         self.tick = 0;
     }
@@ -736,6 +826,11 @@ impl SearchTextCache {
     #[cfg(test)]
     fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn lru_queue_len(&self) -> usize {
+        self.lru_queue.len()
     }
 
     #[cfg(test)]
@@ -2326,115 +2421,7 @@ impl BlockStore {
         if !self.touched {
             return out.write_str(&self.raw_source);
         }
-        if self.slots.is_empty() && self.ref_defs.trim().is_empty() {
-            return Ok(());
-        }
-        if self.slots.len() == 1 && self.ref_defs.trim().is_empty() {
-            let empty_para = match &self.slots[0] {
-                BlockSlot::Edited(block) => matches!(
-                    block.as_ref(),
-                    EditorBlock::Rich {
-                        kind: RichBlockKind::Paragraph,
-                        edit,
-                        ..
-                    } if edit.text.is_empty()
-                ),
-                BlockSlot::Raw(RawBlockMeta {
-                    summary:
-                        RawBlockSummary::Rich {
-                            kind: RichBlockKind::Paragraph,
-                            ..
-                        },
-                    source_range,
-                    ..
-                }) => source_range.is_empty(),
-                _ => false,
-            };
-            if empty_para {
-                return Ok(());
-            }
-        }
-
-        let mut ordered_counters = [0usize; 4];
-        let mut prev_list = false;
-        let mut tail_tracker = TailNewlineWriter::new(out);
-
-        for (idx, slot) in self.slots.iter().enumerate() {
-            let cur_list = slot.is_list();
-            if idx > 0 {
-                if cur_list && prev_list {
-                    tail_tracker.write_char('\n')?;
-                } else {
-                    tail_tracker.write_str("\n\n")?;
-                }
-            }
-
-            match slot {
-                BlockSlot::Edited(block) => {
-                    write_editor_block_markdown(&mut tail_tracker, block, &mut ordered_counters)?;
-                }
-                BlockSlot::Raw(meta) => {
-                    if !cur_list {
-                        ordered_counters = [0; 4];
-                    }
-                    match &meta.summary {
-                        RawBlockSummary::Rich {
-                            kind: RichBlockKind::Bullet { level, .. },
-                            ..
-                        } => {
-                            let s = (*level as usize).min(3);
-                            for counter in ordered_counters.iter_mut().skip(s) {
-                                *counter = 0;
-                            }
-                            let slice = self.raw_source.get(meta.block_range.clone()).unwrap_or("");
-                            tail_tracker.write_str(slice)?;
-                        }
-                        RawBlockSummary::Rich {
-                            kind: RichBlockKind::Task { level, .. },
-                            ..
-                        } => {
-                            let s = (*level as usize).min(3);
-                            for counter in ordered_counters.iter_mut().skip(s) {
-                                *counter = 0;
-                            }
-                            let slice = self.raw_source.get(meta.block_range.clone()).unwrap_or("");
-                            tail_tracker.write_str(slice)?;
-                        }
-                        RawBlockSummary::Rich {
-                            kind: RichBlockKind::Numbered { level, .. },
-                            ..
-                        } => {
-                            let s = (*level as usize).min(3);
-                            for counter in ordered_counters.iter_mut().skip(s + 1) {
-                                *counter = 0;
-                            }
-                            ordered_counters[s] += 1;
-                            let n = ordered_counters[s];
-                            let indent = "    ".repeat((*level).min(MAX_LIST_LEVEL) as usize);
-                            let body = self.raw_source.get(meta.source_range.clone()).unwrap_or("");
-                            write!(tail_tracker, "{indent}{n}. {body}")?;
-                        }
-                        _ => {
-                            let slice = self.raw_source.get(meta.block_range.clone()).unwrap_or("");
-                            tail_tracker.write_str(slice)?;
-                        }
-                    }
-                }
-            }
-
-            prev_list = cur_list;
-        }
-
-        if !self.ref_defs.trim().is_empty() {
-            if tail_tracker.wrote_any {
-                tail_tracker.write_str("\n\n")?;
-            }
-            tail_tracker.write_str(self.ref_defs.trim())?;
-        }
-        if tail_tracker.wrote_any && !tail_tracker.ends_with_newline {
-            tail_tracker.write_char('\n')?;
-        }
-        Ok(())
+        write_slots_markdown(out, &self.raw_source, &self.ref_defs, &self.slots)
     }
 
     pub(crate) fn write_markdown_with_ending<W: fmt::Write>(
@@ -2575,23 +2562,9 @@ pub(crate) enum FingerprintSlot {
     Edited(Box<EditorBlock>),
 }
 
-impl FingerprintSlot {
-    fn is_list(&self) -> bool {
-        match self {
-            Self::Raw { kind, .. } => matches!(
-                kind,
-                RawFingerprintKind::Bullet { .. }
-                    | RawFingerprintKind::Task { .. }
-                    | RawFingerprintKind::Numbered { .. }
-            ),
-            Self::Edited(block) => matches!(block.kind_tag(), BlockKindTag::Rich(k) if k.is_list()),
-        }
-    }
-}
-
 pub(crate) enum FingerprintSnapshot {
     Source {
-        text: String,
+        text: Arc<str>,
         line_ending: LineEnding,
     },
     UntouchedRaw {
@@ -2619,11 +2592,11 @@ impl FingerprintSnapshot {
                 let mut hasher = FingerprintHasher::new();
                 match line_ending {
                     LineEnding::Lf => {
-                        let _ = write_fingerprint_slots(&mut hasher, raw_source, ref_defs, slots);
+                        let _ = write_slots_markdown(&mut hasher, raw_source, ref_defs, slots);
                     }
                     LineEnding::CrLf => {
                         let mut crlf = CrLfFmtWriter::new(&mut hasher);
-                        let _ = write_fingerprint_slots(&mut crlf, raw_source, ref_defs, slots);
+                        let _ = write_slots_markdown(&mut crlf, raw_source, ref_defs, slots);
                     }
                 }
                 hasher.finish()
@@ -2650,11 +2623,11 @@ impl FingerprintSnapshot {
                 let mut adapter = IoFmtAdapter::new(hashing);
                 match line_ending {
                     LineEnding::Lf => {
-                        let _ = write_fingerprint_slots(&mut adapter, raw_source, ref_defs, slots);
+                        let _ = write_slots_markdown(&mut adapter, raw_source, ref_defs, slots);
                     }
                     LineEnding::CrLf => {
                         let mut crlf = CrLfFmtWriter::new(&mut adapter);
-                        let _ = write_fingerprint_slots(&mut crlf, raw_source, ref_defs, slots);
+                        let _ = write_slots_markdown(&mut crlf, raw_source, ref_defs, slots);
                     }
                 }
                 adapter.into_result()?
@@ -2665,18 +2638,25 @@ impl FingerprintSnapshot {
     }
 }
 
-fn write_fingerprint_slots<W: fmt::Write>(
-    out: &mut W,
-    raw_source: &str,
-    ref_defs: &str,
-    slots: &[FingerprintSlot],
-) -> fmt::Result {
-    if slots.is_empty() && ref_defs.trim().is_empty() {
-        return Ok(());
+trait MarkdownSlotSource {
+    fn is_list(&self) -> bool;
+    fn is_empty_paragraph(&self) -> bool;
+    fn write_markdown<W: fmt::Write>(
+        &self,
+        out: &mut W,
+        raw_source: &str,
+        ordered_counters: &mut [usize; 4],
+    ) -> fmt::Result;
+}
+
+impl MarkdownSlotSource for BlockSlot {
+    fn is_list(&self) -> bool {
+        BlockSlot::is_list(self)
     }
-    if slots.len() == 1 && ref_defs.trim().is_empty() {
-        let empty_para = match &slots[0] {
-            FingerprintSlot::Edited(block) => matches!(
+
+    fn is_empty_paragraph(&self) -> bool {
+        match self {
+            Self::Edited(block) => matches!(
                 block.as_ref(),
                 EditorBlock::Rich {
                     kind: RichBlockKind::Paragraph,
@@ -2684,7 +2664,89 @@ fn write_fingerprint_slots<W: fmt::Write>(
                     ..
                 } if edit.text.is_empty()
             ),
-            FingerprintSlot::Raw {
+            Self::Raw(RawBlockMeta {
+                summary:
+                    RawBlockSummary::Rich {
+                        kind: RichBlockKind::Paragraph,
+                        ..
+                    },
+                source_range,
+                ..
+            }) => source_range.is_empty(),
+            _ => false,
+        }
+    }
+
+    fn write_markdown<W: fmt::Write>(
+        &self,
+        out: &mut W,
+        raw_source: &str,
+        ordered_counters: &mut [usize; 4],
+    ) -> fmt::Result {
+        match self {
+            Self::Edited(block) => write_editor_block_markdown(out, block, ordered_counters),
+            Self::Raw(meta) => match &meta.summary {
+                RawBlockSummary::Rich {
+                    kind: RichBlockKind::Bullet { level, .. } | RichBlockKind::Task { level, .. },
+                    ..
+                } => {
+                    let s = (*level as usize).min(3);
+                    for counter in ordered_counters.iter_mut().skip(s) {
+                        *counter = 0;
+                    }
+                    let slice = raw_source.get(meta.block_range.clone()).unwrap_or("");
+                    out.write_str(slice)
+                }
+                RawBlockSummary::Rich {
+                    kind: RichBlockKind::Numbered { level, .. },
+                    ..
+                } => {
+                    let s = (*level as usize).min(3);
+                    for counter in ordered_counters.iter_mut().skip(s + 1) {
+                        *counter = 0;
+                    }
+                    ordered_counters[s] += 1;
+                    let n = ordered_counters[s];
+                    for _ in 0..(*level).min(MAX_LIST_LEVEL) {
+                        out.write_str("    ")?;
+                    }
+                    let body = raw_source.get(meta.source_range.clone()).unwrap_or("");
+                    write!(out, "{n}. {body}")
+                }
+                _ => {
+                    *ordered_counters = [0; 4];
+                    let slice = raw_source.get(meta.block_range.clone()).unwrap_or("");
+                    out.write_str(slice)
+                }
+            },
+        }
+    }
+}
+
+impl MarkdownSlotSource for FingerprintSlot {
+    fn is_list(&self) -> bool {
+        match self {
+            Self::Raw { kind, .. } => matches!(
+                kind,
+                RawFingerprintKind::Bullet { .. }
+                    | RawFingerprintKind::Task { .. }
+                    | RawFingerprintKind::Numbered { .. }
+            ),
+            Self::Edited(block) => matches!(block.kind_tag(), BlockKindTag::Rich(k) if k.is_list()),
+        }
+    }
+
+    fn is_empty_paragraph(&self) -> bool {
+        match self {
+            Self::Edited(block) => matches!(
+                block.as_ref(),
+                EditorBlock::Rich {
+                    kind: RichBlockKind::Paragraph,
+                    edit,
+                    ..
+                } if edit.text.is_empty()
+            ),
+            Self::Raw {
                 kind:
                     RawFingerprintKind::Other {
                         is_empty_paragraph: true,
@@ -2692,10 +2754,60 @@ fn write_fingerprint_slots<W: fmt::Write>(
                 ..
             } => true,
             _ => false,
-        };
-        if empty_para {
-            return Ok(());
         }
+    }
+
+    fn write_markdown<W: fmt::Write>(
+        &self,
+        out: &mut W,
+        raw_source: &str,
+        ordered_counters: &mut [usize; 4],
+    ) -> fmt::Result {
+        match self {
+            Self::Edited(block) => write_editor_block_markdown(out, block, ordered_counters),
+            Self::Raw { kind, range } => match *kind {
+                RawFingerprintKind::Bullet { level } | RawFingerprintKind::Task { level } => {
+                    let s = (level as usize).min(3);
+                    for counter in ordered_counters.iter_mut().skip(s) {
+                        *counter = 0;
+                    }
+                    let slice = raw_source.get(range.clone()).unwrap_or("");
+                    out.write_str(slice)
+                }
+                RawFingerprintKind::Numbered { level } => {
+                    let s = (level as usize).min(3);
+                    for counter in ordered_counters.iter_mut().skip(s + 1) {
+                        *counter = 0;
+                    }
+                    ordered_counters[s] += 1;
+                    let n = ordered_counters[s];
+                    for _ in 0..level.min(MAX_LIST_LEVEL) {
+                        out.write_str("    ")?;
+                    }
+                    let body = raw_source.get(range.clone()).unwrap_or("");
+                    write!(out, "{n}. {body}")
+                }
+                RawFingerprintKind::Other { .. } => {
+                    *ordered_counters = [0; 4];
+                    let slice = raw_source.get(range.clone()).unwrap_or("");
+                    out.write_str(slice)
+                }
+            },
+        }
+    }
+}
+
+fn write_slots_markdown<W: fmt::Write, S: MarkdownSlotSource>(
+    out: &mut W,
+    raw_source: &str,
+    ref_defs: &str,
+    slots: &[S],
+) -> fmt::Result {
+    if slots.is_empty() && ref_defs.trim().is_empty() {
+        return Ok(());
+    }
+    if slots.len() == 1 && ref_defs.trim().is_empty() && slots[0].is_empty_paragraph() {
+        return Ok(());
     }
 
     let mut ordered_counters = [0usize; 4];
@@ -2712,42 +2824,7 @@ fn write_fingerprint_slots<W: fmt::Write>(
             }
         }
 
-        match slot {
-            FingerprintSlot::Edited(block) => {
-                write_editor_block_markdown(&mut tail_tracker, block, &mut ordered_counters)?;
-            }
-            FingerprintSlot::Raw { kind, range } => {
-                if !cur_list {
-                    ordered_counters = [0; 4];
-                }
-                match *kind {
-                    RawFingerprintKind::Bullet { level } | RawFingerprintKind::Task { level } => {
-                        let s = (level as usize).min(3);
-                        for counter in ordered_counters.iter_mut().skip(s) {
-                            *counter = 0;
-                        }
-                        let slice = raw_source.get(range.clone()).unwrap_or("");
-                        tail_tracker.write_str(slice)?;
-                    }
-                    RawFingerprintKind::Numbered { level } => {
-                        let s = (level as usize).min(3);
-                        for counter in ordered_counters.iter_mut().skip(s + 1) {
-                            *counter = 0;
-                        }
-                        ordered_counters[s] += 1;
-                        let n = ordered_counters[s];
-                        let indent = "    ".repeat(level.min(MAX_LIST_LEVEL) as usize);
-                        let body = raw_source.get(range.clone()).unwrap_or("");
-                        write!(tail_tracker, "{indent}{n}. {body}")?;
-                    }
-                    RawFingerprintKind::Other { .. } => {
-                        let slice = raw_source.get(range.clone()).unwrap_or("");
-                        tail_tracker.write_str(slice)?;
-                    }
-                }
-            }
-        }
-
+        slot.write_markdown(&mut tail_tracker, raw_source, &mut ordered_counters)?;
         prev_list = cur_list;
     }
 
@@ -4033,6 +4110,82 @@ mod tests {
     }
 
     #[test]
+    fn search_cache_compacts_stale_entries_on_repeated_touches() {
+        let mut cache = SearchTextCache::default();
+        cache.set_max_bytes(1024);
+
+        cache.insert(1, CachedSearchText::Rich("a".repeat(100)));
+        cache.insert(2, CachedSearchText::Rich("b".repeat(100)));
+        cache.insert(3, CachedSearchText::Rich("c".repeat(100)));
+
+        // Repeatedly touch entry 1 while staying well below max_bytes.
+        for _ in 0..300 {
+            assert!(cache.touch(1));
+            assert!(
+                cache.lru_queue_len() <= cache.len().saturating_mul(2).max(64),
+                "stale queue entries must stay bounded on repeated touches"
+            );
+        }
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.total_bytes, 300);
+
+        // Force eviction of the oldest entry: entry 2 (not repeatedly-touched 1) must be evicted.
+        cache.set_max_bytes(250);
+        assert!(cache.contains_key(1));
+        assert!(!cache.contains_key(2));
+        assert!(cache.contains_key(3));
+        assert_eq!(cache.total_bytes, 200);
+
+        // Clear resets both entries and lru_queue.
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.lru_queue_len(), 0);
+        assert_eq!(cache.total_bytes, 0);
+    }
+
+    #[test]
+    fn search_cache_evict_preserves_protected_entry_and_lru_order() {
+        let mut cache = SearchTextCache::default();
+        cache.set_max_bytes(400);
+
+        // Insert 1 (oldest), 2, 3, 4 (newest), 100 bytes each.
+        for id in 1..=4 {
+            cache.insert(id, CachedSearchText::Rich("x".repeat(100)));
+        }
+        assert_eq!(cache.total_bytes, 400);
+
+        // Lower max_bytes to 200 while protecting the oldest entry (1).
+        // Eviction must skip 1, evict 2 and 3, keep 1 and 4, and keep 1 tracked ahead of 4.
+        cache.max_bytes = 200;
+        cache.evict_over_budget(Some(1));
+        assert!(cache.contains_key(1));
+        assert!(!cache.contains_key(2));
+        assert!(!cache.contains_key(3));
+        assert!(cache.contains_key(4));
+        assert_eq!(cache.total_bytes, 200);
+
+        // Subsequent eviction without protection must evict 1 (older) before 4 (newer).
+        cache.set_max_bytes(100);
+        assert!(!cache.contains_key(1));
+        assert!(cache.contains_key(4));
+        assert_eq!(cache.total_bytes, 100);
+
+        // Protecting the only entry when it alone exceeds max_bytes must terminate and keep it tracked.
+        cache.insert(5, CachedSearchText::Rich("y".repeat(250)));
+        assert!(!cache.contains_key(4));
+        assert!(cache.contains_key(5));
+        assert_eq!(cache.total_bytes, 250);
+        assert_eq!(cache.lru_queue_len(), 1);
+
+        // Unprotected eviction can now evict entry 5 because it stayed in lru_queue.
+        cache.evict_over_budget(None);
+        assert!(!cache.contains_key(5));
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.lru_queue_len(), 0);
+        assert_eq!(cache.total_bytes, 0);
+    }
+
+    #[test]
     fn document_close_find_replace_clears_search_cache() {
         let mut md = String::new();
         for i in 0..100 {
@@ -4219,5 +4372,271 @@ mod tests {
             sel_bytes,
             sel_post,
         );
+    }
+
+    #[test]
+    #[ignore = "benchmark for SearchTextCache eviction over 2 MiB budget"]
+    fn bench_search_cache_eviction_over_budget() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // 16,000 blocks of ~180 bytes rendered text ≈ 2.88 MiB (> 2 MiB MAX_CACHED_SEARCH_BYTES).
+        let mut md = String::with_capacity(16_000 * 192);
+        for i in 0..16_000 {
+            md.push_str(&format!(
+                "Paragraph {i:05} with **searchable** payload repeated enough times so that scanning every matching block exceeds the two megabyte search cache budget and forces LRU eviction.\n\n"
+            ));
+        }
+
+        let mut pass1_samples = [0u128; 5];
+        let mut pass2_samples = [0u128; 5];
+        let mut last_matches = 0usize;
+        let mut last_cache_len = 0usize;
+        let mut last_cache_bytes = 0usize;
+
+        for idx in 0..pass1_samples.len() {
+            let mut doc = crate::document::OpenDocument::file(
+                md.clone(),
+                std::path::PathBuf::from("bench-eviction.md"),
+            );
+            doc.find_replace.open = true;
+            doc.find_replace.query = TextEdit::new("searchable");
+
+            let t0 = Instant::now();
+            doc.refresh_find_matches();
+            pass1_samples[idx] = t0.elapsed().as_nanos();
+            black_box(&doc.find_replace.matches);
+
+            let t1 = Instant::now();
+            doc.refresh_find_matches();
+            pass2_samples[idx] = t1.elapsed().as_nanos();
+            black_box(&doc.find_replace.matches);
+
+            last_matches = doc.find_replace.matches.len();
+            last_cache_len = doc.blocks.search_cache_len();
+            last_cache_bytes = doc.blocks.search_cache_bytes();
+        }
+
+        pass1_samples.sort_unstable();
+        pass2_samples.sort_unstable();
+        eprintln!(
+            "16000-block (>2 MiB) eviction bench: pass1_median={:.3}ms pass2_median={:.3}ms matches={} cache_len={} cache_bytes={}",
+            pass1_samples[pass1_samples.len() / 2] as f64 / 1e6,
+            pass2_samples[pass2_samples.len() / 2] as f64 / 1e6,
+            last_matches,
+            last_cache_len,
+            last_cache_bytes,
+        );
+    }
+
+    #[test]
+    fn table_height_refresh_300x8_benchmark() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let cols = 8usize;
+        let data_rows = 300usize;
+        let mut md = String::new();
+        md.push('|');
+        for c in 0..cols {
+            md.push_str(&format!(" Header {c} |"));
+        }
+        md.push('\n');
+        md.push('|');
+        for _ in 0..cols {
+            md.push_str(" --- |");
+        }
+        md.push('\n');
+        for r in 0..data_rows {
+            md.push('|');
+            for c in 0..cols {
+                md.push_str(&format!(
+                    " row {r} col {c} sample text for wrapping check |"
+                ));
+            }
+            md.push('\n');
+        }
+
+        let mut doc =
+            crate::document::OpenDocument::file(md, std::path::PathBuf::from("table_300x8.md"));
+        let block_id = doc.blocks.id_at(0).expect("table block");
+        if let Some(table) = crate::table::find_table_mut(&mut doc.blocks, block_id) {
+            table.focus_cell(block_id, 150, 3);
+        }
+        // Warm initial metadata and height cache.
+        doc.refresh_single_block_metadata(block_id);
+
+        reset_estimate_wrapped_lines_calls();
+        let t0 = Instant::now();
+        for i in 0..100usize {
+            if let Some(table) = crate::table::find_table_mut(&mut doc.blocks, block_id) {
+                if let Some(cell) = table.cell_mut(150, 3) {
+                    cell.text.push(char::from(b'a' + (i % 26) as u8));
+                }
+                table.mark_cell_dirty(150, 3);
+            }
+            doc.refresh_single_block_metadata(block_id);
+        }
+        let elapsed = t0.elapsed();
+        let calls = estimate_wrapped_lines_calls();
+        assert_eq!(
+            calls,
+            100 * cols,
+            "each keystroke must only re-estimate the {cols} cells in the dirty row"
+        );
+        black_box(doc.cached_row_heights[0]);
+        eprintln!(
+            "300x8 table 100 keystrokes refresh_single_block_metadata: total={:.3}ms ({:.3}us/keystroke) estimate_wrapped_lines_calls={calls}",
+            elapsed.as_secs_f64() * 1000.0,
+            elapsed.as_secs_f64() * 1_000_000.0 / 100.0,
+        );
+    }
+
+    #[test]
+    fn table_height_cache_matches_uncached_across_edits_rows_cols_and_scale() {
+        let cols = 8usize;
+        let data_rows = 300usize;
+        let mut md = String::new();
+        md.push('|');
+        for c in 0..cols {
+            md.push_str(&format!(" Header {c} |"));
+        }
+        md.push('\n');
+        md.push('|');
+        for _ in 0..cols {
+            md.push_str(" --- |");
+        }
+        md.push('\n');
+        for r in 0..data_rows {
+            md.push('|');
+            for c in 0..cols {
+                md.push_str(&format!(" r{r}c{c} text |"));
+            }
+            md.push('\n');
+        }
+
+        let table = crate::table::parse_gfm_table(&md).expect("parse 300x8 table");
+        let uncached_height = |t: &TableEditState, scale: f32| -> f32 {
+            let fresh = EditorBlock::Table {
+                id: 1,
+                table: Box::new(t.clone()),
+            };
+            estimate_block_content_height(&fresh, false, scale)
+        };
+        let cached_height = |t: TableEditState, scale: f32| -> (TableEditState, f32) {
+            let block = EditorBlock::Table {
+                id: 1,
+                table: Box::new(t),
+            };
+            let h = estimate_block_content_height(&block, false, scale);
+            match block {
+                EditorBlock::Table { table, .. } => (*table, h),
+                _ => unreachable!(),
+            }
+        };
+
+        // Initial cold estimate populates cache and matches uncached exactly.
+        let expected0 = uncached_height(&table, 1.0);
+        let (table, h0) = cached_height(table, 1.0);
+        assert!((h0 - expected0).abs() < 0.01, "{h0} vs {expected0}");
+        assert!(table.cached_heights.borrow().is_some());
+
+        // Clean re-read performs 0 estimate_wrapped_lines calls.
+        reset_estimate_wrapped_lines_calls();
+        let (mut table, h_clean) = cached_height(table, 1.0);
+        assert_eq!(estimate_wrapped_lines_calls(), 0);
+        assert!((h_clean - expected0).abs() < 0.01);
+
+        // Editing a body cell wraps it onto multiple lines and only scans O(C) cells.
+        table.cell_mut(150, 3).unwrap().text =
+            "a very long edited cell value that definitely wraps onto multiple lines inside a narrow table column".to_owned();
+        table.mark_cell_dirty(150, 3);
+        reset_estimate_wrapped_lines_calls();
+        let (mut table, h_body_edit) = cached_height(table, 1.0);
+        assert_eq!(estimate_wrapped_lines_calls(), cols);
+        let expected_body_edit = uncached_height(&table, 1.0);
+        assert!(
+            (h_body_edit - expected_body_edit).abs() < 0.01,
+            "{h_body_edit} vs {expected_body_edit}"
+        );
+
+        // Editing a header cell also scans only O(C) cells.
+        table.cell_mut(0, 0).unwrap().text =
+            "wrapped header cell text that spans multiple lines".to_owned();
+        table.mark_cell_dirty(0, 0);
+        reset_estimate_wrapped_lines_calls();
+        let (mut table, h_head_edit) = cached_height(table, 1.0);
+        assert_eq!(estimate_wrapped_lines_calls(), cols);
+        let expected_head_edit = uncached_height(&table, 1.0);
+        assert!(
+            (h_head_edit - expected_head_edit).abs() < 0.01,
+            "{h_head_edit} vs {expected_head_edit}"
+        );
+
+        // insert_row_below splices cached heights in O(1) without rescanning cells.
+        table.active_cell = (150, 3);
+        let _ = table.insert_row_below(1);
+        reset_estimate_wrapped_lines_calls();
+        let (mut table, h_ins_row) = cached_height(table, 1.0);
+        assert_eq!(estimate_wrapped_lines_calls(), 0);
+        let expected_ins_row = uncached_height(&table, 1.0);
+        assert!(
+            (h_ins_row - expected_ins_row).abs() < 0.01,
+            "{h_ins_row} vs {expected_ins_row}"
+        );
+
+        // delete_active_row splices out the wrapped row in O(1) without rescanning cells.
+        table.active_cell = (150, 3);
+        assert!(table.delete_active_row(1).is_some());
+        reset_estimate_wrapped_lines_calls();
+        let (mut table, h_del_row) = cached_height(table, 1.0);
+        assert_eq!(estimate_wrapped_lines_calls(), 0);
+        let expected_del_row = uncached_height(&table, 1.0);
+        assert!(
+            (h_del_row - expected_del_row).abs() < 0.01,
+            "{h_del_row} vs {expected_del_row}"
+        );
+
+        // Column insert invalidates cache and recomputes accurately; subsequent cell edit is O(C).
+        let _ = table.insert_col_right(1, crate::i18n::Language::En);
+        assert!(table.cached_heights.borrow().is_none());
+        let (mut table, h_ins_col) = cached_height(table, 1.0);
+        let expected_ins_col = uncached_height(&table, 1.0);
+        assert!(
+            (h_ins_col - expected_ins_col).abs() < 0.01,
+            "{h_ins_col} vs {expected_ins_col}"
+        );
+
+        // Column delete invalidates cache and recomputes accurately.
+        assert!(table.delete_active_col(1).is_some());
+        assert!(table.cached_heights.borrow().is_none());
+        let (mut table, h_del_col) = cached_height(table, 1.0);
+        let expected_del_col = uncached_height(&table, 1.0);
+        assert!(
+            (h_del_col - expected_del_col).abs() < 0.01,
+            "{h_del_col} vs {expected_del_col}"
+        );
+
+        // Scale change invalidates and rebuilds cache, then single-cell edit at new scale is O(C).
+        for scale in [1.25f32, 0.85f32] {
+            let (mut t, h_scaled) = cached_height(table, scale);
+            let expected_scaled = uncached_height(&t, scale);
+            assert!(
+                (h_scaled - expected_scaled).abs() < 0.01,
+                "scale {scale}: {h_scaled} vs {expected_scaled}"
+            );
+            t.cell_mut(20, 2).unwrap().text =
+                "updated text at new scale that should wrap across lines cleanly".to_owned();
+            t.mark_cell_dirty(20, 2);
+            reset_estimate_wrapped_lines_calls();
+            let (t, h_scaled_edit) = cached_height(t, scale);
+            assert_eq!(estimate_wrapped_lines_calls(), t.col_count());
+            let expected_scaled_edit = uncached_height(&t, scale);
+            assert!(
+                (h_scaled_edit - expected_scaled_edit).abs() < 0.01,
+                "scale {scale} edit: {h_scaled_edit} vs {expected_scaled_edit}"
+            );
+            table = t;
+        }
     }
 }

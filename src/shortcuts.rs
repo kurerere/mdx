@@ -135,7 +135,7 @@ impl ShortcutAction {
             Self::Save => "mod+s",
             Self::SaveAs => "mod+shift+s",
             Self::ToggleMode => "mod+/",
-            Self::ToggleOutline => "mod+\\",
+            Self::ToggleOutline => "mod+shift+o",
             Self::ZoomIn => "mod+=",
             Self::ZoomOut => "mod+-",
             Self::ZoomReset => "mod+0",
@@ -439,7 +439,7 @@ mod tests {
         assert_eq!(cfg.spec(ShortcutAction::Replace), "mod+shift+r");
         assert_eq!(cfg.spec(ShortcutAction::FindNext), "mod+g");
         assert_eq!(cfg.spec(ShortcutAction::FindPrev), "mod+shift+g");
-        assert_eq!(cfg.spec(ShortcutAction::ToggleOutline), "mod+\\");
+        assert_eq!(cfg.spec(ShortcutAction::ToggleOutline), "mod+shift+o");
         assert!(cfg.chord(ShortcutAction::ToggleOutline).is_some());
 
         let json = serde_json::to_string(&cfg).unwrap();
@@ -451,7 +451,7 @@ mod tests {
         assert_eq!(legacy.spec(ShortcutAction::Reload), "f5");
         assert_eq!(legacy.spec(ShortcutAction::Find), "mod+f");
         assert_eq!(legacy.spec(ShortcutAction::Replace), "mod+shift+r");
-        assert_eq!(legacy.spec(ShortcutAction::ToggleOutline), "mod+\\");
+        assert_eq!(legacy.spec(ShortcutAction::ToggleOutline), "mod+shift+o");
     }
 
     #[test]

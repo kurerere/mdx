@@ -7,6 +7,17 @@ use crate::settings::ShortcutRecordingError;
 use crate::shortcuts::{ShortcutAction, chord_from_event};
 use rune::{Key, KeyEvent, Tx};
 
+pub(crate) fn toggle_document_mode(s: &mut State) {
+    s.outline_drag = None;
+    s.reset_outline_minimap_state();
+    if let Some(document) = s.active_document_mut() {
+        match document.mode {
+            DocumentMode::Preview => document.switch_to_source(),
+            DocumentMode::Source => document.switch_to_preview(),
+        }
+    }
+}
+
 pub(crate) fn toggle_outline(s: &mut State, tx: &mut Tx) {
     s.outline_drag = None;
     s.reset_outline_minimap_state();
@@ -17,17 +28,6 @@ pub(crate) fn toggle_outline(s: &mut State, tx: &mut Tx) {
             tx.instant();
         } else {
             document.outline_open = !document.outline_open;
-        }
-    }
-}
-
-pub(crate) fn toggle_document_mode(s: &mut State) {
-    s.outline_drag = None;
-    s.reset_outline_minimap_state();
-    if let Some(document) = s.active_document_mut() {
-        match document.mode {
-            DocumentMode::Preview => document.switch_to_source(),
-            DocumentMode::Source => document.switch_to_preview(),
         }
     }
 }
@@ -61,10 +61,29 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             return true;
         }
+        if matches!(ev.key, Key::Backspace | Key::Delete)
+            && !ev.mods.cmd
+            && !ev.mods.ctrl
+            && !ev.mods.alt
+            && !ev.mods.shift
+            && !ev.mods.logo
+        {
+            s.shortcuts.set(action, None);
+            if let Some(dialog) = &mut s.settings {
+                dialog.recording_shortcut = None;
+                dialog.shortcut_error = None;
+            }
+            s.persist_config();
+            return true;
+        }
         if let Some(chord) = chord_from_event(ev, tx) {
             if let Some(owner) = s.shortcuts.find_conflict(action, chord) {
                 if let Some(dialog) = &mut s.settings {
-                    dialog.shortcut_error = Some(ShortcutRecordingError::Conflict(action, owner));
+                    dialog.shortcut_error = Some(ShortcutRecordingError::Conflict {
+                        action,
+                        owner,
+                        chord,
+                    });
                 }
             } else {
                 s.shortcuts.set(action, Some(chord));
@@ -416,6 +435,7 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             if s.tabs.len() > 1 {
                 s.commit_active_document_block();
                 s.active = s.tabs.len() - 1;
+                s.sync_active_document_text_scale();
                 s.error = None;
                 true
             } else {
@@ -426,6 +446,7 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             if idx < s.tabs.len() {
                 s.commit_active_document_block();
                 s.active = idx;
+                s.sync_active_document_text_scale();
                 s.error = None;
                 true
             } else {
