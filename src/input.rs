@@ -297,6 +297,34 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
 
+    if ev.key == Key::Function(10)
+        && ev.mods.shift
+        && !ev.mods.cmd
+        && !ev.mods.ctrl
+        && !ev.mods.alt
+        && !ev.mods.logo
+    {
+        if s.tab_context_menu.is_some() {
+            return false;
+        }
+        if let Some(focused) = tx.focused()
+            && let Some(tab_id) = focused
+                .strip_prefix("t-")
+                .and_then(|rest| rest.parse::<u64>().ok())
+            && s.tabs.iter().any(|t| t.id == tab_id)
+        {
+            return false;
+        }
+        let tab_id = s.active_tab().id;
+        let anchor = format!("t-{tab_id}");
+        let trigger = tx
+            .focused()
+            .map(str::to_owned)
+            .unwrap_or_else(|| anchor.clone());
+        s.open_tab_context_menu_for_anchor(tab_id, anchor, trigger, true, tx);
+        return true;
+    }
+
     if ev.key == Key::Tab && ev.mods.ctrl && !ev.mods.alt {
         s.cycle_tab(if ev.mods.shift { -1 } else { 1 });
         return true;

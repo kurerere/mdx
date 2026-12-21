@@ -13684,4 +13684,430 @@ let c = 3;
             assert_eq!(saved_len, size);
         }
     }
+
+    #[test]
+    fn outline_resize_handle_supports_keyboard_stepping_home_end_reset_and_persists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.load_config(cfg_path.clone(), None);
+            s.appearance.language = Language::En;
+        });
+        click(&mut rt, "outline-toggle");
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let handle = element_info(&rt, "outline-resize-handle");
+        assert!(handle.focusable, "outline-resize-handle must be focusable");
+        assert_eq!(handle.role, "separator");
+        assert_eq!(handle.label.as_deref(), Some("Resize outline"));
+
+        rt.update(|_, tx| tx.focus("outline-resize-handle", true));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("outline-resize-handle"));
+
+        // Right arrow steps +16px.
+        rt.key(KeyEvent {
+            key: Key::Right,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.outline_width, OUTLINE_PANEL_WIDTH + 16.0);
+
+        // Shift+Right steps +48px.
+        rt.key(KeyEvent {
+            key: Key::Right,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.outline_width, OUTLINE_PANEL_WIDTH + 64.0);
+
+        // Left arrow steps -16px.
+        rt.key(KeyEvent {
+            key: Key::Left,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.outline_width, OUTLINE_PANEL_WIDTH + 48.0);
+
+        // Shift+Left steps -48px back to default.
+        rt.key(KeyEvent {
+            key: Key::Left,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.outline_width, OUTLINE_PANEL_WIDTH);
+
+        // Home jumps to OUTLINE_MIN_WIDTH.
+        rt.key(KeyEvent {
+            key: Key::Home,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.outline_width, OUTLINE_MIN_WIDTH);
+
+        // End jumps to clamped maximum width.
+        let body_w = rt
+            .presented("document-body")
+            .map(|(r, _)| r[2])
+            .unwrap_or(DEFAULT_WINDOW_WIDTH);
+        let expected_max = outline_max_width(body_w);
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.outline_width, expected_max);
+
+        // Enter resets to OUTLINE_PANEL_WIDTH.
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.outline_width, OUTLINE_PANEL_WIDTH);
+
+        // Space also resets to OUTLINE_PANEL_WIDTH.
+        rt.key(KeyEvent {
+            key: Key::Right,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.outline_width, OUTLINE_PANEL_WIDTH + 16.0);
+
+        rt.state.flush_config_sync();
+        let saved = settings::load_config_from(&cfg_path).expect("saved outline width");
+        assert_eq!(saved.outline_width, OUTLINE_PANEL_WIDTH + 16.0);
+
+        rt.key(KeyEvent {
+            key: Key::Text(" ".to_owned()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.outline_width, OUTLINE_PANEL_WIDTH);
+    }
+
+    #[test]
+    fn outline_header_width_buttons_clamp_and_disable_at_bounds() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+        });
+        click(&mut rt, "outline-toggle");
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let narrower = element_info(&rt, "outline-narrower");
+        let wider = element_info(&rt, "outline-wider");
+        let reset = element_info(&rt, "outline-reset-width");
+        assert_eq!(narrower.label.as_deref(), Some("Narrower outline"));
+        assert_eq!(wider.label.as_deref(), Some("Wider outline"));
+        assert_eq!(reset.label.as_deref(), Some("Reset outline width"));
+        assert!(narrower.rect[2] >= MIN_TARGET_SIZE && narrower.rect[3] >= MIN_TARGET_SIZE);
+        assert!(wider.rect[2] >= MIN_TARGET_SIZE && wider.rect[3] >= MIN_TARGET_SIZE);
+        assert!(reset.rect[2] >= MIN_TARGET_SIZE && reset.rect[3] >= MIN_TARGET_SIZE);
+        assert!(!narrower.disabled);
+        assert!(!wider.disabled);
+
+        // Click Wider and Narrower.
+        click(&mut rt, "outline-wider");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.outline_width, OUTLINE_PANEL_WIDTH + 16.0);
+
+        click(&mut rt, "outline-narrower");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.outline_width, OUTLINE_PANEL_WIDTH);
+
+        // Clamp to minimum -> Narrower becomes disabled.
+        rt.update(|s, _| s.outline_width = OUTLINE_MIN_WIDTH + 8.0);
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "outline-narrower");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.outline_width, OUTLINE_MIN_WIDTH);
+        assert!(element_info(&rt, "outline-narrower").disabled);
+        assert!(!element_info(&rt, "outline-wider").disabled);
+
+        // Reset restores default width.
+        click(&mut rt, "outline-reset-width");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.outline_width, OUTLINE_PANEL_WIDTH);
+
+        // Clamp to maximum -> Wider becomes disabled.
+        let body_w = rt
+            .presented("document-body")
+            .map(|(r, _)| r[2])
+            .unwrap_or(DEFAULT_WINDOW_WIDTH);
+        let max_w = outline_max_width(body_w);
+        rt.update(|s, _| s.outline_width = max_w - 8.0);
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "outline-wider");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.outline_width, max_w);
+        assert!(element_info(&rt, "outline-wider").disabled);
+        assert!(!element_info(&rt, "outline-narrower").disabled);
+
+        // Verify Chinese labels.
+        rt.update(|s, _| s.appearance.language = Language::Zh);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            element_info(&rt, "outline-narrower").label.as_deref(),
+            Some("收窄大纲")
+        );
+        assert_eq!(
+            element_info(&rt, "outline-wider").label.as_deref(),
+            Some("加宽大纲")
+        );
+        assert_eq!(
+            element_info(&rt, "outline-reset-width").label.as_deref(),
+            Some("重置大纲宽度")
+        );
+    }
+
+    #[test]
+    fn tab_actions_button_and_menu_reorder_tabs_and_respect_boundaries() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let btn = element_info(&rt, "tab-actions-button");
+        assert_eq!(btn.label.as_deref(), Some("Tab Actions"));
+        assert!(btn.rect[2] >= MIN_TARGET_SIZE && btn.rect[3] >= MIN_TARGET_SIZE);
+
+        // Single tab: Move Left, Move Right, and Move to New Window are disabled.
+        click(&mut rt, "tab-actions-button");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.tab_context_menu.is_some());
+        assert!(element_info(&rt, "tab-ctx-move-left").disabled);
+        assert!(element_info(&rt, "tab-ctx-move-right").disabled);
+        assert!(element_info(&rt, "tab-ctx-move-new-window").disabled);
+
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.tab_context_menu.is_none());
+
+        // Create 3 tabs [1, 2, 3] and activate middle tab (2).
+        rt.update(|s, _| {
+            s.tabs = vec![
+                Tab::document(
+                    1,
+                    OpenDocument::new("# One\n".to_owned(), DocumentOrigin::Untitled),
+                ),
+                Tab::document(
+                    2,
+                    OpenDocument::new("# Two\n".to_owned(), DocumentOrigin::Untitled),
+                ),
+                Tab::document(
+                    3,
+                    OpenDocument::new("# Three\n".to_owned(), DocumentOrigin::Untitled),
+                ),
+            ];
+            s.next_tab_id = 4;
+            s.active = 1;
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Middle tab: all move actions enabled.
+        click(&mut rt, "tab-actions-button");
+        rt.frame(1.0 / 60.0);
+        assert!(!element_info(&rt, "tab-ctx-move-left").disabled);
+        assert!(!element_info(&rt, "tab-ctx-move-right").disabled);
+        assert!(!element_info(&rt, "tab-ctx-move-new-window").disabled);
+
+        // Move Tab Left -> [2, 1, 3], active is 0 (tab 2).
+        click(&mut rt, "tab-ctx-move-left");
+        rt.frame(1.0 / 60.0);
+        let ids: Vec<u64> = rt.state.tabs.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![2, 1, 3]);
+        assert_eq!(rt.state.active, 0);
+        assert!(rt.state.tab_context_menu.is_none());
+
+        // Leftmost tab: Move Left disabled, Move Right enabled.
+        click(&mut rt, "tab-actions-button");
+        rt.frame(1.0 / 60.0);
+        assert!(element_info(&rt, "tab-ctx-move-left").disabled);
+        assert!(!element_info(&rt, "tab-ctx-move-right").disabled);
+
+        // Move Tab Right -> [1, 2, 3], active is 1 (tab 2).
+        click(&mut rt, "tab-ctx-move-right");
+        rt.frame(1.0 / 60.0);
+        let ids: Vec<u64> = rt.state.tabs.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+        assert_eq!(rt.state.active, 1);
+
+        // Rightmost tab: Move Right disabled, Move Left enabled.
+        rt.update(|s, _| s.active = 2);
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "tab-actions-button");
+        rt.frame(1.0 / 60.0);
+        assert!(!element_info(&rt, "tab-ctx-move-left").disabled);
+        assert!(element_info(&rt, "tab-ctx-move-right").disabled);
+    }
+
+    #[test]
+    fn tab_context_menu_detaches_tab_to_new_window() {
+        let mut rt = multi_window_runtime();
+        let path_a = temp_markdown("mw-menu-detach-a", "# Alpha\n");
+        let path_b = temp_markdown("mw-menu-detach-b", "# Beta\n");
+
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            load_file(s, &path_a);
+            load_file(s, &path_b);
+            let doc_b = open_document_mut(s);
+            doc_b.switch_to_source();
+            doc_b.edit.insert("\nEdited via menu detach");
+            doc_b.update_dirty_flag();
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.tabs.len(), 2);
+
+        click(&mut rt, "tab-actions-button");
+        rt.frame(0.0);
+        assert!(rt.state.tab_context_menu.is_some());
+        assert!(!element_info(&rt, "tab-ctx-move-new-window").disabled);
+
+        click(&mut rt, "tab-ctx-move-new-window");
+        rt.frame(0.0);
+
+        assert_eq!(rt.shared_window_keys(), vec!["win-2"]);
+        assert_eq!(rt.state.tabs.len(), 1);
+        assert_eq!(
+            rt.state.tabs[0].as_document().and_then(OpenDocument::path),
+            Some(path_a.as_path())
+        );
+
+        let (sec_tabs, sec_dirty, sec_text) = rt
+            .with_window("win-2", |w| {
+                w.frame(0.0);
+                let mut res = None;
+                w.update(|s, _| {
+                    let doc = open_document(s);
+                    res = Some((s.tabs.len(), doc.is_dirty(), doc.markdown_text()));
+                });
+                res.unwrap()
+            })
+            .expect("win-2 open");
+        assert_eq!(sec_tabs, 1);
+        assert!(sec_dirty);
+        assert!(sec_text.contains("Edited via menu detach"));
+
+        let _ = std::fs::remove_file(&path_a);
+        let _ = std::fs::remove_file(&path_b);
+    }
+
+    #[test]
+    fn shift_f10_opens_tab_context_menu_from_focused_tab_and_globally_with_keyboard_nav() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![
+                Tab::document(
+                    1,
+                    OpenDocument::new("# First\n".to_owned(), DocumentOrigin::Untitled),
+                ),
+                Tab::document(
+                    2,
+                    OpenDocument::new("# Second\n".to_owned(), DocumentOrigin::Untitled),
+                ),
+            ];
+            s.next_tab_id = 3;
+            s.active = 1;
+        });
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let tab1_rect = element_info(&rt, "t-1").rect;
+        let tab2_rect = element_info(&rt, "t-2").rect;
+
+        // Focus non-active tab 1 and press Shift+F10 -> handle_key yields to TabItem::decorate,
+        // which opens menu for tab 1 anchored to t-1.
+        rt.update(|_, tx| tx.focus("t-1", true));
+        rt.frame(1.0 / 60.0);
+        assert!(!dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Function(10),
+                mods: Mods {
+                    shift: true,
+                    ..Mods::default()
+                },
+            },
+        ));
+        let menu = rt
+            .state
+            .tab_context_menu
+            .as_ref()
+            .expect("Shift+F10 on focused tab must open tab context menu");
+        assert_eq!(menu.tab_id, 1);
+        assert!((menu.x - tab1_rect[0]).abs() < 1.0);
+        assert!((menu.y - (tab1_rect[1] + tab1_rect[3])).abs() < 1.0);
+
+        // Dismiss with Escape restores focus to t-1.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        assert!(rt.state.tab_context_menu.is_none());
+        assert_eq!(focused_key(&rt).as_deref(), Some("t-1"));
+
+        // Blur focus (not on a tab) and press Shift+F10 -> handle_key opens menu for active tab 2.
+        rt.update(|_, tx| tx.blur());
+        rt.frame(1.0 / 60.0);
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Function(10),
+                mods: Mods {
+                    shift: true,
+                    ..Mods::default()
+                },
+            },
+        ));
+        let menu = rt
+            .state
+            .tab_context_menu
+            .as_ref()
+            .expect("global Shift+F10 must open tab context menu for active tab");
+        assert_eq!(menu.tab_id, 2);
+        assert!((menu.x - tab2_rect[0]).abs() < 1.0);
+        assert!((menu.y - (tab2_rect[1] + tab2_rect[3])).abs() < 1.0);
+
+        // Navigate with arrow keys and press Enter to execute Move Tab Left on tab 2.
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Up,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        let ids: Vec<u64> = rt.state.tabs.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![2, 1]);
+        assert!(rt.state.tab_context_menu.is_none());
+    }
 }

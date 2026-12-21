@@ -246,6 +246,7 @@ pub(crate) fn document_area(
                     tab_id,
                     document.structure_rev,
                     outline_w,
+                    body_w,
                     lang,
                     k,
                 ))
