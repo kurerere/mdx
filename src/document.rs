@@ -202,6 +202,7 @@ pub(crate) struct PendingEditSnapshot {
 
 pub(crate) struct BlockMetadata {
     pub(crate) headings: Vec<Heading>,
+    pub(crate) heading_keys: HashSet<String>,
     pub(crate) row_keys: Vec<String>,
     pub(crate) ordered_nums: Vec<Option<usize>>,
     pub(crate) code_indices: Vec<Option<usize>>,
@@ -213,6 +214,7 @@ pub(crate) fn compute_block_metadata(blocks: &BlockStore, scale: f32) -> BlockMe
     let len = blocks.len();
     let mut occurrences: HashMap<(usize, u64), usize> = HashMap::new();
     let mut headings = Vec::new();
+    let mut heading_keys = HashSet::new();
     let mut row_keys = Vec::with_capacity(len);
     let mut code_indices = Vec::with_capacity(len);
     let mut code_counter = 0usize;
@@ -223,6 +225,7 @@ pub(crate) fn compute_block_metadata(blocks: &BlockStore, scale: f32) -> BlockMe
             let occ = occurrences.entry((level, digest)).or_insert(0);
             let key = format!("h{level}-{digest:016x}-{occ}");
             *occ += 1;
+            heading_keys.insert(key.clone());
             headings.push(Heading {
                 level,
                 text: heading_text.to_owned(),
@@ -257,6 +260,7 @@ pub(crate) fn compute_block_metadata(blocks: &BlockStore, scale: f32) -> BlockMe
 
     BlockMetadata {
         headings,
+        heading_keys,
         row_keys,
         ordered_nums,
         code_indices,
@@ -268,6 +272,7 @@ pub(crate) fn compute_block_metadata(blocks: &BlockStore, scale: f32) -> BlockMe
 pub(crate) struct RetiredReloadData {
     _blocks: BlockStore,
     _headings: Vec<Heading>,
+    _heading_keys: HashSet<String>,
     _row_keys: Vec<String>,
     _ordered_nums: Vec<Option<usize>>,
     _code_indices: Vec<Option<usize>>,
@@ -283,6 +288,7 @@ pub(crate) enum PreparedReloadBody {
         blocks: BlockStore,
         next_block_id: u64,
         metadata: BlockMetadata,
+        text_scale: f32,
     },
 }
 
@@ -292,10 +298,27 @@ pub(crate) struct PreparedReload {
     pub(crate) body: PreparedReloadBody,
 }
 
+pub(crate) fn sanitize_effective_text_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(
+            crate::settings::EFFECTIVE_TEXT_SCALE_MIN,
+            crate::settings::EFFECTIVE_TEXT_SCALE_MAX,
+        )
+    } else {
+        1.0
+    }
+}
+
 impl PreparedReload {
-    pub(crate) fn from_contents(contents: String, mode: DocumentMode, start_block_id: u64) -> Self {
+    pub(crate) fn from_contents(
+        contents: String,
+        mode: DocumentMode,
+        start_block_id: u64,
+        text_scale: f32,
+    ) -> Self {
         let line_ending = LineEnding::detect(&contents);
         let saved_fingerprint = ContentFingerprint::of_str(&contents);
+        let text_scale = sanitize_effective_text_scale(text_scale);
         let body = match mode {
             DocumentMode::Source => PreparedReloadBody::Source {
                 edit: TextEdit::new(contents),
@@ -303,11 +326,12 @@ impl PreparedReload {
             DocumentMode::Preview => {
                 let mut next_block_id = start_block_id;
                 let blocks = BlockStore::from_markdown(contents, &mut next_block_id);
-                let metadata = compute_block_metadata(&blocks, 1.0);
+                let metadata = compute_block_metadata(&blocks, text_scale);
                 PreparedReloadBody::Preview {
                     blocks,
                     next_block_id,
                     metadata,
+                    text_scale,
                 }
             }
         };
@@ -569,6 +593,7 @@ pub(crate) struct OpenDocument {
     pub(crate) rich_field_doc_rects: HashMap<u64, [f32; 4]>,
     pub(crate) table_cell_doc_rects: HashMap<u64, TableLayoutRects>,
     pub(crate) canvas_y: f32,
+    pub(crate) last_prune_canvas_y: Option<f32>,
     pub(crate) block_doc_y: HashMap<u64, f32>,
     pub(crate) active_heading: Option<String>,
     pub(crate) block_drag: Option<BlockDragState>,
@@ -578,6 +603,7 @@ pub(crate) struct OpenDocument {
     pub(crate) structure_rev: u64,
     pub(crate) block_revs: HashMap<u64, u64>,
     pub(crate) cached_headings: Vec<Heading>,
+    pub(crate) cached_heading_keys: HashSet<String>,
     pub(crate) cached_row_keys: Vec<String>,
     pub(crate) cached_ordered_nums: Vec<Option<usize>>,
     pub(crate) cached_code_indices: Vec<Option<usize>>,
@@ -600,6 +626,15 @@ pub(crate) struct OpenDocument {
 
 impl OpenDocument {
     pub(crate) fn new(contents: String, origin: DocumentOrigin) -> Self {
+        Self::new_with_text_scale(contents, origin, 1.0)
+    }
+
+    pub(crate) fn new_with_text_scale(
+        contents: String,
+        origin: DocumentOrigin,
+        text_scale: f32,
+    ) -> Self {
+        let cached_text_scale = sanitize_effective_text_scale(text_scale);
         let mode = match origin {
             DocumentOrigin::Untitled => DocumentMode::Source,
             DocumentOrigin::File(_) => DocumentMode::Preview,
@@ -646,6 +681,7 @@ impl OpenDocument {
             rich_field_doc_rects: HashMap::new(),
             table_cell_doc_rects: HashMap::new(),
             canvas_y: TITLEBAR_HEIGHT + 1.0,
+            last_prune_canvas_y: None,
             block_doc_y: HashMap::new(),
             active_heading: None,
             block_drag: None,
@@ -655,12 +691,13 @@ impl OpenDocument {
             structure_rev: 1,
             block_revs: HashMap::new(),
             cached_headings: Vec::new(),
+            cached_heading_keys: HashSet::new(),
             cached_row_keys: Vec::new(),
             cached_ordered_nums: Vec::new(),
             cached_code_indices: Vec::new(),
             cached_row_heights: Vec::new(),
             cached_row_offsets: Vec::new(),
-            cached_text_scale: 1.0,
+            cached_text_scale,
             cached_dirty: false,
             edit_rev: 0,
             saved_rev: Some(0),
@@ -746,6 +783,11 @@ impl OpenDocument {
                 }
                 let key = format!("h{level}-{new_digest:016x}-0");
                 let key_changed = self.cached_row_keys[idx] != key;
+                if key_changed {
+                    self.cached_heading_keys
+                        .remove(&self.cached_headings[h_pos].key);
+                    self.cached_heading_keys.insert(key.clone());
+                }
                 self.cached_headings[h_pos].text = new_text;
                 self.cached_headings[h_pos].key = key.clone();
                 self.cached_row_keys[idx] = key;
@@ -1009,6 +1051,7 @@ impl OpenDocument {
         self.blocks.clear_pending_metadata_delta();
         let keys_changed = self.cached_row_keys != metadata.row_keys;
         self.cached_headings = metadata.headings;
+        self.cached_heading_keys = metadata.heading_keys;
         self.cached_row_keys = metadata.row_keys;
         self.cached_ordered_nums = metadata.ordered_nums;
         self.cached_code_indices = metadata.code_indices;
@@ -1029,14 +1072,7 @@ impl OpenDocument {
     }
 
     pub(crate) fn sync_text_scale(&mut self, scale: f32) -> bool {
-        let scale = if scale.is_finite() && scale > 0.0 {
-            scale.clamp(
-                crate::settings::EFFECTIVE_TEXT_SCALE_MIN,
-                crate::settings::EFFECTIVE_TEXT_SCALE_MAX,
-            )
-        } else {
-            1.0
-        };
+        let scale = sanitize_effective_text_scale(scale);
         if (self.cached_text_scale - scale).abs() < 1e-4 {
             return false;
         }
@@ -1045,6 +1081,7 @@ impl OpenDocument {
         self.rich_field_doc_rects.clear();
         self.table_cell_doc_rects.clear();
         self.block_doc_y.clear();
+        self.last_prune_canvas_y = None;
         if self.mode == DocumentMode::Preview {
             let row_heights = self.blocks.all_row_heights(scale);
             let mut row_offsets = Vec::with_capacity(row_heights.len() + 1);
@@ -1063,7 +1100,7 @@ impl OpenDocument {
 
     pub(crate) fn active_heading_key(&self) -> Option<&str> {
         if let Some(active) = self.active_heading.as_deref()
-            && self.cached_headings.iter().any(|h| h.key == active)
+            && self.cached_heading_keys.contains(active)
         {
             return Some(active);
         }
@@ -3080,6 +3117,99 @@ impl OpenDocument {
         self.rich_field_doc_rects.clear();
         self.table_cell_doc_rects.clear();
         self.block_doc_y.clear();
+        self.last_prune_canvas_y = None;
+    }
+
+    pub(crate) fn prune_offscreen_layout_caches(&mut self, viewport_h: f32) {
+        const PRUNE_CACHE_THRESHOLD: usize = 128;
+        const PRUNE_MIN_MARGIN: f32 = 1000.0;
+        const PRUNE_SCROLL_HYSTERESIS_FACTOR: f32 = 0.5;
+
+        if !self.canvas_y.is_finite() {
+            return;
+        }
+        if self.block_rects.len() <= PRUNE_CACHE_THRESHOLD
+            && self.rich_field_doc_rects.len() <= PRUNE_CACHE_THRESHOLD
+            && self.table_cell_doc_rects.len() <= PRUNE_CACHE_THRESHOLD
+        {
+            return;
+        }
+        let viewport_h = if viewport_h.is_finite() && viewport_h > 0.0 {
+            viewport_h
+        } else {
+            crate::app::DEFAULT_WINDOW_HEIGHT
+        };
+        let min_scroll_step = viewport_h * PRUNE_SCROLL_HYSTERESIS_FACTOR;
+        if let Some(last_y) = self.last_prune_canvas_y
+            && (self.canvas_y - last_y).abs() < min_scroll_step
+        {
+            return;
+        }
+        self.last_prune_canvas_y = Some(self.canvas_y);
+
+        let margin = viewport_h.max(PRUNE_MIN_MARGIN);
+        let min_y = -margin;
+        let max_y = viewport_h + margin;
+        let canvas_y = self.canvas_y;
+
+        let pinned_focused = self.focused_block;
+        let pinned_selection_drag = self.selection_drag.map(|drag| match drag {
+            selection::SelectionDrag::Rich { anchor, .. } => anchor.block_id,
+            selection::SelectionDrag::TableCell { block_id, .. }
+            | selection::SelectionDrag::AtomicBlock { block_id, .. } => block_id,
+        });
+        let pinned_block_drag = self
+            .block_drag
+            .as_ref()
+            .and_then(|drag| self.blocks.id_at(drag.from));
+        let is_pinned = |block_id: u64| {
+            pinned_focused == Some(block_id)
+                || pinned_selection_drag == Some(block_id)
+                || pinned_block_drag == Some(block_id)
+        };
+
+        let block_doc_y = &self.block_doc_y;
+        let rich_field_doc_rects = &self.rich_field_doc_rects;
+        self.block_rects.retain(|&block_id, r| {
+            if is_pinned(block_id) {
+                return true;
+            }
+            let (top, height) = if let Some(doc_y) = block_doc_y.get(&block_id) {
+                (*doc_y + canvas_y, r[3])
+            } else if let Some(rich_r) = rich_field_doc_rects.get(&block_id) {
+                (rich_r[1] + canvas_y, rich_r[3])
+            } else {
+                (r[1], r[3])
+            };
+            let bottom = top + height.max(0.0);
+            bottom >= min_y && top <= max_y
+        });
+
+        self.rich_field_doc_rects.retain(|&block_id, r| {
+            if is_pinned(block_id) {
+                return true;
+            }
+            let top = r[1] + canvas_y;
+            let bottom = top + r[3].max(0.0);
+            bottom >= min_y && top <= max_y
+        });
+
+        let block_rects = &self.block_rects;
+        self.table_cell_doc_rects.retain(|&block_id, table_rects| {
+            if is_pinned(block_id) || block_rects.contains_key(&block_id) {
+                return true;
+            }
+            table_rects
+                .rows
+                .entries
+                .iter()
+                .flatten()
+                .any(|&[y_doc, h]| {
+                    let top = y_doc + canvas_y;
+                    let bottom = top + h.max(0.0);
+                    bottom >= min_y && top <= max_y
+                })
+        });
     }
 
     pub(crate) fn evict_block_layout_cache(&mut self, block_id: u64) {
@@ -4010,6 +4140,7 @@ impl OpenDocument {
         self.find_replace.query.focused = false;
         self.find_replace.replacement.focused = false;
         self.find_replace.clear_matches();
+        self.blocks.clear_search_cache();
         self.find_replace.bump_rev();
         if self.mode == DocumentMode::Source {
             tx.focus("source-editor", false);
@@ -4508,6 +4639,7 @@ impl OpenDocument {
                 Some(RetiredReloadData {
                     _blocks: old_blocks,
                     _headings: std::mem::take(&mut self.cached_headings),
+                    _heading_keys: std::mem::take(&mut self.cached_heading_keys),
                     _row_keys: std::mem::take(&mut self.cached_row_keys),
                     _ordered_nums: std::mem::take(&mut self.cached_ordered_nums),
                     _code_indices: std::mem::take(&mut self.cached_code_indices),
@@ -4519,6 +4651,7 @@ impl OpenDocument {
                 blocks,
                 next_block_id,
                 metadata,
+                text_scale,
             } => {
                 self.edit = TextEdit::new("");
                 let old_blocks = std::mem::replace(&mut self.blocks, blocks);
@@ -4527,6 +4660,10 @@ impl OpenDocument {
                 let retired = RetiredReloadData {
                     _blocks: old_blocks,
                     _headings: std::mem::replace(&mut self.cached_headings, metadata.headings),
+                    _heading_keys: std::mem::replace(
+                        &mut self.cached_heading_keys,
+                        metadata.heading_keys,
+                    ),
                     _row_keys: std::mem::replace(&mut self.cached_row_keys, metadata.row_keys),
                     _ordered_nums: std::mem::replace(
                         &mut self.cached_ordered_nums,
@@ -4545,7 +4682,7 @@ impl OpenDocument {
                         metadata.row_offsets,
                     ),
                 };
-                if (self.cached_text_scale - 1.0).abs() >= 1e-4 {
+                if (self.cached_text_scale - text_scale).abs() >= 1e-4 {
                     let row_heights = self.blocks.all_row_heights(self.cached_text_scale);
                     let mut row_offsets = Vec::with_capacity(row_heights.len() + 1);
                     row_offsets.push(0.0);
@@ -4577,15 +4714,20 @@ impl OpenDocument {
     }
 
     pub(crate) fn file(contents: String, path: PathBuf) -> Self {
-        Self::new(contents, DocumentOrigin::File(path))
+        Self::file_with_text_scale(contents, path, 1.0)
+    }
+
+    pub(crate) fn file_with_text_scale(contents: String, path: PathBuf, text_scale: f32) -> Self {
+        Self::new_with_text_scale(contents, DocumentOrigin::File(path), text_scale)
     }
 
     pub(crate) fn file_with_canonical_path(
         contents: String,
         path: PathBuf,
         canonical_path: Option<PathBuf>,
+        text_scale: f32,
     ) -> Self {
-        let mut doc = Self::file(contents, path);
+        let mut doc = Self::file_with_text_scale(contents, path, text_scale);
         doc.canonical_path = canonical_path;
         doc
     }
@@ -5268,5 +5410,336 @@ mod hit_test_doc_point_tests {
 
         let mut tx = Tx::default();
         assert!(!doc.apply_drag_selection(sel_cells_2, false, &mut tx));
+    }
+
+    #[test]
+    fn prune_offscreen_layout_caches_evicts_offscreen_and_preserves_visible_hit_testing() {
+        settings::register_bundled_fonts();
+        let mut source = String::new();
+        for i in 0..240 {
+            if i % 40 == 0 {
+                source.push_str(&format!("# Heading {i}\n\n"));
+            } else if i % 40 == 10 {
+                source.push_str(&format!("| A{i} | B{i} |\n|:--|:--|\n| 1 | 2 |\n\n"));
+            } else {
+                source.push_str(&format!("Paragraph number {i} with sample text.\n\n"));
+            }
+        }
+        let mut doc = OpenDocument::new(
+            source,
+            DocumentOrigin::File(std::path::PathBuf::from("prune_evict.md")),
+        );
+        let k = Kit::neutral(false);
+        let rich_style = rich_style_for_kit(&k);
+        let (sans, mono) = settings::AppearanceSettings::default().font_families();
+
+        let viewport_h = 800.0;
+        let row_pitch = 40.0;
+        let row_h = 30.0;
+        // Position block 120 near the top of the viewport (window y = 0).
+        doc.canvas_y = -(120.0 * row_pitch);
+
+        for i in 0..doc.blocks.len() {
+            let id = doc.blocks.id_at(i).unwrap();
+            let doc_y = i as f32 * row_pitch;
+            let win_y = doc_y + doc.canvas_y;
+            doc.block_doc_y.insert(id, doc_y);
+            doc.block_rects.insert(id, [10.0, win_y, 600.0, row_h]);
+            if doc.blocks.is_rich_at(i) {
+                doc.rich_field_doc_rects
+                    .insert(id, [10.0, doc_y, 600.0, row_h]);
+            } else if i % 40 == 10 {
+                doc.record_table_cell_doc_rect(id, 0, 0, [10.0, doc_y, 300.0, 15.0]);
+                doc.record_table_cell_doc_rect(id, 1, 0, [10.0, doc_y + 15.0, 300.0, 15.0]);
+            }
+        }
+
+        let visible_samples: Vec<(f32, f32, Option<selection::DocPoint>)> = (0..18)
+            .map(|step| {
+                let wy = 15.0 + step as f32 * row_pitch;
+                let wx = 80.0;
+                (
+                    wx,
+                    wy,
+                    doc.hit_test_doc_point(wx, wy, &sans, &mono, rich_style, &k),
+                )
+            })
+            .collect();
+
+        let total_blocks = doc.blocks.len();
+        doc.prune_offscreen_layout_caches(viewport_h);
+
+        assert_eq!(doc.last_prune_canvas_y, Some(doc.canvas_y));
+        // Margin is max(800, 1000) = 1000 => window [-1000, 1800] => ~71 rows at pitch 40.
+        assert!(
+            doc.block_rects.len() < 90,
+            "expected off-screen block_rects to be pruned, got {}",
+            doc.block_rects.len()
+        );
+        assert!(
+            doc.rich_field_doc_rects.len() < 90,
+            "expected off-screen rich_field_doc_rects to be pruned, got {}",
+            doc.rich_field_doc_rects.len()
+        );
+        // Far above (block 0, win_y = -4800) and far below (last block) must be evicted.
+        let first_id = doc.blocks.id_at(0).unwrap();
+        let last_id = doc.blocks.id_at(total_blocks - 1).unwrap();
+        assert!(!doc.block_rects.contains_key(&first_id));
+        assert!(!doc.rich_field_doc_rects.contains_key(&first_id));
+        assert!(!doc.block_rects.contains_key(&last_id));
+        // Off-screen table (block 10, win_y = -4400) evicted; visible table (block 130, win_y = 400) retained.
+        let offscreen_table_id = doc.blocks.id_at(10).unwrap();
+        let visible_table_id = doc.blocks.id_at(130).unwrap();
+        assert!(!doc.table_cell_doc_rects.contains_key(&offscreen_table_id));
+        assert!(doc.table_cell_doc_rects.contains_key(&visible_table_id));
+        // block_doc_y must remain untouched for heading scroll spy.
+        assert_eq!(doc.block_doc_y.len(), total_blocks);
+
+        // Hit-testing visible coordinates must produce identical results after pruning.
+        for (wx, wy, expected) in visible_samples {
+            let actual = doc.hit_test_doc_point(wx, wy, &sans, &mono, rich_style, &k);
+            assert_eq!(actual, expected, "hit_test mismatch at ({wx}, {wy})");
+        }
+
+        // Scroll hysteresis: re-insert > 128 off-screen entries and move canvas_y by < viewport_h * 0.5.
+        for i in 0..total_blocks {
+            let id = doc.blocks.id_at(i).unwrap();
+            let doc_y = i as f32 * row_pitch;
+            doc.block_rects
+                .insert(id, [10.0, doc_y + doc.canvas_y, 600.0, row_h]);
+        }
+        let prev_prune_y = doc.last_prune_canvas_y.unwrap();
+        doc.canvas_y = prev_prune_y - 100.0;
+        doc.prune_offscreen_layout_caches(viewport_h);
+        assert_eq!(doc.block_rects.len(), total_blocks);
+        assert_eq!(doc.last_prune_canvas_y, Some(prev_prune_y));
+
+        // Moving >= viewport_h * 0.5 triggers pruning again.
+        doc.canvas_y = prev_prune_y - 450.0;
+        doc.prune_offscreen_layout_caches(viewport_h);
+        assert!(doc.block_rects.len() < 90);
+        assert_eq!(doc.last_prune_canvas_y, Some(doc.canvas_y));
+
+        // clear_layout_caches and sync_text_scale reset last_prune_canvas_y.
+        doc.clear_layout_caches();
+        assert_eq!(doc.last_prune_canvas_y, None);
+
+        doc.last_prune_canvas_y = Some(-500.0);
+        assert!(doc.sync_text_scale(1.25));
+        assert_eq!(doc.last_prune_canvas_y, None);
+    }
+
+    #[test]
+    fn prune_offscreen_layout_caches_pins_focus_and_active_drags() {
+        let mut source = String::new();
+        source.push_str("Pinned focused paragraph.\n\n");
+        source.push_str("Pinned rich drag paragraph.\n\n");
+        source.push_str("| H1 | H2 |\n|:--|:--|\n| a | b |\n\n");
+        source.push_str("```rust\nfn atomic() {}\n```\n\n");
+        source.push_str("Pinned block drag paragraph.\n\n");
+        for i in 0..220 {
+            source.push_str(&format!("Filler paragraph {i}.\n\n"));
+        }
+        let mut doc = OpenDocument::new(
+            source,
+            DocumentOrigin::File(std::path::PathBuf::from("prune_pins.md")),
+        );
+
+        let focused_id = doc.blocks.id_at(0).unwrap();
+        let rich_drag_id = doc.blocks.id_at(1).unwrap();
+        let table_drag_id = doc.blocks.id_at(2).unwrap();
+        let atomic_drag_id = doc.blocks.id_at(3).unwrap();
+        let block_drag_idx = 4usize;
+        let block_drag_id = doc.blocks.id_at(block_drag_idx).unwrap();
+        let unpinned_neighbor_id = doc.blocks.id_at(5).unwrap();
+
+        let populate_all = |doc: &mut OpenDocument| {
+            doc.last_prune_canvas_y = None;
+            doc.canvas_y = -6000.0;
+            for i in 0..doc.blocks.len() {
+                let id = doc.blocks.id_at(i).unwrap();
+                let doc_y = i as f32 * 40.0;
+                doc.block_doc_y.insert(id, doc_y);
+                doc.block_rects
+                    .insert(id, [10.0, doc_y + doc.canvas_y, 600.0, 30.0]);
+                if doc.blocks.is_rich_at(i) {
+                    doc.rich_field_doc_rects
+                        .insert(id, [10.0, doc_y, 600.0, 30.0]);
+                }
+            }
+            doc.record_table_cell_doc_rect(table_drag_id, 0, 0, [10.0, 80.0, 300.0, 15.0]);
+            doc.record_table_cell_doc_rect(table_drag_id, 1, 0, [10.0, 95.0, 300.0, 15.0]);
+        };
+
+        // 1. Focused block + Rich drag + Block drag
+        populate_all(&mut doc);
+        doc.focused_block = Some(focused_id);
+        doc.selection_drag = Some(selection::SelectionDrag::Rich {
+            anchor: selection::DocPoint {
+                block_id: rich_drag_id,
+                offset: 0,
+            },
+            start_window: [20.0, 20.0],
+            active_multi: true,
+        });
+        doc.block_drag = Some(BlockDragState {
+            from: block_drag_idx,
+            origin_y: 160.0,
+            target_slot: 150,
+            moved: true,
+        });
+        doc.prune_offscreen_layout_caches(800.0);
+
+        assert!(doc.block_rects.contains_key(&focused_id));
+        assert!(doc.rich_field_doc_rects.contains_key(&focused_id));
+        assert!(doc.block_rects.contains_key(&rich_drag_id));
+        assert!(doc.rich_field_doc_rects.contains_key(&rich_drag_id));
+        assert!(doc.block_rects.contains_key(&block_drag_id));
+        assert!(doc.rich_field_doc_rects.contains_key(&block_drag_id));
+        assert!(!doc.block_rects.contains_key(&unpinned_neighbor_id));
+        assert!(!doc.rich_field_doc_rects.contains_key(&unpinned_neighbor_id));
+        assert!(!doc.table_cell_doc_rects.contains_key(&table_drag_id));
+
+        // 2. TableCell drag pins both block_rects and table_cell_doc_rects
+        populate_all(&mut doc);
+        doc.focused_block = None;
+        doc.block_drag = None;
+        doc.selection_drag = Some(selection::SelectionDrag::TableCell {
+            block_id: table_drag_id,
+            anchor_cell: (0, 0),
+            anchor_offset: 0,
+            start_window: [20.0, 20.0],
+            crossed_cell: true,
+        });
+        doc.prune_offscreen_layout_caches(800.0);
+
+        assert!(doc.block_rects.contains_key(&table_drag_id));
+        assert!(doc.table_cell_doc_rects.contains_key(&table_drag_id));
+        assert!(!doc.block_rects.contains_key(&focused_id));
+        assert!(!doc.block_rects.contains_key(&unpinned_neighbor_id));
+
+        // 3. AtomicBlock drag pins the atomic block
+        populate_all(&mut doc);
+        doc.selection_drag = Some(selection::SelectionDrag::AtomicBlock {
+            block_id: atomic_drag_id,
+            start_window: [20.0, 20.0],
+            active_multi: true,
+        });
+        doc.prune_offscreen_layout_caches(800.0);
+
+        assert!(doc.block_rects.contains_key(&atomic_drag_id));
+        assert!(!doc.block_rects.contains_key(&table_drag_id));
+        assert!(!doc.table_cell_doc_rects.contains_key(&table_drag_id));
+    }
+
+    #[test]
+    fn prune_offscreen_layout_caches_bounds_cache_and_hit_test_scaling() {
+        settings::register_bundled_fonts();
+        let total_blocks = 2_500usize;
+        let mut source = String::with_capacity(total_blocks * 48);
+        for i in 0..total_blocks {
+            source.push_str(&format!(
+                "Paragraph {i} with representative prose text.\n\n"
+            ));
+        }
+
+        let mut pruned_doc = OpenDocument::new(
+            source.clone(),
+            DocumentOrigin::File(std::path::PathBuf::from("scaling_pruned.md")),
+        );
+        let mut unpruned_doc = OpenDocument::new(
+            source,
+            DocumentOrigin::File(std::path::PathBuf::from("scaling_unpruned.md")),
+        );
+
+        let viewport_h = 800.0;
+        let row_pitch = 40.0;
+        let row_h = 30.0;
+        let overscan_above = viewport_h * 0.60;
+        let overscan_below = viewport_h * 0.50;
+        let max_scroll = (total_blocks as f32 * row_pitch - viewport_h).max(0.0);
+
+        let mut max_pruned_block_rects = 0usize;
+        let mut max_pruned_rich_rects = 0usize;
+        let mut scroll_y = 0.0f32;
+        while scroll_y <= max_scroll {
+            let canvas_y = -scroll_y;
+            pruned_doc.canvas_y = canvas_y;
+            unpruned_doc.canvas_y = canvas_y;
+
+            let first_visible = ((scroll_y - overscan_above).max(0.0) / row_pitch).floor() as usize;
+            let last_visible = (((scroll_y + viewport_h + overscan_below) / row_pitch).ceil()
+                as usize)
+                .min(total_blocks.saturating_sub(1));
+
+            for idx in first_visible..=last_visible {
+                let id = pruned_doc.blocks.id_at(idx).unwrap();
+                let doc_y = idx as f32 * row_pitch;
+                let win_rect = [10.0, doc_y + canvas_y, 600.0, row_h];
+                let rich_doc_rect = [10.0, doc_y, 600.0, row_h];
+
+                pruned_doc.block_doc_y.insert(id, doc_y);
+                pruned_doc.block_rects.insert(id, win_rect);
+                pruned_doc.rich_field_doc_rects.insert(id, rich_doc_rect);
+
+                unpruned_doc.block_doc_y.insert(id, doc_y);
+                unpruned_doc.block_rects.insert(id, win_rect);
+                unpruned_doc.rich_field_doc_rects.insert(id, rich_doc_rect);
+            }
+
+            pruned_doc.prune_offscreen_layout_caches(viewport_h);
+            max_pruned_block_rects = max_pruned_block_rects.max(pruned_doc.block_rects.len());
+            max_pruned_rich_rects =
+                max_pruned_rich_rects.max(pruned_doc.rich_field_doc_rects.len());
+
+            scroll_y += 200.0;
+        }
+
+        // Unpruned caches accumulate all visited blocks; pruned caches stay bounded near viewport.
+        assert_eq!(unpruned_doc.block_rects.len(), total_blocks);
+        assert_eq!(unpruned_doc.rich_field_doc_rects.len(), total_blocks);
+        assert_eq!(pruned_doc.block_doc_y.len(), total_blocks);
+        assert!(
+            max_pruned_block_rects <= 180,
+            "pruned block_rects peak exceeded bound: {max_pruned_block_rects}"
+        );
+        assert!(
+            max_pruned_rich_rects <= 180,
+            "pruned rich_field_doc_rects peak exceeded bound: {max_pruned_rich_rects}"
+        );
+        assert!(pruned_doc.block_rects.len() * 10 < unpruned_doc.block_rects.len());
+
+        let k = Kit::neutral(false);
+        let rich_style = rich_style_for_kit(&k);
+        let (sans, mono) = settings::AppearanceSettings::default().font_families();
+
+        // Compare hit_test_doc_point results and measure latency across visible coordinates.
+        let iters = 200;
+        let t_unpruned = std::time::Instant::now();
+        let mut unpruned_results = Vec::with_capacity(iters);
+        for step in 0..iters {
+            let wy = 20.0 + ((step % 18) as f32) * row_pitch;
+            unpruned_results
+                .push(unpruned_doc.hit_test_doc_point(80.0, wy, &sans, &mono, rich_style, &k));
+        }
+        let unpruned_elapsed = t_unpruned.elapsed();
+
+        let t_pruned = std::time::Instant::now();
+        let mut pruned_results = Vec::with_capacity(iters);
+        for step in 0..iters {
+            let wy = 20.0 + ((step % 18) as f32) * row_pitch;
+            pruned_results
+                .push(pruned_doc.hit_test_doc_point(80.0, wy, &sans, &mono, rich_style, &k));
+        }
+        let pruned_elapsed = t_pruned.elapsed();
+
+        assert_eq!(pruned_results, unpruned_results);
+        eprintln!(
+            "hit_test_doc_point ({iters} calls on {total_blocks} blocks): unpruned={} entries in {:?}, pruned={} entries (peak={max_pruned_block_rects}) in {:?}",
+            unpruned_doc.block_rects.len(),
+            unpruned_elapsed,
+            pruned_doc.block_rects.len(),
+            pruned_elapsed,
+        );
     }
 }

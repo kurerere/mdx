@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -226,6 +227,7 @@ pub(crate) struct State {
     pub(crate) unsaved_confirm: Option<UnsavedConfirmAction>,
     pub(crate) pending_after_save: Option<PendingAfterSave>,
     pub(crate) appearance: AppearanceSettings,
+    pub(crate) last_system_text_scale: AtomicU32,
     pub(crate) shortcuts: ShortcutConfig,
     pub(crate) settings: Option<SettingsDialogState>,
     pub(crate) default_editor_backend: Arc<dyn default_editor::DefaultEditorBackend>,
@@ -464,6 +466,7 @@ pub(crate) enum DocumentIoJob {
         path: PathBuf,
         window_key: String,
         persist: OpenPersistPolicy,
+        text_scale: f32,
         wake_handle: Option<rune::AppHandle<State>>,
     },
     Reload {
@@ -472,6 +475,7 @@ pub(crate) enum DocumentIoJob {
         expected_mode: DocumentMode,
         expected_edit_rev: u64,
         start_block_id: u64,
+        text_scale: f32,
         generation: u64,
         wake_handle: Option<rune::AppHandle<State>>,
     },
@@ -634,6 +638,7 @@ fn execute_document_io_job(
             path,
             window_key,
             persist,
+            text_scale,
             wake_handle,
         } => {
             let outcome = std::fs::read_to_string(&path).map(|contents| {
@@ -642,6 +647,7 @@ fn execute_document_io_job(
                     contents,
                     path.clone(),
                     canonical_path,
+                    text_scale,
                 ))
             });
             Some((
@@ -660,6 +666,7 @@ fn execute_document_io_job(
             expected_mode,
             expected_edit_rev,
             start_block_id,
+            text_scale,
             generation,
             wake_handle,
         } => {
@@ -669,6 +676,7 @@ fn execute_document_io_job(
                     contents,
                     expected_mode,
                     start_block_id,
+                    text_scale,
                 ))
             });
             Some((
@@ -1340,6 +1348,7 @@ impl Default for State {
             unsaved_confirm: None,
             pending_after_save: None,
             appearance: AppearanceSettings::default(),
+            last_system_text_scale: AtomicU32::new(1.0_f32.to_bits()),
             shortcuts: ShortcutConfig::default(),
             settings: None,
             default_editor_backend: Arc::new(default_editor::NoopDefaultEditorBackend),
@@ -1369,6 +1378,24 @@ impl Default for State {
 }
 
 impl State {
+    pub(crate) fn set_system_text_scale(&self, scale: f32) {
+        let sanitized = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        self.last_system_text_scale
+            .store(sanitized.to_bits(), Ordering::Relaxed);
+    }
+
+    pub(crate) fn system_text_scale(&self) -> f32 {
+        f32::from_bits(self.last_system_text_scale.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn effective_text_scale(&self) -> f32 {
+        settings::effective_text_scale(self.system_text_scale(), self.appearance.text_scale)
+    }
+
     pub(crate) fn alloc_tab_id(&mut self) -> u64 {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
@@ -1970,10 +1997,7 @@ impl State {
 
     pub(crate) fn open_outline_minimap_keyboard(&mut self, tx: &mut Tx) {
         let first_row = self.active_document().and_then(|doc| {
-            let key = doc
-                .active_heading_key()
-                .filter(|active| doc.cached_headings.iter().any(|h| h.key == *active))
-                .or_else(|| doc.cached_headings.first().map(|h| h.key.as_str()))?;
+            let key = doc.active_heading_key()?;
             Some(format!("minimap-row-{key}"))
         });
         let Some(first_row) = first_row else {
@@ -1982,7 +2006,8 @@ impl State {
         self.outline_minimap_open = true;
         self.outline_minimap_dismissed_while_hovered = false;
         self.push_overlay_focus(OverlayKind::OutlineMinimap, "outline-minimap", true);
-        tx.focus(first_row, true);
+        tx.scroll_key_to(first_row.clone(), 24.0);
+        tx.focus_when_shown(first_row, true);
     }
 
     pub(crate) fn dismiss_outline_minimap(&mut self, tx: &mut Tx) -> bool {
@@ -3163,6 +3188,7 @@ pub(crate) fn load_file_with_persist_policy(
         return true;
     }
 
+    let text_scale = s.effective_text_scale();
     if s.should_use_async_doc_io() {
         if let OpenPersistPolicy::Batch(batch_id) = persist {
             s.note_open_batch_enqueued(batch_id);
@@ -3171,6 +3197,7 @@ pub(crate) fn load_file_with_persist_policy(
             path: path.to_path_buf(),
             window_key: s.loaded_window.clone(),
             persist,
+            text_scale,
             wake_handle: s.primary_handle.clone(),
         };
         s.doc_io_worker.enqueue(job);
@@ -3185,6 +3212,7 @@ pub(crate) fn load_file_with_persist_policy(
                 contents,
                 path_buf.clone(),
                 canonical_path,
+                text_scale,
             ));
             record_recent(&mut s.recent, path_buf);
             match persist {
@@ -3391,15 +3419,22 @@ pub(crate) fn reload_tab_from_disk_force(s: &mut State, tab_id: u64, tx: &mut Tx
     let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id) else {
         return false;
     };
-    let Some((path, expected_mode, expected_edit_rev, start_block_id, generation)) =
+    let effective_scale = s.effective_text_scale();
+    let Some((path, expected_mode, expected_edit_rev, start_block_id, text_scale, generation)) =
         s.tabs[tab_idx].as_document_mut().and_then(|doc| {
             let path = doc.path()?.to_path_buf();
             doc.reload_gen = doc.reload_gen.wrapping_add(1);
+            let text_scale = if doc.cached_text_scale.is_finite() && doc.cached_text_scale > 0.0 {
+                doc.cached_text_scale
+            } else {
+                effective_scale
+            };
             Some((
                 path,
                 doc.mode,
                 doc.edit_rev,
                 doc.next_block_id,
+                text_scale,
                 doc.reload_gen,
             ))
         })
@@ -3414,6 +3449,7 @@ pub(crate) fn reload_tab_from_disk_force(s: &mut State, tab_id: u64, tx: &mut Tx
             expected_mode,
             expected_edit_rev,
             start_block_id,
+            text_scale,
             generation,
             wake_handle: s.primary_handle.clone(),
         };
@@ -3423,7 +3459,8 @@ pub(crate) fn reload_tab_from_disk_force(s: &mut State, tab_id: u64, tx: &mut Tx
 
     match std::fs::read_to_string(&path) {
         Ok(contents) => {
-            let prepared = PreparedReload::from_contents(contents, expected_mode, start_block_id);
+            let prepared =
+                PreparedReload::from_contents(contents, expected_mode, start_block_id, text_scale);
             if let Some(doc) = s.tabs[tab_idx].as_document_mut() {
                 doc.apply_prepared_reload(prepared);
                 doc.canonical_path = crate::windows::canonicalize_path(&path);

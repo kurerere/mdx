@@ -4156,10 +4156,12 @@ mod suite {
 
         assert!(rt.find("outline-minimap").is_some());
         assert!(rt.find("outline-minimap-card").is_none());
+        let heading_count_a = open_document(&rt.state).cached_headings.len();
+        assert_eq!(heading_count_a, 3);
         let (dashes, rows) = outline_minimap_rebuild_counts();
         assert_eq!(
-            dashes, 1,
-            "initial collapsed render should build dashes once"
+            dashes, heading_count_a,
+            "initial collapsed render should build each visible dash once"
         );
         assert_eq!(rows, 0, "collapsed mode must not build expanded rows");
 
@@ -4190,7 +4192,7 @@ mod suite {
             "language change should not rebuild collapsed dashes"
         );
 
-        // Active heading change rebuilds collapsed dashes exactly once.
+        // Active heading change rebuilds only the two affected collapsed dashes.
         let second_key = open_document(&rt.state).cached_headings[1].key.clone();
         reset_outline_minimap_rebuild_counts();
         rt.update(|s, _| {
@@ -4199,13 +4201,14 @@ mod suite {
             }
         });
         rt.frame(1.0 / 60.0);
-        assert_eq!(
-            outline_minimap_rebuild_counts(),
-            (1, 0),
-            "active heading change should rebuild collapsed dashes once"
+        let (active_dashes, active_rows) = outline_minimap_rebuild_counts();
+        assert!(
+            active_dashes <= 2 && active_dashes > 0,
+            "active heading change should rebuild at most 2 collapsed dashes, got {active_dashes}"
         );
+        assert_eq!(active_rows, 0);
 
-        // structure_rev edit rebuilds collapsed dashes exactly once.
+        // structure_rev edit rebuilds all visible collapsed dashes once.
         reset_outline_minimap_rebuild_counts();
         rt.update(|s, _| {
             if let Some(doc) = s.active_document_mut() {
@@ -4217,18 +4220,18 @@ mod suite {
         rt.frame(1.0 / 60.0);
         assert_eq!(
             outline_minimap_rebuild_counts(),
-            (1, 0),
-            "heading structure_rev change should rebuild collapsed dashes once"
+            (heading_count_a, 0),
+            "heading structure_rev change should rebuild visible collapsed dashes once"
         );
 
-        // Theme toggle rebuilds collapsed dashes exactly once.
+        // Theme toggle rebuilds all visible collapsed dashes once.
         reset_outline_minimap_rebuild_counts();
         rt.update(|s, _| s.appearance.theme = Theme::Dark);
         rt.frame(1.0 / 60.0);
         assert_eq!(
             outline_minimap_rebuild_counts(),
-            (1, 0),
-            "theme toggle should rebuild collapsed dashes once"
+            (heading_count_a, 0),
+            "theme toggle should rebuild visible collapsed dashes once"
         );
 
         // Expand minimap and verify expanded rows memoization.
@@ -4238,8 +4241,8 @@ mod suite {
         assert!(rt.find("outline-minimap-card").is_some());
         assert_eq!(
             outline_minimap_rebuild_counts(),
-            (0, 1),
-            "initial expanded render should build rows once"
+            (0, heading_count_a),
+            "initial expanded render should build each visible row once"
         );
 
         // Steady-state frames and window resizes must not rebuild expanded rows.
@@ -4262,7 +4265,7 @@ mod suite {
             "steady-state frames and window resizes must not rebuild expanded rows"
         );
 
-        // Active heading change rebuilds expanded rows exactly once.
+        // Active heading change rebuilds only the two affected expanded rows.
         let third_key = open_document(&rt.state).cached_headings[2].key.clone();
         reset_outline_minimap_rebuild_counts();
         rt.update(|s, _| {
@@ -4271,13 +4274,14 @@ mod suite {
             }
         });
         rt.frame(1.0 / 60.0);
-        assert_eq!(
-            outline_minimap_rebuild_counts(),
-            (0, 1),
-            "active heading change should rebuild expanded rows once"
+        let (exp_active_dashes, exp_active_rows) = outline_minimap_rebuild_counts();
+        assert_eq!(exp_active_dashes, 0);
+        assert!(
+            exp_active_rows <= 2 && exp_active_rows > 0,
+            "active heading change should rebuild at most 2 expanded rows, got {exp_active_rows}"
         );
 
-        // structure_rev edit rebuilds expanded rows exactly once.
+        // structure_rev edit rebuilds all visible expanded rows once.
         reset_outline_minimap_rebuild_counts();
         rt.update(|s, _| {
             if let Some(doc) = s.active_document_mut() {
@@ -4289,28 +4293,28 @@ mod suite {
         rt.frame(1.0 / 60.0);
         assert_eq!(
             outline_minimap_rebuild_counts(),
-            (0, 1),
-            "structure_rev edit should rebuild expanded rows once"
+            (0, heading_count_a),
+            "structure_rev edit should rebuild visible expanded rows once"
         );
 
-        // Theme toggle rebuilds expanded rows exactly once.
+        // Theme toggle rebuilds all visible expanded rows once.
         reset_outline_minimap_rebuild_counts();
         rt.update(|s, _| s.appearance.theme = Theme::Light);
         rt.frame(1.0 / 60.0);
         assert_eq!(
             outline_minimap_rebuild_counts(),
-            (0, 1),
-            "theme toggle should rebuild expanded rows once"
+            (0, heading_count_a),
+            "theme toggle should rebuild visible expanded rows once"
         );
 
-        // Language change rebuilds expanded rows exactly once (updates jump_to_heading labels).
+        // Language change rebuilds all visible expanded rows once (updates jump_to_heading labels).
         reset_outline_minimap_rebuild_counts();
         rt.update(|s, _| s.appearance.language = Language::Zh);
         rt.frame(1.0 / 60.0);
         assert_eq!(
             outline_minimap_rebuild_counts(),
-            (0, 1),
-            "language change should rebuild expanded rows once"
+            (0, heading_count_a),
+            "language change should rebuild visible expanded rows once"
         );
 
         // Tab switch uses a separate per-tab memo key and builds once for the new tab.
@@ -4319,9 +4323,11 @@ mod suite {
             s.open_document_in_tab(OpenDocument::file(md_b.to_owned(), PathBuf::from("b.md")));
         });
         rt.frame(1.0 / 60.0);
+        let heading_count_b = open_document(&rt.state).cached_headings.len();
+        assert_eq!(heading_count_b, 2);
         assert_eq!(
             outline_minimap_rebuild_counts(),
-            (1, 0),
+            (heading_count_b, 0),
             "opening a new tab should build collapsed dashes once for that tab"
         );
         assert!(
@@ -4341,7 +4347,7 @@ mod suite {
             "steady-state frame on second tab should not rebuild dashes"
         );
 
-        // Switching tabs in expanded mode builds once for the new tab and stays cached.
+        // Switching tabs in expanded mode builds at most the visible rows for the new tab and stays cached.
         rt.update(|s, _| s.outline_minimap_open = true);
         rt.frame(1.0 / 60.0);
         reset_outline_minimap_rebuild_counts();
@@ -4352,8 +4358,8 @@ mod suite {
         rt.frame(1.0 / 60.0);
         let (_, tab_switch_rows) = outline_minimap_rebuild_counts();
         assert!(
-            tab_switch_rows <= 1,
-            "switching back to tab 0 should rebuild at most once, got {tab_switch_rows}"
+            tab_switch_rows <= heading_count_a,
+            "switching back to tab 0 should rebuild at most {heading_count_a} rows, got {tab_switch_rows}"
         );
         reset_outline_minimap_rebuild_counts();
         rt.update(|_, _| {});
@@ -4362,6 +4368,337 @@ mod suite {
             outline_minimap_rebuild_counts(),
             (0, 0),
             "steady-state frame after tab switch should not rebuild rows"
+        );
+    }
+
+    #[test]
+    fn outline_panel_and_minimap_virtualize_500_headings_and_rebuild_only_changed_active_rows() {
+        let mut md = String::with_capacity(64 * 1024);
+        for i in 0..500 {
+            let hashes = match i % 3 {
+                0 => "#",
+                1 => "##",
+                _ => "###",
+            };
+            md.push_str(&format!(
+                "{hashes} Heading {i:03} Section Overview\n\nBody paragraph for heading {i:03}.\n\n"
+            ));
+        }
+
+        settings::register_bundled_fonts();
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut state = State::default();
+        state.open_document_in_tab(OpenDocument::file(md, PathBuf::from("500-headings.md")));
+        let mut rt = Runtime::new(state, view, DEFAULT_WINDOW_SIZE, env);
+        rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let heading_keys: Vec<String> = open_document(&rt.state)
+            .cached_headings
+            .iter()
+            .map(|h| h.key.clone())
+            .collect();
+        assert_eq!(heading_keys.len(), 500);
+
+        // 1. Collapsed minimap dashes are bounded strictly below 500 and active-heading changes rebuild <= 2.
+        let mounted_dashes = rt
+            .elements()
+            .iter()
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("minimap-dash-"))
+            })
+            .count();
+        assert!(
+            mounted_dashes > 0 && mounted_dashes < 500,
+            "collapsed minimap should mount a bounded subset of 500 dashes, got {mounted_dashes}"
+        );
+
+        reset_outline_minimap_rebuild_counts();
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.active_heading = Some(heading_keys[1].clone());
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        let (dash_rebuilds, _) = outline_minimap_rebuild_counts();
+        assert!(
+            dash_rebuilds <= 2 && dash_rebuilds > 0,
+            "collapsed minimap active heading change should rebuild at most 2 dashes, got {dash_rebuilds}"
+        );
+
+        // 2. Expanded minimap virtualizes rows strictly below 500 and active-heading changes rebuild <= 2.
+        rt.update(|s, _| s.outline_minimap_open = true);
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+        let mounted_minimap_rows = rt
+            .elements()
+            .iter()
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("minimap-row-"))
+            })
+            .count();
+        assert!(
+            mounted_minimap_rows > 0 && mounted_minimap_rows < 500,
+            "expanded minimap should virtualize 500 rows, got {mounted_minimap_rows}"
+        );
+
+        reset_outline_minimap_rebuild_counts();
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.active_heading = Some(heading_keys[2].clone());
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        let (_, minimap_row_rebuilds) = outline_minimap_rebuild_counts();
+        assert!(
+            minimap_row_rebuilds <= 2 && minimap_row_rebuilds > 0,
+            "expanded minimap active heading change should rebuild at most 2 rows, got {minimap_row_rebuilds}"
+        );
+
+        // 3. Outline sidebar virtualizes rows strictly below 500 and active-heading changes rebuild <= 2.
+        rt.update(|s, _| {
+            s.outline_minimap_open = false;
+            if let Some(doc) = s.active_document_mut() {
+                doc.outline_open = true;
+            }
+        });
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+        let mounted_outline_rows = rt
+            .elements()
+            .iter()
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("outline-row-"))
+            })
+            .count();
+        assert!(
+            mounted_outline_rows > 0 && mounted_outline_rows < 500,
+            "outline sidebar should virtualize 500 rows, got {mounted_outline_rows}"
+        );
+
+        reset_outline_panel_rebuild_count();
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.active_heading = Some(heading_keys[3].clone());
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        let outline_row_rebuilds = outline_panel_rebuild_count();
+        assert!(
+            outline_row_rebuilds <= 2 && outline_row_rebuilds > 0,
+            "outline sidebar active heading change should rebuild at most 2 rows, got {outline_row_rebuilds}"
+        );
+    }
+
+    #[test]
+    fn open_outline_minimap_keyboard_scrolls_and_focuses_offscreen_active_heading() {
+        let mut md = String::with_capacity(64 * 1024);
+        for i in 0..500 {
+            md.push_str(&format!("## Heading {i:03}\n\nParagraph {i:03}.\n\n"));
+        }
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md, PathBuf::from("minimap-offscreen-focus.md")),
+            )];
+            s.active = 0;
+        });
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let target_heading_key = open_document(&rt.state).cached_headings[250].key.clone();
+        let target_row_key = format!("minimap-row-{target_heading_key}");
+
+        rt.update(|s, tx| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.active_heading = Some(target_heading_key.clone());
+            }
+            tx.focus("outline-minimap", true);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("outline-minimap"));
+
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert!(rt.state.outline_minimap_open);
+        assert!(
+            rt.find(&target_row_key).is_some(),
+            "keyboard activation should scroll and mount offscreen active heading row"
+        );
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some(target_row_key.as_str()),
+            "keyboard activation should focus the offscreen active minimap row"
+        );
+    }
+
+    #[test]
+    fn active_heading_key_index_tracks_edits_reloads_and_direct_mutations() {
+        let mut doc = OpenDocument::file(
+            "# Alpha\n\nBody.\n\n## Beta\n\nTail.\n".to_owned(),
+            PathBuf::from("index-check.md"),
+        );
+        let first_key = doc.cached_headings[0].key.clone();
+        let second_key = doc.cached_headings[1].key.clone();
+        let second_block_id = doc.cached_headings[1].block_id;
+
+        assert_eq!(doc.active_heading_key(), Some(first_key.as_str()));
+
+        // Direct active_heading mutation resolves in O(1) via cached_heading_keys.
+        doc.active_heading = Some(second_key.clone());
+        assert_eq!(doc.active_heading_key(), Some(second_key.as_str()));
+
+        // Invalid direct mutation falls back to the first heading.
+        doc.active_heading = Some("h2-nonexistent-0".to_owned());
+        assert_eq!(doc.active_heading_key(), Some(first_key.as_str()));
+
+        // Single-block heading rename updates cached_heading_keys in place.
+        doc.active_heading = Some(second_key.clone());
+        if let Some(EditorBlock::Rich { edit, .. }) =
+            doc.blocks.materialize_by_id_mut(second_block_id)
+        {
+            edit.text = "Beta Renamed".to_owned();
+        }
+        doc.refresh_single_block_metadata(second_block_id);
+        let renamed_key = doc.cached_headings[1].key.clone();
+        assert_ne!(renamed_key, second_key);
+        assert!(doc.cached_heading_keys.contains(&renamed_key));
+        assert!(!doc.cached_heading_keys.contains(&second_key));
+        assert_eq!(
+            doc.active_heading_key(),
+            Some(first_key.as_str()),
+            "stale active_heading after rename should fall back to first heading"
+        );
+        doc.active_heading = Some(renamed_key.clone());
+        assert_eq!(doc.active_heading_key(), Some(renamed_key.as_str()));
+
+        // Reload in Preview mode replaces cached_heading_keys cleanly.
+        let prepared = PreparedReload::from_contents(
+            "# Gamma\n\nNew content.\n".to_owned(),
+            DocumentMode::Preview,
+            doc.next_block_id,
+            doc.cached_text_scale,
+        );
+        let _retired = doc.apply_prepared_reload(prepared);
+        let gamma_key = doc.cached_headings[0].key.clone();
+        assert_eq!(doc.cached_heading_keys.len(), 1);
+        assert!(doc.cached_heading_keys.contains(&gamma_key));
+        assert_eq!(doc.active_heading_key(), Some(gamma_key.as_str()));
+
+        // Reload in Source mode clears cached_heading_keys.
+        let prepared_src = PreparedReload::from_contents(
+            "# Source\n".to_owned(),
+            DocumentMode::Source,
+            doc.next_block_id,
+            doc.cached_text_scale,
+        );
+        let _retired_src = doc.apply_prepared_reload(prepared_src);
+        assert!(doc.cached_heading_keys.is_empty());
+        assert_eq!(doc.active_heading_key(), None);
+    }
+
+    #[test]
+    #[ignore = "repeatable performance benchmark; run with --ignored --nocapture"]
+    fn outline_500_headings_scroll_spy_crossing_benchmark() {
+        let mut md = String::with_capacity(64 * 1024);
+        for i in 0..500 {
+            let hashes = match i % 3 {
+                0 => "#",
+                1 => "##",
+                _ => "###",
+            };
+            md.push_str(&format!(
+                "{hashes} Heading {i:03} Section Overview\n\nBody paragraph for heading {i:03}.\n\n"
+            ));
+        }
+
+        settings::register_bundled_fonts();
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut state = State::default();
+        state.open_document_in_tab(OpenDocument::file(
+            md,
+            PathBuf::from("bench-500-scroll-spy.md"),
+        ));
+        let mut rt = Runtime::new(state, view, DEFAULT_WINDOW_SIZE, env);
+        rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        let keys: Vec<String> = open_document(&rt.state)
+            .cached_headings
+            .iter()
+            .map(|h| h.key.clone())
+            .collect();
+        assert_eq!(keys.len(), 500);
+
+        let measure_crossings = |rt: &mut Runtime<State>| -> (f64, f64, usize) {
+            let mut samples_us = Vec::with_capacity(60);
+            for i in 0..60 {
+                let next_key = keys[i % 20].clone();
+                let t0 = std::time::Instant::now();
+                rt.update(|s, _| {
+                    if let Some(doc) = s.active_document_mut() {
+                        doc.active_heading = Some(next_key.clone());
+                    }
+                });
+                rt.frame(1.0 / 60.0);
+                samples_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+            }
+            samples_us.sort_by(|a, b| a.total_cmp(b));
+            let mean_us = samples_us.iter().sum::<f64>() / samples_us.len() as f64;
+            let p95_idx = ((samples_us.len() as f64 * 0.95).ceil() as usize)
+                .saturating_sub(1)
+                .min(samples_us.len() - 1);
+            (mean_us, samples_us[p95_idx], rt.elements().len())
+        };
+
+        let (c_mean, c_p95, c_els) = measure_crossings(&mut rt);
+
+        rt.update(|s, _| s.outline_minimap_open = true);
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (e_mean, e_p95, e_els) = measure_crossings(&mut rt);
+
+        rt.update(|s, _| {
+            s.outline_minimap_open = false;
+            if let Some(doc) = s.active_document_mut() {
+                doc.outline_open = true;
+            }
+        });
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (p_mean, p_p95, p_els) = measure_crossings(&mut rt);
+
+        println!(
+            "outline_500_headings_scroll_spy_crossing: collapsed mean={c_mean:.1}us p95={c_p95:.1}us els={c_els} | expanded mean={e_mean:.1}us p95={e_p95:.1}us els={e_els} | panel mean={p_mean:.1}us p95={p_p95:.1}us els={p_els}"
         );
     }
 
@@ -11944,6 +12281,273 @@ let c = 3;
             !state.apply_completed_document_io(&mut tx),
             "reload for closed tab must be discarded"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_propagates_text_scale_on_open_and_reload_without_ui_rescan() {
+        let dir =
+            std::env::temp_dir().join(format!("mdx-doc-io-text-scale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let big_md = generate_markdown_of_size(2 * 1024 * 1024);
+        let updated_md = format!("{big_md}\n\n## Appended Reload Section\n\nReloaded body.\n");
+
+        for (case_idx, (app_scale, system_scale)) in
+            [(1.5_f32, 1.0_f32), (1.0_f32, 2.0_f32), (1.5_f32, 2.0_f32)]
+                .into_iter()
+                .enumerate()
+        {
+            let expected_scale = crate::settings::effective_text_scale(system_scale, app_scale);
+            let path = dir.join(format!("scaled-{case_idx}.md"));
+            std::fs::write(&path, &big_md).expect("write initial big md");
+
+            let mut rt = Runtime::new(
+                State {
+                    force_async_doc_io: true,
+                    ..Default::default()
+                },
+                view,
+                DEFAULT_WINDOW_SIZE,
+                Env {
+                    system_dark: false,
+                    scale: 1.0,
+                },
+            );
+            rt.set_system_text_scale(system_scale);
+            rt.update(|s, _| {
+                s.appearance.text_scale = app_scale;
+            });
+            // Run one view pass so State caches system_text_scale from Cx.
+            rt.frame(1.0 / 60.0);
+            assert!(
+                (rt.state.effective_text_scale() - expected_scale).abs() < 1e-4,
+                "case {case_idx}: cached effective_text_scale mismatch"
+            );
+
+            let parses_before = crate::doc_store::block_store_parse_count_on_current_thread();
+            let heights_before =
+                crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+
+            // 1. Async open at active effective text scale.
+            rt.update(|s, _| {
+                load_file(s, &path);
+            });
+            rt.state.doc_io_worker.flush();
+            rt.update(|s, tx| {
+                assert!(s.apply_completed_document_io(tx));
+            });
+            // First preview layout passes must not rescan row heights on the UI thread.
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+
+            assert_eq!(
+                crate::doc_store::block_store_parse_count_on_current_thread(),
+                parses_before,
+                "case {case_idx}: open must not parse on UI thread"
+            );
+            assert_eq!(
+                crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+                heights_before,
+                "case {case_idx}: open + first preview layout must not rescan row heights on UI thread"
+            );
+            let tab_id = rt.state.active_tab().id;
+            {
+                let doc = rt.state.active_document().expect("opened doc");
+                assert!((doc.cached_text_scale - expected_scale).abs() < 1e-4);
+            }
+
+            // 2. Async reload from disk at the same active effective text scale.
+            std::fs::write(&path, &updated_md).expect("write updated big md");
+            rt.update(|s, tx| {
+                assert!(reload_tab_from_disk_force(s, tab_id, tx));
+            });
+            rt.state.doc_io_worker.flush();
+            rt.update(|s, tx| {
+                assert!(s.apply_completed_document_io(tx));
+            });
+            rt.frame(1.0 / 60.0);
+
+            assert_eq!(
+                crate::doc_store::block_store_parse_count_on_current_thread(),
+                parses_before,
+                "case {case_idx}: reload must not parse on UI thread"
+            );
+            assert_eq!(
+                crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+                heights_before,
+                "case {case_idx}: reload + preview layout must not rescan row heights on UI thread"
+            );
+
+            // Verify worker-computed row heights and offsets match expected_scale.
+            let doc = rt.state.active_document().expect("reloaded doc");
+            assert!((doc.cached_text_scale - expected_scale).abs() < 1e-4);
+            let expected_heights = doc.blocks.all_row_heights(expected_scale);
+            assert_eq!(doc.cached_row_heights, expected_heights);
+            assert_eq!(doc.cached_row_offsets.len(), expected_heights.len() + 1);
+            let mut acc = 0.0f32;
+            for (i, &h) in expected_heights.iter().enumerate() {
+                assert!((doc.cached_row_offsets[i] - acc).abs() < 1e-2);
+                acc += h;
+            }
+            assert!((doc.cached_row_offsets[expected_heights.len()] - acc).abs() < 1e-2);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_recomputes_row_heights_when_zoom_changes_mid_flight_and_sanitizes_scales() {
+        let dir =
+            std::env::temp_dir().join(format!("mdx-doc-io-midflight-scale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("midflight.md");
+        let md = generate_markdown_of_size(256 * 1024);
+        std::fs::write(&path, &md).expect("write initial md");
+
+        let mut state = State {
+            force_async_doc_io: true,
+            ..Default::default()
+        };
+        state.appearance.text_scale = 1.5;
+        let mut tx = Tx::default();
+
+        load_file(&mut state, &path);
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+        let tab_id = state.active_tab().id;
+        assert!((state.active_document().expect("doc").cached_text_scale - 1.5).abs() < 1e-4);
+
+        // Start async reload at 1.5, let worker finish, then change zoom to 1.75 before apply.
+        std::fs::write(&path, format!("{md}\n\n## Updated\n\nNew content.\n"))
+            .expect("write updated md");
+        assert!(reload_tab_from_disk_force(&mut state, tab_id, &mut tx));
+        state.doc_io_worker.flush();
+
+        state.appearance.text_scale = 1.75;
+        assert!(
+            state
+                .active_document_mut()
+                .expect("doc")
+                .sync_text_scale(1.75)
+        );
+
+        let heights_before =
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+            heights_before + 1,
+            "mid-flight zoom change must trigger fallback row height recomputation on apply"
+        );
+        let doc = state.active_document().expect("doc");
+        assert!((doc.cached_text_scale - 1.75).abs() < 1e-4);
+        let expected_heights = doc.blocks.all_row_heights(1.75);
+        assert_eq!(doc.cached_row_heights, expected_heights);
+
+        // Non-finite and non-positive scales fall back to 1.0.
+        for bad_scale in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -1.5] {
+            let doc = OpenDocument::new_with_text_scale(
+                "# Heading\n\nBody\n".to_owned(),
+                DocumentOrigin::File(path.clone()),
+                bad_scale,
+            );
+            assert!((doc.cached_text_scale - 1.0).abs() < 1e-6);
+
+            let prepared = PreparedReload::from_contents(
+                "# Heading\n\nBody\n".to_owned(),
+                DocumentMode::Preview,
+                1,
+                bad_scale,
+            );
+            match prepared.body {
+                PreparedReloadBody::Preview { text_scale, .. } => {
+                    assert!((text_scale - 1.0).abs() < 1e-6);
+                }
+                PreparedReloadBody::Source { .. } => panic!("expected preview reload"),
+            }
+        }
+
+        // Source-mode reload skips block height computation.
+        let heights_before_source =
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+        let source_prepared = PreparedReload::from_contents(
+            "# Heading\n\nBody\n".to_owned(),
+            DocumentMode::Source,
+            1,
+            2.0,
+        );
+        assert!(matches!(
+            source_prepared.body,
+            PreparedReloadBody::Source { .. }
+        ));
+        assert_eq!(
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+            heights_before_source
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_scaled_reload_ui_commit_before_vs_after() {
+        let dir =
+            std::env::temp_dir().join(format!("mdx-bench-scaled-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("big-5mb.md");
+        let big_md = generate_markdown_of_size(5 * 1024 * 1024);
+        std::fs::write(&path, &big_md).expect("write 5MB fixture");
+
+        for (label, scale) in [("1.5x_app", 1.5_f32), ("2.0x_system", 2.0_f32)] {
+            // Simulate BEFORE: worker prepared reload at hardcoded 1.0 while doc is at `scale`.
+            let mut doc_before =
+                OpenDocument::file_with_text_scale(big_md.clone(), path.clone(), scale);
+            let prepared_before = PreparedReload::from_contents(
+                big_md.clone(),
+                DocumentMode::Preview,
+                doc_before.next_block_id,
+                1.0,
+            );
+            let heights_before_count =
+                crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+            let t_before = std::time::Instant::now();
+            let _retired = doc_before.apply_prepared_reload(prepared_before);
+            let before_ui_commit = t_before.elapsed();
+            assert_eq!(
+                crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+                heights_before_count + 1
+            );
+
+            // Measure AFTER: worker prepares reload at active `scale`.
+            let mut doc_after =
+                OpenDocument::file_with_text_scale(big_md.clone(), path.clone(), scale);
+            let prepared_after = PreparedReload::from_contents(
+                big_md.clone(),
+                DocumentMode::Preview,
+                doc_after.next_block_id,
+                scale,
+            );
+            let heights_after_count =
+                crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+            let t_after = std::time::Instant::now();
+            let _retired = doc_after.apply_prepared_reload(prepared_after);
+            let after_ui_commit = t_after.elapsed();
+            assert_eq!(
+                crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+                heights_after_count
+            );
+
+            eprintln!(
+                "BENCH SCALED RELOAD ({label}, 5MB): before_ui_commit={:.3}ms after_ui_commit={:.3}ms",
+                before_ui_commit.as_secs_f64() * 1000.0,
+                after_ui_commit.as_secs_f64() * 1000.0,
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
