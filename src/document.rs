@@ -22,7 +22,7 @@ use crate::ui::outline::OUTLINE_SCROLL_SPY_OFFSET;
 use crate::{history, mermaid, selection};
 #[cfg(test)]
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
-use rune::{Align, Drag, Phase, RichStyle, TextEdit, Tx};
+use rune::{Align, Drag, MarkRange, Phase, RichStyle, TextEdit, Tx};
 use rune_kit::Kit;
 
 pub(crate) const COLLAPSED_CODE_HEIGHT: f32 = 176.0;
@@ -208,6 +208,7 @@ pub(crate) struct OpenDocument {
     pub(crate) next_block_id: u64,
     pub(crate) focused_block: Option<u64>,
     pub(crate) focused_gutter_block: Option<u64>,
+    pub(crate) focused_table_toolbar: Option<u64>,
     pub(crate) active_code_block: Option<u64>,
     pub(crate) slash_dismissed_block: Option<u64>,
     pub(crate) slash_selected: usize,
@@ -283,6 +284,7 @@ impl OpenDocument {
             next_block_id,
             focused_block: None,
             focused_gutter_block: None,
+            focused_table_toolbar: None,
             active_code_block: None,
             slash_dismissed_block: None,
             slash_selected: 0,
@@ -520,6 +522,16 @@ impl OpenDocument {
         self.dirty_reconcile_pending || self.dirty_reconcile_in_flight.is_some()
     }
 
+    pub(crate) fn fingerprint_snapshot(&self) -> FingerprintSnapshot {
+        match self.mode {
+            DocumentMode::Source => FingerprintSnapshot::Source {
+                text: self.edit.text.clone(),
+                line_ending: self.line_ending,
+            },
+            DocumentMode::Preview => self.blocks.fingerprint_snapshot(self.line_ending),
+        }
+    }
+
     pub(crate) fn prepare_async_dirty_reconcile(&mut self) -> (u64, u64, FingerprintSnapshot) {
         self.dirty_reconcile_gen = self.dirty_reconcile_gen.wrapping_add(1);
         let edit_rev = self.edit_rev;
@@ -527,13 +539,7 @@ impl OpenDocument {
         self.dirty_reconcile_pending = false;
         self.dirty_reconcile_at = None;
         self.dirty_reconcile_in_flight = Some((edit_rev, generation));
-        let snapshot = match self.mode {
-            DocumentMode::Source => FingerprintSnapshot::Source {
-                text: self.edit.text.clone(),
-                line_ending: self.line_ending,
-            },
-            DocumentMode::Preview => self.blocks.fingerprint_snapshot(self.line_ending),
-        };
+        let snapshot = self.fingerprint_snapshot();
         (edit_rev, generation, snapshot)
     }
 
@@ -1416,6 +1422,7 @@ impl OpenDocument {
         self.blocks.clear_focus();
         self.focused_block = None;
         self.focused_gutter_block = None;
+        self.focused_table_toolbar = None;
         self.active_code_block = None;
         self.close_floating_overlays();
         self.block_drag = None;
@@ -1465,11 +1472,73 @@ impl OpenDocument {
             }
         }
         self.focused_block = Some(block_id);
+        self.focused_table_toolbar = None;
         self.active_code_block = None;
         self.link_popover = None;
         self.format_block_picker = false;
         self.code_lang_picker = None;
         self.block_menu = None;
+    }
+
+    pub(crate) fn exit_table_focus(&mut self, block_id: u64, forward: bool, tx: &mut Tx) {
+        if let Some(table) = crate::table::find_table_mut(&mut self.blocks, block_id) {
+            table.clear_focus();
+        }
+        self.focused_block = None;
+        self.focused_table_toolbar = None;
+        self.link_popover = None;
+        self.format_block_picker = false;
+        self.bump_block_rev(block_id);
+
+        let target = self.blocks.position_by_id(block_id).and_then(|idx| {
+            let target_idx = if forward {
+                ((idx + 1)..self.blocks.len()).find(|&i| {
+                    self.blocks.is_rich_at(i)
+                        || self.blocks.is_code_at(i)
+                        || self.blocks.is_table_at(i)
+                })
+            } else {
+                (0..idx).rev().find(|&i| {
+                    self.blocks.is_rich_at(i)
+                        || self.blocks.is_code_at(i)
+                        || self.blocks.is_table_at(i)
+                })
+            }?;
+            let target_id = self.blocks.id_at(target_idx)?;
+            if self.blocks.is_rich_at(target_idx) {
+                Some((0u8, target_id))
+            } else if self.blocks.is_code_at(target_idx) {
+                Some((1u8, target_id))
+            } else if self.blocks.is_table_at(target_idx) {
+                Some((2u8, target_id))
+            } else {
+                None
+            }
+        });
+
+        match target {
+            Some((0, next_id)) => {
+                let caret = if forward { Some(0) } else { Some(usize::MAX) };
+                self.focus_rich_block(next_id, caret);
+                self.bump_block_rev(next_id);
+                let key = format!("rich-block-{next_id}");
+                tx.focus(key.clone(), false);
+                tx.scroll_into_view(key);
+            }
+            Some((1, next_id)) => {
+                let key = format!("code-block-{next_id}");
+                tx.focus(key.clone(), false);
+                tx.scroll_into_view(key);
+            }
+            Some((2, next_id)) => {
+                let key = format!("rich-table-{next_id}");
+                tx.focus(key.clone(), false);
+                tx.scroll_into_view(key);
+            }
+            _ => {
+                tx.focus(format!("rich-table-{block_id}"), false);
+            }
+        }
     }
 
     pub(crate) fn cleanup_removed_block(&mut self, removed_id: u64) {
@@ -1478,6 +1547,9 @@ impl OpenDocument {
         }
         if self.focused_gutter_block == Some(removed_id) {
             self.focused_gutter_block = None;
+        }
+        if self.focused_table_toolbar == Some(removed_id) {
+            self.focused_table_toolbar = None;
         }
         if self.active_code_block == Some(removed_id) {
             self.active_code_block = None;
@@ -1498,6 +1570,11 @@ impl OpenDocument {
             {
                 self.focused_block = None;
             }
+            if let Some(id) = self.focused_table_toolbar
+                && removed_ids.contains(&id)
+            {
+                self.focused_table_toolbar = None;
+            }
             if let Some(id) = self.active_code_block
                 && removed_ids.contains(&id)
             {
@@ -1515,6 +1592,11 @@ impl OpenDocument {
             && removed_set.contains(&id)
         {
             self.focused_block = None;
+        }
+        if let Some(id) = self.focused_table_toolbar
+            && removed_set.contains(&id)
+        {
+            self.focused_table_toolbar = None;
         }
         if let Some(id) = self.active_code_block
             && removed_set.contains(&id)
@@ -3188,45 +3270,23 @@ impl OpenDocument {
                     match (block_mut, batch) {
                         (EditorBlock::Rich { edit, .. }, BlockBatch::Linear(ranges))
                         | (EditorBlock::Code { edit, .. }, BlockBatch::Linear(ranges)) => {
-                            for range in ranges.into_iter().rev() {
-                                if range.end <= edit.text.len()
-                                    && edit.text.is_char_boundary(range.start)
-                                    && edit.text.is_char_boundary(range.end)
-                                {
-                                    edit.set_selection(range.start, range.end);
-                                    edit.insert(&replacement);
-                                    changed = true;
-                                }
-                            }
+                            changed = replace_text_edit_ranges_linear(edit, &ranges, &replacement);
                         }
                         (EditorBlock::Html { raw, .. }, BlockBatch::Linear(ranges)) => {
-                            for range in ranges.into_iter().rev() {
-                                if range.end <= raw.len()
-                                    && raw.is_char_boundary(range.start)
-                                    && raw.is_char_boundary(range.end)
-                                {
-                                    raw.replace_range(range.start..range.end, &replacement);
-                                    changed = true;
-                                }
+                            if let Some((rebuilt, _)) =
+                                replace_ranges_linear(raw, &ranges, &replacement)
+                            {
+                                *raw = rebuilt;
+                                changed = true;
                             }
                         }
                         (EditorBlock::Table { table, .. }, BlockBatch::Table(cells)) => {
                             for ((r, c), ranges) in cells {
-                                let mut cell_changed = false;
-                                if let Some(cell) = table.cell_mut(r, c) {
-                                    for range in ranges.into_iter().rev() {
-                                        if range.end <= cell.text.len()
-                                            && cell.text.is_char_boundary(range.start)
-                                            && cell.text.is_char_boundary(range.end)
-                                        {
-                                            cell.set_selection(range.start, range.end);
-                                            cell.insert(&replacement);
-                                            cell_changed = true;
-                                            changed = true;
-                                        }
-                                    }
-                                }
+                                let cell_changed = table.cell_mut(r, c).is_some_and(|cell| {
+                                    replace_text_edit_ranges_linear(cell, &ranges, &replacement)
+                                });
                                 if cell_changed {
+                                    changed = true;
                                     table.mark_cell_dirty(r, c);
                                 }
                             }
@@ -3538,6 +3598,107 @@ fn collect_block_matches(
             }
         }
     }
+}
+
+pub(crate) fn replace_ranges_linear(
+    text: &str,
+    ranges: &[Range<usize>],
+    replacement: &str,
+) -> Option<(String, Vec<Range<usize>>)> {
+    if ranges.is_empty() {
+        return None;
+    }
+    let mut applied = Vec::with_capacity(ranges.len());
+    let mut cursor = 0usize;
+    let mut removed_len = 0usize;
+    for range in ranges {
+        if range.start >= cursor
+            && range.start <= range.end
+            && range.end <= text.len()
+            && text.is_char_boundary(range.start)
+            && text.is_char_boundary(range.end)
+        {
+            removed_len = removed_len.saturating_add(range.end - range.start);
+            applied.push(range.clone());
+            cursor = range.end;
+        }
+    }
+    if applied.is_empty() {
+        return None;
+    }
+
+    let added_len = applied.len().saturating_mul(replacement.len());
+    let expected_len = text
+        .len()
+        .saturating_sub(removed_len)
+        .saturating_add(added_len);
+    let mut out = String::with_capacity(expected_len);
+    let mut copy_cursor = 0usize;
+    for range in &applied {
+        out.push_str(&text[copy_cursor..range.start]);
+        out.push_str(replacement);
+        copy_cursor = range.end;
+    }
+    out.push_str(&text[copy_cursor..]);
+    Some((out, applied))
+}
+
+pub(crate) fn replace_text_edit_ranges_linear(
+    edit: &mut TextEdit,
+    ranges: &[Range<usize>],
+    replacement: &str,
+) -> bool {
+    let Some((rebuilt, applied)) = replace_ranges_linear(&edit.text, ranges, replacement) else {
+        return false;
+    };
+
+    let remapped_marks = if !edit.marks().is_empty() {
+        let rep_len = replacement.len();
+        let mut prefix_deltas = Vec::with_capacity(applied.len() + 1);
+        let mut cum_delta = 0isize;
+        prefix_deltas.push(0isize);
+        for range in &applied {
+            let match_len = range.end - range.start;
+            cum_delta += rep_len as isize - match_len as isize;
+            prefix_deltas.push(cum_delta);
+        }
+
+        let remap_pos = |pos: usize| -> usize {
+            let idx = applied.partition_point(|r| r.end <= pos);
+            if let Some(range) = applied.get(idx)
+                && pos > range.start
+            {
+                range
+                    .start
+                    .saturating_add_signed(prefix_deltas[idx])
+                    .saturating_add(rep_len)
+            } else {
+                pos.saturating_add_signed(prefix_deltas[idx])
+            }
+        };
+
+        let marks = edit
+            .marks()
+            .iter()
+            .filter_map(|m| {
+                let start = remap_pos(m.start);
+                let end = remap_pos(m.end);
+                (start < end).then(|| MarkRange::new(start..end, m.mark.clone()))
+            })
+            .collect::<Vec<_>>();
+        Some(marks)
+    } else {
+        None
+    };
+
+    edit.text = rebuilt;
+    if let Some(marks) = remapped_marks {
+        edit.set_marks(marks);
+    }
+    let first_end = applied[0].start.saturating_add(replacement.len());
+    edit.set_caret(first_end);
+    edit.sync_invariants();
+    true
 }
 
 #[derive(Clone, Copy)]

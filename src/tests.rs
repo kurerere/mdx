@@ -2482,6 +2482,10 @@ mod suite {
             };
             assert!(handle_key(s, &ev, tx));
         });
+        rt.state.flush_document_saves_sync();
+        rt.update(|s, tx| {
+            s.apply_completed_document_saves(tx);
+        });
         rt.frame(0.0);
 
         assert!(!open_document(&rt.state).is_dirty());
@@ -6673,6 +6677,11 @@ mod suite {
         close_active_tab_button(&mut rt);
         assert!(rt.find("unsaved-confirm-save").is_some());
         click(&mut rt, "unsaved-confirm-save");
+        rt.state.flush_document_saves_sync();
+        rt.update(|s, tx| {
+            s.apply_completed_document_saves(tx);
+        });
+        rt.frame(0.0);
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "Initial\nUpdated line\n"
@@ -6763,6 +6772,11 @@ mod suite {
 
         rt.resolve_file_dialog(Some(out_a.clone())).unwrap();
         rt.frame(0.0);
+        rt.state.flush_document_saves_sync();
+        rt.update(|s, tx| {
+            s.apply_completed_document_saves(tx);
+        });
+        rt.frame(0.0);
 
         // Must have written Tab A's content, not Tab B's.
         assert_eq!(std::fs::read_to_string(&out_a).unwrap(), "Content A\n");
@@ -6775,6 +6789,11 @@ mod suite {
         });
         rt.resolve_file_dialog(Some(path_b.clone())).unwrap();
         rt.frame(0.0);
+        rt.state.flush_document_saves_sync();
+        rt.update(|s, tx| {
+            s.apply_completed_document_saves(tx);
+        });
+        rt.frame(0.0);
         assert_eq!(rt.state.tabs.len(), 1);
         assert_eq!(std::fs::read_to_string(&path_b).unwrap(), "Content A\n");
 
@@ -6782,7 +6801,11 @@ mod suite {
         let bad_target = path_b.join("cannot-create-inside-file.md");
         rt.update(|s, _| {
             let tab_id = s.active_tab().id;
-            assert!(!write_document_to_path_for_tab(s, tab_id, bad_target));
+            assert!(write_document_to_path_for_tab(s, tab_id, bad_target));
+        });
+        rt.state.flush_document_saves_sync();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_document_saves(tx));
             assert!(s.error.is_some());
         });
         assert_eq!(std::fs::read_to_string(&path_b).unwrap(), "Content A\n");
@@ -8711,9 +8734,13 @@ let c = 3;
         assert_eq!(rt.state.settings.as_ref().unwrap().recording_shortcut, None);
         assert!(rt.find("shortcut-invalid").is_none());
         assert!(rt.find("shortcut-conflict").is_none());
+        let reload_caps = rt
+            .state
+            .shortcuts
+            .keycaps(crate::shortcuts::ShortcutAction::Reload);
         assert_eq!(
             element_info(&rt, "shortcut-bind-reload").label.as_deref(),
-            Some(reload_label)
+            Some(crate::i18n::shortcut_binding_label(lang, reload_label, &reload_caps).as_str())
         );
 
         // Shift+Tab also cancels recording, clears errors, and returns false.
@@ -9353,9 +9380,9 @@ let c = 3;
     fn popover_text_inputs_switch_border_color_on_focus_and_blur() {
         let mut rt = runtime();
         let k = kit(false);
-        let hairline = k.alpha(k.c.text_base, 0.10);
+        let control_border = crate::ui::control_border(&k);
 
-        // 1. Link popover (`link-url-input`): focus -> border_focus, blur -> hairline.
+        // 1. Link popover (`link-url-input`): focus -> border_focus, blur -> control_border.
         let para_id = open_document(&rt.state)
             .blocks
             .id_at(1)
@@ -9401,8 +9428,8 @@ let c = 3;
         assert!(
             element_info(&rt, "link-url-input")
                 .border_color
-                .is_some_and(|c| colors_close(c, hairline)),
-            "blurred link-url-input must revert to hairline border"
+                .is_some_and(|c| colors_close(c, control_border)),
+            "blurred link-url-input must revert to control_border"
         );
 
         rt.update(|_, tx| tx.focus("link-url-input", true));
@@ -9608,7 +9635,7 @@ let c = 3;
         let task_id = open_document(&rt.state).blocks.id_at(0).unwrap();
         let task_key = format!("task-check-{task_id}");
         assert!(element_info(&rt, &task_key).focusable);
-        assert_eq!(element_info(&rt, &task_key).role, "button");
+        assert_eq!(element_info(&rt, &task_key).role, "checkbox");
 
         focus_and_press(&mut rt, &task_key, Key::Enter);
         assert!(
@@ -11090,6 +11117,75 @@ let c = 3;
     }
 
     #[test]
+    fn link_url_input_unfocused_border_meets_wcag_non_text_contrast_in_both_themes() {
+        for dark in [false, true] {
+            let mut rt = runtime();
+            let k = kit(dark);
+            let theme = if dark { "dark" } else { "light" };
+            let para_id = open_document(&rt.state)
+                .blocks
+                .id_at(1)
+                .expect("paragraph block");
+            rt.update(|s, _| {
+                s.appearance.theme = if dark { Theme::Dark } else { Theme::Light };
+                let doc = s.active_document_mut().expect("active doc");
+                doc.focus_rich_block(para_id, None);
+                if let Some(EditorBlock::Rich { edit, .. }) =
+                    doc.blocks.materialize_by_id_mut(para_id)
+                {
+                    edit.set_selection(0, 6);
+                }
+            });
+            rt.frame(0.0);
+            click(&mut rt, "format-link");
+
+            rt.update(|_, tx| tx.focus("settings-button", true));
+            for _ in 0..30 {
+                rt.frame(1.0 / 60.0);
+            }
+            assert!(
+                !open_document(&rt.state)
+                    .link_popover
+                    .as_ref()
+                    .expect("link popover still open")
+                    .url_edit
+                    .focused,
+                "{theme} link-url-input should be blurred"
+            );
+
+            let rendered_border = element_info(&rt, "link-url-input")
+                .border_color
+                .expect("link-url-input border_color");
+            let expected_border = crate::ui::control_border(&k);
+            assert!(
+                colors_close(rendered_border, expected_border),
+                "{theme} blurred link-url-input must use control_border, got {rendered_border:?} (expected {expected_border:?})"
+            );
+
+            let border_over_bg = composite_over(rendered_border, k.c.bg_base);
+            let ratio_vs_bg = contrast_ratio(border_over_bg, k.c.bg_base);
+            assert!(
+                ratio_vs_bg >= 3.0,
+                "{theme} link-url-input border over bg_base must be >= 3:1, got {ratio_vs_bg:.2}:1"
+            );
+
+            let input_bg = k.alpha(k.c.text_base, if dark { 0.08 } else { 0.04 });
+            let composited_input_bg = composite_over(input_bg, k.c.bg_base);
+            let ratio_vs_input_bg = contrast_ratio(border_over_bg, composited_input_bg);
+            assert!(
+                ratio_vs_input_bg >= 3.0,
+                "{theme} link-url-input border vs composited input_bg must be >= 3:1, got {ratio_vs_input_bg:.2}:1"
+            );
+            let border_over_input_bg = composite_over(rendered_border, composited_input_bg);
+            let ratio_over_input_bg = contrast_ratio(border_over_input_bg, composited_input_bg);
+            assert!(
+                ratio_over_input_bg >= 3.0,
+                "{theme} link-url-input border composited over input_bg must be >= 3:1, got {ratio_over_input_bg:.2}:1"
+            );
+        }
+    }
+
+    #[test]
     fn interactive_controls_meet_24px_minimum_target_size_and_non_overlap() {
         let md = concat!(
             "### Tiny\n\n",
@@ -12460,6 +12556,389 @@ let c = 3;
     }
 
     #[test]
+    fn text_scaling_helpers_and_changelog_markdown_style_scale_proportionally() {
+        let k1 = crate::ui::kit_with_scale(false, 1.0);
+        let k2 = crate::ui::kit_with_scale(false, 2.0);
+        let k_small = crate::ui::kit_with_scale(false, 0.75);
+
+        assert_eq!(crate::ui::scaled_height(&k1, 28.0), 28.0);
+        assert_eq!(crate::ui::scaled_height(&k2, 28.0), 56.0);
+        assert!(
+            crate::ui::scaled_height(&k_small, 24.0) >= crate::ui::MIN_TARGET_SIZE,
+            "scaled_height must never shrink below MIN_TARGET_SIZE"
+        );
+
+        let st1 = crate::ui::scaled_text_style(&k1, 11.5, 500.0, 14.0);
+        let st2 = crate::ui::scaled_text_style(&k2, 11.5, 500.0, 14.0);
+        assert!((st2.size - st1.size * 2.0).abs() < 0.01);
+        assert!((st2.line_height - st1.line_height * 2.0).abs() < 0.01);
+
+        let f1 = crate::updater::changelog_markdown_fonts(&k1);
+        let f2 = crate::updater::changelog_markdown_fonts(&k2);
+        assert!((f2.body.size - f1.body.size * 2.0).abs() < 0.01);
+        assert!((f2.body.line_height - f1.body.line_height * 2.0).abs() < 0.01);
+        for level in 0..4 {
+            assert!(
+                (f2.headings[level].size - f1.headings[level].size * 2.0).abs() < 0.01,
+                "heading {} size should double at 2.0x",
+                level + 1
+            );
+            assert!(
+                (f2.headings[level].line_height - f1.headings[level].line_height * 2.0).abs()
+                    < 0.01,
+                "heading {} line_height should double at 2.0x",
+                level + 1
+            );
+        }
+        assert!((f2.code_block.size - f1.code_block.size * 2.0).abs() < 0.01);
+        assert!((f2.code_block.line_height - f1.code_block.line_height * 2.0).abs() < 0.01);
+
+        // Smoke-check that changelog_markdown_style builds cleanly at 2.0x.
+        let _ = crate::updater::changelog_markdown_style(&k2, 400.0);
+    }
+
+    #[test]
+    fn text_scaling_200_percent_secondary_surfaces_fit_without_clipping() {
+        let k2 = crate::ui::kit_with_scale(false, 2.0);
+        let ui_compact_lh = k2.ty.ui_compact.line_height;
+        let ui_medium_lh = k2.ty.ui_medium.line_height;
+        let badge_lh = crate::ui::scaled_text_style(&k2, 11.0, 600.0, 14.0).line_height;
+        let btn_12_lh = crate::ui::scaled_text_style(&k2, 12.0, 600.0, 14.0).line_height;
+        let table_btn_lh = crate::ui::scaled_text_style(&k2, 11.5, 500.0, 14.0).line_height;
+
+        let sample_doc = "# First Heading\n\n## Second Heading\n\nSample paragraph with selectable words.\n\n```rust\nfn main() {}\n```\n\n| Col A | Col B |\n| --- | --- |\n| one | two |\n";
+
+        for vp in [DEFAULT_WINDOW_SIZE, MIN_WINDOW_SIZE] {
+            let mut rt = Runtime::new(
+                State::default(),
+                view,
+                vp,
+                Env {
+                    system_dark: false,
+                    scale: 2.0,
+                },
+            );
+            rt.set_system_text_scale(2.0);
+
+            // 1. Empty state recent-file rows (`recent-*`).
+            rt.update(|s, _| {
+                s.tabs = vec![Tab::empty(1)];
+                s.active = 0;
+                s.recent = vec![
+                    PathBuf::from("/tmp/docs/alpha.md"),
+                    PathBuf::from("/tmp/docs/beta.md"),
+                ];
+            });
+            rt.frame(1.0 / 60.0);
+            let r0 = element_info(&rt, "recent-0");
+            let r1 = element_info(&rt, "recent-1");
+            assert_eq!(r0.role, "button");
+            assert!(r0.focusable);
+            assert!(
+                r0.rect[3] > ui_compact_lh,
+                "recent-0 height ({}) must exceed 200% line height ({ui_compact_lh}) at {vp:?}",
+                r0.rect[3]
+            );
+            assert!(
+                r0.rect[1] + r0.rect[3] <= r1.rect[1] + 0.5,
+                "recent-0 and recent-1 must not overlap vertically at {vp:?}"
+            );
+            if vp.1 < 600.0 {
+                rt.update(|_, tx| tx.scroll_into_view_in("empty-state", "recent-0"));
+                rt.frame(1.0 / 60.0);
+                rt.frame(1.0 / 60.0);
+                let r0_scrolled = element_info(&rt, "recent-0");
+                assert_in_viewport(&r0_scrolled, vp);
+            } else {
+                assert_in_viewport(&r0, vp);
+                assert_in_viewport(&r1, vp);
+            }
+
+            // Load a document containing headings, paragraph, code block, and table.
+            rt.update(|s, _| {
+                s.tabs = vec![Tab::document(
+                    2,
+                    OpenDocument::file(sample_doc.to_owned(), PathBuf::from("secondary-scale.md")),
+                )];
+                s.active = 0;
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+
+            let (para_idx, para_id, code_id, table_id) = {
+                let doc = open_document(&rt.state);
+                let mut para = None;
+                let mut code = None;
+                let mut table = None;
+                for i in 0..doc.blocks.len() {
+                    let Some(id) = doc.blocks.id_at(i) else {
+                        continue;
+                    };
+                    doc.blocks.with_block(i, doc.focused_block, |b| match b {
+                        EditorBlock::Rich {
+                            kind: RichBlockKind::Paragraph,
+                            ..
+                        } if para.is_none() => {
+                            para = Some((i, id));
+                        }
+                        EditorBlock::Code { .. } if code.is_none() => {
+                            code = Some(id);
+                        }
+                        EditorBlock::Table { .. } if table.is_none() => {
+                            table = Some(id);
+                        }
+                        _ => {}
+                    });
+                }
+                let (pi, pid) = para.expect("paragraph block");
+                (
+                    pi,
+                    pid,
+                    code.expect("code block"),
+                    table.expect("table block"),
+                )
+            };
+
+            // 2. Slash menu (`slash-item-*`).
+            rt.update(|s, _| {
+                let doc = s.active_document_mut().unwrap();
+                doc.focus_rich_block(para_id, None);
+                if let Some(EditorBlock::Rich { edit, .. }) =
+                    doc.blocks.materialize_by_id_mut(para_id)
+                {
+                    edit.text = "/".to_owned();
+                    edit.set_caret(1);
+                    edit.focused = true;
+                }
+                doc.slash_dismissed_block = None;
+            });
+            rt.frame(1.0 / 60.0);
+            let slash_menu = element_info(&rt, "slash-menu");
+            assert_in_viewport(&slash_menu, vp);
+            let s1 = element_info(&rt, "slash-item-h1");
+            let s2 = element_info(&rt, "slash-item-h2");
+            assert_eq!(s1.role, "button");
+            assert!(s1.focusable);
+            assert!(
+                s1.rect[3] > ui_compact_lh,
+                "slash-item-h1 height ({}) must exceed 200% line height ({ui_compact_lh})",
+                s1.rect[3]
+            );
+            assert!(
+                s1.rect[1] + s1.rect[3] <= s2.rect[1] + 0.5,
+                "slash items must not overlap vertically"
+            );
+
+            // Restore paragraph text and close slash menu.
+            rt.update(|s, _| {
+                let doc = s.active_document_mut().unwrap();
+                if let Some(EditorBlock::Rich { edit, .. }) =
+                    doc.blocks.materialize_by_id_mut(para_id)
+                {
+                    edit.text = "Sample paragraph with selectable words.".to_owned();
+                    edit.set_caret(0);
+                }
+                doc.clear_editor_focus();
+            });
+            rt.frame(1.0 / 60.0);
+
+            // 3. Block menu (`block-convert-*`, `block-menu-*`).
+            rt.update(|s, _| {
+                let doc = s.active_document_mut().unwrap();
+                doc.block_menu = Some(para_idx);
+            });
+            rt.frame(1.0 / 60.0);
+            let block_menu = element_info(&rt, "block-menu");
+            assert_in_viewport(&block_menu, vp);
+            let chip_para = element_info(&rt, "block-convert-para");
+            let chip_bullet = element_info(&rt, "block-convert-bullet");
+            let menu_copy = element_info(&rt, "block-menu-copy");
+            let menu_dup = element_info(&rt, "block-menu-duplicate");
+            assert_eq!(chip_para.role, "button");
+            assert!(chip_para.focusable);
+            assert_eq!(menu_copy.role, "button");
+            assert!(menu_copy.focusable);
+            assert!(
+                chip_para.rect[3] > badge_lh,
+                "block-convert-para height ({}) must exceed 200% badge line height ({badge_lh})",
+                chip_para.rect[3]
+            );
+            assert!(
+                chip_para.rect[1] + chip_para.rect[3] <= chip_bullet.rect[1] + 0.5,
+                "block-convert chip rows must not overlap vertically"
+            );
+            assert!(
+                menu_copy.rect[3] > ui_compact_lh,
+                "block-menu-copy height ({}) must exceed 200% line height ({ui_compact_lh})",
+                menu_copy.rect[3]
+            );
+            assert!(
+                menu_copy.rect[1] + menu_copy.rect[3] <= menu_dup.rect[1] + 0.5,
+                "block-menu action rows must not overlap vertically"
+            );
+
+            // 4. Format toolbar (`format-block-type`, `format-block-*`, `link-url-input`, `link-apply`, `link-remove`).
+            rt.update(|s, _| {
+                let doc = s.active_document_mut().unwrap();
+                doc.block_menu = None;
+                doc.focus_rich_block(para_id, None);
+                if let Some(EditorBlock::Rich { edit, .. }) =
+                    doc.blocks.materialize_by_id_mut(para_id)
+                {
+                    edit.set_selection(0, 6);
+                    edit.focused = true;
+                }
+                doc.format_block_picker = true;
+            });
+            rt.frame(1.0 / 60.0);
+            let fmt_type = element_info(&rt, "format-block-type");
+            let fmt_menu = element_info(&rt, "format-block-menu");
+            let fmt_para = element_info(&rt, "format-block-para");
+            let fmt_h1 = element_info(&rt, "format-block-h1");
+            assert_eq!(fmt_type.role, "button");
+            assert!(fmt_type.focusable);
+            assert!(
+                fmt_type.rect[3] > btn_12_lh,
+                "format-block-type height ({}) must exceed 200% line height ({btn_12_lh})",
+                fmt_type.rect[3]
+            );
+            assert_in_viewport(&fmt_type, vp);
+            assert_in_viewport(&fmt_menu, vp);
+            assert!(
+                fmt_para.rect[3] > ui_compact_lh,
+                "format-block-para height ({}) must exceed 200% line height ({ui_compact_lh})",
+                fmt_para.rect[3]
+            );
+            assert!(
+                fmt_para.rect[1] + fmt_para.rect[3] <= fmt_h1.rect[1] + 0.5,
+                "format-block-* rows must not overlap vertically"
+            );
+
+            // Open link popover from format toolbar.
+            rt.update(|s, tx| {
+                let doc = s.active_document_mut().unwrap();
+                doc.format_block_picker = false;
+                doc.open_link_popover(para_id, None, tx);
+            });
+            rt.frame(1.0 / 60.0);
+            let link_input = element_info(&rt, "link-url-input");
+            let link_apply = element_info(&rt, "link-apply");
+            let link_remove = element_info(&rt, "link-remove");
+            assert_eq!(link_apply.role, "button");
+            assert_eq!(link_remove.role, "button");
+            assert!(
+                link_input.rect[3] > ui_compact_lh,
+                "link-url-input height ({}) must exceed 200% line height ({ui_compact_lh})",
+                link_input.rect[3]
+            );
+            assert!(
+                link_apply.rect[3] > btn_12_lh,
+                "link-apply height ({}) must exceed 200% line height ({btn_12_lh})",
+                link_apply.rect[3]
+            );
+            assert!(
+                link_remove.rect[3] > ui_compact_lh,
+                "link-remove height ({}) must exceed 200% line height ({ui_compact_lh})",
+                link_remove.rect[3]
+            );
+            assert_in_viewport(&link_input, vp);
+            assert_in_viewport(&link_apply, vp);
+            assert_in_viewport(&link_remove, vp);
+
+            // 5. Code language picker (`code-lang-search` and language rows).
+            rt.update(|s, _| {
+                let doc = s.active_document_mut().unwrap();
+                doc.link_popover = None;
+                doc.clear_editor_focus();
+                doc.open_code_lang_picker(code_id);
+            });
+            rt.frame(1.0 / 60.0);
+            let code_picker = element_info(&rt, "code-lang-picker");
+            let code_search = element_info(&rt, "code-lang-search");
+            let opt_plain = element_info(&rt, "code-lang-opt-plain");
+            let opt_rust = element_info(&rt, "code-lang-opt-rust");
+            assert_in_viewport(&code_picker, vp);
+            assert!(
+                code_search.rect[3] > ui_compact_lh,
+                "code-lang-search height ({}) must exceed 200% line height ({ui_compact_lh})",
+                code_search.rect[3]
+            );
+            assert_eq!(opt_plain.role, "button");
+            assert!(opt_plain.focusable);
+            assert!(
+                opt_plain.rect[3] > ui_compact_lh,
+                "code-lang option height ({}) must exceed 200% line height ({ui_compact_lh})",
+                opt_plain.rect[3]
+            );
+            assert!(
+                opt_plain.rect[1] + opt_plain.rect[3] <= opt_rust.rect[1] + 0.5,
+                "code-lang options must not overlap vertically"
+            );
+
+            // 6. Table toolbar buttons (`table-add-row`, `table-add-col`).
+            rt.update(|s, _| {
+                let doc = s.active_document_mut().unwrap();
+                doc.code_lang_picker = None;
+                doc.focused_block = Some(table_id);
+                if let Some(EditorBlock::Table { table, .. }) =
+                    doc.blocks.materialize_by_id_mut(table_id)
+                {
+                    table.focus_cell(table_id, 0, 0);
+                }
+            });
+            rt.frame(1.0 / 60.0);
+            let add_row = element_info(&rt, "table-add-row");
+            let add_col = element_info(&rt, "table-add-col");
+            assert_eq!(add_row.role, "button");
+            assert!(add_row.focusable);
+            assert!(
+                add_row.rect[3] > table_btn_lh,
+                "table-add-row height ({}) must exceed 200% line height ({table_btn_lh})",
+                add_row.rect[3]
+            );
+            assert!(
+                add_col.rect[3] > table_btn_lh,
+                "table-add-col height ({}) must exceed 200% line height ({table_btn_lh})",
+                add_col.rect[3]
+            );
+            assert_in_viewport(&add_row, vp);
+            assert_in_viewport(&add_col, vp);
+
+            // 7. Outline minimap rows (`minimap-row-*`) when viewport shows minimap (pane_w >= 960).
+            if vp.0 >= 960.0 {
+                let heading_keys: Vec<String> = open_document(&rt.state)
+                    .cached_headings
+                    .iter()
+                    .map(|h| h.key.clone())
+                    .collect();
+                assert!(heading_keys.len() >= 2);
+                rt.update(|s, _| {
+                    if let Some(doc) = s.active_document_mut() {
+                        doc.clear_editor_focus();
+                    }
+                    s.outline_minimap_open = true;
+                });
+                rt.frame(1.0 / 60.0);
+                let m0 = element_info(&rt, &format!("minimap-row-{}", heading_keys[0]));
+                let m1 = element_info(&rt, &format!("minimap-row-{}", heading_keys[1]));
+                assert_eq!(m0.role, "button");
+                assert!(m0.focusable);
+                assert!(
+                    m0.rect[3] > ui_medium_lh,
+                    "minimap-row height ({}) must exceed 200% line height ({ui_medium_lh})",
+                    m0.rect[3]
+                );
+                assert!(
+                    m0.rect[1] + m0.rect[3] <= m1.rect[1] + 0.5,
+                    "minimap rows must not overlap vertically"
+                );
+                assert_in_viewport(&m0, vp);
+                assert_in_viewport(&m1, vp);
+            }
+        }
+    }
+
+    #[test]
     fn text_scaling_200_percent_hit_test_places_cursor_accurately() {
         let mut rt = runtime();
         rt.set_system_text_scale(2.0);
@@ -12503,6 +12982,414 @@ let c = 3;
             cursor > 0 && cursor < "Alpha beta gamma delta epsilon.".len(),
             "cursor at 200% scale should land inside the paragraph text, got {cursor}"
         );
+    }
+
+    fn find_a11y_node<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+        if node.get("key").and_then(|v| v.as_str()) == Some(key) {
+            return Some(node);
+        }
+        if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
+            for child in children {
+                if let Some(found) = find_a11y_node(child, key) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    fn a11y_states(node: &serde_json::Value) -> Vec<&str> {
+        node.get("states")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn rich_block_kind_a11y_label_distinguishes_h1_to_h6_and_nested_headings() {
+        for lang in [Language::En, Language::Zh] {
+            let t = crate::i18n::strings(lang);
+            assert_eq!(RichBlockKind::Heading(1).a11y_label(lang), t.slash_heading1);
+            assert_eq!(RichBlockKind::Heading(2).a11y_label(lang), t.slash_heading2);
+            assert_eq!(RichBlockKind::Heading(3).a11y_label(lang), t.slash_heading3);
+            assert_eq!(RichBlockKind::Heading(4).a11y_label(lang), t.heading4);
+            assert_eq!(RichBlockKind::Heading(5).a11y_label(lang), t.heading5);
+            assert_eq!(RichBlockKind::Heading(6).a11y_label(lang), t.heading6);
+
+            let quote_h2 = RichBlockKind::Quote { heading: Some(2) }.a11y_label(lang);
+            assert!(quote_h2.contains(t.slash_quote));
+            assert!(quote_h2.contains(t.slash_heading2));
+
+            let bullet_h4 = RichBlockKind::Bullet {
+                level: 0,
+                heading: Some(4),
+            }
+            .a11y_label(lang);
+            assert!(bullet_h4.contains(t.slash_bullet_list));
+            assert!(bullet_h4.contains(t.heading4));
+
+            let numbered_h6 = RichBlockKind::Numbered {
+                level: 0,
+                heading: Some(6),
+            }
+            .a11y_label(lang);
+            assert!(numbered_h6.contains(t.slash_ordered_list));
+            assert!(numbered_h6.contains(t.heading6));
+        }
+
+        // Verify state suffix helper works for both languages.
+        assert_eq!(
+            crate::i18n::label_with_state(Language::En, "Bold", crate::i18n::EN.state_pressed),
+            "Bold (pressed)"
+        );
+        assert_eq!(
+            crate::i18n::label_with_state(Language::Zh, "粗体", crate::i18n::ZH.state_pressed),
+            "粗体（已按下）"
+        );
+    }
+
+    #[test]
+    fn mermaid_diagrams_expose_img_role_and_alt_text_in_preview_and_live_edit() {
+        assert_eq!(
+            crate::mermaid::mermaid_diagram_alt(
+                Language::En,
+                "flowchart LR\n    A[Start] --> B[End]"
+            ),
+            "Mermaid flowchart"
+        );
+        assert_eq!(
+            crate::mermaid::mermaid_diagram_alt(
+                Language::En,
+                "pie title Pets\n    \"Dogs\" : 386\n    \"Cats\" : 85"
+            ),
+            "Mermaid pie chart: Pets"
+        );
+        assert_eq!(
+            crate::mermaid::mermaid_diagram_alt(
+                Language::Zh,
+                "sequenceDiagram\n    title Auth Flow\n    Alice->>Bob: Hi"
+            ),
+            "Mermaid 时序图：Auth Flow"
+        );
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_document_in_tab(OpenDocument::file(
+                "```mermaid\nflowchart LR\n    A[Start] --> B[End]\n```\n".into(),
+                PathBuf::from("diagram.md"),
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let block_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        let diagram_key = format!("mermaid-diagram-{block_id}");
+
+        // Preview mode.
+        let tree = rt.accessibility_json();
+        let preview_node = find_a11y_node(&tree, &diagram_key).expect("preview mermaid node");
+        assert_eq!(preview_node["role"], "image");
+        assert_eq!(preview_node["name"], "Mermaid flowchart");
+
+        // Live-edit mode.
+        click(&mut rt, "edit-code-0");
+        let live_tree = rt.accessibility_json();
+        let live_node = find_a11y_node(&live_tree, &diagram_key).expect("live-edit mermaid node");
+        assert_eq!(live_node["role"], "image");
+        assert_eq!(live_node["name"], "Mermaid flowchart");
+    }
+
+    #[test]
+    fn accessible_control_states_and_names_are_exposed_in_a11y_tree() {
+        settings::register_bundled_fonts();
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut state = State::default();
+        state.appearance.language = Language::En;
+        state.error = Some("Disk full".to_owned());
+        state.recent = vec![PathBuf::from("/workspace/docs/guide.md")];
+        let mut rt = Runtime::new(state, view, DEFAULT_WINDOW_SIZE, env);
+        rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
+        rt.frame(1.0 / 60.0);
+
+        // 1. error-bar-close uses dismiss_error (not "Cancel") and recent-0 includes parent dir.
+        let empty_tree = rt.accessibility_json();
+        let err_close = find_a11y_node(&empty_tree, "error-bar-close").expect("error-bar-close");
+        assert_eq!(err_close["name"], crate::i18n::EN.dismiss_error);
+        let recent_0 = find_a11y_node(&empty_tree, "recent-0").expect("recent-0");
+        let recent_name = recent_0["name"].as_str().unwrap_or("");
+        assert!(recent_name.starts_with("guide.md"));
+        assert!(recent_name.contains("docs"));
+
+        // 2. Settings dialog: settings-button expanded, theme cards, system toggle, language, nav, shortcuts.
+        let settings_btn = find_a11y_node(&empty_tree, "settings-button").expect("settings-button");
+        assert!(a11y_states(settings_btn).contains(&"collapsed"));
+
+        click(&mut rt, "settings-button");
+        assert_eq!(
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("settings-button"))
+                .and_then(|e| e.expanded),
+            Some(true)
+        );
+        let settings_tree = rt.accessibility_json();
+        let nav_app =
+            find_a11y_node(&settings_tree, "settings-nav-appearance").expect("nav appearance");
+        assert!(a11y_states(nav_app).contains(&"selected"));
+        let nav_gen = find_a11y_node(&settings_tree, "settings-nav-general").expect("nav general");
+        assert!(a11y_states(nav_gen).contains(&"unselected"));
+        let lang_en = find_a11y_node(&settings_tree, "lang-en").expect("lang-en");
+        assert!(a11y_states(lang_en).contains(&"selected"));
+        let lang_zh = find_a11y_node(&settings_tree, "lang-zh").expect("lang-zh");
+        assert!(a11y_states(lang_zh).contains(&"unselected"));
+
+        click(&mut rt, "theme-card-dark");
+        let dark_tree = rt.accessibility_json();
+        assert!(
+            a11y_states(find_a11y_node(&dark_tree, "theme-card-dark").unwrap())
+                .contains(&"selected")
+        );
+        assert!(
+            a11y_states(find_a11y_node(&dark_tree, "theme-card-light").unwrap())
+                .contains(&"unselected")
+        );
+        assert!(
+            a11y_states(find_a11y_node(&dark_tree, "theme-system").unwrap()).contains(&"unchecked")
+        );
+
+        click(&mut rt, "theme-system");
+        let sys_tree = rt.accessibility_json();
+        assert!(
+            a11y_states(find_a11y_node(&sys_tree, "theme-system").unwrap()).contains(&"checked")
+        );
+
+        // Shortcuts: unset vs bound vs recording.
+        click(&mut rt, "settings-nav-shortcuts");
+        let shortcuts_tree = rt.accessibility_json();
+        let bind_find = find_a11y_node(&shortcuts_tree, "shortcut-bind-find").expect("bind find");
+        let bind_find_name = bind_find["name"].as_str().unwrap_or("");
+        assert!(bind_find_name.starts_with("Find:"));
+        assert!(a11y_states(bind_find).contains(&"unchecked"));
+
+        click(&mut rt, "shortcut-bind-find");
+        let rec_tree = rt.accessibility_json();
+        let bind_find_rec = find_a11y_node(&rec_tree, "shortcut-bind-find").expect("bind find rec");
+        assert!(a11y_states(bind_find_rec).contains(&"checked"));
+        click(&mut rt, "settings-close");
+
+        // 3. Document controls: task checkbox, outline toggle, code-lang trigger & picker, format, find/replace, block drag.
+        rt.update(|s, _| {
+            s.error = None;
+            s.open_document_in_tab(OpenDocument::file(
+                "# Title\n\n- [ ] Buy milk\n\nAlpha beta gamma.\n\n```rust\nfn main() {}\n```\n"
+                    .into(),
+                PathBuf::from("doc.md"),
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let task_id = open_document(&rt.state).blocks.id_at(1).unwrap();
+        let para_id = open_document(&rt.state).blocks.id_at(2).unwrap();
+        let code_id = open_document(&rt.state).blocks.id_at(3).unwrap();
+        let task_key = format!("task-check-{task_id}");
+        let code_lang_key = format!("code-lang-{code_id}");
+
+        let doc_tree = rt.accessibility_json();
+        let task_node = find_a11y_node(&doc_tree, &task_key).expect("task checkbox");
+        assert_eq!(task_node["role"], "check-box");
+        assert!(a11y_states(task_node).contains(&"unchecked"));
+        assert!(
+            task_node["name"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Buy milk")
+        );
+
+        click(&mut rt, &task_key);
+        let doc_tree2 = rt.accessibility_json();
+        let task_node2 = find_a11y_node(&doc_tree2, &task_key).expect("task checkbox checked");
+        assert!(a11y_states(task_node2).contains(&"checked"));
+
+        // Outline toggle: collapsed -> expanded, and raw "☰" is hidden from a11y tree.
+        let outline_btn = find_a11y_node(&doc_tree2, "outline-toggle").expect("outline-toggle");
+        assert!(a11y_states(outline_btn).contains(&"collapsed"));
+        assert!(outline_btn.get("children").is_none());
+        click(&mut rt, "outline-toggle");
+        let outline_tree = rt.accessibility_json();
+        assert!(
+            a11y_states(find_a11y_node(&outline_tree, "outline-toggle").unwrap())
+                .contains(&"expanded")
+        );
+
+        // Code language trigger: Label in Name (starts with "Rust") + collapsed -> expanded, picker option selected.
+        let code_btn = find_a11y_node(&outline_tree, &code_lang_key).expect("code-lang trigger");
+        let code_btn_name = code_btn["name"].as_str().unwrap_or("");
+        assert!(code_btn_name.starts_with("Rust"));
+        assert!(code_btn_name.contains("collapsed"));
+        assert!(a11y_states(code_btn).contains(&"collapsed"));
+
+        click(&mut rt, &code_lang_key);
+        let code_btn_open_el = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(code_lang_key.as_str()))
+            .expect("code-lang trigger open");
+        assert_eq!(code_btn_open_el.expanded, Some(true));
+        let open_label = code_btn_open_el.label.as_deref().unwrap_or("");
+        assert!(open_label.starts_with("Rust"));
+        assert!(open_label.contains("expanded"));
+        let picker_tree = rt.accessibility_json();
+        let first_opt =
+            find_a11y_node(&picker_tree, "code-lang-opt-plain").expect("first code-lang option");
+        assert!(a11y_states(first_opt).contains(&"selected"));
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Format toolbar: bold toggle pressed state + block type expandable state.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(2) {
+                let pos = edit.text.find("beta").unwrap();
+                edit.set_selection(pos, pos + 4);
+                edit.focused = true;
+            }
+            doc.focused_block = Some(para_id);
+        });
+        rt.frame(1.0 / 60.0);
+        let fmt_tree = rt.accessibility_json();
+        assert!(
+            a11y_states(find_a11y_node(&fmt_tree, "format-bold").unwrap()).contains(&"unchecked")
+        );
+        assert!(
+            a11y_states(find_a11y_node(&fmt_tree, "format-block-type").unwrap())
+                .contains(&"collapsed")
+        );
+        click(&mut rt, "format-bold");
+        let fmt_tree2 = rt.accessibility_json();
+        assert!(
+            a11y_states(find_a11y_node(&fmt_tree2, "format-bold").unwrap()).contains(&"checked")
+        );
+
+        // Find/replace: action-find expanded, case toggle pressed, disabled prev/next.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(2) {
+                edit.set_selection(0, 0);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "action-find");
+        let find_tree = rt.accessibility_json();
+        assert!(
+            a11y_states(find_a11y_node(&find_tree, "action-find").unwrap()).contains(&"expanded")
+        );
+        assert!(
+            a11y_states(find_a11y_node(&find_tree, "find-toggle-replace").unwrap())
+                .contains(&"collapsed")
+        );
+        assert!(
+            a11y_states(find_a11y_node(&find_tree, "find-case-toggle").unwrap())
+                .contains(&"unchecked")
+        );
+        assert!(
+            a11y_states(find_a11y_node(&find_tree, "find-prev").unwrap()).contains(&"disabled")
+        );
+        click(&mut rt, "find-case-toggle");
+        click(&mut rt, "find-toggle-replace");
+        let find_tree2 = rt.accessibility_json();
+        assert!(
+            a11y_states(find_a11y_node(&find_tree2, "find-case-toggle").unwrap())
+                .contains(&"checked")
+        );
+        assert!(
+            a11y_states(find_a11y_node(&find_tree2, "find-toggle-replace").unwrap())
+                .contains(&"expanded")
+        );
+        assert!(
+            a11y_states(find_a11y_node(&find_tree2, "action-replace").unwrap())
+                .contains(&"expanded")
+        );
+        assert!(
+            a11y_states(find_a11y_node(&find_tree2, "find-replace-one").unwrap())
+                .contains(&"disabled")
+        );
+
+        // Block drag handle expanded state.
+        let drag0_key = block_drag_key(&rt.state, 0);
+        assert!(
+            a11y_states(find_a11y_node(&find_tree2, &drag0_key).unwrap()).contains(&"collapsed")
+        );
+
+        // Update progressbar semantics.
+        let release = scene_release_info();
+        rt.update(|s, tx| {
+            tx.animated();
+            s.updater.set_downloading_for_test(release, 0.44);
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "update-indicator");
+        let upd_tree = rt.accessibility_json();
+        let pbar =
+            find_a11y_node(&upd_tree, "update-dialog-progress-bar").expect("update progressbar");
+        assert_eq!(pbar["role"], "progress-indicator");
+        assert!(pbar["name"].as_str().unwrap_or("").contains("44%"));
+        assert_eq!(pbar["range"][0], 44.0);
+        assert_eq!(pbar["range"][1], 0.0);
+        assert_eq!(pbar["range"][2], 100.0);
+    }
+
+    #[test]
+    fn fingerprint_snapshot_write_io_matches_compute_and_block_store_output() {
+        use crate::doc_store::{FingerprintSnapshot, write_io_str_with_ending};
+
+        // 1. Source mode (LF and CRLF)
+        let source_text = "# Heading\n\nParagraph line 1\nParagraph line 2\n";
+        for ending in [LineEnding::Lf, LineEnding::CrLf] {
+            let snap = FingerprintSnapshot::Source {
+                text: source_text.to_owned(),
+                line_ending: ending,
+            };
+            let (out, fp) = snap.write_io(Vec::new()).expect("write_io source");
+            let expected =
+                write_io_str_with_ending(Vec::new(), source_text, ending).expect("expected");
+            assert_eq!(out, expected);
+            assert_eq!(fp, snap.compute());
+        }
+
+        // 2. UntouchedRaw preview document
+        let raw_md = "# Raw Title\r\n\r\nBody paragraph.\r\n";
+        let untouched = OpenDocument::file(raw_md.to_owned(), PathBuf::from("raw.md"));
+        let snap = untouched.fingerprint_snapshot();
+        assert!(matches!(snap, FingerprintSnapshot::UntouchedRaw { .. }));
+        let (out, fp) = snap.write_io(Vec::new()).expect("write_io untouched");
+        assert_eq!(out, raw_md.as_bytes());
+        assert_eq!(fp, snap.compute());
+
+        // 3. Touched Blocks preview document (LF and CRLF)
+        let rich_md = "# Title\n\nFirst para.\n\n- Bullet 1\n- Bullet 2\n\n1. One\n2. Two\n\n[ref]: https://example.com\n";
+        for ending in [LineEnding::Lf, LineEnding::CrLf] {
+            let mut doc = OpenDocument::file(rich_md.to_owned(), PathBuf::from("blocks.md"));
+            doc.line_ending = ending;
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(1) {
+                edit.text.push_str(" Edited.");
+            }
+            doc.mark_blocks_modified();
+            let snap = doc.fingerprint_snapshot();
+            assert!(matches!(snap, FingerprintSnapshot::Blocks { .. }));
+            let (out, fp) = snap.write_io(Vec::new()).expect("write_io blocks");
+            let expected = doc
+                .blocks
+                .write_markdown_io_with_ending(Vec::new(), ending)
+                .expect("expected blocks");
+            assert_eq!(out, expected);
+            assert_eq!(fp, snap.compute());
+        }
     }
 
     #[test]
@@ -12585,6 +13472,74 @@ let c = 3;
                 "unchanged row below deletion (block_id={id}) must not rebuild (idx/total must not be in RowVersion)"
             );
         }
+    }
+
+    #[test]
+    fn document_save_worker_offloads_save_without_ui_thread_sync_all() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("offload.md");
+        let save_as_path = dir.path().join("offload-as.md");
+        std::fs::write(&path, "# Start\n\nOriginal.\n").expect("seed");
+
+        let mut s = State::default();
+        load_file(&mut s, &path);
+        {
+            let doc = s.active_document_mut().expect("active doc");
+            doc.switch_to_source();
+            doc.edit.text.push_str("Edited via Ctrl+S.\n");
+            doc.edit_rev += 1;
+            doc.cached_dirty = true;
+        }
+
+        let ui_thread = std::thread::current().id();
+        let sync_before = document_save_sync_all_count_on_current_thread();
+        assert!(!s.doc_save_worker.has_worker());
+
+        // save_active_document enqueues onto background worker with zero UI-thread sync_all.
+        let mut tx = Tx::default();
+        save_active_document(&mut s, &mut tx);
+        assert_eq!(
+            document_save_sync_all_count_on_current_thread(),
+            sync_before,
+            "save_active_document must not run sync_all on UI thread"
+        );
+        assert!(
+            s.doc_save_worker.has_worker(),
+            "DocumentSaveWorker should spawn lazily on first save"
+        );
+
+        s.doc_save_worker.flush();
+        assert_eq!(
+            document_save_sync_all_count_on_current_thread(),
+            sync_before,
+            "sync_all must execute on worker thread, not UI thread"
+        );
+        assert_ne!(
+            s.doc_save_worker.last_worker_thread_id(),
+            Some(ui_thread),
+            "save must complete off the UI thread"
+        );
+        assert!(s.apply_completed_document_saves(&mut tx));
+        assert!(!s.active_document().expect("doc").is_dirty());
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read saved"),
+            "# Start\n\nOriginal.\nEdited via Ctrl+S.\n"
+        );
+
+        // save_dialog_result_for_tab also enqueues without UI-thread sync_all.
+        let tab_id = s.active_tab().id;
+        save_dialog_result_for_tab(&mut s, tab_id, Ok(Some(save_as_path.clone())), &mut tx);
+        assert_eq!(
+            document_save_sync_all_count_on_current_thread(),
+            sync_before,
+            "save_dialog_result_for_tab must not run sync_all on UI thread"
+        );
+        s.doc_save_worker.flush();
+        assert!(s.apply_completed_document_saves(&mut tx));
+        assert_eq!(
+            std::fs::read_to_string(&save_as_path).expect("read save-as"),
+            "# Start\n\nOriginal.\nEdited via Ctrl+S.\n"
+        );
     }
 
     #[test]
@@ -12711,7 +13666,6 @@ let c = 3;
         rt.frame(1.0 / 60.0);
         assert_menu_anchored_below(&mut rt, 3, "after reorder");
     }
-
     fn focused_key(rt: &Runtime<State>) -> Option<String> {
         rt.elements()
             .into_iter()
@@ -12894,6 +13848,338 @@ let c = 3;
         assert!(
             focused.contains(&format!("code-editor-{code_id}/")) && focused.ends_with("/input"),
             "expected code-editor-{code_id}/input to be focused, got {focused:?}"
+        );
+    }
+
+    #[test]
+    fn document_save_worker_coalesces_same_path_and_preserves_distinct_path_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path_a = dir.path().join("a.md");
+        let path_b = dir.path().join("b.md");
+        std::fs::write(&path_a, "v0\n").expect("seed a");
+
+        let mut s = State::default();
+        load_file(&mut s, &path_a);
+        let tab_id = s.active_tab().id;
+
+        // Rapid consecutive saves to the same (tab_id, path_a) followed by Save As to path_b.
+        for rev in 1..=8 {
+            let doc = s.active_document_mut().expect("doc");
+            doc.switch_to_source();
+            doc.edit.text = format!("version-{rev}\n");
+            doc.edit_rev = rev;
+            doc.cached_dirty = true;
+            assert!(write_document_to_path_for_tab(
+                &mut s,
+                tab_id,
+                path_a.clone()
+            ));
+        }
+        {
+            let doc = s.active_document_mut().expect("doc");
+            doc.edit.text = "version-b\n".to_owned();
+            doc.edit_rev = 9;
+            doc.cached_dirty = true;
+        }
+        assert!(write_document_to_path_for_tab(
+            &mut s,
+            tab_id,
+            path_b.clone()
+        ));
+
+        s.doc_save_worker.flush();
+        let mut tx = Tx::default();
+        assert!(s.apply_completed_document_saves(&mut tx));
+
+        assert_eq!(
+            std::fs::read_to_string(&path_a).expect("read a"),
+            "version-8\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path_b).expect("read b"),
+            "version-b\n"
+        );
+        let doc = s.active_document().expect("doc");
+        assert_eq!(doc.path(), Some(path_b.as_path()));
+        assert!(!doc.is_dirty());
+        assert!(
+            s.doc_save_worker.jobs_completed() <= 9,
+            "completed jobs should never exceed enqueued count"
+        );
+    }
+
+    #[test]
+    fn concurrent_edit_during_in_flight_save_keeps_tab_dirty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("concurrent.md");
+        std::fs::write(&path, "initial\n").expect("seed");
+
+        let mut s = State::default();
+        load_file(&mut s, &path);
+        let tab_id = s.active_tab().id;
+
+        {
+            let doc = s.active_document_mut().expect("doc");
+            doc.switch_to_source();
+            doc.edit.text = "revision-1\n".to_owned();
+            doc.edit_rev = 1;
+            doc.cached_dirty = true;
+        }
+        assert!(write_document_to_path_for_tab(&mut s, tab_id, path.clone()));
+
+        // Edit the document before applying the completed save for revision-1.
+        {
+            let doc = s.active_document_mut().expect("doc");
+            doc.edit.text = "revision-2-unsaved\n".to_owned();
+            doc.edit_rev = 2;
+            doc.cached_dirty = true;
+        }
+
+        s.doc_save_worker.flush();
+        let mut tx = Tx::default();
+        assert!(s.apply_completed_document_saves(&mut tx));
+
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "revision-1\n"
+        );
+        let doc = s.active_document().expect("doc");
+        assert_eq!(
+            doc.saved_fingerprint,
+            crate::doc_store::ContentFingerprint::of_str("revision-1\n")
+        );
+        assert!(
+            doc.is_dirty(),
+            "tab must remain dirty because edit_rev advanced while save was in flight"
+        );
+        assert_eq!(doc.saved_rev, None);
+    }
+
+    #[test]
+    fn continue_pending_save_and_close_handles_multi_tab_untitled_and_error_abort() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p1 = dir.path().join("t1.md");
+        let p2 = dir.path().join("t2.md");
+        let p_untitled = dir.path().join("untitled-saved.md");
+        std::fs::write(&p1, "one\n").expect("seed 1");
+        std::fs::write(&p2, "two\n").expect("seed 2");
+
+        // 1. Multi-tab file-backed + untitled close flow
+        let mut s = State::default();
+        load_file(&mut s, &p1);
+        load_file(&mut s, &p2);
+        open_blank_document(&mut s);
+        for (idx, tab) in s.tabs.iter_mut().enumerate() {
+            if let Some(doc) = tab.as_document_mut() {
+                doc.switch_to_source();
+                doc.edit.text = format!("edited-{idx}\n");
+                doc.edit_rev += 1;
+                doc.cached_dirty = true;
+            }
+        }
+        let untitled_id = s.tabs[2].id;
+        let sync_before = document_save_sync_all_count_on_current_thread();
+
+        let mut tx = Tx::default();
+        continue_pending_save_and_close(&mut s, UnsavedConfirmAction::CloseWindow, &mut tx);
+        assert_eq!(
+            document_save_sync_all_count_on_current_thread(),
+            sync_before,
+            "continue_pending_save_and_close must not run sync_all on UI thread"
+        );
+        let pending = s
+            .pending_after_save
+            .as_ref()
+            .expect("pending_after_save active");
+        assert_eq!(pending.waiting_saves.len(), 2);
+        assert!(!pending.awaiting_save_as);
+
+        // After file-backed saves finish, state machine prompts Save As for the untitled tab.
+        s.doc_save_worker.flush();
+        assert!(s.apply_completed_document_saves(&mut tx));
+        assert_eq!(std::fs::read_to_string(&p1).expect("p1"), "edited-0\n");
+        assert_eq!(std::fs::read_to_string(&p2).expect("p2"), "edited-1\n");
+        let pending = s
+            .pending_after_save
+            .as_ref()
+            .expect("awaiting save-as for untitled");
+        assert!(pending.waiting_saves.is_empty());
+        assert!(pending.awaiting_save_as);
+        assert_eq!(s.active_tab().id, untitled_id);
+
+        // Resolving Save As enqueues untitled save; completing it finishes CloseWindow.
+        save_dialog_result_for_tab(&mut s, untitled_id, Ok(Some(p_untitled.clone())), &mut tx);
+        s.doc_save_worker.flush();
+        assert!(s.apply_completed_document_saves(&mut tx));
+        assert_eq!(
+            std::fs::read_to_string(&p_untitled).expect("untitled"),
+            "edited-2\n"
+        );
+        assert!(s.pending_after_save.is_none());
+
+        // 2. I/O error on one tab aborts pending close and sets error banner.
+        let mut s_err = State::default();
+        let bad_path = p1.join("cannot-write-inside-file.md");
+        s_err.open_document_in_tab(OpenDocument::file("ok\n".to_owned(), p2.clone()));
+        s_err.open_document_in_tab(OpenDocument::file("bad\n".to_owned(), bad_path));
+        for tab in &mut s_err.tabs {
+            if let Some(doc) = tab.as_document_mut() {
+                doc.switch_to_source();
+                doc.edit.text.push_str("dirty\n");
+                doc.edit_rev += 1;
+                doc.cached_dirty = true;
+            }
+        }
+        let close_tab_id = s_err.tabs[0].id;
+        let mut tx_err = Tx::default();
+        continue_pending_save_and_close(
+            &mut s_err,
+            UnsavedConfirmAction::CloseOtherTabs(close_tab_id),
+            &mut tx_err,
+        );
+        s_err.doc_save_worker.flush();
+        assert!(s_err.apply_completed_document_saves(&mut tx_err));
+        assert!(s_err.error.is_some(), "I/O error must surface error banner");
+        assert!(
+            s_err.pending_after_save.is_none(),
+            "pending close must be cancelled on I/O error"
+        );
+        assert_eq!(s_err.tabs.len(), 2, "tabs must remain open when save fails");
+    }
+
+    #[test]
+    fn document_save_worker_drop_and_flush_handle_drain_accepted_saves() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p_flush = dir.path().join("flush.md");
+        let p_drop = dir.path().join("drop.md");
+        std::fs::write(&p_flush, "old\n").expect("seed flush");
+        std::fs::write(&p_drop, "old\n").expect("seed drop");
+
+        // Flush handle waits for in-flight save.
+        let mut s = State::default();
+        load_file(&mut s, &p_flush);
+        {
+            let doc = s.active_document_mut().expect("doc");
+            doc.switch_to_source();
+            doc.edit.text = "flushed-content\n".to_owned();
+            doc.edit_rev += 1;
+            doc.cached_dirty = true;
+        }
+        let handle = s.doc_save_flush_handle();
+        let tab_id = s.active_tab().id;
+        assert!(write_document_to_path_for_tab(
+            &mut s,
+            tab_id,
+            p_flush.clone()
+        ));
+        handle.flush();
+        assert_eq!(
+            std::fs::read_to_string(&p_flush).expect("read flush"),
+            "flushed-content\n"
+        );
+
+        // Dropping State drains accepted saves without explicit flush.
+        {
+            let mut s_drop = State::default();
+            load_file(&mut s_drop, &p_drop);
+            {
+                let doc = s_drop.active_document_mut().expect("doc");
+                doc.switch_to_source();
+                doc.edit.text = "drained-on-drop\n".to_owned();
+                doc.edit_rev += 1;
+                doc.cached_dirty = true;
+            }
+            let tid = s_drop.active_tab().id;
+            assert!(write_document_to_path_for_tab(
+                &mut s_drop,
+                tid,
+                p_drop.clone()
+            ));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&p_drop).expect("read drop"),
+            "drained-on-drop\n"
+        );
+    }
+
+    #[test]
+    fn bench_document_save_latency_median() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let two_mib_md = generate_markdown_of_size(2 * 1024 * 1024);
+        let one_mib_md = generate_markdown_of_size(1024 * 1024);
+
+        let single_path = dir.path().join("single-2mib.md");
+        std::fs::write(&single_path, &two_mib_md).expect("seed 2mib");
+
+        let sync_before = document_save_sync_all_count_on_current_thread();
+
+        let mut single_ui_ms = Vec::with_capacity(10);
+        let mut single_total_ms = Vec::with_capacity(10);
+        for run in 0..10 {
+            let mut s = State::default();
+            load_file(&mut s, &single_path);
+            let doc = s.active_document_mut().expect("active doc");
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(1) {
+                edit.text.push_str(&format!(" edit-{run}"));
+            }
+            doc.mark_blocks_modified();
+            let mut tx = Tx::default();
+            let t0 = std::time::Instant::now();
+            save_active_document(&mut s, &mut tx);
+            single_ui_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            s.doc_save_worker.flush();
+            assert!(s.apply_completed_document_saves(&mut tx));
+            single_total_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            assert!(!s.active_document().expect("doc").is_dirty());
+        }
+        single_ui_ms.sort_by(|a, b| a.total_cmp(b));
+        single_total_ms.sort_by(|a, b| a.total_cmp(b));
+        let single_ui_median = single_ui_ms[single_ui_ms.len() / 2];
+        let single_total_median = single_total_ms[single_total_ms.len() / 2];
+
+        let mut multi_paths = Vec::with_capacity(5);
+        for i in 0..5 {
+            let p = dir.path().join(format!("multi-1mib-{i}.md"));
+            std::fs::write(&p, &one_mib_md).expect("seed 1mib");
+            multi_paths.push(p);
+        }
+
+        let mut multi_ui_ms = Vec::with_capacity(10);
+        let mut multi_total_ms = Vec::with_capacity(10);
+        for run in 0..10 {
+            let mut s = State::default();
+            for p in &multi_paths {
+                load_file(&mut s, p);
+            }
+            for tab in &mut s.tabs {
+                if let Some(doc) = tab.as_document_mut() {
+                    if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(1) {
+                        edit.text.push_str(&format!(" edit-{run}"));
+                    }
+                    doc.mark_blocks_modified();
+                }
+            }
+            let mut tx = Tx::default();
+            let t0 = std::time::Instant::now();
+            continue_pending_save_and_close(&mut s, UnsavedConfirmAction::CloseWindow, &mut tx);
+            multi_ui_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            s.doc_save_worker.flush();
+            assert!(s.apply_completed_document_saves(&mut tx));
+            multi_total_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            assert!(s.pending_after_save.is_none());
+        }
+        multi_ui_ms.sort_by(|a, b| a.total_cmp(b));
+        multi_total_ms.sort_by(|a, b| a.total_cmp(b));
+        let multi_ui_median = multi_ui_ms[multi_ui_ms.len() / 2];
+        let multi_total_median = multi_total_ms[multi_total_ms.len() / 2];
+
+        assert_eq!(
+            document_save_sync_all_count_on_current_thread(),
+            sync_before,
+            "benchmark runs must not execute sync_all on UI thread"
+        );
+        eprintln!(
+            "BENCH POST-FIX (median of 10): 2MiB save_active_document ui={single_ui_median:.3}ms total={single_total_median:.3}ms | 5x1MiB continue_pending_save_and_close ui={multi_ui_median:.3}ms total={multi_total_median:.3}ms"
         );
     }
 
@@ -13683,5 +14969,1102 @@ let c = 3;
                 .len() as usize;
             assert_eq!(saved_len, size);
         }
+    }
+
+    #[test]
+    fn table_shift_tab_at_origin_exits_to_previous_block_and_tab_at_end_appends_row() {
+        let mut rt = runtime();
+        let (prev_id, table_id) = {
+            let doc = open_document(&rt.state);
+            let tid = doc.blocks.first_table_id().expect("sample has table");
+            let t_idx = doc.blocks.position_by_id(tid).unwrap();
+            let prev = doc.blocks.id_at(t_idx - 1).unwrap();
+            (prev, tid)
+        };
+
+        // Tab at final cell appends a new blank row and focuses its first cell.
+        click(&mut rt, &table::cell_key(table_id, 5, 3));
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some(table::cell_key(table_id, 6, 0).as_str())
+        );
+
+        // Shift+Tab at cell (0, 0) exits the table and focuses the previous document block.
+        click(&mut rt, &table::cell_key(table_id, 0, 0));
+        assert!(rt.find("table-toolbar").is_some());
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("table-toolbar").is_none());
+        assert_eq!(open_document(&rt.state).focused_block, Some(prev_id));
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some(format!("rich-block-{prev_id}").as_str())
+        );
+
+        // When the table is the very first block, Shift+Tab at (0, 0) falls back to the table wrapper.
+        let mut rt_solo = runtime();
+        rt_solo.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(
+                    "| A | B |\n|:--|:--|\n| 1 | 2 |\n".to_owned(),
+                    PathBuf::from("solo.md"),
+                ),
+            )];
+            s.active = 0;
+        });
+        rt_solo.frame(1.0 / 60.0);
+        let solo_id = open_document(&rt_solo.state)
+            .blocks
+            .first_table_id()
+            .unwrap();
+        click(&mut rt_solo, &table::cell_key(solo_id, 0, 0));
+        rt_solo.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt_solo.frame(1.0 / 60.0);
+        assert!(rt_solo.find("table-toolbar").is_none());
+        assert_eq!(
+            focused_key(&rt_solo).as_deref(),
+            Some(format!("rich-table-{solo_id}").as_str())
+        );
+    }
+
+    #[test]
+    fn table_escape_moves_focus_to_next_block_or_table_wrapper() {
+        let mut rt = runtime();
+        let (table_id, next_id) = {
+            let doc = open_document(&rt.state);
+            let tid = doc.blocks.first_table_id().expect("sample has table");
+            let t_idx = doc.blocks.position_by_id(tid).unwrap();
+            let next = doc.blocks.id_at(t_idx + 1).unwrap();
+            (tid, next)
+        };
+
+        click(&mut rt, &table::cell_key(table_id, 1, 1));
+        assert!(rt.find("table-toolbar").is_some());
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("table-toolbar").is_none());
+        assert_eq!(open_document(&rt.state).focused_block, Some(next_id));
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some(format!("rich-block-{next_id}").as_str())
+        );
+
+        // When no next block exists, Escape focuses the table wrapper instead of dropping focus.
+        let mut rt_last = runtime();
+        rt_last.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(
+                    "Intro\n\n| A | B |\n|:--|:--|\n| 1 | 2 |\n".to_owned(),
+                    PathBuf::from("last.md"),
+                ),
+            )];
+            s.active = 0;
+        });
+        rt_last.frame(1.0 / 60.0);
+        let last_table_id = open_document(&rt_last.state)
+            .blocks
+            .first_table_id()
+            .unwrap();
+        click(&mut rt_last, &table::cell_key(last_table_id, 1, 0));
+        rt_last.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt_last.frame(1.0 / 60.0);
+        assert!(rt_last.find("table-toolbar").is_none());
+        assert_eq!(open_document(&rt_last.state).focused_block, None);
+        assert_eq!(
+            focused_key(&rt_last).as_deref(),
+            Some(format!("rich-table-{last_table_id}").as_str())
+        );
+
+        // Pressing Enter on the focused table wrapper re-enters cell (0, 0).
+        rt_last.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt_last.frame(1.0 / 60.0);
+        assert_eq!(
+            focused_key(&rt_last).as_deref(),
+            Some(table::cell_key(last_table_id, 0, 0).as_str())
+        );
+        assert!(rt_last.find("table-toolbar").is_some());
+    }
+
+    #[test]
+    fn table_toolbar_keyboard_access_exit_hint_and_semantic_roles() {
+        let mut rt = runtime();
+        let table_id = open_document(&rt.state)
+            .blocks
+            .first_table_id()
+            .expect("sample has table");
+
+        // Unfocused table exposes table, row, columnheader, and cell roles with header-aware labels.
+        let els = rt.elements();
+        let table_el = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some(&format!("rich-table-{table_id}")))
+            .expect("table container");
+        assert_eq!(table_el.role, "table");
+        assert!(
+            table_el
+                .description
+                .as_deref()
+                .is_some_and(|d| d.contains("Esc") && d.contains("Alt+F10"))
+        );
+        assert!(els.iter().any(|e| e.role == "row"));
+
+        let hdr_key = table::cell_key(table_id, 0, 0);
+        let hdr_el = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some(hdr_key.as_str()))
+            .expect("header cell");
+        assert_eq!(hdr_el.role, "columnheader");
+        assert_eq!(hdr_el.label.as_deref(), Some("列标题，第1列：环境变量"));
+
+        let data_key = table::cell_key(table_id, 1, 0);
+        let data_el = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some(data_key.as_str()))
+            .expect("data cell");
+        assert_eq!(data_el.role, "cell");
+        assert_eq!(data_el.label.as_deref(), Some("第2行，环境变量（第1列）"));
+
+        // Focus a data cell: toolbar appears with role("toolbar") and localized visible exit hint.
+        click(&mut rt, &data_key);
+        let els_focused = rt.elements();
+        let toolbar_el = els_focused
+            .iter()
+            .find(|e| e.key.as_deref() == Some("table-toolbar"))
+            .expect("table toolbar");
+        assert_eq!(toolbar_el.role, "toolbar");
+        let hint_el = els_focused
+            .iter()
+            .find(|e| e.key.as_deref() == Some("table-exit-hint"))
+            .expect("visible exit hint");
+        assert_eq!(hint_el.text.as_deref(), Some("Esc 退出"));
+
+        // Active cell wrapper carries semantic cell role while input is focused.
+        let active_wrap = els_focused
+            .iter()
+            .find(|e| e.key.as_deref() == Some(&format!("table-{table_id}-wrap-1-0")))
+            .expect("active cell wrapper");
+        assert_eq!(active_wrap.role, "cell");
+
+        // Switch language to English and verify localized exit hint, labels, and table description.
+        rt.update(|s, _| s.appearance.language = Language::En);
+        rt.frame(1.0 / 60.0);
+        let els_en = rt.elements();
+        let table_en = els_en
+            .iter()
+            .find(|e| e.key.as_deref() == Some(&format!("rich-table-{table_id}")))
+            .expect("en table container");
+        assert!(
+            table_en
+                .description
+                .as_deref()
+                .is_some_and(|d| d.contains("Escape") && d.contains("Alt+F10"))
+        );
+        let hint_en = els_en
+            .iter()
+            .find(|e| e.key.as_deref() == Some("table-exit-hint"))
+            .expect("en exit hint");
+        assert_eq!(hint_en.text.as_deref(), Some("Esc to exit"));
+        let active_en = els_en
+            .iter()
+            .find(|e| e.key.as_deref() == Some(data_key.as_str()))
+            .expect("en active cell");
+        assert_eq!(
+            active_en.label.as_deref(),
+            Some("Row 2, 环境变量, column 1")
+        );
+
+        // Alt+F10 moves focus to the table toolbar and keeps the toolbar open across button navigation.
+        rt.key(KeyEvent {
+            key: Key::Function(10),
+            mods: Mods {
+                alt: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("table-add-row"));
+        assert!(rt.find("table-toolbar").is_some());
+
+        rt.key(KeyEvent {
+            key: Key::Right,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("table-add-col"));
+        assert!(rt.find("table-toolbar").is_some());
+
+        // Escape from a toolbar button returns focus to the active table cell.
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some(data_key.as_str()));
+        assert!(rt.find("table-toolbar").is_some());
+
+        // Moving focus outside both the table and toolbar dismisses the toolbar.
+        rt.update(|_, tx| tx.focus("settings-button", true));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("table-toolbar").is_none());
+        assert_eq!(open_document(&rt.state).focused_block, None);
+        assert_eq!(open_document(&rt.state).focused_table_toolbar, None);
+    }
+
+    #[test]
+    fn table_arrow_navigation_moves_between_cells_at_caret_edges() {
+        let md = "Intro.\n\n| Name | Role |\n|:--|:--|\n| Alice | Admin |\n\nOutro.\n";
+        let path = temp_markdown("table-arrow-nav", md);
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            load_file(s, &path);
+        });
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let tid = open_document(&rt.state).blocks.id_at(1).unwrap();
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            doc.focused_block = Some(tid);
+            if let Some(table) = table::find_table_mut(&mut doc.blocks, tid) {
+                let key = table.focus_cell_at(tid, 0, 0, usize::MAX);
+                doc.bump_block_rev(tid);
+                tx.focus(key, false);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Right,
+                mods: Mods::NONE,
+            },
+        );
+        rt.frame(1.0 / 60.0);
+        assert!(element_info(&rt, &table::cell_key(tid, 0, 1)).focused);
+
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Left,
+                mods: Mods::NONE,
+            },
+        );
+        rt.frame(1.0 / 60.0);
+        assert!(element_info(&rt, &table::cell_key(tid, 0, 0)).focused);
+
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Down,
+                mods: Mods::NONE,
+            },
+        );
+        rt.frame(1.0 / 60.0);
+        assert!(element_info(&rt, &table::cell_key(tid, 1, 0)).focused);
+
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Home,
+                mods: Mods::NONE,
+            },
+        );
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Up,
+                mods: Mods::NONE,
+            },
+        );
+        rt.frame(1.0 / 60.0);
+        assert!(element_info(&rt, &table::cell_key(tid, 0, 0)).focused);
+    }
+
+    #[test]
+    fn outline_resize_handle_supports_keyboard_stepping_home_end_reset_and_persists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.load_config(cfg_path.clone(), None);
+            s.appearance.language = Language::En;
+        });
+        click(&mut rt, "outline-toggle");
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let handle = element_info(&rt, "outline-resize-handle");
+        assert!(handle.focusable, "outline-resize-handle must be focusable");
+        assert_eq!(handle.role, "separator");
+        assert_eq!(handle.label.as_deref(), Some("Resize outline"));
+
+        rt.update(|_, tx| tx.focus("outline-resize-handle", true));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("outline-resize-handle"));
+
+        // Right arrow steps +16px.
+        rt.key(KeyEvent {
+            key: Key::Right,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.outline_width, OUTLINE_PANEL_WIDTH + 16.0);
+
+        // Shift+Right steps +48px.
+        rt.key(KeyEvent {
+            key: Key::Right,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.outline_width, OUTLINE_PANEL_WIDTH + 64.0);
+
+        // Left arrow steps -16px.
+        rt.key(KeyEvent {
+            key: Key::Left,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.outline_width, OUTLINE_PANEL_WIDTH + 48.0);
+
+        // Shift+Left steps -48px back to default.
+        rt.key(KeyEvent {
+            key: Key::Left,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.outline_width, OUTLINE_PANEL_WIDTH);
+
+        // Home jumps to OUTLINE_MIN_WIDTH.
+        rt.key(KeyEvent {
+            key: Key::Home,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.outline_width, OUTLINE_MIN_WIDTH);
+
+        // End jumps to clamped maximum width.
+        let body_w = rt
+            .presented("document-body")
+            .map(|(r, _)| r[2])
+            .unwrap_or(DEFAULT_WINDOW_WIDTH);
+        let expected_max = outline_max_width(body_w);
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.outline_width, expected_max);
+
+        // Enter resets to OUTLINE_PANEL_WIDTH.
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.outline_width, OUTLINE_PANEL_WIDTH);
+
+        // Space also resets to OUTLINE_PANEL_WIDTH.
+        rt.key(KeyEvent {
+            key: Key::Right,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.outline_width, OUTLINE_PANEL_WIDTH + 16.0);
+
+        rt.state.flush_config_sync();
+        let saved = settings::load_config_from(&cfg_path).expect("saved outline width");
+        assert_eq!(saved.outline_width, OUTLINE_PANEL_WIDTH + 16.0);
+
+        rt.key(KeyEvent {
+            key: Key::Text(" ".to_owned()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.outline_width, OUTLINE_PANEL_WIDTH);
+    }
+
+    #[test]
+    fn outline_header_width_buttons_clamp_and_disable_at_bounds() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+        });
+        click(&mut rt, "outline-toggle");
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let narrower = element_info(&rt, "outline-narrower");
+        let wider = element_info(&rt, "outline-wider");
+        let reset = element_info(&rt, "outline-reset-width");
+        assert_eq!(narrower.label.as_deref(), Some("Narrower outline"));
+        assert_eq!(wider.label.as_deref(), Some("Wider outline"));
+        assert_eq!(reset.label.as_deref(), Some("Reset outline width"));
+        assert!(narrower.rect[2] >= MIN_TARGET_SIZE && narrower.rect[3] >= MIN_TARGET_SIZE);
+        assert!(wider.rect[2] >= MIN_TARGET_SIZE && wider.rect[3] >= MIN_TARGET_SIZE);
+        assert!(reset.rect[2] >= MIN_TARGET_SIZE && reset.rect[3] >= MIN_TARGET_SIZE);
+        assert!(!narrower.disabled);
+        assert!(!wider.disabled);
+
+        // Click Wider and Narrower.
+        click(&mut rt, "outline-wider");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.outline_width, OUTLINE_PANEL_WIDTH + 16.0);
+
+        click(&mut rt, "outline-narrower");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.outline_width, OUTLINE_PANEL_WIDTH);
+
+        // Clamp to minimum -> Narrower becomes disabled.
+        rt.update(|s, _| s.outline_width = OUTLINE_MIN_WIDTH + 8.0);
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "outline-narrower");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.outline_width, OUTLINE_MIN_WIDTH);
+        assert!(element_info(&rt, "outline-narrower").disabled);
+        assert!(!element_info(&rt, "outline-wider").disabled);
+
+        // Reset restores default width.
+        click(&mut rt, "outline-reset-width");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.outline_width, OUTLINE_PANEL_WIDTH);
+
+        // Clamp to maximum -> Wider becomes disabled.
+        let body_w = rt
+            .presented("document-body")
+            .map(|(r, _)| r[2])
+            .unwrap_or(DEFAULT_WINDOW_WIDTH);
+        let max_w = outline_max_width(body_w);
+        rt.update(|s, _| s.outline_width = max_w - 8.0);
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "outline-wider");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.outline_width, max_w);
+        assert!(element_info(&rt, "outline-wider").disabled);
+        assert!(!element_info(&rt, "outline-narrower").disabled);
+
+        // Verify Chinese labels.
+        rt.update(|s, _| s.appearance.language = Language::Zh);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            element_info(&rt, "outline-narrower").label.as_deref(),
+            Some("收窄大纲")
+        );
+        assert_eq!(
+            element_info(&rt, "outline-wider").label.as_deref(),
+            Some("加宽大纲")
+        );
+        assert_eq!(
+            element_info(&rt, "outline-reset-width").label.as_deref(),
+            Some("重置大纲宽度")
+        );
+    }
+
+    #[test]
+    fn tab_actions_button_and_menu_reorder_tabs_and_respect_boundaries() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let btn = element_info(&rt, "tab-actions-button");
+        assert_eq!(btn.label.as_deref(), Some("Tab Actions"));
+        assert!(btn.rect[2] >= MIN_TARGET_SIZE && btn.rect[3] >= MIN_TARGET_SIZE);
+
+        // Single tab: Move Left, Move Right, and Move to New Window are disabled.
+        click(&mut rt, "tab-actions-button");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.tab_context_menu.is_some());
+        assert!(element_info(&rt, "tab-ctx-move-left").disabled);
+        assert!(element_info(&rt, "tab-ctx-move-right").disabled);
+        assert!(element_info(&rt, "tab-ctx-move-new-window").disabled);
+
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.tab_context_menu.is_none());
+
+        // Create 3 tabs [1, 2, 3] and activate middle tab (2).
+        rt.update(|s, _| {
+            s.tabs = vec![
+                Tab::document(
+                    1,
+                    OpenDocument::new("# One\n".to_owned(), DocumentOrigin::Untitled),
+                ),
+                Tab::document(
+                    2,
+                    OpenDocument::new("# Two\n".to_owned(), DocumentOrigin::Untitled),
+                ),
+                Tab::document(
+                    3,
+                    OpenDocument::new("# Three\n".to_owned(), DocumentOrigin::Untitled),
+                ),
+            ];
+            s.next_tab_id = 4;
+            s.active = 1;
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Middle tab: all move actions enabled.
+        click(&mut rt, "tab-actions-button");
+        rt.frame(1.0 / 60.0);
+        assert!(!element_info(&rt, "tab-ctx-move-left").disabled);
+        assert!(!element_info(&rt, "tab-ctx-move-right").disabled);
+        assert!(!element_info(&rt, "tab-ctx-move-new-window").disabled);
+
+        // Move Tab Left -> [2, 1, 3], active is 0 (tab 2).
+        click(&mut rt, "tab-ctx-move-left");
+        rt.frame(1.0 / 60.0);
+        let ids: Vec<u64> = rt.state.tabs.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![2, 1, 3]);
+        assert_eq!(rt.state.active, 0);
+        assert!(rt.state.tab_context_menu.is_none());
+
+        // Leftmost tab: Move Left disabled, Move Right enabled.
+        click(&mut rt, "tab-actions-button");
+        rt.frame(1.0 / 60.0);
+        assert!(element_info(&rt, "tab-ctx-move-left").disabled);
+        assert!(!element_info(&rt, "tab-ctx-move-right").disabled);
+
+        // Move Tab Right -> [1, 2, 3], active is 1 (tab 2).
+        click(&mut rt, "tab-ctx-move-right");
+        rt.frame(1.0 / 60.0);
+        let ids: Vec<u64> = rt.state.tabs.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+        assert_eq!(rt.state.active, 1);
+
+        // Rightmost tab: Move Right disabled, Move Left enabled.
+        rt.update(|s, _| s.active = 2);
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "tab-actions-button");
+        rt.frame(1.0 / 60.0);
+        assert!(!element_info(&rt, "tab-ctx-move-left").disabled);
+        assert!(element_info(&rt, "tab-ctx-move-right").disabled);
+    }
+
+    #[test]
+    fn tab_context_menu_detaches_tab_to_new_window() {
+        let mut rt = multi_window_runtime();
+        let path_a = temp_markdown("mw-menu-detach-a", "# Alpha\n");
+        let path_b = temp_markdown("mw-menu-detach-b", "# Beta\n");
+
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            load_file(s, &path_a);
+            load_file(s, &path_b);
+            let doc_b = open_document_mut(s);
+            doc_b.switch_to_source();
+            doc_b.edit.insert("\nEdited via menu detach");
+            doc_b.update_dirty_flag();
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.tabs.len(), 2);
+
+        click(&mut rt, "tab-actions-button");
+        rt.frame(0.0);
+        assert!(rt.state.tab_context_menu.is_some());
+        assert!(!element_info(&rt, "tab-ctx-move-new-window").disabled);
+
+        click(&mut rt, "tab-ctx-move-new-window");
+        rt.frame(0.0);
+
+        assert_eq!(rt.shared_window_keys(), vec!["win-2"]);
+        assert_eq!(rt.state.tabs.len(), 1);
+        assert_eq!(
+            rt.state.tabs[0].as_document().and_then(OpenDocument::path),
+            Some(path_a.as_path())
+        );
+
+        let (sec_tabs, sec_dirty, sec_text) = rt
+            .with_window("win-2", |w| {
+                w.frame(0.0);
+                let mut res = None;
+                w.update(|s, _| {
+                    let doc = open_document(s);
+                    res = Some((s.tabs.len(), doc.is_dirty(), doc.markdown_text()));
+                });
+                res.unwrap()
+            })
+            .expect("win-2 open");
+        assert_eq!(sec_tabs, 1);
+        assert!(sec_dirty);
+        assert!(sec_text.contains("Edited via menu detach"));
+
+        let _ = std::fs::remove_file(&path_a);
+        let _ = std::fs::remove_file(&path_b);
+    }
+
+    #[test]
+    fn shift_f10_opens_tab_context_menu_from_focused_tab_and_globally_with_keyboard_nav() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![
+                Tab::document(
+                    1,
+                    OpenDocument::new("# First\n".to_owned(), DocumentOrigin::Untitled),
+                ),
+                Tab::document(
+                    2,
+                    OpenDocument::new("# Second\n".to_owned(), DocumentOrigin::Untitled),
+                ),
+            ];
+            s.next_tab_id = 3;
+            s.active = 1;
+        });
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let tab1_rect = element_info(&rt, "t-1").rect;
+        let tab2_rect = element_info(&rt, "t-2").rect;
+
+        // Focus non-active tab 1 and press Shift+F10 -> handle_key yields to TabItem::decorate,
+        // which opens menu for tab 1 anchored to t-1.
+        rt.update(|_, tx| tx.focus("t-1", true));
+        rt.frame(1.0 / 60.0);
+        assert!(!dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Function(10),
+                mods: Mods {
+                    shift: true,
+                    ..Mods::default()
+                },
+            },
+        ));
+        let menu = rt
+            .state
+            .tab_context_menu
+            .as_ref()
+            .expect("Shift+F10 on focused tab must open tab context menu");
+        assert_eq!(menu.tab_id, 1);
+        assert!((menu.x - tab1_rect[0]).abs() < 1.0);
+        assert!((menu.y - (tab1_rect[1] + tab1_rect[3])).abs() < 1.0);
+
+        // Dismiss with Escape restores focus to t-1.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        assert!(rt.state.tab_context_menu.is_none());
+        assert_eq!(focused_key(&rt).as_deref(), Some("t-1"));
+
+        // Blur focus (not on a tab) and press Shift+F10 -> handle_key opens menu for active tab 2.
+        rt.update(|_, tx| tx.blur());
+        rt.frame(1.0 / 60.0);
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Function(10),
+                mods: Mods {
+                    shift: true,
+                    ..Mods::default()
+                },
+            },
+        ));
+        let menu = rt
+            .state
+            .tab_context_menu
+            .as_ref()
+            .expect("global Shift+F10 must open tab context menu for active tab");
+        assert_eq!(menu.tab_id, 2);
+        assert!((menu.x - tab2_rect[0]).abs() < 1.0);
+        assert!((menu.y - (tab2_rect[1] + tab2_rect[3])).abs() < 1.0);
+
+        // Navigate with arrow keys and press Enter to execute Move Tab Left on tab 2.
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Up,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        let ids: Vec<u64> = rt.state.tabs.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![2, 1]);
+        assert!(rt.state.tab_context_menu.is_none());
+    }
+
+    #[test]
+    fn replace_text_edit_ranges_linear_matches_sequential_insert_marks() {
+        use rune::{Mark, MarkRange, TextEdit};
+
+        let apply_sequential_reference =
+            |edit: &mut TextEdit, ranges: &[std::ops::Range<usize>], replacement: &str| -> bool {
+                let mut changed = false;
+                for range in ranges.iter().rev() {
+                    if range.end <= edit.text.len()
+                        && edit.text.is_char_boundary(range.start)
+                        && edit.text.is_char_boundary(range.end)
+                    {
+                        edit.set_selection(range.start, range.end);
+                        edit.insert(replacement);
+                        changed = true;
+                    }
+                }
+                changed
+            };
+
+        type MarkParityCase = (&'static str, Vec<std::ops::Range<usize>>, Vec<MarkRange>);
+        let cases: Vec<MarkParityCase> = vec![
+            // Marks before, ending at start, spanning, exact, inside, partial-left, partial-right,
+            // starting at end, and after matches.
+            (
+                "aa [foo] bb foo cc [foo] dd foo ee",
+                vec![4..7, 12..15, 20..23, 28..31],
+                vec![
+                    MarkRange::new(0..2, Mark::Bold),     // strictly before
+                    MarkRange::new(2..4, Mark::Italic),   // ends at r0.start
+                    MarkRange::new(3..6, Mark::Code),     // starts before r0, ends inside r0
+                    MarkRange::new(4..7, Mark::Strike),   // exact match r0
+                    MarkRange::new(10..17, Mark::Bold),   // spans r1
+                    MarkRange::new(13..14, Mark::Code),   // strictly inside r1
+                    MarkRange::new(21..25, Mark::Italic), // starts inside r2, ends after r2
+                    MarkRange::new(23..26, Mark::Link("https://example.com".into())), // starts at r2.end
+                    MarkRange::new(29..31, Mark::Strike), // starts inside r3, ends at r3.end
+                    MarkRange::new(32..34, Mark::Bold),   // strictly after
+                ],
+            ),
+            // Adjacent matches with marks spanning and crossing the boundary.
+            (
+                "foofoo!foofoo",
+                vec![0..3, 3..6, 7..10, 10..13],
+                vec![
+                    MarkRange::new(0..3, Mark::Bold),
+                    MarkRange::new(1..5, Mark::Italic),
+                    MarkRange::new(3..6, Mark::Code),
+                    MarkRange::new(0..13, Mark::Strike),
+                    MarkRange::new(8..12, Mark::Link("https://rune.rs".into())),
+                ],
+            ),
+            // Multi-byte UTF-8 text with emoji and CJK characters around matches.
+            (
+                "café 🌍 foo 你好 foo 世界 foo!",
+                {
+                    let text = "café 🌍 foo 你好 foo 世界 foo!";
+                    text.match_indices("foo")
+                        .map(|(i, m)| i..i + m.len())
+                        .collect()
+                },
+                {
+                    let text = "café 🌍 foo 你好 foo 世界 foo!";
+                    let hits: Vec<usize> = text.match_indices("foo").map(|(i, _)| i).collect();
+                    vec![
+                        MarkRange::new(0..hits[0], Mark::Bold),
+                        MarkRange::new(hits[0]..hits[0] + 3, Mark::Italic),
+                        MarkRange::new(hits[1] - 3..hits[1] + 5, Mark::Code),
+                        MarkRange::new(hits[2]..text.len(), Mark::Strike),
+                    ]
+                },
+            ),
+        ];
+
+        let replacements = ["", "x", "bar", "🚀longer-replacement"];
+        for (case_idx, (text, ranges, marks)) in cases.iter().enumerate() {
+            for replacement in replacements {
+                let mut expected = new_rich_edit(*text, marks.clone());
+                let mut actual = new_rich_edit(*text, marks.clone());
+
+                let exp_changed = apply_sequential_reference(&mut expected, ranges, replacement);
+                let act_changed = replace_text_edit_ranges_linear(&mut actual, ranges, replacement);
+
+                assert_eq!(
+                    act_changed, exp_changed,
+                    "changed mismatch on case {case_idx}, rep={replacement:?}"
+                );
+                assert_eq!(
+                    actual.text, expected.text,
+                    "text mismatch on case {case_idx}, rep={replacement:?}"
+                );
+                assert_eq!(
+                    actual.marks(),
+                    expected.marks(),
+                    "marks mismatch on case {case_idx}, rep={replacement:?}"
+                );
+                assert_eq!(
+                    (actual.anchor, actual.focus),
+                    (expected.anchor, expected.focus),
+                    "caret mismatch on case {case_idx}, rep={replacement:?}"
+                );
+            }
+        }
+
+        // Invalid / out-of-bounds / overlapping / mid-UTF-8 ranges are ignored cleanly.
+        let mut utf8_edit = new_rich_edit("café foo", vec![MarkRange::new(0..5, Mark::Bold)]);
+        assert!(!replace_text_edit_ranges_linear(
+            &mut utf8_edit,
+            &[0..4, 10..12], // 4 is mid-'é' (bytes 3..5), 10..12 is out of bounds
+            "bar"
+        ));
+        assert_eq!(utf8_edit.text, "café foo");
+        assert_eq!(utf8_edit.marks(), &[MarkRange::new(0..5, Mark::Bold)]);
+    }
+
+    #[test]
+    fn preview_replace_all_matches_rich_code_html_table_utf8_and_undo_redo() {
+        let md = concat!(
+            "Prefix **foo** *café foo* `foo` [foo link](https://example.com) ~~foo~~ 🌍 foo.\n\n",
+            "```rust\nlet foo = \"foo\";\n// café foo\n```\n\n",
+            "<div>foo &amp; café foo</div>\n\n",
+            "| foo header | col |\n",
+            "|:--|:--|\n",
+            "| **foo** and foo | 🌍 foo |\n",
+        );
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.to_owned(), PathBuf::from("preview-replace.md")),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Preview);
+
+        // 1. Replace all with a longer multi-byte UTF-8 replacement.
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.open_find_replace(true, tx);
+            doc.find_replace.query = rune::TextEdit::new("foo");
+            doc.find_replace.replacement = rune::TextEdit::new("bar🚀");
+            doc.refresh_find_matches();
+            assert_eq!(doc.find_replace.matches.len(), 15);
+            assert_eq!(doc.replace_all_matches(tx), 15);
+        });
+
+        let expected_after_replace = concat!(
+            "Prefix **bar🚀** *café bar🚀* `bar🚀` [bar🚀 link](https://example.com) ~~bar🚀~~ 🌍 bar🚀.\n\n",
+            "```rust\nlet bar🚀 = \"bar🚀\";\n// café bar🚀\n```\n\n",
+            "<div>bar🚀 &amp; café bar🚀</div>\n\n",
+            "| bar🚀 header | col |\n",
+            "|:--|:--|\n",
+            "| **bar🚀** and bar🚀 | 🌍 bar🚀 |\n",
+        );
+        assert_eq!(
+            open_document(&rt.state).markdown_text(),
+            expected_after_replace
+        );
+        assert!(open_document(&rt.state).is_dirty());
+
+        // 2. Undo restores original markdown and clears dirty flag.
+        let cmd_mods = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        let cmd_shift = Mods {
+            cmd: true,
+            shift: true,
+            ..Mods::default()
+        };
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('z'),
+                mods: cmd_mods,
+            },
+        );
+        assert_eq!(open_document(&rt.state).markdown_text(), md);
+        assert!(!open_document(&rt.state).is_dirty());
+
+        // 3. Redo re-applies the replace-all patch cleanly.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('z'),
+                mods: cmd_shift,
+            },
+        );
+        assert_eq!(
+            open_document(&rt.state).markdown_text(),
+            expected_after_replace
+        );
+        assert!(open_document(&rt.state).is_dirty());
+
+        // 4. Empty replacement collapses marks on deleted ranges without panicking.
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.open_find_replace(true, tx);
+            doc.find_replace.query = rune::TextEdit::new("bar🚀");
+            doc.find_replace.replacement = rune::TextEdit::new("");
+            doc.refresh_find_matches();
+            assert_eq!(doc.find_replace.matches.len(), 15);
+            assert_eq!(doc.replace_all_matches(tx), 15);
+        });
+        let after_empty = open_document(&rt.state).markdown_text();
+        assert!(!after_empty.contains("bar🚀"));
+        // Marks that only wrapped "bar🚀" were collapsed/dropped; marks with remaining text survive.
+        assert!(after_empty.contains("*café *"));
+        assert!(after_empty.contains("[ link](https://example.com)"));
+    }
+
+    #[test]
+    fn preview_replace_all_large_200kb_block_5000_matches() {
+        // 5,000 repetitions of a 40-byte chunk = 200 KB single preview paragraph with inline marks.
+        let unit = "alpha **needle** beta gamma delta epsil ";
+        assert_eq!(unit.len(), 40);
+        let md = unit.repeat(5_000);
+        assert_eq!(md.len(), 200_000);
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.clone(), PathBuf::from("large-preview.md")),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.open_find_replace(true, tx);
+            doc.find_replace.query = rune::TextEdit::new("needle");
+            doc.find_replace.replacement = rune::TextEdit::new("replacement");
+            doc.refresh_find_matches();
+            assert_eq!(doc.find_replace.matches.len(), 5_000);
+            assert_eq!(doc.replace_all_matches(tx), 5_000);
+        });
+
+        let doc = open_document(&rt.state);
+        let (text_len, mark_count, has_needle) = doc
+            .blocks
+            .with_block(0, None, |b| {
+                let edit = b.rich_edit().expect("rich block");
+                (
+                    edit.text.len(),
+                    edit.marks().len(),
+                    edit.text.contains("needle"),
+                )
+            })
+            .expect("block 0");
+        assert!(!has_needle);
+        assert_eq!(mark_count, 5_000);
+        // CommonMark trims the single trailing space at paragraph end.
+        assert_eq!(
+            text_len,
+            5_000 * ("alpha replacement beta gamma delta epsil ".len()) - 1
+        );
+    }
+
+    #[test]
+    #[ignore = "run in release mode with -- --ignored --nocapture to benchmark 200 KB / 5,000-match preview replace-all"]
+    fn preview_replace_all_200kb_5000_matches_bench() {
+        use rune::{Mark, MarkRange};
+
+        let unit = "alpha needle beta gamma delta epsilon!  ";
+        assert_eq!(unit.len(), 40);
+        let mut text = String::with_capacity(40 * 5_000);
+        let mut ranges = Vec::with_capacity(5_000);
+        let mut marks = Vec::with_capacity(5_000);
+        for i in 0..5_000 {
+            let base = i * unit.len();
+            text.push_str(unit);
+            ranges.push(base + 6..base + 12);
+            marks.push(MarkRange::new(base + 6..base + 12, Mark::Bold));
+        }
+        assert_eq!(text.len(), 200_000);
+
+        let replacement = "replacement";
+
+        // Baseline: previous reverse per-match `TextEdit::insert` loop.
+        let mut before_edit = new_rich_edit(text.clone(), marks.clone());
+        let before_start = std::time::Instant::now();
+        for range in ranges.iter().rev() {
+            if range.end <= before_edit.text.len()
+                && before_edit.text.is_char_boundary(range.start)
+                && before_edit.text.is_char_boundary(range.end)
+            {
+                before_edit.set_selection(range.start, range.end);
+                before_edit.insert(replacement);
+            }
+        }
+        let before_elapsed = before_start.elapsed();
+
+        // After: single-pass linear buffer rebuild + binary-search mark remap.
+        let mut after_edit = new_rich_edit(text, marks);
+        let after_start = std::time::Instant::now();
+        assert!(replace_text_edit_ranges_linear(
+            &mut after_edit,
+            &ranges,
+            replacement
+        ));
+        let after_elapsed = after_start.elapsed();
+
+        assert_eq!(after_edit.text, before_edit.text);
+        assert_eq!(after_edit.marks(), before_edit.marks());
+        assert_eq!(
+            (after_edit.anchor, after_edit.focus),
+            (before_edit.anchor, before_edit.focus)
+        );
+
+        let speedup = before_elapsed.as_secs_f64() / after_elapsed.as_secs_f64().max(1e-9);
+        println!(
+            "BENCH 200KB / 5,000 matches (5,000 marks): before={before_elapsed:?}, after={after_elapsed:?}, speedup={speedup:.1}x"
+        );
+        assert!(
+            after_elapsed < before_elapsed,
+            "expected linear rebuild ({after_elapsed:?}) to beat reverse insert loop ({before_elapsed:?})"
+        );
     }
 }
