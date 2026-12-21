@@ -23450,16 +23450,22 @@ Tail paragraph
             "all three dropped files should open; errors={:?}",
             rt.state.errors.items()
         );
+        let expected_paths: Vec<PathBuf> = files
+            .iter()
+            .map(|p| windows::canonicalize_path(p).unwrap_or_else(|| p.clone()))
+            .collect();
         let opened_paths: Vec<PathBuf> = rt
             .state
             .tabs
             .iter()
             .filter_map(|t| {
-                t.as_document()
-                    .and_then(|d| d.path().map(std::path::Path::to_path_buf))
+                t.as_document().and_then(|d| {
+                    d.path()
+                        .map(|p| windows::canonicalize_path(p).unwrap_or_else(|| p.to_path_buf()))
+                })
             })
             .collect();
-        assert_eq!(opened_paths, files);
+        assert_eq!(opened_paths, expected_paths);
         assert_eq!(
             rt.state.config_write_count() - baseline_writes,
             1,
@@ -24274,12 +24280,16 @@ Tail paragraph
     #[test]
     fn dropping_mixed_files_handles_both_sets_without_silent_discard() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let doc_a = dir.path().join("alpha.md");
-        let doc_b = dir.path().join("beta.md");
-        let img = dir.path().join("diagram.png");
+        let root =
+            windows::canonicalize_path(dir.path()).unwrap_or_else(|| dir.path().to_path_buf());
+        let doc_a = root.join("alpha.md");
+        let doc_b = root.join("beta.md");
+        let img = root.join("diagram.png");
         std::fs::write(&doc_a, "# Alpha\n").expect("write alpha");
         std::fs::write(&doc_b, "# Beta\n").expect("write beta");
         std::fs::write(&img, [0x89, 0x50, 0x4E, 0x47]).expect("write png");
+        let expected_doc_a = windows::canonicalize_path(&doc_a).unwrap_or_else(|| doc_a.clone());
+        let expected_doc_b = windows::canonicalize_path(&doc_b).unwrap_or_else(|| doc_b.clone());
 
         // 1. Mixed drop on an empty tab opens documents and reports that images were not inserted.
         let mut rt = runtime();
@@ -24290,8 +24300,9 @@ Tail paragraph
         assert_eq!(
             rt.state
                 .active_document()
-                .and_then(|d| d.path().map(std::path::Path::to_path_buf)),
-            Some(doc_a.clone())
+                .and_then(|d| d.path())
+                .map(|p| windows::canonicalize_path(p).unwrap_or_else(|| p.to_path_buf())),
+            Some(expected_doc_a)
         );
         assert!(rt.find("error-bar").is_some());
         assert_eq!(
@@ -24326,8 +24337,9 @@ Tail paragraph
         assert_eq!(
             rt.state
                 .active_document()
-                .and_then(|d| d.path().map(std::path::Path::to_path_buf)),
-            Some(doc_b)
+                .and_then(|d| d.path())
+                .map(|p| windows::canonicalize_path(p).unwrap_or_else(|| p.to_path_buf())),
+            Some(expected_doc_b)
         );
         assert!(rt.state.errors.is_empty());
     }
