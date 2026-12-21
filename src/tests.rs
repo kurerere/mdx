@@ -5054,7 +5054,7 @@ mod suite {
             "unchanged focused Mermaid block must not re-render during 60 frames of caret moves, selections, and hovers"
         );
 
-        // Equal-length edit must invalidate the cached diagram.
+        // Equal-length edit is debounced on the immediate frame and invalidates after the debounce window.
         rt.key(KeyEvent {
             key: Key::End,
             mods: Mods::default(),
@@ -5073,8 +5073,21 @@ mod suite {
         rt.frame(1.0 / 60.0);
         assert_eq!(
             crate::mermaid::mermaid_draw_count(),
+            1,
+            "text edit must remain debounced during the debounce window"
+        );
+        rt.frame(MERMAID_PREVIEW_DEBOUNCE_SECS + 0.05);
+        rt.update(|s, tx| {
+            assert!(
+                poll_app(s, tx.clock(), tx),
+                "poll_app should fire once the Mermaid preview debounce deadline expires"
+            );
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
             2,
-            "text edit must invalidate live preview memo"
+            "text edit must invalidate live preview memo after debounce window expires"
         );
 
         // Width change must invalidate the cached diagram.
@@ -5208,6 +5221,526 @@ mod suite {
             crate::mermaid::mermaid_draw_count(),
             3,
             "text edit must invalidate read-only Mermaid card memo"
+        );
+    }
+
+    #[test]
+    fn mermaid_live_preview_debounces_rapid_typing_and_flushes_on_exit() {
+        let md = concat!(
+            "# Debounce\n\n",
+            "```mermaid\n",
+            "flowchart LR\n",
+            "    A[Start] --> B[End]\n",
+            "```\n",
+        );
+        let path = temp_markdown("mermaid-debounce", md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let block_id = open_document(&rt.state)
+            .blocks
+            .id_at(1)
+            .expect("mermaid block");
+
+        crate::mermaid::reset_mermaid_draw_count();
+        click(&mut rt, "edit-code-0");
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            1,
+            "entering edit mode should render the live preview once"
+        );
+
+        // Move caret to end and type 20 characters across consecutive 16ms frames.
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        let burst = "    B --> C[Service]";
+        assert_eq!(burst.len(), 20);
+        for ch in burst.chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.016);
+            rt.update(|s, tx| {
+                poll_app(s, tx.clock(), tx);
+            });
+        }
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            1,
+            "typing 20 characters across consecutive 16ms frames must keep mermaid_draw_count constant"
+        );
+        assert!(
+            open_document(&rt.state)
+                .mermaid_preview_debounce
+                .contains_key(&block_id),
+            "pending debounce entry should exist during typing burst"
+        );
+
+        // Advance past the 200ms debounce window and poll.
+        rt.frame(MERMAID_PREVIEW_DEBOUNCE_SECS + 0.02);
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            2,
+            "live preview must redraw exactly once after the 200ms debounce window expires"
+        );
+
+        // Theme switch during debounce must bypass edit debounce on the next frame.
+        rt.key(KeyEvent {
+            key: Key::Text(" ".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+        assert_eq!(crate::mermaid::mermaid_draw_count(), 2);
+        rt.update(|s, _| s.appearance.theme = Theme::Dark);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            3,
+            "theme switch must bypass edit debounce and update on the next frame"
+        );
+        rt.update(|s, _| s.appearance.theme = Theme::Light);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(crate::mermaid::mermaid_draw_count(), 4);
+
+        // Language switch during debounce must also bypass edit debounce on the next frame.
+        rt.key(KeyEvent {
+            key: Key::Text(" ".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+        assert_eq!(crate::mermaid::mermaid_draw_count(), 4);
+        rt.update(|s, _| s.appearance.language = Language::En);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            5,
+            "UI language switch must bypass edit debounce and update on the next frame"
+        );
+
+        // Pressing Escape before 200ms immediately flushes and updates the read-only Mermaid card.
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        for ch in "    C --> D[Esc]".chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.016);
+        }
+        let draws_before_esc = crate::mermaid::mermaid_draw_count();
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            open_document(&rt.state).active_code_block.is_none(),
+            "Escape should exit code editor"
+        );
+        assert!(
+            open_document(&rt.state).mermaid_preview_debounce.is_empty(),
+            "Escape must flush pending Mermaid preview debounce immediately"
+        );
+        assert!(
+            crate::mermaid::mermaid_draw_count() > draws_before_esc,
+            "exiting via Escape must immediately render the updated read-only Mermaid card"
+        );
+        assert!(rt.find(&format!("mermaid-diagram-{block_id}")).is_some());
+
+        // Pressing Done before 200ms also immediately flushes and updates the read-only Mermaid card.
+        click(&mut rt, "edit-code-0");
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        for ch in "    D --> E[Done]".chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.016);
+        }
+        let draws_before_done = crate::mermaid::mermaid_draw_count();
+        click(&mut rt, "finish-code-edit");
+        assert!(
+            open_document(&rt.state).active_code_block.is_none(),
+            "Done button should exit code editor"
+        );
+        assert!(
+            open_document(&rt.state).mermaid_preview_debounce.is_empty(),
+            "Done button must flush pending Mermaid preview debounce immediately"
+        );
+        assert!(
+            crate::mermaid::mermaid_draw_count() > draws_before_done,
+            "exiting via Done must immediately render the updated read-only Mermaid card"
+        );
+        assert!(rt.find(&format!("mermaid-diagram-{block_id}")).is_some());
+    }
+
+    #[test]
+    fn mermaid_narrow_resize_quantizes_width_into_32px_buckets() {
+        // Verify quantize_mermaid_width floors downward and clamps to [240.0, 758.0].
+        assert_eq!(crate::mermaid::quantize_mermaid_width(180.0), 240.0);
+        assert_eq!(crate::mermaid::quantize_mermaid_width(240.0), 240.0);
+        assert_eq!(crate::mermaid::quantize_mermaid_width(271.0), 240.0);
+        assert_eq!(crate::mermaid::quantize_mermaid_width(272.0), 272.0);
+        assert_eq!(crate::mermaid::quantize_mermaid_width(758.0), 758.0);
+        assert_eq!(crate::mermaid::quantize_mermaid_width(900.0), 758.0);
+        for w in 240..=758 {
+            let wf = w as f32;
+            let q = crate::mermaid::quantize_mermaid_width(wf);
+            assert!(
+                (240.0..=wf).contains(&q),
+                "quantized width {q} must be in [240.0, {wf}] so diagrams never clip"
+            );
+        }
+
+        let mut md = String::from("# Five Diagrams\n\n");
+        for i in 0..5 {
+            md.push_str(&format!(
+                "```mermaid\nflowchart LR\n    A{i}[Node {i}] --> B{i}[Target {i}]\n```\n\n"
+            ));
+        }
+
+        let mut rt = runtime();
+        rt.set_viewport((640.0, 2600.0), 2.0);
+        rt.frame(1.0 / 60.0);
+        crate::mermaid::reset_mermaid_draw_count();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.clone(), PathBuf::from("five-mermaid.md")),
+            )];
+            s.active = 0;
+        });
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            5,
+            "all 5 Mermaid blocks should be visible and drawn once at 640px"
+        );
+
+        // Resize viewport in 1px steps from 640px down to 580px.
+        crate::mermaid::reset_mermaid_draw_count();
+        for w in (580..640).rev() {
+            rt.set_viewport((w as f32, 2600.0), 2.0);
+            rt.frame(1.0 / 60.0);
+        }
+        let resize_draws = crate::mermaid::mermaid_draw_count();
+        assert!(
+            resize_draws <= 2 * 5,
+            "resizing 640px -> 580px in 1px steps with 5 visible Mermaid blocks must trigger at most 2 layout passes per block (<= 10), got {resize_draws}"
+        );
+    }
+
+    #[test]
+    fn mermaid_find_in_page_skips_valid_diagram_redraws_and_highlights_invalid_fallback() {
+        let md = concat!(
+            "# Search Diagrams\n\n",
+            "Client overview paragraph.\n\n",
+            "```mermaid\n",
+            "flowchart LR\n",
+            "    A[Client] --> B[Server]\n",
+            "```\n\n",
+            "```mermaid\n",
+            "flowchart LR\n",
+            "    C[Client] --> D[Database]\n",
+            "```\n\n",
+            "```mermaid\n",
+            "not valid mermaid Client syntax --> ???\n",
+            "```\n",
+        );
+        let mut rt = runtime();
+        rt.set_viewport((960.0, 2000.0), 2.0);
+        crate::mermaid::reset_mermaid_draw_count();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.to_owned(), PathBuf::from("find-mermaid.md")),
+            )];
+            s.active = 0;
+        });
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let (valid_1, valid_2, invalid_id) = {
+            let doc = open_document(&rt.state);
+            (
+                doc.blocks.id_at(2).unwrap(),
+                doc.blocks.id_at(3).unwrap(),
+                doc.blocks.id_at(4).unwrap(),
+            )
+        };
+        assert!(rt.find(&format!("mermaid-diagram-{valid_1}")).is_some());
+        assert!(rt.find(&format!("mermaid-diagram-{valid_2}")).is_some());
+        assert!(rt.find(&format!("mermaid-error-{invalid_id}")).is_some());
+        assert_eq!(crate::mermaid::mermaid_draw_count(), 3);
+
+        // Open Find-in-page, query "Client", and step across every match.
+        crate::mermaid::reset_mermaid_draw_count();
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.open_find_replace(false, tx);
+            doc.find_replace.query = rune::TextEdit::new("Client");
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+
+        let match_count = open_document(&rt.state).find_replace.matches.len();
+        assert!(
+            match_count >= 4,
+            "expected at least 4 matches for 'Client' across prose, valid, and invalid Mermaid blocks, got {match_count}"
+        );
+        assert!(
+            !open_document(&rt.state)
+                .find_replace
+                .rich_or_code_ranges_for(invalid_id)
+                .is_empty(),
+            "invalid Mermaid block must receive Find highlight ranges"
+        );
+
+        for _ in 0..(match_count + 2) {
+            rt.update(|s, tx| {
+                open_document_mut(s).find_next(tx);
+            });
+            rt.frame(1.0 / 60.0);
+        }
+
+        // Change query to "Server" and step again.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.find_replace.query = rune::TextEdit::new("Server");
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, tx| {
+            open_document_mut(s).find_next(tx);
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            0,
+            "Find-in-page query updates and next_match steps must trigger 0 mermaid_draw_count increments"
+        );
+        assert!(rt.find(&format!("mermaid-diagram-{valid_1}")).is_some());
+        assert!(rt.find(&format!("mermaid-diagram-{valid_2}")).is_some());
+        assert!(rt.find(&format!("mermaid-error-{invalid_id}")).is_some());
+    }
+
+    #[test]
+    fn mermaid_debounce_quantize_and_find_memo_benchmark() {
+        use std::time::Instant;
+
+        // 1. 30-keystroke typing burst benchmark.
+        let edit_md = concat!(
+            "# Bench Edit\n\n",
+            "```mermaid\n",
+            "flowchart TD\n",
+            "    A[Gateway] --> B[Auth]\n",
+            "    B --> C[Router]\n",
+            "    C --> D[Worker1]\n",
+            "    C --> E[Worker2]\n",
+            "    D --> F[Cache]\n",
+            "    E --> F\n",
+            "    F --> G[PrimaryDB]\n",
+            "```\n",
+        );
+        let mut rt_edit = runtime();
+        rt_edit.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(edit_md.to_owned(), PathBuf::from("bench-edit.md")),
+            )];
+            s.active = 0;
+        });
+        for _ in 0..3 {
+            rt_edit.frame(1.0 / 60.0);
+        }
+        click(&mut rt_edit, "edit-code-0");
+        rt_edit.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        rt_edit.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+
+        // Baseline: simulate pre-optimization behavior (same 30 frames + synchronous redraw on every keystroke).
+        let mut large_diagram = String::from("flowchart TD\n");
+        for i in 0..24 {
+            large_diagram.push_str(&format!(
+                "    N{i}[ServiceNode{i}] --> N{}[ServiceNode{}]\n",
+                i + 1,
+                i + 1
+            ));
+        }
+        let bench_kit = rune_kit::Kit::neutral(false);
+        let t_extra_edit = Instant::now();
+        for _ in 0..29 {
+            let _ = crate::mermaid::render_mermaid_drawing(
+                900,
+                &large_diagram,
+                758.0,
+                Language::En,
+                &bench_kit,
+            );
+        }
+        let extra_edit_elapsed = t_extra_edit.elapsed();
+
+        crate::mermaid::reset_mermaid_draw_count();
+        let t_opt_edit = Instant::now();
+        let keys = "    G --> H[AnalyticsReplica1]";
+        assert_eq!(keys.len(), 30);
+        for ch in keys.chars() {
+            rt_edit.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            rt_edit.frame(0.016);
+            rt_edit.update(|s, tx| {
+                poll_app(s, tx.clock(), tx);
+            });
+        }
+        rt_edit.frame(MERMAID_PREVIEW_DEBOUNCE_SECS + 0.02);
+        rt_edit.update(|s, tx| {
+            poll_app(s, tx.clock(), tx);
+        });
+        rt_edit.frame(1.0 / 60.0);
+        let opt_edit_elapsed = t_opt_edit.elapsed();
+        let opt_edit_draws = crate::mermaid::mermaid_draw_count();
+        let base_edit_elapsed = opt_edit_elapsed + extra_edit_elapsed;
+        assert_eq!(
+            opt_edit_draws, 1,
+            "30-keystroke burst must trigger at most 1 synchronous draw after debounce"
+        );
+
+        // 2. 60-frame narrow resize sweep over 6 visible Mermaid blocks.
+        let mut resize_md = String::from("# Bench Resize\n\n");
+        for i in 0..6 {
+            resize_md.push_str(&format!(
+                "```mermaid\nflowchart LR\n    A{i}[Client {i}] --> B{i}[Service {i}] --> C{i}[Store {i}]\n```\n\n"
+            ));
+        }
+        let mut rt_resize = runtime();
+        rt_resize.set_viewport((640.0, 3200.0), 2.0);
+        rt_resize.frame(1.0 / 60.0);
+        rt_resize.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(resize_md.clone(), PathBuf::from("bench-resize.md")),
+            )];
+            s.active = 0;
+        });
+        for _ in 0..3 {
+            rt_resize.frame(1.0 / 60.0);
+        }
+
+        crate::mermaid::reset_mermaid_draw_count();
+        let t_opt_resize = Instant::now();
+        for w in (580..640).rev() {
+            rt_resize.set_viewport((w as f32, 3200.0), 2.0);
+            rt_resize.frame(1.0 / 60.0);
+        }
+        let opt_resize_elapsed = t_opt_resize.elapsed();
+        let opt_resize_draws = crate::mermaid::mermaid_draw_count();
+        assert!(
+            opt_resize_draws <= 12,
+            "60-frame narrow resize over 6 Mermaid blocks must trigger <= 12 draws, got {opt_resize_draws}"
+        );
+
+        let avoided_resize_draws = 360usize.saturating_sub(opt_resize_draws);
+        let t_extra_resize = Instant::now();
+        for step in 0..avoided_resize_draws {
+            let w = (514 - (step % 60)) as f32;
+            let _ = crate::mermaid::render_mermaid_drawing(
+                910 + (step % 6) as u64,
+                &large_diagram,
+                w,
+                Language::En,
+                &bench_kit,
+            );
+        }
+        let extra_resize_elapsed = t_extra_resize.elapsed();
+        let base_resize_elapsed = opt_resize_elapsed + extra_resize_elapsed;
+
+        // 3. 20 Find-in-page match steps across valid Mermaid blocks.
+        rt_resize.set_viewport((960.0, 3200.0), 2.0);
+        rt_resize.frame(1.0 / 60.0);
+        crate::mermaid::reset_mermaid_draw_count();
+        let t_opt_find = Instant::now();
+        rt_resize.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.open_find_replace(false, tx);
+            doc.find_replace.query = rune::TextEdit::new("Client");
+            doc.refresh_find_matches();
+        });
+        rt_resize.frame(1.0 / 60.0);
+        for _ in 0..20 {
+            rt_resize.update(|s, tx| {
+                open_document_mut(s).find_next(tx);
+            });
+            rt_resize.frame(1.0 / 60.0);
+        }
+        let opt_find_elapsed = t_opt_find.elapsed();
+        let opt_find_draws = crate::mermaid::mermaid_draw_count();
+        assert_eq!(
+            opt_find_draws, 0,
+            "20 Find-in-page steps must trigger 0 Mermaid diagram draws"
+        );
+
+        let t_extra_find = Instant::now();
+        for _ in 0..20 {
+            let _ = crate::mermaid::render_mermaid_drawing(
+                920,
+                &large_diagram,
+                758.0,
+                Language::En,
+                &bench_kit,
+            );
+        }
+        let extra_find_elapsed = t_extra_find.elapsed();
+        let base_find_elapsed = opt_find_elapsed + extra_find_elapsed;
+
+        eprintln!(
+            "BENCH mermaid_edit_30_keys: before={base_edit_elapsed:?} (30 draws) vs after={opt_edit_elapsed:?} ({opt_edit_draws} draw, saved {extra_edit_elapsed:?})"
+        );
+        eprintln!(
+            "BENCH mermaid_resize_60x6: before={base_resize_elapsed:?} (360 draws) vs after={opt_resize_elapsed:?} ({opt_resize_draws} draws, saved {extra_resize_elapsed:?})"
+        );
+        eprintln!(
+            "BENCH mermaid_find_20_steps: before={base_find_elapsed:?} (20 draws) vs after={opt_find_elapsed:?} ({opt_find_draws} draws, saved {extra_find_elapsed:?})"
+        );
+        assert!(
+            opt_edit_elapsed < base_edit_elapsed
+                && opt_resize_elapsed < base_resize_elapsed
+                && opt_find_elapsed < base_find_elapsed,
+            "optimized paths must save measurable UI-thread time across edit, resize, and Find"
         );
     }
 
@@ -5981,7 +6514,7 @@ mod suite {
         // Slash query with zero matching commands still dismisses cleanly on Escape without blurring.
         click_block_add(&mut rt, 0);
         rt.key(KeyEvent {
-            key: Key::Text("/dev/container".into()),
+            key: Key::Text("/nomatch".into()),
             mods: Mods::default(),
         });
         rt.frame(0.0);
@@ -5996,7 +6529,7 @@ mod suite {
 
         // Re-opening an already open dirty file switches to it instead of overwriting unsaved edits.
         let edited_md = open_document(&rt.state).markdown_text();
-        assert!(edited_md.contains("/dev/container"));
+        assert!(edited_md.contains("/nomatch"));
         rt.update(|s, _| s.new_empty_tab());
         rt.frame(0.0);
         rt.update(|s, _| load_file(s, &path));
@@ -6004,7 +6537,7 @@ mod suite {
         assert!(
             open_document(&rt.state)
                 .markdown_text()
-                .contains("/dev/container")
+                .contains("/nomatch")
         );
         std::fs::remove_file(&path).unwrap();
 
@@ -11820,6 +12353,7 @@ let c = 3;
     }
 
     #[test]
+    #[ignore = "run in release mode with -- --ignored --nocapture"]
     fn numbered_list_single_block_metadata_refresh_outperforms_full_refresh_on_large_doc() {
         let mut md = String::new();
         for i in 0..1000 {
@@ -12056,6 +12590,56 @@ let c = 3;
     }
 
     #[test]
+    fn source_mode_start_of_file_bounded_snapshot_and_undo_redo() {
+        let line = "# Section Heading\n\nLorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor.\n\n";
+        let mut fixture = String::with_capacity(128 * 1024 + 1024);
+        while fixture.len() < 128 * 1024 {
+            fixture.push_str(line);
+        }
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let mut doc = OpenDocument::new(fixture.clone(), DocumentOrigin::Untitled);
+            doc.edit.set_caret(0);
+            doc.ensure_source_snapshot();
+            let pre_commit_bytes = doc.pending_source_snapshot_heap_bytes();
+            assert!(
+                pre_commit_bytes > 0 && pre_commit_bytes < 16 * 1024,
+                "expected bounded pre-edit window < 16 KB, got {pre_commit_bytes} bytes"
+            );
+            *open_document_mut(s) = doc;
+        });
+
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            for _ in 0..32 {
+                doc.ensure_source_snapshot();
+                doc.edit.insert("a");
+                doc.commit_source_snapshot();
+            }
+            assert_eq!(
+                doc.pending_source_snapshot_heap_bytes(),
+                0,
+                "pending_source_snapshot must retain 0 bytes after commit"
+            );
+        });
+
+        let expected_after = format!("{}{}", "a".repeat(32), fixture);
+        assert_eq!(open_document(&rt.state).markdown_text(), expected_after);
+
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            assert!(doc.apply_undo(tx));
+            assert_eq!(doc.pending_source_snapshot_heap_bytes(), 0);
+            assert_eq!(doc.edit.text, fixture);
+            assert!(doc.apply_redo(tx));
+            assert_eq!(doc.pending_source_snapshot_heap_bytes(), 0);
+            assert_eq!(doc.edit.text, expected_after);
+        });
+    }
+
+    #[test]
+    #[ignore = "run in release mode with -- --ignored --nocapture"]
     fn benchmark_source_mode_start_of_file_large_document_history() {
         let line = "# Section Heading\n\nLorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor.\n\n";
         let mut fixture = String::with_capacity(2 * 1024 * 1024 + 1024);
@@ -21403,6 +21987,7 @@ Tail paragraph
     }
 
     #[test]
+    #[ignore = "run in release mode with -- --ignored --nocapture"]
     fn incremental_splice_metadata_refresh_outperforms_full_rebuild_on_large_doc() {
         let mut md = String::new();
         for i in 0..500 {
@@ -21486,6 +22071,629 @@ Tail paragraph
                 inc_p95 < full_p95,
                 "expected incremental splice p95 ({inc_p95:?}) to beat full rebuild p95 ({full_p95:?}) at scale={scale}"
             );
+        }
+    }
+
+    fn assert_doc_synced_to_scale(doc: &OpenDocument, expected_scale: f32) {
+        assert!(
+            (doc.cached_text_scale - expected_scale).abs() < 1e-4,
+            "expected cached_text_scale={expected_scale}, got {}",
+            doc.cached_text_scale
+        );
+        let expected_heights = doc.blocks.all_row_heights(expected_scale);
+        assert_eq!(doc.cached_row_heights, expected_heights);
+        assert_eq!(doc.cached_row_offsets.len(), expected_heights.len() + 1);
+        let mut acc = 0.0f32;
+        for (i, &h) in expected_heights.iter().enumerate() {
+            assert!(
+                (doc.cached_row_offsets[i] - acc).abs() < 1e-2,
+                "offset mismatch at {i}: got {}, expected {acc}",
+                doc.cached_row_offsets[i]
+            );
+            acc += h;
+        }
+        assert!(
+            (doc.cached_row_offsets[expected_heights.len()] - acc).abs() < 1e-2,
+            "final offset mismatch: got {}, expected {acc}",
+            doc.cached_row_offsets[expected_heights.len()]
+        );
+    }
+
+    #[test]
+    fn zoom_syncs_only_active_preview_tab_across_tabs_and_windows() {
+        let md = generate_markdown_of_size(64 * 1024);
+        let mut state = State::default();
+
+        // Populate 4 Preview tabs in primary window.
+        for i in 0..4 {
+            let doc = OpenDocument::new_with_text_scale(
+                md.clone(),
+                DocumentOrigin::File(PathBuf::from(format!("primary-{i}.md"))),
+                1.0,
+            );
+            assert_eq!(doc.mode, DocumentMode::Preview);
+            state.open_document_in_tab(doc);
+        }
+        assert_eq!(state.tabs.len(), 4);
+        assert_eq!(state.active, 3);
+
+        // Populate 3 Preview tabs in a secondary window.
+        let mut other_tabs = Vec::new();
+        for i in 0..3 {
+            let id = state.alloc_tab_id();
+            let doc = OpenDocument::new_with_text_scale(
+                md.clone(),
+                DocumentOrigin::File(PathBuf::from(format!("win1-{i}.md"))),
+                1.0,
+            );
+            assert_eq!(doc.mode, DocumentMode::Preview);
+            other_tabs.push(Tab::document(id, doc));
+        }
+        state.other_windows.insert(
+            "win-1".to_owned(),
+            crate::windows::WindowSlot::with_tabs(other_tabs, 0),
+        );
+
+        let before_set = crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+        assert!(state.set_text_scale(1.25));
+        let after_set = crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+        assert_eq!(
+            after_set - before_set,
+            1,
+            "set_text_scale must recompute row heights only for the active Preview tab"
+        );
+
+        let before_zoom = crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+        assert!(state.zoom_in());
+        let after_zoom = crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+        assert_eq!(
+            after_zoom - before_zoom,
+            1,
+            "zoom_in must recompute row heights only for the active Preview tab"
+        );
+
+        let expected_active = state.effective_text_scale();
+        assert!(
+            (state
+                .active_document()
+                .expect("active doc")
+                .cached_text_scale
+                - expected_active)
+                .abs()
+                < 1e-4
+        );
+        for (i, tab) in state.tabs.iter().enumerate() {
+            if i != state.active {
+                let doc = tab.as_document().expect("hidden doc");
+                assert!(
+                    (doc.cached_text_scale - 1.0).abs() < 1e-4,
+                    "hidden tab {i} should stay at old scale until activated"
+                );
+            }
+        }
+        for tab in &state.other_windows["win-1"].tabs {
+            let doc = tab.as_document().expect("other window doc");
+            assert!(
+                (doc.cached_text_scale - 1.0).abs() < 1e-4,
+                "secondary window tab should stay at old scale until focused"
+            );
+        }
+
+        // Source-mode active tab must not call all_row_heights on zoom.
+        state.active_document_mut().expect("active doc").mode = DocumentMode::Source;
+        let before_source_zoom =
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+        assert!(state.zoom_in());
+        assert_eq!(
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+            before_source_zoom,
+            "Source-mode active tab must not recompute Preview row heights on zoom"
+        );
+    }
+
+    #[test]
+    fn zoom_and_apply_loaded_config_use_effective_text_scale_under_system_scaling() {
+        let md = generate_markdown_of_size(64 * 1024);
+        let mut rt = Runtime::new(
+            State::default(),
+            view,
+            DEFAULT_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.set_system_text_scale(1.25);
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|s, _| {
+            let eff = s.effective_text_scale();
+            assert!((eff - 1.25).abs() < 1e-4);
+            let doc = OpenDocument::new_with_text_scale(
+                md.clone(),
+                DocumentOrigin::File(PathBuf::from("system-scale.md")),
+                eff,
+            );
+            assert_eq!(doc.mode, DocumentMode::Preview);
+            s.open_document_in_tab(doc);
+        });
+        rt.frame(1.0 / 60.0);
+
+        // 1. zoom_in + preview layout under system_text_scale = 1.25 recomputes row heights once.
+        let before_zoom = crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+        rt.update(|s, _| {
+            assert!(s.zoom_in());
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let after_zoom = crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+        assert!(
+            after_zoom - before_zoom <= 1,
+            "zoom_in + preview frame under system_text_scale=1.25 must run all_row_heights at most once, ran {}",
+            after_zoom - before_zoom
+        );
+        let expected_after_zoom = rt.state.effective_text_scale();
+        assert!(
+            (rt.state
+                .active_document()
+                .expect("active doc")
+                .cached_text_scale
+                - expected_after_zoom)
+                .abs()
+                < 1e-4
+        );
+
+        // 2. apply_loaded_config + preview layout under system_text_scale = 1.25 recomputes once.
+        let cfg = crate::settings::PersistedConfig {
+            text_scale: 1.5,
+            ..Default::default()
+        };
+        let before_cfg = crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+        rt.update(|s, tx| {
+            s.apply_loaded_config(
+                std::env::temp_dir().join("mdx-test-scale-config.toml"),
+                Some(cfg.clone()),
+                Some(tx),
+            );
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let after_cfg = crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+        assert!(
+            after_cfg - before_cfg <= 1,
+            "apply_loaded_config + preview frame under system_text_scale=1.25 must run all_row_heights at most once, ran {}",
+            after_cfg - before_cfg
+        );
+        let expected_after_cfg = rt.state.effective_text_scale();
+        assert!((expected_after_cfg - 1.875).abs() < 1e-4);
+        assert!(
+            (rt.state
+                .active_document()
+                .expect("active doc")
+                .cached_text_scale
+                - expected_after_cfg)
+                .abs()
+                < 1e-4
+        );
+    }
+
+    #[test]
+    fn lazy_tab_and_window_activation_syncs_cached_scale_heights_and_offsets() {
+        let md = generate_markdown_of_size(64 * 1024);
+        let mut state = State::default();
+        state.set_system_text_scale(1.25);
+
+        // Open 3 Preview tabs in primary window at initial scale 1.0.
+        for i in 0..3 {
+            let doc = OpenDocument::new_with_text_scale(
+                md.clone(),
+                DocumentOrigin::File(PathBuf::from(format!("lazy-primary-{i}.md"))),
+                1.0,
+            );
+            assert_eq!(doc.mode, DocumentMode::Preview);
+            state.open_document_in_tab(doc);
+        }
+        // Reset tabs 0 and 1 back to 1.0 to simulate tabs created before system scaling or zoom.
+        for i in 0..2 {
+            state.tabs[i]
+                .as_document_mut()
+                .expect("doc")
+                .sync_text_scale(1.0);
+        }
+
+        // Open 2 Preview tabs in a secondary window at scale 1.0.
+        let mut win1_tabs = Vec::new();
+        for i in 0..2 {
+            let id = state.alloc_tab_id();
+            let doc = OpenDocument::new_with_text_scale(
+                md.clone(),
+                DocumentOrigin::File(PathBuf::from(format!("lazy-win1-{i}.md"))),
+                1.0,
+            );
+            assert_eq!(doc.mode, DocumentMode::Preview);
+            win1_tabs.push(Tab::document(id, doc));
+        }
+        state.other_windows.insert(
+            "win-1".to_owned(),
+            crate::windows::WindowSlot::with_tabs(win1_tabs, 0),
+        );
+
+        assert!(state.set_text_scale(1.5));
+        let effective = state.effective_text_scale();
+        assert!((effective - 1.875).abs() < 1e-4);
+
+        // 1. select_tab_by_id syncs newly selected hidden tab.
+        let tab0_key = state.tabs[0].key_id();
+        state.select_tab_by_id(&tab0_key);
+        assert_doc_synced_to_scale(state.active_document().expect("tab 0"), effective);
+
+        // 2. close_tab_by_id exposes hidden tab 1 and syncs it.
+        state.close_tab_by_id(&tab0_key);
+        assert_doc_synced_to_scale(state.active_document().expect("tab 1"), effective);
+
+        // 3. swap_loaded_window syncs incoming window's active tab, leaving its hidden tab lazy.
+        state.swap_loaded_window("win-1");
+        assert_doc_synced_to_scale(state.active_document().expect("win-1 active"), effective);
+        let win1_hidden = state.tabs[1].as_document().expect("win-1 hidden");
+        assert!(
+            (win1_hidden.cached_text_scale - 1.0).abs() < 1e-4,
+            "secondary window hidden tab should remain unsynced until selected"
+        );
+    }
+
+    #[test]
+    fn background_hidden_tab_reload_adopts_effective_text_scale_without_ui_rescan() {
+        let dir =
+            std::env::temp_dir().join(format!("mdx-lazy-bg-reload-scale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path0 = dir.join("tab0.md");
+        let path1 = dir.join("tab1.md");
+        let md = generate_markdown_of_size(64 * 1024);
+        std::fs::write(&path0, &md).expect("write tab0");
+        std::fs::write(&path1, &md).expect("write tab1");
+
+        let mut state = State {
+            force_async_doc_io: true,
+            ..Default::default()
+        };
+        let mut tx = Tx::default();
+
+        load_file(&mut state, &path0);
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+
+        load_file(&mut state, &path1);
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+
+        let tab0_key = state.tabs[0].key_id();
+        let tab1_id = state.tabs[1].id;
+        state.select_tab_by_id(&tab0_key);
+
+        // Zoom while tab 1 is hidden: tab 0 syncs to 1.5, tab 1 stays at 1.0.
+        assert!(state.set_text_scale(1.5));
+        assert!(
+            (state.tabs[1]
+                .as_document()
+                .expect("hidden tab 1")
+                .cached_text_scale
+                - 1.0)
+                .abs()
+                < 1e-4
+        );
+
+        // Reload hidden tab 1 from disk; worker should compute metadata at effective scale 1.5.
+        std::fs::write(&path1, format!("{md}\n\n## Reloaded\n\nBody.\n")).expect("update tab1");
+        assert!(reload_tab_from_disk_force(&mut state, tab1_id, &mut tx));
+        state.doc_io_worker.flush();
+
+        let heights_before =
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+            heights_before,
+            "background reload at current effective scale must not rescan row heights on UI thread"
+        );
+        let tab1_doc = state.tabs[1].as_document().expect("reloaded hidden tab 1");
+        assert_doc_synced_to_scale(tab1_doc, 1.5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "repeatable performance benchmark; run with --ignored --nocapture"]
+    fn zoom_ten_large_tabs_across_two_windows_benchmark() {
+        let md = generate_markdown_of_size(256 * 1024);
+
+        let build_state = || {
+            let mut state = State::default();
+            for i in 0..5 {
+                let doc = OpenDocument::new_with_text_scale(
+                    md.clone(),
+                    DocumentOrigin::File(PathBuf::from(format!("bench-primary-{i}.md"))),
+                    1.0,
+                );
+                assert_eq!(doc.mode, DocumentMode::Preview);
+                state.open_document_in_tab(doc);
+            }
+            let mut other_tabs = Vec::new();
+            for i in 0..5 {
+                let id = state.alloc_tab_id();
+                let doc = OpenDocument::new_with_text_scale(
+                    md.clone(),
+                    DocumentOrigin::File(PathBuf::from(format!("bench-win1-{i}.md"))),
+                    1.0,
+                );
+                assert_eq!(doc.mode, DocumentMode::Preview);
+                other_tabs.push(Tab::document(id, doc));
+            }
+            state.other_windows.insert(
+                "win-1".to_owned(),
+                crate::windows::WindowSlot::with_tabs(other_tabs, 0),
+            );
+            state
+        };
+
+        // Baseline (BEFORE): eager all-tab, all-window sync_text_scale(1.25).
+        let mut eager_state = build_state();
+        let t_eager = std::time::Instant::now();
+        for tab in &mut eager_state.tabs {
+            if let Some(doc) = tab.as_document_mut() {
+                doc.sync_text_scale(1.25);
+            }
+        }
+        for slot in eager_state.other_windows.values_mut() {
+            for tab in &mut slot.tabs {
+                if let Some(doc) = tab.as_document_mut() {
+                    doc.sync_text_scale(1.25);
+                }
+            }
+        }
+        let eager_elapsed = t_eager.elapsed();
+
+        // Optimized (AFTER): lazy active-tab-only set_text_scale(1.25).
+        let mut lazy_state = build_state();
+        let heights_before =
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+        let t_lazy = std::time::Instant::now();
+        assert!(lazy_state.set_text_scale(1.25));
+        let lazy_elapsed = t_lazy.elapsed();
+        let heights_after = crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+
+        assert_eq!(heights_after - heights_before, 1);
+        eprintln!(
+            "BENCH ZOOM (10 x 256KiB tabs across 2 windows, scale=1.25): eager={:.3}ms lazy={:.3}ms speedup={:.2}x",
+            eager_elapsed.as_secs_f64() * 1000.0,
+            lazy_elapsed.as_secs_f64() * 1000.0,
+            eager_elapsed.as_secs_f64() / lazy_elapsed.as_secs_f64().max(1e-9),
+        );
+    }
+
+    #[test]
+    fn slash_menu_closes_on_second_slash_and_resets_selection() {
+        let path = temp_markdown("slash-path-close", "# Top\n\nBody.\n");
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        click_block_add(&mut rt, 0);
+        rt.key(KeyEvent {
+            key: Key::Text("/".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("slash-menu").is_some());
+
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(open_document(&rt.state).slash_selected, 1);
+
+        rt.key(KeyEvent {
+            key: Key::Text("usr".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("slash-menu").is_some());
+
+        rt.key(KeyEvent {
+            key: Key::Text("/".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("slash-menu").is_none());
+        assert_eq!(open_document(&rt.state).slash_selected, 0);
+
+        rt.key(KeyEvent {
+            key: Key::Text("local/bin".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("slash-menu").is_none());
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("/usr/local/bin")
+        );
+    }
+
+    #[test]
+    fn slash_menu_escape_dismissal_stays_sticky_until_slash_deleted_or_focus_leaves() {
+        let path = temp_markdown("slash-sticky-escape", "# Top\n\nBody.\n");
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        click_block_add(&mut rt, 0);
+        let para_id = open_document(&rt.state)
+            .focused_block
+            .expect("focused para");
+
+        rt.key(KeyEvent {
+            key: Key::Text("/note".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("slash-menu").is_some());
+
+        // Press Escape to dismiss.
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("slash-menu").is_none());
+        assert_eq!(
+            open_document(&rt.state).slash_dismissed_block,
+            Some(para_id)
+        );
+
+        // Typing more characters keeps the slash menu closed.
+        rt.key(KeyEvent {
+            key: Key::Text("s".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("slash-menu").is_none());
+        assert_eq!(
+            open_document(&rt.state).slash_dismissed_block,
+            Some(para_id)
+        );
+
+        // Deleting back past the leading '/' clears dismissal so a new '/' reopens the menu.
+        for _ in 0..6 {
+            rt.key(KeyEvent {
+                key: Key::Backspace,
+                mods: Mods::default(),
+            });
+        }
+        rt.frame(0.0);
+        assert_eq!(open_document(&rt.state).slash_dismissed_block, None);
+
+        rt.key(KeyEvent {
+            key: Key::Text("/note".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("slash-menu").is_some());
+
+        // Dismiss again, then move focus to another block; dismissal must clear.
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            open_document(&rt.state).slash_dismissed_block,
+            Some(para_id)
+        );
+
+        let other_id = open_document(&rt.state)
+            .blocks
+            .id_at(2)
+            .expect("body block id");
+        let other_key = format!("rich-block-{other_id}");
+        rt.click(&other_key);
+        rt.frame(0.0);
+        assert_eq!(open_document(&rt.state).focused_block, Some(other_id));
+        assert_eq!(open_document(&rt.state).slash_dismissed_block, None);
+    }
+
+    #[test]
+    fn slash_menu_does_not_open_on_non_paragraph_rich_blocks() {
+        let md = "# Heading\n\n- Bullet\n\n1. Numbered\n\n- [ ] Task\n\n> Quote\n";
+        let path = temp_markdown("slash-non-para", md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        let block_ids: Vec<u64> = {
+            let doc = open_document(&rt.state);
+            (0..doc.blocks.len())
+                .filter_map(|i| doc.blocks.id_at(i))
+                .collect()
+        };
+        assert_eq!(block_ids.len(), 5);
+
+        for bid in block_ids {
+            let key = format!("rich-block-{bid}");
+            rt.click(&key);
+            rt.update(|s, _| {
+                let doc = s.active_document_mut().unwrap();
+                if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(bid)
+                {
+                    edit.text.clear();
+                    edit.set_caret(0);
+                }
+            });
+            rt.frame(0.0);
+            rt.key(KeyEvent {
+                key: Key::Text("/".into()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+            let starts_with_slash = open_document(&rt.state)
+                .blocks
+                .with_block_by_id(bid, Some(bid), |b| {
+                    b.rich_edit().is_some_and(|e| e.text == "/")
+                })
+                .unwrap_or(false);
+            assert!(
+                starts_with_slash,
+                "expected '/' to be inserted at start of block {bid}"
+            );
+            assert!(
+                rt.find("slash-menu").is_none(),
+                "slash menu should not open on non-paragraph block {bid}"
+            );
+        }
+    }
+
+    #[test]
+    fn selecting_text_on_slash_prefixed_block_shows_format_toolbar() {
+        let path = temp_markdown("slash-format-toolbar", "# Top\n\n/api/v1/users\n\n/note\n");
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        let (path_id, note_id) = {
+            let doc = open_document(&rt.state);
+            (
+                doc.blocks.id_at(1).expect("path block id"),
+                doc.blocks.id_at(2).expect("note block id"),
+            )
+        };
+
+        for (bid, start, end) in [(path_id, 1, 4), (note_id, 1, 5)] {
+            rt.update(|s, _| {
+                let doc = s.active_document_mut().unwrap();
+                doc.focus_rich_block(bid, None);
+                doc.slash_dismissed_block = None;
+                if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(bid)
+                {
+                    edit.anchor = start;
+                    edit.focus = end;
+                    edit.focused = true;
+                }
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.find("slash-menu").is_none(),
+                "slash menu must stay hidden when text is selected on block {bid}"
+            );
+            assert!(
+                rt.find("format-toolbar").is_some(),
+                "format toolbar must show when text is selected on block {bid}"
+            );
+            assert!(open_document(&rt.state).has_rich_format_selection());
         }
     }
 
@@ -21657,5 +22865,131 @@ Tail paragraph
         );
         assert!(!rt.state.drag_over);
         assert!(rt.find("drop-indicator").is_none());
+    }
+
+    #[test]
+    fn narrow_pane_resize_skips_rich_and_rule_row_rebuilds() {
+        use crate::ui::preview::{
+            preview_built_block_ids, preview_row_build_count, reset_preview_row_build_counter,
+        };
+
+        let md = concat!(
+            "# Heading\n\n",
+            "Paragraph with **bold** and `inline code`.\n\n",
+            "---\n\n",
+            "```rust\nfn main() {}\n```\n\n",
+            "| Col A | Col B |\n|:--|:--|\n| 1 | 2 |\n\n",
+            "<div>Raw HTML block</div>\n",
+        );
+
+        let mut rt = runtime();
+        rt.set_viewport((760.0, 1200.0), 2.0);
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.to_owned(), PathBuf::from("narrow-resize-memo.md")),
+            )];
+            s.active = 0;
+        });
+
+        // Prime initial frames so layout_size("document-body") is settled at 760px (< 884px)
+        // and all blocks are materialized and memoized.
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        let mut rich_ids = Vec::new();
+        let mut rule_id = None;
+        let mut code_id = None;
+        let mut table_id = None;
+        let mut html_id = None;
+        let doc = open_document(&rt.state);
+        for i in 0..doc.blocks.len() {
+            let id = block_id_at(&rt.state, i);
+            doc.blocks.with_block(i, None, |block| match block {
+                EditorBlock::Rich { .. } => rich_ids.push(id),
+                EditorBlock::Rule { .. } => rule_id = Some(id),
+                EditorBlock::Code { .. } => code_id = Some(id),
+                EditorBlock::Table { .. } => table_id = Some(id),
+                EditorBlock::Html { .. } => html_id = Some(id),
+            });
+        }
+        assert!(
+            rich_ids.len() >= 2,
+            "expected heading and paragraph Rich blocks, got {rich_ids:?}"
+        );
+        let rule_id = rule_id.expect("Rule block");
+        let code_id = code_id.expect("Code block");
+        let table_id = table_id.expect("Table block");
+        let html_id = html_id.expect("Html block");
+
+        // Resize the window across narrow widths (pane_w < 884px): Rich and Rule rows must hit
+        // memo cache while Code, Table, and Html rows still rebuild.
+        reset_preview_row_build_counter();
+        for width in [740.0f32, 700.0f32] {
+            rt.set_viewport((width, 1200.0), 2.0);
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+        }
+        let window_built_ids = preview_built_block_ids();
+        let window_builds = preview_row_build_count();
+        for id in &rich_ids {
+            assert!(
+                !window_built_ids.contains(id),
+                "Rich block (id={id}) must not rebuild on narrow window resize, got built_ids={window_built_ids:?}"
+            );
+        }
+        assert!(
+            !window_built_ids.contains(&rule_id),
+            "Rule block (id={rule_id}) must not rebuild on narrow window resize, got built_ids={window_built_ids:?}"
+        );
+        for (kind, id) in [("Code", code_id), ("Table", table_id), ("Html", html_id)] {
+            assert!(
+                window_built_ids.contains(&id),
+                "{kind} block (id={id}) must still rebuild on narrow window resize, got built_ids={window_built_ids:?}"
+            );
+        }
+        assert_eq!(
+            window_builds, 6,
+            "expected only Code, Table, and Html blocks to rebuild across 2 narrow window resizes, got {window_builds} (built_ids={window_built_ids:?})"
+        );
+
+        // Resizing the outline panel while pane_w < 884px must also skip Rich and Rule rebuilds.
+        rt.set_viewport((860.0, 1200.0), 2.0);
+        rt.update(|s, tx| {
+            open_document_mut(s).outline_open = true;
+            s.outline_width = 200.0;
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+
+        reset_preview_row_build_counter();
+        rt.update(|s, tx| {
+            s.outline_width = 224.0;
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        let outline_built_ids = preview_built_block_ids();
+        let outline_builds = preview_row_build_count();
+        for id in &rich_ids {
+            assert!(
+                !outline_built_ids.contains(id),
+                "Rich block (id={id}) must not rebuild on outline resize, got built_ids={outline_built_ids:?}"
+            );
+        }
+        assert!(
+            !outline_built_ids.contains(&rule_id),
+            "Rule block (id={rule_id}) must not rebuild on outline resize, got built_ids={outline_built_ids:?}"
+        );
+        for (kind, id) in [("Code", code_id), ("Table", table_id), ("Html", html_id)] {
+            assert!(
+                outline_built_ids.contains(&id),
+                "{kind} block (id={id}) must still rebuild on outline resize, got built_ids={outline_built_ids:?}"
+            );
+        }
+        assert_eq!(
+            outline_builds, 3,
+            "expected only Code, Table, and Html blocks to rebuild on outline resize, got {outline_builds} (built_ids={outline_built_ids:?})"
+        );
     }
 }

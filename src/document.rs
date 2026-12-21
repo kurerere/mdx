@@ -16,7 +16,7 @@ use crate::i18n::{Language, strings};
 use crate::rich_md::{
     EditorBlock, RichBlockKind, merge_rich_edits, new_rich_edit, split_rich_edit,
 };
-use crate::slash::SlashCommand;
+use crate::slash::{SlashCommand, active_slash_query};
 use crate::table::{self, TableEditState};
 use crate::ui::outline::OUTLINE_SCROLL_SPY_OFFSET;
 use crate::{history, mermaid, selection};
@@ -31,6 +31,13 @@ pub(crate) const COLLAPSED_PREVIEW_LINES: usize = 14;
 pub(crate) const INLINE_FINGERPRINT_MAX_BLOCKS: usize = 64;
 pub(crate) const INLINE_FINGERPRINT_MAX_BYTES: usize = 8 * 1024;
 pub(crate) const DIRTY_RECONCILE_DEBOUNCE_SECS: f64 = 0.35;
+pub(crate) const MERMAID_PREVIEW_DEBOUNCE_SECS: f64 = 0.200;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MermaidPreviewDebounce {
+    pub(crate) committed_rev: u64,
+    pub(crate) due: f64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DocumentMode {
@@ -608,6 +615,7 @@ pub(crate) struct OpenDocument {
     pub(crate) block_menu: Option<usize>,
     pub(crate) structure_rev: u64,
     pub(crate) block_revs: HashMap<u64, u64>,
+    pub(crate) mermaid_preview_debounce: HashMap<u64, MermaidPreviewDebounce>,
     pub(crate) cached_headings: Vec<Heading>,
     pub(crate) cached_heading_keys: HashSet<String>,
     pub(crate) cached_row_keys: Vec<String>,
@@ -696,6 +704,7 @@ impl OpenDocument {
             block_menu: None,
             structure_rev: 1,
             block_revs: HashMap::new(),
+            mermaid_preview_debounce: HashMap::new(),
             cached_headings: Vec::new(),
             cached_heading_keys: HashSet::new(),
             cached_row_keys: Vec::new(),
@@ -732,6 +741,69 @@ impl OpenDocument {
     pub(crate) fn bump_block_rev(&mut self, block_id: u64) {
         let rev = self.block_revs.entry(block_id).or_insert(0);
         *rev = rev.wrapping_add(1);
+    }
+
+    pub(crate) fn mermaid_preview_rev(&self, block_id: u64) -> u64 {
+        if let Some(pending) = self.mermaid_preview_debounce.get(&block_id) {
+            pending.committed_rev
+        } else {
+            self.block_revs.get(&block_id).copied().unwrap_or(0)
+        }
+    }
+
+    pub(crate) fn schedule_mermaid_preview_debounce(
+        &mut self,
+        block_id: u64,
+        committed_rev: u64,
+        tx: &mut Tx,
+    ) {
+        let due = tx.clock() + MERMAID_PREVIEW_DEBOUNCE_SECS;
+        self.mermaid_preview_debounce
+            .entry(block_id)
+            .and_modify(|pending| pending.due = due)
+            .or_insert(MermaidPreviewDebounce { committed_rev, due });
+        tx.wake_at(due);
+    }
+
+    pub(crate) fn flush_mermaid_preview_debounce(&mut self, block_id: Option<u64>) -> bool {
+        if let Some(id) = block_id {
+            if self.mermaid_preview_debounce.remove(&id).is_some() {
+                self.bump_block_rev(id);
+                return true;
+            }
+            return false;
+        }
+        if self.mermaid_preview_debounce.is_empty() {
+            return false;
+        }
+        let ids: Vec<u64> = self
+            .mermaid_preview_debounce
+            .drain()
+            .map(|(id, _)| id)
+            .collect();
+        for id in ids {
+            self.bump_block_rev(id);
+        }
+        true
+    }
+
+    pub(crate) fn poll_mermaid_preview_debounce(&mut self, now: f64) -> bool {
+        if self.mermaid_preview_debounce.is_empty() {
+            return false;
+        }
+        let due_ids: Vec<u64> = self
+            .mermaid_preview_debounce
+            .iter()
+            .filter_map(|(&id, pending)| (now >= pending.due).then_some(id))
+            .collect();
+        if due_ids.is_empty() {
+            return false;
+        }
+        for id in due_ids {
+            self.mermaid_preview_debounce.remove(&id);
+            self.bump_block_rev(id);
+        }
+        true
     }
 
     pub(crate) fn refresh_single_block_metadata(&mut self, block_id: u64) {
@@ -1045,6 +1117,7 @@ impl OpenDocument {
         for id in splice.removed_ids {
             if !self.blocks.contains_id(id) {
                 self.block_revs.remove(&id);
+                self.mermaid_preview_debounce.remove(&id);
                 self.block_rects.remove(&id);
                 self.rich_field_doc_rects.remove(&id);
                 self.table_cell_doc_rects.remove(&id);
@@ -1066,6 +1139,8 @@ impl OpenDocument {
         if keys_changed {
             self.structure_rev = self.structure_rev.wrapping_add(1);
             self.block_revs.retain(|id, _| self.blocks.contains_id(*id));
+            self.mermaid_preview_debounce
+                .retain(|id, _| self.blocks.contains_id(*id));
             self.block_rects
                 .retain(|id, _| self.blocks.contains_id(*id));
             self.rich_field_doc_rects
@@ -2403,7 +2478,7 @@ impl OpenDocument {
         self.blocks
             .with_block_by_id(fid, self.focused_block, |b| match b {
                 EditorBlock::Rich { edit, .. } => {
-                    !(edit.text.starts_with('/') && self.slash_dismissed_block != Some(fid))
+                    active_slash_query(b, self.slash_dismissed_block).is_none()
                         && selection_range(edit).is_some()
                 }
                 _ => false,
@@ -2412,6 +2487,7 @@ impl OpenDocument {
     }
 
     pub(crate) fn clear_editor_focus(&mut self) {
+        self.flush_mermaid_preview_debounce(None);
         self.blocks.clear_focus();
         self.focused_block = None;
         self.focused_gutter_block = None;
@@ -2444,6 +2520,7 @@ impl OpenDocument {
         let now_mermaid = mermaid::is_mermaid_language(next_lang.as_deref());
         *language = next_lang.clone();
         blocks::set_fence_language(fence, next_lang.as_deref());
+        self.mermaid_preview_debounce.remove(&block_id);
         self.bump_block_rev(block_id);
         if was_mermaid != now_mermaid {
             self.refresh_block_metadata();
@@ -2454,6 +2531,7 @@ impl OpenDocument {
     }
 
     pub(crate) fn focus_rich_block(&mut self, block_id: u64, caret: Option<usize>) {
+        self.flush_mermaid_preview_debounce(None);
         self.selection = None;
         self.selection_drag = None;
         self.blocks.clear_focus_except(Some(block_id));
@@ -4461,10 +4539,20 @@ impl OpenDocument {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn apply_prepared_reload(
         &mut self,
         prepared: PreparedReload,
     ) -> Option<RetiredReloadData> {
+        self.apply_prepared_reload_for_scale(prepared, self.cached_text_scale)
+    }
+
+    pub(crate) fn apply_prepared_reload_for_scale(
+        &mut self,
+        prepared: PreparedReload,
+        effective_scale: f32,
+    ) -> Option<RetiredReloadData> {
+        let target_scale = sanitize_effective_text_scale(effective_scale);
         self.line_ending = prepared.line_ending;
         self.saved_fingerprint = prepared.saved_fingerprint;
         self.selection = None;
@@ -4477,12 +4565,14 @@ impl OpenDocument {
         self.clear_history();
         self.clear_layout_caches();
         self.block_revs.clear();
+        self.mermaid_preview_debounce.clear();
         self.active_heading = None;
 
         let retired = match prepared.body {
             PreparedReloadBody::Source { edit } => {
                 self.edit = edit;
                 let old_blocks = std::mem::replace(&mut self.blocks, BlockStore::empty());
+                self.cached_text_scale = target_scale;
                 Some(RetiredReloadData {
                     _blocks: old_blocks,
                     _headings: std::mem::take(&mut self.cached_headings),
@@ -4529,8 +4619,8 @@ impl OpenDocument {
                         metadata.row_offsets,
                     ),
                 };
-                if (self.cached_text_scale - text_scale).abs() >= 1e-4 {
-                    let row_heights = self.blocks.all_row_heights(self.cached_text_scale);
+                if (target_scale - text_scale).abs() >= 1e-4 {
+                    let row_heights = self.blocks.all_row_heights(target_scale);
                     let mut row_offsets = Vec::with_capacity(row_heights.len() + 1);
                     row_offsets.push(0.0);
                     let mut acc = 0.0f32;
@@ -4540,6 +4630,9 @@ impl OpenDocument {
                     }
                     self.cached_row_heights = row_heights;
                     self.cached_row_offsets = row_offsets;
+                    self.cached_text_scale = target_scale;
+                } else {
+                    self.cached_text_scale = text_scale;
                 }
                 self.structure_rev = self.structure_rev.wrapping_add(1);
                 Some(retired)
