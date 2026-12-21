@@ -487,18 +487,12 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
         )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn outline_panel(s: &State, width: f32, body_w: f32, lang: Language, k: &Kit) -> El {
+pub(crate) fn outline_panel(s: &State, width: f32, lang: Language, k: &Kit) -> El {
     let t = strings(lang);
     let c = &k.c;
     let dark = k.dark;
     let text_scale_bits = k.text_scale().to_bits();
     let mode = s.sidebar_mode;
-
-    let clamped_w = clamp_outline_width(width, body_w);
-    let max_w = outline_max_width(body_w);
-    let at_min = clamped_w <= OUTLINE_MIN_WIDTH + 0.5;
-    let at_max = clamped_w >= max_w - 0.5;
 
     let mode_switcher = row()
         .key("sidebar-mode-switcher")
@@ -522,59 +516,6 @@ pub(crate) fn outline_panel(s: &State, width: f32, body_w: f32, lang: Language, 
             SidebarMode::Outline,
             k,
         ));
-
-    let width_controls = row()
-        .gap(2.0)
-        .center_y()
-        .child(
-            IconButton::new(&glyphs::CHEVRON_LEFT)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Regular)
-                .label(t.outline_narrower)
-                .help(t.outline_narrower)
-                .disabled(at_min)
-                .on_press(move |s: &mut State, tx: &mut Tx| {
-                    s.outline_drag = None;
-                    s.outline_width =
-                        clamp_outline_width(s.outline_width - OUTLINE_KEY_STEP, body_w);
-                    s.persist_config();
-                    tx.instant();
-                })
-                .build(k)
-                .key("outline-narrower"),
-        )
-        .child(
-            IconButton::new(&glyphs::CHEVRON_RIGHT)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Regular)
-                .label(t.outline_wider)
-                .help(t.outline_wider)
-                .disabled(at_max)
-                .on_press(move |s: &mut State, tx: &mut Tx| {
-                    s.outline_drag = None;
-                    s.outline_width =
-                        clamp_outline_width(s.outline_width + OUTLINE_KEY_STEP, body_w);
-                    s.persist_config();
-                    tx.instant();
-                })
-                .build(k)
-                .key("outline-wider"),
-        )
-        .child(
-            IconButton::new(&crate::ui::REFRESH_ICON)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Regular)
-                .label(t.outline_reset_width)
-                .help(t.outline_reset_width)
-                .on_press(move |s: &mut State, tx: &mut Tx| {
-                    s.outline_drag = None;
-                    s.outline_width = clamp_outline_width(OUTLINE_PANEL_WIDTH, body_w);
-                    s.persist_config();
-                    tx.instant();
-                })
-                .build(k)
-                .key("outline-reset-width"),
-        );
 
     let body = match mode {
         SidebarMode::Files => files_panel_body(s, lang, k),
@@ -730,9 +671,7 @@ pub(crate) fn outline_panel(s: &State, width: f32, body_w: f32, lang: Language, 
                 .pr(8.0)
                 .py(6.0)
                 .gap(4.0)
-                .center_y()
-                .child(el().grow(1.0))
-                .child(width_controls),
+                .center_y(),
         )
         .child(row().w_full().px(10.0).pb(8.0).child(mode_switcher))
         .child(body)

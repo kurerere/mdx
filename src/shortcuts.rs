@@ -479,6 +479,8 @@ mod tests {
         assert_eq!(cfg.spec(ShortcutAction::Replace), "mod+h");
         assert_eq!(cfg.spec(ShortcutAction::FindNext), "mod+g");
         assert_eq!(cfg.spec(ShortcutAction::FindPrev), "mod+shift+g");
+        assert_eq!(cfg.spec(ShortcutAction::ToggleOutline), "mod+shift+o");
+        assert!(cfg.chord(ShortcutAction::ToggleOutline).is_some());
 
         let json = serde_json::to_string(&cfg).unwrap();
         let parsed: ShortcutConfig = serde_json::from_str(&json).unwrap();

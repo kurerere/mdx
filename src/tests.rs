@@ -19997,7 +19997,7 @@ let c = 3;
     }
 
     #[test]
-    fn outline_header_width_buttons_clamp_and_disable_at_bounds() {
+    fn outline_header_omits_width_buttons_while_resize_handle_works() {
         let mut rt = runtime();
         rt.update(|s, _| {
             s.appearance.language = Language::En;
@@ -20007,70 +20007,161 @@ let c = 3;
             rt.frame(1.0 / 60.0);
         }
 
-        let narrower = element_info(&rt, "outline-narrower");
-        let wider = element_info(&rt, "outline-wider");
-        let reset = element_info(&rt, "outline-reset-width");
-        assert_eq!(narrower.label.as_deref(), Some("Narrower outline"));
-        assert_eq!(wider.label.as_deref(), Some("Wider outline"));
-        assert_eq!(reset.label.as_deref(), Some("Reset outline width"));
-        assert!(narrower.rect[2] >= MIN_TARGET_SIZE && narrower.rect[3] >= MIN_TARGET_SIZE);
-        assert!(wider.rect[2] >= MIN_TARGET_SIZE && wider.rect[3] >= MIN_TARGET_SIZE);
-        assert!(reset.rect[2] >= MIN_TARGET_SIZE && reset.rect[3] >= MIN_TARGET_SIZE);
-        assert!(!narrower.disabled);
-        assert!(!wider.disabled);
+        assert!(rt.find("outline-narrower").is_none());
+        assert!(rt.find("outline-wider").is_none());
+        assert!(rt.find("outline-reset-width").is_none());
+        assert!(rt.find("outline-resize-handle").is_some());
 
-        // Click Wider and Narrower.
-        click(&mut rt, "outline-wider");
+        // Keyboard resize on outline-resize-handle still adjusts and resets width.
+        rt.update(|_, tx| tx.focus("outline-resize-handle", true));
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Right,
+            mods: Mods::default(),
+        });
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.outline_width, OUTLINE_PANEL_WIDTH + 16.0);
 
-        click(&mut rt, "outline-narrower");
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.outline_width, OUTLINE_PANEL_WIDTH);
+    }
 
-        // Clamp to minimum -> Narrower becomes disabled.
-        rt.update(|s, _| s.outline_width = OUTLINE_MIN_WIDTH + 8.0);
+    #[test]
+    fn outline_toggle_shortcut_works_in_preview_and_source_modes() {
+        let mut rt = runtime();
         rt.frame(1.0 / 60.0);
-        click(&mut rt, "outline-narrower");
-        rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.outline_width, OUTLINE_MIN_WIDTH);
-        assert!(element_info(&rt, "outline-narrower").disabled);
-        assert!(!element_info(&rt, "outline-wider").disabled);
 
-        // Reset restores default width.
-        click(&mut rt, "outline-reset-width");
-        rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.outline_width, OUTLINE_PANEL_WIDTH);
-
-        // Clamp to maximum -> Wider becomes disabled.
-        let body_w = rt
-            .presented("document-body")
-            .map(|(r, _)| r[2])
-            .unwrap_or(DEFAULT_WINDOW_WIDTH);
-        let max_w = outline_max_width(body_w);
-        rt.update(|s, _| s.outline_width = max_w - 8.0);
-        rt.frame(1.0 / 60.0);
-        click(&mut rt, "outline-wider");
-        rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.outline_width, max_w);
-        assert!(element_info(&rt, "outline-wider").disabled);
-        assert!(!element_info(&rt, "outline-narrower").disabled);
-
-        // Verify Chinese labels.
-        rt.update(|s, _| s.appearance.language = Language::Zh);
-        rt.frame(1.0 / 60.0);
-        assert_eq!(
-            element_info(&rt, "outline-narrower").label.as_deref(),
-            Some("收窄大纲")
+        let toggle = element_info(&rt, "outline-toggle");
+        assert!(toggle.rect[2] >= 32.0 && toggle.rect[3] >= 32.0);
+        assert!(!rt.state.sidebar_open);
+        assert!(
+            !rt.state
+                .shortcuts
+                .help_keys(crate::shortcuts::ShortcutAction::ToggleOutline)
+                .is_empty()
         );
+
+        let mod_shift_o = KeyEvent {
+            key: Key::Command('o'),
+            mods: Mods {
+                cmd: cfg!(target_os = "macos"),
+                ctrl: !cfg!(target_os = "macos"),
+                shift: true,
+                ..Mods::default()
+            },
+        };
+
+        // In Preview mode, mod+shift+o opens and closes the outline.
+        rt.update(|s, tx| {
+            assert!(handle_key(s, &mod_shift_o, tx));
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.sidebar_open);
         assert_eq!(
-            element_info(&rt, "outline-wider").label.as_deref(),
-            Some("加宽大纲")
+            rt.state.sidebar_mode,
+            crate::folder_tree::SidebarMode::Outline
         );
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Preview);
+
+        rt.update(|s, tx| {
+            assert!(handle_key(s, &mod_shift_o, tx));
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.sidebar_open);
+
+        // In Source mode, mod+shift+o switches to Preview mode and opens the outline.
+        rt.update(|s, _| toggle_document_mode(s));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+        assert!(!rt.state.sidebar_open);
+
+        rt.update(|s, tx| {
+            assert!(handle_key(s, &mod_shift_o, tx));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Preview);
+        assert!(rt.state.sidebar_open);
         assert_eq!(
-            element_info(&rt, "outline-reset-width").label.as_deref(),
-            Some("重置大纲宽度")
+            rt.state.sidebar_mode,
+            crate::folder_tree::SidebarMode::Outline
         );
+    }
+
+    #[test]
+    fn find_replace_bar_does_not_overlap_outline_at_min_window_size() {
+        for (text_scale, replace_open) in [(1.0_f32, false), (1.0, true), (1.25, true), (1.5, true)]
+        {
+            let mut rt = Runtime::new(
+                State::default(),
+                view,
+                MIN_WINDOW_SIZE,
+                Env {
+                    system_dark: false,
+                    scale: 1.0,
+                },
+            );
+            rt.set_system_text_scale(text_scale);
+            rt.update(|s, tx| {
+                s.appearance.language = Language::En;
+                s.tabs = vec![Tab::document(
+                    1,
+                    OpenDocument::new(TEST_SAMPLE.to_owned(), DocumentOrigin::Untitled),
+                )];
+                s.active = 0;
+                s.sidebar_open = true;
+                s.sidebar_mode = crate::folder_tree::SidebarMode::Outline;
+                if let Some(doc) = s.active_document_mut() {
+                    doc.open_find_replace(replace_open, tx);
+                }
+            });
+            for _ in 0..15 {
+                rt.frame(1.0 / 60.0);
+            }
+
+            let panel = element_info(&rt, "outline-panel");
+            let divider = element_info(&rt, "outline-divider");
+            let bar = element_info(&rt, "find-replace-bar");
+            let rail = element_info(&rt, "document-action-rail");
+            let find_input = element_info(&rt, "find-input");
+
+            assert_in_viewport(&bar, MIN_WINDOW_SIZE);
+            assert!(
+                bar.rect[0] >= panel.rect[0] + panel.rect[2],
+                "find-replace-bar must not overlap outline-panel (scale={text_scale}, replace={replace_open}): bar={:?}, panel={:?}",
+                bar.rect,
+                panel.rect
+            );
+            assert!(
+                bar.rect[0] >= divider.rect[0] + divider.rect[2] + 11.5,
+                "find-replace-bar must stay clear of outline-divider (scale={text_scale}, replace={replace_open}): bar={:?}, divider={:?}",
+                bar.rect,
+                divider.rect
+            );
+            assert!(
+                bar.rect[0] + bar.rect[2] <= rail.rect[0] - 2.0,
+                "find-replace-bar must stay clear of document-action-rail (scale={text_scale}, replace={replace_open}): bar={:?}, rail={:?}",
+                bar.rect,
+                rail.rect
+            );
+            assert!(
+                find_input.rect[2] > 0.0 && find_input.rect[3] > 0.0,
+                "find-input must remain usable (scale={text_scale}, replace={replace_open}): rect={:?}",
+                find_input.rect
+            );
+            if replace_open {
+                let replace_input = element_info(&rt, "replace-input");
+                assert_in_viewport(&replace_input, MIN_WINDOW_SIZE);
+                assert!(
+                    replace_input.rect[2] > 0.0 && replace_input.rect[3] > 0.0,
+                    "replace-input must remain usable (scale={text_scale}): rect={:?}",
+                    replace_input.rect
+                );
+            }
+        }
     }
 
     #[test]
