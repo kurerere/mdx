@@ -611,16 +611,8 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
     )
 }
 
-pub(crate) fn file_path_to_uri(path: &Path) -> String {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(path))
-            .unwrap_or_else(|_| path.to_path_buf())
-    };
-    let raw = abs.to_string_lossy();
-    let normalized = raw.strip_prefix(r"\\?\").unwrap_or(&raw).replace('\\', "/");
+fn encode_file_uri_from_str(raw: &str) -> String {
+    let normalized = raw.strip_prefix(r"\\?\").unwrap_or(raw).replace('\\', "/");
 
     let mut out = String::from("file://");
     if !normalized.starts_with('/') {
@@ -636,6 +628,17 @@ pub(crate) fn file_path_to_uri(path: &Path) -> String {
         }
     }
     out
+}
+
+pub(crate) fn file_path_to_uri(path: &Path) -> String {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    encode_file_uri_from_str(&abs.to_string_lossy())
 }
 
 pub(crate) fn build_pdf_browser_args(html_path: &Path, pdf_path: &Path) -> Vec<OsString> {
@@ -793,6 +796,7 @@ pub(crate) fn render_pdf_with_browser(
         .as_file_mut()
         .flush()
         .map_err(|e| ExportError::Io(e.to_string()))?;
+    let html_tmp_path = html_tmp.into_temp_path();
 
     let parent = pdf_path
         .parent()
@@ -805,25 +809,40 @@ pub(crate) fn render_pdf_with_browser(
         .map_err(|e| ExportError::Io(e.to_string()))?;
     let pdf_tmp_path = pdf_tmp.into_temp_path();
     let pdf_tmp_buf = pdf_tmp_path.to_path_buf();
+    let pdf_tmp_abs = if pdf_tmp_buf.is_absolute() {
+        pdf_tmp_buf.clone()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&pdf_tmp_buf))
+            .unwrap_or_else(|_| pdf_tmp_buf.clone())
+    };
 
-    let args = build_pdf_browser_args(html_tmp.path(), &pdf_tmp_buf);
+    let args = build_pdf_browser_args(html_tmp_path.as_ref(), &pdf_tmp_abs);
     let mut child = Command::new(browser)
         .args(&args)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| ExportError::BrowserLaunch(e.to_string()))?;
+
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = io::Read::read_to_end(&mut pipe, &mut buf);
+            buf
+        })
+    });
 
     let start = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let output = child
-                    .wait_with_output()
-                    .map_err(|e| ExportError::Io(e.to_string()))?;
+                let stderr_bytes = stderr_reader
+                    .and_then(|handle| handle.join().ok())
+                    .unwrap_or_default();
                 if !status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                    let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
                     return Err(ExportError::BrowserFailed {
                         code: status.code(),
                         stderr,
@@ -835,6 +854,9 @@ pub(crate) fn render_pdf_with_browser(
                 if start.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(handle) = stderr_reader {
+                        let _ = handle.join();
+                    }
                     return Err(ExportError::BrowserTimeout);
                 }
                 std::thread::sleep(PDF_POLL_INTERVAL);
@@ -842,6 +864,9 @@ pub(crate) fn render_pdf_with_browser(
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(handle) = stderr_reader {
+                    let _ = handle.join();
+                }
                 return Err(ExportError::Io(e.to_string()));
             }
         }
@@ -1252,22 +1277,91 @@ mod tests {
 
     #[test]
     fn pdf_browser_args_and_file_uri_handle_special_characters_without_shell() {
-        let html_path = Path::new("/tmp/my doc #1/report (final).html");
-        let pdf_path = Path::new("/tmp/out dir/my report; rm -rf.pdf");
+        #[cfg(windows)]
+        let (html_path, pdf_path, expected_print_arg, expected_uri) = (
+            Path::new(r"C:\tmp\my doc #1\report (final).html"),
+            Path::new(r"C:\tmp\out dir\my report; rm -rf.pdf"),
+            r"--print-to-pdf=C:\tmp\out dir\my report; rm -rf.pdf",
+            "file:///C:/tmp/my%20doc%20%231/report%20%28final%29.html",
+        );
+        #[cfg(not(windows))]
+        let (html_path, pdf_path, expected_print_arg, expected_uri) = (
+            Path::new("/tmp/my doc #1/report (final).html"),
+            Path::new("/tmp/out dir/my report; rm -rf.pdf"),
+            "--print-to-pdf=/tmp/out dir/my report; rm -rf.pdf",
+            "file:///tmp/my%20doc%20%231/report%20%28final%29.html",
+        );
+
         let args = build_pdf_browser_args(html_path, pdf_path);
 
         assert_eq!(args.len(), 5);
         assert_eq!(args[0], OsString::from("--headless"));
         assert_eq!(args[1], OsString::from("--disable-gpu"));
         assert_eq!(args[2], OsString::from("--no-pdf-header-footer"));
+        assert_eq!(args[3], OsString::from(expected_print_arg));
+        assert_eq!(args[4], OsString::from(expected_uri));
+    }
+
+    #[test]
+    fn encode_file_uri_from_str_handles_unix_and_windows_paths() {
         assert_eq!(
-            args[3],
-            OsString::from("--print-to-pdf=/tmp/out dir/my report; rm -rf.pdf")
+            encode_file_uri_from_str("/tmp/my doc #1/report (final).html"),
+            "file:///tmp/my%20doc%20%231/report%20%28final%29.html"
         );
         assert_eq!(
-            args[4],
-            OsString::from("file:///tmp/my%20doc%20%231/report%20%28final%29.html")
+            encode_file_uri_from_str(r"C:\Users\me\my doc #1\report (final).html"),
+            "file:///C:/Users/me/my%20doc%20%231/report%20%28final%29.html"
         );
+        assert_eq!(
+            encode_file_uri_from_str(r"\\?\C:\Users\me\my doc #1\report (final).html"),
+            "file:///C:/Users/me/my%20doc%20%231/report%20%28final%29.html"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn render_pdf_with_browser_does_not_deadlock_on_large_stderr() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("mdx-pdf-stderr-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let script = dir.join("fake-browser.sh");
+        std::fs::write(
+            &script,
+            concat!(
+                "#!/bin/sh\n",
+                "for arg in \"$@\"; do\n",
+                "  case \"$arg\" in\n",
+                "    --print-to-pdf=*) out=\"${arg#--print-to-pdf=}\" ;;\n",
+                "  esac\n",
+                "done\n",
+                "i=0\n",
+                "while [ $i -lt 2000 ]; do\n",
+                "  echo \"verbose headless browser warning line 0123456789abcdef0123456789abcdef\" >&2\n",
+                "  i=$((i + 1))\n",
+                "done\n",
+                "printf '%%PDF-1.4\\n' > \"$out\"\n",
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let pdf_out = dir.join("out.pdf");
+        render_pdf_with_browser(
+            &script,
+            "<!DOCTYPE html><html><body>hi</body></html>",
+            &pdf_out,
+            Duration::from_secs(5),
+        )
+        .expect("large stderr output must not deadlock PDF rendering");
+        let bytes = std::fs::read(&pdf_out).unwrap();
+        assert!(bytes.starts_with(b"%PDF-"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
