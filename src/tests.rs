@@ -20663,4 +20663,422 @@ Tail paragraph
             );
         }
     }
+
+    #[test]
+    fn incremental_source_find_matches_full_refresh_across_query_modes_and_edits() {
+        fn assert_incremental_matches_full(doc: &mut OpenDocument, label: &str) {
+            assert_eq!(
+                doc.full_find_scan_count(),
+                0,
+                "{label}: expected incremental update without full scan"
+            );
+            assert!(
+                doc.incremental_source_find_scan_count() > 0,
+                "{label}: expected incremental source scan to run"
+            );
+            assert_eq!(
+                doc.find_replace.prepared_query_build_count(),
+                0,
+                "{label}: expected cached PreparedQuery reuse"
+            );
+            let inc_matches = doc.find_replace.matches.clone();
+            let inc_current = doc.find_replace.current;
+            doc.refresh_find_matches();
+            assert_eq!(
+                inc_matches, doc.find_replace.matches,
+                "{label}: incremental matches diverged from full refresh"
+            );
+            assert_eq!(
+                inc_current, doc.find_replace.current,
+                "{label}: incremental active index diverged from full refresh"
+            );
+            doc.reset_find_scan_counts();
+        }
+
+        fn apply_snapshot_edit(
+            doc: &mut OpenDocument,
+            range: std::ops::Range<usize>,
+            replacement: &str,
+        ) {
+            doc.edit.set_selection(range.start, range.end);
+            doc.ensure_source_snapshot();
+            doc.edit.insert(replacement);
+            doc.commit_source_snapshot();
+        }
+
+        // 1. Exact (case-sensitive), ASCII case-insensitive, and 'k'/Kelvin path.
+        for (case_sensitive, query) in [(true, "Alpha"), (false, "alpha"), (false, "mark")] {
+            let initial = "Alpha one\nalpha two Alpha\nmark MARK ma\u{212a}k\nlast Alpha line\n";
+            let mut doc = OpenDocument::new(initial.to_owned(), DocumentOrigin::Untitled);
+            doc.find_replace.open = true;
+            doc.find_replace.case_sensitive = case_sensitive;
+            doc.find_replace.whole_word = false;
+            doc.find_replace.query = rune::TextEdit::new(query);
+            doc.refresh_find_matches();
+            doc.find_replace.current = doc.find_replace.matches.len().saturating_sub(1);
+            doc.reset_find_scan_counts();
+
+            // Insert text on line 2 that adds matches and shifts trailing matches.
+            let line2_pos = doc.edit.text.find("two").unwrap();
+            apply_snapshot_edit(&mut doc, line2_pos..line2_pos + 3, "Alpha alpha mark");
+            assert_incremental_matches_full(
+                &mut doc,
+                &format!("insert ({query}, cs={case_sensitive})"),
+            );
+
+            // Delete text on line 1 (beginning of document).
+            apply_snapshot_edit(&mut doc, 0..5, "Beta");
+            assert_incremental_matches_full(
+                &mut doc,
+                &format!("delete start ({query}, cs={case_sensitive})"),
+            );
+
+            // Insert a newline inside a line.
+            let mid = doc.edit.text.find("alpha").unwrap_or(0);
+            apply_snapshot_edit(&mut doc, mid..mid, "alpha\nAlpha ");
+            assert_incremental_matches_full(
+                &mut doc,
+                &format!("insert newline ({query}, cs={case_sensitive})"),
+            );
+
+            // Delete a newline to merge two lines.
+            let nl = doc.edit.text.find('\n').unwrap();
+            apply_snapshot_edit(&mut doc, nl..nl + 1, " ");
+            assert_incremental_matches_full(
+                &mut doc,
+                &format!("delete newline ({query}, cs={case_sensitive})"),
+            );
+        }
+
+        // 2. Unicode case-insensitive matching (Ä/ä, İ, Kelvin sign, CJK).
+        let unicode_doc = "Über Äpfel\nİstanbul i\u{307}stanbul\n中文测试 Äpfel\n";
+        let mut doc = OpenDocument::new(unicode_doc.to_owned(), DocumentOrigin::Untitled);
+        doc.find_replace.open = true;
+        doc.find_replace.case_sensitive = false;
+        doc.find_replace.query = rune::TextEdit::new("äpfel");
+        doc.refresh_find_matches();
+        doc.reset_find_scan_counts();
+
+        let pos = doc.edit.text.find("İstanbul").unwrap();
+        apply_snapshot_edit(&mut doc, pos..pos, "Äpfel und äpfel ");
+        assert_incremental_matches_full(&mut doc, "unicode case-insensitive insert");
+
+        // 3. Whole-word boundary edits (forming/breaking words and merging lines).
+        let word_doc = "foo bar foo\nfoo\nbar foo_bar\n";
+        let mut doc = OpenDocument::new(word_doc.to_owned(), DocumentOrigin::Untitled);
+        doc.find_replace.open = true;
+        doc.find_replace.case_sensitive = true;
+        doc.find_replace.whole_word = true;
+        doc.find_replace.query = rune::TextEdit::new("foo");
+        doc.refresh_find_matches();
+        doc.reset_find_scan_counts();
+
+        // Break first "foo" into "foox".
+        apply_snapshot_edit(&mut doc, 3..3, "x");
+        assert_incremental_matches_full(&mut doc, "whole_word break word");
+
+        // Merge "foo\nbar" into "foobar" by deleting newline.
+        let nl_after_line2 = doc.edit.text.find("foo\nbar").unwrap() + 3;
+        apply_snapshot_edit(&mut doc, nl_after_line2..nl_after_line2 + 1, "");
+        assert_incremental_matches_full(&mut doc, "whole_word merge lines");
+
+        // Split "foo_bar" into "foo bar" by replacing '_' with ' '.
+        let under = doc.edit.text.find('_').unwrap();
+        apply_snapshot_edit(&mut doc, under..under + 1, " ");
+        assert_incremental_matches_full(&mut doc, "whole_word split word");
+
+        // 4. Overlapping pattern ("aa" in "aaaa").
+        let overlap_doc = "prefix\naaaa\nsuffix aa\n";
+        let mut doc = OpenDocument::new(overlap_doc.to_owned(), DocumentOrigin::Untitled);
+        doc.find_replace.open = true;
+        doc.find_replace.case_sensitive = false;
+        doc.find_replace.whole_word = false;
+        doc.find_replace.query = rune::TextEdit::new("aa");
+        doc.refresh_find_matches();
+        doc.reset_find_scan_counts();
+
+        let aaaa_pos = doc.edit.text.find("aaaa").unwrap();
+        apply_snapshot_edit(&mut doc, aaaa_pos..aaaa_pos, "a");
+        assert_incremental_matches_full(&mut doc, "overlapping insert leading a");
+
+        apply_snapshot_edit(&mut doc, aaaa_pos + 2..aaaa_pos + 3, "");
+        assert_incremental_matches_full(&mut doc, "overlapping delete middle a");
+    }
+
+    #[test]
+    fn incremental_source_find_replace_current_and_undo_redo_sync() {
+        let md = "line 1 alpha alpha\nline 2 ALPHA\nline 3 alpha\nline 4 tail alpha\n";
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.open_document_in_tab(OpenDocument::new(md.to_owned(), DocumentOrigin::Untitled));
+            let doc = open_document_mut(s);
+            doc.find_replace.open = true;
+            doc.find_replace.replace_open = true;
+            doc.find_replace.case_sensitive = false;
+            doc.find_replace.query = rune::TextEdit::new("alpha");
+            doc.find_replace.replacement = rune::TextEdit::new("beta");
+            doc.refresh_find_matches();
+            assert_eq!(doc.find_replace.matches.len(), 5);
+            doc.reset_find_scan_counts();
+        });
+
+        let assert_synced = |doc: &mut OpenDocument, label: &str| {
+            assert_eq!(
+                doc.full_find_scan_count(),
+                0,
+                "{label}: unexpected full scan"
+            );
+            assert!(
+                doc.incremental_source_find_scan_count() > 0,
+                "{label}: expected incremental source scan"
+            );
+            assert_eq!(
+                doc.find_replace.prepared_query_build_count(),
+                0,
+                "{label}: expected cached PreparedQuery reuse"
+            );
+            let inc_matches = doc.find_replace.matches.clone();
+            let inc_current = doc.find_replace.current;
+            doc.refresh_find_matches();
+            assert_eq!(
+                inc_matches, doc.find_replace.matches,
+                "{label}: matches mismatch"
+            );
+            assert_eq!(
+                inc_current, doc.find_replace.current,
+                "{label}: current mismatch"
+            );
+            doc.reset_find_scan_counts();
+        };
+
+        // Replace match 0 with shorter text ("beta").
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            assert!(doc.replace_current_match(tx));
+            assert_eq!(doc.find_replace.current, 0);
+            assert_synced(doc, "replace 0");
+        });
+
+        // Jump to last match and replace with longer text containing a newline; verify wrap to 0.
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.find_replace.current = doc.find_replace.matches.len() - 1;
+            doc.find_replace.replacement = rune::TextEdit::new("gamma\ndelta");
+            assert!(doc.replace_current_match(tx));
+            assert_eq!(doc.find_replace.current, 0);
+            assert_synced(doc, "replace last wrap");
+        });
+
+        // Replace current with text containing the query itself ("alpha_alpha").
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.find_replace.replacement = rune::TextEdit::new("alpha_alpha");
+            assert!(doc.replace_current_match(tx));
+            assert_synced(doc, "replace self-containing");
+        });
+
+        // Undo all 3 replacements incrementally.
+        for step in 0..3 {
+            rt.update(|s, tx| {
+                let doc = open_document_mut(s);
+                assert!(doc.apply_undo(tx));
+                assert_synced(doc, &format!("undo step {step}"));
+            });
+        }
+        assert_eq!(open_document(&rt.state).edit.text, md);
+
+        // Redo all 3 replacements incrementally.
+        for step in 0..3 {
+            rt.update(|s, tx| {
+                let doc = open_document_mut(s);
+                assert!(doc.apply_redo(tx));
+                assert_synced(doc, &format!("redo step {step}"));
+            });
+        }
+    }
+
+    #[test]
+    fn incremental_source_find_fallbacks_multiline_snapshot_miss_and_window_cap() {
+        // 1. Multiline query falls back to full scan.
+        let mut doc = OpenDocument::new(
+            "alpha\nbeta\ngamma\nalpha\nbeta\n".to_owned(),
+            DocumentOrigin::Untitled,
+        );
+        doc.find_replace.open = true;
+        doc.find_replace.query = rune::TextEdit::new("alpha\nbeta");
+        doc.refresh_find_matches();
+        assert_eq!(doc.find_replace.matches.len(), 2);
+        doc.reset_find_scan_counts();
+
+        doc.edit.set_selection(0, 5);
+        doc.ensure_source_snapshot();
+        doc.edit.insert("omega");
+        doc.commit_source_snapshot();
+        assert_eq!(doc.full_find_scan_count(), 1);
+        assert_eq!(doc.incremental_source_find_scan_count(), 0);
+        assert_eq!(doc.find_replace.matches.len(), 1);
+
+        // 2. Snapshot guard miss (commit without ensure_source_snapshot) falls back to full scan.
+        let mut doc = OpenDocument::new(
+            "alpha one\nalpha two\n".to_owned(),
+            DocumentOrigin::Untitled,
+        );
+        doc.find_replace.open = true;
+        doc.find_replace.query = rune::TextEdit::new("alpha");
+        doc.refresh_find_matches();
+        doc.reset_find_scan_counts();
+
+        doc.edit.text.push_str("alpha three\n");
+        doc.commit_source_snapshot();
+        assert_eq!(doc.full_find_scan_count(), 1);
+        assert_eq!(doc.incremental_source_find_scan_count(), 0);
+        assert_eq!(doc.find_replace.matches.len(), 3);
+
+        // 3. Edited line exceeding MAX_INCREMENTAL_SOURCE_WINDOW_BYTES falls back to full scan.
+        let mut long_line = "x".repeat(crate::document::MAX_INCREMENTAL_SOURCE_WINDOW_BYTES + 128);
+        long_line.push_str(" alpha\nsecond alpha\n");
+        let mut doc = OpenDocument::new(long_line, DocumentOrigin::Untitled);
+        doc.find_replace.open = true;
+        doc.find_replace.query = rune::TextEdit::new("alpha");
+        doc.refresh_find_matches();
+        assert_eq!(doc.find_replace.matches.len(), 2);
+        doc.reset_find_scan_counts();
+
+        assert!(doc.replace_source_range(0..1, "y", false));
+        assert_eq!(doc.full_find_scan_count(), 1);
+        assert_eq!(doc.incremental_source_find_scan_count(), 0);
+        assert_eq!(doc.find_replace.matches.len(), 2);
+
+        // 4. replace_all_matches falls back to full scan.
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.open_document_in_tab(OpenDocument::new(
+                "alpha 1\nalpha 2\nalpha 3\n".to_owned(),
+                DocumentOrigin::Untitled,
+            ));
+            let doc = open_document_mut(s);
+            doc.find_replace.open = true;
+            doc.find_replace.query = rune::TextEdit::new("alpha");
+            doc.find_replace.replacement = rune::TextEdit::new("beta");
+            doc.refresh_find_matches();
+            doc.reset_find_scan_counts();
+
+            assert_eq!(doc.replace_all_matches(tx), 3);
+            assert_eq!(doc.full_find_scan_count(), 1);
+            assert_eq!(doc.incremental_source_find_scan_count(), 0);
+            assert_eq!(doc.find_replace.matches.len(), 0);
+        });
+    }
+
+    #[test]
+    fn benchmark_incremental_source_find_on_large_document() {
+        const LINES: usize = 20_000;
+        let mut md = String::with_capacity(LINES * 110);
+        for i in 0..LINES {
+            if i % 10 == 0 {
+                md.push_str(&format!(
+                    "Line {i:05}: Editing large markdown source files with Find open stays fast and responsive.\n"
+                ));
+            } else {
+                md.push_str(&format!(
+                    "Line {i:05}: Ordinary prose line without the target keyword to simulate realistic density.\n"
+                ));
+            }
+        }
+        assert!(md.len() > 1_500_000, "expected >1.5 MiB test document");
+
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.open_document_in_tab(OpenDocument::new(md, DocumentOrigin::Untitled));
+            let doc = open_document_mut(s);
+            doc.find_replace.open = true;
+            doc.find_replace.replace_open = true;
+            doc.find_replace.case_sensitive = false;
+            doc.find_replace.query = rune::TextEdit::new("markdown");
+            doc.find_replace.replacement = rune::TextEdit::new("mdx-doc");
+            doc.refresh_find_matches();
+            assert_eq!(doc.find_replace.matches.len(), LINES / 10);
+
+            // Baseline: measure full refresh_find_matches latency.
+            let mut full_samples = Vec::with_capacity(15);
+            for _ in 0..15 {
+                let t0 = std::time::Instant::now();
+                doc.refresh_find_matches();
+                full_samples.push(t0.elapsed());
+            }
+            full_samples.sort_unstable();
+            let full_median = full_samples[full_samples.len() / 2];
+
+            // Incremental keystrokes via commit_source_snapshot.
+            doc.reset_find_scan_counts();
+            let edit_pos = doc.edit.text.len() / 2;
+            let edit_pos = doc.edit.text.floor_char_boundary(edit_pos);
+            doc.edit.set_caret(edit_pos);
+            let mut typing_samples = Vec::with_capacity(40);
+            for _ in 0..40 {
+                doc.ensure_source_snapshot();
+                doc.edit.insert("x");
+                let t0 = std::time::Instant::now();
+                doc.commit_source_snapshot();
+                typing_samples.push(t0.elapsed());
+            }
+            typing_samples.sort_unstable();
+            let typing_median = typing_samples[typing_samples.len() / 2];
+            assert_eq!(doc.full_find_scan_count(), 0);
+            assert_eq!(doc.incremental_source_find_scan_count(), 40);
+            assert_eq!(doc.find_replace.prepared_query_build_count(), 0);
+
+            // Incremental replace_current_match.
+            doc.reset_find_scan_counts();
+            let mut replace_samples = Vec::with_capacity(20);
+            for _ in 0..20 {
+                let t0 = std::time::Instant::now();
+                assert!(doc.replace_current_match(tx));
+                replace_samples.push(t0.elapsed());
+            }
+            replace_samples.sort_unstable();
+            let replace_median = replace_samples[replace_samples.len() / 2];
+            assert_eq!(doc.full_find_scan_count(), 0);
+            assert_eq!(doc.incremental_source_find_scan_count(), 20);
+            assert_eq!(doc.find_replace.prepared_query_build_count(), 0);
+
+            // Incremental apply_undo.
+            doc.reset_find_scan_counts();
+            let mut undo_samples = Vec::with_capacity(20);
+            for _ in 0..20 {
+                let t0 = std::time::Instant::now();
+                assert!(doc.apply_undo(tx));
+                undo_samples.push(t0.elapsed());
+            }
+            undo_samples.sort_unstable();
+            let undo_median = undo_samples[undo_samples.len() / 2];
+            assert_eq!(doc.full_find_scan_count(), 0);
+            assert_eq!(doc.incremental_source_find_scan_count(), 20);
+            assert_eq!(doc.find_replace.prepared_query_build_count(), 0);
+
+            // Verify final incremental state matches full refresh exactly.
+            let inc_matches = doc.find_replace.matches.clone();
+            doc.refresh_find_matches();
+            assert_eq!(inc_matches, doc.find_replace.matches);
+
+            eprintln!(
+                "Source Find 20k-line ({:.2} MiB) benchmark: full median={full_median:?} | \
+                 typing median={typing_median:?} | replace median={replace_median:?} | \
+                 undo median={undo_median:?}",
+                doc.edit.text.len() as f64 / (1024.0 * 1024.0),
+            );
+            assert!(
+                typing_median < full_median,
+                "expected incremental typing ({typing_median:?}) to beat full scan ({full_median:?})"
+            );
+            assert!(
+                replace_median < full_median,
+                "expected incremental replace ({replace_median:?}) to beat full scan ({full_median:?})"
+            );
+            assert!(
+                undo_median < full_median,
+                "expected incremental undo ({undo_median:?}) to beat full scan ({full_median:?})"
+            );
+        });
+    }
 }

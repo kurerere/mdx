@@ -130,11 +130,48 @@ pub(crate) struct FindReplaceState {
     pub(crate) whole_word: bool,
     pub(crate) matches: Vec<MatchLocation>,
     block_index: HashMap<u64, BlockMatchIndex>,
+    cached_query: Option<PreparedQuery>,
+    #[cfg(test)]
+    prepared_query_build_count: usize,
     pub(crate) current: usize,
     pub(crate) search_rev: u64,
 }
 
 impl FindReplaceState {
+    pub(crate) fn has_matching_cached_query(&self) -> bool {
+        self.cached_query.as_ref().is_some_and(|cached| {
+            cached.matches_config(&self.query.text, self.case_sensitive, self.whole_word)
+        })
+    }
+
+    pub(crate) fn ensure_prepared_query(&mut self) -> &PreparedQuery {
+        let needs_rebuild = !self.has_matching_cached_query();
+        if needs_rebuild {
+            #[cfg(test)]
+            {
+                self.prepared_query_build_count += 1;
+            }
+            self.cached_query = Some(PreparedQuery::new(
+                &self.query.text,
+                self.case_sensitive,
+                self.whole_word,
+            ));
+        }
+        self.cached_query
+            .as_ref()
+            .expect("cached_query must be populated")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepared_query_build_count(&self) -> usize {
+        self.prepared_query_build_count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_prepared_query_build_count(&mut self) {
+        self.prepared_query_build_count = 0;
+    }
+
     pub(crate) fn has_input_focus(&self) -> bool {
         self.open && (self.query.focused || self.replacement.focused)
     }
@@ -278,9 +315,53 @@ impl FindReplaceState {
         };
     }
 
+    pub(crate) fn splice_source_matches(
+        &mut self,
+        window_start: usize,
+        old_window_end: usize,
+        delta: isize,
+        window_matches: Vec<Range<usize>>,
+    ) {
+        let start_idx = self.matches.partition_point(|m| match m {
+            MatchLocation::Source { range } => range.start < window_start,
+            _ => false,
+        });
+        let end_idx = self.matches.partition_point(|m| match m {
+            MatchLocation::Source { range } => range.start < old_window_end,
+            _ => false,
+        });
+        let new_count = window_matches.len();
+        let replacement = window_matches.into_iter().map(|r| MatchLocation::Source {
+            range: (r.start + window_start)..(r.end + window_start),
+        });
+        self.matches.splice(start_idx..end_idx, replacement);
+
+        if delta != 0 {
+            for loc in &mut self.matches[start_idx + new_count..] {
+                if let MatchLocation::Source { range } = loc {
+                    range.start = range
+                        .start
+                        .checked_add_signed(delta)
+                        .expect("source match start offset overflow");
+                    range.end = range
+                        .end
+                        .checked_add_signed(delta)
+                        .expect("source match end offset overflow");
+                }
+            }
+        }
+
+        self.current = if self.matches.is_empty() {
+            0
+        } else {
+            self.current.min(self.matches.len() - 1)
+        };
+    }
+
     pub(crate) fn clear_matches(&mut self) {
         self.matches.clear();
         self.block_index.clear();
+        self.cached_query = None;
         self.current = 0;
     }
 
@@ -473,8 +554,8 @@ fn contains_inline_formatting_byte(raw: &str) -> bool {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct PreparedQuery<'a> {
-    query: &'a str,
+pub(crate) struct PreparedQuery {
+    query: String,
     query_lower: String,
     query_chars: Vec<char>,
     lps: Vec<usize>,
@@ -487,8 +568,8 @@ pub(crate) struct PreparedQuery<'a> {
     whole_word: bool,
 }
 
-impl<'a> PreparedQuery<'a> {
-    pub(crate) fn new(query: &'a str, case_sensitive: bool, whole_word: bool) -> Self {
+impl PreparedQuery {
+    pub(crate) fn new(query: &str, case_sensitive: bool, whole_word: bool) -> Self {
         let query_is_ascii = query.is_ascii();
         let has_newline = query.contains('\n');
         let caseless_exact_fast_path =
@@ -532,7 +613,7 @@ impl<'a> PreparedQuery<'a> {
             query_chars.len() == 1
         };
         Self {
-            query,
+            query: query.to_owned(),
             query_lower,
             query_chars,
             lps,
@@ -544,6 +625,21 @@ impl<'a> PreparedQuery<'a> {
             case_sensitive,
             whole_word,
         }
+    }
+
+    pub(crate) fn has_newline(&self) -> bool {
+        self.has_newline
+    }
+
+    pub(crate) fn matches_config(
+        &self,
+        query: &str,
+        case_sensitive: bool,
+        whole_word: bool,
+    ) -> bool {
+        self.case_sensitive == case_sensitive
+            && self.whole_word == whole_word
+            && self.query == query
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -722,7 +818,7 @@ impl<'a> PreparedQuery<'a> {
 
         let mut matches = Vec::new();
         if self.case_sensitive || self.caseless_exact_fast_path {
-            for (s, part) in haystack.match_indices(self.query) {
+            for (s, part) in haystack.match_indices(&self.query) {
                 let e = s + part.len();
                 if !self.whole_word || passes_whole_word(haystack, s, e) {
                     matches.push(s..e);
@@ -756,7 +852,7 @@ impl<'a> PreparedQuery<'a> {
         }
 
         if self.case_sensitive || self.caseless_exact_fast_path {
-            return haystack.contains(self.query);
+            return haystack.contains(&self.query);
         }
 
         if self.ascii_byte_fast_path || (self.query_is_ascii && haystack.is_ascii()) {
