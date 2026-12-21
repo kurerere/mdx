@@ -413,9 +413,64 @@ pub(crate) enum PreparedReloadBody {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DiskMetadata {
+    pub(crate) len: u64,
+    pub(crate) modified: Option<std::time::SystemTime>,
+}
+
+impl DiskMetadata {
+    pub(crate) fn from_fs(meta: &std::fs::Metadata) -> Self {
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        }
+    }
+
+    pub(crate) fn read_path(path: &Path) -> Option<Self> {
+        std::fs::metadata(path).ok().as_ref().map(Self::from_fs)
+    }
+}
+
+pub(crate) fn read_disk_fingerprint_and_metadata(
+    path: &Path,
+) -> std::io::Result<Option<(ContentFingerprint, DiskMetadata)>> {
+    use std::io::Read;
+
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let meta = DiskMetadata::from_fs(&file.metadata()?);
+    let mut hasher = crate::doc_store::FingerprintHasher::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(Some((hasher.finish(), meta)))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DocumentNotice {
+    ExternalChange {
+        disk_fingerprint: ContentFingerprint,
+        disk_metadata: Option<DiskMetadata>,
+    },
+    ReloadSkipped,
+    DetachedDuplicate {
+        original_path: PathBuf,
+    },
+}
+
 pub(crate) struct PreparedReload {
     pub(crate) line_ending: LineEnding,
     pub(crate) saved_fingerprint: ContentFingerprint,
+    pub(crate) disk_metadata: Option<DiskMetadata>,
     pub(crate) body: PreparedReloadBody,
 }
 
@@ -459,8 +514,14 @@ impl PreparedReload {
         Self {
             line_ending,
             saved_fingerprint,
+            disk_metadata: None,
             body,
         }
+    }
+
+    pub(crate) fn with_disk_metadata(mut self, disk_metadata: Option<DiskMetadata>) -> Self {
+        self.disk_metadata = disk_metadata;
+        self
     }
 }
 
@@ -691,6 +752,9 @@ impl TableLayoutRects {
 pub(crate) struct OpenDocument {
     pub(crate) edit: TextEdit,
     pub(crate) saved_fingerprint: ContentFingerprint,
+    pub(crate) disk_metadata: Option<DiskMetadata>,
+    pub(crate) notice: Option<DocumentNotice>,
+    pub(crate) dismissed_external_fingerprint: Option<ContentFingerprint>,
     pub(crate) line_ending: LineEnding,
     pub(crate) origin: DocumentOrigin,
     pub(crate) canonical_path: Option<PathBuf>,
@@ -796,6 +860,9 @@ impl OpenDocument {
         let mut doc = Self {
             edit,
             saved_fingerprint,
+            disk_metadata: None,
+            notice: None,
+            dismissed_external_fingerprint: None,
             line_ending,
             origin,
             canonical_path: None,
@@ -5567,6 +5634,9 @@ impl OpenDocument {
         let target_scale = sanitize_effective_text_scale(effective_scale);
         self.line_ending = prepared.line_ending;
         self.saved_fingerprint = prepared.saved_fingerprint;
+        self.disk_metadata = prepared.disk_metadata;
+        self.notice = None;
+        self.dismissed_external_fingerprint = None;
         self.selection = None;
         self.selection_drag = None;
         self.copied_block = None;
@@ -5736,9 +5806,24 @@ impl OpenDocument {
         doc
     }
 
+    pub(crate) fn with_disk_metadata(mut self, disk_metadata: Option<DiskMetadata>) -> Self {
+        self.disk_metadata = disk_metadata;
+        self
+    }
+
     pub(crate) fn set_file_path(&mut self, path: PathBuf, canonical_path: Option<PathBuf>) {
         self.origin = DocumentOrigin::File(path);
         self.canonical_path = canonical_path;
+    }
+
+    pub(crate) fn detach_as_untitled_duplicate(&mut self, original_path: PathBuf) {
+        self.origin = DocumentOrigin::Untitled;
+        self.canonical_path = None;
+        self.disk_metadata = None;
+        self.saved_rev = None;
+        self.cached_dirty = true;
+        self.dismissed_external_fingerprint = None;
+        self.notice = Some(DocumentNotice::DetachedDuplicate { original_path });
     }
 
     pub(crate) fn path(&self) -> Option<&Path> {

@@ -415,6 +415,14 @@ pub struct Strings {
     pub reload_confirm_title: &'static str,
     pub reload_confirm_action: &'static str,
 
+    pub save_conflict_title: &'static str,
+    pub save_conflict_overwrite: &'static str,
+    pub save_conflict_reload: &'static str,
+    pub save_conflict_save_as: &'static str,
+    pub external_change_notice: &'static str,
+    pub reload_skipped_notice: &'static str,
+    pub reload_retry_action: &'static str,
+
     pub shortcuts: &'static str,
     pub shortcuts_group_search: &'static str,
     pub shortcuts_group_file: &'static str,
@@ -682,6 +690,14 @@ pub static ZH: Strings = Strings {
     reload_confirm_title: "放弃更改并重新加载？",
     reload_confirm_action: "重新加载",
 
+    save_conflict_title: "磁盘文件已发生更改",
+    save_conflict_overwrite: "覆盖磁盘文件",
+    save_conflict_reload: "从磁盘重新加载",
+    save_conflict_save_as: "另存为…",
+    external_change_notice: "该文件已在外部被修改，保存前请选择如何处理。",
+    reload_skipped_notice: "重新加载未应用，因为加载期间发生了本地编辑或模式切换。",
+    reload_retry_action: "重试重新加载",
+
     shortcuts: "快捷键",
     shortcuts_group_search: "查找与刷新",
     shortcuts_group_file: "文件与标签页",
@@ -948,6 +964,14 @@ pub static EN: Strings = Strings {
     replace_all_tooltip: "Replace All",
     reload_confirm_title: "Discard changes and reload?",
     reload_confirm_action: "Reload",
+
+    save_conflict_title: "File changed on disk",
+    save_conflict_overwrite: "Overwrite",
+    save_conflict_reload: "Reload from disk",
+    save_conflict_save_as: "Save As…",
+    external_change_notice: "This file changed on disk outside mdx.",
+    reload_skipped_notice: "Reload was skipped because local edits or a mode switch occurred.",
+    reload_retry_action: "Retry reload",
 
     shortcuts: "Shortcuts",
     shortcuts_group_search: "Search & Refresh",
@@ -1541,6 +1565,28 @@ pub fn reload_confirm_description(lang: Language, name: &str) -> String {
         Language::En => {
             format!("\"{name}\" has unsaved changes. Reloading from disk will discard them.")
         }
+    }
+}
+
+pub fn save_conflict_description(lang: Language, name: &str) -> String {
+    match lang {
+        Language::Zh => format!(
+            "“{name}”在磁盘上已被其他程序修改。直接覆盖会丢失磁盘上的最新更改，请选择覆盖、从磁盘重新加载或另存为新文件。"
+        ),
+        Language::En => format!(
+            "\"{name}\" has been modified on disk by another program. Overwriting will replace those changes. Choose to overwrite, reload from disk, or save to a different file."
+        ),
+    }
+}
+
+pub fn detached_duplicate_notice(lang: Language, name: &str) -> String {
+    match lang {
+        Language::Zh => format!(
+            "另一个标签页已另存为“{name}”。为保护未保存的更改，当前标签页已转为未命名副本。"
+        ),
+        Language::En => format!(
+            "Another tab saved over \"{name}\". This tab was detached as an unsaved copy to keep your edits."
+        ),
     }
 }
 
