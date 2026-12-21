@@ -82,6 +82,7 @@ mod suite {
             scale: 2.0,
         };
         let mut state = State::default();
+        state.appearance.language = Language::Zh;
         state.open_document_in_tab(OpenDocument::file(
             TEST_SAMPLE.to_owned(),
             PathBuf::from("README.md"),
@@ -528,7 +529,9 @@ mod suite {
     fn new_document_from_empty_state_clears_errors() {
         let mut rt = runtime();
         close_active_tab_button(&mut rt);
-        rt.update(|s, _| s.error = Some("之前的错误".into()));
+        rt.update(|s, _| {
+            s.push_error(crate::error::AppError::open_dialog(&"previous error"));
+        });
         rt.frame(0.0);
         assert!(rt.find("error-bar").is_some());
 
@@ -537,7 +540,7 @@ mod suite {
         assert_eq!(open_document(&rt.state).edit.text, "");
         assert_eq!(open_document(&rt.state).path(), None);
         assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
-        assert_eq!(rt.state.error, None);
+        assert!(rt.state.errors.is_empty());
         assert!(rt.find("error-bar").is_none());
         assert!(rt.find("empty-state").is_none());
         assert!(rt.find("source-editor").is_some());
@@ -794,7 +797,7 @@ mod suite {
         let document = open_document(&s);
         assert_eq!(document.markdown_text(), "# Loaded\n");
         assert_eq!(document.path(), Some(path.as_path()));
-        assert_eq!(s.error, None);
+        assert!(s.errors.is_empty());
         assert_eq!(document.mode, DocumentMode::Preview);
     }
 
@@ -802,13 +805,16 @@ mod suite {
     fn load_file_errors_are_kept_without_losing_the_document() {
         let path = std::env::temp_dir().join(format!("mdx-missing-{}.md", std::process::id()));
         let mut s = State::default();
+        s.appearance.language = Language::Zh;
         open_blank_document(&mut s);
         let before = open_document(&s).markdown_text();
         load_file(&mut s, &path);
         let document = open_document(&s);
         assert_eq!(document.markdown_text(), before);
         assert_eq!(document.path(), None);
-        assert!(s.error.as_deref().is_some_and(|e| e.contains("无法读取")));
+        assert!(s.errors.items().iter().any(|item| {
+            crate::i18n::app_error_message(s.appearance.language, &item.error).contains("找不到")
+        }));
     }
 
     #[test]
@@ -975,7 +981,9 @@ mod suite {
 
     struct StubDefaultEditor {
         status: std::sync::Mutex<default_editor::DefaultEditorStatus>,
-        result: std::sync::Mutex<Result<default_editor::SetDefaultOutcome, String>>,
+        result: std::sync::Mutex<
+            Result<default_editor::SetDefaultOutcome, default_editor::DefaultEditorError>,
+        >,
     }
 
     struct StubDefaultEditorBackend(Arc<StubDefaultEditor>);
@@ -983,7 +991,7 @@ mod suite {
     impl StubDefaultEditor {
         fn new(
             status: default_editor::DefaultEditorStatus,
-            result: Result<default_editor::SetDefaultOutcome, String>,
+            result: Result<default_editor::SetDefaultOutcome, default_editor::DefaultEditorError>,
         ) -> Arc<Self> {
             Arc::new(Self {
                 status: std::sync::Mutex::new(status),
@@ -997,7 +1005,9 @@ mod suite {
             *self.0.status.lock().unwrap()
         }
 
-        fn set_as_default(&self) -> Result<default_editor::SetDefaultOutcome, String> {
+        fn set_as_default(
+            &self,
+        ) -> Result<default_editor::SetDefaultOutcome, default_editor::DefaultEditorError> {
             let res = self.0.result.lock().unwrap().clone();
             if matches!(res, Ok(default_editor::SetDefaultOutcome::SetImmediately)) {
                 *self.0.status.lock().unwrap() = default_editor::DefaultEditorStatus::Default;
@@ -1025,7 +1035,9 @@ mod suite {
                 system_dark: false,
                 scale,
             };
-            let mut rt = Runtime::new(State::default(), view, vp, env);
+            let mut state = State::default();
+            state.appearance.language = Language::Zh;
+            let mut rt = Runtime::new(state, view, vp, env);
             rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
             let backend_stub = Arc::clone(&stub);
             *backend_stub.status.lock().unwrap() = default_editor::DefaultEditorStatus::NotDefault;
@@ -1109,9 +1121,12 @@ mod suite {
 
     #[test]
     fn settings_default_md_editor_handles_error_and_unsupported_states() {
+        let err = default_editor::DefaultEditorError::RegistryWrite {
+            detail: "access denied".to_owned(),
+        };
         let stub = StubDefaultEditor::new(
             default_editor::DefaultEditorStatus::NotDefault,
-            Err("access denied".to_owned()),
+            Err(err.clone()),
         );
         let mut rt = runtime();
         let backend_stub = Arc::clone(&stub);
@@ -1129,8 +1144,20 @@ mod suite {
         assert!(rt.find("set-default-md-editor").is_some());
         let feedback = element_info(&rt, "default-md-editor-feedback");
         assert_eq!(
-            feedback.text.as_deref(),
-            Some("无法设为默认编辑器：access denied")
+            feedback.label.as_deref(),
+            Some(crate::i18n::default_editor_error_message(
+                Language::Zh,
+                &err
+            ))
+            .as_deref()
+        );
+        assert!(
+            !feedback
+                .label
+                .as_deref()
+                .unwrap_or("")
+                .contains("access denied"),
+            "raw OS diagnostic must not appear in primary feedback headline"
         );
 
         *stub.status.lock().unwrap() = default_editor::DefaultEditorStatus::Unsupported;
@@ -1204,7 +1231,9 @@ mod suite {
         status_queue:
             std::sync::Mutex<std::collections::VecDeque<default_editor::DefaultEditorStatus>>,
         default_status: std::sync::Mutex<default_editor::DefaultEditorStatus>,
-        set_result: std::sync::Mutex<Result<default_editor::SetDefaultOutcome, String>>,
+        set_result: std::sync::Mutex<
+            Result<default_editor::SetDefaultOutcome, default_editor::DefaultEditorError>,
+        >,
         status_gate: Gate,
         set_gate: Gate,
         status_calls: std::sync::atomic::AtomicUsize,
@@ -1229,7 +1258,9 @@ mod suite {
             value
         }
 
-        fn set_as_default(&self) -> Result<default_editor::SetDefaultOutcome, String> {
+        fn set_as_default(
+            &self,
+        ) -> Result<default_editor::SetDefaultOutcome, default_editor::DefaultEditorError> {
             self.0
                 .set_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -6353,7 +6384,7 @@ mod suite {
             s.doc_save_worker.flush();
             assert!(s.apply_completed_document_saves(tx));
         });
-        assert!(rt.state.error.is_some());
+        assert!(!rt.state.errors.is_empty());
         assert!(rt.state.pending_after_save.is_none());
         assert!(matches!(
             rt.state.updater.phase,
@@ -8100,7 +8131,7 @@ mod suite {
         rt.state.flush_document_saves_sync();
         rt.update(|s, tx| {
             assert!(s.apply_completed_document_saves(tx));
-            assert!(s.error.is_some());
+            assert!(!s.errors.is_empty());
         });
         assert_eq!(std::fs::read_to_string(&path_b).unwrap(), "Content A\n");
 
@@ -10010,12 +10041,12 @@ let c = 3;
         );
         assert_eq!(open_document(&rt.state).find_replace.current, 1);
 
-        // Open replace row via Ctrl/Cmd+Shift+R.
+        // Open replace row via Ctrl/Cmd+H.
         assert!(dispatch_key(
             &mut rt,
             KeyEvent {
-                key: Key::Command('r'),
-                mods: cmd_shift,
+                key: Key::Command('h'),
+                mods: cmd_mods,
             },
         ));
         assert!(rt.find("replace-input").is_some());
@@ -10092,12 +10123,12 @@ let c = 3;
         ));
         assert!(!open_document(&rt.state).is_dirty());
 
-        // Re-open Replace via Ctrl/Cmd+Shift+R and test Replace All + atomic Undo / Redo.
+        // Re-open Replace via Ctrl/Cmd+H and test Replace All + atomic Undo / Redo.
         assert!(dispatch_key(
             &mut rt,
             KeyEvent {
-                key: Key::Command('r'),
-                mods: cmd_shift,
+                key: Key::Command('h'),
+                mods: cmd_mods,
             },
         ));
         assert!(open_document(&rt.state).find_replace.replace_open);
@@ -10271,6 +10302,260 @@ let c = 3;
     }
 
     #[test]
+    fn regex_find_and_replace_capture_groups_across_source_and_preview_with_undo_redo() {
+        let md = concat!(
+            "# Title item-1\n\n",
+            "Prefix **item-2** and *item-300*.\n\n",
+            "```rust\nlet a = \"item-4\";\n```\n\n",
+            "<div>item-5</div>\n\n",
+            "| Col |\n",
+            "|:---|\n",
+            "| item-6 |\n",
+        );
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.open_document_in_tab(OpenDocument::file(md.to_owned(), PathBuf::from("regex.md")));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let cmd_mods = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        let cmd_shift = Mods {
+            cmd: true,
+            shift: true,
+            ..Mods::default()
+        };
+
+        // Open Replace bar via default Ctrl/Cmd+H shortcut.
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('h'),
+                mods: cmd_mods,
+            },
+        ));
+        assert!(open_document(&rt.state).find_replace_open());
+        assert!(open_document(&rt.state).find_replace.replace_open);
+        assert!(rt.find("find-regex-toggle").is_some());
+
+        // Toggle regex mode via UI click.
+        assert!(!open_document(&rt.state).find_replace.use_regex);
+        click(&mut rt, "find-regex-toggle");
+        assert!(open_document(&rt.state).find_replace.use_regex);
+
+        // Invalid regex sets regex_error and returns zero matches without losing focus or panicking.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.find_replace.query.focused = true;
+            doc.find_replace.query.text = "(unclosed".to_owned();
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).find_replace.regex_error.is_some());
+        assert!(open_document(&rt.state).find_replace.matches.is_empty());
+        assert!(open_document(&rt.state).find_replace.query.focused);
+
+        // Zero-length regex pattern returns zero matches safely.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.find_replace.query.text = "^".to_owned();
+            doc.refresh_find_matches();
+        });
+        assert!(open_document(&rt.state).find_replace.regex_error.is_none());
+        assert!(open_document(&rt.state).find_replace.matches.is_empty());
+
+        // Valid regex with capture groups in Preview mode across Rich, Code, Html, and TableCell.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.find_replace.query.text = r"item-(\d+)".to_owned();
+            doc.find_replace.replacement.text = "[$0:#$1]".to_owned();
+            doc.refresh_find_matches();
+        });
+        assert!(open_document(&rt.state).find_replace.regex_error.is_none());
+        assert_eq!(open_document(&rt.state).find_replace.matches.len(), 6);
+
+        // Replace single match (heading item-1 -> [item-1:#1]); since $0 still matches item-(\d+),
+        // match count remains 6 while current advances past the replacement to match index 1.
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            assert!(doc.replace_current_match(tx));
+        });
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("# Title [item-1:#1]")
+        );
+        assert_eq!(open_document(&rt.state).find_replace.matches.len(), 6);
+        assert_eq!(open_document(&rt.state).find_replace.current, 1);
+
+        // Undo single replace, then Replace All across all 6 matches (Rich, Code, Html, TableCell).
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('z'),
+                mods: cmd_mods,
+            },
+        );
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("# Title item-1")
+        );
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('h'),
+                mods: cmd_mods,
+            },
+        ));
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.refresh_find_matches();
+            assert_eq!(doc.find_replace.matches.len(), 6);
+            assert_eq!(doc.replace_all_matches(tx), 6);
+        });
+        let after_preview_all = open_document(&rt.state).markdown_text();
+        assert!(
+            after_preview_all.contains("# Title [item-1:#1]"),
+            "after_preview_all={after_preview_all:?}"
+        );
+        assert!(
+            after_preview_all.contains("**[item-2:#2]**"),
+            "after_preview_all={after_preview_all:?}"
+        );
+        assert!(
+            after_preview_all.contains("*[item-300:#300]*"),
+            "after_preview_all={after_preview_all:?}"
+        );
+        assert!(
+            after_preview_all.contains("let a = \"[item-4:#4]\";"),
+            "after_preview_all={after_preview_all:?}"
+        );
+        assert!(
+            after_preview_all.contains("<div>[item-5:#5]</div>"),
+            "after_preview_all={after_preview_all:?}"
+        );
+        assert!(
+            after_preview_all.contains("| [item-6:#6] |"),
+            "after_preview_all={after_preview_all:?}"
+        );
+
+        // Close find bar and verify undo/redo in Preview mode.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('z'),
+                mods: cmd_mods,
+            },
+        );
+        let after_undo_all = open_document(&rt.state).markdown_text();
+        assert!(after_undo_all.contains("# Title item-1"));
+        assert!(after_undo_all.contains("**item-2**"));
+        assert!(after_undo_all.contains("| item-6 |"));
+
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('z'),
+                mods: cmd_shift,
+            },
+        );
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("**[item-2:#2]**")
+        );
+
+        // Switch to Source mode and verify regex capture-group replace + undo/redo there as well.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("/".into()),
+                mods: cmd_mods,
+            },
+        );
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('h'),
+                mods: cmd_mods,
+            },
+        ));
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.find_replace.use_regex = true;
+            doc.find_replace.query.text = r"\[item-(\d+):#\d+\]".to_owned();
+            doc.find_replace.replacement.text = "v$1".to_owned();
+            doc.refresh_find_matches();
+            assert_eq!(doc.find_replace.matches.len(), 6);
+            assert_eq!(doc.replace_all_matches(tx), 6);
+        });
+        let source_after = open_document(&rt.state).edit.text.clone();
+        assert!(
+            source_after.contains("# Title v1"),
+            "source_after={source_after:?}"
+        );
+        assert!(
+            source_after.contains("**v2**"),
+            "source_after={source_after:?}"
+        );
+        assert!(
+            source_after.contains("*v300*"),
+            "source_after={source_after:?}"
+        );
+        assert!(
+            source_after.contains("| v6 |"),
+            "source_after={source_after:?}"
+        );
+
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('z'),
+                mods: cmd_mods,
+            },
+        );
+        assert!(
+            open_document(&rt.state)
+                .edit
+                .text
+                .contains("# Title [item-1:#1]")
+        );
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('z'),
+                mods: cmd_shift,
+            },
+        );
+        assert!(open_document(&rt.state).edit.text.contains("# Title v1"));
+    }
+
+    #[test]
     fn refresh_shortcut_reloads_clean_dirty_missing_and_untitled_documents() {
         let initial = "# Old Title\n\nOld body alpha.\n";
         let path = temp_markdown("refresh-reload", initial);
@@ -10370,7 +10655,7 @@ let c = 3;
         assert!(!open_document(&rt.state).is_dirty());
         assert_eq!(open_document(&rt.state).edit.text, disk_v3);
 
-        // 4. Missing file on disk sets s.error without destroying current buffer.
+        // 4. Missing file on disk queues an error without destroying current buffer.
         let _ = std::fs::remove_file(&path);
         assert!(dispatch_key(
             &mut rt,
@@ -10379,11 +10664,11 @@ let c = 3;
                 mods: cmd_mods,
             },
         ));
-        assert!(rt.state.error.is_some());
+        assert!(!rt.state.errors.is_empty());
         assert_eq!(open_document(&rt.state).edit.text, disk_v3);
 
         // 5. Untitled document ignores reload gracefully without error.
-        rt.state.error = None;
+        rt.state.errors.clear();
         rt.update(|s, _| open_blank_document(s));
         rt.update(|s, _| {
             open_document_mut(s).edit.text = "draft".to_owned();
@@ -10395,7 +10680,7 @@ let c = 3;
                 mods: cmd_mods,
             },
         ));
-        assert!(rt.state.error.is_none());
+        assert!(rt.state.errors.is_empty());
         assert_eq!(open_document(&rt.state).edit.text, "draft");
     }
 
@@ -10455,7 +10740,7 @@ let c = 3;
         let reload_untitled = element_info(&rt, "action-reload");
         assert!(!reload_untitled.focusable);
         click(&mut rt, "action-reload");
-        assert!(rt.state.error.is_none());
+        assert!(rt.state.errors.is_empty());
     }
 
     #[test]
@@ -11822,9 +12107,9 @@ let c = 3;
         rt.update(|s, _| write_document_to_path(s, link_doc.clone()));
 
         assert!(
-            rt.state.error.is_none(),
+            rt.state.errors.is_empty(),
             "save should succeed: {:?}",
-            rt.state.error
+            rt.state.errors.items()
         );
         assert!(
             !canary.exists(),
@@ -11979,6 +12264,7 @@ let c = 3;
             "find-toggle-replace",
             "find-case-toggle",
             "find-word-toggle",
+            "find-regex-toggle",
             "find-close",
         ] {
             assert!(
@@ -13475,8 +13761,11 @@ let c = 3;
         std::fs::create_dir_all(&cfg_dir).expect("create cfg dir");
         let cfg_path = cfg_dir.join("config.json");
 
-        // Start with a valid persisted Light config.
-        let initial_cfg = settings::PersistedConfig::default();
+        // Start with a valid persisted Light + Zh config.
+        let initial_cfg = settings::PersistedConfig {
+            language: Language::Zh,
+            ..settings::PersistedConfig::default()
+        };
         settings::save_config_to(&cfg_path, &initial_cfg).expect("save initial config");
 
         let mut state = State::default();
@@ -13509,9 +13798,11 @@ let c = 3;
             std::fs::create_dir_all(&cfg_path).expect("replace config.json with directory");
         }
 
-        // Set a document error too so we verify config_alert does not overwrite State.error.
+        // Set a document error too so we verify config_alert does not overwrite State.errors.
         rt.update(|s, _| {
-            s.error = Some("Document load failed".to_owned());
+            s.push_error(crate::error::AppError::OpenDialog {
+                detail: "Document load failed".to_owned(),
+            });
             s.appearance.theme = Theme::Dark;
             s.persist_config();
             s.config_writer.flush();
@@ -13521,8 +13812,15 @@ let c = 3;
         });
         rt.frame(1.0 / 60.0);
 
-        // Verify failure surfaced without overwriting State.error or last_persisted_config.
-        assert_eq!(rt.state.error.as_deref(), Some("Document load failed"));
+        // Verify failure surfaced without overwriting State.errors or last_persisted_config.
+        assert_eq!(
+            rt.state
+                .errors
+                .items()
+                .last()
+                .and_then(|item| item.error.detail()),
+            Some("Document load failed")
+        );
         assert_eq!(rt.state.last_persisted_config, initial_persisted);
         assert!(matches!(
             rt.state.config_alert,
@@ -13589,7 +13887,14 @@ let c = 3;
 
         assert!(rt.state.config_alert.is_none());
         assert!(rt.find("config-alert-bar").is_none());
-        assert_eq!(rt.state.error.as_deref(), Some("Document load failed"));
+        assert_eq!(
+            rt.state
+                .errors
+                .items()
+                .last()
+                .and_then(|item| item.error.detail()),
+            Some("Document load failed")
+        );
         let saved = settings::load_config_from(&cfg_path)
             .into_loaded()
             .expect("config persisted after retry");
@@ -13615,7 +13920,7 @@ let c = 3;
         state.load_config(cfg_path.clone(), None);
 
         assert_eq!(state.appearance.theme, Theme::Light);
-        assert_eq!(state.appearance.language, Language::Zh);
+        assert_eq!(state.appearance.language, Language::default());
         assert!(state.last_persisted_config.is_none());
 
         let backup_path = match &state.config_alert {
@@ -13644,6 +13949,7 @@ let c = 3;
             })
         ));
 
+        state.appearance.language = Language::Zh;
         let mut rt = Runtime::new(
             state,
             view,
@@ -13733,6 +14039,7 @@ let c = 3;
             })
         ));
 
+        state.appearance.language = Language::Zh;
         let mut rt = Runtime::new(
             state,
             view,
@@ -14091,6 +14398,7 @@ let c = 3;
             task_key.as_str(),
             "find-case-toggle",
             "find-word-toggle",
+            "find-regex-toggle",
             add0_key.as_str(),
             drag0_key.as_str(),
             add2_key.as_str(),
@@ -14402,7 +14710,7 @@ let c = 3;
         load_file(&mut state, &path_a);
 
         assert_eq!(state.active, 0, "dirty tab should activate immediately");
-        assert!(state.error.is_none(), "no disk read error should occur");
+        assert!(state.errors.is_empty(), "no disk read error should occur");
         assert!(!state.doc_io_worker.has_worker(), "no worker job spawned");
         assert_eq!(state.doc_io_worker.jobs_completed(), jobs_before);
         assert_eq!(
@@ -14455,14 +14763,14 @@ let c = 3;
         let doc = state.active_document().expect("active doc");
         assert_eq!(doc.find_replace.matches.len(), 2);
         assert!(!doc.is_dirty());
-        assert!(state.error.is_none());
+        assert!(state.errors.is_empty());
 
-        // Read error on reload surfaces localized error_read_file without losing content.
+        // Read error on reload surfaces localized error without losing content.
         std::fs::remove_file(&path).expect("delete file");
         assert!(reload_tab_from_disk_force(&mut state, tab_id, &mut tx));
         state.doc_io_worker.flush();
         assert!(state.apply_completed_document_io(&mut tx));
-        assert!(state.error.is_some());
+        assert!(!state.errors.is_empty());
         assert_eq!(
             state
                 .active_document()
@@ -15328,7 +15636,7 @@ let c = 3;
             windows::canonicalize_count_on_current_thread(),
             before_missing
         );
-        assert!(state.error.is_some());
+        assert!(!state.errors.is_empty());
         assert!(state.pending_open_batches.is_empty());
     }
 
@@ -15718,12 +16026,16 @@ let c = 3;
     #[test]
     fn error_bar_exposes_alert_role_without_stealing_focus() {
         let mut rt = runtime();
-        rt.update(|s, _| s.error = Some("读取失败".into()));
+        let err = crate::error::AppError::open_dialog(&"dialog unavailable");
+        let expected = crate::i18n::app_error_message(Language::Zh, &err);
+        rt.update(|s, _| {
+            s.push_error(err);
+        });
         rt.frame(0.0);
 
         let bar = element_info(&rt, "error-bar");
         assert_eq!(bar.role, "alert");
-        assert_eq!(bar.label.as_deref(), Some("读取失败"));
+        assert_eq!(bar.label.as_deref(), Some(expected.as_str()));
         assert!(!bar.focusable);
         assert!(rt.find("error-bar-close").is_some());
     }
@@ -15970,7 +16282,9 @@ let c = 3;
         // Failed -> role("alert")
         let failed_stub = StubDefaultEditor::new(
             default_editor::DefaultEditorStatus::NotDefault,
-            Err("access denied".to_owned()),
+            Err(default_editor::DefaultEditorError::RegistryWrite {
+                detail: "access denied".to_owned(),
+            }),
         );
         let mut rt_err = runtime();
         let err_backend = Arc::clone(&failed_stub);
@@ -16049,10 +16363,13 @@ let c = 3;
         click(&mut rt, "update-restart-later");
 
         // Error dialog: alert banner.
+        let update_err = updater::UpdateError::Network {
+            detail: "network timeout".to_owned(),
+        };
         rt.update(|s, _| {
             s.updater.phase = updater::UpdatePhase::Failed {
                 release: release.clone(),
-                message: "network timeout".to_owned(),
+                error: update_err.clone(),
             };
             s.updater.dialog = Some(updater::UpdateDialogKind::Error);
         });
@@ -16060,7 +16377,14 @@ let c = 3;
 
         let err_box = element_info(&rt, "update-error-message");
         assert_eq!(err_box.role, "alert");
-        assert_eq!(err_box.label.as_deref(), Some("network timeout"));
+        assert_eq!(
+            err_box.label.as_deref(),
+            Some(crate::i18n::update_error_message(
+                rt.state.appearance.language,
+                &update_err
+            ))
+            .as_deref()
+        );
         assert!(!err_box.focusable);
     }
 
@@ -16254,7 +16578,13 @@ let c = 3;
                     OpenDocument::new(TEST_SAMPLE.to_owned(), DocumentOrigin::Untitled),
                 )];
                 s.active = 0;
-                s.error = Some("Sample error banner message at 200% text scale".to_owned());
+                let io_err =
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied");
+                s.push_error(crate::error::AppError::save_file(
+                    PathBuf::from("/tmp/sample-document.md"),
+                    &io_err,
+                    1,
+                ));
                 if let Some(doc) = s.active_document_mut() {
                     doc.open_find_replace(true, tx);
                 }
@@ -16843,7 +17173,12 @@ let c = 3;
         };
         let mut state = State::default();
         state.appearance.language = Language::En;
-        state.error = Some("Disk full".to_owned());
+        let disk_full_err = std::io::Error::new(std::io::ErrorKind::StorageFull, "Disk full");
+        state.push_error(crate::error::AppError::save_file(
+            PathBuf::from("/workspace/docs/guide.md"),
+            &disk_full_err,
+            1,
+        ));
         state.recent = vec![PathBuf::from("/workspace/docs/guide.md")];
         let mut rt = Runtime::new(state, view, DEFAULT_WINDOW_SIZE, env);
         rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
@@ -16917,7 +17252,7 @@ let c = 3;
 
         // 3. Document controls: task checkbox, outline toggle, code-lang trigger & picker, format, find/replace, block drag.
         rt.update(|s, _| {
-            s.error = None;
+            s.errors.clear();
             s.open_document_in_tab(OpenDocument::file(
                 "# Title\n\n- [ ] Buy milk\n\nAlpha beta gamma.\n\n```rust\nfn main() {}\n```\n"
                     .into(),
@@ -18012,7 +18347,10 @@ let c = 3;
         );
         s_err.doc_save_worker.flush();
         assert!(s_err.apply_completed_document_saves(&mut tx_err));
-        assert!(s_err.error.is_some(), "I/O error must surface error banner");
+        assert!(
+            !s_err.errors.is_empty(),
+            "I/O error must surface error banner"
+        );
         assert!(
             s_err.pending_after_save.is_none(),
             "pending close must be cancelled on I/O error"
@@ -18572,9 +18910,9 @@ let c = 3;
         });
         rt.frame(1.0 / 60.0);
         assert!(
-            rt.state.error.is_none(),
+            rt.state.errors.is_empty(),
             "unexpected error: {:?}",
-            rt.state.error
+            rt.state.errors.items()
         );
         let md = open_document(&rt.state).markdown_text();
         assert!(
@@ -18660,9 +18998,9 @@ let c = 3;
         });
         rt.frame(1.0 / 60.0);
         assert!(
-            rt.state.error.is_none(),
+            rt.state.errors.is_empty(),
             "unexpected error: {:?}",
-            rt.state.error
+            rt.state.errors.items()
         );
         let md = open_document(&rt.state).markdown_text();
         assert!(
@@ -18712,8 +19050,14 @@ let c = 3;
             "untitled document paste must not spawn background image-save worker"
         );
         assert_eq!(
-            rt.state.error.as_deref(),
-            Some(crate::i18n::strings(rt.state.appearance.language).paste_image_save_first)
+            rt.state.errors.items().first().map(|item| {
+                crate::i18n::app_error_message(rt.state.appearance.language, &item.error)
+            }),
+            Some(
+                crate::i18n::strings(rt.state.appearance.language)
+                    .paste_image_save_first
+                    .to_owned()
+            )
         );
         assert_eq!(open_document(&rt.state).markdown_text(), "Draft");
 
@@ -18744,7 +19088,7 @@ let c = 3;
         rt2.frame(1.0 / 60.0);
 
         assert!(
-            rt2.state.error.is_some(),
+            !rt2.state.errors.is_empty(),
             "expected localized error when assets directory cannot be created"
         );
         assert_eq!(
@@ -18790,7 +19134,7 @@ let c = 3;
                 poll_app(s, tx.clock(), tx);
             });
             rt.frame(1.0 / 60.0);
-            assert!(rt.state.error.is_none());
+            assert!(rt.state.errors.is_empty());
             assert_eq!(rt.state.tabs.len(), 1);
             assert_eq!(rt.state.tabs[0].id, 2);
         }
@@ -18831,7 +19175,7 @@ let c = 3;
                 poll_app(s, tx.clock(), tx);
             });
             rt.frame(1.0 / 60.0);
-            assert!(rt.state.error.is_none());
+            assert!(rt.state.errors.is_empty());
             assert_eq!(open_document(&rt.state).markdown_text(), "First\n");
         }
 
@@ -18878,7 +19222,7 @@ let c = 3;
                 poll_app(s, tx.clock(), tx);
             });
             rt.frame(1.0 / 60.0);
-            assert!(rt.state.error.is_none());
+            assert!(rt.state.errors.is_empty());
             assert_eq!(
                 open_document(&rt.state).markdown_text(),
                 "| A | B |\n|---|---|\n| r1a | r1b |\n"
@@ -21410,8 +21754,10 @@ let c = 3;
                     after_rev: step as u64 + 1,
                     op: crate::history::HistoryOp::SpliceBlocks {
                         index: legacy_table_idx,
-                        before: vec![before_block],
-                        after: vec![after_block.clone()],
+                        before: vec![crate::doc_store::BlockSlotSnapshot::Edited(before_block)],
+                        after: vec![crate::doc_store::BlockSlotSnapshot::Edited(
+                            after_block.clone(),
+                        )],
                     },
                     before_focus: None,
                     after_focus: None,
@@ -21480,8 +21826,10 @@ let c = 3;
                     after_rev: step as u64 + 1,
                     op: crate::history::HistoryOp::SpliceBlocks {
                         index: legacy_code_idx,
-                        before: vec![before_block],
-                        after: vec![after_block.clone()],
+                        before: vec![crate::doc_store::BlockSlotSnapshot::Edited(before_block)],
+                        after: vec![crate::doc_store::BlockSlotSnapshot::Edited(
+                            after_block.clone(),
+                        )],
                     },
                     before_focus: None,
                     after_focus: None,
@@ -24133,6 +24481,741 @@ Tail paragraph
     }
 
     #[test]
+    fn error_bar_shows_plain_language_headlines_details_and_recovery_actions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing_path = dir.path().join("missing-note.md");
+
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &missing_path));
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let bar = element_info(&rt, "error-bar");
+        assert_eq!(bar.role, "alert");
+        let headline = bar.label.as_deref().unwrap_or("");
+        assert!(
+            headline.contains("找不到") && headline.contains("missing-note.md"),
+            "expected plain-language Zh headline, got: {headline}"
+        );
+        assert!(
+            !headline.contains("os error") && !headline.contains("No such file"),
+            "raw OS diagnostic must not appear in primary headline: {headline}"
+        );
+
+        // Contextual recovery actions for ReadFile: Retry, Open Another File, Details, Dismiss.
+        assert!(rt.find("error-bar-retry").is_some());
+        assert!(rt.find("error-bar-open").is_some());
+        assert!(rt.find("error-bar-save-as").is_none());
+        assert!(rt.find("error-bar-details").is_some());
+        assert!(rt.find("error-bar-detail-text").is_none());
+        assert!(rt.find("error-bar-copy-details").is_none());
+
+        // Expanding Details reveals raw diagnostic text and Copy Details button.
+        click(&mut rt, "error-bar-details");
+        assert!(rt.state.errors.items()[0].details_expanded);
+        assert!(rt.find("error-bar-detail-text").is_some());
+        assert!(rt.find("error-bar-copy-details").is_some());
+
+        // Recreate the file and click Retry — succeeds and clears the error banner.
+        std::fs::write(&missing_path, "# Recovered\n").expect("write recovered file");
+        click(&mut rt, "error-bar-retry");
+        assert!(rt.state.errors.is_empty());
+        assert!(rt.find("error-bar").is_none());
+        assert_eq!(open_document(&rt.state).markdown_text(), "# Recovered\n");
+
+        // SaveFile error offers Retry and Save As; clicking Save As opens save dialog.
+        let tab_id = rt.state.active_tab().id;
+        rt.update(|s, _| {
+            let io_err = std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "permission denied (os error 13)",
+            );
+            s.push_error(crate::error::AppError::save_file(
+                missing_path.clone(),
+                &io_err,
+                tab_id,
+            ));
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let save_bar = element_info(&rt, "error-bar");
+        let save_headline = save_bar.label.as_deref().unwrap_or("");
+        assert!(
+            save_headline.contains("没有写入") && save_headline.contains("missing-note.md"),
+            "expected plain-language save error headline, got: {save_headline}"
+        );
+        assert!(
+            !save_headline.contains("os error 13"),
+            "raw OS error must not appear in save headline: {save_headline}"
+        );
+        assert!(rt.find("error-bar-retry").is_some());
+        assert!(rt.find("error-bar-save-as").is_some());
+        click(&mut rt, "error-bar-save-as");
+        assert!(
+            rt.file_dialog().is_some(),
+            "clicking Save As on save error banner must open save file dialog"
+        );
+        let alt_path = dir.path().join("saved-copy.md");
+        rt.resolve_file_dialog(Some(alt_path.clone())).unwrap();
+        rt.frame(0.0);
+        rt.state.flush_document_saves_sync();
+        rt.update(|s, tx| {
+            s.apply_completed_document_saves(tx);
+        });
+        rt.frame(0.0);
+        assert!(rt.state.errors.is_empty());
+        assert_eq!(std::fs::read_to_string(&alt_path).unwrap(), "# Recovered\n");
+    }
+
+    #[test]
+    fn error_queue_preserves_distinct_errors_deduplicates_and_caps_at_max() {
+        let mut rt = runtime();
+        let tab_id = rt.state.active_tab().id;
+        let io1 = std::io::Error::new(std::io::ErrorKind::NotFound, "not found a");
+        let io2 = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied b");
+        let err1 = crate::error::AppError::read_file(PathBuf::from("/tmp/a.md"), &io1, None, false);
+        let err2 = crate::error::AppError::save_file(PathBuf::from("/tmp/b.md"), &io2, tab_id);
+        let err3 = crate::error::AppError::open_dialog(&"dialog failed");
+        let err4 = crate::error::AppError::paste_image_requires_saved_doc(tab_id);
+
+        rt.update(|s, _| {
+            s.push_error(err1.clone());
+            s.push_error(err2.clone());
+            // Duplicate of err2 must not increase queue length.
+            s.push_error(err2.clone());
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.errors.items().len(), 2);
+        assert!(rt.find("error-bar").is_some());
+        assert!(rt.find("error-bar-1").is_some());
+
+        // Pushing 3rd and 4th distinct errors caps queue at MAX_ERROR_QUEUE (3).
+        rt.update(|s, _| {
+            s.push_error(err3);
+            s.push_error(err4);
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.errors.items().len(), crate::error::MAX_ERROR_QUEUE);
+
+        // Escape dismisses latest banner one at a time.
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        ));
+        assert_eq!(rt.state.errors.items().len(), 2);
+    }
+
+    #[test]
+    fn language_switch_dynamically_re_localizes_all_error_surfaces_and_plaintext_code_block() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc_path = dir.path().join("code.md");
+        let md = "```\nplain snippet\n```\n";
+
+        let err = default_editor::DefaultEditorError::RegistryWrite {
+            detail: "EACCES".to_owned(),
+        };
+        let stub = StubDefaultEditor::new(
+            default_editor::DefaultEditorStatus::NotDefault,
+            Err(err.clone()),
+        );
+        let update_err = updater::UpdateError::ChecksumMismatch {
+            detail: "sha256 mismatch".to_owned(),
+        };
+
+        let mut rt = runtime();
+        let backend_stub = Arc::clone(&stub);
+        let update_err_for_state = update_err.clone();
+        rt.update(move |s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.to_owned(), doc_path),
+            )];
+            s.active = 0;
+            s.default_editor_backend = Arc::new(StubDefaultEditorBackend(backend_stub));
+            let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "ENOENT");
+            s.push_error(crate::error::AppError::read_file(
+                PathBuf::from("/tmp/missing.md"),
+                &io_err,
+                None,
+                false,
+            ));
+            s.updater.phase = updater::UpdatePhase::Failed {
+                release: crate::scenes::scene_release_info(),
+                error: update_err_for_state,
+            };
+        });
+        rt.frame(0.0);
+
+        // 1. Unlabeled code block trigger shows localized Plaintext label in Zh, then En.
+        assert_eq!(
+            crate::code_lang::code_language_display(Some(""), Language::Zh),
+            "纯文本"
+        );
+        assert_eq!(
+            crate::code_lang::code_language_display(Some(""), Language::En),
+            "Plaintext"
+        );
+        let code_block_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        let trigger_key = format!("code-lang-{code_block_id}");
+        let zh_trigger = element_info(&rt, &trigger_key);
+        assert!(
+            zh_trigger.label.as_deref().unwrap_or("").contains("纯文本"),
+            "expected Zh plaintext code block trigger, got: {:?}",
+            zh_trigger.label
+        );
+
+        // 2. Error bar headline in Zh.
+        let zh_bar = element_info(&rt, "error-bar");
+        assert!(zh_bar.label.as_deref().unwrap_or("").contains("找不到"));
+
+        // Switch to English without recreating errors.
+        rt.update(|s, _| s.appearance.language = Language::En);
+        rt.frame(0.0);
+
+        let en_bar = element_info(&rt, "error-bar");
+        assert!(
+            en_bar
+                .label
+                .as_deref()
+                .unwrap_or("")
+                .contains("Could not find"),
+            "error bar must dynamically re-localize to En, got: {:?}",
+            en_bar.label
+        );
+        let en_trigger = element_info(&rt, &trigger_key);
+        assert!(
+            en_trigger
+                .label
+                .as_deref()
+                .unwrap_or("")
+                .contains("Plaintext"),
+            "unlabeled code block must dynamically re-localize to En, got: {:?}",
+            en_trigger.label
+        );
+
+        // 3. Default editor error in General settings dynamically re-localizes.
+        click(&mut rt, "settings-button");
+        click(&mut rt, "settings-nav-general");
+        settle_default_editor(&mut rt);
+        click(&mut rt, "set-default-md-editor");
+        settle_default_editor(&mut rt);
+        let en_feedback = element_info(&rt, "default-md-editor-feedback");
+        assert_eq!(
+            en_feedback.label.as_deref(),
+            Some(crate::i18n::default_editor_error_message(
+                Language::En,
+                &err
+            ))
+            .as_deref()
+        );
+        rt.update(|s, _| s.appearance.language = Language::Zh);
+        rt.frame(0.0);
+        let zh_feedback = element_info(&rt, "default-md-editor-feedback");
+        assert_eq!(
+            zh_feedback.label.as_deref(),
+            Some(crate::i18n::default_editor_error_message(
+                Language::Zh,
+                &err
+            ))
+            .as_deref()
+        );
+        click(&mut rt, "settings-close");
+
+        // 4. Updater error dialog dynamically re-localizes.
+        rt.update(|s, _| {
+            s.updater.dialog = Some(updater::UpdateDialogKind::Error);
+        });
+        rt.frame(0.0);
+        let zh_upd = element_info(&rt, "update-error-message");
+        assert_eq!(
+            zh_upd.label.as_deref(),
+            Some(crate::i18n::update_error_message(Language::Zh, &update_err)).as_deref()
+        );
+        rt.update(|s, _| s.appearance.language = Language::En);
+        rt.frame(0.0);
+        let en_upd = element_info(&rt, "update-error-message");
+        assert_eq!(
+            en_upd.label.as_deref(),
+            Some(crate::i18n::update_error_message(Language::En, &update_err)).as_deref()
+        );
+    }
+
+    #[test]
+    fn code_card_lazy_copy_works_for_collapsed_and_expanded_standard_mermaid_and_diff() {
+        let mut rust_body = String::new();
+        for i in 1..=20 {
+            rust_body.push_str(&format!("let line_{i} = {i};\n"));
+        }
+        let rust_expected = rust_body.trim_end_matches('\n').to_owned();
+
+        let mermaid_body = "flowchart LR\n    A[Start] --> B[End]";
+
+        let mut diff_body = String::new();
+        for i in 1..=20 {
+            diff_body.push_str(&format!("+added line {i}\n"));
+        }
+        let diff_expected = diff_body.trim_end_matches('\n').to_owned();
+
+        let md = format!(
+            "# Copy test\n\n```rust\n{rust_body}```\n\n```mermaid\n{mermaid_body}\n```\n\n```diff\n{diff_body}```\n"
+        );
+
+        let mut rt = runtime();
+        rt.set_viewport((1200.0, 1400.0), 2.0);
+        let cb = rune::clipboard::memory();
+        rt.use_clipboard(&cb);
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.clone(), PathBuf::from("lazy-copy.md")),
+            )];
+            s.active = 0;
+        });
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let rust_id = block_id_at(&rt.state, 1);
+        let mermaid_id = block_id_at(&rt.state, 2);
+        let diff_id = block_id_at(&rt.state, 3);
+
+        let scroll_and_click = |rt: &mut Runtime<State>, key: &str| {
+            let owned = key.to_owned();
+            rt.update(move |_, tx| tx.scroll_key_to(owned.as_str(), 160.0));
+            rt.frame(1.0 / 60.0);
+            click(rt, key);
+        };
+
+        // 1. Collapsed standard code card copies full 20-line source (not just 14 preview lines).
+        scroll_and_click(&mut rt, "copy-code-0");
+        assert_eq!(open_document(&rt.state).copied_block, Some(rust_id));
+        assert_eq!(cb.text().as_deref(), Some(&rust_expected));
+
+        // 2. Expanded standard code card copies full source.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.copied_block = None;
+            doc.expanded_code.push(rust_id);
+        });
+        rt.frame(1.0 / 60.0);
+        scroll_and_click(&mut rt, "copy-code-0");
+        assert_eq!(open_document(&rt.state).copied_block, Some(rust_id));
+        assert_eq!(cb.text().as_deref(), Some(&rust_expected));
+
+        // Collapse rust again so mermaid and diff stay compact.
+        rt.update(|s, _| {
+            open_document_mut(s).expanded_code.clear();
+        });
+        rt.frame(1.0 / 60.0);
+
+        // 3. Mermaid code card copies full mermaid source.
+        scroll_and_click(&mut rt, "copy-code-1");
+        assert_eq!(open_document(&rt.state).copied_block, Some(mermaid_id));
+        assert_eq!(
+            cb.text().expect("copied mermaid text").as_str(),
+            mermaid_body
+        );
+
+        // 4. Diff code card renders on its Markdown path without full_source clones, and
+        //    copies the complete 20-line diff source lazily when wrapped in code_frame (e.g. during find).
+        assert!(rt.find(&format!("code-block-{diff_id}")).is_some());
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.copied_block = None;
+            doc.find_replace.open = true;
+            doc.find_replace.query = rune::TextEdit::new("added line 1");
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+        scroll_and_click(&mut rt, "copy-code-2");
+        assert_eq!(open_document(&rt.state).copied_block, Some(diff_id));
+        assert_eq!(cb.text().as_deref(), Some(&diff_expected));
+
+        // 5. Expanded diff code card copies full diff source.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.copied_block = None;
+            doc.expanded_code.push(diff_id);
+        });
+        rt.frame(1.0 / 60.0);
+        scroll_and_click(&mut rt, "copy-code-2");
+        assert_eq!(open_document(&rt.state).copied_block, Some(diff_id));
+        assert_eq!(cb.text().as_deref(), Some(&diff_expected));
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.find_replace.open = false;
+            doc.find_replace.query = rune::TextEdit::new("");
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+
+        // 6. Queued copy press after block deletion exits cleanly without panicking.
+        rt.update(|_, tx| tx.scroll_key_to("copy-code-0", 160.0));
+        rt.frame(1.0 / 60.0);
+        let (copy_x, copy_y) = rt.find("copy-code-0").expect("copy-code-0 button");
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.copied_block = None;
+            doc.delete_editor_block(1);
+        });
+        rt.pointer_down(copy_x, copy_y);
+        rt.pointer_up(copy_x, copy_y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).copied_block, None);
+    }
+
+    #[test]
+    fn code_card_inner_memo_skips_code_view_on_ui_flags_and_invalidates_on_content_or_style() {
+        use crate::ui::code_block::{
+            code_source_view_build_count, reset_code_source_view_build_counter,
+        };
+        use crate::ui::preview::{preview_built_block_ids, reset_preview_row_build_counter};
+
+        let mut rust_body = String::new();
+        for i in 1..=20 {
+            rust_body.push_str(&format!("let alpha_{i} = {i};\n"));
+        }
+        let md = format!("Before paragraph\n\n```rust\n{rust_body}```\n\nAfter paragraph\n");
+
+        let mut rt = runtime();
+        reset_code_source_view_build_counter();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.clone(), PathBuf::from("code-inner-memo.md")),
+            )];
+            s.active = 0;
+        });
+        rt.frame(0.0);
+
+        let before_id = block_id_at(&rt.state, 0);
+        let code_id = block_id_at(&rt.state, 1);
+        let after_id = block_id_at(&rt.state, 2);
+        assert_eq!(
+            code_source_view_build_count(),
+            1,
+            "initial render should build CodeView once"
+        );
+
+        // Helper: each UI flag toggle must rebuild the outer row without rebuilding CodeView.
+        let assert_ui_flag_hits_inner_memo = |label: &str| {
+            assert!(
+                preview_built_block_ids().contains(&code_id),
+                "{label}: expected outer doc-row memo to rebuild"
+            );
+            assert_eq!(
+                code_source_view_build_count(),
+                0,
+                "{label}: toggling UI flag must not invoke CodeView::build"
+            );
+        };
+
+        // 1. copied_here
+        reset_preview_row_build_counter();
+        reset_code_source_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).copied_block = Some(code_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("copied_here");
+
+        // 2. lang_picker_here
+        reset_preview_row_build_counter();
+        reset_code_source_view_build_counter();
+        click(&mut rt, &format!("code-lang-{code_id}"));
+        assert_ui_flag_hits_inner_memo("lang_picker_here open");
+        reset_preview_row_build_counter();
+        reset_code_source_view_build_counter();
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("lang_picker_here close");
+
+        // 3. menu_open_here
+        reset_preview_row_build_counter();
+        reset_code_source_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).block_menu = Some(1);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("menu_open_here");
+        rt.update(|s, _| {
+            open_document_mut(s).block_menu = None;
+        });
+        rt.frame(1.0 / 60.0);
+
+        // 4. gutter_focused_here
+        reset_preview_row_build_counter();
+        reset_code_source_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).focused_gutter_block = Some(code_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("gutter_focused_here");
+
+        // 5. focused_here
+        reset_preview_row_build_counter();
+        reset_code_source_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).focused_block = Some(code_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("focused_here");
+
+        // 6. block_selected
+        reset_preview_row_build_counter();
+        reset_code_source_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).selection = Some(selection::PreviewSelection::Blocks(
+                selection::MultiBlockSelection {
+                    anchor: selection::DocPoint {
+                        block_id: before_id,
+                        offset: 0,
+                    },
+                    focus: selection::DocPoint {
+                        block_id: after_id,
+                        offset: 5,
+                    },
+                },
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("block_selected");
+
+        // Now verify every content/presentation change invalidates the inner memo.
+
+        // A. Block text change
+        reset_code_source_view_build_counter();
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            if let Some(edit) = find_code_block_mut(&mut doc.blocks, code_id) {
+                edit.text.push_str("\nlet alpha_21 = 21;");
+            }
+            doc.bump_block_rev(code_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            code_source_view_build_count(),
+            1,
+            "block text change must rebuild CodeView"
+        );
+
+        // B. Language change
+        reset_code_source_view_build_counter();
+        rt.update(|s, _| {
+            assert!(open_document_mut(s).set_code_block_language(code_id, "python"));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            code_source_view_build_count(),
+            1,
+            "language change must rebuild CodeView"
+        );
+
+        // C. Expand state change
+        reset_code_source_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).expanded_code.push(code_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            code_source_view_build_count(),
+            1,
+            "expand state change must rebuild CodeView"
+        );
+
+        // D. Narrow pane width below PROSE_MAX_WIDTH
+        reset_code_source_view_build_counter();
+        rt.set_viewport((520.0, 800.0), 2.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            code_source_view_build_count(),
+            1,
+            "narrow pane width below PROSE_MAX_WIDTH must rebuild CodeView"
+        );
+
+        // E. Theme change (k.dark)
+        reset_code_source_view_build_counter();
+        rt.update(|s, _| {
+            s.appearance.theme = Theme::Dark;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            code_source_view_build_count(),
+            1,
+            "theme change must rebuild CodeView"
+        );
+
+        // F. Text scale change
+        reset_code_source_view_build_counter();
+        rt.update(|s, _| {
+            s.appearance.text_scale = 1.5;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            code_source_view_build_count(),
+            1,
+            "text scale change must rebuild CodeView"
+        );
+
+        // G. Find matches change
+        reset_code_source_view_build_counter();
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.find_replace.open = true;
+            doc.find_replace.query = rune::TextEdit::new("alpha_1");
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            code_source_view_build_count(),
+            1,
+            "find matches change must rebuild CodeView"
+        );
+    }
+
+    #[test]
+    fn locale_detection_maps_zh_and_non_zh_and_persisted_config_overrides_default() {
+        assert_eq!(Language::from_locale("zh_CN.UTF-8"), Language::Zh);
+        assert_eq!(Language::from_locale("zh-Hans"), Language::Zh);
+        assert_eq!(Language::from_locale("ZH_TW"), Language::Zh);
+        assert_eq!(Language::from_locale("en_US.UTF-8"), Language::En);
+        assert_eq!(Language::from_locale("ja_JP.UTF-8"), Language::En);
+        assert_eq!(Language::from_locale("C.UTF-8"), Language::En);
+        assert_eq!(Language::from_locale("POSIX"), Language::En);
+        assert_eq!(Language::from_locale(""), Language::En);
+
+        // Precedence: LC_ALL > LC_MESSAGES > LANG > LANGUAGE.
+        assert_eq!(
+            Language::detect_from_env(|key| match key {
+                "LC_ALL" => Some("zh_CN.UTF-8".to_owned()),
+                "LANG" => Some("en_US.UTF-8".to_owned()),
+                _ => None,
+            }),
+            Some(Language::Zh)
+        );
+        assert_eq!(
+            Language::detect_from_env(|key| match key {
+                "LC_ALL" => Some("C.UTF-8".to_owned()),
+                "LANG" => Some("zh_TW.UTF-8".to_owned()),
+                _ => None,
+            }),
+            Some(Language::Zh)
+        );
+        assert_eq!(
+            Language::detect_from_env(|key| match key {
+                "LANG" => Some("en_US.UTF-8".to_owned()),
+                _ => None,
+            }),
+            Some(Language::En)
+        );
+        assert_eq!(Language::detect_from_env(|_| None), None);
+
+        // Persisted config.json with explicit language overrides system default.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        std::fs::write(&cfg_path, r#"{"language":"zh"}"#).expect("write zh config");
+        let loaded_zh = settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("loaded zh config");
+        assert_eq!(loaded_zh.language, Language::Zh);
+
+        std::fs::write(&cfg_path, r#"{"language":"en"}"#).expect("write en config");
+        let loaded_en = settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("loaded en config");
+        assert_eq!(loaded_en.language, Language::En);
+    }
+
+    #[test]
+    fn code_card_ui_flag_toggle_benchmark_1k_lines_100_toggles() {
+        use crate::ui::code_block::{
+            code_card_build_duration, code_source_view_build_count, render_code_source_view,
+            reset_code_source_view_build_counter,
+        };
+        use crate::ui::preview::{preview_built_block_ids, reset_preview_row_build_counter};
+        use std::time::Instant;
+
+        let mut rust_body = String::with_capacity(1_000 * 48);
+        for i in 0..1_000usize {
+            rust_body.push_str(&format!(
+                "pub fn compute_{i}(x: usize) -> usize {{ x.wrapping_mul({i}) + 1 }}\n"
+            ));
+        }
+        let md = format!("```rust\n{rust_body}```\n");
+
+        // Measure the pre-optimization per-toggle cost on an expanded 1,000-line card:
+        // eager full_source clone + unmemoized CodeView::build across 100 rebuilds.
+        let k = kit(false);
+        let unmemoized_start = Instant::now();
+        for _ in 0..100usize {
+            let cloned_source = std::hint::black_box(rust_body.clone());
+            let built = render_code_source_view(&cloned_source, Some("rust"), 760.0, &[], &k);
+            std::hint::black_box(built);
+        }
+        let unmemoized_elapsed = unmemoized_start.elapsed();
+
+        for (label, expand) in [("collapsed_1k", false), ("expanded_1k", true)] {
+            let mut rt = runtime();
+            rt.update(|s, _| {
+                s.tabs = vec![Tab::document(
+                    1,
+                    OpenDocument::file(md.clone(), PathBuf::from(format!("bench-{label}.md"))),
+                )];
+                s.active = 0;
+            });
+            rt.frame(0.0);
+
+            let code_id = block_id_at(&rt.state, 0);
+            if expand {
+                rt.update(|s, _| {
+                    open_document_mut(s).expanded_code.push(code_id);
+                });
+                rt.frame(1.0 / 60.0);
+            }
+
+            reset_preview_row_build_counter();
+            reset_code_source_view_build_counter();
+            let start = Instant::now();
+            for i in 0..100usize {
+                rt.update(|s, _| {
+                    let doc = open_document_mut(s);
+                    doc.copied_block = if i % 2 == 0 { Some(code_id) } else { None };
+                });
+                rt.frame(1.0 / 60.0);
+            }
+            let elapsed = start.elapsed();
+            let card_rebuild_elapsed = code_card_build_duration();
+            let row_rebuilds = preview_built_block_ids()
+                .into_iter()
+                .filter(|&id| id == code_id)
+                .count();
+            let code_view_builds = code_source_view_build_count();
+            eprintln!(
+                "BENCH {label} (100 UI flag toggles): card_rebuild={card_rebuild_elapsed:?} (before_unmemoized={unmemoized_elapsed:?}), frame_total={elapsed:?}, row_rebuilds={row_rebuilds}, code_view_builds={code_view_builds}"
+            );
+            assert_eq!(row_rebuilds, 100);
+            assert_eq!(
+                code_view_builds, 0,
+                "{label}: UI flag toggles must not rebuild CodeView"
+            );
+            if expand {
+                assert!(
+                    card_rebuild_elapsed < unmemoized_elapsed,
+                    "memoized card rebuild ({card_rebuild_elapsed:?}) should beat unmemoized CodeView rebuild ({unmemoized_elapsed:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn drop_hover_over_open_document_triggers_zero_view_rebuilds() {
         let mut rt = runtime();
         for _ in 0..4 {
@@ -24426,5 +25509,279 @@ Tail paragraph
             outline_builds, 3,
             "expected only Code, Table, and Html blocks to rebuild on outline resize, got {outline_builds} (built_ids={outline_built_ids:?})"
         );
+    }
+
+    #[test]
+    #[ignore = "benchmark for lazy raw-slot splice history"]
+    fn bench_lazy_raw_slot_splice_history() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut md = String::new();
+        for i in 0..2_000 {
+            match i % 20 {
+                0 => md.push_str(&format!("# Section Heading {i}\n\n")),
+                5 => md.push_str(&format!(
+                    "```rust\nfn sample_{i}(x: usize) -> usize {{ x * 2 + {i} }}\n```\n\n"
+                )),
+                10 => md.push_str(&format!(
+                    "| **Col A {i}** | `Col B` | *Col C* |\n| --- | --- | --- |\n| val 1 | val 2 | [link](https://example.com/{i}) |\n\n"
+                )),
+                15 => md.push_str(&format!("- Bullet item **{i}** with `inline_code` and *emphasis*\n\n")),
+                _ => md.push_str(&format!(
+                    "Paragraph {i} with **bold text**, *italic emphasis*, `code_span`, and [link](https://example.com/{i}).\n\n"
+                )),
+            }
+        }
+
+        let mut samples_ns = [0u128; 7];
+        let mut last_mats = 0usize;
+        let mut last_heap_bytes = 0usize;
+        let mut last_raw_after_undo = 0usize;
+        let mut last_total_blocks = 0usize;
+
+        for slot in &mut samples_ns {
+            let mut doc = OpenDocument::file(md.clone(), PathBuf::from("bench-splice.md"));
+            let mut tx = rune::Tx::default();
+            // Warm first 20 viewport blocks in live_cache.
+            for idx in 0..20 {
+                doc.blocks.with_block(idx, None, |b| black_box(b.id()));
+            }
+            doc.blocks.reset_raw_materialization_count();
+
+            let t0 = Instant::now();
+            assert!(doc.select_all_blocks(&mut tx));
+            doc.delete_selection(&mut tx);
+            let heap_bytes = doc.history.history_heap_bytes();
+            assert!(doc.apply_undo(&mut tx));
+            *slot = t0.elapsed().as_nanos();
+
+            last_mats = doc.blocks.raw_materialization_count();
+            last_heap_bytes = heap_bytes;
+            last_total_blocks = doc.blocks.len();
+            last_raw_after_undo = (0..doc.blocks.len())
+                .filter(|&i| doc.blocks.is_raw_at(i))
+                .count();
+            black_box(doc.blocks.len());
+        }
+
+        samples_ns.sort_unstable();
+        let median_ms = samples_ns[samples_ns.len() / 2] as f64 / 1e6;
+        eprintln!(
+            "2000-block select_all+delete+undo: median={median_ms:.3}ms raw_materializations={last_mats} history_heap_bytes={last_heap_bytes} raw_after_undo={last_raw_after_undo}/{last_total_blocks}"
+        );
+    }
+
+    #[test]
+    fn lazy_raw_slot_splice_history_preserves_cache_and_restores_raw_slots() {
+        let mut md = String::new();
+        for i in 0..600 {
+            match i % 20 {
+                0 => md.push_str(&format!("# Heading {i}\n\n")),
+                5 => md.push_str(&format!(
+                    "```rust\nfn example_{i}(n: usize) -> usize {{ n + {i} }}\n```\n\n"
+                )),
+                10 => md.push_str(&format!(
+                    "| **Col A {i}** | `Col B` |\n| --- | --- |\n| row 1 | row 2 |\n\n"
+                )),
+                15 => md.push_str(&format!(
+                    "- List item **{i}** with `code` and *emphasis*\n\n"
+                )),
+                _ => md.push_str(&format!(
+                    "Paragraph {i} with **bold**, *italic*, `inline_code`, and [link](https://example.com/{i}) padding text.\n\n"
+                )),
+            }
+        }
+
+        let md = format!("{}\n", md.trim_end());
+        let mut doc = OpenDocument::file(md.clone(), PathBuf::from("lazy-splice.md"));
+        let mut tx = rune::Tx::default();
+        let total_blocks = doc.blocks.len();
+        assert!(total_blocks >= 500);
+        let original_md = doc.blocks.to_markdown();
+        assert_eq!(original_md, md);
+
+        // Warm visible viewport blocks (indices 0..20) in live_cache.
+        let mut warmed_ids = Vec::new();
+        for idx in 0..20 {
+            let id = doc
+                .blocks
+                .with_block(idx, None, |b| b.id())
+                .expect("warm viewport block");
+            warmed_ids.push(id);
+            assert!(doc.blocks.live_cache_contains(id));
+            assert!(doc.blocks.is_raw_at(idx));
+        }
+
+        // Snapshotting the full document via begin_splice_history must trigger zero
+        // raw materializations and must not evict any warmed viewport entries.
+        doc.blocks.reset_raw_materialization_count();
+        let snap_tok = doc.begin_splice_history(0, total_blocks);
+        assert_eq!(snap_tok.1.len(), total_blocks);
+        assert_eq!(
+            doc.blocks.raw_materialization_count(),
+            0,
+            "snapshotting raw slots must not materialize any raw block"
+        );
+        for &id in &warmed_ids {
+            assert!(
+                doc.blocks.live_cache_contains(id),
+                "warmed viewport block {id} was evicted by full-span snapshotting"
+            );
+        }
+
+        // 1. Delete flow: select_all_blocks + delete_selection.
+        assert!(doc.select_all_blocks(&mut tx));
+        // select_all_blocks only inspects the last block to find its end offset.
+        assert_eq!(doc.blocks.raw_materialization_count(), 1);
+        doc.blocks.reset_raw_materialization_count();
+
+        doc.delete_selection(&mut tx);
+        assert_eq!(
+            doc.blocks.raw_materialization_count(),
+            0,
+            "delete_selection must not materialize any untouched raw blocks"
+        );
+        let deleted_md = doc.blocks.to_markdown();
+        assert_ne!(deleted_md, original_md);
+
+        // History heap bytes should only reflect RawBlockMeta overhead (heading_text
+        // strings for the 30 headings) + the single remaining edited block, far below
+        // the full document text size (>50 KB).
+        let heap_bytes = doc.history.history_heap_bytes();
+        assert!(
+            heap_bytes < 2_000,
+            "expected compact raw-slot history heap bytes, got {heap_bytes} (doc len={})",
+            original_md.len()
+        );
+
+        // Undo restores all previously raw blocks as BlockSlot::Raw and preserves exact Markdown.
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.blocks.len(), total_blocks);
+        assert_eq!(doc.blocks.to_markdown(), original_md);
+        for idx in 0..total_blocks {
+            assert!(
+                doc.blocks.is_raw_at(idx),
+                "block {idx} should remain BlockSlot::Raw after undo"
+            );
+        }
+
+        // Repeated redo/undo cycles on delete.
+        for _ in 0..2 {
+            assert!(doc.apply_redo(&mut tx));
+            assert_eq!(doc.blocks.to_markdown(), deleted_md);
+            assert!(doc.apply_undo(&mut tx));
+            assert_eq!(doc.blocks.to_markdown(), original_md);
+            assert!(doc.blocks.is_raw_at(0));
+            assert!(doc.blocks.is_raw_at(total_blocks / 2));
+            assert!(doc.blocks.is_raw_at(total_blocks - 1));
+        }
+
+        // 2. Cut flow (clipboard extraction + delete_selection).
+        assert!(doc.select_all_blocks(&mut tx));
+        let sel = doc.selection.expect("selection after select_all_blocks");
+        let clip = crate::selection::extract_preview_selection_clipboard(&doc.blocks, sel);
+        assert!(clip.is_some());
+        doc.blocks.reset_raw_materialization_count();
+        doc.delete_selection(&mut tx);
+        // Only boundary block 0 (restored as Raw by undo) is read for start_prefix;
+        // all 598 untouched interior raw blocks incur zero materializations.
+        assert_eq!(doc.blocks.raw_materialization_count(), 1);
+        let cut_md = doc.blocks.to_markdown();
+        for _ in 0..2 {
+            assert!(doc.apply_undo(&mut tx));
+            assert_eq!(doc.blocks.to_markdown(), original_md);
+            assert!(doc.blocks.is_raw_at(100));
+            assert!(doc.apply_redo(&mut tx));
+            assert_eq!(doc.blocks.to_markdown(), cut_md);
+        }
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.blocks.to_markdown(), original_md);
+
+        // 3. Replace flow (single-line typing over full selection).
+        assert!(doc.select_all_blocks(&mut tx));
+        doc.blocks.reset_raw_materialization_count();
+        assert!(doc.replace_selection_with_text("Replaced content", &mut tx));
+        assert_eq!(doc.blocks.raw_materialization_count(), 1);
+        let replaced_md = doc.blocks.to_markdown();
+        assert!(replaced_md.contains("Replaced content"));
+        for _ in 0..2 {
+            assert!(doc.apply_undo(&mut tx));
+            assert_eq!(doc.blocks.to_markdown(), original_md);
+            assert!(doc.blocks.is_raw_at(250));
+            assert!(doc.apply_redo(&mut tx));
+            assert_eq!(doc.blocks.to_markdown(), replaced_md);
+        }
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.blocks.to_markdown(), original_md);
+
+        // 4. Paste flow (multi-line replace_selection_with_text).
+        assert!(doc.select_all_blocks(&mut tx));
+        doc.blocks.reset_raw_materialization_count();
+        assert!(doc.replace_selection_with_text("First line\nSecond line\nThird line", &mut tx));
+        assert_eq!(doc.blocks.raw_materialization_count(), 1);
+        let pasted_md = doc.blocks.to_markdown();
+        assert!(pasted_md.contains("First line"));
+        assert!(pasted_md.contains("Third line"));
+        for _ in 0..2 {
+            assert!(doc.apply_undo(&mut tx));
+            assert_eq!(doc.blocks.to_markdown(), original_md);
+            assert!(doc.blocks.is_raw_at(350));
+            assert!(doc.apply_redo(&mut tx));
+            assert_eq!(doc.blocks.to_markdown(), pasted_md);
+        }
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.blocks.to_markdown(), original_md);
+
+        // 5. Enter flow over full selection (matches input.rs Enter-over-selection path).
+        assert!(doc.select_all_blocks(&mut tx));
+        let sel = doc.selection.expect("selection for enter");
+        let (span_start, span_end) = doc.selection_block_span(sel).expect("span");
+        doc.blocks.reset_raw_materialization_count();
+        let old_len = doc.blocks.len();
+        let tok = doc.begin_splice_history(span_start, span_end);
+        if let Some((target_id, at)) = doc.delete_selection_inner(&mut tx)
+            && let Some(idx) = doc.blocks.position_by_id(target_id)
+        {
+            let split = doc
+                .blocks
+                .with_block(idx, doc.focused_block, |b| {
+                    b.rich_edit()
+                        .map(|e| crate::rich_md::split_rich_edit(e, at))
+                })
+                .flatten();
+            if let Some((left, right)) = split {
+                if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(idx) {
+                    *edit = left;
+                }
+                let next_id = doc.alloc_block_id();
+                doc.blocks.insert_block(
+                    idx + 1,
+                    EditorBlock::Rich {
+                        id: next_id,
+                        kind: RichBlockKind::Paragraph,
+                        edit: right,
+                    },
+                );
+                doc.focus_rich_block(next_id, Some(0));
+                doc.bump_block_rev(target_id);
+                doc.refresh_block_metadata();
+                doc.mark_blocks_modified();
+            }
+        }
+        let removed_span = span_end - span_start;
+        let after_count = doc.blocks.len() + removed_span - old_len;
+        doc.finish_splice_history(tok, span_start + after_count);
+        assert_eq!(doc.blocks.raw_materialization_count(), 1);
+        let enter_md = doc.blocks.to_markdown();
+        for _ in 0..2 {
+            assert!(doc.apply_undo(&mut tx));
+            assert_eq!(doc.blocks.to_markdown(), original_md);
+            assert!(doc.blocks.is_raw_at(450));
+            assert!(doc.apply_redo(&mut tx));
+            assert_eq!(doc.blocks.to_markdown(), enter_md);
+        }
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.blocks.to_markdown(), original_md);
     }
 }

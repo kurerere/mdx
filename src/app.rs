@@ -7,13 +7,11 @@ use std::time::Duration;
 
 use crate::doc_store::{ContentFingerprint, FingerprintSnapshot};
 use crate::document::*;
+use crate::error::{AppError, ErrorQueue};
 use crate::folder_tree::{
     FolderScanJob, FolderScanWorker, FolderTreeState, SidebarMode, create_new_markdown_file,
 };
-use crate::i18n::{
-    Language, error_create_file, error_open_dialog, error_read_file, error_save_clipboard_image,
-    error_save_dialog, error_save_file, strings,
-};
+use crate::i18n::{Language, strings};
 use crate::settings::{self, AppearanceSettings, SettingsDialogState};
 use crate::shortcuts::ShortcutConfig;
 use crate::ui::outline::*;
@@ -263,7 +261,7 @@ pub(crate) struct State {
     pub(crate) default_editor_last_status: Option<default_editor::DefaultEditorStatus>,
     pub(crate) updater: updater::UpdaterState,
     pub(crate) drag_over: bool,
-    pub(crate) error: Option<String>,
+    pub(crate) errors: ErrorQueue,
     pub(crate) loaded_window: String,
     pub(crate) other_windows: BTreeMap<String, WindowSlot>,
     pub(crate) window_meta: BTreeMap<String, WindowMeta>,
@@ -767,7 +765,7 @@ impl Default for State {
             default_editor_last_status: None,
             updater: updater::UpdaterState::default(),
             drag_over: false,
-            error: None,
+            errors: ErrorQueue::default(),
             loaded_window: PRIMARY_WINDOW_KEY.to_owned(),
             other_windows: BTreeMap::new(),
             window_meta: initial_window_meta(),
@@ -1623,6 +1621,7 @@ impl State {
                 checking: !setting,
                 setting,
                 feedback: None,
+                error_details_open: false,
             },
             ..SettingsDialogState::default()
         });
@@ -1660,6 +1659,7 @@ impl State {
             dialog.default_editor.setting = true;
             dialog.default_editor.checking = false;
             dialog.default_editor.feedback = None;
+            dialog.default_editor.error_details_open = false;
         }
         let wake = self.default_editor_wake();
         self.default_editor_worker.submit(
@@ -1694,6 +1694,7 @@ impl State {
                         dialog.default_editor.status = Some(status);
                         dialog.default_editor.checking = false;
                         dialog.default_editor.setting = false;
+                        dialog.default_editor.error_details_open = false;
                         dialog.default_editor.feedback = match outcome {
                             Ok(default_editor::SetDefaultOutcome::SetImmediately)
                             | Ok(default_editor::SetDefaultOutcome::Unsupported) => None,
@@ -1724,6 +1725,65 @@ impl State {
         self.default_editor_worker.flush_for_test();
     }
 
+    pub(crate) fn push_error(&mut self, error: AppError) -> u64 {
+        self.errors.push(error)
+    }
+
+    pub(crate) fn retry_error_banner(&mut self, id: u64, tx: &mut Tx) {
+        let Some(error) = self.errors.get(id).map(|item| item.error.clone()) else {
+            return;
+        };
+        self.errors.dismiss(id);
+        match error {
+            AppError::ReadFile {
+                path,
+                tab_id,
+                is_reload,
+                ..
+            } => {
+                if is_reload {
+                    let target_tab = tab_id.unwrap_or_else(|| self.active_tab().id);
+                    reload_tab_from_disk_force(self, target_tab, tx);
+                } else {
+                    load_file(self, &path);
+                }
+            }
+            AppError::SaveFile { path, tab_id, .. } => {
+                write_document_to_path_for_tab(self, tab_id, path);
+            }
+            AppError::OpenDialog { .. } => {
+                request_open_file(self, tx);
+            }
+            AppError::SaveDialog { tab_id, .. } => {
+                request_save_as_for_tab(self, tab_id, tx);
+            }
+            AppError::PasteImageRequiresSavedDoc { tab_id }
+            | AppError::SaveClipboardImage { tab_id, .. } => {
+                request_save_as_for_tab(self, tab_id, tx);
+            }
+            AppError::CreateFile { .. } => {
+                self.create_file_in_root();
+            }
+        }
+    }
+
+    pub(crate) fn save_as_from_error_banner(&mut self, id: u64, tx: &mut Tx) {
+        let Some(tab_id) = self
+            .errors
+            .get(id)
+            .and_then(|item| item.error.save_as_tab_id())
+        else {
+            return;
+        };
+        self.errors.dismiss(id);
+        request_save_as_for_tab(self, tab_id, tx);
+    }
+
+    pub(crate) fn open_another_from_error_banner(&mut self, id: u64, tx: &mut Tx) {
+        self.errors.dismiss(id);
+        request_open_file(self, tx);
+    }
+
     #[cfg(any(debug_assertions, test, feature = "dev-scenes"))]
     pub(crate) fn reset_to_empty(&mut self) {
         self.tabs = vec![Tab::empty(1)];
@@ -1732,7 +1792,7 @@ impl State {
         self.tab_context_menu = None;
         self.outline_drag = None;
         self.reset_outline_minimap_state();
-        self.error = None;
+        self.errors.clear();
     }
 
     pub(crate) fn new_empty_tab(&mut self) {
@@ -1743,7 +1803,6 @@ impl State {
         let id = self.alloc_tab_id();
         self.tabs.push(Tab::empty(id));
         self.active = self.tabs.len() - 1;
-        self.error = None;
     }
 
     pub(crate) fn select_tab_by_id(&mut self, id: &str) {
@@ -1755,7 +1814,6 @@ impl State {
             self.active = idx;
             self.sync_active_document_text_scale();
             self.sync_auto_folder_root();
-            self.error = None;
         }
     }
 
@@ -1766,6 +1824,7 @@ impl State {
         let Some(idx) = self.tabs.iter().position(|t| t.key_id() == id) else {
             return;
         };
+        let closing_tab_id = self.tabs[idx].id;
         if self.tabs.len() > 1 {
             self.tabs.remove(idx);
             if idx < self.active {
@@ -1774,11 +1833,11 @@ impl State {
                 self.active = self.tabs.len() - 1;
             }
             self.sync_active_document_text_scale();
-            self.error = None;
+            self.errors.clear_for_tab_save(closing_tab_id);
         } else if !self.tabs[0].is_empty() {
             self.tabs[0].content = TabContent::Empty;
             self.active = 0;
-            self.error = None;
+            self.errors.clear_for_tab_save(closing_tab_id);
         }
     }
 
@@ -1798,7 +1857,6 @@ impl State {
         self.tabs.push(keep);
         self.active = 0;
         self.sync_active_document_text_scale();
-        self.error = None;
     }
 
     pub(crate) fn close_tabs_to_left(&mut self, id: &str) {
@@ -1815,7 +1873,6 @@ impl State {
         self.tabs.drain(0..idx);
         self.active = self.active.saturating_sub(idx);
         self.sync_active_document_text_scale();
-        self.error = None;
     }
 
     pub(crate) fn close_tabs_to_right(&mut self, id: &str) {
@@ -1832,7 +1889,6 @@ impl State {
         self.tabs.truncate(idx + 1);
         self.active = self.active.min(idx);
         self.sync_active_document_text_scale();
-        self.error = None;
     }
 
     pub(crate) fn affected_tab_ids(&self, action: UnsavedConfirmAction) -> Vec<u64> {
@@ -1974,7 +2030,7 @@ impl State {
                             s.commit_active_document_block();
                             s.active = tab_idx;
                             s.sync_active_document_text_scale();
-                            s.error = None;
+                            s.errors.clear_for_path(&path);
                         });
                         self.note_window_focus(&matched_win_key);
                         tx.focus_window(matched_win_key);
@@ -1995,16 +2051,12 @@ impl State {
                             s.outline_drag = None;
                             s.outline_minimap_open = false;
                             s.open_document_in_tab(*doc);
+                            s.errors.clear_for_path(&path);
                             record_recent(&mut s.recent, path);
-                            s.error = None;
                             true
                         }
                         Err(e) => {
-                            s.error = Some(error_read_file(
-                                s.appearance.language,
-                                &file_name(&path),
-                                &e,
-                            ));
+                            s.push_error(AppError::read_file(path, &e, None, false));
                             false
                         }
                     });
@@ -2066,15 +2118,11 @@ impl State {
                                 if doc.find_replace_open() {
                                     doc.scroll_to_current_find_match(tx);
                                 }
-                                s.error = None;
+                                s.errors.clear_for_path(&path);
                                 retired
                             }
                             Err(e) => {
-                                s.error = Some(error_read_file(
-                                    s.appearance.language,
-                                    &file_name(&path),
-                                    &e,
-                                ));
+                                s.push_error(AppError::read_file(path, &e, Some(tab_id), true));
                                 None
                             }
                         };
@@ -2100,13 +2148,9 @@ impl State {
         for res in results {
             changed = true;
             let tab_window = self.find_window_for_tab(res.tab_id);
-            let err_msg = match &res.outcome {
+            let save_err = match &res.outcome {
                 Ok(_) => None,
-                Err(e) => Some(error_save_file(
-                    self.appearance.language,
-                    &file_name(&res.path),
-                    e,
-                )),
+                Err(e) => Some(AppError::save_file(res.path.clone(), e, res.tab_id)),
             };
 
             if let Some(win_key) = tab_window {
@@ -2165,24 +2209,26 @@ impl State {
                         s.sync_auto_folder_root();
                         s.refresh_folder_tree();
                         s.persist_config();
-                        s.error = None;
+                        s.errors.clear_for_tab_save(tab_id);
                     }
                     Err(_) => {
-                        s.error = err_msg.clone();
+                        if let Some(err) = save_err.clone() {
+                            s.push_error(err);
+                        }
                     }
                 });
-            } else if let Some(msg) = &err_msg {
-                self.error = Some(msg.clone());
+            } else if let Some(err) = &save_err {
+                self.push_error(err.clone());
             }
 
-            if let Some(msg) = err_msg {
+            if let Some(err) = save_err {
                 if self
                     .pending_after_save
                     .as_ref()
                     .is_some_and(|p| p.waiting_saves.contains_key(&res.tab_id))
                 {
                     self.pending_after_save = None;
-                    self.error = Some(msg.clone());
+                    self.push_error(err.clone());
                 }
                 for slot in self.other_windows.values_mut() {
                     if slot
@@ -2191,7 +2237,7 @@ impl State {
                         .is_some_and(|p| p.waiting_saves.contains_key(&res.tab_id))
                     {
                         slot.pending_after_save = None;
-                        slot.error = Some(msg.clone());
+                        slot.errors.push(err.clone());
                     }
                 }
             } else {
@@ -2295,7 +2341,6 @@ impl State {
         if results.is_empty() {
             return false;
         }
-        let lang = self.appearance.language;
         let mut changed = false;
         for res in results {
             match res.outcome {
@@ -2330,7 +2375,7 @@ impl State {
                         doc.refresh_single_block_metadata(res.block_id);
                         doc.mark_block_modified(res.block_id);
                         doc.commit_edit_snapshot(res.block_id, Some((r, c)), false);
-                        self.error = None;
+                        self.errors.clear_for_clipboard_image(res.tab_id);
                         changed = true;
                     } else {
                         if find_rich_block_mut(&mut doc.blocks, res.block_id).is_none() {
@@ -2358,12 +2403,16 @@ impl State {
                         }
                         doc.mark_block_modified(res.block_id);
                         doc.commit_edit_snapshot(res.block_id, None, false);
-                        self.error = None;
+                        self.errors.clear_for_clipboard_image(res.tab_id);
                         changed = true;
                     }
                 }
                 Err(err) => {
-                    self.error = Some(error_save_clipboard_image(lang, &err));
+                    self.push_error(AppError::save_clipboard_image(
+                        res.doc_path,
+                        &err,
+                        res.tab_id,
+                    ));
                     changed = true;
                 }
             }
@@ -2668,7 +2717,6 @@ impl State {
         self.active = (self.active as isize + delta).rem_euclid(len as isize) as usize;
         self.sync_active_document_text_scale();
         self.sync_auto_folder_root();
-        self.error = None;
     }
 
     pub(crate) fn open_document_in_tab(&mut self, doc: OpenDocument) {
@@ -2771,7 +2819,7 @@ impl State {
             self.sidebar_mode = SidebarMode::Files;
             self.persist_config();
         }
-        self.error = None;
+        self.errors.clear_open_dialog();
     }
 
     pub(crate) fn sync_auto_folder_root(&mut self) {
@@ -2827,11 +2875,12 @@ impl State {
         };
         match create_new_markdown_file(&root) {
             Ok(path) => {
+                self.errors.clear_create_file(&root);
                 self.refresh_folder_tree();
                 load_file(self, &path);
             }
             Err(e) => {
-                self.error = Some(error_create_file(self.appearance.language, &e));
+                self.push_error(AppError::create_file(root, &e));
             }
         }
     }
@@ -2957,7 +3006,7 @@ pub(crate) fn load_file_with_persist_policy_and_scope(
             OpenPersistPolicy::Immediate => s.persist_config(),
             OpenPersistPolicy::Batch(batch_id) => s.note_open_batch_sync_loaded(batch_id),
         }
-        s.error = None;
+        s.errors.clear_for_path(path);
         return true;
     }
 
@@ -2994,11 +3043,11 @@ pub(crate) fn load_file_with_persist_policy_and_scope(
                 OpenPersistPolicy::Immediate => s.persist_config(),
                 OpenPersistPolicy::Batch(batch_id) => s.note_open_batch_sync_loaded(batch_id),
             }
-            s.error = None;
+            s.errors.clear_for_path(path);
             true
         }
         Err(e) => {
-            s.error = Some(error_read_file(s.appearance.language, &file_name(path), &e));
+            s.push_error(AppError::read_file(path.to_path_buf(), &e, None, false));
             false
         }
     }
@@ -3022,9 +3071,14 @@ pub(crate) fn open_initial_paths(s: &mut State, paths: &[PathBuf]) {
 
 pub(crate) fn open_dialog_result(s: &mut State, result: FileDialogResult) {
     match result {
-        Ok(Some(path)) => load_file(s, &path),
+        Ok(Some(path)) => {
+            s.errors.clear_open_dialog();
+            load_file(s, &path);
+        }
         Ok(None) => {}
-        Err(e) => s.error = Some(error_open_dialog(s.appearance.language, &e)),
+        Err(e) => {
+            s.push_error(AppError::open_dialog(&e));
+        }
     }
 }
 
@@ -3032,12 +3086,14 @@ pub(crate) fn open_folder_dialog_result(s: &mut State, result: FileDialogResult)
     match result {
         Ok(Some(path)) => s.open_folder(&path),
         Ok(None) => {}
-        Err(e) => s.error = Some(error_open_dialog(s.appearance.language, &e)),
+        Err(e) => {
+            s.push_error(AppError::open_dialog(&e));
+        }
     }
 }
 
 pub(crate) fn request_open_file(s: &mut State, tx: &mut Tx) {
-    s.error = None;
+    s.errors.clear_open_dialog();
     let t = strings(s.appearance.language);
     let options = FileDialogOptions {
         title: t.open_markdown_title.into(),
@@ -3056,7 +3112,7 @@ pub(crate) fn request_open_file(s: &mut State, tx: &mut Tx) {
 }
 
 pub(crate) fn request_open_folder(s: &mut State, tx: &mut Tx) {
-    s.error = None;
+    s.errors.clear_open_dialog();
     let t = strings(s.appearance.language);
     let options = FileDialogOptions {
         title: t.open_folder_title.into(),
@@ -3069,7 +3125,7 @@ pub(crate) fn request_open_folder(s: &mut State, tx: &mut Tx) {
 
 pub(crate) fn open_blank_document(s: &mut State) {
     s.open_document_in_tab(OpenDocument::blank());
-    s.error = None;
+    s.errors.clear();
 }
 
 pub(crate) fn enqueue_document_save_for_tab(
@@ -3131,13 +3187,13 @@ pub(crate) fn save_dialog_result_for_tab(
         }
         Err(e) => {
             s.pending_after_save = None;
-            s.error = Some(error_save_dialog(s.appearance.language, &e));
+            s.push_error(AppError::save_dialog(tab_id, &e));
         }
     }
 }
 
 pub(crate) fn request_save_as_for_tab(s: &mut State, tab_id: u64, tx: &mut Tx) {
-    s.error = None;
+    s.errors.clear_for_tab_save(tab_id);
     let lang = s.appearance.language;
     let t = strings(lang);
     let doc_ref = s.find_tab_any_window(tab_id).and_then(Tab::as_document);
@@ -3268,15 +3324,11 @@ pub(crate) fn reload_tab_from_disk_force(s: &mut State, tab_id: u64, tx: &mut Tx
                     doc.scroll_to_current_find_match(tx);
                 }
             }
-            s.error = None;
+            s.errors.clear_for_path(&path);
             true
         }
         Err(e) => {
-            s.error = Some(error_read_file(
-                s.appearance.language,
-                &file_name(&path),
-                &e,
-            ));
+            s.push_error(AppError::read_file(path, &e, Some(tab_id), true));
             false
         }
     }
