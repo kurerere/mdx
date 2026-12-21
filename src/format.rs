@@ -12,7 +12,7 @@ use rune_kit::Kit;
 
 use crate::app::OverlayKind;
 use crate::doc_store::BlockStore;
-use crate::i18n::{Language, error_save_clipboard_image, strings};
+use crate::i18n::{Language, strings};
 use crate::rich_md::{EditorBlock, RichBlockKind};
 use crate::table::cell_key;
 use crate::{DocumentMode, State};
@@ -324,6 +324,10 @@ fn save_pasted_png_with_millis(
 pub(crate) enum SmartPasteOutcome {
     NotHandled,
     Applied,
+    DeferredImageSave {
+        image: rune::clipboard::ClipboardImage,
+        doc_path: PathBuf,
+    },
     Error(String),
 }
 
@@ -352,13 +356,9 @@ pub(crate) fn handle_smart_paste(
         let Some(doc_path) = doc_path else {
             return SmartPasteOutcome::Error(strings(lang).paste_image_save_first.into());
         };
-        return match save_pasted_png(image.png(), doc_path) {
-            Ok(saved) => {
-                let md = markdown_image_for_path(&saved, Some(doc_path));
-                edit.insert(&md);
-                SmartPasteOutcome::Applied
-            }
-            Err(e) => SmartPasteOutcome::Error(error_save_clipboard_image(lang, &e)),
+        return SmartPasteOutcome::DeferredImageSave {
+            image: image.clone(),
+            doc_path: doc_path.to_path_buf(),
         };
     }
 
@@ -1080,6 +1080,38 @@ mod tests {
         );
         assert_eq!(outcome, SmartPasteOutcome::Applied);
         assert_eq!(edit.text, "![logo](img/logo.svg)");
+    }
+
+    #[test]
+    fn smart_paste_defers_clipboard_image_save_without_writing_or_mutating_text() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc_path = dir.path().join("note.md");
+        let png = [
+            &b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..],
+            &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0],
+            &[0x1f, 0x15, 0xc4, 0x89],
+        ]
+        .concat();
+        let clip_img = rune::clipboard::ClipboardImage::from_png(png).unwrap();
+        let mut edit = edit_with_selection("hello ", 6..6);
+        let outcome = handle_smart_paste(
+            &mut edit,
+            &ClipboardContent::new("").with_image(clip_img.clone()),
+            Some(&doc_path),
+            Language::En,
+        );
+        assert_eq!(
+            outcome,
+            SmartPasteOutcome::DeferredImageSave {
+                image: clip_img,
+                doc_path: doc_path.clone(),
+            }
+        );
+        assert_eq!(edit.text, "hello ");
+        assert!(
+            !dir.path().join("assets").exists(),
+            "handle_smart_paste must not perform synchronous disk I/O"
+        );
     }
 
     #[test]

@@ -28,6 +28,29 @@ use rune::{
 };
 use rune_kit::{FieldMetrics, Kit, Markdown, ScrollBar, TextAreaMetrics, glyphs};
 
+#[cfg(test)]
+std::thread_local! {
+    static PREVIEW_ROW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PREVIEW_BUILT_BLOCK_IDS: std::cell::RefCell<Vec<u64>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_preview_row_build_counter() {
+    PREVIEW_ROW_BUILDS.with(|c| c.set(0));
+    PREVIEW_BUILT_BLOCK_IDS.with(|ids| ids.borrow_mut().clear());
+}
+
+#[cfg(test)]
+pub(crate) fn preview_row_build_count() -> usize {
+    PREVIEW_ROW_BUILDS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn preview_built_block_ids() -> Vec<u64> {
+    PREVIEW_BUILT_BLOCK_IDS.with(|ids| ids.borrow().clone())
+}
+
 fn record_rich_field_layout(
     s: &mut State,
     doc_tab_id: u64,
@@ -331,8 +354,9 @@ fn rich_focused_field(
                 doc.commit_edit_snapshot(block_id, None, !full_refresh);
             }
         })
-        .on_input_paste(move |s: &mut State, content, _| {
+        .on_input_paste(move |s: &mut State, content, tx| {
             let lang = s.appearance.language;
+            let tab_id = s.active_tab().id;
             let doc_path = s
                 .active_document()
                 .and_then(|d| d.path().map(ToOwned::to_owned));
@@ -340,11 +364,15 @@ fn rich_focused_field(
                 return false;
             };
             doc.ensure_edit_snapshot(block_id, None);
-            let outcome = {
+            let (outcome, insert_offset) = {
                 let Some((_, _, edit)) = find_rich_block_mut(&mut doc.blocks, block_id) else {
                     return false;
                 };
-                handle_smart_paste(edit, content, doc_path.as_deref(), lang)
+                let insert_offset = edit.anchor.min(edit.focus).min(edit.text.len());
+                (
+                    handle_smart_paste(edit, content, doc_path.as_deref(), lang),
+                    insert_offset,
+                )
             };
             match outcome {
                 SmartPasteOutcome::NotHandled => false,
@@ -364,6 +392,20 @@ fn rich_focused_field(
                     doc.mark_block_modified(block_id);
                     doc.commit_edit_snapshot(block_id, None, false);
                     s.error = None;
+                    true
+                }
+                SmartPasteOutcome::DeferredImageSave { image, doc_path } => {
+                    s.enqueue_pasted_image_save(
+                        crate::app::PendingImageSave {
+                            tab_id,
+                            block_id,
+                            table_cell: None,
+                            insert_offset,
+                            doc_path,
+                            image,
+                        },
+                        tx,
+                    );
                     true
                 }
                 SmartPasteOutcome::Error(msg) => {
@@ -1023,7 +1065,6 @@ pub(crate) fn block_handle_top_offset(block: &EditorBlock) -> f32 {
 pub(crate) struct GutterBlockSpec {
     pub(crate) doc_tab_id: u64,
     pub(crate) block_id: u64,
-    pub(crate) block_idx: usize,
     pub(crate) is_heading: bool,
     pub(crate) badge: &'static str,
     pub(crate) top_gap: f32,
@@ -1044,7 +1085,6 @@ pub(crate) fn render_block_with_gutter(
     let GutterBlockSpec {
         doc_tab_id,
         block_id,
-        block_idx,
         is_heading,
         badge,
         top_gap,
@@ -1060,7 +1100,7 @@ pub(crate) fn render_block_with_gutter(
 
     let add_btn = crate::ui::focusable_button_ring(
         hit_target(icon(&glyphs::PLUS, 12.0).color(c.icon_muted).a11y_hidden())
-            .key(format!("block-add-{block_idx}"))
+            .key(format!("block-add-{block_id}"))
             .role("button")
             .label(t.insert_block_below)
             .help(t.insert_block_below)
@@ -1097,7 +1137,7 @@ pub(crate) fn render_block_with_gutter(
     let drag_btn = crate::ui::focusable_button_ring(
         ensure_min_target(
             row()
-                .key(format!("block-drag-{block_idx}"))
+                .key(format!("block-drag-{block_id}"))
                 .role("button")
                 .label(t.block_actions_and_drag)
                 .help(t.block_drag_help)
@@ -1131,17 +1171,21 @@ pub(crate) fn render_block_with_gutter(
             {
                 if doc.block_menu == Some(pos) {
                     doc.block_menu = None;
-                    Some((pos, None))
+                    Some(None)
                 } else {
                     let first_item = doc.open_block_menu(pos);
-                    Some((pos, first_item))
+                    Some(first_item)
                 }
             } else {
                 None
             };
-            if let Some((pos, first_item)) = action {
+            if let Some(first_item) = action {
                 if let Some(first_item) = first_item {
-                    s.push_overlay_focus(OverlayKind::BlockMenu, format!("block-drag-{pos}"), true);
+                    s.push_overlay_focus(
+                        OverlayKind::BlockMenu,
+                        format!("block-drag-{block_id}"),
+                        true,
+                    );
                     tx.focus(first_item, true);
                 } else {
                     s.clear_overlay_focus(OverlayKind::BlockMenu);
@@ -1214,7 +1258,7 @@ pub(crate) fn render_block_with_gutter(
                     } else if let Some(first_item) = doc.open_block_menu(pos) {
                         s.push_overlay_focus(
                             OverlayKind::BlockMenu,
-                            format!("block-drag-{pos}"),
+                            format!("block-drag-{block_id}"),
                             false,
                         );
                         tx.focus(first_item, false);
@@ -1432,7 +1476,7 @@ pub(crate) fn markdown_document(
                     let append_label = strings(lang).insert_block_below;
                     return memo(
                         format!("doc-append-{doc_tab_id}"),
-                        (total, drop_at_end, dark, lang, text_scale_bits),
+                        (drop_at_end, dark, lang, text_scale_bits),
                         || {
                             let append = row_kit.focus_ring(
                                 el().label(append_label)
@@ -1541,8 +1585,6 @@ pub(crate) fn markdown_document(
                         let find_sig = doc.find_replace.block_find_sig(block_id);
                         #[derive(Hash)]
                         struct RowVersion<E> {
-                            idx: usize,
-                            total: usize,
                             block_rev: u64,
                             top_gap_bits: u32,
                             ordered_num: Option<usize>,
@@ -1574,8 +1616,6 @@ pub(crate) fn markdown_document(
                             | (u16::from(gutter_focused_here) << 10)
                             | (u16::from(is_heading) << 11);
                         let version = RowVersion {
-                            idx,
-                            total,
                             block_rev,
                             top_gap_bits: top_gap.to_bits(),
                             ordered_num,
@@ -1592,6 +1632,11 @@ pub(crate) fn markdown_document(
                         };
                         let row_key = format!("doc-row-{doc_tab_id}-{block_id}");
                         let build_row = || {
+                            #[cfg(test)]
+                            {
+                                PREVIEW_ROW_BUILDS.with(|c| c.set(c.get() + 1));
+                                PREVIEW_BUILT_BLOCK_IDS.with(|ids| ids.borrow_mut().push(block_id));
+                            }
                             let inner = match block {
                                 EditorBlock::Rich { kind, edit, .. } => {
                                     let find_linear =
@@ -1708,7 +1753,7 @@ pub(crate) fn markdown_document(
                             };
 
                             let mut content = col()
-                                .key(format!("preview-block-{idx}"))
+                                .key(format!("preview-block-{block_id}"))
                                 .w_full()
                                 .child(inner);
                             if block_selected {
@@ -1734,7 +1779,6 @@ pub(crate) fn markdown_document(
                                 GutterBlockSpec {
                                     doc_tab_id,
                                     block_id,
-                                    block_idx: idx,
                                     is_heading,
                                     badge: block.badge(),
                                     top_gap,
