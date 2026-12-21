@@ -826,6 +826,7 @@ impl BlockSlot {
                 RawBlockSummary::Html => {
                     count_text_stats(raw_source.get(meta.source_range.clone()).unwrap_or(""))
                 }
+                RawBlockSummary::Image { alt, .. } => count_text_stats(alt),
             },
             Self::Edited(block) => match block.as_ref() {
                 EditorBlock::Rich { edit, .. } | EditorBlock::Code { edit, .. } => {
@@ -845,6 +846,7 @@ impl BlockSlot {
                 }
                 EditorBlock::Rule { .. } => DocumentTextStats::default(),
                 EditorBlock::Html { raw, .. } => count_text_stats(raw),
+                EditorBlock::Image { alt, .. } => count_text_stats(alt),
             },
         }
     }
@@ -5267,5 +5269,36 @@ let count = 42;
             );
             table = t;
         }
+    }
+
+    #[test]
+    fn block_store_text_stats_handles_raw_and_edited_image_blocks() {
+        let md = "![架构图 overview](arch.png)\n\n![](empty.png)\n";
+        let mut next_id = 1u64;
+        let mut store = BlockStore::from_markdown(md.to_owned(), &mut next_id);
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.raw_materialization_count(), 0);
+
+        let (per_block, total) = store.all_block_text_stats();
+        assert_eq!(
+            store.raw_materialization_count(),
+            0,
+            "image text_stats must not materialize raw blocks"
+        );
+        // "架构图" (3 CJK) + "overview" (1 word) = 4 words
+        assert_eq!(per_block[0], count_text_stats("架构图 overview"));
+        assert_eq!(per_block[0].words, 4);
+        assert_eq!(per_block[1], DocumentTextStats { words: 0, chars: 0 });
+        assert_eq!(total, per_block[0]);
+
+        let first_id = store.id_at(0).expect("first image block id");
+        if let Some(EditorBlock::Image { alt, .. }) = store.materialize_by_id_mut(first_id) {
+            *alt = "Updated caption".to_owned();
+        }
+        assert_eq!(
+            store.slot_text_stats(0),
+            count_text_stats("Updated caption")
+        );
+        assert_eq!(store.slot_text_stats(0).words, 2);
     }
 }
