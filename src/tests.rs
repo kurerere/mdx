@@ -5407,6 +5407,424 @@ mod suite {
     }
 
     #[test]
+    fn updater_confirm_restart_detects_background_window_dirty_tabs_and_preserves_single_window_close()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut rt = runtime();
+        let release = scene_release_info();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+
+        rt.update(|s, tx| {
+            tx.animated();
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(
+                    "clean active\n".to_owned(),
+                    PathBuf::from("active-clean.md"),
+                ),
+            )];
+            s.active = 0;
+
+            let mut bg_dirty =
+                OpenDocument::file("initial\n".to_owned(), PathBuf::from("bg-dirty.md"));
+            bg_dirty.switch_to_source();
+            bg_dirty.edit.text = "modified in background\n".to_owned();
+            bg_dirty.edit_rev += 1;
+            bg_dirty.cached_dirty = true;
+
+            attach_open_other_window(
+                s,
+                "win-2",
+                vec![
+                    Tab::document(
+                        10,
+                        large_dirty_reconcile_doc(
+                            Some(PathBuf::from("bg-reverted.md")),
+                            true,
+                            false,
+                        ),
+                    ),
+                    Tab::document(11, bg_dirty),
+                ],
+            );
+
+            // Closed background window with dirty tab must be ignored.
+            let mut closed_dirty =
+                OpenDocument::file("closed\n".to_owned(), PathBuf::from("closed-dirty.md"));
+            closed_dirty.switch_to_source();
+            closed_dirty.edit.text = "closed edit\n".to_owned();
+            closed_dirty.edit_rev += 1;
+            closed_dirty.cached_dirty = true;
+            s.other_windows.insert(
+                "win-closed".to_owned(),
+                windows::WindowSlot::with_tabs(vec![Tab::document(20, closed_dirty)], 0),
+            );
+            s.window_meta.insert(
+                "win-closed".to_owned(),
+                windows::WindowMeta {
+                    open: false,
+                    ..Default::default()
+                },
+            );
+
+            s.updater.set_ready_for_test(release.clone());
+            s.updater
+                .set_current_exe_for_test(PathBuf::from("/tmp/fake-mdx"));
+            s.updater.set_restart_runner_for_test(move |_, _, _, _| {
+                calls_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            });
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Single-window close on the clean active window must still close without prompting.
+        let mut close_tx = Tx::default();
+        assert_eq!(
+            handle_close_request(&mut rt.state, &mut close_tx),
+            CloseResponse::Close
+        );
+        assert!(!rt.state.has_unsaved_documents());
+        assert!(rt.state.has_unsaved_documents_any_window());
+
+        // Opening ConfirmRestart reconciles background dirty flags and displays the unsaved warning.
+        click(&mut rt, "update-indicator");
+        assert_eq!(
+            rt.state.updater.dialog,
+            Some(updater::UpdateDialogKind::ConfirmRestart)
+        );
+        assert!(
+            !rt.state.other_windows["win-2"].tabs[0]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+        assert!(
+            !rt.state.other_windows["win-2"].tabs[0]
+                .as_document()
+                .unwrap()
+                .is_dirty()
+        );
+        assert!(
+            rt.find("update-unsaved-warning").is_some(),
+            "ConfirmRestart must show unsaved warning when a background window has dirty tabs"
+        );
+
+        // Clicking Restart Now opens unsaved_confirm_dialog instead of restarting immediately.
+        click(&mut rt, "update-confirm-restart");
+        assert_eq!(rt.state.updater.dialog, None);
+        assert_eq!(
+            rt.state.unsaved_confirm,
+            Some(UnsavedConfirmAction::RestartForUpdate)
+        );
+        assert!(matches!(
+            rt.state.updater.phase,
+            updater::UpdatePhase::ReadyToRestart { .. }
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(rt.find("unsaved-confirm-cancel").is_some());
+        assert!(rt.find("unsaved-confirm-discard").is_some());
+        assert!(rt.find("unsaved-confirm-save").is_some());
+        assert_eq!(
+            rt.state
+                .dirty_tabs_for(UnsavedConfirmAction::RestartForUpdate),
+            vec![11]
+        );
+    }
+
+    #[test]
+    fn updater_restart_save_all_across_windows_and_untitled_then_restarts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let active_path = dir.path().join("active.md");
+        let bg_path = dir.path().join("bg.md");
+        let untitled_path = dir.path().join("untitled-saved.md");
+        std::fs::write(&active_path, "old active\n").expect("seed active");
+        std::fs::write(&bg_path, "old bg\n").expect("seed bg");
+
+        let mut rt = runtime();
+        let release = scene_release_info();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+
+        rt.update(|s, tx| {
+            tx.animated();
+            let mut active_doc = OpenDocument::file("old active\n".to_owned(), active_path.clone());
+            active_doc.switch_to_source();
+            active_doc.edit.text = "new active\n".to_owned();
+            active_doc.edit_rev += 1;
+            active_doc.cached_dirty = true;
+            s.tabs = vec![Tab::document(1, active_doc)];
+            s.active = 0;
+
+            let mut bg_doc = OpenDocument::file("old bg\n".to_owned(), bg_path.clone());
+            bg_doc.switch_to_source();
+            bg_doc.edit.text = "new bg\n".to_owned();
+            bg_doc.edit_rev += 1;
+            bg_doc.cached_dirty = true;
+
+            let mut bg_untitled = OpenDocument::blank();
+            bg_untitled.switch_to_source();
+            bg_untitled.edit.text = "new untitled\n".to_owned();
+            bg_untitled.edit_rev += 1;
+            bg_untitled.cached_dirty = true;
+
+            attach_open_other_window(
+                s,
+                "win-2",
+                vec![Tab::document(10, bg_doc), Tab::document(11, bg_untitled)],
+            );
+
+            s.updater.set_ready_for_test(release.clone());
+            s.updater
+                .set_current_exe_for_test(PathBuf::from("/tmp/fake-mdx"));
+            s.updater.set_restart_runner_for_test(move |_, _, _, _| {
+                calls_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            });
+        });
+        rt.frame(1.0 / 60.0);
+
+        click(&mut rt, "update-indicator");
+        click(&mut rt, "update-confirm-restart");
+        assert_eq!(
+            rt.state.unsaved_confirm,
+            Some(UnsavedConfirmAction::RestartForUpdate)
+        );
+
+        // Selecting Save enqueues file-backed saves across active + background windows first.
+        click(&mut rt, "unsaved-confirm-save");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            rt.state.updater.phase,
+            updater::UpdatePhase::ReadyToRestart { .. }
+        ));
+        let pending = rt
+            .state
+            .pending_after_save
+            .as_ref()
+            .expect("pending_after_save should track file-backed saves");
+        assert_eq!(pending.action, UnsavedConfirmAction::RestartForUpdate);
+        assert_eq!(pending.waiting_saves.len(), 2);
+        assert!(!pending.awaiting_save_as);
+
+        // Complete file-backed saves -> advances to Save As for untitled tab in win-2.
+        rt.update(|s, tx| {
+            s.doc_save_worker.flush();
+            assert!(s.apply_completed_document_saves(tx));
+        });
+        assert_eq!(
+            std::fs::read_to_string(&active_path).unwrap(),
+            "new active\n"
+        );
+        assert_eq!(std::fs::read_to_string(&bg_path).unwrap(), "new bg\n");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            rt.state.updater.phase,
+            updater::UpdatePhase::ReadyToRestart { .. }
+        ));
+        let pending = rt
+            .state
+            .pending_after_save
+            .as_ref()
+            .expect("pending_after_save should await Save As for untitled tab");
+        assert!(pending.waiting_saves.is_empty());
+        assert!(pending.awaiting_save_as);
+        assert_eq!(rt.state.other_windows["win-2"].active, 1);
+
+        // Resolve Save As -> completes untitled save -> invokes confirm_restart.
+        rt.update(|s, tx| {
+            save_dialog_result_for_tab(s, 11, Ok(Some(untitled_path.clone())), tx);
+            s.doc_save_worker.flush();
+            assert!(s.apply_completed_document_saves(tx));
+        });
+        assert_eq!(
+            std::fs::read_to_string(&untitled_path).unwrap(),
+            "new untitled\n"
+        );
+        assert!(rt.state.pending_after_save.is_none());
+        assert!(matches!(
+            rt.state.updater.phase,
+            updater::UpdatePhase::Restarting { .. }
+        ));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut quit_requested = false;
+        while Instant::now() < deadline && !quit_requested {
+            rt.update(|s, tx| {
+                updater::poll_updater(s, 1.0, tx);
+            });
+            if rt.take_shell_request().is_some() {
+                quit_requested = true;
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(quit_requested, "restart must quit after all saves succeed");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn updater_restart_discard_invokes_confirm_restart_immediately_without_saving() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bg_path = dir.path().join("discard-bg.md");
+        std::fs::write(&bg_path, "original\n").expect("seed file");
+
+        let mut rt = runtime();
+        let release = scene_release_info();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+
+        rt.update(|s, tx| {
+            tx.animated();
+            let mut bg_doc = OpenDocument::file("original\n".to_owned(), bg_path.clone());
+            bg_doc.switch_to_source();
+            bg_doc.edit.text = "unsaved edits\n".to_owned();
+            bg_doc.edit_rev += 1;
+            bg_doc.cached_dirty = true;
+            attach_open_other_window(s, "win-2", vec![Tab::document(10, bg_doc)]);
+
+            s.updater.set_ready_for_test(release.clone());
+            s.updater
+                .set_current_exe_for_test(PathBuf::from("/tmp/fake-mdx"));
+            s.updater.set_restart_runner_for_test(move |_, _, _, _| {
+                calls_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            });
+        });
+        rt.frame(1.0 / 60.0);
+
+        click(&mut rt, "update-indicator");
+        click(&mut rt, "update-confirm-restart");
+        click(&mut rt, "unsaved-confirm-discard");
+
+        assert!(matches!(
+            rt.state.updater.phase,
+            updater::UpdatePhase::Restarting { .. }
+        ));
+        assert_eq!(std::fs::read_to_string(&bg_path).unwrap(), "original\n");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut quit_requested = false;
+        while Instant::now() < deadline && !quit_requested {
+            rt.update(|s, tx| {
+                updater::poll_updater(s, 1.0, tx);
+            });
+            if rt.take_shell_request().is_some() {
+                quit_requested = true;
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(quit_requested, "discard must trigger restart and quit");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn updater_restart_cancel_save_as_cancel_and_save_error_preserve_ready_state() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocker_file = dir.path().join("blocker");
+        std::fs::write(&blocker_file, "x").expect("seed blocker");
+        let bad_path = blocker_file.join("cannot-write.md");
+
+        let mut rt = runtime();
+        let release = scene_release_info();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+
+        rt.update(|s, tx| {
+            tx.animated();
+            let mut untitled = OpenDocument::blank();
+            untitled.switch_to_source();
+            untitled.edit.text = "keep me\n".to_owned();
+            untitled.edit_rev += 1;
+            untitled.cached_dirty = true;
+            s.tabs = vec![Tab::document(1, untitled)];
+            s.active = 0;
+
+            s.updater.set_ready_for_test(release.clone());
+            s.updater
+                .set_current_exe_for_test(PathBuf::from("/tmp/fake-mdx"));
+            s.updater.set_restart_runner_for_test(move |_, _, _, _| {
+                calls_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            });
+        });
+        rt.frame(1.0 / 60.0);
+
+        // 1. Cancel in unsaved_confirm_dialog restores focus and keeps ReadyToRestart.
+        click(&mut rt, "update-indicator");
+        click(&mut rt, "update-confirm-restart");
+        click(&mut rt, "unsaved-confirm-cancel");
+        assert_eq!(rt.state.unsaved_confirm, None);
+        assert!(rt.state.pending_after_save.is_none());
+        assert!(matches!(
+            rt.state.updater.phase,
+            updater::UpdatePhase::ReadyToRestart { .. }
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("update-indicator"));
+        assert_eq!(rt.state.active_document().unwrap().edit.text, "keep me\n");
+
+        // 2. Canceling Save As clears pending_after_save and preserves ReadyToRestart + edits.
+        click(&mut rt, "update-indicator");
+        click(&mut rt, "update-confirm-restart");
+        click(&mut rt, "unsaved-confirm-save");
+        assert!(
+            rt.state
+                .pending_after_save
+                .as_ref()
+                .is_some_and(|p| p.awaiting_save_as)
+        );
+        rt.update(|s, tx| {
+            save_dialog_result_for_tab(s, 1, Ok(None), tx);
+        });
+        assert!(rt.state.pending_after_save.is_none());
+        assert!(matches!(
+            rt.state.updater.phase,
+            updater::UpdatePhase::ReadyToRestart { .. }
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(rt.state.active_document().unwrap().edit.text, "keep me\n");
+
+        // 3. File save error clears pending_after_save, sets error, and keeps ReadyToRestart.
+        rt.update(|s, _| {
+            let mut bad_doc = OpenDocument::file("old\n".to_owned(), bad_path.clone());
+            bad_doc.switch_to_source();
+            bad_doc.edit.text = "unsaved bad\n".to_owned();
+            bad_doc.edit_rev += 1;
+            bad_doc.cached_dirty = true;
+            s.tabs = vec![Tab::document(2, bad_doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "update-indicator");
+        click(&mut rt, "update-confirm-restart");
+        click(&mut rt, "unsaved-confirm-save");
+        rt.update(|s, tx| {
+            s.doc_save_worker.flush();
+            assert!(s.apply_completed_document_saves(tx));
+        });
+        assert!(rt.state.error.is_some());
+        assert!(rt.state.pending_after_save.is_none());
+        assert!(matches!(
+            rt.state.updater.phase,
+            updater::UpdatePhase::ReadyToRestart { .. }
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(rt.take_shell_request().is_none());
+    }
+
+    #[test]
     fn typing_hash_then_numbered_list_creates_heading_list_and_continues_on_enter() {
         let path = temp_markdown("heading-list-flow", "# Doc\n");
         let mut rt = runtime();
@@ -13222,15 +13640,15 @@ let c = 3;
             );
         }
 
-        // Opening N new files across T open tabs should canonicalize each
-        // incoming path at most once (O(N), not O(N * T)).
+        // Opening N new files across T open tabs with cached canonical paths
+        // should perform zero UI-thread canonicalize calls (canonicalization
+        // happens on DocumentIoWorker).
         let before_new = windows::canonicalize_count_on_current_thread();
         windows::open_external_paths(&mut state, &new_files, &mut tx);
-        let ui_canon_calls = windows::canonicalize_count_on_current_thread() - before_new;
-        assert!(
-            ui_canon_calls <= new_files.len(),
-            "expected at most {} UI-thread canonicalize calls, got {ui_canon_calls}",
-            new_files.len()
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_new,
+            "open_external_paths with clean tabs must perform zero UI-thread canonicalize calls"
         );
         state.doc_io_worker.flush();
         let before_apply_new = windows::canonicalize_count_on_current_thread();
@@ -13252,8 +13670,7 @@ let c = 3;
         );
         assert_eq!(state.tabs.len(), initial_files.len() + new_files.len());
 
-        // Clean-tab load_file_with_persist_policy must check is_dirty before path matching
-        // and perform zero UI-thread canonicalize calls.
+        // Clean-tab load_file_with_persist_policy must perform zero UI-thread canonicalize calls.
         let extra = dir.path().join("extra.md");
         std::fs::write(&extra, "# Extra\n").expect("write extra");
         let before_clean_load = windows::canonicalize_count_on_current_thread();
@@ -13270,6 +13687,41 @@ let c = 3;
         state.doc_io_worker.flush();
         assert!(state.apply_completed_document_io(&mut tx));
         assert_eq!(state.tabs.len(), initial_files.len() + new_files.len() + 1);
+
+        // With a dirty tab open, opening a batch of new files via open_external_paths
+        // and load_file_with_persist_policy must still perform zero UI-thread canonicalize calls.
+        {
+            let doc = state.tabs[0].as_document_mut().unwrap();
+            doc.mode = DocumentMode::Source;
+            doc.edit.text = "# Dirty edit\n".to_owned();
+            doc.edit_rev += 1;
+            doc.cached_dirty = true;
+        }
+        let mut dirty_batch_files = Vec::new();
+        for i in 0..8 {
+            let p = dir.path().join(format!("dirty-batch-{i}.md"));
+            std::fs::write(&p, format!("# Dirty Batch {i}\n")).expect("write dirty batch");
+            dirty_batch_files.push(p);
+        }
+        let before_dirty_batch = windows::canonicalize_count_on_current_thread();
+        windows::open_external_paths(&mut state, &dirty_batch_files, &mut tx);
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_dirty_batch,
+            "open_external_paths with a dirty tab open must perform zero UI-thread canonicalize calls"
+        );
+        state.doc_io_worker.flush();
+        let before_apply_dirty_batch = windows::canonicalize_count_on_current_thread();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_apply_dirty_batch,
+            "apply_completed_document_io with a dirty tab open must perform zero UI-thread canonicalize calls"
+        );
+        assert_eq!(
+            state.tabs.len(),
+            initial_files.len() + new_files.len() + 1 + dirty_batch_files.len()
+        );
     }
 
     #[test]
@@ -13311,12 +13763,39 @@ let c = 3;
             std::fs::canonicalize(&real_doc).ok().as_deref()
         );
 
-        // open_external_paths with alias (and symlink on unix) deduplicates to the existing tab.
+        // open_external_paths with alias (and symlink on unix) deduplicates via worker
+        // with zero UI-thread canonicalize calls.
+        let before_alias = windows::canonicalize_count_on_current_thread();
         windows::open_external_paths(&mut state, std::slice::from_ref(&alias_doc), &mut tx);
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_alias,
+            "open_external_paths alias enqueue must not canonicalize on UI thread"
+        );
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_alias,
+            "open_external_paths alias completion must not canonicalize on UI thread"
+        );
         assert_eq!(state.tabs.len(), 1);
         #[cfg(unix)]
         {
+            let before_link = windows::canonicalize_count_on_current_thread();
             windows::open_external_paths(&mut state, std::slice::from_ref(&link_doc), &mut tx);
+            assert_eq!(
+                windows::canonicalize_count_on_current_thread(),
+                before_link,
+                "open_external_paths symlink enqueue must not canonicalize on UI thread"
+            );
+            state.doc_io_worker.flush();
+            assert!(state.apply_completed_document_io(&mut tx));
+            assert_eq!(
+                windows::canonicalize_count_on_current_thread(),
+                before_link,
+                "open_external_paths symlink completion must not canonicalize on UI thread"
+            );
             assert_eq!(state.tabs.len(), 1);
         }
 
@@ -13375,28 +13854,206 @@ let c = 3;
         assert_eq!(state.tabs.len(), 2);
         assert_eq!(state.active, 1);
 
-        let jobs_before = state.doc_io_worker.jobs_completed();
-        let before_dirty = windows::canonicalize_count_on_current_thread();
+        // Dirty tab: exact raw path activates immediately without worker I/O or UI canonicalize.
+        let jobs_before_raw = state.doc_io_worker.jobs_completed();
+        let before_dirty_raw = windows::canonicalize_count_on_current_thread();
         assert!(load_file_with_persist_policy(
             &mut state,
-            &alias_doc,
+            clean_target,
             OpenPersistPolicy::None
         ));
-        assert!(
-            windows::canonicalize_count_on_current_thread() - before_dirty <= 1,
-            "dirty-tab alias match should canonicalize incoming path at most once"
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_dirty_raw,
+            "exact raw-path dirty-tab match must not canonicalize on UI thread"
+        );
+        assert_eq!(state.active, 0, "should activate the dirty tab");
+        assert!(!state.doc_io_worker.has_pending_or_in_flight());
+        assert_eq!(state.doc_io_worker.jobs_completed(), jobs_before_raw);
+
+        // Dirty tab: alias/symlink resolves on worker with zero UI canonicalize and
+        // activates the dirty tab on completion without overwriting unsaved edits.
+        state.active = 1;
+        let before_dirty_alias = windows::canonicalize_count_on_current_thread();
+        assert!(load_file_with_persist_policy(
+            &mut state,
+            &real_doc,
+            OpenPersistPolicy::None
+        ));
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_dirty_alias,
+            "dirty-tab alias enqueue must not canonicalize on UI thread"
+        );
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_dirty_alias,
+            "dirty-tab alias completion must not canonicalize on UI thread"
         );
         assert_eq!(state.active, 0, "should activate the dirty tab");
         assert_eq!(state.tabs.len(), 2);
-        assert!(
-            !state.doc_io_worker.has_pending_or_in_flight(),
-            "dirty-tab activation must not enqueue disk I/O"
-        );
-        assert_eq!(state.doc_io_worker.jobs_completed(), jobs_before);
         assert_eq!(
             state.tabs[0].as_document().unwrap().markdown_text(),
             "# Unsaved Edits\n"
         );
+    }
+
+    #[test]
+    fn cross_window_symlink_and_alias_deduplicates_on_worker_completion() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).expect("create sub dir");
+
+        let main_doc = dir.path().join("main.md");
+        let win2_other = dir.path().join("win2-other.md");
+        let real_doc = dir.path().join("shared.md");
+        std::fs::write(&main_doc, "# Main\n").expect("write main");
+        std::fs::write(&win2_other, "# Win2 Other\n").expect("write win2 other");
+        std::fs::write(&real_doc, "# Shared\n").expect("write shared");
+
+        let alias_doc = sub.join("..").join("shared.md");
+        #[cfg(unix)]
+        let link_doc = {
+            let link = dir.path().join("shared-link.md");
+            std::os::unix::fs::symlink(&real_doc, &link).expect("create symlink");
+            link
+        };
+
+        let mut state = State {
+            force_async_doc_io: true,
+            ..Default::default()
+        };
+        let mut tx = Tx::default();
+
+        // Open main_doc in primary window.
+        assert!(load_file_with_persist_policy(
+            &mut state,
+            &main_doc,
+            OpenPersistPolicy::None
+        ));
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(state.tabs.len(), 1);
+
+        // Attach a second open window ("win-2") with win2_other (active=0) and real_doc (idx=1).
+        let win2_tabs = vec![
+            Tab::document(
+                state.alloc_tab_id(),
+                OpenDocument::file_with_canonical_path(
+                    "# Win2 Other\n".to_owned(),
+                    win2_other.clone(),
+                    windows::canonicalize_path(&win2_other),
+                    1.0,
+                ),
+            ),
+            Tab::document(
+                state.alloc_tab_id(),
+                OpenDocument::file_with_canonical_path(
+                    "# Shared\n".to_owned(),
+                    real_doc.clone(),
+                    windows::canonicalize_path(&real_doc),
+                    1.0,
+                ),
+            ),
+        ];
+        attach_open_other_window(&mut state, "win-2", win2_tabs);
+        state.note_window_focus(windows::PRIMARY_WINDOW_KEY);
+        assert_eq!(
+            state.most_recent_open_window().as_deref(),
+            Some(windows::PRIMARY_WINDOW_KEY)
+        );
+
+        // Open alias (and symlink on unix) via open_external_paths: must perform zero UI
+        // canonicalize calls, focus win-2 at tab 1, and not duplicate into main.
+        let before_alias = windows::canonicalize_count_on_current_thread();
+        windows::open_external_paths(&mut state, std::slice::from_ref(&alias_doc), &mut tx);
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_alias,
+            "cross-window alias open_external_paths must not canonicalize on UI thread"
+        );
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_alias,
+            "cross-window alias completion must not canonicalize on UI thread"
+        );
+        assert_eq!(
+            state.tabs.len(),
+            1,
+            "must not open duplicate in primary window"
+        );
+        assert_eq!(
+            state.most_recent_open_window().as_deref(),
+            Some("win-2"),
+            "must focus win-2 on cross-window alias match"
+        );
+        assert_eq!(state.other_windows["win-2"].active, 1);
+        assert!(state.pending_open_batches.is_empty());
+
+        // Mark real_doc in win-2 dirty, reset active tab and focus back to main, then
+        // open via symlink (or alias on non-unix) and verify dirty edits stay intact.
+        {
+            let doc = state.other_windows.get_mut("win-2").unwrap().tabs[1]
+                .as_document_mut()
+                .unwrap();
+            doc.mode = DocumentMode::Source;
+            doc.edit.text = "# Dirty In Win 2\n".to_owned();
+            doc.edit_rev += 1;
+            doc.cached_dirty = true;
+        }
+        state.other_windows.get_mut("win-2").unwrap().active = 0;
+        state.note_window_focus(windows::PRIMARY_WINDOW_KEY);
+
+        #[cfg(unix)]
+        let cross_target = &link_doc;
+        #[cfg(not(unix))]
+        let cross_target = &alias_doc;
+
+        let before_dirty_cross = windows::canonicalize_count_on_current_thread();
+        windows::open_external_paths(&mut state, std::slice::from_ref(cross_target), &mut tx);
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_dirty_cross
+        );
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_dirty_cross
+        );
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(state.most_recent_open_window().as_deref(), Some("win-2"));
+        assert_eq!(state.other_windows["win-2"].active, 1);
+        assert_eq!(
+            state.other_windows["win-2"].tabs[1]
+                .as_document()
+                .unwrap()
+                .markdown_text(),
+            "# Dirty In Win 2\n"
+        );
+        assert!(state.pending_open_batches.is_empty());
+
+        // Missing file in open_external_paths reports read error and finalizes batch cleanly.
+        let missing = dir.path().join("does-not-exist.md");
+        state.note_window_focus(windows::PRIMARY_WINDOW_KEY);
+        let before_missing = windows::canonicalize_count_on_current_thread();
+        windows::open_external_paths(&mut state, std::slice::from_ref(&missing), &mut tx);
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_missing
+        );
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_missing
+        );
+        assert!(state.error.is_some());
+        assert!(state.pending_open_batches.is_empty());
     }
 
     #[test]
@@ -13443,8 +14100,19 @@ let c = 3;
             std::fs::canonicalize(&saved_path).ok().as_deref()
         );
 
-        // Opening via alias deduplicates to the saved tab.
+        // Opening via alias deduplicates to the saved tab via worker with zero UI canonicalize.
+        let before_alias = windows::canonicalize_count_on_current_thread();
         windows::open_external_paths(&mut state, std::slice::from_ref(&alias_path), &mut tx);
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_alias
+        );
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_alias
+        );
         assert_eq!(state.tabs.len(), 1);
 
         // Saving a second tab onto the alias path removes the duplicate tab with zero UI canonicalize.
@@ -20002,6 +20670,163 @@ let c = 3;
     }
 
     #[test]
+    fn table_inline_format_shortcuts_record_table_cell_history_with_zero_table_clones() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(
+                    "| H1 | H2 | H3 |\n|:--|:--|:--|\n| a1 | target | c1 |\n| a2 | b2 | c2 |\n"
+                        .to_owned(),
+                    PathBuf::from("table-fmt-shortcut.md"),
+                ),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let table_id = open_document(&rt.state)
+            .blocks
+            .first_table_id()
+            .expect("document has table");
+        let cell_has_mark = |rt: &Runtime<State>, mark: rune::Mark| -> bool {
+            open_document(&rt.state)
+                .blocks
+                .with_block_by_id(
+                    table_id,
+                    open_document(&rt.state).focused_block,
+                    |b| match b {
+                        EditorBlock::Table { table, .. } => {
+                            table.cell(1, 1).is_some_and(|cell| cell.has_mark(&mark))
+                        }
+                        _ => unreachable!(),
+                    },
+                )
+                .unwrap_or(false)
+        };
+
+        // Focus cell (1, 1) and select its full text ("target").
+        click(&mut rt, &table::cell_key(table_id, 1, 1));
+        rt.key(KeyEvent {
+            key: Key::Command('a'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+
+        let shortcuts = [
+            (
+                KeyEvent {
+                    key: Key::Command('b'),
+                    mods: Mods {
+                        cmd: true,
+                        ..Mods::default()
+                    },
+                },
+                rune::Mark::Bold,
+                "Cmd+B (bold)",
+            ),
+            (
+                KeyEvent {
+                    key: Key::Command('i'),
+                    mods: Mods {
+                        cmd: true,
+                        ..Mods::default()
+                    },
+                },
+                rune::Mark::Italic,
+                "Cmd+I (italic)",
+            ),
+            (
+                KeyEvent {
+                    key: Key::Command('e'),
+                    mods: Mods {
+                        cmd: true,
+                        ..Mods::default()
+                    },
+                },
+                rune::Mark::Code,
+                "Cmd+E (code)",
+            ),
+            (
+                KeyEvent {
+                    key: Key::Command('x'),
+                    mods: Mods {
+                        cmd: true,
+                        shift: true,
+                        ..Mods::default()
+                    },
+                },
+                rune::Mark::Strike,
+                "Cmd+Shift+X (strikethrough)",
+            ),
+        ];
+
+        crate::table::reset_table_clone_counters();
+        for (idx, (ev, mark, label)) in shortcuts.iter().enumerate() {
+            rt.key(ev.clone());
+            rt.frame(1.0 / 60.0);
+            assert_eq!(
+                crate::table::table_state_clones(),
+                0,
+                "{label} must not clone TableEditState"
+            );
+            assert!(
+                cell_has_mark(&rt, mark.clone()),
+                "{label} must apply mark to cell (1, 1)"
+            );
+            assert_eq!(
+                open_document(&rt.state).history.undo_len(),
+                idx + 1,
+                "{label} must push a non-coalescing history entry"
+            );
+            assert!(
+                matches!(
+                    open_document(&rt.state).history.top_undo_op(),
+                    Some(crate::history::HistoryOp::TableCell {
+                        block_id,
+                        cell: (1, 1),
+                        ..
+                    }) if *block_id == table_id
+                ),
+                "{label} must record HistoryOp::TableCell for (1, 1)"
+            );
+        }
+
+        // Undo each formatting step in reverse order without cloning TableEditState.
+        for (_, mark, label) in shortcuts.iter().rev() {
+            rt.update(|s, tx| assert!(open_document_mut(s).apply_undo(tx)));
+            rt.frame(1.0 / 60.0);
+            assert!(
+                !cell_has_mark(&rt, mark.clone()),
+                "undo of {label} must remove mark"
+            );
+            assert_eq!(
+                crate::table::table_state_clones(),
+                0,
+                "undo of {label} must not clone TableEditState"
+            );
+        }
+
+        // Redo each formatting step cleanly without cloning TableEditState.
+        for (_, mark, label) in &shortcuts {
+            rt.update(|s, tx| assert!(open_document_mut(s).apply_redo(tx)));
+            rt.frame(1.0 / 60.0);
+            assert!(
+                cell_has_mark(&rt, mark.clone()),
+                "redo of {label} must restore mark"
+            );
+            assert_eq!(
+                crate::table::table_state_clones(),
+                0,
+                "redo of {label} must not clone TableEditState"
+            );
+        }
+    }
+
+    #[test]
     fn header_only_table_navigation_snapshots_only_when_appending_first_body_row() {
         let mut rt = runtime();
         rt.update(|s, _| {
@@ -21031,5 +21856,175 @@ Tail paragraph
             },
         );
         assert_eq!(open_document(&rt.state).edit.text, "See ");
+    }
+
+    #[test]
+    fn drop_hover_over_open_document_triggers_zero_view_rebuilds() {
+        let mut rt = runtime();
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.active_document().is_some());
+        assert!(!rt.state.drag_over);
+
+        // 12 enter/leave cycles = 24 drop-hover callbacks (12 true + 12 false) over an open document.
+        reset_view_rebuild_count();
+        for _ in 0..12 {
+            rt.drag_files(vec![PathBuf::from("hover.md")], Some((500.0, 360.0)));
+            rt.frame(0.001);
+            rt.drag_files_leave();
+            rt.frame(0.001);
+        }
+        let open_doc_rebuilds = view_rebuild_count();
+        assert_eq!(
+            open_doc_rebuilds, 0,
+            "24 drop-hover events over an open document must schedule zero view rebuilds, got {open_doc_rebuilds}"
+        );
+        assert!(
+            !rt.state.drag_over,
+            "drag_over must remain false while hovering over an open document"
+        );
+
+        // Repeated identical true and false events over an open document also trigger zero rebuilds.
+        reset_view_rebuild_count();
+        for _ in 0..24 {
+            rt.drag_files(vec![PathBuf::from("hover.md")], Some((500.0, 360.0)));
+            rt.frame(0.001);
+        }
+        for _ in 0..24 {
+            rt.drag_files_leave();
+            rt.frame(0.001);
+        }
+        assert_eq!(
+            view_rebuild_count(),
+            0,
+            "repeated drop-hover true/false events over an open document must schedule zero view rebuilds"
+        );
+        assert!(!rt.state.drag_over);
+
+        // Dropping a file onto the open document still opens it via on_drop_files.
+        let path = temp_markdown("open-doc-drop", "# Dropped onto open doc\n");
+        let tabs_before = rt.state.tabs.len();
+        rt.drop_files(vec![path.clone()], Some((500.0, 360.0)));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(rt.state.tabs.len(), tabs_before + 1);
+        assert!(!rt.state.drag_over);
+    }
+
+    #[test]
+    fn drop_hover_over_open_document_clears_stale_drag_over_and_avoids_rebuilds() {
+        let path = temp_markdown("drop-hover-stale-open", "# Opened while hovering\n");
+        let mut rt = runtime();
+        close_active_tab_button(&mut rt);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.active_document().is_none());
+
+        // Enter drop-hover on the empty state so drag_over becomes true.
+        rt.drag_files(vec![PathBuf::from("hover.md")], Some((500.0, 360.0)));
+        rt.frame(0.001);
+        assert!(rt.state.drag_over);
+        assert!(rt.find("drop-indicator").is_some());
+
+        // Open a document while drag_over is true -> clears drag_over immediately.
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.001);
+        std::fs::remove_file(&path).unwrap();
+        assert!(rt.state.active_document().is_some());
+        assert!(
+            !rt.state.drag_over,
+            "opening a document while drag_over is true must clear drag_over"
+        );
+
+        // Subsequent drag-hover leave/enter over the open document triggers zero rebuilds
+        // once the empty-state hover target is cleared.
+        rt.drag_files_leave();
+        rt.frame(0.001);
+        reset_view_rebuild_count();
+        for _ in 0..12 {
+            rt.drag_files(vec![PathBuf::from("hover.md")], Some((500.0, 360.0)));
+            rt.frame(0.001);
+            rt.drag_files_leave();
+            rt.frame(0.001);
+        }
+        assert_eq!(
+            view_rebuild_count(),
+            0,
+            "drop-hover over an open document must schedule zero view rebuilds"
+        );
+        assert!(!rt.state.drag_over);
+
+        // Closing the tab returns to empty state without a stuck drop-indicator.
+        close_active_tab_button(&mut rt);
+        assert!(rt.state.active_document().is_none());
+        assert!(!rt.state.drag_over);
+        assert!(rt.find("drop-indicator").is_none());
+    }
+
+    #[test]
+    fn drop_hover_on_empty_state_rebuilds_only_on_transitions() {
+        let mut rt = runtime();
+        close_active_tab_button(&mut rt);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.active_document().is_none());
+        assert!(rt.find("empty-state").is_some());
+        assert!(rt.find("drop-indicator").is_none());
+        assert!(!rt.state.drag_over);
+
+        // Hover entry transitions false -> true: exactly 1 view rebuild, shows drop-indicator.
+        reset_view_rebuild_count();
+        rt.drag_files(vec![PathBuf::from("hover.md")], Some((500.0, 360.0)));
+        rt.frame(0.001);
+        assert_eq!(
+            view_rebuild_count(),
+            1,
+            "empty-state drop-hover entry should trigger exactly one view rebuild"
+        );
+        assert!(rt.state.drag_over);
+        assert!(rt.find("drop-indicator").is_some());
+
+        // 24 repeated true hover events: 0 view rebuilds, drop-indicator stays visible.
+        reset_view_rebuild_count();
+        for _ in 0..24 {
+            rt.drag_files(vec![PathBuf::from("hover.md")], Some((500.0, 360.0)));
+            rt.frame(0.001);
+        }
+        assert_eq!(
+            view_rebuild_count(),
+            0,
+            "24 repeated drop-hover true events on empty state must schedule zero view rebuilds"
+        );
+        assert!(rt.state.drag_over);
+        assert!(rt.find("drop-indicator").is_some());
+
+        // Hover exit transitions true -> false: exactly 1 view rebuild, hides drop-indicator.
+        reset_view_rebuild_count();
+        rt.drag_files_leave();
+        rt.frame(0.001);
+        assert_eq!(
+            view_rebuild_count(),
+            1,
+            "empty-state drop-hover exit should trigger exactly one view rebuild"
+        );
+        assert!(!rt.state.drag_over);
+        assert!(rt.find("drop-indicator").is_none());
+
+        // 24 repeated false hover events: 0 view rebuilds, drop-indicator stays hidden.
+        reset_view_rebuild_count();
+        for _ in 0..24 {
+            rt.drag_files_leave();
+            rt.frame(0.001);
+        }
+        assert_eq!(
+            view_rebuild_count(),
+            0,
+            "24 repeated drop-hover false events on empty state must schedule zero view rebuilds"
+        );
+        assert!(!rt.state.drag_over);
+        assert!(rt.find("drop-indicator").is_none());
     }
 }
