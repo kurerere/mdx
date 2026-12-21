@@ -1953,10 +1953,7 @@ impl State {
 
     pub(crate) fn open_outline_minimap_keyboard(&mut self, tx: &mut Tx) {
         let first_row = self.active_document().and_then(|doc| {
-            let key = doc
-                .active_heading_key()
-                .filter(|active| doc.cached_headings.iter().any(|h| h.key == *active))
-                .or_else(|| doc.cached_headings.first().map(|h| h.key.as_str()))?;
+            let key = doc.active_heading_key()?;
             Some(format!("minimap-row-{key}"))
         });
         let Some(first_row) = first_row else {
@@ -1965,7 +1962,8 @@ impl State {
         self.outline_minimap_open = true;
         self.outline_minimap_dismissed_while_hovered = false;
         self.push_overlay_focus(OverlayKind::OutlineMinimap, "outline-minimap", true);
-        tx.focus(first_row, true);
+        tx.scroll_key_to(first_row.clone(), 24.0);
+        tx.focus_when_shown(first_row, true);
     }
 
     pub(crate) fn dismiss_outline_minimap(&mut self, tx: &mut Tx) -> bool {

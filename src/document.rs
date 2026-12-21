@@ -202,6 +202,7 @@ pub(crate) struct PendingEditSnapshot {
 
 pub(crate) struct BlockMetadata {
     pub(crate) headings: Vec<Heading>,
+    pub(crate) heading_keys: HashSet<String>,
     pub(crate) row_keys: Vec<String>,
     pub(crate) ordered_nums: Vec<Option<usize>>,
     pub(crate) code_indices: Vec<Option<usize>>,
@@ -213,6 +214,7 @@ pub(crate) fn compute_block_metadata(blocks: &BlockStore, scale: f32) -> BlockMe
     let len = blocks.len();
     let mut occurrences: HashMap<(usize, u64), usize> = HashMap::new();
     let mut headings = Vec::new();
+    let mut heading_keys = HashSet::new();
     let mut row_keys = Vec::with_capacity(len);
     let mut code_indices = Vec::with_capacity(len);
     let mut code_counter = 0usize;
@@ -223,6 +225,7 @@ pub(crate) fn compute_block_metadata(blocks: &BlockStore, scale: f32) -> BlockMe
             let occ = occurrences.entry((level, digest)).or_insert(0);
             let key = format!("h{level}-{digest:016x}-{occ}");
             *occ += 1;
+            heading_keys.insert(key.clone());
             headings.push(Heading {
                 level,
                 text: heading_text.to_owned(),
@@ -257,6 +260,7 @@ pub(crate) fn compute_block_metadata(blocks: &BlockStore, scale: f32) -> BlockMe
 
     BlockMetadata {
         headings,
+        heading_keys,
         row_keys,
         ordered_nums,
         code_indices,
@@ -268,6 +272,7 @@ pub(crate) fn compute_block_metadata(blocks: &BlockStore, scale: f32) -> BlockMe
 pub(crate) struct RetiredReloadData {
     _blocks: BlockStore,
     _headings: Vec<Heading>,
+    _heading_keys: HashSet<String>,
     _row_keys: Vec<String>,
     _ordered_nums: Vec<Option<usize>>,
     _code_indices: Vec<Option<usize>>,
@@ -577,6 +582,7 @@ pub(crate) struct OpenDocument {
     pub(crate) structure_rev: u64,
     pub(crate) block_revs: HashMap<u64, u64>,
     pub(crate) cached_headings: Vec<Heading>,
+    pub(crate) cached_heading_keys: HashSet<String>,
     pub(crate) cached_row_keys: Vec<String>,
     pub(crate) cached_ordered_nums: Vec<Option<usize>>,
     pub(crate) cached_code_indices: Vec<Option<usize>>,
@@ -653,6 +659,7 @@ impl OpenDocument {
             structure_rev: 1,
             block_revs: HashMap::new(),
             cached_headings: Vec::new(),
+            cached_heading_keys: HashSet::new(),
             cached_row_keys: Vec::new(),
             cached_ordered_nums: Vec::new(),
             cached_code_indices: Vec::new(),
@@ -743,6 +750,11 @@ impl OpenDocument {
                 }
                 let key = format!("h{level}-{new_digest:016x}-0");
                 let key_changed = self.cached_row_keys[idx] != key;
+                if key_changed {
+                    self.cached_heading_keys
+                        .remove(&self.cached_headings[h_pos].key);
+                    self.cached_heading_keys.insert(key.clone());
+                }
                 self.cached_headings[h_pos].text = new_text;
                 self.cached_headings[h_pos].key = key.clone();
                 self.cached_row_keys[idx] = key;
@@ -765,6 +777,7 @@ impl OpenDocument {
     pub(crate) fn apply_block_metadata(&mut self, metadata: BlockMetadata) {
         let keys_changed = self.cached_row_keys != metadata.row_keys;
         self.cached_headings = metadata.headings;
+        self.cached_heading_keys = metadata.heading_keys;
         self.cached_row_keys = metadata.row_keys;
         self.cached_ordered_nums = metadata.ordered_nums;
         self.cached_code_indices = metadata.code_indices;
@@ -819,7 +832,7 @@ impl OpenDocument {
 
     pub(crate) fn active_heading_key(&self) -> Option<&str> {
         if let Some(active) = self.active_heading.as_deref()
-            && self.cached_headings.iter().any(|h| h.key == active)
+            && self.cached_heading_keys.contains(active)
         {
             return Some(active);
         }
@@ -4264,6 +4277,7 @@ impl OpenDocument {
                 Some(RetiredReloadData {
                     _blocks: old_blocks,
                     _headings: std::mem::take(&mut self.cached_headings),
+                    _heading_keys: std::mem::take(&mut self.cached_heading_keys),
                     _row_keys: std::mem::take(&mut self.cached_row_keys),
                     _ordered_nums: std::mem::take(&mut self.cached_ordered_nums),
                     _code_indices: std::mem::take(&mut self.cached_code_indices),
@@ -4282,6 +4296,10 @@ impl OpenDocument {
                 let retired = RetiredReloadData {
                     _blocks: old_blocks,
                     _headings: std::mem::replace(&mut self.cached_headings, metadata.headings),
+                    _heading_keys: std::mem::replace(
+                        &mut self.cached_heading_keys,
+                        metadata.heading_keys,
+                    ),
                     _row_keys: std::mem::replace(&mut self.cached_row_keys, metadata.row_keys),
                     _ordered_nums: std::mem::replace(
                         &mut self.cached_ordered_nums,
