@@ -1696,8 +1696,10 @@ fn table_cell_widget(
                     s.enqueue_pasted_image_save(
                         crate::app::PendingImageSave {
                             tab_id,
-                            block_id,
-                            table_cell: Some((r, c_idx)),
+                            target: crate::app::ImageSaveTarget::TableCell {
+                                block_id,
+                                cell: (r, c_idx),
+                            },
                             insert_offset,
                             doc_path,
                             image,
