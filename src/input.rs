@@ -1,5 +1,6 @@
 use crate::app::*;
 use crate::document::*;
+use crate::folder_tree::SidebarMode;
 use crate::format::{self};
 use crate::rich_md::{EditorBlock, RichBlockKind, split_rich_edit};
 use crate::selection;
@@ -10,11 +11,18 @@ use rune::{Key, KeyEvent, Tx};
 pub(crate) fn toggle_document_mode(s: &mut State) {
     s.outline_drag = None;
     s.reset_outline_minimap_state();
+    let mut switched_to_source = false;
     if let Some(document) = s.active_document_mut() {
         match document.mode {
-            DocumentMode::Preview => document.switch_to_source(),
+            DocumentMode::Preview => {
+                document.switch_to_source();
+                switched_to_source = true;
+            }
             DocumentMode::Source => document.switch_to_preview(),
         }
+    }
+    if switched_to_source && s.sidebar_mode == SidebarMode::Outline {
+        s.sidebar_open = false;
     }
 }
 
@@ -348,6 +356,10 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         request_open_file(s, tx);
         return true;
     }
+    if s.shortcuts.matches(ShortcutAction::OpenFolder, ev, tx) {
+        request_open_folder(s, tx);
+        return true;
+    }
     if s.shortcuts.matches(ShortcutAction::NewDocument, ev, tx) {
         open_blank_document(s);
         return true;
@@ -365,6 +377,10 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         return false;
+    }
+    if s.shortcuts.matches(ShortcutAction::ToggleSidebar, ev, tx) {
+        s.toggle_sidebar(tx);
+        return true;
     }
     if s.shortcuts.matches(ShortcutAction::ZoomIn, ev, tx) {
         s.zoom_in();
@@ -395,6 +411,7 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             if s.tabs.len() > 1 {
                 s.commit_active_document_block();
                 s.active = s.tabs.len() - 1;
+                s.sync_auto_folder_root();
                 s.error = None;
                 true
             } else {
@@ -405,6 +422,7 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             if idx < s.tabs.len() {
                 s.commit_active_document_block();
                 s.active = idx;
+                s.sync_auto_folder_root();
                 s.error = None;
                 true
             } else {
