@@ -20,6 +20,7 @@ mod rich_md;
 #[cfg(any(debug_assertions, test, feature = "dev-scenes"))]
 mod scenes;
 mod selection;
+mod session;
 mod settings;
 mod shortcuts;
 mod slash;
@@ -109,6 +110,7 @@ fn main() {
     .on_close(windows::handle_window_close)
     .on_quit(|s, _| {
         s.flush_document_saves_sync();
+        s.flush_clean_shutdown_session_sync();
         s.flush_config_sync();
         rune::release_instance();
     });
@@ -167,6 +169,7 @@ fn main() {
                 }
                 updater::StartupChangelogAction::None => {}
             }
+            s.restore_startup_session(tx);
             if !initial_paths.is_empty() {
                 open_initial_paths(s, &initial_paths);
             }
