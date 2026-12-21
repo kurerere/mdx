@@ -110,12 +110,12 @@ pub(crate) static GRIP_ICON: Icon = Icon {
     ),
 };
 
-pub(crate) static REPLACE_ICON: Icon = Icon {
-    name: "mdx-replace",
+pub(crate) static SAVE_ICON: Icon = Icon {
+    name: "mdx-save",
     view: 24.0,
     body: concat!(
-        r#"<path d="M4 8.5H16.5M13.5 5.5L16.5 8.5L13.5 11.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
-        r#"<path d="M20 15.5H7.5M10.5 12.5L7.5 15.5L10.5 18.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+        r#"<path d="M5 4.5h11.5L19.5 7.5V19a1.5 1.5 0 0 1-1.5 1.5H6A1.5 1.5 0 0 1 4.5 19V6A1.5 1.5 0 0 1 5 4.5Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#,
+        r#"<path d="M8 4.5v5h7v-5M8 20.5v-6h8v6" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#,
     ),
 };
 
@@ -274,7 +274,7 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
             ),
         }
     } else {
-        empty_state(s, k)
+        empty_state(s, k, cx.is_reduced_motion())
     };
 
     let mut body = row()
@@ -315,7 +315,13 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
     if let Some(document) = s.active_document() {
         body = body
             .child(mode_toggle(s, document, lang, k))
-            .child(document_action_rail(s, document, lang, k))
+            .child(document_action_rail(
+                s,
+                document,
+                lang,
+                k,
+                cx.is_reduced_motion(),
+            ))
             .child(word_count_pill(document, lang, k));
         if document.find_replace.open {
             body = body.child(crate::find_replace::find_replace_bar(

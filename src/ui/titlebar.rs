@@ -8,14 +8,14 @@ use crate::shortcuts::ShortcutAction;
 use crate::ui::*;
 use crate::updater;
 use crate::windows::{detach_tab_to_new_window, handle_tab_tear_move, handle_tab_tear_out};
-use rune::{ChromeInsets, Cx, El, Key, Side, Tx, col, icon, row};
+use rune::{ChromeInsets, Cx, El, Key, Side, Tx, col, el, icon, row, text};
 use rune_kit::shell::{
     TabItem, TabItemStatus, TabOrientation, TabOverflow, TabReorder, TabStrip, TearOutSpec,
     WindowTitlebar,
 };
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
-    glyphs,
+    Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit, Loader, Menu,
+    MenuItem, glyphs,
 };
 
 pub(crate) fn unsaved_confirm_dialog(s: &State, k: &Kit, overlays: &mut Vec<El>) {
@@ -36,18 +36,8 @@ pub(crate) fn unsaved_confirm_dialog(s: &State, k: &Kit, overlays: &mut Vec<El>)
             .gap(8.0)
             .center_y()
             .child(
-                Button::new(t.unsaved_cancel)
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Regular)
-                    .on_press(|s: &mut State, tx: &mut Tx| {
-                        s.close_unsaved_confirm(tx);
-                    })
-                    .build(k)
-                    .key("unsaved-confirm-cancel"),
-            )
-            .child(
                 Button::new(t.reload_confirm_action)
-                    .variant(ButtonVariant::Contrast)
+                    .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Regular)
                     .on_press(move |s: &mut State, tx: &mut Tx| {
                         s.unsaved_confirm = None;
@@ -56,6 +46,16 @@ pub(crate) fn unsaved_confirm_dialog(s: &State, k: &Kit, overlays: &mut Vec<El>)
                     })
                     .build(k)
                     .key("unsaved-confirm-reload"),
+            )
+            .child(
+                Button::new(t.unsaved_cancel)
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        s.close_unsaved_confirm(tx);
+                    })
+                    .build(k)
+                    .key("unsaved-confirm-cancel"),
             );
         Dialog::new("unsaved-confirm", t.reload_confirm_title)
             .open(true)
@@ -284,19 +284,33 @@ pub(crate) fn tab_bar(
     } else {
         scaled_h
     };
+    let active_tab_id = s.active_tab().id;
     let active_id = s.active_tab().key_id();
+    let window_opening = s.is_current_window_opening();
     let only_empty = s.tabs.len() == 1 && s.tabs[0].is_empty();
     let ctx_tab_id = s.tab_context_menu.as_ref().map(|m| m.tab_id);
     let items = s.tabs.iter().map(|tab| {
         let tab_id = tab.id;
-        let dirty = tab.as_document().is_some_and(OpenDocument::is_dirty);
+        let doc = tab.as_document();
+        let dirty = doc.is_some_and(OpenDocument::is_dirty);
+        let status = if s.is_tab_busy(tab_id)
+            || (window_opening && tab.is_empty() && tab_id == active_tab_id)
+        {
+            Some(TabItemStatus::Busy)
+        } else if dirty {
+            Some(TabItemStatus::Attention)
+        } else if doc.is_some_and(|d| s.is_tab_saved_recently(tab_id, d.edit_rev)) {
+            Some(TabItemStatus::Saved)
+        } else {
+            None
+        };
         TabItem::new(tab.key_id(), tab.title(lang))
             .icon(if tab.is_empty() {
                 &MARKDOWN_MARK
             } else {
                 &glyphs::FILE_TEXT
             })
-            .status(dirty.then_some(TabItemStatus::Attention))
+            .status(status)
             .closable(!(only_empty && tab.is_empty()))
             .marked(ctx_tab_id == Some(tab_id))
             .decorate(move |el, _| {
@@ -396,8 +410,37 @@ pub(crate) fn tab_bar(
         .trailing_padding(8.0)
         .fill(c.page)
         .tabs(strip);
-    if let Some(indicator) = updater::update_indicator(s, k, cx.is_reduced_motion()) {
-        titlebar = titlebar.trailing(indicator);
+    let opening_indicator = window_opening.then(|| {
+        row()
+            .key("tab-bar-opening-indicator")
+            .role("status")
+            .label(t.opening_file)
+            .help(t.opening_file)
+            .center()
+            .w(24.0)
+            .h(24.0)
+            .no_window_drag()
+            .child(
+                Loader::new()
+                    .size(14.0)
+                    .color(c.icon_muted)
+                    .paused(cx.is_reduced_motion())
+                    .build(k)
+                    .a11y_hidden(),
+            )
+    });
+    let update_indicator = updater::update_indicator(s, k, cx.is_reduced_motion());
+    match (opening_indicator, update_indicator) {
+        (Some(open_el), Some(upd_el)) => {
+            titlebar = titlebar.trailing(row().gap(6.0).center_y().child(open_el).child(upd_el));
+        }
+        (Some(open_el), None) => {
+            titlebar = titlebar.trailing(open_el);
+        }
+        (None, Some(upd_el)) => {
+            titlebar = titlebar.trailing(upd_el);
+        }
+        (None, None) => {}
     }
     titlebar.build(k).on_layout_tx(|s: &mut State, rect, tx| {
         s.record_tab_bar_rect(rect);
@@ -664,6 +707,9 @@ struct RailButtonSpec {
     active: bool,
     expandable: bool,
     enabled: bool,
+    busy: bool,
+    attention_dot: bool,
+    reduced_motion: bool,
 }
 
 fn rail_icon_button(
@@ -686,6 +732,18 @@ fn rail_icon_button(
     } else {
         c.icon_muted
     };
+    let visual = if spec.busy {
+        Loader::new()
+            .size(14.0)
+            .color(c.icon_muted)
+            .paused(spec.reduced_motion)
+            .build(k)
+            .a11y_hidden()
+    } else {
+        icon(spec.glyph, spec.glyph_size)
+            .color(icon_color)
+            .a11y_hidden()
+    };
     let mut button = row()
         .key(spec.key)
         .help(spec.label)
@@ -696,11 +754,17 @@ fn rail_icon_button(
         .radius(8.0)
         .fill(fill)
         .border(1.0, border)
-        .child(
-            icon(spec.glyph, spec.glyph_size)
-                .color(icon_color)
+        .child(visual);
+    if spec.attention_dot && !spec.busy {
+        button = button.child(
+            el().key(format!("{}-dirty-dot", spec.key))
+                .pin(None, Some(5.0), Some(5.0), None)
+                .size(5.0, 5.0)
+                .radius(2.5)
+                .fill(c.warning.fg)
                 .a11y_hidden(),
         );
+    }
     let help_keys = s.shortcuts.help_keys(spec.action);
     if !help_keys.is_empty() {
         button = button.help_keys(help_keys);
@@ -720,11 +784,15 @@ pub(crate) fn document_action_rail(
     document: &OpenDocument,
     lang: Language,
     k: &Kit,
+    reduced_motion: bool,
 ) -> El {
     let t = strings(lang);
-    let find_active = document.find_replace.open && !document.find_replace.replace_open;
-    let replace_active = document.find_replace.open && document.find_replace.replace_open;
-    let can_reload = document.path().is_some();
+    let tab_id = s.active_tab().id;
+    let find_active = document.find_replace.open;
+    let dirty = document.is_dirty();
+    let saving = s.is_tab_saving(tab_id);
+    let reloading = s.is_tab_reloading(tab_id);
+    let can_reload = document.path().is_some() && !reloading;
 
     let find_btn = rail_icon_button(
         s,
@@ -737,11 +805,14 @@ pub(crate) fn document_action_rail(
             active: find_active,
             expandable: true,
             enabled: true,
+            busy: false,
+            attention_dot: false,
+            reduced_motion,
         },
         k,
         |s: &mut State, tx| {
             if let Some(doc) = s.active_document_mut() {
-                if doc.find_replace.open && !doc.find_replace.replace_open {
+                if doc.find_replace.open {
                     doc.close_find_replace(tx);
                 } else {
                     doc.find_replace.replace_open = false;
@@ -751,27 +822,28 @@ pub(crate) fn document_action_rail(
         },
     );
 
-    let replace_btn = rail_icon_button(
+    let save_btn = rail_icon_button(
         s,
         RailButtonSpec {
-            key: "action-replace",
-            label: t.shortcut_replace,
-            action: ShortcutAction::Replace,
-            glyph: &REPLACE_ICON,
+            key: "action-save",
+            label: if saving {
+                t.saving_file
+            } else {
+                t.shortcut_save
+            },
+            action: ShortcutAction::Save,
+            glyph: &SAVE_ICON,
             glyph_size: 16.0,
-            active: replace_active,
-            expandable: true,
-            enabled: true,
+            active: dirty && !saving,
+            expandable: false,
+            enabled: !saving,
+            busy: saving,
+            attention_dot: dirty && !saving,
+            reduced_motion,
         },
         k,
         |s: &mut State, tx| {
-            if let Some(doc) = s.active_document_mut() {
-                if doc.find_replace.open && doc.find_replace.replace_open {
-                    doc.close_find_replace(tx);
-                } else {
-                    doc.open_find_replace(true, tx);
-                }
-            }
+            save_active_document(s, tx);
         },
     );
 
@@ -779,13 +851,20 @@ pub(crate) fn document_action_rail(
         s,
         RailButtonSpec {
             key: "action-reload",
-            label: t.shortcut_reload,
+            label: if reloading {
+                t.reloading_file
+            } else {
+                t.shortcut_reload
+            },
             action: ShortcutAction::Reload,
             glyph: &REFRESH_ICON,
             glyph_size: 16.0,
             active: false,
             expandable: false,
             enabled: can_reload,
+            busy: reloading,
+            attention_dot: false,
+            reduced_motion,
         },
         k,
         |s: &mut State, tx| {
@@ -804,6 +883,9 @@ pub(crate) fn document_action_rail(
             active: false,
             expandable: false,
             enabled: true,
+            busy: false,
+            attention_dot: false,
+            reduced_motion,
         },
         k,
         |s: &mut State, tx| {
@@ -822,6 +904,9 @@ pub(crate) fn document_action_rail(
             active: false,
             expandable: false,
             enabled: true,
+            busy: false,
+            attention_dot: false,
+            reduced_motion,
         },
         k,
         |s: &mut State, tx| {
@@ -834,7 +919,7 @@ pub(crate) fn document_action_rail(
         .pin(None, Some(48.0), Some(14.0), None)
         .gap(6.0)
         .child(find_btn)
-        .child(replace_btn)
+        .child(save_btn)
         .child(reload_btn)
         .child(export_html_btn)
         .child(export_pdf_btn)

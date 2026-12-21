@@ -5,7 +5,7 @@ use crate::ui::*;
 use rune::{
     Color, Cursor, El, Icon, IntoPressHandler, ScrollSpec, TextStyle, col, el, icon, row, text,
 };
-use rune_kit::{Kit, ScrollBar, glyphs};
+use rune_kit::{Kit, Loader, ScrollBar, glyphs};
 
 pub(crate) fn empty_surface_tokens(k: &Kit) -> (Color, Color, Color) {
     let hairline = control_border(k);
@@ -133,7 +133,7 @@ pub(crate) fn empty_secondary_button<M>(
     k.focus_ring(btn, 2.0, 2.0)
 }
 
-pub(crate) fn empty_state(s: &State, k: &Kit) -> El {
+pub(crate) fn empty_state(s: &State, k: &Kit, reduced_motion: bool) -> El {
     let t = strings(s.appearance.language);
     let c = &k.c;
 
@@ -220,12 +220,40 @@ pub(crate) fn empty_state(s: &State, k: &Kit) -> El {
         .a11y_hidden()
         .child(icon(&MARKDOWN_MARK, 96.0).color(c.text_base));
 
-    let hero_group = col()
+    let mut hero_group = col()
         .key("empty-hero")
         .items_center()
         .gap(28.0)
         .child(hero_logo)
         .child(action_group);
+    if s.is_current_window_opening() {
+        hero_group = hero_group.child(
+            row()
+                .key("empty-loading-indicator")
+                .role("status")
+                .label(t.opening_file)
+                .center_y()
+                .gap(8.0)
+                .px(12.0)
+                .py(6.0)
+                .radius(999.0)
+                .fill(k.alpha(c.text_base, if k.dark { 0.08 } else { 0.045 }))
+                .child(
+                    Loader::new()
+                        .size(14.0)
+                        .color(c.icon_muted)
+                        .paused(reduced_motion)
+                        .build(k)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(t.opening_file)
+                        .font(k.ty.small_medium)
+                        .color(c.text_muted)
+                        .a11y_hidden(),
+                ),
+        );
+    }
 
     let top_spacer = el().w_full().h(0.0).grow(1.0).min_h(24.0);
     let mut bottom_slot = col()

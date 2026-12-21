@@ -10685,7 +10685,7 @@ let c = 3;
     }
 
     #[test]
-    fn right_action_rail_buttons_mount_below_mode_toggle_and_trigger_find_replace_reload() {
+    fn right_action_rail_buttons_mount_below_mode_toggle_and_trigger_find_save_reload() {
         let initial = "# Rail Test\n\nAlpha line.\n";
         let path = temp_markdown("action-rail", initial);
         std::fs::write(&path, initial).unwrap();
@@ -10698,34 +10698,54 @@ let c = 3;
         let toggle = element_info(&rt, "mode-toggle");
         let rail = element_info(&rt, "document-action-rail");
         let find_btn = element_info(&rt, "action-find");
-        let replace_btn = element_info(&rt, "action-replace");
+        let save_btn = element_info(&rt, "action-save");
         let reload_btn = element_info(&rt, "action-reload");
+        assert!(rt.find("action-replace").is_none());
 
-        for info in [&toggle, &rail, &find_btn, &replace_btn, &reload_btn] {
+        for info in [&toggle, &rail, &find_btn, &save_btn, &reload_btn] {
             assert_in_viewport(info, vp);
         }
         assert!((toggle.rect[0] - find_btn.rect[0]).abs() <= 0.5);
         assert!(find_btn.rect[1] >= toggle.rect[1] + toggle.rect[3] + 4.0);
-        assert!(replace_btn.rect[1] >= find_btn.rect[1] + find_btn.rect[3] + 4.0);
-        assert!(reload_btn.rect[1] >= replace_btn.rect[1] + replace_btn.rect[3] + 4.0);
+        assert!(save_btn.rect[1] >= find_btn.rect[1] + find_btn.rect[3] + 4.0);
+        assert!(reload_btn.rect[1] >= save_btn.rect[1] + save_btn.rect[3] + 4.0);
 
-        // Clicking Find toggles find-only bar, without overlapping the right rail.
+        // Clicking Find toggles find-only bar, without overlapping the right rail;
+        // Replace remains reachable via the inline find-toggle-replace button.
         click(&mut rt, "action-find");
         assert!(open_document(&rt.state).find_replace_open());
         assert!(!open_document(&rt.state).find_replace.replace_open);
         let bar = element_info(&rt, "find-replace-bar");
         assert_in_viewport(&bar, vp);
         assert!(bar.rect[0] + bar.rect[2] <= rail.rect[0] - 2.0);
+        click(&mut rt, "find-toggle-replace");
+        assert!(open_document(&rt.state).find_replace.replace_open);
+        assert!(rt.find("replace-input").is_some());
         click(&mut rt, "action-find");
         assert!(!open_document(&rt.state).find_replace_open());
 
-        // Clicking Replace toggles replace bar.
-        click(&mut rt, "action-replace");
-        assert!(open_document(&rt.state).find_replace_open());
-        assert!(open_document(&rt.state).find_replace.replace_open);
-        assert!(rt.find("replace-input").is_some());
-        click(&mut rt, "action-replace");
-        assert!(!open_document(&rt.state).find_replace_open());
+        // Clicking Save on a dirty file-backed document persists it to disk.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("doc");
+            doc.switch_to_source();
+            doc.edit.text = "# Rail Test\n\nSaved via rail.\n".to_owned();
+            doc.mark_source_modified();
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).is_dirty());
+        assert!(rt.find("action-save-dirty-dot").is_some());
+        click(&mut rt, "action-save");
+        rt.state.doc_save_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_document_saves(tx));
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!open_document(&rt.state).is_dirty());
+        assert!(rt.find("action-save-dirty-dot").is_none());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "# Rail Test\n\nSaved via rail.\n"
+        );
 
         // Clicking Reload refreshes clean disk content.
         let updated = "# Rail Test\n\nReloaded via rail.\n";
@@ -10734,9 +10754,10 @@ let c = 3;
         assert_eq!(open_document(&rt.state).markdown_text(), updated);
         let _ = std::fs::remove_file(&path);
 
-        // On an untitled document, action-reload is disabled and clicking it is a no-op.
+        // On an untitled document, action-save is enabled and action-reload is disabled.
         rt.update(|s, _| open_blank_document(s));
         rt.frame(1.0 / 60.0);
+        assert!(element_info(&rt, "action-save").focusable);
         let reload_untitled = element_info(&rt, "action-reload");
         assert!(!reload_untitled.focusable);
         click(&mut rt, "action-reload");
@@ -14801,6 +14822,7 @@ let c = 3;
         // 1. User edits document (edit_rev changes) while reload is in flight.
         std::fs::write(&path, "# Disk Version\n\noverwritten\n").expect("write disk");
         assert!(reload_tab_from_disk_force(&mut state, tab_id, &mut tx));
+        assert!(state.is_tab_reloading(tab_id));
         state.doc_io_worker.flush();
         {
             let doc = state.active_document_mut().expect("doc");
@@ -14809,9 +14831,18 @@ let c = 3;
         }
         assert!(
             state.apply_completed_document_io(&mut tx),
-            "skipped manual reload after edit_rev increment must surface an inline notice"
+            "skipped manual reload after edit_rev increment must clear busy state and surface an inline notice"
         );
+        assert!(!state.is_tab_reloading(tab_id));
         assert!(state.active_document().expect("doc").is_dirty());
+        assert!(
+            !state
+                .active_document()
+                .expect("doc")
+                .markdown_text()
+                .contains("overwritten"),
+            "stale reload after edit_rev increment must not overwrite document"
+        );
         assert_eq!(
             state.active_document().expect("doc").notice,
             Some(DocumentNotice::ReloadSkipped)
@@ -14820,6 +14851,7 @@ let c = 3;
         // 2. User toggles DocumentMode while reload is in flight.
         state.active_document_mut().expect("doc").notice = None;
         assert!(reload_tab_from_disk_force(&mut state, tab_id, &mut tx));
+        assert!(state.is_tab_reloading(tab_id));
         state.doc_io_worker.flush();
         {
             let doc = state.active_document_mut().expect("doc");
@@ -14827,11 +14859,21 @@ let c = 3;
         }
         assert!(
             state.apply_completed_document_io(&mut tx),
-            "skipped manual reload after mode change must surface an inline notice"
+            "skipped manual reload after mode change must clear busy state and surface an inline notice"
         );
+        assert!(!state.is_tab_reloading(tab_id));
         assert_eq!(
             state.active_document().expect("doc").mode,
             DocumentMode::Source
+        );
+        assert!(
+            !state
+                .active_document()
+                .expect("doc")
+                .edit
+                .text
+                .contains("overwritten"),
+            "stale reload after mode change must not overwrite document"
         );
         assert_eq!(
             state.active_document().expect("doc").notice,
@@ -14843,8 +14885,10 @@ let c = 3;
         state.doc_io_worker.flush();
         std::fs::write(&path, "# Newest Disk Version\n").expect("write newest");
         assert!(reload_tab_from_disk_force(&mut state, tab_id, &mut tx));
+        assert!(state.is_tab_reloading(tab_id));
         state.doc_io_worker.flush();
         assert!(state.apply_completed_document_io(&mut tx));
+        assert!(!state.is_tab_reloading(tab_id));
         assert!(
             state
                 .active_document()
@@ -14858,6 +14902,7 @@ let c = 3;
         assert!(reload_tab_from_disk_force(&mut state, tab_id, &mut tx));
         state.doc_io_worker.flush();
         state.close_tab_by_id(&tab_id.to_string());
+        assert!(!state.is_tab_reloading(tab_id));
         assert!(
             !state.apply_completed_document_io(&mut tx),
             "reload for closed tab must be discarded"
@@ -17395,9 +17440,10 @@ let c = 3;
                 .contains(&"expanded")
         );
         assert!(
-            a11y_states(find_a11y_node(&find_tree2, "action-replace").unwrap())
-                .contains(&"expanded")
+            a11y_states(find_a11y_node(&find_tree2, "action-find").unwrap()).contains(&"expanded")
         );
+        assert!(find_a11y_node(&find_tree2, "action-replace").is_none());
+        assert!(find_a11y_node(&find_tree2, "action-save").is_some());
         assert!(
             a11y_states(find_a11y_node(&find_tree2, "find-replace-one").unwrap())
                 .contains(&"disabled")
@@ -26190,6 +26236,359 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         let doc = open_document(&rt.state);
         assert_eq!(doc.mode, DocumentMode::Preview);
         assert!(doc.focused_block.is_some());
+    }
+
+    #[test]
+    fn async_open_shows_loading_indicator_in_empty_state_and_tab_bar_and_clears_on_success_and_error()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("async-open.md");
+        std::fs::write(&path, "# Async Open\n\nLoaded cleanly.\n").unwrap();
+
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let state = State {
+            force_async_doc_io: true,
+            ..State::default()
+        };
+        let mut rt = Runtime::new(state, view, DEFAULT_WINDOW_SIZE, env);
+        rt.frame(0.0);
+
+        assert!(!rt.state.is_current_window_opening());
+        assert!(rt.find("empty-loading-indicator").is_none());
+        assert!(rt.find("tab-bar-opening-indicator").is_none());
+
+        rt.update(|s, _| {
+            load_file(s, &path);
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.state.is_current_window_opening());
+        assert!(rt.find("empty-loading-indicator").is_some());
+        assert!(rt.find("tab-bar-opening-indicator").is_some());
+        let tab_key = format!("t-{}", rt.state.active_tab().id);
+        let a11y = rt.accessibility_json();
+        let tab_node = find_a11y_node(&a11y, &tab_key).expect("active empty tab a11y");
+        let t = strings(rt.state.appearance.language);
+        assert!(
+            tab_node["description"]
+                .as_str()
+                .unwrap_or("")
+                .contains(t.tab_busy),
+            "expected tab a11y description to include tab_busy while opening: {tab_node}"
+        );
+
+        rt.state.doc_io_worker.flush();
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(!rt.state.is_current_window_opening());
+        assert!(rt.find("empty-loading-indicator").is_none());
+        assert!(rt.find("tab-bar-opening-indicator").is_none());
+        assert_eq!(
+            open_document(&rt.state).markdown_text(),
+            "# Async Open\n\nLoaded cleanly.\n"
+        );
+
+        // Missing file error also clears opening state without getting stuck.
+        let missing = dir.path().join("does-not-exist.md");
+        rt.update(|s, _| {
+            load_file(s, &missing);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.is_current_window_opening());
+        assert!(rt.find("tab-bar-opening-indicator").is_some());
+
+        rt.state.doc_io_worker.flush();
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.is_current_window_opening());
+        assert!(rt.find("tab-bar-opening-indicator").is_none());
+        assert!(!rt.state.errors.is_empty());
+    }
+
+    #[test]
+    fn async_reload_shows_tab_busy_disables_action_reload_and_prevents_duplicate_jobs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("async-reload.md");
+        std::fs::write(&path, "# Initial\n\nV1.\n").unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            load_file(s, &path);
+            s.force_async_doc_io = true;
+        });
+        rt.frame(1.0 / 60.0);
+        let tab_id = rt.state.active_tab().id;
+
+        std::fs::write(&path, "# Updated\n\nV2.\n").unwrap();
+        let gen_before = open_document(&rt.state).reload_gen;
+        click(&mut rt, "action-reload");
+
+        assert!(rt.state.is_tab_reloading(tab_id));
+        assert!(rt.state.is_tab_busy(tab_id));
+        assert_eq!(open_document(&rt.state).reload_gen, gen_before + 1);
+        assert!(
+            !element_info(&rt, "action-reload").focusable,
+            "action-reload must be disabled while a reload is in flight"
+        );
+        let a11y = rt.accessibility_json();
+        let tab_node = find_a11y_node(&a11y, &format!("t-{tab_id}")).expect("tab node");
+        let t = strings(rt.state.appearance.language);
+        assert!(
+            tab_node["description"]
+                .as_str()
+                .unwrap_or("")
+                .contains(t.tab_busy),
+            "tab must expose busy status while reloading: {tab_node}"
+        );
+
+        // Repeat clicks or shortcut requests must not enqueue duplicate reload jobs.
+        click(&mut rt, "action-reload");
+        rt.update(|s, tx| {
+            assert!(request_reload_active_document(s, tx));
+        });
+        assert_eq!(open_document(&rt.state).reload_gen, gen_before + 1);
+
+        rt.state.doc_io_worker.flush();
+        assert_eq!(rt.state.doc_io_worker.jobs_completed(), 1);
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(!rt.state.is_tab_reloading(tab_id));
+        assert!(!rt.state.is_tab_busy(tab_id));
+        assert!(element_info(&rt, "action-reload").focusable);
+        assert_eq!(
+            open_document(&rt.state).markdown_text(),
+            "# Updated\n\nV2.\n"
+        );
+
+        // Reload error also clears busy state and re-enables action-reload.
+        std::fs::remove_file(&path).unwrap();
+        click(&mut rt, "action-reload");
+        assert!(rt.state.is_tab_reloading(tab_id));
+        rt.state.doc_io_worker.flush();
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.is_tab_reloading(tab_id));
+        assert!(!rt.state.is_tab_busy(tab_id));
+        assert!(element_info(&rt, "action-reload").focusable);
+        assert!(!rt.state.errors.is_empty());
+    }
+
+    #[test]
+    fn async_save_shows_busy_then_saved_badge_and_clears_after_timer_or_newer_edit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("async-save.md");
+        std::fs::write(&path, "# Save Test\n\nInitial.\n").unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(1.0 / 60.0);
+        let tab_id = rt.state.active_tab().id;
+
+        // Edit document so Save shows dirty dot.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("doc");
+            doc.switch_to_source();
+            doc.edit.text = "# Save Test\n\nEdited.\n".to_owned();
+            doc.mark_source_modified();
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("action-save-dirty-dot").is_some());
+
+        // Trigger Save via action rail.
+        click(&mut rt, "action-save");
+        assert!(rt.state.is_tab_saving(tab_id));
+        assert!(rt.state.is_tab_busy(tab_id));
+        assert!(
+            !element_info(&rt, "action-save").focusable,
+            "action-save must be disabled while save is in flight"
+        );
+        let t = strings(rt.state.appearance.language);
+        let busy_tree = rt.accessibility_json();
+        let tab_busy_node = find_a11y_node(&busy_tree, &format!("t-{tab_id}")).expect("tab node");
+        assert!(
+            tab_busy_node["description"]
+                .as_str()
+                .unwrap_or("")
+                .contains(t.tab_busy),
+            "tab must show busy status while saving: {tab_busy_node}"
+        );
+
+        // Complete background save cleanly -> briefly shows TabItemStatus::Saved.
+        rt.state.doc_save_worker.flush();
+        rt.update(|s, tx| {
+            assert!(poll_app(s, 10.0, tx));
+        });
+        rt.frame(1.0 / 60.0);
+        let saved_rev = open_document(&rt.state).edit_rev;
+        assert!(!rt.state.is_tab_saving(tab_id));
+        assert!(!rt.state.is_tab_busy(tab_id));
+        assert!(!open_document(&rt.state).is_dirty());
+        assert!(rt.state.is_tab_saved_recently(tab_id, saved_rev));
+        assert!(rt.find(&format!("tab-saved-{tab_id}")).is_some());
+        assert!(rt.find("action-save-dirty-dot").is_none());
+        assert!(element_info(&rt, "action-save").focusable);
+
+        // Advance timer past TAB_SAVED_BADGE_SECS -> Saved badge clears.
+        rt.update(|s, tx| {
+            assert!(poll_app(s, 10.0 + TAB_SAVED_BADGE_SECS + 0.1, tx));
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.is_tab_saved_recently(tab_id, saved_rev));
+        assert!(rt.find(&format!("tab-saved-{tab_id}")).is_none());
+
+        // Newer edit while save is in flight must NOT show Saved badge and must clear Busy.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("doc");
+            doc.edit.text = "# Save Test\n\nFirst edit.\n".to_owned();
+            doc.mark_source_modified();
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "action-save");
+        assert!(rt.state.is_tab_saving(tab_id));
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("doc");
+            doc.edit.text = "# Save Test\n\nSecond edit while saving.\n".to_owned();
+            doc.mark_source_modified();
+        });
+        rt.state.doc_save_worker.flush();
+        rt.update(|s, tx| {
+            assert!(poll_app(s, 20.0, tx));
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.is_tab_saving(tab_id));
+        assert!(!rt.state.is_tab_busy(tab_id));
+        assert!(open_document(&rt.state).is_dirty());
+        assert!(rt.find(&format!("tab-saved-{tab_id}")).is_none());
+
+        // Coalesced saves and failed saves must never leave busy count stuck.
+        let invalid_dir = dir.path().join("missing-parent-dir").join("fail.md");
+        rt.update(|s, _| {
+            assert!(enqueue_document_save_for_tab(s, tab_id, path.clone()).is_some());
+            assert!(enqueue_document_save_for_tab(s, tab_id, path.clone()).is_some());
+            assert!(enqueue_document_save_for_tab(s, tab_id, invalid_dir).is_some());
+        });
+        rt.state.doc_save_worker.flush();
+        rt.update(|s, tx| {
+            assert!(poll_app(s, 30.0, tx));
+        });
+        assert!(!rt.state.is_tab_saving(tab_id));
+        assert!(!rt.state.is_tab_busy(tab_id));
+    }
+
+    #[test]
+    fn async_image_paste_sets_tab_busy_and_clears_on_completion() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc_path = dir.path().join("img-busy.md");
+        std::fs::write(&doc_path, "See\n").unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file("See\n".to_owned(), doc_path.clone()),
+            )];
+            s.active = 0;
+            s.image_save_worker
+                .set_artificial_delay(Some(std::time::Duration::from_millis(60)));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let tab_id = rt.state.active_tab().id;
+        let block_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        click(&mut rt, &format!("rich-block-{block_id}"));
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+
+        let img = synthetic_clipboard_png(1024);
+        rt.paste_content(rune::ClipboardContent::new("").with_image(img));
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.state.is_tab_image_saving(tab_id));
+        assert!(rt.state.is_tab_busy(tab_id));
+        let t = strings(rt.state.appearance.language);
+        let a11y = rt.accessibility_json();
+        let tab_node = find_a11y_node(&a11y, &format!("t-{tab_id}")).expect("tab node");
+        assert!(
+            tab_node["description"]
+                .as_str()
+                .unwrap_or("")
+                .contains(t.tab_busy),
+            "tab must display busy status while clipboard image saves: {tab_node}"
+        );
+
+        rt.state.image_save_worker.flush();
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(!rt.state.is_tab_image_saving(tab_id));
+        assert!(!rt.state.is_tab_busy(tab_id));
+    }
+
+    #[test]
+    fn reload_confirm_dialog_emphasizes_cancel_as_contrast_and_reload_as_outline() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("reload-emphasis.md");
+        std::fs::write(&path, "# Title\n\nBody.\n").unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            load_file(s, &path);
+            let tab_id = s.active_tab().id;
+            let doc = s.active_document_mut().expect("doc");
+            doc.switch_to_source();
+            doc.edit.text = "# Title\n\nDirty.\n".to_owned();
+            doc.mark_source_modified();
+            s.open_unsaved_confirm(UnsavedConfirmAction::ReloadTab(tab_id));
+        });
+        let out = rt.frame_snapshot(1.0 / 60.0);
+
+        let button_fill = |key: &str| -> Option<Color> {
+            let idx = rt
+                .elements()
+                .iter()
+                .position(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing element {key}"));
+            out.snapshot.commands.iter().find_map(|cmd| match cmd {
+                PaintCommand::Fill {
+                    element_index,
+                    color,
+                    ..
+                } if *element_index == Some(idx) => Some(*color),
+                _ => None,
+            })
+        };
+
+        let k = kit(false);
+        let cancel_fill = button_fill("unsaved-confirm-cancel");
+        let reload_fill = button_fill("unsaved-confirm-reload");
+        assert_eq!(
+            cancel_fill,
+            Some(k.c.bg_contrast),
+            "Cancel in ReloadTab confirm dialog must use ButtonVariant::Contrast"
+        );
+        assert_ne!(
+            reload_fill,
+            Some(k.c.bg_contrast),
+            "Reload in ReloadTab confirm dialog must use ButtonVariant::Outline, not Contrast"
+        );
     }
 
     #[test]
