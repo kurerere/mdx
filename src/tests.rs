@@ -24776,6 +24776,45 @@ Tail paragraph
     }
 
     #[test]
+    fn cross_mode_undo_with_find_open_resyncs_matches_for_target_mode() {
+        let mut doc = OpenDocument::new(
+            "# One\n\nBody line\n\n# Two\n".to_owned(),
+            DocumentOrigin::Untitled,
+        );
+        let mut tx = rune::Tx::default();
+        assert_eq!(doc.mode, DocumentMode::Source);
+
+        // Make a Source edit on a line that does NOT contain "# ".
+        let body_end = "# One\n\nBody line".len();
+        assert!(doc.replace_source_range(body_end..body_end, " edited", false));
+
+        // Switch to Preview and open Find for "# " (matches raw Markdown headings only in Source).
+        doc.switch_to_preview_with_tx(&mut tx);
+        assert_eq!(doc.mode, DocumentMode::Preview);
+        doc.find_replace.open = true;
+        doc.find_replace.query = rune::TextEdit::new("# ");
+        doc.refresh_find_matches();
+        assert_eq!(doc.find_replace.matches.len(), 0);
+        doc.reset_find_scan_counts();
+
+        // Undo crosses Preview -> Source and reverts the Source edit on "Body line".
+        // Must perform a full Source find rescan so both "# " headings are discovered.
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.mode, DocumentMode::Source);
+        assert_eq!(doc.full_find_scan_count(), 1);
+        assert_eq!(doc.incremental_source_find_scan_count(), 0);
+        assert_eq!(doc.find_replace.matches.len(), 2);
+
+        // Redo stays in Source mode and uses the incremental Source find rescan.
+        doc.reset_find_scan_counts();
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.mode, DocumentMode::Source);
+        assert_eq!(doc.full_find_scan_count(), 0);
+        assert_eq!(doc.incremental_source_find_scan_count(), 1);
+        assert_eq!(doc.find_replace.matches.len(), 2);
+    }
+
+    #[test]
     fn mode_switch_maps_caret_between_preview_blocks_and_source_offsets() {
         let md = "# Top Heading\n\nFirst paragraph.\n\n## Second Section\n\nTarget paragraph here.\n\n```rust\nlet value = 42;\n```\n";
         let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("caret_map.md"));

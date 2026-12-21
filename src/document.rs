@@ -2595,7 +2595,9 @@ impl OpenDocument {
             self.scroll_to_focus_anchor(target_focus, tx);
         }
         self.refresh_dirty_after_edit();
-        if let Some((block_id, _)) = fast_path_block {
+        if crossed_mode_boundary {
+            self.sync_find_matches();
+        } else if let Some((block_id, _)) = fast_path_block {
             self.sync_find_matches_for_block(block_id);
         } else if let Some((start, old_len, new_len)) = fast_path_source_delta {
             self.sync_find_matches_for_source_delta(start, old_len, new_len);
