@@ -7,8 +7,8 @@ use crate::app::{TITLEBAR_HEIGHT, file_name, scaled_titlebar_height};
 use crate::blocks::{self, FenceKind};
 use crate::code_lang::CodeLangPickerState;
 use crate::doc_store::{
-    BlockStore, ContentFingerprint, FingerprintSnapshot, LineEnding, MetadataSpliceDelta,
-    PendingMetadataDelta, SearchableBlock, fingerprint_str_with_ending,
+    BlockSlotSnapshot, BlockStore, ContentFingerprint, FingerprintSnapshot, LineEnding,
+    MetadataSpliceDelta, PendingMetadataDelta, SearchableBlock, fingerprint_str_with_ending,
 };
 use crate::find_replace::{FindReplaceState, MatchLocation, PreparedQuery};
 use crate::format::{LinkPopoverState, rich_target_edit_mut, selection_range};
@@ -1653,8 +1653,8 @@ impl OpenDocument {
                             after_rev: edit_rev,
                             op: history::HistoryOp::SpliceBlocks {
                                 index: idx,
-                                before: vec![before_block],
-                                after: vec![after_block],
+                                before: vec![BlockSlotSnapshot::Edited(before_block)],
+                                after: vec![BlockSlotSnapshot::Edited(after_block)],
                             },
                             before_focus: Some(history::FocusAnchor::Rich {
                                 block_id,
@@ -1984,8 +1984,8 @@ impl OpenDocument {
             after_rev: self.edit_rev,
             op: history::HistoryOp::SpliceBlocks {
                 index: idx,
-                before: vec![before],
-                after: vec![after],
+                before: vec![BlockSlotSnapshot::Edited(before)],
+                after: vec![BlockSlotSnapshot::Edited(after)],
             },
             before_focus,
             after_focus: self.current_focus_anchor(),
@@ -1998,21 +1998,31 @@ impl OpenDocument {
         &self,
         start: usize,
         end_exclusive: usize,
-    ) -> (usize, Vec<EditorBlock>, Option<history::FocusAnchor>, u64) {
-        let before = self.blocks.snapshot_range(start..end_exclusive);
+    ) -> (
+        usize,
+        Vec<BlockSlotSnapshot>,
+        Option<history::FocusAnchor>,
+        u64,
+    ) {
+        let before = self.blocks.snapshot_slot_range(start..end_exclusive);
         (start, before, self.current_focus_anchor(), self.edit_rev)
     }
 
     pub(crate) fn finish_splice_history(
         &mut self,
-        token: (usize, Vec<EditorBlock>, Option<history::FocusAnchor>, u64),
+        token: (
+            usize,
+            Vec<BlockSlotSnapshot>,
+            Option<history::FocusAnchor>,
+            u64,
+        ),
         after_end: usize,
     ) {
         let (index, before, before_focus, before_rev) = token;
         if self.edit_rev == before_rev {
             return;
         }
-        let after = self.blocks.snapshot_range(index..after_end);
+        let after = self.blocks.snapshot_slot_range(index..after_end);
         self.pending_edit_snapshot = None;
         self.history.push(history::HistoryEntry {
             before_rev,
@@ -2419,8 +2429,10 @@ impl OpenDocument {
                     HistoryDirection::Undo => (after, before),
                     HistoryDirection::Redo => (before, after),
                 };
-                if let ([current_block], [target_block]) =
-                    (current_slice.as_slice(), target_slice.as_slice())
+                if let (
+                    [BlockSlotSnapshot::Edited(current_block)],
+                    [BlockSlotSnapshot::Edited(target_block)],
+                ) = (current_slice.as_slice(), target_slice.as_slice())
                     && let Some((block_id, height_changed)) =
                         Self::try_replace_single_block_in_place(
                             &mut self.blocks,
@@ -2435,7 +2447,7 @@ impl OpenDocument {
                     fast_path_block = Some((block_id, height_changed));
                 } else {
                     self.blocks
-                        .splice_blocks(*index, current_slice.len(), target_slice.clone());
+                        .splice_slots(*index, current_slice.len(), target_slice.clone());
                 }
             }
             (DocumentMode::Preview, history::HistoryOp::PatchBlocks { patches }) => {

@@ -489,7 +489,7 @@ enum RawBlockSummary {
 }
 
 #[derive(Clone, Debug)]
-struct RawBlockMeta {
+pub(crate) struct RawBlockMeta {
     id: u64,
     summary: RawBlockSummary,
     source_range: Range<usize>,
@@ -510,6 +510,29 @@ impl RawBlockMeta {
             RawBlockSummary::FootnoteDef { .. } => BlockKindTag::FootnoteDef,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match &self.summary {
+            RawBlockSummary::Rich { heading_text, .. } => {
+                heading_text.as_ref().map_or(0, String::len)
+            }
+            RawBlockSummary::FootnoteDef { label } => label.len(),
+            RawBlockSummary::Code { .. }
+            | RawBlockSummary::Table
+            | RawBlockSummary::Rule
+            | RawBlockSummary::Html
+            | RawBlockSummary::Frontmatter { .. }
+            | RawBlockSummary::MathBlock { .. } => 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum BlockSlotSnapshot {
+    Raw(RawBlockMeta),
+    Edited(EditorBlock),
 }
 
 enum BlockSlot {
@@ -2519,19 +2542,26 @@ impl BlockStore {
         self.with_block(idx, None, Clone::clone)
     }
 
-    pub(crate) fn snapshot_range(&self, range: Range<usize>) -> Vec<EditorBlock> {
+    pub(crate) fn snapshot_slot(&self, idx: usize) -> Option<BlockSlotSnapshot> {
+        match self.slots.get(idx)? {
+            BlockSlot::Raw(meta) => Some(BlockSlotSnapshot::Raw(meta.clone())),
+            BlockSlot::Edited(block) => Some(BlockSlotSnapshot::Edited((**block).clone())),
+        }
+    }
+
+    pub(crate) fn snapshot_slot_range(&self, range: Range<usize>) -> Vec<BlockSlotSnapshot> {
         let start = range.start.min(self.slots.len());
         let end = range.end.min(self.slots.len());
         (start..end)
-            .filter_map(|idx| self.snapshot_block(idx))
+            .filter_map(|idx| self.snapshot_slot(idx))
             .collect()
     }
 
-    pub(crate) fn splice_blocks(
+    pub(crate) fn splice_slots(
         &mut self,
         index: usize,
         remove_count: usize,
-        replacement: Vec<EditorBlock>,
+        replacement: Vec<BlockSlotSnapshot>,
     ) -> Vec<u64> {
         let pos = index.min(self.slots.len());
         let end = pos.saturating_add(remove_count).min(self.slots.len());
@@ -2551,11 +2581,27 @@ impl BlockStore {
         let replacement_len = replacement.len();
         let replacement_slots: Vec<BlockSlot> = replacement
             .into_iter()
-            .map(|b| {
-                if block_has_focus(&b) {
-                    self.focused_candidates.insert(b.id());
+            .map(|snap| match snap {
+                BlockSlotSnapshot::Raw(meta) => {
+                    debug_assert!(
+                        meta.source_range.start <= meta.source_range.end
+                            && meta.source_range.end <= self.raw_source.len()
+                            && self.raw_source.is_char_boundary(meta.source_range.start)
+                            && self.raw_source.is_char_boundary(meta.source_range.end)
+                            && meta.block_range.start <= meta.block_range.end
+                            && meta.block_range.end <= self.raw_source.len()
+                            && self.raw_source.is_char_boundary(meta.block_range.start)
+                            && self.raw_source.is_char_boundary(meta.block_range.end),
+                        "raw block snapshot range out of bounds for current raw_source"
+                    );
+                    BlockSlot::Raw(meta)
                 }
-                BlockSlot::Edited(Box::new(b))
+                BlockSlotSnapshot::Edited(b) => {
+                    if block_has_focus(&b) {
+                        self.focused_candidates.insert(b.id());
+                    }
+                    BlockSlot::Edited(Box::new(b))
+                }
             })
             .collect();
         self.slots.splice(pos..pos, replacement_slots);
@@ -2565,6 +2611,22 @@ impl BlockStore {
             self.record_splice(pos, end, pos + replacement_len, &removed_ids);
         }
         removed_ids
+    }
+
+    pub(crate) fn splice_blocks(
+        &mut self,
+        index: usize,
+        remove_count: usize,
+        replacement: Vec<EditorBlock>,
+    ) -> Vec<u64> {
+        self.splice_slots(
+            index,
+            remove_count,
+            replacement
+                .into_iter()
+                .map(BlockSlotSnapshot::Edited)
+                .collect(),
+        )
     }
 
     pub(crate) fn insert_block(&mut self, idx: usize, block: EditorBlock) {
