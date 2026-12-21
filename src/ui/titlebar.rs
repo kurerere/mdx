@@ -224,7 +224,7 @@ pub(crate) fn tab_bar(
         .trailing_padding(8.0)
         .fill(c.page)
         .tabs(strip);
-    if let Some(indicator) = updater::update_indicator(s, k) {
+    if let Some(indicator) = updater::update_indicator(s, k, cx.is_reduced_motion()) {
         titlebar = titlebar.trailing(indicator);
     }
     titlebar.build(k).on_layout_tx(|s: &mut State, rect, tx| {

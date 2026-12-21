@@ -220,6 +220,7 @@ pub struct UpdaterState {
     pub display_progress: f32,
     pub target_progress: f32,
     pub indeterminate_phase: f32,
+    reduced_motion: AtomicBool,
     last_clock: Option<f64>,
     cancel_flag: Option<Arc<AtomicBool>>,
     staging_lock: Option<File>,
@@ -231,6 +232,14 @@ pub struct UpdaterState {
 }
 
 impl UpdaterState {
+    pub fn set_reduced_motion(&self, reduced: bool) {
+        self.reduced_motion.store(reduced, Ordering::Relaxed);
+    }
+
+    pub fn is_reduced_motion(&self) -> bool {
+        self.reduced_motion.load(Ordering::Relaxed)
+    }
+
     pub fn bind_runtime(&mut self, handle: AppHandle<State>, current_exe: Option<PathBuf>) {
         self.app_handle = Some(handle);
         self.current_exe = current_exe;
@@ -484,7 +493,7 @@ impl UpdaterState {
         tx.animated();
     }
 
-    pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
+    pub fn poll(&mut self, now: f64, reduced_motion: bool, tx: &mut Tx) -> bool {
         let active = matches!(
             self.phase,
             UpdatePhase::Downloading { .. }
@@ -494,6 +503,32 @@ impl UpdaterState {
         if !active {
             self.last_clock = None;
             return false;
+        }
+        if reduced_motion {
+            self.last_clock = None;
+            return match &self.phase {
+                UpdatePhase::Downloading { total: Some(_), .. } => {
+                    let target = self.target_progress.clamp(0.0, 1.0);
+                    if self.display_progress != target {
+                        self.display_progress = target;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                UpdatePhase::Installing { .. } => {
+                    if self.display_progress != 0.98 {
+                        self.display_progress = 0.98;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                UpdatePhase::Downloading { total: None, .. } | UpdatePhase::Restarting { .. } => {
+                    false
+                }
+                _ => false,
+            };
         }
         let dt = self
             .last_clock
@@ -736,7 +771,8 @@ pub fn finish_pending_restart(s: &mut State, tx: &mut Tx) -> bool {
 
 pub fn poll_updater(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let finished = finish_pending_restart(s, tx);
-    let animating = s.updater.poll(now, tx);
+    let reduced_motion = s.updater.is_reduced_motion();
+    let animating = s.updater.poll(now, reduced_motion, tx);
     finished || animating
 }
 
@@ -2615,7 +2651,7 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-pub fn update_indicator(s: &State, k: &Kit) -> Option<El> {
+pub fn update_indicator(s: &State, k: &Kit, reduced_motion: bool) -> Option<El> {
     let release = s.updater.phase.release()?;
     let lang = s.appearance.language;
     let t = strings(lang);
@@ -2635,6 +2671,11 @@ pub fn update_indicator(s: &State, k: &Kit) -> Option<El> {
     };
 
     let (fill, hover, press, fg) = indicator_colors(&s.updater.phase, k);
+    let indeterminate_phase = if reduced_motion {
+        0.0
+    } else {
+        s.updater.indeterminate_phase
+    };
 
     let inner = match &s.updater.phase {
         UpdatePhase::Idle => return None,
@@ -2644,25 +2685,21 @@ pub fn update_indicator(s: &State, k: &Kit) -> Option<El> {
             .w_full()
             .h_full()
             .center()
-            .transition(
+            .transition(if reduced_motion {
+                Transition::none()
+            } else {
                 Transition::scale(0.76)
                     .combined(Transition::opacity())
                     .springs(SpringPair {
                         enter: Spring::new(0.22, 0.05),
                         exit: Spring::new(0.14, 0.0),
-                    }),
-            )
+                    })
+            })
             .child(icon(&UPDATE_ARROW_ICON, 14.0).color(fg).a11y_hidden()),
         UpdatePhase::Downloading { total, .. } => {
             let ring_progress = total.map(|_| s.updater.display_progress);
             let track = k.alpha(fg, if k.dark { 0.24 } else { 0.18 });
-            let shape = progress_ring_shape(
-                ring_progress,
-                s.updater.indeterminate_phase,
-                26.0,
-                track,
-                fg,
-            );
+            let shape = progress_ring_shape(ring_progress, indeterminate_phase, 26.0, track, fg);
             let mut ring_el = row()
                 .key("update-glyph-progress")
                 .absolute(0.0, 0.0)
@@ -2670,14 +2707,16 @@ pub fn update_indicator(s: &State, k: &Kit) -> Option<El> {
                 .h_full()
                 .center()
                 .shape(shape)
-                .transition(
+                .transition(if reduced_motion {
+                    Transition::none()
+                } else {
                     Transition::scale(0.84)
                         .combined(Transition::opacity())
                         .springs(SpringPair {
                             enter: Spring::new(0.22, 0.04),
                             exit: Spring::new(0.14, 0.0),
-                        }),
-                );
+                        })
+                });
             if ring_progress.is_some() {
                 ring_el = ring_el.child(
                     text(format!("{pct}"))
@@ -2691,7 +2730,7 @@ pub fn update_indicator(s: &State, k: &Kit) -> Option<El> {
             let track = k.alpha(fg, if k.dark { 0.24 } else { 0.18 });
             let shape = progress_ring_shape(
                 Some(s.updater.display_progress.max(0.95)),
-                s.updater.indeterminate_phase,
+                indeterminate_phase,
                 26.0,
                 track,
                 fg,
@@ -2703,39 +2742,48 @@ pub fn update_indicator(s: &State, k: &Kit) -> Option<El> {
                 .h_full()
                 .center()
                 .shape(shape)
-                .transition(
+                .transition(if reduced_motion {
+                    Transition::none()
+                } else {
                     Transition::scale(0.84)
                         .combined(Transition::opacity())
                         .springs(SpringPair {
                             enter: Spring::new(0.22, 0.04),
                             exit: Spring::new(0.14, 0.0),
-                        }),
-                )
+                        })
+                })
                 .child(
                     text("99")
                         .font(TextStyle::new(9.5, 650.0).lh(10.0))
                         .color(fg),
                 )
         }
-        UpdatePhase::ReadyToRestart { .. } => row()
-            .key("update-glyph-ready")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .center()
-            .motion_intent(MotionIntent::OVERSHOOT)
-            .transition(
-                Transition::scale(0.55)
-                    .combined(Transition::opacity())
-                    .springs(SpringPair {
-                        enter: Spring::new(0.32, 0.14),
-                        exit: Spring::new(0.14, 0.0),
-                    }),
-            )
-            .child(icon(&UPDATE_CHECK_ICON, 14.0).color(fg).a11y_hidden()),
+        UpdatePhase::ReadyToRestart { .. } => {
+            let mut ready = row()
+                .key("update-glyph-ready")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .center();
+            if !reduced_motion {
+                ready = ready.motion_intent(MotionIntent::OVERSHOOT);
+            }
+            ready
+                .transition(if reduced_motion {
+                    Transition::none()
+                } else {
+                    Transition::scale(0.55)
+                        .combined(Transition::opacity())
+                        .springs(SpringPair {
+                            enter: Spring::new(0.32, 0.14),
+                            exit: Spring::new(0.14, 0.0),
+                        })
+                })
+                .child(icon(&UPDATE_CHECK_ICON, 14.0).color(fg).a11y_hidden())
+        }
         UpdatePhase::Restarting { .. } => {
             let track = k.alpha(fg, if k.dark { 0.24 } else { 0.18 });
-            let shape = progress_ring_shape(None, s.updater.indeterminate_phase, 26.0, track, fg);
+            let shape = progress_ring_shape(None, indeterminate_phase, 26.0, track, fg);
             row()
                 .key("update-glyph-restarting")
                 .absolute(0.0, 0.0)
@@ -2743,18 +2791,20 @@ pub fn update_indicator(s: &State, k: &Kit) -> Option<El> {
                 .h_full()
                 .center()
                 .shape(shape)
-                .transition(
+                .transition(if reduced_motion {
+                    Transition::none()
+                } else {
                     Transition::scale(0.84)
                         .combined(Transition::opacity())
                         .springs(SpringPair {
                             enter: Spring::new(0.22, 0.04),
                             exit: Spring::new(0.14, 0.0),
-                        }),
-                )
+                        })
+                })
         }
     };
 
-    let button = row()
+    let mut button = row()
         .key("update-indicator")
         .role("button")
         .label(tooltip.clone())
@@ -2767,19 +2817,25 @@ pub fn update_indicator(s: &State, k: &Kit) -> Option<El> {
         .radius(13.0)
         .fill(fill)
         .hover(hover)
-        .press(press)
-        .dissolve()
-        .motion(Spring::new(0.30, 0.0))
-        .press_scale(0.92)
-        .press_motion(Curve::tween(0.10, Easing::EASE_OUT), Spring::new(0.22, 0.0))
-        .transition(
-            Transition::scale(0.72)
-                .combined(Transition::opacity())
-                .springs(SpringPair {
-                    enter: Spring::new(0.28, 0.08),
-                    exit: Spring::new(0.18, 0.0),
-                }),
-        )
+        .press(press);
+    if reduced_motion {
+        button = button.motion(Spring::NONE).transition(Transition::none());
+    } else {
+        button = button
+            .dissolve()
+            .motion(Spring::new(0.30, 0.0))
+            .press_scale(0.92)
+            .press_motion(Curve::tween(0.10, Easing::EASE_OUT), Spring::new(0.22, 0.0))
+            .transition(
+                Transition::scale(0.72)
+                    .combined(Transition::opacity())
+                    .springs(SpringPair {
+                        enter: Spring::new(0.28, 0.08),
+                        exit: Spring::new(0.18, 0.0),
+                    }),
+            );
+    }
+    let button = button
         .on_press(|s: &mut State, tx: &mut Tx| s.open_updater_indicator_dialog(tx))
         .child(inner);
 
@@ -3477,19 +3533,153 @@ mod tests {
         updater.display_progress = 0.0;
 
         let mut tx = Tx::default();
-        assert!(updater.poll(1.0, &mut tx));
+        assert!(updater.poll(1.0, false, &mut tx));
         assert!(updater.display_progress > 0.0 && updater.display_progress < 0.5);
 
         let mut t = 1.0;
         for _ in 0..80 {
             t += 1.0 / 60.0;
             let mut step_tx = Tx::default();
-            updater.poll(t, &mut step_tx);
+            updater.poll(t, false, &mut step_tx);
         }
         assert!((updater.display_progress - 0.5).abs() < 0.001);
 
         let mut settled_tx = Tx::default();
-        assert!(!updater.poll(t + 1.0 / 60.0, &mut settled_tx));
+        assert!(!updater.poll(t + 1.0 / 60.0, false, &mut settled_tx));
+    }
+
+    #[test]
+    fn poll_reduced_motion_snaps_progress_keeps_phase_static_and_skips_wakes() {
+        let release = ReleaseInfo {
+            version: "0.2.0".to_owned(),
+            tag: "v0.2.0".to_owned(),
+            notes: String::new(),
+            html_url: String::new(),
+            asset_name: "mdx.zip".to_owned(),
+            download_url: String::new(),
+            asset_size: Some(1000),
+            checksum_url: None,
+        };
+
+        // Determinate download: snaps directly to target_progress and clears last_clock.
+        let mut updater = UpdaterState {
+            phase: UpdatePhase::Downloading {
+                release: release.clone(),
+                downloaded: 500,
+                total: Some(1000),
+            },
+            target_progress: 0.5,
+            display_progress: 0.0,
+            last_clock: Some(0.5),
+            ..Default::default()
+        };
+
+        let mut tx = Tx::default();
+        assert!(updater.poll(1.0, true, &mut tx));
+        assert_eq!(updater.display_progress, 0.5);
+        assert!(updater.last_clock.is_none());
+        // Already snapped: subsequent poll does not dirty or request redraw.
+        assert!(!updater.poll(2.0, true, &mut tx));
+
+        // Indeterminate download: keeps indeterminate_phase stationary and returns false.
+        updater.phase = UpdatePhase::Downloading {
+            release: release.clone(),
+            downloaded: 500,
+            total: None,
+        };
+        updater.indeterminate_phase = 0.25;
+        updater.last_clock = Some(2.0);
+        assert!(!updater.poll(3.0, true, &mut tx));
+        assert_eq!(updater.indeterminate_phase, 0.25);
+        assert!(updater.last_clock.is_none());
+
+        // Installing: snaps display_progress to 0.98 and keeps indeterminate_phase stationary.
+        updater.phase = UpdatePhase::Installing {
+            release: release.clone(),
+        };
+        updater.display_progress = 0.4;
+        updater.indeterminate_phase = 0.25;
+        updater.last_clock = Some(3.0);
+        assert!(updater.poll(4.0, true, &mut tx));
+        assert_eq!(updater.display_progress, 0.98);
+        assert_eq!(updater.indeterminate_phase, 0.25);
+        assert!(updater.last_clock.is_none());
+        assert!(!updater.poll(5.0, true, &mut tx));
+
+        // Restarting: keeps indeterminate_phase stationary and returns false.
+        updater.phase = UpdatePhase::Restarting {
+            release: release.clone(),
+        };
+        updater.indeterminate_phase = 0.25;
+        updater.last_clock = Some(5.0);
+        assert!(!updater.poll(6.0, true, &mut tx));
+        assert_eq!(updater.indeterminate_phase, 0.25);
+        assert!(updater.last_clock.is_none());
+    }
+
+    #[test]
+    fn poll_updater_reduced_motion_schedules_no_followup_wakeups_in_runtime() {
+        let release = ReleaseInfo {
+            version: "0.2.0".to_owned(),
+            tag: "v0.2.0".to_owned(),
+            notes: String::new(),
+            html_url: String::new(),
+            asset_name: "mdx.zip".to_owned(),
+            download_url: String::new(),
+            asset_size: None,
+            checksum_url: None,
+        };
+
+        let mut rt = rune::App::new(rune::AppSpec {
+            poll: Some(crate::app::poll_app),
+            ..rune::AppSpec::new("mdx", (800.0, 600.0), State::default, crate::ui::view)
+        })
+        .headless_runtime(
+            (800.0, 600.0),
+            rune::Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.set_system_reduced_motion(true);
+        // Initial frame caches cx.is_reduced_motion() into s.updater during view().
+        rt.frame(0.0);
+        assert!(rt.state.updater.is_reduced_motion());
+
+        rt.state.updater.phase = UpdatePhase::Downloading {
+            release: release.clone(),
+            downloaded: 600,
+            total: Some(1000),
+        };
+        rt.state.updater.target_progress = 0.6;
+        rt.state.updater.display_progress = 0.0;
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.updater.display_progress, 0.6);
+        assert!(
+            rt.wake_deadline().is_none(),
+            "reduced-motion determinate download should snap without scheduling follow-up wakeups"
+        );
+
+        rt.state.updater.phase = UpdatePhase::Downloading {
+            release: release.clone(),
+            downloaded: 256,
+            total: None,
+        };
+        rt.state.updater.indeterminate_phase = 0.0;
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.updater.indeterminate_phase, 0.0);
+        assert!(
+            rt.wake_deadline().is_none(),
+            "reduced-motion indeterminate download should not schedule follow-up wakeups"
+        );
+
+        rt.state.updater.phase = UpdatePhase::Restarting { release };
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.updater.indeterminate_phase, 0.0);
+        assert!(
+            rt.wake_deadline().is_none(),
+            "reduced-motion restarting indicator should not schedule follow-up wakeups"
+        );
     }
 
     #[test]
