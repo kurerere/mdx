@@ -7,9 +7,12 @@ use std::time::Duration;
 
 use crate::doc_store::{ContentFingerprint, FingerprintSnapshot};
 use crate::document::*;
+use crate::folder_tree::{
+    FolderScanJob, FolderScanWorker, FolderTreeState, SidebarMode, create_new_markdown_file,
+};
 use crate::i18n::{
-    Language, error_open_dialog, error_read_file, error_save_clipboard_image, error_save_dialog,
-    error_save_file, strings,
+    Language, error_create_file, error_open_dialog, error_read_file, error_save_clipboard_image,
+    error_save_dialog, error_save_file, strings,
 };
 use crate::settings::{self, AppearanceSettings, SettingsDialogState};
 use crate::shortcuts::ShortcutConfig;
@@ -229,6 +232,9 @@ pub(crate) struct State {
     pub(crate) next_tab_id: u64,
     pub(crate) tab_drag: TabDragState,
     pub(crate) tab_context_menu: Option<TabContextMenuState>,
+    pub(crate) sidebar_open: bool,
+    pub(crate) sidebar_mode: SidebarMode,
+    pub(crate) folder_tree: FolderTreeState,
     pub(crate) outline_width: f32,
     pub(crate) outline_drag: Option<OutlineDragState>,
     pub(crate) outline_minimap_open: bool,
@@ -270,6 +276,7 @@ pub(crate) struct State {
     pub(crate) doc_io_worker: DocumentIoWorker,
     pub(crate) doc_save_worker: DocumentSaveWorker,
     pub(crate) image_save_worker: ImageSaveWorker,
+    pub(crate) folder_scan_worker: FolderScanWorker,
     pub(crate) next_open_batch_id: u64,
     pub(crate) pending_open_batches: BTreeMap<u64, OpenBatchState>,
     #[cfg(test)]
@@ -729,6 +736,9 @@ impl Default for State {
             next_tab_id: 2,
             tab_drag: TabDragState::default(),
             tab_context_menu: None,
+            sidebar_open: false,
+            sidebar_mode: SidebarMode::default(),
+            folder_tree: FolderTreeState::default(),
             outline_width: OUTLINE_PANEL_WIDTH,
             outline_drag: None,
             outline_minimap_open: false,
@@ -770,6 +780,7 @@ impl Default for State {
             doc_io_worker: DocumentIoWorker::new(),
             doc_save_worker: DocumentSaveWorker::new(),
             image_save_worker: ImageSaveWorker::new(),
+            folder_scan_worker: FolderScanWorker::new(),
             next_open_batch_id: 1,
             pending_open_batches: BTreeMap::new(),
             #[cfg(test)]
@@ -841,6 +852,7 @@ impl State {
             text_scale: self.appearance.text_scale,
             shortcuts: self.shortcuts.clone(),
             outline_width: self.outline_width,
+            sidebar_mode: self.sidebar_mode,
             window_width: self.window_size.map(|(w, _)| w),
             window_height: self.window_size.map(|(_, h)| h),
             window_maximized: self.window_maximized,
@@ -1040,6 +1052,7 @@ impl State {
                 .outline_width
                 .clamp(OUTLINE_MIN_WIDTH, OUTLINE_MAX_WIDTH);
         }
+        self.sidebar_mode = cfg.sidebar_mode;
         self.window_size = sanitize_window_size(cfg.window_width, cfg.window_height);
         self.window_maximized = cfg.window_maximized;
         self.last_seen_version = cfg.last_seen_version;
@@ -1237,11 +1250,10 @@ impl State {
                 .is_some_and(|doc| doc.mode == DocumentMode::Source);
         }
         if key == "outline-minimap" {
-            return self.active_document().is_some_and(|doc| {
-                doc.mode == DocumentMode::Preview
-                    && !doc.outline_open
-                    && !doc.cached_headings.is_empty()
-            });
+            return !self.sidebar_open
+                && self.active_document().is_some_and(|doc| {
+                    doc.mode == DocumentMode::Preview && !doc.cached_headings.is_empty()
+                });
         }
         if key == "format-block-type" {
             return self
@@ -1742,6 +1754,7 @@ impl State {
             self.commit_active_document_block();
             self.active = idx;
             self.sync_active_document_text_scale();
+            self.sync_auto_folder_root();
             self.error = None;
         }
     }
@@ -2149,6 +2162,8 @@ impl State {
                             .or_else(|| s.tabs.iter().position(|t| t.id == tab_id))
                             .unwrap_or(0);
                         record_recent(&mut s.recent, path);
+                        s.sync_auto_folder_root();
+                        s.refresh_folder_tree();
                         s.persist_config();
                         s.error = None;
                     }
@@ -2652,6 +2667,7 @@ impl State {
         self.commit_active_document_block();
         self.active = (self.active as isize + delta).rem_euclid(len as isize) as usize;
         self.sync_active_document_text_scale();
+        self.sync_auto_folder_root();
         self.error = None;
     }
 
@@ -2682,6 +2698,7 @@ impl State {
             }
             self.active = idx;
             self.sync_active_document_text_scale();
+            self.sync_auto_folder_root();
             return;
         }
         self.commit_active_document_block();
@@ -2693,6 +2710,156 @@ impl State {
             self.active = self.tabs.len() - 1;
         }
         self.sync_active_document_text_scale();
+        self.sync_auto_folder_root();
+    }
+
+    pub(crate) fn toggle_sidebar(&mut self, tx: &mut Tx) {
+        self.outline_drag = None;
+        self.reset_outline_minimap_state();
+        if self.sidebar_open {
+            self.sidebar_open = false;
+            return;
+        }
+        if self.sidebar_mode == SidebarMode::Outline
+            && let Some(document) = self.active_document_mut()
+            && document.mode == DocumentMode::Source
+        {
+            document.switch_to_preview();
+            self.sidebar_open = true;
+            tx.instant();
+            return;
+        }
+        self.sidebar_open = true;
+        if self.sidebar_mode == SidebarMode::Files {
+            self.sync_auto_folder_root();
+        }
+    }
+
+    pub(crate) fn set_sidebar_mode(&mut self, mode: SidebarMode) {
+        if self.sidebar_mode == mode {
+            return;
+        }
+        self.sidebar_mode = mode;
+        if mode == SidebarMode::Files {
+            self.sync_auto_folder_root();
+            if self.folder_tree.root.is_some() && self.folder_tree.entries.is_empty() {
+                self.refresh_folder_tree();
+            }
+        }
+        self.persist_config();
+    }
+
+    fn enqueue_folder_scan_job(&mut self, dir: PathBuf, ancestor_canonicals: Vec<PathBuf>) {
+        let job = FolderScanJob {
+            window_key: self.loaded_window.clone(),
+            dir,
+            ancestor_canonicals,
+            scan_gen: self.folder_tree.scan_gen,
+            wake_handle: self.primary_handle.clone(),
+        };
+        self.folder_scan_worker.enqueue(job);
+    }
+
+    pub(crate) fn open_folder(&mut self, path: &Path) {
+        self.outline_drag = None;
+        self.reset_outline_minimap_state();
+        let root = path.to_path_buf();
+        self.folder_tree.set_root(root.clone(), true);
+        let ancestors = self.folder_tree.ancestor_canonicals_for(&root);
+        self.enqueue_folder_scan_job(root, ancestors);
+        self.sidebar_open = true;
+        if self.sidebar_mode != SidebarMode::Files {
+            self.sidebar_mode = SidebarMode::Files;
+            self.persist_config();
+        }
+        self.error = None;
+    }
+
+    pub(crate) fn sync_auto_folder_root(&mut self) {
+        if self.folder_tree.pinned {
+            return;
+        }
+        let parent = self.active_document().and_then(|doc| {
+            let from_canon = doc
+                .canonical_path()
+                .and_then(Path::parent)
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf);
+            from_canon.or_else(|| {
+                doc.path().and_then(|p| {
+                    let par = p.parent().filter(|parent| !parent.as_os_str().is_empty());
+                    par.map(Path::to_path_buf)
+                        .or_else(|| std::env::current_dir().ok())
+                })
+            })
+        });
+        let Some(parent_dir) = parent else {
+            return;
+        };
+        if self.folder_tree.root.as_deref() == Some(parent_dir.as_path()) {
+            return;
+        }
+        self.folder_tree.set_root(parent_dir.clone(), false);
+        let ancestors = self.folder_tree.ancestor_canonicals_for(&parent_dir);
+        self.enqueue_folder_scan_job(parent_dir, ancestors);
+    }
+
+    pub(crate) fn toggle_folder_expand(&mut self, dir: &Path) {
+        if self.folder_tree.toggle_expand(dir) {
+            let ancestors = self.folder_tree.ancestor_canonicals_for(dir);
+            self.enqueue_folder_scan_job(dir.to_path_buf(), ancestors);
+        }
+    }
+
+    pub(crate) fn toggle_folder_show_all(&mut self) {
+        self.folder_tree.toggle_show_all_files();
+    }
+
+    pub(crate) fn refresh_folder_tree(&mut self) {
+        let dirs = self.folder_tree.dirs_to_refresh();
+        for (dir, ancestors) in dirs {
+            self.enqueue_folder_scan_job(dir, ancestors);
+        }
+    }
+
+    pub(crate) fn create_file_in_root(&mut self) {
+        let Some(root) = self.folder_tree.root.clone() else {
+            return;
+        };
+        match create_new_markdown_file(&root) {
+            Ok(path) => {
+                self.refresh_folder_tree();
+                load_file(self, &path);
+            }
+            Err(e) => {
+                self.error = Some(error_create_file(self.appearance.language, &e));
+            }
+        }
+    }
+
+    pub(crate) fn apply_completed_folder_scans(&mut self) -> bool {
+        let results = self.folder_scan_worker.drain_completed();
+        if results.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for res in results {
+            if !self.is_window_open(&res.window_key) {
+                continue;
+            }
+            let applied = self.with_window_slot(&res.window_key, |s| {
+                s.folder_tree.apply_scan_result(
+                    res.dir,
+                    res.dir_canonical,
+                    res.scan_gen,
+                    res.outcome,
+                )
+            });
+            if applied {
+                changed = true;
+            }
+        }
+        changed
     }
 }
 
@@ -2784,6 +2951,7 @@ pub(crate) fn load_file_with_persist_policy_and_scope(
         s.commit_active_document_block();
         s.active = idx;
         s.sync_active_document_text_scale();
+        s.sync_auto_folder_root();
         record_recent(&mut s.recent, path.to_path_buf());
         match persist {
             OpenPersistPolicy::None => {}
@@ -2844,6 +3012,10 @@ pub(crate) fn open_initial_paths(s: &mut State, paths: &[PathBuf]) {
         if s_str.starts_with('-') && !path.exists() {
             continue;
         }
+        if path.is_dir() {
+            s.open_folder(path);
+            continue;
+        }
         load_file_with_persist_policy(s, path, OpenPersistPolicy::Batch(batch_id));
     }
     s.finish_open_batch_enqueue(batch_id);
@@ -2852,6 +3024,14 @@ pub(crate) fn open_initial_paths(s: &mut State, paths: &[PathBuf]) {
 pub(crate) fn open_dialog_result(s: &mut State, result: FileDialogResult) {
     match result {
         Ok(Some(path)) => load_file(s, &path),
+        Ok(None) => {}
+        Err(e) => s.error = Some(error_open_dialog(s.appearance.language, &e)),
+    }
+}
+
+pub(crate) fn open_folder_dialog_result(s: &mut State, result: FileDialogResult) {
+    match result {
+        Ok(Some(path)) => s.open_folder(&path),
         Ok(None) => {}
         Err(e) => s.error = Some(error_open_dialog(s.appearance.language, &e)),
     }
@@ -2873,6 +3053,18 @@ pub(crate) fn request_open_file(s: &mut State, tx: &mut Tx) {
     };
     tx.open_file(options, |s: &mut State, result, _| {
         open_dialog_result(s, result);
+    });
+}
+
+pub(crate) fn request_open_folder(s: &mut State, tx: &mut Tx) {
+    s.error = None;
+    let t = strings(s.appearance.language);
+    let options = FileDialogOptions {
+        title: t.open_folder_title.into(),
+        ..Default::default()
+    };
+    tx.open_folder(options, |s: &mut State, result, _| {
+        open_folder_dialog_result(s, result);
     });
 }
 
@@ -3236,6 +3428,10 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.primary_handle.is_none() && s.image_save_worker.has_pending_or_in_flight() {
         tx.wake_after(Duration::from_millis(16));
     }
+    let folder_scan_changed = s.apply_completed_folder_scans();
+    if s.primary_handle.is_none() && s.folder_scan_worker.has_pending_or_in_flight() {
+        tx.wake_after(Duration::from_millis(16));
+    }
     let dirty_changed = s.poll_dirty_reconciles(now, tx);
     let mermaid_changed = s.poll_mermaid_preview_debounces(now);
     s.poll_stale_tab_tear();
@@ -3245,6 +3441,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         || doc_io_changed
         || doc_save_changed
         || image_save_changed
+        || folder_scan_changed
         || dirty_changed
         || mermaid_changed
         || default_editor_changed

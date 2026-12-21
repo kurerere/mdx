@@ -17,6 +17,7 @@ use rune_kit::{
 };
 
 use crate::default_editor::DefaultEditorStatus;
+use crate::folder_tree::SidebarMode;
 use crate::i18n::{
     Language, error_set_default_editor, shortcut_clear_label, shortcut_conflict_message,
     shortcut_conflict_replace_label, shortcut_conflict_swap_label, shortcut_instructions,
@@ -207,6 +208,7 @@ pub struct PersistedConfig {
     pub text_scale: f32,
     pub shortcuts: ShortcutConfig,
     pub outline_width: f32,
+    pub sidebar_mode: SidebarMode,
     pub window_width: Option<f32>,
     pub window_height: Option<f32>,
     pub window_maximized: bool,
@@ -225,6 +227,7 @@ impl Default for PersistedConfig {
             text_scale: TEXT_SCALE_DEFAULT,
             shortcuts: ShortcutConfig::default(),
             outline_width: 236.0,
+            sidebar_mode: SidebarMode::default(),
             window_width: None,
             window_height: None,
             window_maximized: false,
@@ -2113,6 +2116,7 @@ mod tests {
                 ..ShortcutConfig::default()
             },
             outline_width: 312.0,
+            sidebar_mode: SidebarMode::Files,
             window_width: Some(1440.0),
             window_height: Some(900.0),
             window_maximized: true,
