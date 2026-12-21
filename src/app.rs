@@ -191,6 +191,24 @@ pub(crate) enum UnsavedConfirmAction {
     ReloadTab(u64),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConfigLoadIssue {
+    Corrupt,
+    Unreadable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ConfigAlert {
+    SaveFailed {
+        error: String,
+    },
+    StartupLoadFailed {
+        issue: ConfigLoadIssue,
+        error: String,
+        backup_path: Option<PathBuf>,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PendingAfterSave {
     pub(crate) action: UnsavedConfirmAction,
@@ -219,7 +237,9 @@ pub(crate) struct State {
     pub(crate) recent: Vec<PathBuf>,
     pub(crate) config_path: Option<PathBuf>,
     pub(crate) last_persisted_config: Option<settings::PersistedConfig>,
+    pub(crate) pending_persisted_config: Option<settings::PersistedConfig>,
     pub(crate) config_writer: settings::ConfigWriter,
+    pub(crate) config_alert: Option<ConfigAlert>,
     pub(crate) window_size: Option<(f32, f32)>,
     pub(crate) window_maximized: bool,
     pub(crate) window_config_save_at: Option<f64>,
@@ -1350,7 +1370,9 @@ impl Default for State {
             recent: Vec::new(),
             config_path: None,
             last_persisted_config: None,
+            pending_persisted_config: None,
             config_writer: settings::ConfigWriter::new(),
+            config_alert: None,
             window_size: None,
             window_maximized: false,
             window_config_save_at: None,
@@ -1501,15 +1523,80 @@ impl State {
     }
 
     pub(crate) fn persist_config(&mut self) {
+        self.apply_completed_config_writes();
         let Some(path) = self.config_path.clone() else {
             return;
         };
         let cfg = self.snapshot_config();
-        if self.last_persisted_config.as_ref() == Some(&cfg) {
+        if self.pending_persisted_config.as_ref() == Some(&cfg) {
             return;
         }
-        self.last_persisted_config = Some(cfg.clone());
-        self.config_writer.enqueue(path, cfg);
+        if self.pending_persisted_config.is_none()
+            && self.last_persisted_config.as_ref() == Some(&cfg)
+        {
+            return;
+        }
+        self.pending_persisted_config = Some(cfg.clone());
+        self.config_writer
+            .enqueue(path, cfg, self.primary_handle.clone());
+    }
+
+    pub(crate) fn retry_persist_config(&mut self, tx: Option<&mut Tx>) {
+        self.apply_completed_config_writes();
+        let Some(path) = self.config_path.clone() else {
+            return;
+        };
+        let cfg = self.snapshot_config();
+        if self.config_writer.has_pending_or_in_flight()
+            && self.pending_persisted_config.as_ref() == Some(&cfg)
+        {
+            return;
+        }
+        self.pending_persisted_config = Some(cfg.clone());
+        self.config_writer
+            .enqueue(path, cfg, self.primary_handle.clone());
+        if self.primary_handle.is_none()
+            && let Some(tx) = tx
+        {
+            tx.wake_after(Duration::from_millis(16));
+        }
+    }
+
+    pub(crate) fn apply_completed_config_writes(&mut self) -> bool {
+        let results = self.config_writer.drain_completed();
+        if results.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        let still_busy = self.config_writer.has_pending_or_in_flight();
+        for res in results {
+            match res.outcome {
+                Ok(()) => {
+                    self.last_persisted_config = Some(res.cfg.clone());
+                    if !still_busy && self.pending_persisted_config.as_ref() == Some(&res.cfg) {
+                        self.pending_persisted_config = None;
+                    }
+                    if matches!(self.config_alert, Some(ConfigAlert::SaveFailed { .. })) {
+                        self.config_alert = None;
+                        changed = true;
+                    }
+                }
+                Err(error) => {
+                    if self.last_persisted_config.as_ref() == Some(&res.cfg) {
+                        self.last_persisted_config = None;
+                    }
+                    if !still_busy && self.pending_persisted_config.as_ref() == Some(&res.cfg) {
+                        self.pending_persisted_config = None;
+                    }
+                    let next_alert = Some(ConfigAlert::SaveFailed { error });
+                    if self.config_alert != next_alert {
+                        self.config_alert = next_alert;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
     }
 
     pub(crate) fn config_flush_handle(&self) -> settings::ConfigFlushHandle {
@@ -1519,6 +1606,7 @@ impl State {
     pub(crate) fn flush_config_sync(&mut self) {
         self.persist_config();
         self.config_writer.flush();
+        self.apply_completed_config_writes();
     }
 
     pub(crate) fn doc_save_flush_handle(&self) -> DocumentSaveFlushHandle {
@@ -1537,14 +1625,42 @@ impl State {
     pub(crate) fn apply_loaded_config(
         &mut self,
         path: PathBuf,
-        cfg: Option<settings::PersistedConfig>,
+        outcome: settings::ConfigLoadOutcome,
         tx: Option<&mut Tx>,
     ) {
-        self.config_path = Some(path);
+        self.config_path = Some(path.clone());
         self.window_config_save_at = None;
-        let Some(cfg) = cfg else {
-            self.last_persisted_config = None;
-            return;
+        self.pending_persisted_config = None;
+        let cfg = match outcome {
+            settings::ConfigLoadOutcome::Loaded(cfg) => {
+                self.config_alert = None;
+                *cfg
+            }
+            settings::ConfigLoadOutcome::Missing => {
+                self.last_persisted_config = None;
+                self.config_alert = None;
+                return;
+            }
+            settings::ConfigLoadOutcome::Corrupt(error) => {
+                let backup_path = settings::backup_config_file(&path).ok();
+                self.last_persisted_config = None;
+                self.config_alert = Some(ConfigAlert::StartupLoadFailed {
+                    issue: ConfigLoadIssue::Corrupt,
+                    error,
+                    backup_path,
+                });
+                return;
+            }
+            settings::ConfigLoadOutcome::Unreadable(error) => {
+                let backup_path = settings::backup_config_file(&path).ok();
+                self.last_persisted_config = None;
+                self.config_alert = Some(ConfigAlert::StartupLoadFailed {
+                    issue: ConfigLoadIssue::Unreadable,
+                    error,
+                    backup_path,
+                });
+                return;
+            }
         };
         self.appearance.theme = cfg.theme;
         self.appearance.language = cfg.language;
@@ -3708,6 +3824,10 @@ pub(crate) fn handle_window_geometry(s: &mut State, geometry: WindowGeometry, tx
 
 pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.poll_window_config_save(now);
+    let config_write_changed = s.apply_completed_config_writes();
+    if s.primary_handle.is_none() && s.config_writer.has_pending_or_in_flight() {
+        tx.wake_after(Duration::from_millis(16));
+    }
     let doc_io_changed = s.apply_completed_document_io(tx);
     if s.primary_handle.is_none() && s.doc_io_worker.has_pending_or_in_flight() {
         tx.wake_after(Duration::from_millis(16));
@@ -3724,7 +3844,8 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.poll_stale_tab_tear();
     let default_editor_changed = s.poll_default_editor(tx);
     let updater_changed = updater::poll_updater(s, now, tx);
-    doc_io_changed
+    config_write_changed
+        || doc_io_changed
         || doc_save_changed
         || image_save_changed
         || dirty_changed
