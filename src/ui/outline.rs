@@ -3,12 +3,17 @@ use std::time::Duration;
 
 use crate::app::*;
 use crate::document::*;
-use crate::i18n::{Language, jump_to_heading, strings};
+use crate::folder_tree::{FlatRowKind, SidebarMode};
+use crate::i18n::{
+    Language, error_read_folder, file_row_label, folder_row_label, jump_to_heading, strings,
+};
 use rune::{
     Color, Cursor, Curve, Easing, El, GrowthSpec, Key, Orientation, Phase, ScrollSpec, Spring,
-    SpringPair, Transition, Tx, Vec2, col, el, memo, row, text,
+    SpringPair, Transition, Tx, Vec2, col, el, icon, memo, row, text,
 };
-use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar, glyphs};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar, glyphs,
+};
 
 pub(crate) const OUTLINE_PANEL_WIDTH: f32 = 236.0;
 pub(crate) const OUTLINE_MIN_WIDTH: f32 = 160.0;
@@ -43,142 +48,480 @@ pub(crate) fn outline_surface_bg(k: &Kit) -> Color {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn outline_panel(
-    headings: &[Heading],
-    tab_id: u64,
-    structure_rev: u64,
-    width: f32,
-    body_w: f32,
-    lang: Language,
+fn sidebar_mode_tab(
+    key: &'static str,
+    label: &'static str,
+    selected: bool,
+    mode: SidebarMode,
     k: &Kit,
 ) -> El {
+    let c = &k.c;
+    let fill = if selected {
+        k.alpha(c.text_base, if k.dark { 0.12 } else { 0.08 })
+    } else {
+        Color::TRANSPARENT
+    };
+    crate::ui::accessible_option_button(
+        row()
+            .key(key)
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(k.text_size(26.0).round())
+            .px(8.0)
+            .py(3.0)
+            .center()
+            .radius(5.0)
+            .fill(fill)
+            .hover(c.hover)
+            .press(c.pressed)
+            .child(
+                text(label)
+                    .font(if selected {
+                        k.ty.small_medium
+                    } else {
+                        k.ty.small
+                    })
+                    .color(if selected { c.text_base } else { c.text_muted })
+                    .truncate()
+                    .a11y_hidden(),
+            ),
+        label,
+        selected,
+        true,
+        k,
+        move |s: &mut State| s.set_sidebar_mode(mode),
+    )
+}
+
+fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
     let t = strings(lang);
     let c = &k.c;
     let dark = k.dark;
     let text_scale_bits = k.text_scale().to_bits();
-    let list = if headings.is_empty() {
+    let tree = &s.folder_tree;
+    let has_root = tree.root.is_some();
+
+    let root_name = tree
+        .root
+        .as_ref()
+        .map(|p| file_name(p))
+        .unwrap_or_else(|| t.no_folder_open.to_owned());
+    let root_help = tree
+        .root
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| t.no_folder_open.to_owned());
+
+    let filter_glyph = if tree.show_all_files {
+        &glyphs::EYE
+    } else {
+        &glyphs::EYE_OFF
+    };
+    let filter_label = if tree.show_all_files {
+        t.show_markdown_only
+    } else {
+        t.show_all_files
+    };
+
+    let toolbar = row()
+        .key("files-toolbar")
+        .w_full()
+        .min_h(k.text_size(34.0).round())
+        .px(10.0)
+        .py(4.0)
+        .gap(4.0)
+        .center_y()
+        .child(
+            text(root_name)
+                .font(k.ty.small_medium)
+                .color(if has_root { c.text_base } else { c.text_faint })
+                .help(root_help)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(
+            row()
+                .gap(2.0)
+                .center_y()
+                .child(
+                    IconButton::new(&glyphs::PLUS)
+                        .variant(IconButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .label(t.new_file_in_folder)
+                        .help(t.new_file_in_folder)
+                        .disabled(!has_root)
+                        .on_press(State::create_file_in_root)
+                        .build(k)
+                        .key("files-new-file"),
+                )
+                .child(
+                    IconButton::new(filter_glyph)
+                        .variant(if tree.show_all_files {
+                            IconButtonVariant::Ghost
+                        } else {
+                            IconButtonVariant::GhostMuted
+                        })
+                        .control_size(ControlSize::Small)
+                        .label(filter_label)
+                        .help(filter_label)
+                        .on_press(State::toggle_folder_show_all)
+                        .build(k)
+                        .checked(tree.show_all_files)
+                        .key("files-toggle-all"),
+                )
+                .child(
+                    IconButton::new(&crate::ui::REFRESH_ICON)
+                        .variant(IconButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .label(t.refresh_folder)
+                        .help(t.refresh_folder)
+                        .disabled(!has_root)
+                        .on_press(State::refresh_folder_tree)
+                        .build(k)
+                        .key("files-refresh"),
+                )
+                .child(
+                    IconButton::new(&glyphs::FOLDER_OPEN)
+                        .variant(IconButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .label(t.open_folder)
+                        .help(t.open_folder)
+                        .on_press(request_open_folder)
+                        .build(k)
+                        .key("files-open-folder"),
+                ),
+        );
+
+    let active_file_path = s
+        .active_document()
+        .and_then(|d| d.path().map(ToOwned::to_owned));
+    let active_file_canon = s
+        .active_document()
+        .and_then(|d| d.canonical_path().map(ToOwned::to_owned));
+
+    let list = if !has_root {
         col()
-            .key(format!("outline-list-empty-{tab_id}"))
+            .key("files-no-root")
             .w_full()
-            .gap(2.0)
-            .padding(8.0)
-            .pb(48.0)
+            .gap(10.0)
+            .padding(14.0)
+            .child(crate::ui::status_region(row().w_full().child(
+                text(t.no_folder_open).font(k.ty.small).color(c.text_faint),
+            )))
             .child(
+                Button::new(t.open_folder)
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(request_open_folder)
+                    .build(k)
+                    .key("files-empty-open-folder"),
+            )
+    } else if let Some(err) = &tree.status_error {
+        let msg = error_read_folder(lang, err);
+        col()
+            .key("files-root-error")
+            .w_full()
+            .gap(8.0)
+            .padding(12.0)
+            .child(crate::ui::status_region(
                 row()
                     .w_full()
-                    .min_h(k.text_size(32.0).round())
-                    .px(10.0)
-                    .py(4.0)
-                    .center_y()
-                    .child(text(t.no_headings).font(k.ty.small).color(c.text_faint)),
-            )
+                    .px(8.0)
+                    .py(6.0)
+                    .radius(6.0)
+                    .fill(k.c.danger.bg)
+                    .child(text(msg).font(k.ty.small).color(k.c.danger.fg)),
+            ))
+    } else if tree.is_root_loading() && tree.flat_rows.is_empty() {
+        col()
+            .key("files-loading")
+            .w_full()
+            .padding(12.0)
+            .child(crate::ui::status_region(row().w_full().px(4.0).child(
+                text(t.loading_folder).font(k.ty.small).color(c.text_faint),
+            )))
+    } else if tree.flat_rows.is_empty() {
+        col()
+            .key("files-empty")
+            .w_full()
+            .padding(12.0)
+            .child(crate::ui::status_region(row().w_full().px(4.0).child(
+                text(t.empty_folder).font(k.ty.small).color(c.text_faint),
+            )))
     } else {
         let panel_kit = k.clone();
-        let row_height = k.text_size(30.0).round();
+        let row_height = k.text_size(28.0).round();
+        let tree_rev = tree.tree_rev;
+        let show_all = tree.show_all_files;
         col()
-            .key(format!("outline-list-{tab_id}"))
+            .key("files-tree-list")
             .w_full()
-            .gap(2.0)
-            .padding(8.0)
+            .gap(1.0)
+            .padding(6.0)
             .pb(48.0)
             .growth(GrowthSpec::default())
             .virtual_overscan(0.5, 0.5)
-            .virtual_rows_version((tab_id, structure_rev, lang, dark, text_scale_bits))
+            .virtual_rows_version((
+                tree_rev,
+                show_all,
+                active_file_path,
+                active_file_canon,
+                lang,
+                dark,
+                text_scale_bits,
+            ))
             .virtual_rows(
-                headings.len(),
+                tree.flat_rows.len(),
                 row_height,
                 |s: &State, i: usize| -> Cow<'_, str> {
-                    let Some(doc) = s.active_document() else {
-                        return Cow::Borrowed("empty-outline-row");
-                    };
-                    if let Some(h) = doc.cached_headings.get(i) {
-                        Cow::Owned(format!("outline-row-{}", h.key))
+                    if let Some(r) = s.folder_tree.flat_rows.get(i) {
+                        Cow::Owned(r.key.clone())
                     } else {
-                        Cow::Borrowed("empty-outline-row")
+                        Cow::Borrowed("empty-tree-row")
                     }
                 },
                 move |s: &State, idx: usize| -> El {
-                    let Some(doc) = s.active_document() else {
-                        return el().key("empty-outline-row");
+                    let Some(item) = s.folder_tree.flat_rows.get(idx) else {
+                        return el().key("empty-tree-row");
                     };
-                    let Some(h) = doc.cached_headings.get(idx) else {
-                        return el().key("empty-outline-row");
-                    };
-                    let doc_tab_id = s.active_tab().id;
-                    let is_active = doc.active_heading_key() == Some(h.key.as_str());
-                    let row_key = format!("outline-row-{}", h.key);
-                    memo(
-                        row_key,
-                        (
-                            doc_tab_id,
-                            doc.structure_rev,
-                            is_active,
-                            lang,
-                            dark,
-                            text_scale_bits,
+                    let c = &panel_kit.c;
+                    let t = strings(lang);
+                    let indent = 8.0 + (item.depth as f32) * 14.0;
+                    match &item.kind {
+                        FlatRowKind::Status { message } => crate::ui::status_region(
+                            row()
+                                .key(item.key.clone())
+                                .w_full()
+                                .min_h(row_height)
+                                .pl(indent + 16.0)
+                                .pr(8.0)
+                                .py(2.0)
+                                .center_y()
+                                .child(
+                                    text(error_read_folder(lang, message))
+                                        .font(panel_kit.ty.small)
+                                        .color(c.danger.fg)
+                                        .truncate(),
+                                ),
                         ),
-                        || {
-                            #[cfg(test)]
-                            OUTLINE_PANEL_ROWS_REBUILDS.with(|count| count.set(count.get() + 1));
-                            let c = &panel_kit.c;
-                            let key_for_state = h.key.clone();
-                            let key = h.key.clone();
-                            let label = jump_to_heading(lang, &h.text);
-                            let indent = 10.0 + (h.level.saturating_sub(1) as f32) * 14.0;
+                        FlatRowKind::Dir {
+                            expanded,
+                            loading,
+                            symlink_cycle,
+                        } => {
+                            let expanded = *expanded;
+                            let loading = *loading;
+                            let symlink_cycle = *symlink_cycle;
+                            let dir_path = item.path.clone();
+                            let chevron = if expanded {
+                                &glyphs::CHEVRON_DOWN
+                            } else {
+                                &glyphs::CHEVRON_RIGHT
+                            };
+                            let folder_glyph = if expanded {
+                                &glyphs::FOLDER_OPEN
+                            } else {
+                                &glyphs::FOLDER
+                            };
+                            let label = if symlink_cycle {
+                                format!("{} ({})", item.name, t.symlink_loop_skipped)
+                            } else {
+                                folder_row_label(lang, &item.name, expanded)
+                            };
+                            let mut row_el = row()
+                                .key(item.key.clone())
+                                .w_full()
+                                .min_h(row_height)
+                                .pl(indent)
+                                .pr(8.0)
+                                .py(2.0)
+                                .gap(6.0)
+                                .center_y()
+                                .radius(5.0)
+                                .hover(c.hover)
+                                .press(c.pressed)
+                                .child(
+                                    icon(chevron, 12.0)
+                                        .color(if symlink_cycle {
+                                            c.text_faint
+                                        } else {
+                                            c.icon_muted
+                                        })
+                                        .a11y_hidden(),
+                                )
+                                .child(
+                                    icon(folder_glyph, 14.0)
+                                        .color(if symlink_cycle {
+                                            c.text_faint
+                                        } else {
+                                            c.icon_muted
+                                        })
+                                        .a11y_hidden(),
+                                )
+                                .child(
+                                    text(item.name.clone())
+                                        .font(panel_kit.ty.ui_compact)
+                                        .color(if symlink_cycle {
+                                            c.text_faint
+                                        } else {
+                                            c.text_base
+                                        })
+                                        .truncate()
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .a11y_hidden(),
+                                );
+                            if loading {
+                                row_el = row_el.child(
+                                    text("…")
+                                        .font(panel_kit.ty.small)
+                                        .color(c.text_faint)
+                                        .a11y_hidden(),
+                                );
+                            }
+                            crate::ui::accessible_expandable_button(
+                                row_el,
+                                label,
+                                expanded,
+                                !symlink_cycle,
+                                &panel_kit,
+                                move |s: &mut State| s.toggle_folder_expand(&dir_path),
+                            )
+                        }
+                        FlatRowKind::File { is_markdown } => {
+                            let is_markdown = *is_markdown;
+                            let file_path = item.path.clone();
+                            let is_active = s.active_document().is_some_and(|doc| {
+                                doc.path().is_some_and(|p| {
+                                    crate::windows::cached_paths_match(
+                                        p,
+                                        doc.canonical_path(),
+                                        &item.path,
+                                        item.canonical_path.as_deref(),
+                                    )
+                                })
+                            });
                             let active_fill = if is_active {
                                 panel_kit.alpha(c.text_base, if dark { 0.10 } else { 0.06 })
                             } else {
                                 Color::TRANSPARENT
                             };
+                            let file_glyph = if is_markdown {
+                                &glyphs::FILE_TEXT
+                            } else {
+                                &glyphs::FILE
+                            };
+                            let label = file_row_label(lang, &item.name);
                             crate::ui::accessible_option_button(
                                 row()
+                                    .key(item.key.clone())
                                     .w_full()
                                     .min_h(row_height)
-                                    .pl(indent)
+                                    .pl(indent + 18.0)
                                     .pr(8.0)
-                                    .py(3.0)
+                                    .py(2.0)
+                                    .gap(6.0)
                                     .center_y()
                                     .radius(5.0)
                                     .fill(active_fill)
                                     .hover(c.hover)
                                     .press(c.pressed)
                                     .child(
-                                        text(h.text.clone())
-                                            .font(if h.level == 1 || is_active {
+                                        icon(file_glyph, 13.0)
+                                            .color(if is_active {
+                                                c.text_base
+                                            } else {
+                                                c.icon_muted
+                                            })
+                                            .a11y_hidden(),
+                                    )
+                                    .child(
+                                        text(item.name.clone())
+                                            .font(if is_active {
                                                 panel_kit.ty.ui_medium
                                             } else {
                                                 panel_kit.ty.ui_compact
                                             })
-                                            .color(if h.level == 1 || is_active {
+                                            .color(if is_active {
                                                 c.text_base
-                                            } else {
+                                            } else if is_markdown {
                                                 c.text_muted
+                                            } else {
+                                                c.text_faint
                                             })
                                             .truncate()
+                                            .grow(1.0)
+                                            .min_w(0.0)
                                             .a11y_hidden(),
                                     ),
                                 label,
                                 is_active,
                                 true,
                                 &panel_kit,
-                                move |s: &mut State, tx: &mut Tx| {
-                                    if let Some(doc) = s.active_document_mut() {
-                                        doc.active_heading = Some(key_for_state.clone());
-                                    }
-                                    tx.scroll_key_to(key.clone(), 24.0);
-                                },
+                                move |s: &mut State| load_file(s, &file_path),
                             )
-                        },
-                    )
+                        }
+                    }
                 },
             )
     };
+
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(toolbar)
+        .child(crate::ui::horizontal_rule(k))
+        .child(
+            col()
+                .key("files-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(list)
+                .scroll_bar(k),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn outline_panel(s: &State, width: f32, body_w: f32, lang: Language, k: &Kit) -> El {
+    let t = strings(lang);
+    let c = &k.c;
+    let dark = k.dark;
+    let text_scale_bits = k.text_scale().to_bits();
+    let mode = s.sidebar_mode;
 
     let clamped_w = clamp_outline_width(width, body_w);
     let max_w = outline_max_width(body_w);
     let at_min = clamped_w <= OUTLINE_MIN_WIDTH + 0.5;
     let at_max = clamped_w >= max_w - 0.5;
+
+    let mode_switcher = row()
+        .key("sidebar-mode-switcher")
+        .w_full()
+        .gap(2.0)
+        .padding(2.0)
+        .radius(7.0)
+        .fill(k.alpha(c.text_base, if dark { 0.06 } else { 0.04 }))
+        .center_y()
+        .child(sidebar_mode_tab(
+            "sidebar-tab-files",
+            t.files,
+            mode == SidebarMode::Files,
+            SidebarMode::Files,
+            k,
+        ))
+        .child(sidebar_mode_tab(
+            "sidebar-tab-outline",
+            t.outline,
+            mode == SidebarMode::Outline,
+            SidebarMode::Outline,
+            k,
+        ));
 
     let width_controls = row()
         .gap(2.0)
@@ -233,31 +576,134 @@ pub(crate) fn outline_panel(
                 .key("outline-reset-width"),
         );
 
-    col()
-        .key("outline-panel")
-        .w(width)
-        .h_full()
-        .fill(outline_surface_bg(k))
-        .child(
-            row()
-                .w_full()
-                .min_h(k.text_size(52.0).round())
-                .pl(48.0)
-                .pr(8.0)
-                .py(8.0)
-                .gap(4.0)
-                .center_y()
-                .child(
-                    text(t.outline)
-                        .font(k.ty.small_medium)
-                        .color(c.text_muted)
-                        .truncate()
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(width_controls),
-        )
-        .child(
+    let body = match mode {
+        SidebarMode::Files => files_panel_body(s, lang, k),
+        SidebarMode::Outline => {
+            let tab_id = s.active_tab().id;
+            let list = match s.active_document() {
+                Some(doc) if !doc.cached_headings.is_empty() => {
+                    let headings = &doc.cached_headings;
+                    let structure_rev = doc.structure_rev;
+                    let panel_kit = k.clone();
+                    let row_height = k.text_size(30.0).round();
+                    col()
+                        .key(format!("outline-list-{tab_id}"))
+                        .w_full()
+                        .gap(2.0)
+                        .padding(8.0)
+                        .pb(48.0)
+                        .growth(GrowthSpec::default())
+                        .virtual_overscan(0.5, 0.5)
+                        .virtual_rows_version((tab_id, structure_rev, lang, dark, text_scale_bits))
+                        .virtual_rows(
+                            headings.len(),
+                            row_height,
+                            |s: &State, i: usize| -> Cow<'_, str> {
+                                let Some(doc) = s.active_document() else {
+                                    return Cow::Borrowed("empty-outline-row");
+                                };
+                                if let Some(h) = doc.cached_headings.get(i) {
+                                    Cow::Owned(format!("outline-row-{}", h.key))
+                                } else {
+                                    Cow::Borrowed("empty-outline-row")
+                                }
+                            },
+                            move |s: &State, idx: usize| -> El {
+                                let Some(doc) = s.active_document() else {
+                                    return el().key("empty-outline-row");
+                                };
+                                let Some(h) = doc.cached_headings.get(idx) else {
+                                    return el().key("empty-outline-row");
+                                };
+                                let doc_tab_id = s.active_tab().id;
+                                let is_active = doc.active_heading_key() == Some(h.key.as_str());
+                                let row_key = format!("outline-row-{}", h.key);
+                                memo(
+                                    row_key,
+                                    (
+                                        doc_tab_id,
+                                        doc.structure_rev,
+                                        is_active,
+                                        lang,
+                                        dark,
+                                        text_scale_bits,
+                                    ),
+                                    || {
+                                        #[cfg(test)]
+                                        OUTLINE_PANEL_ROWS_REBUILDS
+                                            .with(|count| count.set(count.get() + 1));
+                                        let c = &panel_kit.c;
+                                        let key_for_state = h.key.clone();
+                                        let key = h.key.clone();
+                                        let label = jump_to_heading(lang, &h.text);
+                                        let indent =
+                                            10.0 + (h.level.saturating_sub(1) as f32) * 14.0;
+                                        let active_fill = if is_active {
+                                            panel_kit
+                                                .alpha(c.text_base, if dark { 0.10 } else { 0.06 })
+                                        } else {
+                                            Color::TRANSPARENT
+                                        };
+                                        crate::ui::accessible_option_button(
+                                            row()
+                                                .w_full()
+                                                .min_h(row_height)
+                                                .pl(indent)
+                                                .pr(8.0)
+                                                .py(3.0)
+                                                .center_y()
+                                                .radius(5.0)
+                                                .fill(active_fill)
+                                                .hover(c.hover)
+                                                .press(c.pressed)
+                                                .child(
+                                                    text(h.text.clone())
+                                                        .font(if h.level == 1 || is_active {
+                                                            panel_kit.ty.ui_medium
+                                                        } else {
+                                                            panel_kit.ty.ui_compact
+                                                        })
+                                                        .color(if h.level == 1 || is_active {
+                                                            c.text_base
+                                                        } else {
+                                                            c.text_muted
+                                                        })
+                                                        .truncate()
+                                                        .a11y_hidden(),
+                                                ),
+                                            label,
+                                            is_active,
+                                            true,
+                                            &panel_kit,
+                                            move |s: &mut State, tx: &mut Tx| {
+                                                if let Some(doc) = s.active_document_mut() {
+                                                    doc.active_heading =
+                                                        Some(key_for_state.clone());
+                                                }
+                                                tx.scroll_key_to(key.clone(), 24.0);
+                                            },
+                                        )
+                                    },
+                                )
+                            },
+                        )
+                }
+                _ => col()
+                    .key(format!("outline-list-empty-{tab_id}"))
+                    .w_full()
+                    .gap(2.0)
+                    .padding(8.0)
+                    .pb(48.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .min_h(k.text_size(32.0).round())
+                            .px(10.0)
+                            .py(4.0)
+                            .center_y()
+                            .child(text(t.no_headings).font(k.ty.small).color(c.text_faint)),
+                    ),
+            };
             col()
                 .key("outline-scroll")
                 .w_full()
@@ -267,8 +713,29 @@ pub(crate) fn outline_panel(
                     stick_bottom: false,
                 })
                 .child(list)
-                .scroll_bar(k),
+                .scroll_bar(k)
+        }
+    };
+
+    col()
+        .key("outline-panel")
+        .w(width)
+        .h_full()
+        .fill(outline_surface_bg(k))
+        .child(
+            row()
+                .w_full()
+                .min_h(k.text_size(48.0).round())
+                .pl(48.0)
+                .pr(8.0)
+                .py(6.0)
+                .gap(4.0)
+                .center_y()
+                .child(el().grow(1.0))
+                .child(width_controls),
         )
+        .child(row().w_full().px(10.0).pb(8.0).child(mode_switcher))
+        .child(body)
 }
 
 pub(crate) fn outline_resize_handle(

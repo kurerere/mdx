@@ -9,6 +9,7 @@ mod doc_store;
 mod document;
 mod error;
 mod find_replace;
+mod folder_tree;
 mod format;
 mod history;
 mod hit_test;
@@ -28,6 +29,7 @@ mod tests;
 mod ui;
 mod updater;
 mod windows;
+mod worker;
 
 use std::path::PathBuf;
 use std::sync::Arc;

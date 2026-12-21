@@ -34,6 +34,11 @@ pub enum AppError {
         detail: String,
         tab_id: u64,
     },
+    CreateFile {
+        dir: PathBuf,
+        kind: ErrorKind,
+        detail: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,6 +64,10 @@ enum ErrorDedupKey {
         doc_path: PathBuf,
         kind: ErrorKind,
         tab_id: u64,
+    },
+    CreateFile {
+        dir: PathBuf,
+        kind: ErrorKind,
     },
 }
 
@@ -113,13 +122,22 @@ impl AppError {
         }
     }
 
+    pub fn create_file(dir: PathBuf, err: &std::io::Error) -> Self {
+        Self::CreateFile {
+            dir,
+            kind: err.kind(),
+            detail: err.to_string(),
+        }
+    }
+
     pub fn detail(&self) -> Option<&str> {
         match self {
             Self::ReadFile { detail, .. }
             | Self::SaveFile { detail, .. }
             | Self::OpenDialog { detail }
             | Self::SaveDialog { detail, .. }
-            | Self::SaveClipboardImage { detail, .. } => {
+            | Self::SaveClipboardImage { detail, .. }
+            | Self::CreateFile { detail, .. } => {
                 let trimmed = detail.trim();
                 (!trimmed.is_empty()).then_some(trimmed)
             }
@@ -134,6 +152,7 @@ impl AppError {
                 | Self::SaveFile { .. }
                 | Self::OpenDialog { .. }
                 | Self::SaveDialog { .. }
+                | Self::CreateFile { .. }
         )
     }
 
@@ -142,7 +161,10 @@ impl AppError {
             Self::SaveFile { tab_id, .. }
             | Self::PasteImageRequiresSavedDoc { tab_id }
             | Self::SaveClipboardImage { tab_id, .. } => Some(*tab_id),
-            Self::ReadFile { .. } | Self::OpenDialog { .. } | Self::SaveDialog { .. } => None,
+            Self::ReadFile { .. }
+            | Self::OpenDialog { .. }
+            | Self::SaveDialog { .. }
+            | Self::CreateFile { .. } => None,
         }
     }
 
@@ -183,6 +205,10 @@ impl AppError {
                 doc_path: doc_path.clone(),
                 kind: *kind,
                 tab_id: *tab_id,
+            },
+            Self::CreateFile { dir, kind, .. } => ErrorDedupKey::CreateFile {
+                dir: dir.clone(),
+                kind: *kind,
             },
         }
     }
@@ -278,6 +304,13 @@ impl ErrorQueue {
     pub fn clear_open_dialog(&mut self) {
         self.items
             .retain(|item| !matches!(item.error, AppError::OpenDialog { .. }));
+    }
+
+    pub fn clear_create_file(&mut self, dir: &Path) {
+        self.items.retain(|item| match &item.error {
+            AppError::CreateFile { dir: err_dir, .. } => err_dir != dir,
+            _ => true,
+        });
     }
 
     pub fn is_empty(&self) -> bool {
