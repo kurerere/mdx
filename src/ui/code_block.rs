@@ -312,6 +312,8 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
         .on_drag(move |s: &mut State, d: &mut Drag, tx| {
             if let Some(doc) = s.active_document_mut() {
                 doc.atomic_drag_start(block_id, d, tx);
+            } else {
+                tx.live_only();
             }
         })
         .on_press(move |s: &mut State, tx: &mut Tx| {
