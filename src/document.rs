@@ -653,7 +653,6 @@ pub(crate) struct OpenDocument {
     pub(crate) origin: DocumentOrigin,
     pub(crate) canonical_path: Option<PathBuf>,
     pub(crate) mode: DocumentMode,
-    pub(crate) outline_open: bool,
     pub(crate) expanded_code: Vec<u64>,
     pub(crate) copied_block: Option<u64>,
     pub(crate) blocks: BlockStore,
@@ -746,7 +745,6 @@ impl OpenDocument {
             origin,
             canonical_path: None,
             mode,
-            outline_open: false,
             expanded_code: Vec::new(),
             copied_block: None,
             blocks,
@@ -2445,7 +2443,6 @@ impl OpenDocument {
         let text = self.blocks.to_markdown();
         self.edit = TextEdit::new(text);
         self.blocks.clear();
-        self.outline_open = false;
         self.mode = DocumentMode::Source;
         self.update_dirty_flag();
         self.sync_find_matches();
