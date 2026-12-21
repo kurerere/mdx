@@ -308,7 +308,8 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
     if let Some(document) = s.active_document() {
         body = body
             .child(mode_toggle(s, document, lang, k))
-            .child(document_action_rail(s, document, lang, k));
+            .child(document_action_rail(s, document, lang, k))
+            .child(word_count_pill(document, lang, k));
         if document.find_replace.open {
             body = body.child(crate::find_replace::find_replace_bar(document, lang, k));
         }
