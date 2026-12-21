@@ -21331,4 +21331,174 @@ Tail paragraph
             );
         }
     }
+
+    #[test]
+    fn drop_hover_over_open_document_triggers_zero_view_rebuilds() {
+        let mut rt = runtime();
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.active_document().is_some());
+        assert!(!rt.state.drag_over);
+
+        // 12 enter/leave cycles = 24 drop-hover callbacks (12 true + 12 false) over an open document.
+        reset_view_rebuild_count();
+        for _ in 0..12 {
+            rt.drag_files(vec![PathBuf::from("hover.md")], Some((500.0, 360.0)));
+            rt.frame(0.001);
+            rt.drag_files_leave();
+            rt.frame(0.001);
+        }
+        let open_doc_rebuilds = view_rebuild_count();
+        assert_eq!(
+            open_doc_rebuilds, 0,
+            "24 drop-hover events over an open document must schedule zero view rebuilds, got {open_doc_rebuilds}"
+        );
+        assert!(
+            !rt.state.drag_over,
+            "drag_over must remain false while hovering over an open document"
+        );
+
+        // Repeated identical true and false events over an open document also trigger zero rebuilds.
+        reset_view_rebuild_count();
+        for _ in 0..24 {
+            rt.drag_files(vec![PathBuf::from("hover.md")], Some((500.0, 360.0)));
+            rt.frame(0.001);
+        }
+        for _ in 0..24 {
+            rt.drag_files_leave();
+            rt.frame(0.001);
+        }
+        assert_eq!(
+            view_rebuild_count(),
+            0,
+            "repeated drop-hover true/false events over an open document must schedule zero view rebuilds"
+        );
+        assert!(!rt.state.drag_over);
+
+        // Dropping a file onto the open document still opens it via on_drop_files.
+        let path = temp_markdown("open-doc-drop", "# Dropped onto open doc\n");
+        let tabs_before = rt.state.tabs.len();
+        rt.drop_files(vec![path.clone()], Some((500.0, 360.0)));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(rt.state.tabs.len(), tabs_before + 1);
+        assert!(!rt.state.drag_over);
+    }
+
+    #[test]
+    fn drop_hover_over_open_document_clears_stale_drag_over_and_avoids_rebuilds() {
+        let path = temp_markdown("drop-hover-stale-open", "# Opened while hovering\n");
+        let mut rt = runtime();
+        close_active_tab_button(&mut rt);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.active_document().is_none());
+
+        // Enter drop-hover on the empty state so drag_over becomes true.
+        rt.drag_files(vec![PathBuf::from("hover.md")], Some((500.0, 360.0)));
+        rt.frame(0.001);
+        assert!(rt.state.drag_over);
+        assert!(rt.find("drop-indicator").is_some());
+
+        // Open a document while drag_over is true -> clears drag_over immediately.
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.001);
+        std::fs::remove_file(&path).unwrap();
+        assert!(rt.state.active_document().is_some());
+        assert!(
+            !rt.state.drag_over,
+            "opening a document while drag_over is true must clear drag_over"
+        );
+
+        // Subsequent drag-hover leave/enter over the open document triggers zero rebuilds
+        // once the empty-state hover target is cleared.
+        rt.drag_files_leave();
+        rt.frame(0.001);
+        reset_view_rebuild_count();
+        for _ in 0..12 {
+            rt.drag_files(vec![PathBuf::from("hover.md")], Some((500.0, 360.0)));
+            rt.frame(0.001);
+            rt.drag_files_leave();
+            rt.frame(0.001);
+        }
+        assert_eq!(
+            view_rebuild_count(),
+            0,
+            "drop-hover over an open document must schedule zero view rebuilds"
+        );
+        assert!(!rt.state.drag_over);
+
+        // Closing the tab returns to empty state without a stuck drop-indicator.
+        close_active_tab_button(&mut rt);
+        assert!(rt.state.active_document().is_none());
+        assert!(!rt.state.drag_over);
+        assert!(rt.find("drop-indicator").is_none());
+    }
+
+    #[test]
+    fn drop_hover_on_empty_state_rebuilds_only_on_transitions() {
+        let mut rt = runtime();
+        close_active_tab_button(&mut rt);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.active_document().is_none());
+        assert!(rt.find("empty-state").is_some());
+        assert!(rt.find("drop-indicator").is_none());
+        assert!(!rt.state.drag_over);
+
+        // Hover entry transitions false -> true: exactly 1 view rebuild, shows drop-indicator.
+        reset_view_rebuild_count();
+        rt.drag_files(vec![PathBuf::from("hover.md")], Some((500.0, 360.0)));
+        rt.frame(0.001);
+        assert_eq!(
+            view_rebuild_count(),
+            1,
+            "empty-state drop-hover entry should trigger exactly one view rebuild"
+        );
+        assert!(rt.state.drag_over);
+        assert!(rt.find("drop-indicator").is_some());
+
+        // 24 repeated true hover events: 0 view rebuilds, drop-indicator stays visible.
+        reset_view_rebuild_count();
+        for _ in 0..24 {
+            rt.drag_files(vec![PathBuf::from("hover.md")], Some((500.0, 360.0)));
+            rt.frame(0.001);
+        }
+        assert_eq!(
+            view_rebuild_count(),
+            0,
+            "24 repeated drop-hover true events on empty state must schedule zero view rebuilds"
+        );
+        assert!(rt.state.drag_over);
+        assert!(rt.find("drop-indicator").is_some());
+
+        // Hover exit transitions true -> false: exactly 1 view rebuild, hides drop-indicator.
+        reset_view_rebuild_count();
+        rt.drag_files_leave();
+        rt.frame(0.001);
+        assert_eq!(
+            view_rebuild_count(),
+            1,
+            "empty-state drop-hover exit should trigger exactly one view rebuild"
+        );
+        assert!(!rt.state.drag_over);
+        assert!(rt.find("drop-indicator").is_none());
+
+        // 24 repeated false hover events: 0 view rebuilds, drop-indicator stays hidden.
+        reset_view_rebuild_count();
+        for _ in 0..24 {
+            rt.drag_files_leave();
+            rt.frame(0.001);
+        }
+        assert_eq!(
+            view_rebuild_count(),
+            0,
+            "24 repeated drop-hover false events on empty state must schedule zero view rebuilds"
+        );
+        assert!(!rt.state.drag_over);
+        assert!(rt.find("drop-indicator").is_none());
+    }
 }
