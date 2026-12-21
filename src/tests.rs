@@ -15737,4 +15737,334 @@ let c = 3;
         assert_eq!(ids, vec![2, 1]);
         assert!(rt.state.tab_context_menu.is_none());
     }
+
+    #[test]
+    fn replace_text_edit_ranges_linear_matches_sequential_insert_marks() {
+        use rune::{Mark, MarkRange, TextEdit};
+
+        let apply_sequential_reference =
+            |edit: &mut TextEdit, ranges: &[std::ops::Range<usize>], replacement: &str| -> bool {
+                let mut changed = false;
+                for range in ranges.iter().rev() {
+                    if range.end <= edit.text.len()
+                        && edit.text.is_char_boundary(range.start)
+                        && edit.text.is_char_boundary(range.end)
+                    {
+                        edit.set_selection(range.start, range.end);
+                        edit.insert(replacement);
+                        changed = true;
+                    }
+                }
+                changed
+            };
+
+        type MarkParityCase = (&'static str, Vec<std::ops::Range<usize>>, Vec<MarkRange>);
+        let cases: Vec<MarkParityCase> = vec![
+            // Marks before, ending at start, spanning, exact, inside, partial-left, partial-right,
+            // starting at end, and after matches.
+            (
+                "aa [foo] bb foo cc [foo] dd foo ee",
+                vec![4..7, 12..15, 20..23, 28..31],
+                vec![
+                    MarkRange::new(0..2, Mark::Bold),     // strictly before
+                    MarkRange::new(2..4, Mark::Italic),   // ends at r0.start
+                    MarkRange::new(3..6, Mark::Code),     // starts before r0, ends inside r0
+                    MarkRange::new(4..7, Mark::Strike),   // exact match r0
+                    MarkRange::new(10..17, Mark::Bold),   // spans r1
+                    MarkRange::new(13..14, Mark::Code),   // strictly inside r1
+                    MarkRange::new(21..25, Mark::Italic), // starts inside r2, ends after r2
+                    MarkRange::new(23..26, Mark::Link("https://example.com".into())), // starts at r2.end
+                    MarkRange::new(29..31, Mark::Strike), // starts inside r3, ends at r3.end
+                    MarkRange::new(32..34, Mark::Bold),   // strictly after
+                ],
+            ),
+            // Adjacent matches with marks spanning and crossing the boundary.
+            (
+                "foofoo!foofoo",
+                vec![0..3, 3..6, 7..10, 10..13],
+                vec![
+                    MarkRange::new(0..3, Mark::Bold),
+                    MarkRange::new(1..5, Mark::Italic),
+                    MarkRange::new(3..6, Mark::Code),
+                    MarkRange::new(0..13, Mark::Strike),
+                    MarkRange::new(8..12, Mark::Link("https://rune.rs".into())),
+                ],
+            ),
+            // Multi-byte UTF-8 text with emoji and CJK characters around matches.
+            (
+                "café 🌍 foo 你好 foo 世界 foo!",
+                {
+                    let text = "café 🌍 foo 你好 foo 世界 foo!";
+                    text.match_indices("foo")
+                        .map(|(i, m)| i..i + m.len())
+                        .collect()
+                },
+                {
+                    let text = "café 🌍 foo 你好 foo 世界 foo!";
+                    let hits: Vec<usize> = text.match_indices("foo").map(|(i, _)| i).collect();
+                    vec![
+                        MarkRange::new(0..hits[0], Mark::Bold),
+                        MarkRange::new(hits[0]..hits[0] + 3, Mark::Italic),
+                        MarkRange::new(hits[1] - 3..hits[1] + 5, Mark::Code),
+                        MarkRange::new(hits[2]..text.len(), Mark::Strike),
+                    ]
+                },
+            ),
+        ];
+
+        let replacements = ["", "x", "bar", "🚀longer-replacement"];
+        for (case_idx, (text, ranges, marks)) in cases.iter().enumerate() {
+            for replacement in replacements {
+                let mut expected = new_rich_edit(*text, marks.clone());
+                let mut actual = new_rich_edit(*text, marks.clone());
+
+                let exp_changed = apply_sequential_reference(&mut expected, ranges, replacement);
+                let act_changed = replace_text_edit_ranges_linear(&mut actual, ranges, replacement);
+
+                assert_eq!(
+                    act_changed, exp_changed,
+                    "changed mismatch on case {case_idx}, rep={replacement:?}"
+                );
+                assert_eq!(
+                    actual.text, expected.text,
+                    "text mismatch on case {case_idx}, rep={replacement:?}"
+                );
+                assert_eq!(
+                    actual.marks(),
+                    expected.marks(),
+                    "marks mismatch on case {case_idx}, rep={replacement:?}"
+                );
+                assert_eq!(
+                    (actual.anchor, actual.focus),
+                    (expected.anchor, expected.focus),
+                    "caret mismatch on case {case_idx}, rep={replacement:?}"
+                );
+            }
+        }
+
+        // Invalid / out-of-bounds / overlapping / mid-UTF-8 ranges are ignored cleanly.
+        let mut utf8_edit = new_rich_edit("café foo", vec![MarkRange::new(0..5, Mark::Bold)]);
+        assert!(!replace_text_edit_ranges_linear(
+            &mut utf8_edit,
+            &[0..4, 10..12], // 4 is mid-'é' (bytes 3..5), 10..12 is out of bounds
+            "bar"
+        ));
+        assert_eq!(utf8_edit.text, "café foo");
+        assert_eq!(utf8_edit.marks(), &[MarkRange::new(0..5, Mark::Bold)]);
+    }
+
+    #[test]
+    fn preview_replace_all_matches_rich_code_html_table_utf8_and_undo_redo() {
+        let md = concat!(
+            "Prefix **foo** *café foo* `foo` [foo link](https://example.com) ~~foo~~ 🌍 foo.\n\n",
+            "```rust\nlet foo = \"foo\";\n// café foo\n```\n\n",
+            "<div>foo &amp; café foo</div>\n\n",
+            "| foo header | col |\n",
+            "|:--|:--|\n",
+            "| **foo** and foo | 🌍 foo |\n",
+        );
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.to_owned(), PathBuf::from("preview-replace.md")),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Preview);
+
+        // 1. Replace all with a longer multi-byte UTF-8 replacement.
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.open_find_replace(true, tx);
+            doc.find_replace.query = rune::TextEdit::new("foo");
+            doc.find_replace.replacement = rune::TextEdit::new("bar🚀");
+            doc.refresh_find_matches();
+            assert_eq!(doc.find_replace.matches.len(), 15);
+            assert_eq!(doc.replace_all_matches(tx), 15);
+        });
+
+        let expected_after_replace = concat!(
+            "Prefix **bar🚀** *café bar🚀* `bar🚀` [bar🚀 link](https://example.com) ~~bar🚀~~ 🌍 bar🚀.\n\n",
+            "```rust\nlet bar🚀 = \"bar🚀\";\n// café bar🚀\n```\n\n",
+            "<div>bar🚀 &amp; café bar🚀</div>\n\n",
+            "| bar🚀 header | col |\n",
+            "|:--|:--|\n",
+            "| **bar🚀** and bar🚀 | 🌍 bar🚀 |\n",
+        );
+        assert_eq!(
+            open_document(&rt.state).markdown_text(),
+            expected_after_replace
+        );
+        assert!(open_document(&rt.state).is_dirty());
+
+        // 2. Undo restores original markdown and clears dirty flag.
+        let cmd_mods = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        let cmd_shift = Mods {
+            cmd: true,
+            shift: true,
+            ..Mods::default()
+        };
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('z'),
+                mods: cmd_mods,
+            },
+        );
+        assert_eq!(open_document(&rt.state).markdown_text(), md);
+        assert!(!open_document(&rt.state).is_dirty());
+
+        // 3. Redo re-applies the replace-all patch cleanly.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('z'),
+                mods: cmd_shift,
+            },
+        );
+        assert_eq!(
+            open_document(&rt.state).markdown_text(),
+            expected_after_replace
+        );
+        assert!(open_document(&rt.state).is_dirty());
+
+        // 4. Empty replacement collapses marks on deleted ranges without panicking.
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.open_find_replace(true, tx);
+            doc.find_replace.query = rune::TextEdit::new("bar🚀");
+            doc.find_replace.replacement = rune::TextEdit::new("");
+            doc.refresh_find_matches();
+            assert_eq!(doc.find_replace.matches.len(), 15);
+            assert_eq!(doc.replace_all_matches(tx), 15);
+        });
+        let after_empty = open_document(&rt.state).markdown_text();
+        assert!(!after_empty.contains("bar🚀"));
+        // Marks that only wrapped "bar🚀" were collapsed/dropped; marks with remaining text survive.
+        assert!(after_empty.contains("*café *"));
+        assert!(after_empty.contains("[ link](https://example.com)"));
+    }
+
+    #[test]
+    fn preview_replace_all_large_200kb_block_5000_matches() {
+        // 5,000 repetitions of a 40-byte chunk = 200 KB single preview paragraph with inline marks.
+        let unit = "alpha **needle** beta gamma delta epsil ";
+        assert_eq!(unit.len(), 40);
+        let md = unit.repeat(5_000);
+        assert_eq!(md.len(), 200_000);
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.clone(), PathBuf::from("large-preview.md")),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.open_find_replace(true, tx);
+            doc.find_replace.query = rune::TextEdit::new("needle");
+            doc.find_replace.replacement = rune::TextEdit::new("replacement");
+            doc.refresh_find_matches();
+            assert_eq!(doc.find_replace.matches.len(), 5_000);
+            assert_eq!(doc.replace_all_matches(tx), 5_000);
+        });
+
+        let doc = open_document(&rt.state);
+        let (text_len, mark_count, has_needle) = doc
+            .blocks
+            .with_block(0, None, |b| {
+                let edit = b.rich_edit().expect("rich block");
+                (
+                    edit.text.len(),
+                    edit.marks().len(),
+                    edit.text.contains("needle"),
+                )
+            })
+            .expect("block 0");
+        assert!(!has_needle);
+        assert_eq!(mark_count, 5_000);
+        // CommonMark trims the single trailing space at paragraph end.
+        assert_eq!(
+            text_len,
+            5_000 * ("alpha replacement beta gamma delta epsil ".len()) - 1
+        );
+    }
+
+    #[test]
+    #[ignore = "run in release mode with -- --ignored --nocapture to benchmark 200 KB / 5,000-match preview replace-all"]
+    fn preview_replace_all_200kb_5000_matches_bench() {
+        use rune::{Mark, MarkRange};
+
+        let unit = "alpha needle beta gamma delta epsilon!  ";
+        assert_eq!(unit.len(), 40);
+        let mut text = String::with_capacity(40 * 5_000);
+        let mut ranges = Vec::with_capacity(5_000);
+        let mut marks = Vec::with_capacity(5_000);
+        for i in 0..5_000 {
+            let base = i * unit.len();
+            text.push_str(unit);
+            ranges.push(base + 6..base + 12);
+            marks.push(MarkRange::new(base + 6..base + 12, Mark::Bold));
+        }
+        assert_eq!(text.len(), 200_000);
+
+        let replacement = "replacement";
+
+        // Baseline: previous reverse per-match `TextEdit::insert` loop.
+        let mut before_edit = new_rich_edit(text.clone(), marks.clone());
+        let before_start = std::time::Instant::now();
+        for range in ranges.iter().rev() {
+            if range.end <= before_edit.text.len()
+                && before_edit.text.is_char_boundary(range.start)
+                && before_edit.text.is_char_boundary(range.end)
+            {
+                before_edit.set_selection(range.start, range.end);
+                before_edit.insert(replacement);
+            }
+        }
+        let before_elapsed = before_start.elapsed();
+
+        // After: single-pass linear buffer rebuild + binary-search mark remap.
+        let mut after_edit = new_rich_edit(text, marks);
+        let after_start = std::time::Instant::now();
+        assert!(replace_text_edit_ranges_linear(
+            &mut after_edit,
+            &ranges,
+            replacement
+        ));
+        let after_elapsed = after_start.elapsed();
+
+        assert_eq!(after_edit.text, before_edit.text);
+        assert_eq!(after_edit.marks(), before_edit.marks());
+        assert_eq!(
+            (after_edit.anchor, after_edit.focus),
+            (before_edit.anchor, before_edit.focus)
+        );
+
+        let speedup = before_elapsed.as_secs_f64() / after_elapsed.as_secs_f64().max(1e-9);
+        println!(
+            "BENCH 200KB / 5,000 matches (5,000 marks): before={before_elapsed:?}, after={after_elapsed:?}, speedup={speedup:.1}x"
+        );
+        assert!(
+            after_elapsed < before_elapsed,
+            "expected linear rebuild ({after_elapsed:?}) to beat reverse insert loop ({before_elapsed:?})"
+        );
+    }
 }
