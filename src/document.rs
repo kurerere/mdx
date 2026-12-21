@@ -16,7 +16,7 @@ use crate::i18n::{Language, strings};
 use crate::rich_md::{
     EditorBlock, RichBlockKind, merge_rich_edits, new_rich_edit, split_rich_edit,
 };
-use crate::slash::SlashCommand;
+use crate::slash::{SlashCommand, active_slash_query};
 use crate::table::{self, TableEditState};
 use crate::ui::outline::OUTLINE_SCROLL_SPY_OFFSET;
 use crate::{history, mermaid, selection};
@@ -2403,7 +2403,7 @@ impl OpenDocument {
         self.blocks
             .with_block_by_id(fid, self.focused_block, |b| match b {
                 EditorBlock::Rich { edit, .. } => {
-                    !(edit.text.starts_with('/') && self.slash_dismissed_block != Some(fid))
+                    active_slash_query(b, self.slash_dismissed_block).is_none()
                         && selection_range(edit).is_some()
                 }
                 _ => false,

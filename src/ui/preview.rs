@@ -288,11 +288,18 @@ fn rich_focused_field(
                 .map_or(&mut doc.fallback_edit, |(_, _, e)| e)
         })
         .on_focus_change(move |s: &mut State, focused, _| {
-            if focused && let Some(doc) = s.active_document_mut() {
-                doc.blocks.clear_focus_except(Some(block_id));
-                doc.focused_block = Some(block_id);
-                doc.active_code_block = None;
-                doc.block_menu = None;
+            if let Some(doc) = s.active_document_mut() {
+                if focused {
+                    if doc.slash_dismissed_block != Some(block_id) {
+                        doc.slash_dismissed_block = None;
+                    }
+                    doc.blocks.clear_focus_except(Some(block_id));
+                    doc.focused_block = Some(block_id);
+                    doc.active_code_block = None;
+                    doc.block_menu = None;
+                } else if doc.slash_dismissed_block == Some(block_id) {
+                    doc.slash_dismissed_block = None;
+                }
             }
         })
         .on_input_selection(move |s: &mut State, _| {
@@ -322,7 +329,6 @@ fn rich_focused_field(
         })
         .on_input_change(move |s: &mut State, _| {
             if let Some(doc) = s.active_document_mut() {
-                doc.slash_dismissed_block = None;
                 doc.format_block_picker = false;
                 let mut full_refresh = false;
                 if let Some((_, kind, edit)) = find_rich_block_mut(&mut doc.blocks, block_id) {
@@ -333,18 +339,23 @@ fn rich_focused_field(
                     if *kind != prev_kind {
                         full_refresh = true;
                     }
-                    if let Some(rest) = edit.text.strip_prefix('/')
-                        && !rest.contains('\n')
-                    {
-                        let count = filter_commands(rest).len();
-                        if count == 0 {
-                            doc.slash_selected = 0;
-                        } else {
-                            doc.slash_selected = doc.slash_selected.min(count - 1);
-                        }
-                    } else {
-                        doc.slash_selected = 0;
+                    if doc.slash_dismissed_block == Some(block_id) && !edit.text.starts_with('/') {
+                        doc.slash_dismissed_block = None;
                     }
+                }
+                let slash_count = doc
+                    .blocks
+                    .with_block_by_id(block_id, doc.focused_block, |b| {
+                        active_slash_query(b, doc.slash_dismissed_block)
+                            .map(|q| filter_commands(q).len())
+                    })
+                    .flatten();
+                if let Some(count) = slash_count
+                    && count > 0
+                {
+                    doc.slash_selected = doc.slash_selected.min(count - 1);
+                } else {
+                    doc.slash_selected = 0;
                 }
                 doc.bump_block_rev(block_id);
                 if full_refresh {

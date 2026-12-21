@@ -5981,7 +5981,7 @@ mod suite {
         // Slash query with zero matching commands still dismisses cleanly on Escape without blurring.
         click_block_add(&mut rt, 0);
         rt.key(KeyEvent {
-            key: Key::Text("/dev/container".into()),
+            key: Key::Text("/nomatch".into()),
             mods: Mods::default(),
         });
         rt.frame(0.0);
@@ -5996,7 +5996,7 @@ mod suite {
 
         // Re-opening an already open dirty file switches to it instead of overwriting unsaved edits.
         let edited_md = open_document(&rt.state).markdown_text();
-        assert!(edited_md.contains("/dev/container"));
+        assert!(edited_md.contains("/nomatch"));
         rt.update(|s, _| s.new_empty_tab());
         rt.frame(0.0);
         rt.update(|s, _| load_file(s, &path));
@@ -6004,7 +6004,7 @@ mod suite {
         assert!(
             open_document(&rt.state)
                 .markdown_text()
-                .contains("/dev/container")
+                .contains("/nomatch")
         );
         std::fs::remove_file(&path).unwrap();
 
@@ -21538,6 +21538,232 @@ Tail paragraph
                 inc_p95 < full_p95,
                 "expected incremental splice p95 ({inc_p95:?}) to beat full rebuild p95 ({full_p95:?}) at scale={scale}"
             );
+        }
+    }
+
+    #[test]
+    fn slash_menu_closes_on_second_slash_and_resets_selection() {
+        let path = temp_markdown("slash-path-close", "# Top\n\nBody.\n");
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        click_block_add(&mut rt, 0);
+        rt.key(KeyEvent {
+            key: Key::Text("/".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("slash-menu").is_some());
+
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(open_document(&rt.state).slash_selected, 1);
+
+        rt.key(KeyEvent {
+            key: Key::Text("usr".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("slash-menu").is_some());
+
+        rt.key(KeyEvent {
+            key: Key::Text("/".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("slash-menu").is_none());
+        assert_eq!(open_document(&rt.state).slash_selected, 0);
+
+        rt.key(KeyEvent {
+            key: Key::Text("local/bin".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("slash-menu").is_none());
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("/usr/local/bin")
+        );
+    }
+
+    #[test]
+    fn slash_menu_escape_dismissal_stays_sticky_until_slash_deleted_or_focus_leaves() {
+        let path = temp_markdown("slash-sticky-escape", "# Top\n\nBody.\n");
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        click_block_add(&mut rt, 0);
+        let para_id = open_document(&rt.state)
+            .focused_block
+            .expect("focused para");
+
+        rt.key(KeyEvent {
+            key: Key::Text("/note".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("slash-menu").is_some());
+
+        // Press Escape to dismiss.
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("slash-menu").is_none());
+        assert_eq!(
+            open_document(&rt.state).slash_dismissed_block,
+            Some(para_id)
+        );
+
+        // Typing more characters keeps the slash menu closed.
+        rt.key(KeyEvent {
+            key: Key::Text("s".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("slash-menu").is_none());
+        assert_eq!(
+            open_document(&rt.state).slash_dismissed_block,
+            Some(para_id)
+        );
+
+        // Deleting back past the leading '/' clears dismissal so a new '/' reopens the menu.
+        for _ in 0..6 {
+            rt.key(KeyEvent {
+                key: Key::Backspace,
+                mods: Mods::default(),
+            });
+        }
+        rt.frame(0.0);
+        assert_eq!(open_document(&rt.state).slash_dismissed_block, None);
+
+        rt.key(KeyEvent {
+            key: Key::Text("/note".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("slash-menu").is_some());
+
+        // Dismiss again, then move focus to another block; dismissal must clear.
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            open_document(&rt.state).slash_dismissed_block,
+            Some(para_id)
+        );
+
+        let other_id = open_document(&rt.state)
+            .blocks
+            .id_at(2)
+            .expect("body block id");
+        let other_key = format!("rich-block-{other_id}");
+        rt.click(&other_key);
+        rt.frame(0.0);
+        assert_eq!(open_document(&rt.state).focused_block, Some(other_id));
+        assert_eq!(open_document(&rt.state).slash_dismissed_block, None);
+    }
+
+    #[test]
+    fn slash_menu_does_not_open_on_non_paragraph_rich_blocks() {
+        let md = "# Heading\n\n- Bullet\n\n1. Numbered\n\n- [ ] Task\n\n> Quote\n";
+        let path = temp_markdown("slash-non-para", md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        let block_ids: Vec<u64> = {
+            let doc = open_document(&rt.state);
+            (0..doc.blocks.len())
+                .filter_map(|i| doc.blocks.id_at(i))
+                .collect()
+        };
+        assert_eq!(block_ids.len(), 5);
+
+        for bid in block_ids {
+            let key = format!("rich-block-{bid}");
+            rt.click(&key);
+            rt.update(|s, _| {
+                let doc = s.active_document_mut().unwrap();
+                if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(bid)
+                {
+                    edit.text.clear();
+                    edit.set_caret(0);
+                }
+            });
+            rt.frame(0.0);
+            rt.key(KeyEvent {
+                key: Key::Text("/".into()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+            let starts_with_slash = open_document(&rt.state)
+                .blocks
+                .with_block_by_id(bid, Some(bid), |b| {
+                    b.rich_edit().is_some_and(|e| e.text == "/")
+                })
+                .unwrap_or(false);
+            assert!(
+                starts_with_slash,
+                "expected '/' to be inserted at start of block {bid}"
+            );
+            assert!(
+                rt.find("slash-menu").is_none(),
+                "slash menu should not open on non-paragraph block {bid}"
+            );
+        }
+    }
+
+    #[test]
+    fn selecting_text_on_slash_prefixed_block_shows_format_toolbar() {
+        let path = temp_markdown("slash-format-toolbar", "# Top\n\n/api/v1/users\n\n/note\n");
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(0.0);
+        std::fs::remove_file(&path).unwrap();
+
+        let (path_id, note_id) = {
+            let doc = open_document(&rt.state);
+            (
+                doc.blocks.id_at(1).expect("path block id"),
+                doc.blocks.id_at(2).expect("note block id"),
+            )
+        };
+
+        for (bid, start, end) in [(path_id, 1, 4), (note_id, 1, 5)] {
+            rt.update(|s, _| {
+                let doc = s.active_document_mut().unwrap();
+                doc.focus_rich_block(bid, None);
+                doc.slash_dismissed_block = None;
+                if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(bid)
+                {
+                    edit.anchor = start;
+                    edit.focus = end;
+                    edit.focused = true;
+                }
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.find("slash-menu").is_none(),
+                "slash menu must stay hidden when text is selected on block {bid}"
+            );
+            assert!(
+                rt.find("format-toolbar").is_some(),
+                "format toolbar must show when text is selected on block {bid}"
+            );
+            assert!(open_document(&rt.state).has_rich_format_selection());
         }
     }
 
