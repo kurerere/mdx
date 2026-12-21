@@ -1,12 +1,10 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{BufWriter, Write as _};
+use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use crate::doc_store::{
-    ContentFingerprint, FingerprintSnapshot, HashingIoWriter, write_io_str_with_ending,
-};
+use crate::doc_store::{ContentFingerprint, FingerprintSnapshot};
 use crate::document::*;
 use crate::i18n::{
     Language, error_open_dialog, error_read_file, error_save_clipboard_image, error_save_dialog,
@@ -191,6 +189,19 @@ pub(crate) enum UnsavedConfirmAction {
     ReloadTab(u64),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingAfterSave {
+    pub(crate) action: UnsavedConfirmAction,
+    pub(crate) waiting_saves: BTreeMap<u64, u64>,
+    pub(crate) awaiting_save_as: bool,
+}
+
+impl PendingAfterSave {
+    pub(crate) fn is_ready_to_advance(&self) -> bool {
+        self.waiting_saves.is_empty() && !self.awaiting_save_as
+    }
+}
+
 pub(crate) struct State {
     pub(crate) tabs: Vec<Tab>,
     pub(crate) active: usize,
@@ -213,7 +224,7 @@ pub(crate) struct State {
     pub(crate) last_seen_version: Option<String>,
     pub(crate) pending_changelog: Option<updater::PendingChangelog>,
     pub(crate) unsaved_confirm: Option<UnsavedConfirmAction>,
-    pub(crate) pending_after_save: Option<UnsavedConfirmAction>,
+    pub(crate) pending_after_save: Option<PendingAfterSave>,
     pub(crate) appearance: AppearanceSettings,
     pub(crate) shortcuts: ShortcutConfig,
     pub(crate) settings: Option<SettingsDialogState>,
@@ -233,6 +244,7 @@ pub(crate) struct State {
     pub(crate) primary_handle: Option<rune::AppHandle<State>>,
     pub(crate) dirty_worker: DirtyReconcileWorker,
     pub(crate) doc_io_worker: DocumentIoWorker,
+    pub(crate) doc_save_worker: DocumentSaveWorker,
     pub(crate) image_save_worker: ImageSaveWorker,
     pub(crate) next_open_batch_id: u64,
     pub(crate) pending_open_batches: BTreeMap<u64, OpenBatchState>,
@@ -731,6 +743,313 @@ impl Drop for DocumentIoWorker {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static DOCUMENT_SAVE_SYNC_ALL_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn document_save_sync_all_count_on_current_thread() -> usize {
+    DOCUMENT_SAVE_SYNC_ALL_COUNT.with(std::cell::Cell::get)
+}
+
+pub(crate) struct DocumentSaveJob {
+    pub(crate) job_id: u64,
+    pub(crate) tab_id: u64,
+    pub(crate) edit_rev: u64,
+    pub(crate) path: PathBuf,
+    pub(crate) snapshot: FingerprintSnapshot,
+    pub(crate) wake_handle: Option<rune::AppHandle<State>>,
+}
+
+pub(crate) struct DocumentSaveResult {
+    pub(crate) job_id: u64,
+    pub(crate) tab_id: u64,
+    pub(crate) edit_rev: u64,
+    pub(crate) path: PathBuf,
+    pub(crate) outcome: std::io::Result<ContentFingerprint>,
+}
+
+struct DocumentSaveWorkerInner {
+    pending: VecDeque<DocumentSaveJob>,
+    completed: VecDeque<DocumentSaveResult>,
+    next_job_id: u64,
+    in_flight: bool,
+    shutdown: bool,
+    #[cfg(test)]
+    jobs_completed: usize,
+    #[cfg(test)]
+    last_worker_thread_id: Option<std::thread::ThreadId>,
+}
+
+#[derive(Clone)]
+pub(crate) struct DocumentSaveFlushHandle {
+    shared: Arc<(Mutex<DocumentSaveWorkerInner>, Condvar)>,
+}
+
+impl DocumentSaveFlushHandle {
+    pub(crate) fn flush(&self) {
+        let (lock, cvar) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while inner.in_flight || !inner.pending.is_empty() {
+            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+pub(crate) struct DocumentSaveWorker {
+    shared: Arc<(Mutex<DocumentSaveWorkerInner>, Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Default for DocumentSaveWorker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DocumentSaveWorker {
+    pub(crate) fn new() -> Self {
+        Self {
+            shared: Arc::new((
+                Mutex::new(DocumentSaveWorkerInner {
+                    pending: VecDeque::new(),
+                    completed: VecDeque::new(),
+                    next_job_id: 1,
+                    in_flight: false,
+                    shutdown: false,
+                    #[cfg(test)]
+                    jobs_completed: 0,
+                    #[cfg(test)]
+                    last_worker_thread_id: None,
+                }),
+                Condvar::new(),
+            )),
+            worker: None,
+        }
+    }
+
+    pub(crate) fn enqueue(&mut self, mut job: DocumentSaveJob) -> u64 {
+        let mut fallback = None;
+        let job_id = {
+            let (lock, cvar) = &*self.shared;
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let job_id = inner.next_job_id;
+            inner.next_job_id = inner.next_job_id.wrapping_add(1).max(1);
+            job.job_id = job_id;
+
+            // Coalesce duplicate pending jobs for the same (tab_id, path) while
+            // preserving execution order for distinct paths.
+            if let Some(pos) = inner
+                .pending
+                .iter()
+                .position(|existing| existing.tab_id == job.tab_id && existing.path == job.path)
+                && let Some(prev) = inner.pending.remove(pos)
+                && job.wake_handle.is_none()
+            {
+                job.wake_handle = prev.wake_handle;
+            }
+            inner.pending.push_back(job);
+
+            if self.worker.is_none() {
+                let shared = Arc::clone(&self.shared);
+                match std::thread::Builder::new()
+                    .name("mdx-doc-save".to_owned())
+                    .spawn(move || document_save_worker_loop(shared))
+                {
+                    Ok(handle) => {
+                        self.worker = Some(handle);
+                    }
+                    Err(_) => {
+                        fallback = inner.pending.pop_front();
+                    }
+                }
+            }
+            cvar.notify_all();
+            job_id
+        };
+
+        if let Some(job) = fallback {
+            let (result, wake_handle) = execute_document_save_job(job);
+            {
+                let (lock, cvar) = &*self.shared;
+                let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+                inner.completed.push_back(result);
+                #[cfg(test)]
+                {
+                    inner.jobs_completed += 1;
+                    inner.last_worker_thread_id = Some(std::thread::current().id());
+                }
+                cvar.notify_all();
+            }
+            if let Some(handle) = wake_handle {
+                handle.update_if(|s, tx| s.apply_completed_document_saves(tx));
+            }
+        }
+
+        job_id
+    }
+
+    pub(crate) fn drain_completed(&self) -> Vec<DocumentSaveResult> {
+        let (lock, _) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        inner.completed.drain(..).collect()
+    }
+
+    pub(crate) fn has_pending_or_in_flight(&self) -> bool {
+        let (lock, _) = &*self.shared;
+        let inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        inner.in_flight || !inner.pending.is_empty()
+    }
+
+    pub(crate) fn flush_handle(&self) -> DocumentSaveFlushHandle {
+        DocumentSaveFlushHandle {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    pub(crate) fn flush(&self) {
+        if self.worker.is_none() {
+            return;
+        }
+        self.flush_handle().flush();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_worker(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn jobs_completed(&self) -> usize {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .jobs_completed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_worker_thread_id(&self) -> Option<std::thread::ThreadId> {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_worker_thread_id
+    }
+}
+
+fn execute_document_save_job(
+    job: DocumentSaveJob,
+) -> (DocumentSaveResult, Option<rune::AppHandle<State>>) {
+    let DocumentSaveJob {
+        job_id,
+        tab_id,
+        edit_rev,
+        path,
+        snapshot,
+        wake_handle,
+    } = job;
+
+    let target_path = if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone())
+    } else {
+        path.clone()
+    };
+
+    let parent = target_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let outcome: std::io::Result<ContentFingerprint> = (|| {
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".mdx-save-")
+            .suffix(".tmp")
+            .tempfile_in(parent)?;
+        let fp = {
+            let (buf, fp) = snapshot.write_io(BufWriter::new(tmp.as_file_mut()))?;
+            let _ = buf
+                .into_inner()
+                .map_err(std::io::IntoInnerError::into_error)?;
+            fp
+        };
+        #[cfg(test)]
+        DOCUMENT_SAVE_SYNC_ALL_COUNT.with(|c| c.set(c.get() + 1));
+        tmp.as_file().sync_all()?;
+        #[cfg(unix)]
+        if let Ok(meta) = std::fs::metadata(&target_path) {
+            let _ = tmp.as_file().set_permissions(meta.permissions());
+        }
+        tmp.persist(&target_path).map_err(|e| e.error)?;
+        Ok(fp)
+    })();
+
+    (
+        DocumentSaveResult {
+            job_id,
+            tab_id,
+            edit_rev,
+            path,
+            outcome,
+        },
+        wake_handle,
+    )
+}
+
+fn document_save_worker_loop(shared: Arc<(Mutex<DocumentSaveWorkerInner>, Condvar)>) {
+    let (lock, cvar) = &*shared;
+    loop {
+        let job = {
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(job) = inner.pending.pop_front() {
+                    inner.in_flight = true;
+                    break Some(job);
+                }
+                if inner.shutdown {
+                    break None;
+                }
+                inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let Some(job) = job else {
+            break;
+        };
+        let (result, wake_handle) = execute_document_save_job(job);
+        {
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            inner.completed.push_back(result);
+            inner.in_flight = false;
+            #[cfg(test)]
+            {
+                inner.jobs_completed += 1;
+                inner.last_worker_thread_id = Some(std::thread::current().id());
+            }
+            if inner.pending.is_empty() {
+                cvar.notify_all();
+            }
+        }
+        if let Some(handle) = wake_handle {
+            handle.update_if(|s, tx| s.apply_completed_document_saves(tx));
+        }
+    }
+}
+
+impl Drop for DocumentSaveWorker {
+    fn drop(&mut self) {
+        let Some(handle) = self.worker.take() else {
+            return;
+        };
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            inner.shutdown = true;
+            cvar.notify_all();
+        }
+        let _ = handle.join();
+    }
+}
+
 pub(crate) struct PendingImageSave {
     pub(crate) tab_id: u64,
     pub(crate) block_id: u64,
@@ -1022,6 +1341,7 @@ impl Default for State {
             primary_handle: None,
             dirty_worker: DirtyReconcileWorker::new(),
             doc_io_worker: DocumentIoWorker::new(),
+            doc_save_worker: DocumentSaveWorker::new(),
             image_save_worker: ImageSaveWorker::new(),
             next_open_batch_id: 1,
             pending_open_batches: BTreeMap::new(),
@@ -1133,6 +1453,14 @@ impl State {
     pub(crate) fn flush_config_sync(&mut self) {
         self.persist_config();
         self.config_writer.flush();
+    }
+
+    pub(crate) fn doc_save_flush_handle(&self) -> DocumentSaveFlushHandle {
+        self.doc_save_worker.flush_handle()
+    }
+
+    pub(crate) fn flush_document_saves_sync(&self) {
+        self.doc_save_worker.flush();
     }
 
     #[cfg(test)]
@@ -1525,6 +1853,40 @@ impl State {
         if let Some((key, keyboard)) = candidate {
             self.focus_validated_target(key, keyboard, tx);
         }
+    }
+
+    pub(crate) fn open_tab_context_menu_for_anchor(
+        &mut self,
+        tab_id: u64,
+        anchor_key: String,
+        trigger_key: String,
+        keyboard: bool,
+        tx: &mut Tx,
+    ) {
+        if !self.tabs.iter().any(|t| t.id == tab_id) {
+            return;
+        }
+        let (fallback_x, fallback_y) = self
+            .window_meta
+            .get(&self.loaded_window)
+            .and_then(|m| m.tab_bar_rect)
+            .map(|[bx, by, _, bh]| (bx + 12.0, by + bh))
+            .unwrap_or((12.0, TITLEBAR_HEIGHT));
+        self.push_overlay_focus(OverlayKind::TabContextMenu, trigger_key, keyboard);
+        self.tab_context_menu = Some(TabContextMenuState {
+            tab_id,
+            x: fallback_x,
+            y: fallback_y,
+        });
+        tx.read_layout(anchor_key, move |s: &mut State, rect, _| {
+            if let Some([x, y, _, h]) = rect
+                && let Some(menu) = &mut s.tab_context_menu
+                && menu.tab_id == tab_id
+            {
+                menu.x = x;
+                menu.y = y + h;
+            }
+        });
     }
 
     pub(crate) fn dismiss_tab_context_menu(&mut self, tx: &mut Tx) -> bool {
@@ -2129,6 +2491,156 @@ impl State {
         changed
     }
 
+    pub(crate) fn apply_completed_document_saves(&mut self, tx: &mut Tx) -> bool {
+        let results = self.doc_save_worker.drain_completed();
+        let mut changed = false;
+
+        for res in results {
+            changed = true;
+            let tab_window = self.find_window_for_tab(res.tab_id);
+            let err_msg = match &res.outcome {
+                Ok(_) => None,
+                Err(e) => Some(error_save_file(
+                    self.appearance.language,
+                    &file_name(&res.path),
+                    e,
+                )),
+            };
+
+            if let Some(win_key) = tab_window {
+                let path = res.path.clone();
+                let tab_id = res.tab_id;
+                let edit_rev = res.edit_rev;
+                self.with_window_slot(&win_key, |s| match &res.outcome {
+                    Ok(fp) => {
+                        if let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id)
+                            && let Some(doc) = s.tabs[tab_idx].as_document_mut()
+                        {
+                            doc.saved_fingerprint = *fp;
+                            doc.origin = DocumentOrigin::File(path.clone());
+                            if doc.edit_rev == edit_rev {
+                                doc.saved_rev = Some(doc.edit_rev);
+                                doc.cached_dirty = false;
+                                doc.dirty_reconcile_pending = false;
+                                doc.dirty_reconcile_at = None;
+                                doc.dirty_reconcile_in_flight = None;
+                            } else {
+                                doc.saved_rev = None;
+                                doc.cached_dirty = true;
+                                doc.dirty_reconcile_pending = true;
+                                doc.dirty_reconcile_at = None;
+                                doc.dirty_reconcile_in_flight = None;
+                            }
+                        }
+                        let active_id = s.tabs[s.active].id;
+                        let mut i = 0usize;
+                        while i < s.tabs.len() {
+                            let duplicate = s.tabs[i].id != tab_id
+                                && s.tabs[i]
+                                    .as_document()
+                                    .and_then(OpenDocument::path)
+                                    .is_some_and(|p| p == path.as_path());
+                            if duplicate {
+                                s.tabs.remove(i);
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        s.active = s
+                            .tabs
+                            .iter()
+                            .position(|t| t.id == active_id)
+                            .or_else(|| s.tabs.iter().position(|t| t.id == tab_id))
+                            .unwrap_or(0);
+                        record_recent(&mut s.recent, path);
+                        s.persist_config();
+                        s.error = None;
+                    }
+                    Err(_) => {
+                        s.error = err_msg.clone();
+                    }
+                });
+            } else if let Some(msg) = &err_msg {
+                self.error = Some(msg.clone());
+            }
+
+            if let Some(msg) = err_msg {
+                if self
+                    .pending_after_save
+                    .as_ref()
+                    .is_some_and(|p| p.waiting_saves.contains_key(&res.tab_id))
+                {
+                    self.pending_after_save = None;
+                    self.error = Some(msg.clone());
+                }
+                for slot in self.other_windows.values_mut() {
+                    if slot
+                        .pending_after_save
+                        .as_ref()
+                        .is_some_and(|p| p.waiting_saves.contains_key(&res.tab_id))
+                    {
+                        slot.pending_after_save = None;
+                        slot.error = Some(msg.clone());
+                    }
+                }
+            } else {
+                if let Some(pending) = self.pending_after_save.as_mut()
+                    && pending
+                        .waiting_saves
+                        .get(&res.tab_id)
+                        .is_some_and(|&min_job_id| res.job_id >= min_job_id)
+                {
+                    pending.waiting_saves.remove(&res.tab_id);
+                }
+                for slot in self.other_windows.values_mut() {
+                    if let Some(pending) = slot.pending_after_save.as_mut()
+                        && pending
+                            .waiting_saves
+                            .get(&res.tab_id)
+                            .is_some_and(|&min_job_id| res.job_id >= min_job_id)
+                    {
+                        pending.waiting_saves.remove(&res.tab_id);
+                    }
+                }
+            }
+        }
+
+        if self
+            .pending_after_save
+            .as_ref()
+            .is_some_and(PendingAfterSave::is_ready_to_advance)
+            && let Some(pending) = self.pending_after_save.take()
+        {
+            continue_pending_save_and_close(self, pending.action, tx);
+            changed = true;
+        }
+
+        let ready_other_keys: Vec<String> = self
+            .other_windows
+            .iter()
+            .filter_map(|(k, slot)| {
+                let pending = slot.pending_after_save.as_ref()?;
+                if pending.is_ready_to_advance()
+                    && !matches!(pending.action, UnsavedConfirmAction::CloseWindow)
+                {
+                    Some(k.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for key in ready_other_keys {
+            self.with_window_slot(&key, |s| {
+                if let Some(pending) = s.pending_after_save.take() {
+                    continue_pending_save_and_close(s, pending.action, tx);
+                }
+            });
+            changed = true;
+        }
+
+        changed
+    }
+
     pub(crate) fn enqueue_pasted_image_save(&mut self, req: PendingImageSave, tx: &mut Tx) {
         let wake_handle = self.primary_handle.clone();
         self.image_save_worker.enqueue(ImageSaveJob {
@@ -2675,135 +3187,53 @@ pub(crate) fn open_blank_document(s: &mut State) {
     s.error = None;
 }
 
-pub(crate) fn write_document_to_path_for_tab(s: &mut State, tab_id: u64, path: PathBuf) -> bool {
-    let Some(win_key) = s.find_window_for_tab(tab_id) else {
-        return false;
+pub(crate) fn enqueue_document_save_for_tab(
+    s: &mut State,
+    tab_id: u64,
+    path: PathBuf,
+) -> Option<u64> {
+    let wake_handle = s.primary_handle.clone();
+    let (edit_rev, snapshot) = {
+        let doc = s.find_tab_any_window(tab_id).and_then(Tab::as_document)?;
+        (doc.edit_rev, doc.fingerprint_snapshot())
     };
-    s.with_window_slot(&win_key, |s| {
-        write_document_to_path_for_tab_loaded(s, tab_id, path)
-    })
+    let job_id = s.doc_save_worker.enqueue(DocumentSaveJob {
+        job_id: 0,
+        tab_id,
+        edit_rev,
+        path,
+        snapshot,
+        wake_handle,
+    });
+    Some(job_id)
 }
 
-fn write_document_to_path_for_tab_loaded(s: &mut State, tab_id: u64, path: PathBuf) -> bool {
-    let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id) else {
-        return false;
-    };
-    if s.tabs[tab_idx].as_document().is_none() {
-        return false;
-    }
-
-    let target_path = if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
-    {
-        std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone())
-    } else {
-        path.clone()
-    };
-
-    let parent = target_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-
-    let write_res: std::io::Result<ContentFingerprint> = (|| {
-        let Some(doc) = s.tabs[tab_idx].as_document() else {
-            return Err(std::io::Error::other("no target document"));
-        };
-        let mut tmp = tempfile::Builder::new()
-            .prefix(".mdx-save-")
-            .suffix(".tmp")
-            .tempfile_in(parent)?;
-        let fp = {
-            let mut writer = HashingIoWriter::new(BufWriter::new(tmp.as_file_mut()));
-            match doc.mode {
-                DocumentMode::Source => {
-                    writer = write_io_str_with_ending(writer, &doc.edit.text, doc.line_ending)?;
-                }
-                DocumentMode::Preview => {
-                    writer = doc
-                        .blocks
-                        .write_markdown_io_with_ending(writer, doc.line_ending)?;
-                }
-            }
-            writer.flush()?;
-            let (buf, fp) = writer.into_parts();
-            let _ = buf
-                .into_inner()
-                .map_err(std::io::IntoInnerError::into_error)?;
-            fp
-        };
-        tmp.as_file().sync_all()?;
-        #[cfg(unix)]
-        if let Ok(meta) = std::fs::metadata(&target_path) {
-            let _ = tmp.as_file().set_permissions(meta.permissions());
-        }
-        tmp.persist(&target_path).map_err(|e| e.error)?;
-        Ok(fp)
-    })();
-
-    match write_res {
-        Ok(fp) => {
-            if let Some(doc) = s.tabs[tab_idx].as_document_mut() {
-                doc.saved_fingerprint = fp;
-                doc.saved_rev = Some(doc.edit_rev);
-                doc.origin = DocumentOrigin::File(path.clone());
-                doc.cached_dirty = false;
-                doc.dirty_reconcile_pending = false;
-                doc.dirty_reconcile_at = None;
-                doc.dirty_reconcile_in_flight = None;
-            }
-            let active_id = s.tabs[s.active].id;
-            let mut i = 0usize;
-            while i < s.tabs.len() {
-                let duplicate = s.tabs[i].id != tab_id
-                    && s.tabs[i]
-                        .as_document()
-                        .and_then(OpenDocument::path)
-                        .is_some_and(|p| p == path.as_path());
-                if duplicate {
-                    s.tabs.remove(i);
-                } else {
-                    i += 1;
-                }
-            }
-            s.active = s
-                .tabs
-                .iter()
-                .position(|t| t.id == active_id)
-                .or_else(|| s.tabs.iter().position(|t| t.id == tab_id))
-                .unwrap_or(0);
-            record_recent(&mut s.recent, path);
-            s.persist_config();
-            s.error = None;
-            true
-        }
-        Err(e) => {
-            s.error = Some(error_save_file(
-                s.appearance.language,
-                &file_name(&path),
-                &e,
-            ));
-            false
-        }
-    }
+pub(crate) fn write_document_to_path_for_tab(s: &mut State, tab_id: u64, path: PathBuf) -> bool {
+    enqueue_document_save_for_tab(s, tab_id, path).is_some()
 }
 
 #[cfg(test)]
 pub(crate) fn write_document_to_path(s: &mut State, path: PathBuf) {
     let tab_id = s.active_tab().id;
-    write_document_to_path_for_tab(s, tab_id, path);
+    if write_document_to_path_for_tab(s, tab_id, path) {
+        s.doc_save_worker.flush();
+        let mut tx = Tx::default();
+        s.apply_completed_document_saves(&mut tx);
+    }
 }
 
 pub(crate) fn save_dialog_result_for_tab(
     s: &mut State,
     tab_id: u64,
     result: FileDialogResult,
-    tx: &mut Tx,
+    _tx: &mut Tx,
 ) {
     match result {
         Ok(Some(path)) => {
-            if write_document_to_path_for_tab(s, tab_id, path) {
-                if let Some(action) = s.pending_after_save.take() {
-                    continue_pending_save_and_close(s, action, tx);
+            if let Some(job_id) = enqueue_document_save_for_tab(s, tab_id, path) {
+                if let Some(pending) = s.pending_after_save.as_mut() {
+                    pending.awaiting_save_as = false;
+                    pending.waiting_saves.insert(tab_id, job_id);
                 }
             } else {
                 s.pending_after_save = None;
@@ -2981,22 +3411,34 @@ pub(crate) fn continue_pending_save_and_close(
     tx: &mut Tx,
 ) {
     let dirty_ids = s.dirty_tabs_for(action);
+    let mut waiting_saves = BTreeMap::new();
+    let mut first_untitled_id = None;
+
     for tid in dirty_ids {
         let path = s
             .find_tab_any_window(tid)
             .and_then(Tab::as_document)
             .and_then(OpenDocument::path)
             .map(Path::to_path_buf);
-        if let Some(path) = path
-            && !write_document_to_path_for_tab(s, tid, path)
-        {
-            s.pending_after_save = None;
-            return;
+        if let Some(path) = path {
+            if let Some(job_id) = enqueue_document_save_for_tab(s, tid, path) {
+                waiting_saves.insert(tid, job_id);
+            }
+        } else if first_untitled_id.is_none() {
+            first_untitled_id = Some(tid);
         }
     }
 
-    let remaining = s.dirty_tabs_for(action);
-    if let Some(&first_untitled_id) = remaining.first() {
+    if !waiting_saves.is_empty() {
+        s.pending_after_save = Some(PendingAfterSave {
+            action,
+            waiting_saves,
+            awaiting_save_as: false,
+        });
+        return;
+    }
+
+    if let Some(first_untitled_id) = first_untitled_id {
         if let Some(win_key) = s.find_window_for_tab(first_untitled_id) {
             s.with_window_slot(&win_key, |s| {
                 if let Some(idx) = s.tabs.iter().position(|t| t.id == first_untitled_id) {
@@ -3005,7 +3447,11 @@ pub(crate) fn continue_pending_save_and_close(
                 }
             });
         }
-        s.pending_after_save = Some(action);
+        s.pending_after_save = Some(PendingAfterSave {
+            action,
+            waiting_saves: BTreeMap::new(),
+            awaiting_save_as: true,
+        });
         request_save_as_for_tab(s, first_untitled_id, tx);
     } else {
         execute_close_action_force(s, action, tx);
@@ -3071,6 +3517,10 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.primary_handle.is_none() && s.doc_io_worker.has_pending_or_in_flight() {
         tx.wake_after(Duration::from_millis(16));
     }
+    let doc_save_changed = s.apply_completed_document_saves(tx);
+    if s.primary_handle.is_none() && s.doc_save_worker.has_pending_or_in_flight() {
+        tx.wake_after(Duration::from_millis(16));
+    }
     let image_save_changed = s.apply_completed_image_saves();
     if s.primary_handle.is_none() && s.image_save_worker.has_pending_or_in_flight() {
         tx.wake_after(Duration::from_millis(16));
@@ -3080,6 +3530,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let default_editor_changed = s.poll_default_editor(tx);
     let updater_changed = updater::poll_updater(s, now, tx);
     doc_io_changed
+        || doc_save_changed
         || image_save_changed
         || dirty_changed
         || default_editor_changed

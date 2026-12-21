@@ -1,8 +1,11 @@
+pub(crate) mod a11y;
 pub(crate) mod code_block;
 pub(crate) mod empty;
 pub(crate) mod outline;
 pub(crate) mod preview;
 pub(crate) mod titlebar;
+
+pub(crate) use a11y::*;
 
 use crate::app::*;
 use crate::code_lang::code_lang_picker_overlay;
@@ -19,39 +22,12 @@ use crate::ui::preview::*;
 use crate::ui::titlebar::*;
 use crate::updater;
 use rune::{
-    Color, Cursor, Cx, Edge, El, Icon, IntoPressHandler, Spring, SpringPair, Transition, col, el,
-    row, text,
+    Color, Cursor, Cx, Edge, El, Icon, Spring, SpringPair, TextStyle, Transition, col, el, row,
+    text,
 };
 use rune_kit::{
     ControlSize, DialogMetrics, IconButton, IconButtonVariant, Kit, MarkdownStyle, TextAreaMetrics,
 };
-
-pub(crate) fn status_region(el: El) -> El {
-    el.role("status")
-}
-
-pub(crate) fn alert_banner(el: El) -> El {
-    el.role("alert")
-}
-
-pub(crate) fn accessible_button<M>(
-    el: El,
-    label: impl Into<String>,
-    enabled: bool,
-    k: &Kit,
-    on_press: impl IntoPressHandler<M>,
-) -> El {
-    let button = el.role("button").label(label);
-    if !enabled {
-        return button.disabled(true);
-    }
-    let button = button
-        .focusable(true)
-        .press_on_return()
-        .cursor(Cursor::Pointer)
-        .on_press(on_press);
-    k.focus_ring(button, 2.0, 2.0)
-}
 
 pub(crate) const MIN_TARGET_SIZE: f32 = 24.0;
 
@@ -61,6 +37,18 @@ pub(crate) fn ensure_min_target(el: El) -> El {
 
 pub(crate) fn hit_target(child: El) -> El {
     ensure_min_target(row().center().child(child))
+}
+
+pub(crate) fn scaled_height(k: &Kit, base_h: f32) -> f32 {
+    k.text_size(base_h).round().max(MIN_TARGET_SIZE)
+}
+
+pub(crate) fn scaled_row_height(el: El, k: &Kit, base_h: f32, pad_y: f32) -> El {
+    el.min_h(scaled_height(k, base_h)).py(pad_y)
+}
+
+pub(crate) fn scaled_text_style(k: &Kit, size: f32, weight: f32, line_height: f32) -> TextStyle {
+    k.text(TextStyle::new(size, weight).lh(line_height))
 }
 
 pub(crate) fn control_border(k: &Kit) -> Color {
@@ -246,6 +234,7 @@ pub(crate) fn document_area(
                     tab_id,
                     document.structure_rev,
                     outline_w,
+                    body_w,
                     lang,
                     k,
                 ))
@@ -263,7 +252,14 @@ pub(crate) fn document_area(
             DocumentMode::Preview => {
                 preview_content(document, tab_id, lang, k, pane_w, drawer_spring)
             }
-            DocumentMode::Source => source_content(document, lang, k, height, drawer_spring),
+            DocumentMode::Source => source_content(
+                document,
+                lang,
+                k,
+                height,
+                drawer_spring,
+                cx.is_reduced_motion(),
+            ),
         });
     if document.outline_open {
         body = body.child(outline_resize_handle(
@@ -271,6 +267,7 @@ pub(crate) fn document_area(
             body_w,
             dragging_outline,
             drawer_spring,
+            cx.is_reduced_motion(),
             lang,
             k,
         ));
@@ -337,7 +334,7 @@ pub(crate) fn error_bar(message: &str, lang: Language, k: &Kit) -> El {
                 IconButton::new(k.glyph.close)
                     .variant(IconButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .label(t.update_cancel)
+                    .label(t.dismiss_error)
                     .on_press(|s: &mut State| s.error = None)
                     .build(k)
                     .key("error-bar-close"),
@@ -366,6 +363,7 @@ pub(crate) fn kit(dark: bool) -> Kit {
 }
 
 pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
+    s.updater.set_reduced_motion(cx.is_reduced_motion());
     let dark = s.appearance.theme.is_dark(cx.system_dark());
     let text_scale =
         crate::settings::effective_text_scale(cx.system_text_scale(), s.appearance.text_scale);

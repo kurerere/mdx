@@ -29,6 +29,9 @@ pub struct Strings {
     pub close_other_tabs: &'static str,
     pub close_left_tabs: &'static str,
     pub close_right_tabs: &'static str,
+    pub move_tab_left: &'static str,
+    pub move_tab_right: &'static str,
+    pub move_tab_new_window: &'static str,
     pub tab_context_menu: &'static str,
     pub tab_busy: &'static str,
     pub tab_attention: &'static str,
@@ -44,6 +47,9 @@ pub struct Strings {
     pub outline_minimap: &'static str,
     pub no_headings: &'static str,
     pub resize_outline: &'static str,
+    pub outline_narrower: &'static str,
+    pub outline_wider: &'static str,
+    pub outline_reset_width: &'static str,
     pub copy: &'static str,
     pub copied: &'static str,
     pub collapse: &'static str,
@@ -138,13 +144,46 @@ pub struct Strings {
     pub add_col: &'static str,
     pub del_row: &'static str,
     pub del_col: &'static str,
+    pub table_exit_hint: &'static str,
+    pub table_a11y_description: &'static str,
+    pub table_toolbar: &'static str,
 
     pub change_code_language: &'static str,
     pub search_language: &'static str,
     pub search_language_placeholder: &'static str,
 
+    pub heading4: &'static str,
+    pub heading5: &'static str,
+    pub heading6: &'static str,
     pub heading_generic: &'static str,
     pub task_item: &'static str,
+    pub dismiss_error: &'static str,
+
+    #[allow(dead_code)]
+    pub state_pressed: &'static str,
+    #[allow(dead_code)]
+    pub state_selected: &'static str,
+    pub state_expanded: &'static str,
+    pub state_collapsed: &'static str,
+    #[allow(dead_code)]
+    pub state_checked: &'static str,
+    #[allow(dead_code)]
+    pub state_unchecked: &'static str,
+
+    pub mermaid_flowchart: &'static str,
+    pub mermaid_sequence: &'static str,
+    pub mermaid_class: &'static str,
+    pub mermaid_state: &'static str,
+    pub mermaid_er: &'static str,
+    pub mermaid_gantt: &'static str,
+    pub mermaid_pie: &'static str,
+    pub mermaid_journey: &'static str,
+    pub mermaid_git_graph: &'static str,
+    pub mermaid_mindmap: &'static str,
+    pub mermaid_timeline: &'static str,
+    pub mermaid_quadrant: &'static str,
+    pub mermaid_requirement: &'static str,
+    pub mermaid_c4: &'static str,
 
     pub update_available_title: &'static str,
     pub update_downloading_title: &'static str,
@@ -213,6 +252,9 @@ pub static ZH: Strings = Strings {
     close_other_tabs: "关闭其他标签页",
     close_left_tabs: "关闭左侧标签页",
     close_right_tabs: "关闭右侧标签页",
+    move_tab_left: "向左移动标签页",
+    move_tab_right: "向右移动标签页",
+    move_tab_new_window: "移动标签页到新窗口",
     tab_context_menu: "标签页操作",
     tab_busy: "处理中",
     tab_attention: "有未保存修改",
@@ -228,6 +270,9 @@ pub static ZH: Strings = Strings {
     outline_minimap: "文档大纲",
     no_headings: "暂无标题",
     resize_outline: "调整大纲宽度",
+    outline_narrower: "收窄大纲",
+    outline_wider: "加宽大纲",
+    outline_reset_width: "重置大纲宽度",
     copy: "复制",
     copied: "已复制",
     collapse: "收起",
@@ -322,13 +367,42 @@ pub static ZH: Strings = Strings {
     add_col: "+ 列",
     del_row: "删行",
     del_col: "删列",
+    table_exit_hint: "Esc 退出",
+    table_a11y_description: "按 Esc 退出表格，按 Alt+F10 聚焦表格工具栏",
+    table_toolbar: "表格操作",
 
     change_code_language: "切换代码语言",
     search_language: "搜索语言",
     search_language_placeholder: "搜索语言…",
 
+    heading4: "四级标题",
+    heading5: "五级标题",
+    heading6: "六级标题",
     heading_generic: "标题",
     task_item: "待办事项",
+    dismiss_error: "关闭错误提示",
+
+    state_pressed: "已按下",
+    state_selected: "已选中",
+    state_expanded: "已展开",
+    state_collapsed: "已收起",
+    state_checked: "已勾选",
+    state_unchecked: "未勾选",
+
+    mermaid_flowchart: "Mermaid 流程图",
+    mermaid_sequence: "Mermaid 时序图",
+    mermaid_class: "Mermaid 类图",
+    mermaid_state: "Mermaid 状态图",
+    mermaid_er: "Mermaid 实体关系图",
+    mermaid_gantt: "Mermaid 甘特图",
+    mermaid_pie: "Mermaid 饼图",
+    mermaid_journey: "Mermaid 用户旅程图",
+    mermaid_git_graph: "Mermaid Git 分支图",
+    mermaid_mindmap: "Mermaid 思维导图",
+    mermaid_timeline: "Mermaid 时间线",
+    mermaid_quadrant: "Mermaid 象限图",
+    mermaid_requirement: "Mermaid 需求图",
+    mermaid_c4: "Mermaid C4 架构图",
 
     update_available_title: "发现新版本",
     update_downloading_title: "正在下载更新",
@@ -397,6 +471,9 @@ pub static EN: Strings = Strings {
     close_other_tabs: "Close Other Tabs",
     close_left_tabs: "Close Tabs to the Left",
     close_right_tabs: "Close Tabs to the Right",
+    move_tab_left: "Move Tab Left",
+    move_tab_right: "Move Tab Right",
+    move_tab_new_window: "Move Tab to New Window",
     tab_context_menu: "Tab Actions",
     tab_busy: "Working",
     tab_attention: "Unsaved changes",
@@ -412,6 +489,9 @@ pub static EN: Strings = Strings {
     outline_minimap: "Document outline",
     no_headings: "No headings",
     resize_outline: "Resize outline",
+    outline_narrower: "Narrower outline",
+    outline_wider: "Wider outline",
+    outline_reset_width: "Reset outline width",
     copy: "Copy",
     copied: "Copied",
     collapse: "Collapse",
@@ -506,13 +586,42 @@ pub static EN: Strings = Strings {
     add_col: "+ Col",
     del_row: "Del Row",
     del_col: "Del Col",
+    table_exit_hint: "Esc to exit",
+    table_a11y_description: "Press Escape to exit table, Alt+F10 for table toolbar",
+    table_toolbar: "Table actions",
 
     change_code_language: "Change code language",
     search_language: "Search languages",
     search_language_placeholder: "Search languages…",
 
+    heading4: "Heading 4",
+    heading5: "Heading 5",
+    heading6: "Heading 6",
     heading_generic: "Heading",
     task_item: "Task",
+    dismiss_error: "Dismiss error",
+
+    state_pressed: "pressed",
+    state_selected: "selected",
+    state_expanded: "expanded",
+    state_collapsed: "collapsed",
+    state_checked: "checked",
+    state_unchecked: "unchecked",
+
+    mermaid_flowchart: "Mermaid flowchart",
+    mermaid_sequence: "Mermaid sequence diagram",
+    mermaid_class: "Mermaid class diagram",
+    mermaid_state: "Mermaid state diagram",
+    mermaid_er: "Mermaid entity relationship diagram",
+    mermaid_gantt: "Mermaid Gantt chart",
+    mermaid_pie: "Mermaid pie chart",
+    mermaid_journey: "Mermaid user journey diagram",
+    mermaid_git_graph: "Mermaid Git graph",
+    mermaid_mindmap: "Mermaid mind map",
+    mermaid_timeline: "Mermaid timeline",
+    mermaid_quadrant: "Mermaid quadrant chart",
+    mermaid_requirement: "Mermaid requirement diagram",
+    mermaid_c4: "Mermaid C4 diagram",
 
     update_available_title: "Update Available",
     update_downloading_title: "Downloading Update",
@@ -594,10 +703,34 @@ pub fn jump_to_heading(lang: Language, heading: &str) -> String {
     }
 }
 
-pub fn table_cell_label(lang: Language, row: usize, col: usize) -> String {
+pub fn table_label(lang: Language, rows: usize, cols: usize) -> String {
     match lang {
-        Language::Zh => format!("表格第{row}行第{col}列"),
-        Language::En => format!("Table row {row}, column {col}"),
+        Language::Zh => format!("表格，{rows}行{cols}列"),
+        Language::En => format!("Table, {rows} rows, {cols} columns"),
+    }
+}
+pub fn table_cell_label(
+    lang: Language,
+    row: usize,
+    col: usize,
+    is_header: bool,
+    column_header: Option<&str>,
+) -> String {
+    let header_text = column_header.map(str::trim).filter(|s| !s.is_empty());
+    if is_header {
+        match (lang, header_text) {
+            (Language::Zh, Some(header)) => format!("列标题，第{col}列：{header}"),
+            (Language::Zh, None) => format!("列标题，第{col}列"),
+            (Language::En, Some(header)) => format!("Column header, column {col}: {header}"),
+            (Language::En, None) => format!("Column header, column {col}"),
+        }
+    } else {
+        match (lang, header_text) {
+            (Language::Zh, Some(header)) => format!("第{row}行，{header}（第{col}列）"),
+            (Language::Zh, None) => format!("表格第{row}行第{col}列"),
+            (Language::En, Some(header)) => format!("Row {row}, {header}, column {col}"),
+            (Language::En, None) => format!("Table row {row}, column {col}"),
+        }
     }
 }
 
@@ -767,6 +900,100 @@ pub fn find_match_status(lang: Language, current: usize, total: usize) -> String
         (Language::En, 0) => "No matches".to_owned(),
         (Language::En, 1) => format!("{current} of 1 match"),
         (Language::En, _) => format!("{current} of {total} matches"),
+    }
+}
+
+pub fn heading_level_label(lang: Language, level: u8) -> &'static str {
+    let t = strings(lang);
+    match level {
+        1 => t.slash_heading1,
+        2 => t.slash_heading2,
+        3 => t.slash_heading3,
+        4 => t.heading4,
+        5 => t.heading5,
+        6 => t.heading6,
+        _ => t.heading_generic,
+    }
+}
+
+pub fn nested_block_heading(lang: Language, container: &str, heading: &str) -> String {
+    match lang {
+        Language::Zh => format!("{container}，{heading}"),
+        Language::En => format!("{container}, {heading}"),
+    }
+}
+
+#[allow(dead_code)]
+pub fn label_with_state(lang: Language, label: &str, state: &str) -> String {
+    match lang {
+        Language::Zh => format!("{label}（{state}）"),
+        Language::En => format!("{label} ({state})"),
+    }
+}
+
+pub fn code_lang_trigger_label(lang: Language, display_name: &str, open: bool) -> String {
+    let t = strings(lang);
+    let state = if open {
+        t.state_expanded
+    } else {
+        t.state_collapsed
+    };
+    match lang {
+        Language::Zh => format!("{display_name}，{}（{state}）", t.change_code_language),
+        Language::En => format!("{display_name}, {} ({state})", t.change_code_language),
+    }
+}
+
+pub fn shortcut_binding_label(lang: Language, action_label: &str, keycaps: &[String]) -> String {
+    let t = strings(lang);
+    let binding = if keycaps.is_empty() {
+        t.shortcut_unset.to_owned()
+    } else {
+        keycaps.join(" + ")
+    };
+    match lang {
+        Language::Zh => format!("{action_label}：{binding}"),
+        Language::En => format!("{action_label}: {binding}"),
+    }
+}
+
+pub fn recent_file_label(lang: Language, name: &str, parent: Option<&str>) -> String {
+    match parent.filter(|dir| !dir.is_empty()) {
+        Some(dir) => match lang {
+            Language::Zh => format!("{name}（{dir}）"),
+            Language::En => format!("{name}, {dir}"),
+        },
+        None => name.to_owned(),
+    }
+}
+
+pub fn task_checkbox_label(lang: Language, task_text: &str) -> String {
+    let t = strings(lang);
+    let trimmed = task_text.trim();
+    if trimmed.is_empty() {
+        return t.task_item.to_owned();
+    }
+    let snippet: String = trimmed.chars().take(80).collect();
+    match lang {
+        Language::Zh => format!("{}：{snippet}", t.task_item),
+        Language::En => format!("{}: {snippet}", t.task_item),
+    }
+}
+
+pub fn update_progress_label(lang: Language, pct: u32, size_label: &str) -> String {
+    match lang {
+        Language::Zh => format!("正在下载更新：{pct}%（{size_label}）"),
+        Language::En => format!("Downloading update: {pct}% ({size_label})"),
+    }
+}
+
+pub fn mermaid_diagram_label(lang: Language, diagram_kind: &str, title: Option<&str>) -> String {
+    match title.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(title) => match lang {
+            Language::Zh => format!("{diagram_kind}：{title}"),
+            Language::En => format!("{diagram_kind}: {title}"),
+        },
+        None => diagram_kind.to_owned(),
     }
 }
 

@@ -7,10 +7,11 @@ use crate::settings::SETTINGS_ICON;
 use crate::shortcuts::ShortcutAction;
 use crate::ui::*;
 use crate::updater;
-use crate::windows::{handle_tab_tear_move, handle_tab_tear_out};
-use rune::{ChromeInsets, Cursor, Cx, El, Side, Tx, col, icon, row, text};
+use crate::windows::{detach_tab_to_new_window, handle_tab_tear_move, handle_tab_tear_out};
+use rune::{ChromeInsets, Cx, El, Key, Side, Tx, col, icon, row, text};
 use rune_kit::shell::{
-    TabItem, TabItemStatus, TabOrientation, TabOverflow, TabStrip, TearOutSpec, WindowTitlebar,
+    TabItem, TabItemStatus, TabOrientation, TabOverflow, TabReorder, TabStrip, TearOutSpec,
+    WindowTitlebar,
 };
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
@@ -176,6 +177,20 @@ pub(crate) fn tab_bar(
                         y: press.y,
                     });
                 })
+                .on_key(move |s: &mut State, ev, tx| {
+                    if ev.key == Key::Function(10)
+                        && ev.mods.shift
+                        && !ev.mods.cmd
+                        && !ev.mods.ctrl
+                        && !ev.mods.alt
+                        && !ev.mods.logo
+                    {
+                        let key = format!("t-{tab_id}");
+                        s.open_tab_context_menu_for_anchor(tab_id, key.clone(), key, true, tx);
+                        return true;
+                    }
+                    false
+                })
             })
     });
     let new_tab_sc = s.shortcuts.label(ShortcutAction::NewTab);
@@ -193,6 +208,31 @@ pub(crate) fn tab_bar(
         .build(k)
         .key("new-tab-button")
         .no_window_drag();
+    let tab_actions_help = format!("{} (Shift+F10)", t.tab_context_menu);
+    let tab_actions = IconButton::new(&glyphs::CHEVRON_DOWN)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Regular)
+        .label(t.tab_context_menu)
+        .help(tab_actions_help)
+        .expanded(s.tab_context_menu.is_some())
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            if s.tab_context_menu.is_some() {
+                s.dismiss_tab_context_menu(tx);
+            } else {
+                let tab_id = s.active_tab().id;
+                s.open_tab_context_menu_for_anchor(
+                    tab_id,
+                    "tab-actions-button".to_owned(),
+                    "tab-actions-button".to_owned(),
+                    true,
+                    tx,
+                );
+            }
+        })
+        .build(k)
+        .key("tab-actions-button")
+        .no_window_drag();
+    let trailing_actions = row().gap(4.0).center_y().child(new_tab).child(tab_actions);
     let can_tear_out = s.tabs.len() > 1 || s.has_other_open_window();
     let tear_spec = can_tear_out.then(|| TearOutSpec {
         lone: s.has_other_open_window(),
@@ -209,7 +249,8 @@ pub(crate) fn tab_bar(
         .close_tab_stop(true)
         .hover_none(true)
         .tabs(items)
-        .trailing_action(new_tab)
+        .trailing_action(trailing_actions)
+        .trailing_width(56.0)
         .on_select(|s: &mut State, id, _| s.select_tab_by_id(id))
         .on_close(|s: &mut State, id, _| s.request_close_tab_by_id(id))
         .on_reorder(|s: &mut State, r, _| s.reorder_tab(r))
@@ -224,7 +265,7 @@ pub(crate) fn tab_bar(
         .trailing_padding(8.0)
         .fill(c.page)
         .tabs(strip);
-    if let Some(indicator) = updater::update_indicator(s, k) {
+    if let Some(indicator) = updater::update_indicator(s, k, cx.is_reduced_motion()) {
         titlebar = titlebar.trailing(indicator);
     }
     titlebar.build(k).on_layout_tx(|s: &mut State, rect, tx| {
@@ -242,11 +283,15 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
     };
     let t = strings(s.appearance.language);
     let only_empty = s.tabs.len() == 1 && s.tabs[0].is_empty();
+    let can_move_left = s.tabs.len() > 1 && idx > 0;
+    let can_move_right = s.tabs.len() > 1 && idx + 1 < s.tabs.len();
+    let can_move_new_window = s.tabs.len() > 1;
     let can_close = !(only_empty && s.tabs[idx].is_empty());
     let can_close_others = s.tabs.len() > 1;
     let can_close_left = idx > 0;
     let can_close_right = idx + 1 < s.tabs.len();
 
+    let tab_id = s.tabs[idx].id;
     let id_close = s.tabs[idx].key_id();
     let id_others = id_close.clone();
     let id_left = id_close.clone();
@@ -255,12 +300,59 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
     let _ = Menu::new("tab-context")
         .label(t.tab_context_menu)
         .at(menu.x, menu.y)
-        .min_width(176.0)
+        .min_width(196.0)
         .open(true)
         .modal_secondary_repost(true)
         .on_close_tx(|s: &mut State, tx: &mut Tx| {
             s.dismiss_tab_context_menu(tx);
         })
+        .item(
+            MenuItem::new(t.move_tab_left)
+                .key("tab-ctx-move-left")
+                .disabled(!can_move_left)
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    if let Some(cur) = s.tabs.iter().position(|tab| tab.id == tab_id)
+                        && cur > 0
+                    {
+                        s.reorder_tab(TabReorder {
+                            id: tab_id.to_string(),
+                            from: cur,
+                            to: cur - 1,
+                        });
+                    }
+                    let fallback = format!("t-{tab_id}");
+                    s.restore_overlay_focus(OverlayKind::TabContextMenu, Some(&fallback), tx);
+                }),
+        )
+        .item(
+            MenuItem::new(t.move_tab_right)
+                .key("tab-ctx-move-right")
+                .disabled(!can_move_right)
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    if let Some(cur) = s.tabs.iter().position(|tab| tab.id == tab_id)
+                        && cur + 1 < s.tabs.len()
+                    {
+                        s.reorder_tab(TabReorder {
+                            id: tab_id.to_string(),
+                            from: cur,
+                            to: cur + 1,
+                        });
+                    }
+                    let fallback = format!("t-{tab_id}");
+                    s.restore_overlay_focus(OverlayKind::TabContextMenu, Some(&fallback), tx);
+                }),
+        )
+        .item(
+            MenuItem::new(t.move_tab_new_window)
+                .key("tab-ctx-move-new-window")
+                .disabled(!can_move_new_window)
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    if let Some(cur) = s.tabs.iter().position(|tab| tab.id == tab_id) {
+                        let _ = detach_tab_to_new_window(s, cur, None, None, tx);
+                    }
+                }),
+        )
+        .separator()
         .item(
             MenuItem::new(t.close_tab)
                 .key("tab-ctx-close")
@@ -301,12 +393,8 @@ pub(crate) fn settings_button(s: &State, k: &Kit) -> El {
     let border = control_border(k);
     let mut button = row()
         .key("settings-button")
-        .role("button")
-        .label(t.settings)
         .help(t.settings)
         .help_side(Side::Right)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
         .pin(Some(10.0), None, None, Some(10.0))
         .w(32.0)
         .h(32.0)
@@ -316,14 +404,6 @@ pub(crate) fn settings_button(s: &State, k: &Kit) -> El {
         .border(1.0, border)
         .hover(c.hover)
         .press(c.pressed)
-        .on_press(|s: &mut State, tx: &mut Tx| {
-            if s.settings.is_some() {
-                s.close_settings(tx);
-            } else {
-                s.push_overlay_focus(OverlayKind::Settings, "settings-button", true);
-                s.open_settings();
-            }
-        })
         .child(
             icon(&SETTINGS_ICON, 16.0)
                 .color(if open { c.text_base } else { c.icon_muted })
@@ -333,7 +413,21 @@ pub(crate) fn settings_button(s: &State, k: &Kit) -> El {
     if !help_keys.is_empty() {
         button = button.help_keys(help_keys);
     }
-    k.focus_ring(button, 2.0, 2.0)
+    accessible_expandable_button(
+        button,
+        t.settings,
+        open,
+        true,
+        k,
+        |s: &mut State, tx: &mut Tx| {
+            if s.settings.is_some() {
+                s.close_settings(tx);
+            } else {
+                s.push_overlay_focus(OverlayKind::Settings, "settings-button", true);
+                s.open_settings();
+            }
+        },
+    )
 }
 
 pub(crate) fn mode_toggle(s: &State, document: &OpenDocument, lang: Language, k: &Kit) -> El {
@@ -353,12 +447,8 @@ pub(crate) fn mode_toggle(s: &State, document: &OpenDocument, lang: Language, k:
     let border = control_border(k);
     let mut button = row()
         .key("mode-toggle")
-        .role("button")
-        .label(label)
         .help(label)
         .help_side(Side::Left)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
         .pin(None, Some(10.0), Some(14.0), None)
         .w(32.0)
         .h(32.0)
@@ -368,7 +458,6 @@ pub(crate) fn mode_toggle(s: &State, document: &OpenDocument, lang: Language, k:
         .border(1.0, border)
         .hover(c.hover)
         .press(c.pressed)
-        .on_press(toggle_document_mode)
         .child(
             icon(glyph, 16.0)
                 .color(if source_mode {
@@ -382,7 +471,7 @@ pub(crate) fn mode_toggle(s: &State, document: &OpenDocument, lang: Language, k:
     if !help_keys.is_empty() {
         button = button.help_keys(help_keys);
     }
-    k.focus_ring(button, 2.0, 2.0)
+    accessible_toggle_button(button, label, source_mode, true, k, toggle_document_mode)
 }
 
 struct RailButtonSpec {
@@ -392,6 +481,7 @@ struct RailButtonSpec {
     glyph: &'static rune::Icon,
     glyph_size: f32,
     active: bool,
+    expandable: bool,
     enabled: bool,
 }
 
@@ -417,8 +507,6 @@ fn rail_icon_button(
     };
     let mut button = row()
         .key(spec.key)
-        .role("button")
-        .label(spec.label)
         .help(spec.label)
         .help_side(Side::Left)
         .w(32.0)
@@ -436,16 +524,14 @@ fn rail_icon_button(
     if !help_keys.is_empty() {
         button = button.help_keys(help_keys);
     }
-    if !spec.enabled {
-        return button.disabled(true);
+    if spec.enabled {
+        button = button.hover(c.hover).press(c.pressed);
     }
-    button = button
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .hover(c.hover)
-        .press(c.pressed)
-        .on_press(on_press);
-    k.focus_ring(button, 2.0, 2.0)
+    if spec.expandable {
+        accessible_expandable_button(button, spec.label, spec.active, spec.enabled, k, on_press)
+    } else {
+        accessible_button(button, spec.label, spec.enabled, k, on_press)
+    }
 }
 
 pub(crate) fn document_action_rail(
@@ -468,6 +554,7 @@ pub(crate) fn document_action_rail(
             glyph: &glyphs::SEARCH,
             glyph_size: 15.0,
             active: find_active,
+            expandable: true,
             enabled: true,
         },
         k,
@@ -492,6 +579,7 @@ pub(crate) fn document_action_rail(
             glyph: &REPLACE_ICON,
             glyph_size: 16.0,
             active: replace_active,
+            expandable: true,
             enabled: true,
         },
         k,
@@ -515,6 +603,7 @@ pub(crate) fn document_action_rail(
             glyph: &REFRESH_ICON,
             glyph_size: 16.0,
             active: false,
+            expandable: false,
             enabled: can_reload,
         },
         k,
@@ -542,12 +631,8 @@ pub(crate) fn outline_toggle(document: &OpenDocument, lang: Language, k: &Kit) -
     };
     let button = row()
         .key("outline-toggle")
-        .role("button")
-        .label(t.outline)
         .help(t.outline)
         .help_side(Side::Right)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
         .absolute(10.0, 10.0)
         .w(32.0)
         .h(32.0)
@@ -556,7 +641,19 @@ pub(crate) fn outline_toggle(document: &OpenDocument, lang: Language, k: &Kit) -
         .fill(fill)
         .hover(c.hover)
         .press(c.pressed)
-        .on_press(|s: &mut State, tx: &mut Tx| {
+        .child(
+            text("☰")
+                .font(k.ty.ui_medium)
+                .color(c.icon_muted)
+                .a11y_hidden(),
+        );
+    accessible_expandable_button(
+        button,
+        t.outline,
+        document.outline_open,
+        true,
+        k,
+        |s: &mut State, tx: &mut Tx| {
             s.outline_drag = None;
             s.reset_outline_minimap_state();
             if let Some(document) = s.active_document_mut() {
@@ -568,7 +665,6 @@ pub(crate) fn outline_toggle(document: &OpenDocument, lang: Language, k: &Kit) -
                     document.outline_open = !document.outline_open;
                 }
             }
-        })
-        .child(text("☰").font(k.ty.ui_medium).color(c.icon_muted));
-    k.focus_ring(button, 2.0, 2.0)
+        },
+    )
 }
