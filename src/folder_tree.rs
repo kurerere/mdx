@@ -1,0 +1,801 @@
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::fs::OpenOptions;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+
+use serde::{Deserialize, Serialize};
+
+use crate::app::State;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SidebarMode {
+    #[default]
+    Outline,
+    Files,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DirEntry {
+    pub(crate) name: String,
+    pub(crate) path: PathBuf,
+    pub(crate) canonical_path: Option<PathBuf>,
+    pub(crate) is_dir: bool,
+    pub(crate) is_hidden: bool,
+    pub(crate) is_markdown: bool,
+    pub(crate) is_symlink_cycle: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DirScanState {
+    Loading,
+    Loaded(Vec<DirEntry>),
+    Error(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FlatRowKind {
+    Dir {
+        expanded: bool,
+        loading: bool,
+        symlink_cycle: bool,
+    },
+    File {
+        is_markdown: bool,
+    },
+    Status {
+        message: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FlatTreeRow {
+    pub(crate) key: String,
+    pub(crate) path: PathBuf,
+    pub(crate) canonical_path: Option<PathBuf>,
+    pub(crate) name: String,
+    pub(crate) depth: usize,
+    pub(crate) kind: FlatRowKind,
+}
+
+pub(crate) fn is_markdown_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("md")
+                || ext.eq_ignore_ascii_case("markdown")
+                || ext.eq_ignore_ascii_case("mdx")
+        })
+}
+
+pub(crate) fn is_hidden_name(name: &str) -> bool {
+    name.starts_with('.')
+}
+
+pub(crate) fn sort_dir_entries(entries: &mut [DirEntry]) {
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
+/// Scans a single directory (non-recursively) while detecting symlink cycles against
+/// `ancestor_canonicals` (the canonical paths of the root and all ancestors down to `dir`).
+pub(crate) fn scan_directory(
+    dir: &Path,
+    ancestor_canonicals: &[PathBuf],
+) -> std::io::Result<Vec<DirEntry>> {
+    let mut ancestors: HashSet<PathBuf> = ancestor_canonicals.iter().cloned().collect();
+    if let Ok(dir_canon) = std::fs::canonicalize(dir) {
+        ancestors.insert(dir_canon);
+    }
+
+    let read_dir = std::fs::read_dir(dir)?;
+    let mut entries = Vec::new();
+    for item in read_dir {
+        let Ok(entry) = item else {
+            continue;
+        };
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_hidden = is_hidden_name(&name);
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+
+        let (is_dir, canonical_path, is_symlink_cycle) = if ft.is_symlink() {
+            match std::fs::metadata(&path) {
+                Ok(meta) => {
+                    let target_is_dir = meta.is_dir();
+                    let target_canon = std::fs::canonicalize(&path).ok();
+                    let cycle = target_is_dir
+                        && target_canon
+                            .as_ref()
+                            .is_some_and(|canon| ancestors.contains(canon));
+                    (target_is_dir, target_canon, cycle)
+                }
+                Err(_) => {
+                    // Broken symlink: treat as non-expandable file entry.
+                    (false, None, false)
+                }
+            }
+        } else if ft.is_dir() {
+            let canon = std::fs::canonicalize(&path).ok();
+            let cycle = canon.as_ref().is_some_and(|c| ancestors.contains(c));
+            (true, canon, cycle)
+        } else {
+            (false, None, false)
+        };
+
+        let is_markdown = !is_dir && is_markdown_file(&path);
+        entries.push(DirEntry {
+            name,
+            path,
+            canonical_path,
+            is_dir,
+            is_hidden,
+            is_markdown,
+            is_symlink_cycle,
+        });
+    }
+
+    sort_dir_entries(&mut entries);
+    Ok(entries)
+}
+
+/// Creates a new Markdown file (`untitled.md`, `untitled-2.md`, ...) in `root` without
+/// overwriting any existing file.
+pub(crate) fn create_new_markdown_file(root: &Path) -> std::io::Result<PathBuf> {
+    for idx in 1..=9999u32 {
+        let name = if idx == 1 {
+            "untitled.md".to_owned()
+        } else {
+            format!("untitled-{idx}.md")
+        };
+        let candidate = root.join(name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(_) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "too many untitled markdown files in folder",
+    ))
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FolderTreeState {
+    pub(crate) root: Option<PathBuf>,
+    pub(crate) root_canonical: Option<PathBuf>,
+    pub(crate) pinned: bool,
+    pub(crate) show_all_files: bool,
+    pub(crate) expanded: BTreeSet<PathBuf>,
+    pub(crate) entries: BTreeMap<PathBuf, DirScanState>,
+    pub(crate) scan_gen: u64,
+    pub(crate) tree_rev: u64,
+    pub(crate) flat_rows: Vec<FlatTreeRow>,
+    pub(crate) status_error: Option<String>,
+}
+
+impl FolderTreeState {
+    pub(crate) fn set_root(&mut self, root: PathBuf, pinned: bool) {
+        self.root_canonical = None;
+        self.root = Some(root.clone());
+        self.pinned = pinned;
+        self.expanded.clear();
+        self.entries.clear();
+        self.entries.insert(root, DirScanState::Loading);
+        self.status_error = None;
+        self.scan_gen = self.scan_gen.wrapping_add(1);
+        self.rebuild_flat_rows();
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.root = None;
+        self.root_canonical = None;
+        self.pinned = false;
+        self.expanded.clear();
+        self.entries.clear();
+        self.status_error = None;
+        self.scan_gen = self.scan_gen.wrapping_add(1);
+        self.flat_rows.clear();
+        self.tree_rev = self.tree_rev.wrapping_add(1);
+    }
+
+    pub(crate) fn toggle_show_all_files(&mut self) {
+        self.show_all_files = !self.show_all_files;
+        self.rebuild_flat_rows();
+    }
+
+    /// Toggles expansion of `dir`. Returns `true` if the directory was just expanded and
+    /// needs a background scan.
+    pub(crate) fn toggle_expand(&mut self, dir: &Path) -> bool {
+        if self.expanded.remove(dir) {
+            self.rebuild_flat_rows();
+            return false;
+        }
+        let dir_buf = dir.to_path_buf();
+        self.expanded.insert(dir_buf.clone());
+        let needs_scan = match self.entries.get(&dir_buf) {
+            Some(DirScanState::Loaded(_)) => false,
+            Some(DirScanState::Loading) => false,
+            Some(DirScanState::Error(_)) | None => {
+                self.entries.insert(dir_buf, DirScanState::Loading);
+                true
+            }
+        };
+        self.rebuild_flat_rows();
+        needs_scan
+    }
+
+    /// Returns the list of directories that should be scanned on a refresh (root + all expanded).
+    pub(crate) fn dirs_to_refresh(&self) -> Vec<(PathBuf, Vec<PathBuf>)> {
+        let Some(root) = &self.root else {
+            return Vec::new();
+        };
+        let mut dirs = Vec::with_capacity(1 + self.expanded.len());
+        dirs.push((root.clone(), self.ancestor_canonicals_for(root)));
+        for expanded in &self.expanded {
+            if expanded != root {
+                dirs.push((expanded.clone(), self.ancestor_canonicals_for(expanded)));
+            }
+        }
+        dirs
+    }
+
+    pub(crate) fn ancestor_canonicals_for(&self, dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        if let Some(root_c) = &self.root_canonical {
+            out.push(root_c.clone());
+        }
+        let Some(root) = &self.root else {
+            return out;
+        };
+        if let Ok(rel) = dir.strip_prefix(root) {
+            let mut cur = root.clone();
+            for comp in rel.components() {
+                cur.push(comp);
+                if let Some(DirScanState::Loaded(list)) =
+                    cur.parent().and_then(|parent| self.entries.get(parent))
+                    && let Some(entry) = list.iter().find(|e| e.path == cur)
+                    && let Some(canon) = &entry.canonical_path
+                    && !out.contains(canon)
+                {
+                    out.push(canon.clone());
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn apply_scan_result(
+        &mut self,
+        dir: PathBuf,
+        dir_canonical: Option<PathBuf>,
+        scan_gen: u64,
+        outcome: Result<Vec<DirEntry>, String>,
+    ) -> bool {
+        if scan_gen != self.scan_gen {
+            return false;
+        }
+        let is_root = self.root.as_deref() == Some(dir.as_path());
+        if is_root && dir_canonical.is_some() {
+            self.root_canonical = dir_canonical;
+        }
+        if !is_root && !self.expanded.contains(&dir) && !self.entries.contains_key(&dir) {
+            return false;
+        }
+        match outcome {
+            Ok(entries) => {
+                if is_root {
+                    self.status_error = None;
+                }
+                self.entries.insert(dir, DirScanState::Loaded(entries));
+            }
+            Err(err) => {
+                if is_root {
+                    self.status_error = Some(err.clone());
+                }
+                self.entries.insert(dir, DirScanState::Error(err));
+            }
+        }
+        self.rebuild_flat_rows();
+        true
+    }
+
+    pub(crate) fn is_root_loading(&self) -> bool {
+        self.root
+            .as_ref()
+            .is_some_and(|r| matches!(self.entries.get(r), Some(DirScanState::Loading)))
+    }
+
+    pub(crate) fn rebuild_flat_rows(&mut self) {
+        self.flat_rows.clear();
+        let Some(root) = self.root.clone() else {
+            self.tree_rev = self.tree_rev.wrapping_add(1);
+            return;
+        };
+        let mut visited_stack = HashSet::new();
+        if let Some(root_c) = &self.root_canonical {
+            visited_stack.insert(root_c.clone());
+        }
+        self.flatten_dir(&root, 0, &mut visited_stack);
+        self.tree_rev = self.tree_rev.wrapping_add(1);
+    }
+
+    fn flatten_dir(&mut self, dir: &Path, depth: usize, visited_stack: &mut HashSet<PathBuf>) {
+        let Some(state) = self.entries.get(dir).cloned() else {
+            return;
+        };
+        match state {
+            DirScanState::Loading => {}
+            DirScanState::Error(msg) => {
+                if depth > 0 {
+                    self.flat_rows.push(FlatTreeRow {
+                        key: format!("tree-err-{}", dir.to_string_lossy()),
+                        path: dir.to_path_buf(),
+                        canonical_path: None,
+                        name: msg.clone(),
+                        depth,
+                        kind: FlatRowKind::Status { message: msg },
+                    });
+                }
+            }
+            DirScanState::Loaded(entries) => {
+                for entry in entries {
+                    if !self.show_all_files && entry.is_hidden {
+                        continue;
+                    }
+                    if entry.is_dir {
+                        let cycle_in_stack = entry.is_symlink_cycle
+                            || entry
+                                .canonical_path
+                                .as_ref()
+                                .is_some_and(|c| visited_stack.contains(c));
+                        let expanded = !cycle_in_stack && self.expanded.contains(&entry.path);
+                        let loading = expanded
+                            && matches!(self.entries.get(&entry.path), Some(DirScanState::Loading));
+                        self.flat_rows.push(FlatTreeRow {
+                            key: format!("tree-dir-{}", entry.path.to_string_lossy()),
+                            path: entry.path.clone(),
+                            canonical_path: entry.canonical_path.clone(),
+                            name: entry.name,
+                            depth,
+                            kind: FlatRowKind::Dir {
+                                expanded,
+                                loading,
+                                symlink_cycle: cycle_in_stack,
+                            },
+                        });
+                        if expanded {
+                            let inserted = entry
+                                .canonical_path
+                                .as_ref()
+                                .is_some_and(|c| visited_stack.insert(c.clone()));
+                            self.flatten_dir(&entry.path, depth + 1, visited_stack);
+                            if inserted && let Some(c) = &entry.canonical_path {
+                                visited_stack.remove(c);
+                            }
+                        }
+                    } else {
+                        if !self.show_all_files && !entry.is_markdown {
+                            continue;
+                        }
+                        self.flat_rows.push(FlatTreeRow {
+                            key: format!("tree-file-{}", entry.path.to_string_lossy()),
+                            path: entry.path,
+                            canonical_path: entry.canonical_path,
+                            name: entry.name,
+                            depth,
+                            kind: FlatRowKind::File {
+                                is_markdown: entry.is_markdown,
+                            },
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) struct FolderScanJob {
+    pub(crate) window_key: String,
+    pub(crate) dir: PathBuf,
+    pub(crate) ancestor_canonicals: Vec<PathBuf>,
+    pub(crate) scan_gen: u64,
+    pub(crate) wake_handle: Option<rune::AppHandle<State>>,
+}
+
+pub(crate) struct FolderScanResult {
+    pub(crate) window_key: String,
+    pub(crate) dir: PathBuf,
+    pub(crate) dir_canonical: Option<PathBuf>,
+    pub(crate) scan_gen: u64,
+    pub(crate) outcome: Result<Vec<DirEntry>, String>,
+}
+
+struct FolderScanWorkerInner {
+    pending: VecDeque<FolderScanJob>,
+    completed: VecDeque<FolderScanResult>,
+    in_flight: bool,
+    shutdown: bool,
+    #[cfg(test)]
+    jobs_completed: usize,
+    #[cfg(test)]
+    last_worker_thread_id: Option<std::thread::ThreadId>,
+}
+
+pub(crate) struct FolderScanWorker {
+    shared: Arc<(Mutex<FolderScanWorkerInner>, Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Default for FolderScanWorker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FolderScanWorker {
+    pub(crate) fn new() -> Self {
+        Self {
+            shared: Arc::new((
+                Mutex::new(FolderScanWorkerInner {
+                    pending: VecDeque::new(),
+                    completed: VecDeque::new(),
+                    in_flight: false,
+                    shutdown: false,
+                    #[cfg(test)]
+                    jobs_completed: 0,
+                    #[cfg(test)]
+                    last_worker_thread_id: None,
+                }),
+                Condvar::new(),
+            )),
+            worker: None,
+        }
+    }
+
+    pub(crate) fn enqueue(&mut self, job: FolderScanJob) {
+        let mut fallback = None;
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            // Deduplicate identical pending scan jobs for the same window/dir/gen.
+            inner.pending.retain(|existing| {
+                !(existing.window_key == job.window_key
+                    && existing.dir == job.dir
+                    && existing.scan_gen == job.scan_gen)
+            });
+            inner.pending.push_back(job);
+            if self.worker.is_none() {
+                let shared = Arc::clone(&self.shared);
+                match std::thread::Builder::new()
+                    .name("mdx-folder-scan".to_owned())
+                    .spawn(move || folder_scan_worker_loop(shared))
+                {
+                    Ok(handle) => {
+                        self.worker = Some(handle);
+                    }
+                    Err(_) => {
+                        fallback = inner.pending.pop_front();
+                    }
+                }
+            }
+            cvar.notify_all();
+        }
+        if let Some(job) = fallback {
+            let (result, wake_handle) = execute_folder_scan_job(job);
+            {
+                let (lock, cvar) = &*self.shared;
+                let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+                inner.completed.push_back(result);
+                #[cfg(test)]
+                {
+                    inner.jobs_completed += 1;
+                    inner.last_worker_thread_id = Some(std::thread::current().id());
+                }
+                cvar.notify_all();
+            }
+            if let Some(handle) = wake_handle {
+                handle.update_if(|s, _| s.apply_completed_folder_scans());
+            }
+        }
+    }
+
+    pub(crate) fn drain_completed(&self) -> Vec<FolderScanResult> {
+        let (lock, _) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        inner.completed.drain(..).collect()
+    }
+
+    pub(crate) fn has_pending_or_in_flight(&self) -> bool {
+        let (lock, _) = &*self.shared;
+        let inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        inner.in_flight || !inner.pending.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush(&self) {
+        if self.worker.is_none() {
+            return;
+        }
+        let (lock, cvar) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while inner.in_flight || !inner.pending.is_empty() {
+            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_worker_thread_id(&self) -> Option<std::thread::ThreadId> {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_worker_thread_id
+    }
+}
+
+fn execute_folder_scan_job(
+    job: FolderScanJob,
+) -> (FolderScanResult, Option<rune::AppHandle<State>>) {
+    let dir_canonical = std::fs::canonicalize(&job.dir).ok();
+    let outcome = scan_directory(&job.dir, &job.ancestor_canonicals).map_err(|e| e.to_string());
+    (
+        FolderScanResult {
+            window_key: job.window_key,
+            dir: job.dir,
+            dir_canonical,
+            scan_gen: job.scan_gen,
+            outcome,
+        },
+        job.wake_handle,
+    )
+}
+
+fn folder_scan_worker_loop(shared: Arc<(Mutex<FolderScanWorkerInner>, Condvar)>) {
+    let (lock, cvar) = &*shared;
+    loop {
+        let job = {
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while inner.pending.is_empty() && !inner.shutdown {
+                inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
+            }
+            if inner.shutdown {
+                break;
+            }
+            let job = inner.pending.pop_front().expect("pending non-empty");
+            inner.in_flight = true;
+            job
+        };
+
+        let (result, wake_handle) = execute_folder_scan_job(job);
+
+        {
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            inner.in_flight = false;
+            inner.completed.push_back(result);
+            #[cfg(test)]
+            {
+                inner.jobs_completed += 1;
+                inner.last_worker_thread_id = Some(std::thread::current().id());
+            }
+            cvar.notify_all();
+        }
+
+        if let Some(handle) = wake_handle {
+            handle.update_if(|s, _| s.apply_completed_folder_scans());
+        }
+    }
+}
+
+impl Drop for FolderScanWorker {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            inner.shutdown = true;
+            inner.pending.clear();
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lazy_tree_flattening_sorts_dirs_before_files_and_filters_markdown_and_hidden() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join("zebra-dir")).unwrap();
+        std::fs::create_dir(root.join("alpha-dir")).unwrap();
+        std::fs::create_dir(root.join(".hidden-dir")).unwrap();
+        std::fs::write(root.join("b.md"), "# B\n").unwrap();
+        std::fs::write(root.join("A.markdown"), "# A\n").unwrap();
+        std::fs::write(root.join("c.mdx"), "# C\n").unwrap();
+        std::fs::write(root.join("notes.txt"), "plain").unwrap();
+        std::fs::write(root.join(".secret.md"), "hidden").unwrap();
+        std::fs::write(root.join("alpha-dir/nested.md"), "# Nested\n").unwrap();
+
+        let mut tree = FolderTreeState::default();
+        tree.set_root(root.to_path_buf(), true);
+        let root_entries = scan_directory(root, &tree.ancestor_canonicals_for(root)).unwrap();
+        assert!(tree.apply_scan_result(
+            root.to_path_buf(),
+            std::fs::canonicalize(root).ok(),
+            tree.scan_gen,
+            Ok(root_entries)
+        ));
+
+        // Default filter: directories first (sorted), then Markdown files (sorted); hidden and .txt excluded.
+        let names: Vec<&str> = tree.flat_rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["alpha-dir", "zebra-dir", "A.markdown", "b.md", "c.mdx"]
+        );
+        assert!(matches!(
+            tree.flat_rows[0].kind,
+            FlatRowKind::Dir {
+                expanded: false,
+                ..
+            }
+        ));
+
+        // Lazy expand alpha-dir: requests scan once, then shows nested.md at depth 1.
+        let alpha_path = root.join("alpha-dir");
+        assert!(tree.toggle_expand(&alpha_path));
+        let alpha_entries =
+            scan_directory(&alpha_path, &tree.ancestor_canonicals_for(&alpha_path)).unwrap();
+        assert!(tree.apply_scan_result(
+            alpha_path.clone(),
+            std::fs::canonicalize(&alpha_path).ok(),
+            tree.scan_gen,
+            Ok(alpha_entries)
+        ));
+
+        let names_expanded: Vec<(&str, usize)> = tree
+            .flat_rows
+            .iter()
+            .map(|r| (r.name.as_str(), r.depth))
+            .collect();
+        assert_eq!(
+            names_expanded,
+            vec![
+                ("alpha-dir", 0),
+                ("nested.md", 1),
+                ("zebra-dir", 0),
+                ("A.markdown", 0),
+                ("b.md", 0),
+                ("c.mdx", 0),
+            ]
+        );
+
+        // Collapsing and re-expanding uses cached entries without requesting a new scan.
+        assert!(!tree.toggle_expand(&alpha_path));
+        assert!(!tree.toggle_expand(&alpha_path));
+        assert_eq!(tree.flat_rows[1].name, "nested.md");
+
+        // Toggling show_all_files reveals hidden dirs/files and non-Markdown files immediately.
+        tree.toggle_show_all_files();
+        let all_names: Vec<&str> = tree.flat_rows.iter().map(|r| r.name.as_str()).collect();
+        assert!(all_names.contains(&".hidden-dir"));
+        assert!(all_names.contains(&".secret.md"));
+        assert!(all_names.contains(&"notes.txt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_loop_protection_prevents_recursive_cycles() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let sub = root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("doc.md"), "# Doc\n").unwrap();
+        symlink(root, root.join("self-loop")).unwrap();
+        symlink(root, sub.join("parent-loop")).unwrap();
+
+        let mut tree = FolderTreeState::default();
+        tree.set_root(root.to_path_buf(), true);
+        let root_entries = scan_directory(root, &tree.ancestor_canonicals_for(root)).unwrap();
+        tree.apply_scan_result(
+            root.to_path_buf(),
+            std::fs::canonicalize(root).ok(),
+            tree.scan_gen,
+            Ok(root_entries),
+        );
+
+        let self_loop = tree
+            .flat_rows
+            .iter()
+            .find(|r| r.name == "self-loop")
+            .expect("self-loop row present");
+        assert!(matches!(
+            self_loop.kind,
+            FlatRowKind::Dir {
+                symlink_cycle: true,
+                expanded: false,
+                ..
+            }
+        ));
+
+        // Expanding `sub` scans `parent-loop` and flags it as a symlink cycle too.
+        assert!(tree.toggle_expand(&sub));
+        let sub_entries = scan_directory(&sub, &tree.ancestor_canonicals_for(&sub)).unwrap();
+        tree.apply_scan_result(
+            sub.clone(),
+            std::fs::canonicalize(&sub).ok(),
+            tree.scan_gen,
+            Ok(sub_entries),
+        );
+
+        let parent_loop = tree
+            .flat_rows
+            .iter()
+            .find(|r| r.name == "parent-loop")
+            .expect("parent-loop row present");
+        assert!(matches!(
+            parent_loop.kind,
+            FlatRowKind::Dir {
+                symlink_cycle: true,
+                expanded: false,
+                ..
+            }
+        ));
+
+        // Even if someone forces the cyclic path into `expanded`, flattening never loops infinitely.
+        tree.expanded.insert(sub.join("parent-loop"));
+        tree.rebuild_flat_rows();
+        assert!(tree.flat_rows.len() < 10);
+    }
+
+    #[test]
+    fn create_new_markdown_file_picks_unique_names_without_overwriting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p1 = create_new_markdown_file(tmp.path()).unwrap();
+        let p2 = create_new_markdown_file(tmp.path()).unwrap();
+        let p3 = create_new_markdown_file(tmp.path()).unwrap();
+        assert_eq!(p1.file_name().unwrap(), "untitled.md");
+        assert_eq!(p2.file_name().unwrap(), "untitled-2.md");
+        assert_eq!(p3.file_name().unwrap(), "untitled-3.md");
+        assert!(p1.exists() && p2.exists() && p3.exists());
+    }
+
+    #[test]
+    fn folder_scan_worker_runs_off_ui_thread() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("readme.md"), "# Hello\n").unwrap();
+
+        let main_thread = std::thread::current().id();
+        let mut worker = FolderScanWorker::new();
+        worker.enqueue(FolderScanJob {
+            window_key: "main".to_owned(),
+            dir: tmp.path().to_path_buf(),
+            ancestor_canonicals: Vec::new(),
+            scan_gen: 1,
+            wake_handle: None,
+        });
+        worker.flush();
+
+        assert_ne!(worker.last_worker_thread_id(), Some(main_thread));
+        let results = worker.drain_completed();
+        assert_eq!(results.len(), 1);
+        let entries = results[0].outcome.as_ref().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "readme.md");
+    }
+}
