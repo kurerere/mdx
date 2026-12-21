@@ -9323,9 +9323,9 @@ let c = 3;
     fn popover_text_inputs_switch_border_color_on_focus_and_blur() {
         let mut rt = runtime();
         let k = kit(false);
-        let hairline = k.alpha(k.c.text_base, 0.10);
+        let control_border = crate::ui::control_border(&k);
 
-        // 1. Link popover (`link-url-input`): focus -> border_focus, blur -> hairline.
+        // 1. Link popover (`link-url-input`): focus -> border_focus, blur -> control_border.
         let para_id = open_document(&rt.state)
             .blocks
             .id_at(1)
@@ -9371,8 +9371,8 @@ let c = 3;
         assert!(
             element_info(&rt, "link-url-input")
                 .border_color
-                .is_some_and(|c| colors_close(c, hairline)),
-            "blurred link-url-input must revert to hairline border"
+                .is_some_and(|c| colors_close(c, control_border)),
+            "blurred link-url-input must revert to control_border"
         );
 
         rt.update(|_, tx| tx.focus("link-url-input", true));
@@ -11052,6 +11052,75 @@ let c = 3;
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn link_url_input_unfocused_border_meets_wcag_non_text_contrast_in_both_themes() {
+        for dark in [false, true] {
+            let mut rt = runtime();
+            let k = kit(dark);
+            let theme = if dark { "dark" } else { "light" };
+            let para_id = open_document(&rt.state)
+                .blocks
+                .id_at(1)
+                .expect("paragraph block");
+            rt.update(|s, _| {
+                s.appearance.theme = if dark { Theme::Dark } else { Theme::Light };
+                let doc = s.active_document_mut().expect("active doc");
+                doc.focus_rich_block(para_id, None);
+                if let Some(EditorBlock::Rich { edit, .. }) =
+                    doc.blocks.materialize_by_id_mut(para_id)
+                {
+                    edit.set_selection(0, 6);
+                }
+            });
+            rt.frame(0.0);
+            click(&mut rt, "format-link");
+
+            rt.update(|_, tx| tx.focus("settings-button", true));
+            for _ in 0..30 {
+                rt.frame(1.0 / 60.0);
+            }
+            assert!(
+                !open_document(&rt.state)
+                    .link_popover
+                    .as_ref()
+                    .expect("link popover still open")
+                    .url_edit
+                    .focused,
+                "{theme} link-url-input should be blurred"
+            );
+
+            let rendered_border = element_info(&rt, "link-url-input")
+                .border_color
+                .expect("link-url-input border_color");
+            let expected_border = crate::ui::control_border(&k);
+            assert!(
+                colors_close(rendered_border, expected_border),
+                "{theme} blurred link-url-input must use control_border, got {rendered_border:?} (expected {expected_border:?})"
+            );
+
+            let border_over_bg = composite_over(rendered_border, k.c.bg_base);
+            let ratio_vs_bg = contrast_ratio(border_over_bg, k.c.bg_base);
+            assert!(
+                ratio_vs_bg >= 3.0,
+                "{theme} link-url-input border over bg_base must be >= 3:1, got {ratio_vs_bg:.2}:1"
+            );
+
+            let input_bg = k.alpha(k.c.text_base, if dark { 0.08 } else { 0.04 });
+            let composited_input_bg = composite_over(input_bg, k.c.bg_base);
+            let ratio_vs_input_bg = contrast_ratio(border_over_bg, composited_input_bg);
+            assert!(
+                ratio_vs_input_bg >= 3.0,
+                "{theme} link-url-input border vs composited input_bg must be >= 3:1, got {ratio_vs_input_bg:.2}:1"
+            );
+            let border_over_input_bg = composite_over(rendered_border, composited_input_bg);
+            let ratio_over_input_bg = contrast_ratio(border_over_input_bg, composited_input_bg);
+            assert!(
+                ratio_over_input_bg >= 3.0,
+                "{theme} link-url-input border composited over input_bg must be >= 3:1, got {ratio_over_input_bg:.2}:1"
+            );
         }
     }
 
