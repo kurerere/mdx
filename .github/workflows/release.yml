@@ -19,7 +19,7 @@ env:
 
 jobs:
   verify-tag:
-    name: Verify tag matches Cargo.toml
+    name: Verify tag, ref, and version parity
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
@@ -29,25 +29,16 @@ jobs:
         with:
           persist-credentials: false
       - id: meta
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            PKG_VER=$(grep -E '^version\s*=' Cargo.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
-            TAG="v${PKG_VER}"
-          else
-            TAG="${GITHUB_REF_NAME}"
-          fi
-          PKG_VER=$(grep -E '^version\s*=' Cargo.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
-          EXPECTED="v${PKG_VER}"
-          if [ "$TAG" != "$EXPECTED" ]; then
-            echo "Tag '$TAG' does not match Cargo.toml version '$EXPECTED'." >&2
-            exit 1
-          fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=$PKG_VER" >> "$GITHUB_OUTPUT"
+        run: bash tools/verify-release-version.sh
+
+  ci:
+    name: CI checks & tests
+    needs: verify-tag
+    uses: ./.github/workflows/ci.yml
 
   build:
     name: Build ${{ matrix.id }}
-    needs: verify-tag
+    needs: [verify-tag, ci]
     strategy:
       fail-fast: false
       matrix:
@@ -144,7 +135,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [verify-tag, build]
+    needs: [verify-tag, ci, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -166,13 +157,25 @@ jobs:
           subject-path: |
             dist/mdx-*
             dist/SHA256SUMS.txt
-      - name: Create or update GitHub Release
+      - name: Create or update draft GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.verify-tag.outputs.tag }}
         run: |
-          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+          set +e
+          RELEASE_STATE=$(gh release view "$TAG" --repo "${{ github.repository }}" --json isDraft -q '.isDraft' 2>&1)
+          VIEW_STATUS=$?
+          set -e
+          if [ "$VIEW_STATUS" -eq 0 ]; then
+            if [ "$RELEASE_STATE" != "true" ]; then
+              echo "Published release '$TAG' already exists. Refusing to overwrite live release assets." >&2
+              exit 1
+            fi
+            echo "Draft release '$TAG' already exists; updating draft assets."
             gh release upload "$TAG" dist/* --repo "${{ github.repository }}" --clobber
+          elif printf '%s' "$RELEASE_STATE" | grep -qi 'release not found'; then
+            gh release create "$TAG" dist/* --repo "${{ github.repository }}" --title "$TAG" --generate-notes --draft
           else
-            gh release create "$TAG" dist/* --repo "${{ github.repository }}" --title "$TAG" --generate-notes
+            echo "Failed to query existing release '$TAG': $RELEASE_STATE" >&2
+            exit 1
           fi
