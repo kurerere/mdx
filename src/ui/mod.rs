@@ -567,10 +567,20 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         empty_state(s, &k)
     };
-    let base = root
-        .child(content)
-        .child(settings_button(s, &k))
-        .on_drop_hover(|s: &mut State, over, _| s.drag_over = over)
+    let mut base = root.child(content).child(settings_button(s, &k));
+    if s.active_document().is_none() {
+        base = base.on_drop_hover(|s: &mut State, over, tx| {
+            if s.active_document().is_some() {
+                s.drag_over = false;
+                tx.live_only();
+            } else if s.drag_over != over {
+                s.drag_over = over;
+            } else {
+                tx.live_only();
+            }
+        });
+    }
+    let base = base
         .on_drop_files(|s: &mut State, files, _| {
             s.drag_over = false;
             if s.active_document().is_some()
