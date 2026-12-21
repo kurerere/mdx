@@ -44,6 +44,10 @@ pub enum AppError {
     PasteImageTargetGone {
         tab_id: u64,
     },
+    AutoSaveConflict {
+        path: PathBuf,
+        tab_id: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,6 +81,10 @@ enum ErrorDedupKey {
     DropImageRequiresOpenDoc,
     DropMixedImagesSkipped,
     PasteImageTargetGone {
+        tab_id: u64,
+    },
+    AutoSaveConflict {
+        path: PathBuf,
         tab_id: u64,
     },
 }
@@ -140,6 +148,10 @@ impl AppError {
         }
     }
 
+    pub fn auto_save_conflict(path: PathBuf, tab_id: u64) -> Self {
+        Self::AutoSaveConflict { path, tab_id }
+    }
+
     pub fn detail(&self) -> Option<&str> {
         match self {
             Self::ReadFile { detail, .. }
@@ -154,7 +166,8 @@ impl AppError {
             Self::PasteImageRequiresSavedDoc { .. }
             | Self::DropImageRequiresOpenDoc
             | Self::DropMixedImagesSkipped
-            | Self::PasteImageTargetGone { .. } => None,
+            | Self::PasteImageTargetGone { .. }
+            | Self::AutoSaveConflict { .. } => None,
         }
     }
 
@@ -173,7 +186,8 @@ impl AppError {
         match self {
             Self::SaveFile { tab_id, .. }
             | Self::PasteImageRequiresSavedDoc { tab_id }
-            | Self::SaveClipboardImage { tab_id, .. } => Some(*tab_id),
+            | Self::SaveClipboardImage { tab_id, .. }
+            | Self::AutoSaveConflict { tab_id, .. } => Some(*tab_id),
             Self::ReadFile { .. }
             | Self::OpenDialog { .. }
             | Self::SaveDialog { .. }
@@ -231,6 +245,10 @@ impl AppError {
             Self::PasteImageTargetGone { tab_id } => {
                 ErrorDedupKey::PasteImageTargetGone { tab_id: *tab_id }
             }
+            Self::AutoSaveConflict { path, tab_id } => ErrorDedupKey::AutoSaveConflict {
+                path: path.clone(),
+                tab_id: *tab_id,
+            },
         }
     }
 }
@@ -300,7 +318,8 @@ impl ErrorQueue {
 
     pub fn clear_for_path(&mut self, path: &Path) {
         self.items.retain(|item| match &item.error {
-            AppError::ReadFile { path: err_path, .. } => err_path != path,
+            AppError::ReadFile { path: err_path, .. }
+            | AppError::AutoSaveConflict { path: err_path, .. } => err_path != path,
             _ => true,
         });
     }
@@ -309,7 +328,8 @@ impl ErrorQueue {
         self.items.retain(|item| match &item.error {
             AppError::SaveFile { tab_id: id, .. }
             | AppError::SaveDialog { tab_id: id, .. }
-            | AppError::PasteImageRequiresSavedDoc { tab_id: id } => *id != tab_id,
+            | AppError::PasteImageRequiresSavedDoc { tab_id: id }
+            | AppError::AutoSaveConflict { tab_id: id, .. } => *id != tab_id,
             _ => true,
         });
     }
