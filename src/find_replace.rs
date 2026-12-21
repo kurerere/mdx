@@ -428,11 +428,41 @@ fn passes_whole_word(haystack: &str, start: usize, end: usize) -> bool {
     left_ok && right_ok
 }
 
+fn build_kmp_lps<T: PartialEq>(pattern: &[T]) -> Vec<usize> {
+    let mut lps = vec![0usize; pattern.len()];
+    let mut len = 0usize;
+    let mut i = 1usize;
+    while i < pattern.len() {
+        if pattern[i] == pattern[len] {
+            len += 1;
+            lps[i] = len;
+            i += 1;
+        } else if len > 0 {
+            len = lps[len - 1];
+        } else {
+            lps[i] = 0;
+            i += 1;
+        }
+    }
+    lps
+}
+
+/// Returns `true` for characters that are invariant under `char::to_lowercase()`
+/// and never appear in the `to_lowercase()` output of any other Unicode scalar value.
+#[inline]
+fn is_caseless_unique_char(ch: char) -> bool {
+    (ch.is_ascii() && !ch.is_ascii_alphabetic()) || ('\u{3000}'..='\u{9FFF}').contains(&ch)
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct PreparedQuery<'a> {
     query: &'a str,
     query_lower: String,
+    query_chars: Vec<char>,
+    lps: Vec<usize>,
     query_is_ascii: bool,
+    caseless_exact_fast_path: bool,
+    ascii_byte_fast_path: bool,
     case_sensitive: bool,
     whole_word: bool,
 }
@@ -440,24 +470,215 @@ pub(crate) struct PreparedQuery<'a> {
 impl<'a> PreparedQuery<'a> {
     pub(crate) fn new(query: &'a str, case_sensitive: bool, whole_word: bool) -> Self {
         let query_is_ascii = query.is_ascii();
-        let query_lower = if case_sensitive || query.is_empty() {
-            String::new()
-        } else if query_is_ascii {
-            query.to_ascii_lowercase()
-        } else {
-            query.to_lowercase()
-        };
+        let caseless_exact_fast_path =
+            !case_sensitive && !query.is_empty() && query.chars().all(is_caseless_unique_char);
+        let (query_lower, query_chars, lps, ascii_byte_fast_path) =
+            if case_sensitive || query.is_empty() {
+                (String::new(), Vec::new(), Vec::new(), false)
+            } else if caseless_exact_fast_path {
+                // Every character in `query` is strictly caseless and never produced by
+                // folding any other Unicode scalar value, so exact UTF-8 matching is identical
+                // to Unicode case-insensitive matching.
+                (String::new(), Vec::new(), Vec::new(), false)
+            } else if query_is_ascii {
+                let lower = query.to_ascii_lowercase();
+                // UTF-8 guarantees ASCII bytes never appear inside multi-byte sequences,
+                // and U+212A (KELVIN SIGN) is the only non-ASCII char whose `to_lowercase()`
+                // produces an all-ASCII expansion ('k').
+                let fast_path = !lower.contains('k');
+                let lps = build_kmp_lps(lower.as_bytes());
+                let chars = if fast_path {
+                    Vec::new()
+                } else {
+                    lower.chars().collect()
+                };
+                (lower, chars, lps, fast_path)
+            } else {
+                let lower = query.to_lowercase();
+                let chars: Vec<char> = lower.chars().collect();
+                let lps = build_kmp_lps(&chars);
+                (lower, chars, lps, false)
+            };
         Self {
             query,
             query_lower,
+            query_chars,
+            lps,
             query_is_ascii,
+            caseless_exact_fast_path,
+            ascii_byte_fast_path,
             case_sensitive,
             whole_word,
         }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.query.is_empty() || (!self.case_sensitive && self.query_lower.is_empty())
+        self.query.is_empty()
+            || (!self.case_sensitive
+                && !self.caseless_exact_fast_path
+                && self.query_lower.is_empty())
+    }
+
+    fn scan_ascii_bytes(
+        &self,
+        haystack: &str,
+        mut on_match: impl FnMut(usize, usize) -> bool,
+    ) -> bool {
+        let hay_bytes = haystack.as_bytes();
+        let q_bytes = self.query_lower.as_bytes();
+        let q_len = q_bytes.len();
+        if hay_bytes.len() < q_len {
+            return false;
+        }
+        let lps = &self.lps;
+        let first = q_bytes[0];
+        let mut matched = 0usize;
+        let mut i = 0usize;
+        while i < hay_bytes.len() {
+            if matched == 0 {
+                while i < hay_bytes.len() && hay_bytes[i].to_ascii_lowercase() != first {
+                    i += 1;
+                }
+                if i == hay_bytes.len() {
+                    break;
+                }
+                if q_len == 1 {
+                    if on_match(i, i + 1) {
+                        return true;
+                    }
+                    matched = 0;
+                } else {
+                    matched = 1;
+                }
+                i += 1;
+                continue;
+            }
+            let b = hay_bytes[i].to_ascii_lowercase();
+            while matched > 0 && b != q_bytes[matched] {
+                matched = lps[matched - 1];
+            }
+            if b == q_bytes[matched] {
+                matched += 1;
+                if matched == q_len {
+                    let e = i + 1;
+                    let s = e - q_len;
+                    if on_match(s, e) {
+                        return true;
+                    }
+                    matched = 0;
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn scan_unicode_case_insensitive(
+        &self,
+        haystack: &str,
+        mut on_match: impl FnMut(usize, usize) -> bool,
+    ) -> bool {
+        const STACK_RING_CAP: usize = 64;
+        let pattern = &self.query_chars;
+        let m = pattern.len();
+        debug_assert!(m > 0);
+        let lps = &self.lps;
+        let first = pattern[0];
+
+        let mut stack_ring = [None; STACK_RING_CAP];
+        let mut heap_ring = if m > STACK_RING_CAP {
+            vec![None; m]
+        } else {
+            Vec::new()
+        };
+        let start_ring: &mut [Option<usize>] = if m <= STACK_RING_CAP {
+            &mut stack_ring[..m]
+        } else {
+            &mut heap_ring[..m]
+        };
+
+        let mut ring_idx = 0usize;
+        let mut matched = 0usize;
+
+        macro_rules! feed_char {
+            ($lc:expr, $is_first:expr, $is_last:expr, $orig_start:expr, $orig_end:expr) => {{
+                let lc: char = $lc;
+                if matched == 0 {
+                    if lc == first {
+                        start_ring[ring_idx] = if $is_first { Some($orig_start) } else { None };
+                        ring_idx += 1;
+                        if ring_idx == m {
+                            ring_idx = 0;
+                        }
+                        if m == 1 {
+                            if $is_last {
+                                if let Some(orig_s) = start_ring[ring_idx] {
+                                    if on_match(orig_s, $orig_end) {
+                                        return true;
+                                    }
+                                }
+                            }
+                            matched = 0;
+                        } else {
+                            matched = 1;
+                        }
+                    }
+                } else {
+                    start_ring[ring_idx] = if $is_first { Some($orig_start) } else { None };
+                    ring_idx += 1;
+                    if ring_idx == m {
+                        ring_idx = 0;
+                    }
+                    while matched > 0 && lc != pattern[matched] {
+                        matched = lps[matched - 1];
+                    }
+                    if lc == pattern[matched] {
+                        matched += 1;
+                        if matched == m {
+                            if $is_last {
+                                if let Some(orig_s) = start_ring[ring_idx] {
+                                    if on_match(orig_s, $orig_end) {
+                                        return true;
+                                    }
+                                    matched = 0;
+                                } else {
+                                    matched = lps[matched - 1];
+                                }
+                            } else {
+                                matched = lps[matched - 1];
+                            }
+                        }
+                    }
+                }
+            }};
+        }
+
+        for (orig_start, ch) in haystack.char_indices() {
+            if ch.is_ascii() {
+                let lc = ch.to_ascii_lowercase();
+                if matched == 0 && lc != first {
+                    continue;
+                }
+                feed_char!(lc, true, true, orig_start, orig_start + 1);
+            } else if ('\u{3000}'..='\u{9FFF}').contains(&ch) {
+                if matched == 0 && ch != first {
+                    continue;
+                }
+                // CJK symbols, kana, hangul jamo, and unified ideographs are caseless
+                // and always encode to 3 UTF-8 bytes.
+                feed_char!(ch, true, true, orig_start, orig_start + 3);
+            } else {
+                let orig_end = orig_start + ch.len_utf8();
+                let mut lower = ch.to_lowercase();
+                let mut is_first = true;
+                while let Some(lc) = lower.next() {
+                    let is_last = lower.len() == 0;
+                    feed_char!(lc, is_first, is_last, orig_start, orig_end);
+                    is_first = false;
+                }
+            }
+        }
+        false
     }
 
     pub(crate) fn find_matches(&self, haystack: &str) -> Vec<Range<usize>> {
@@ -466,7 +687,7 @@ impl<'a> PreparedQuery<'a> {
         }
 
         let mut matches = Vec::new();
-        if self.case_sensitive {
+        if self.case_sensitive || self.caseless_exact_fast_path {
             for (s, part) in haystack.match_indices(self.query) {
                 let e = s + part.len();
                 if !self.whole_word || passes_whole_word(haystack, s, e) {
@@ -476,78 +697,22 @@ impl<'a> PreparedQuery<'a> {
             return matches;
         }
 
-        if haystack.is_ascii() && self.query_is_ascii {
-            let hay_bytes = haystack.as_bytes();
-            let q_bytes = self.query_lower.as_bytes();
-            let q_len = q_bytes.len();
-            if hay_bytes.len() >= q_len {
-                let first = q_bytes[0];
-                let mut pos = 0usize;
-                let max_start = hay_bytes.len() - q_len;
-                while pos <= max_start {
-                    if hay_bytes[pos].to_ascii_lowercase() == first
-                        && hay_bytes[pos..pos + q_len].eq_ignore_ascii_case(q_bytes)
-                    {
-                        let e = pos + q_len;
-                        if !self.whole_word || passes_whole_word(haystack, pos, e) {
-                            matches.push(pos..e);
-                        }
-                        pos = e;
-                    } else {
-                        pos += 1;
-                    }
+        if self.ascii_byte_fast_path || (self.query_is_ascii && haystack.is_ascii()) {
+            self.scan_ascii_bytes(haystack, |s, e| {
+                if !self.whole_word || passes_whole_word(haystack, s, e) {
+                    matches.push(s..e);
                 }
-            }
+                false
+            });
             return matches;
         }
 
-        let mut hay_lower = String::with_capacity(haystack.len());
-        for ch in haystack.chars() {
-            for lc in ch.to_lowercase() {
-                hay_lower.push(lc);
+        self.scan_unicode_case_insensitive(haystack, |orig_s, orig_e| {
+            if !self.whole_word || passes_whole_word(haystack, orig_s, orig_e) {
+                matches.push(orig_s..orig_e);
             }
-        }
-        if !hay_lower.contains(&self.query_lower) {
-            return matches;
-        }
-
-        let mut lower_starts = vec![None; hay_lower.len() + 1];
-        let mut lower_ends = vec![None; hay_lower.len() + 1];
-        let mut l_cursor = 0usize;
-        for (orig_start, ch) in haystack.char_indices() {
-            let orig_end = orig_start + ch.len_utf8();
-            let l_start = l_cursor;
-            for lc in ch.to_lowercase() {
-                l_cursor += lc.len_utf8();
-            }
-            let l_end = l_cursor;
-            lower_starts[l_start] = Some(orig_start);
-            lower_ends[l_end] = Some(orig_end);
-        }
-
-        let mut pos = 0usize;
-        while pos < hay_lower.len() {
-            let Some(rel) = hay_lower[pos..].find(&self.query_lower) else {
-                break;
-            };
-            let m_start = pos + rel;
-            let m_end = m_start + self.query_lower.len();
-            if let (Some(orig_s), Some(orig_e)) = (
-                lower_starts.get(m_start).copied().flatten(),
-                lower_ends.get(m_end).copied().flatten(),
-            ) {
-                if !self.whole_word || passes_whole_word(haystack, orig_s, orig_e) {
-                    matches.push(orig_s..orig_e);
-                }
-                pos = m_end;
-            } else {
-                let step = hay_lower[m_start..]
-                    .chars()
-                    .next()
-                    .map_or(1, char::len_utf8);
-                pos = m_start + step;
-            }
-        }
+            false
+        });
         matches
     }
 
@@ -556,70 +721,15 @@ impl<'a> PreparedQuery<'a> {
             return false;
         }
 
-        if self.case_sensitive {
+        if self.case_sensitive || self.caseless_exact_fast_path {
             return haystack.contains(self.query);
         }
 
-        if haystack.is_ascii() && self.query_is_ascii {
-            let hay_bytes = haystack.as_bytes();
-            let q_bytes = self.query_lower.as_bytes();
-            let q_len = q_bytes.len();
-            if hay_bytes.len() < q_len {
-                return false;
-            }
-            let first = q_bytes[0];
-            let max_start = hay_bytes.len() - q_len;
-            for pos in 0..=max_start {
-                if hay_bytes[pos].to_ascii_lowercase() == first
-                    && hay_bytes[pos..pos + q_len].eq_ignore_ascii_case(q_bytes)
-                {
-                    return true;
-                }
-            }
-            return false;
+        if self.ascii_byte_fast_path || (self.query_is_ascii && haystack.is_ascii()) {
+            return self.scan_ascii_bytes(haystack, |_, _| true);
         }
 
-        let mut hay_lower = String::with_capacity(haystack.len());
-        for ch in haystack.chars() {
-            for lc in ch.to_lowercase() {
-                hay_lower.push(lc);
-            }
-        }
-        if !hay_lower.contains(&self.query_lower) {
-            return false;
-        }
-
-        let mut lower_starts = vec![false; hay_lower.len() + 1];
-        let mut lower_ends = vec![false; hay_lower.len() + 1];
-        let mut l_cursor = 0usize;
-        for ch in haystack.chars() {
-            let l_start = l_cursor;
-            for lc in ch.to_lowercase() {
-                l_cursor += lc.len_utf8();
-            }
-            lower_starts[l_start] = true;
-            lower_ends[l_cursor] = true;
-        }
-
-        let mut pos = 0usize;
-        while pos < hay_lower.len() {
-            let Some(rel) = hay_lower[pos..].find(&self.query_lower) else {
-                return false;
-            };
-            let m_start = pos + rel;
-            let m_end = m_start + self.query_lower.len();
-            if lower_starts.get(m_start).copied().unwrap_or(false)
-                && lower_ends.get(m_end).copied().unwrap_or(false)
-            {
-                return true;
-            }
-            let step = hay_lower[m_start..]
-                .chars()
-                .next()
-                .map_or(1, char::len_utf8);
-            pos = m_start + step;
-        }
-        false
+        self.scan_unicode_case_insensitive(haystack, |_, _| true)
     }
 
     pub(crate) fn raw_slice_might_match(&self, raw: &str, allow_inline_fallback: bool) -> bool {
@@ -1692,6 +1802,472 @@ mod tests {
         assert!(
             table_speedup >= 2.0,
             "expected >=2x speedup on table cell grouping, got {table_speedup:.1}x"
+        );
+    }
+
+    fn legacy_find_matches_non_ascii(
+        haystack: &str,
+        query: &str,
+        case_sensitive: bool,
+        whole_word: bool,
+    ) -> Vec<Range<usize>> {
+        if query.is_empty() || haystack.is_empty() {
+            return Vec::new();
+        }
+        let mut matches = Vec::new();
+        if case_sensitive {
+            for (s, part) in haystack.match_indices(query) {
+                let e = s + part.len();
+                if !whole_word || passes_whole_word(haystack, s, e) {
+                    matches.push(s..e);
+                }
+            }
+            return matches;
+        }
+
+        let query_lower = query.to_lowercase();
+        if query_lower.is_empty() {
+            return matches;
+        }
+        let mut hay_lower = String::with_capacity(haystack.len());
+        for ch in haystack.chars() {
+            for lc in ch.to_lowercase() {
+                hay_lower.push(lc);
+            }
+        }
+        if !hay_lower.contains(&query_lower) {
+            return matches;
+        }
+
+        let mut lower_starts = vec![None; hay_lower.len() + 1];
+        let mut lower_ends = vec![None; hay_lower.len() + 1];
+        let mut l_cursor = 0usize;
+        for (orig_start, ch) in haystack.char_indices() {
+            let orig_end = orig_start + ch.len_utf8();
+            let l_start = l_cursor;
+            for lc in ch.to_lowercase() {
+                l_cursor += lc.len_utf8();
+            }
+            let l_end = l_cursor;
+            lower_starts[l_start] = Some(orig_start);
+            lower_ends[l_end] = Some(orig_end);
+        }
+
+        let mut pos = 0usize;
+        while pos < hay_lower.len() {
+            let Some(rel) = hay_lower[pos..].find(&query_lower) else {
+                break;
+            };
+            let m_start = pos + rel;
+            let m_end = m_start + query_lower.len();
+            if let (Some(orig_s), Some(orig_e)) = (
+                lower_starts.get(m_start).copied().flatten(),
+                lower_ends.get(m_end).copied().flatten(),
+            ) {
+                if !whole_word || passes_whole_word(haystack, orig_s, orig_e) {
+                    matches.push(orig_s..orig_e);
+                }
+                pos = m_end;
+            } else {
+                let step = hay_lower[m_start..]
+                    .chars()
+                    .next()
+                    .map_or(1, char::len_utf8);
+                pos = m_start + step;
+            }
+        }
+        matches
+    }
+
+    fn legacy_contains_match_non_ascii(haystack: &str, query: &str, case_sensitive: bool) -> bool {
+        if query.is_empty() || haystack.is_empty() {
+            return false;
+        }
+        if case_sensitive {
+            return haystack.contains(query);
+        }
+        let query_lower = query.to_lowercase();
+        if query_lower.is_empty() {
+            return false;
+        }
+        let mut hay_lower = String::with_capacity(haystack.len());
+        for ch in haystack.chars() {
+            for lc in ch.to_lowercase() {
+                hay_lower.push(lc);
+            }
+        }
+        if !hay_lower.contains(&query_lower) {
+            return false;
+        }
+        let mut lower_starts = vec![false; hay_lower.len() + 1];
+        let mut lower_ends = vec![false; hay_lower.len() + 1];
+        let mut l_cursor = 0usize;
+        for ch in haystack.chars() {
+            let l_start = l_cursor;
+            for lc in ch.to_lowercase() {
+                l_cursor += lc.len_utf8();
+            }
+            lower_starts[l_start] = true;
+            lower_ends[l_cursor] = true;
+        }
+        let mut pos = 0usize;
+        while pos < hay_lower.len() {
+            let Some(rel) = hay_lower[pos..].find(&query_lower) else {
+                return false;
+            };
+            let m_start = pos + rel;
+            let m_end = m_start + query_lower.len();
+            if lower_starts.get(m_start).copied().unwrap_or(false)
+                && lower_ends.get(m_end).copied().unwrap_or(false)
+            {
+                return true;
+            }
+            let step = hay_lower[m_start..]
+                .chars()
+                .next()
+                .map_or(1, char::len_utf8);
+            pos = m_start + step;
+        }
+        false
+    }
+
+    #[test]
+    fn unicode_fast_path_invariants_hold() {
+        for cp in 0u32..=0x10FFFF {
+            let Some(ch) = char::from_u32(cp) else {
+                continue;
+            };
+            let lower: Vec<char> = ch.to_lowercase().collect();
+            assert!(!lower.is_empty(), "to_lowercase is never empty");
+
+            if !ch.is_ascii() && lower.iter().all(|c| c.is_ascii()) {
+                assert_eq!(
+                    ch, '\u{212A}',
+                    "unexpected non-ASCII char {ch:?} (U+{cp:04X}) folds to all-ASCII"
+                );
+                assert_eq!(lower, vec!['k']);
+            }
+
+            if is_caseless_unique_char(ch) {
+                assert_eq!(
+                    lower,
+                    vec![ch],
+                    "caseless-unique char U+{cp:04X} changed under to_lowercase"
+                );
+                if !ch.is_ascii() {
+                    assert_eq!(
+                        ch.len_utf8(),
+                        3,
+                        "non-ASCII CJK fast-path char U+{cp:04X} must be 3 UTF-8 bytes"
+                    );
+                }
+            }
+
+            for &lc in &lower {
+                if is_caseless_unique_char(lc) {
+                    assert_eq!(
+                        ch, lc,
+                        "other char U+{cp:04X} lowercased to caseless-unique char {lc:?}"
+                    );
+                    assert_eq!(
+                        lower.len(),
+                        1,
+                        "char U+{cp:04X} expanded while containing caseless-unique char {lc:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_unicode_matcher_matches_reference_across_edge_cases() {
+        let long_query = "搜索".repeat(40); // 80 chars > STACK_RING_CAP (64)
+        let long_haystack = format!("前缀{long_query}中间{long_query}后缀");
+        let repetitive_ascii = format!("{}b", "a".repeat(256));
+        let repetitive_ascii_q = format!("{}b", "a".repeat(64));
+        let repetitive_cjk = format!("{}终", "中".repeat(256));
+        let repetitive_cjk_q = format!("{}终", "中".repeat(64));
+
+        let cases: Vec<(&str, &str)> = vec![
+            // Turkish dotted capital I (İ -> "i\u{307}")
+            ("AİB i C", "İ"),
+            ("AİB i C", "i"),
+            ("AİB i C", "\u{0307}"),
+            ("AİB i C", "i\u{0307}"),
+            ("İİ", "i\u{0307}i"),
+            ("İi", "\u{0307}i"),
+            ("İi\u{0307}i", "i\u{0307}i"),
+            ("İİİ", "İİ"),
+            ("aİb i\u{0307}b İB", "ib"),
+            ("aİb i\u{0307}b İB", "İb"),
+            // Kelvin sign U+212A (K -> 'k')
+            ("100K 100k 100K", "k"),
+            ("100K 100k 100K", "K"),
+            ("100K 100k 100K", "K"),
+            ("中文Kelvin kelvin KELVIN", "kelvin"),
+            ("中文Kelvin kelvin KELVIN", "KELVIN"),
+            ("KKK", "kk"),
+            // CJK & mixed Unicode with ASCII fast path
+            ("中文搜索与替换，再次搜索", "搜索"),
+            ("中文Hello世界HELLO测试hello", "hello"),
+            ("中文foo中文 foo FOO_bar bar", "foo"),
+            ("中文中文中文", "中文中文"),
+            ("日本語カタカナひらがな", "カタカナ"),
+            // Single-char & non-overlapping & whole_word edge cases
+            ("aaaa", "aa"),
+            ("aaa", "aa"),
+            ("xa a a", "a a"),
+            ("foo foobar bar_foo foo", "foo"),
+            ("ß ẞ ss", "ß"),
+            ("Ω ω Ω", "ω"),
+            // Query longer than stack ring buffer
+            (long_haystack.as_str(), long_query.as_str()),
+            // Repetitive worst-case KMP patterns
+            (repetitive_ascii.as_str(), repetitive_ascii_q.as_str()),
+            (repetitive_cjk.as_str(), repetitive_cjk_q.as_str()),
+        ];
+
+        for (haystack, query) in cases {
+            for case_sensitive in [false, true] {
+                for whole_word in [false, true] {
+                    let prepared = PreparedQuery::new(query, case_sensitive, whole_word);
+                    let actual = prepared.find_matches(haystack);
+                    let expected =
+                        legacy_find_matches_non_ascii(haystack, query, case_sensitive, whole_word);
+                    assert_eq!(
+                        actual, expected,
+                        "find_matches mismatch for haystack={haystack:?} query={query:?} cs={case_sensitive} ww={whole_word}"
+                    );
+                }
+                let prepared = PreparedQuery::new(query, case_sensitive, false);
+                let actual_contains = prepared.contains_match(haystack);
+                let expected_contains =
+                    legacy_contains_match_non_ascii(haystack, query, case_sensitive);
+                assert_eq!(
+                    actual_contains, expected_contains,
+                    "contains_match mismatch for haystack={haystack:?} query={query:?} cs={case_sensitive}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_search_scales_linearly_on_repetitive_patterns() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // Worst-case repetitive patterns for naive O(N*M) matchers:
+        // both streaming Unicode KMP path (mixed CJK + Turkish İ) and ASCII-on-Unicode byte KMP path.
+        let pattern_len = 512usize;
+        let query_unicode = format!("{}İ", "中".repeat(pattern_len));
+        let query_ascii = format!("{}z", "a".repeat(pattern_len));
+
+        let hay_small_unicode = format!("{}İ", "中".repeat(4_096));
+        let hay_large_unicode = format!("{}İ", "中".repeat(32_768));
+        let hay_small_ascii = format!("文{}z", "a".repeat(4_096));
+        let hay_large_ascii = format!("文{}z", "a".repeat(32_768));
+
+        let q_unicode = PreparedQuery::new(&query_unicode, false, false);
+        let q_ascii = PreparedQuery::new(&query_ascii, false, false);
+        assert!(
+            !q_unicode.caseless_exact_fast_path && !q_unicode.ascii_byte_fast_path,
+            "query_unicode must exercise scan_unicode_case_insensitive"
+        );
+        assert!(
+            q_ascii.ascii_byte_fast_path,
+            "query_ascii must exercise scan_ascii_bytes"
+        );
+
+        assert_eq!(q_unicode.find_matches(&hay_small_unicode).len(), 1);
+        assert_eq!(q_unicode.find_matches(&hay_large_unicode).len(), 1);
+        assert_eq!(q_ascii.find_matches(&hay_small_ascii).len(), 1);
+        assert_eq!(q_ascii.find_matches(&hay_large_ascii).len(), 1);
+
+        let measure = |f: &dyn Fn()| -> u128 {
+            f();
+            let mut samples = [0u128; 5];
+            for slot in &mut samples {
+                let t0 = Instant::now();
+                f();
+                *slot = t0.elapsed().as_nanos();
+            }
+            samples.sort_unstable();
+            samples[samples.len() / 2]
+        };
+
+        let small_unicode_ns = measure(&|| {
+            black_box(q_unicode.find_matches(black_box(&hay_small_unicode)));
+        });
+        let large_unicode_ns = measure(&|| {
+            black_box(q_unicode.find_matches(black_box(&hay_large_unicode)));
+        });
+        let small_ascii_ns = measure(&|| {
+            black_box(q_ascii.find_matches(black_box(&hay_small_ascii)));
+        });
+        let large_ascii_ns = measure(&|| {
+            black_box(q_ascii.find_matches(black_box(&hay_large_ascii)));
+        });
+
+        // 8x larger haystack should stay well under quadratic (64x) scaling.
+        let unicode_ratio = large_unicode_ns as f64 / small_unicode_ns.max(1) as f64;
+        let ascii_ratio = large_ascii_ns as f64 / small_ascii_ns.max(1) as f64;
+        assert!(
+            unicode_ratio < 24.0,
+            "expected linear scaling for 8x Unicode repetitive haystack, got ratio={unicode_ratio:.1}x"
+        );
+        assert!(
+            ascii_ratio < 24.0,
+            "expected linear scaling for 8x ASCII-on-Unicode repetitive haystack, got ratio={ascii_ratio:.1}x"
+        );
+    }
+
+    #[test]
+    #[ignore = "microbenchmark for streaming Unicode case-insensitive search"]
+    fn bench_non_ascii_find_matches_and_contains() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn median_ns(mut f: impl FnMut()) -> u128 {
+            f();
+            let mut samples = [0u128; 7];
+            for slot in &mut samples {
+                let t0 = Instant::now();
+                f();
+                *slot = t0.elapsed().as_nanos();
+            }
+            samples.sort_unstable();
+            samples[samples.len() / 2]
+        }
+
+        // Build ~1 MB Chinese haystack and ~1 MB mixed-Unicode haystack.
+        let cjk_chunk = "这是一段用于性能测试的中文文档内容，包含段落标题与常见词语，用于验证大文档搜索延迟。\n";
+        let mut cjk_haystack = String::with_capacity(1_050_000);
+        while cjk_haystack.len() < 1_000_000 {
+            cjk_haystack.push_str(cjk_chunk);
+        }
+        cjk_haystack.push_str("尾部匹配目标词\n");
+
+        let mixed_chunk =
+            "Markdown 性能基准测试 with Turkish İ, Greek Ω, Kelvin K, and English prose.\n";
+        let mut mixed_haystack = String::with_capacity(1_050_000);
+        while mixed_haystack.len() < 1_000_000 {
+            mixed_haystack.push_str(mixed_chunk);
+        }
+        mixed_haystack.push_str("FinalNeedleTarget\n");
+
+        let cjk_query = "目标词";
+        let mixed_query = "finalneedletarget";
+        let missing_cjk_query = "不存在的查询";
+        let missing_mixed_query = "nonexistentneedle";
+
+        let q_cjk = PreparedQuery::new(cjk_query, false, false);
+        let q_mixed = PreparedQuery::new(mixed_query, false, false);
+        let q_missing_cjk = PreparedQuery::new(missing_cjk_query, false, false);
+        let q_missing_mixed = PreparedQuery::new(missing_mixed_query, false, false);
+
+        // Sanity-check parity before timing.
+        assert_eq!(
+            q_cjk.find_matches(&cjk_haystack),
+            legacy_find_matches_non_ascii(&cjk_haystack, cjk_query, false, false)
+        );
+        assert_eq!(
+            q_mixed.find_matches(&mixed_haystack),
+            legacy_find_matches_non_ascii(&mixed_haystack, mixed_query, false, false)
+        );
+        assert!(!q_missing_cjk.contains_match(&cjk_haystack));
+        assert!(!q_missing_mixed.contains_match(&mixed_haystack));
+
+        let cjk_find_before = median_ns(|| {
+            black_box(legacy_find_matches_non_ascii(
+                black_box(&cjk_haystack),
+                black_box(cjk_query),
+                false,
+                false,
+            ));
+        });
+        let cjk_find_after = median_ns(|| {
+            black_box(q_cjk.find_matches(black_box(&cjk_haystack)));
+        });
+        let cjk_find_speedup = cjk_find_before as f64 / cjk_find_after.max(1) as f64;
+
+        let mixed_find_before = median_ns(|| {
+            black_box(legacy_find_matches_non_ascii(
+                black_box(&mixed_haystack),
+                black_box(mixed_query),
+                false,
+                false,
+            ));
+        });
+        let mixed_find_after = median_ns(|| {
+            black_box(q_mixed.find_matches(black_box(&mixed_haystack)));
+        });
+        let mixed_find_speedup = mixed_find_before as f64 / mixed_find_after.max(1) as f64;
+
+        let cjk_contains_before = median_ns(|| {
+            black_box(legacy_contains_match_non_ascii(
+                black_box(&cjk_haystack),
+                black_box(missing_cjk_query),
+                false,
+            ));
+        });
+        let cjk_contains_after = median_ns(|| {
+            black_box(q_missing_cjk.contains_match(black_box(&cjk_haystack)));
+        });
+        let cjk_contains_speedup = cjk_contains_before as f64 / cjk_contains_after.max(1) as f64;
+
+        let mixed_contains_before = median_ns(|| {
+            black_box(legacy_contains_match_non_ascii(
+                black_box(&mixed_haystack),
+                black_box(missing_mixed_query),
+                false,
+            ));
+        });
+        let mixed_contains_after = median_ns(|| {
+            black_box(q_missing_mixed.contains_match(black_box(&mixed_haystack)));
+        });
+        let mixed_contains_speedup =
+            mixed_contains_before as f64 / mixed_contains_after.max(1) as f64;
+
+        eprintln!(
+            "1MB CJK find_matches: before={:.2}ms after={:.2}ms speedup={:.1}x",
+            cjk_find_before as f64 / 1e6,
+            cjk_find_after as f64 / 1e6,
+            cjk_find_speedup,
+        );
+        eprintln!(
+            "1MB Mixed find_matches: before={:.2}ms after={:.2}ms speedup={:.1}x",
+            mixed_find_before as f64 / 1e6,
+            mixed_find_after as f64 / 1e6,
+            mixed_find_speedup,
+        );
+        eprintln!(
+            "1MB CJK contains_match: before={:.2}ms after={:.2}ms speedup={:.1}x",
+            cjk_contains_before as f64 / 1e6,
+            cjk_contains_after as f64 / 1e6,
+            cjk_contains_speedup,
+        );
+        eprintln!(
+            "1MB Mixed contains_match: before={:.2}ms after={:.2}ms speedup={:.1}x",
+            mixed_contains_before as f64 / 1e6,
+            mixed_contains_after as f64 / 1e6,
+            mixed_contains_speedup,
+        );
+
+        assert!(
+            cjk_find_speedup >= 5.0,
+            "expected >=5x speedup on 1MB CJK find_matches, got {cjk_find_speedup:.1}x"
+        );
+        assert!(
+            mixed_find_speedup >= 5.0,
+            "expected >=5x speedup on 1MB mixed find_matches, got {mixed_find_speedup:.1}x"
+        );
+        assert!(
+            cjk_contains_speedup >= 5.0,
+            "expected >=5x speedup on 1MB CJK contains_match, got {cjk_contains_speedup:.1}x"
+        );
+        assert!(
+            mixed_contains_speedup >= 5.0,
+            "expected >=5x speedup on 1MB mixed contains_match, got {mixed_contains_speedup:.1}x"
         );
     }
 }
