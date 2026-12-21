@@ -102,6 +102,205 @@ pub(crate) fn apply_rich_format(edit: &mut TextEdit, fmt: InlineFormat) -> bool 
     }
 }
 
+fn has_surrounding_delim(text: &str, lo: usize, hi: usize, delim: &str) -> bool {
+    if delim == "*" {
+        let before_stars = text[..lo].bytes().rev().take_while(|&b| b == b'*').count();
+        let after_stars = text[hi..].bytes().take_while(|&b| b == b'*').count();
+        before_stars % 2 == 1 && after_stars % 2 == 1
+    } else if delim == "**" {
+        let before_stars = text[..lo].bytes().rev().take_while(|&b| b == b'*').count();
+        let after_stars = text[hi..].bytes().take_while(|&b| b == b'*').count();
+        before_stars >= 2 && after_stars >= 2
+    } else {
+        text[..lo].ends_with(delim) && text[hi..].starts_with(delim)
+    }
+}
+
+fn is_wrapped_inside(selected: &str, delim: &str) -> bool {
+    let dlen = delim.len();
+    if selected.len() < 2 * dlen || !selected.starts_with(delim) || !selected.ends_with(delim) {
+        return false;
+    }
+    let inner = &selected[dlen..selected.len() - dlen];
+    if delim == "*" {
+        let leading = selected.bytes().take_while(|&b| b == b'*').count();
+        let trailing = selected.bytes().rev().take_while(|&b| b == b'*').count();
+        if leading % 2 != 1 || trailing % 2 != 1 {
+            return false;
+        }
+        if leading == 1 && trailing == 1 && inner.contains('*') {
+            return false;
+        }
+        true
+    } else if delim == "**" {
+        let leading = selected.bytes().take_while(|&b| b == b'*').count();
+        let trailing = selected.bytes().rev().take_while(|&b| b == b'*').count();
+        leading >= 2 && trailing >= 2 && !inner.contains("**")
+    } else {
+        !inner.contains(delim)
+    }
+}
+
+pub(crate) fn apply_source_format(edit: &mut TextEdit, fmt: InlineFormat) -> bool {
+    let len = edit.text.len();
+    let reversed = edit.anchor > edit.focus;
+    let lo = edit
+        .text
+        .floor_char_boundary(edit.anchor.min(edit.focus).min(len));
+    let hi = edit
+        .text
+        .ceil_char_boundary(edit.anchor.max(edit.focus).min(len));
+
+    if fmt == InlineFormat::Link {
+        if lo < hi {
+            let selected = edit.text[lo..hi].to_owned();
+            let replacement = format!("[{selected}](url)");
+            let url_start = lo + 1 + selected.len() + 2;
+            let url_end = url_start + 3;
+            edit.text.replace_range(lo..hi, &replacement);
+            edit.set_selection(url_start, url_end);
+        } else {
+            edit.text.replace_range(lo..lo, "[](url)");
+            edit.set_caret(lo + 1);
+        }
+        return true;
+    }
+
+    let delim = match fmt {
+        InlineFormat::Bold => "**",
+        InlineFormat::Italic => "*",
+        InlineFormat::Code => "`",
+        InlineFormat::Strike => "~~",
+        InlineFormat::Link => unreachable!(),
+    };
+    let dlen = delim.len();
+
+    if lo == hi {
+        if has_surrounding_delim(&edit.text, lo, hi, delim) {
+            edit.text.replace_range(lo - dlen..hi + dlen, "");
+            edit.set_caret(lo - dlen);
+        } else {
+            let inserted = format!("{delim}{delim}");
+            edit.text.replace_range(lo..lo, &inserted);
+            edit.set_caret(lo + dlen);
+        }
+        return true;
+    }
+
+    if has_surrounding_delim(&edit.text, lo, hi, delim) {
+        let inner = edit.text[lo..hi].to_owned();
+        edit.text.replace_range(lo - dlen..hi + dlen, &inner);
+        let new_lo = lo - dlen;
+        let new_hi = hi - dlen;
+        if reversed {
+            edit.set_selection(new_hi, new_lo);
+        } else {
+            edit.set_selection(new_lo, new_hi);
+        }
+    } else if is_wrapped_inside(&edit.text[lo..hi], delim) {
+        let inner = edit.text[lo + dlen..hi - dlen].to_owned();
+        edit.text.replace_range(lo..hi, &inner);
+        let new_lo = lo;
+        let new_hi = hi - 2 * dlen;
+        if reversed {
+            edit.set_selection(new_hi, new_lo);
+        } else {
+            edit.set_selection(new_lo, new_hi);
+        }
+    } else {
+        let selected = edit.text[lo..hi].to_owned();
+        let replacement = format!("{delim}{selected}{delim}");
+        edit.text.replace_range(lo..hi, &replacement);
+        let new_lo = lo + dlen;
+        let new_hi = hi + dlen;
+        if reversed {
+            edit.set_selection(new_hi, new_lo);
+        } else {
+            edit.set_selection(new_lo, new_hi);
+        }
+    }
+    true
+}
+
+pub(crate) fn indent_source_lines(edit: &mut TextEdit, outdent: bool) -> bool {
+    let len = edit.text.len();
+    let anchor_pos = edit.text.floor_char_boundary(edit.anchor.min(len));
+    let focus_pos = edit.text.floor_char_boundary(edit.focus.min(len));
+    let lo = anchor_pos.min(focus_pos);
+    let hi = if anchor_pos == focus_pos {
+        lo
+    } else {
+        edit.text
+            .ceil_char_boundary(edit.anchor.max(edit.focus).min(len))
+    };
+
+    let block_start = edit.text[..lo].rfind('\n').map_or(0, |nl| nl + 1);
+    let effective_hi = if lo < hi && edit.text[..hi].ends_with('\n') {
+        hi - 1
+    } else {
+        hi
+    };
+    let block_end = edit.text[effective_hi..]
+        .find('\n')
+        .map_or(len, |rel| effective_hi + rel);
+
+    let slice = &edit.text[block_start..block_end];
+    let mut new_block = String::with_capacity(slice.len() + 16);
+    let mut new_anchor = if anchor_pos <= focus_pos { lo } else { hi };
+    let mut new_focus = if anchor_pos <= focus_pos { hi } else { lo };
+    let orig_anchor = new_anchor;
+    let orig_focus = new_focus;
+    let mut changed = false;
+    let mut line_start = block_start;
+
+    for (idx, line) in slice.split('\n').enumerate() {
+        if idx > 0 {
+            new_block.push('\n');
+        }
+        if outdent {
+            let remove_len = if line.starts_with('\t') {
+                1
+            } else {
+                line.bytes().take(2).take_while(|&b| b == b' ').count()
+            };
+            if remove_len > 0 {
+                changed = true;
+                let adjust = |orig: usize, cur: &mut usize| {
+                    if orig >= line_start + remove_len {
+                        *cur -= remove_len;
+                    } else if orig > line_start {
+                        *cur -= orig - line_start;
+                    }
+                };
+                adjust(orig_anchor, &mut new_anchor);
+                adjust(orig_focus, &mut new_focus);
+                new_block.push_str(&line[remove_len..]);
+            } else {
+                new_block.push_str(line);
+            }
+        } else {
+            changed = true;
+            if orig_anchor >= line_start {
+                new_anchor += 2;
+            }
+            if orig_focus >= line_start {
+                new_focus += 2;
+            }
+            new_block.push_str("  ");
+            new_block.push_str(line);
+        }
+        line_start += line.len() + 1;
+    }
+
+    if !changed {
+        return false;
+    }
+
+    edit.text.replace_range(block_start..block_end, &new_block);
+    edit.set_selection(new_anchor, new_focus);
+    true
+}
+
 pub(crate) fn command_char(key: &Key) -> Option<char> {
     match key {
         Key::Command(c) => Some(c.to_ascii_lowercase()),
@@ -523,6 +722,62 @@ pub(crate) fn handle_smart_paste(
     {
         edit.paste_html(html, raw);
         return SmartPasteOutcome::Applied;
+    }
+
+    SmartPasteOutcome::NotHandled
+}
+
+pub(crate) fn handle_source_smart_paste(
+    edit: &mut TextEdit,
+    content: &ClipboardContent,
+    doc_path: Option<&Path>,
+    _lang: Language,
+) -> SmartPasteOutcome {
+    if !content.files().is_empty() {
+        let imgs: Vec<String> = content
+            .files()
+            .iter()
+            .filter(|p| is_image_path(p))
+            .map(|p| markdown_image_for_path(p, doc_path))
+            .collect();
+        if !imgs.is_empty() {
+            edit.insert(&imgs.join("\n"));
+            return SmartPasteOutcome::Applied;
+        }
+    }
+
+    if let Some(image) = content.image()
+        && content.text().trim().is_empty()
+    {
+        return SmartPasteOutcome::DeferredImageSave {
+            image: image.clone(),
+            doc_path: doc_path.map(Path::to_path_buf),
+        };
+    }
+
+    let raw = content.text();
+    if !raw.is_empty() {
+        let len = edit.text.len();
+        let lo = edit
+            .text
+            .floor_char_boundary(edit.anchor.min(edit.focus).min(len));
+        let hi = edit
+            .text
+            .ceil_char_boundary(edit.anchor.max(edit.focus).min(len));
+        if lo < hi && is_http_url(raw) {
+            let trimmed = raw.trim();
+            let selected = &edit.text[lo..hi];
+            let replacement = format!("[{selected}]({trimmed})");
+            let caret = lo + replacement.len();
+            edit.text.replace_range(lo..hi, &replacement);
+            edit.set_caret(caret);
+            return SmartPasteOutcome::Applied;
+        }
+        if let Some(img_path) = parse_local_image_text(raw) {
+            let md = markdown_image_for_path(&img_path, doc_path);
+            edit.insert(&md);
+            return SmartPasteOutcome::Applied;
+        }
     }
 
     SmartPasteOutcome::NotHandled
@@ -1330,5 +1585,147 @@ mod tests {
             b"do-not-overwrite",
             "live symlink target must not be overwritten"
         );
+    }
+
+    fn source_edit_with_selection(text: &str, anchor: usize, focus: usize) -> TextEdit {
+        let mut edit = TextEdit::new(text);
+        edit.set_selection(anchor, focus);
+        edit.focused = true;
+        edit
+    }
+
+    #[test]
+    fn apply_source_format_toggles_delimiters_and_links() {
+        let mut edit = source_edit_with_selection("hello world", 6, 11);
+        assert!(apply_source_format(&mut edit, InlineFormat::Bold));
+        assert_eq!(edit.text, "hello **world**");
+        assert_eq!((edit.anchor, edit.focus), (8, 13));
+
+        assert!(apply_source_format(&mut edit, InlineFormat::Italic));
+        assert_eq!(edit.text, "hello ***world***");
+        assert_eq!((edit.anchor, edit.focus), (9, 14));
+
+        assert!(apply_source_format(&mut edit, InlineFormat::Bold));
+        assert_eq!(edit.text, "hello *world*");
+        assert_eq!((edit.anchor, edit.focus), (7, 12));
+
+        assert!(apply_source_format(&mut edit, InlineFormat::Italic));
+        assert_eq!(edit.text, "hello world");
+        assert_eq!((edit.anchor, edit.focus), (6, 11));
+
+        assert!(apply_source_format(&mut edit, InlineFormat::Code));
+        assert_eq!(edit.text, "hello `world`");
+        assert_eq!((edit.anchor, edit.focus), (7, 12));
+
+        assert!(apply_source_format(&mut edit, InlineFormat::Strike));
+        assert_eq!(edit.text, "hello `~~world~~`");
+        assert!(apply_source_format(&mut edit, InlineFormat::Strike));
+        assert_eq!(edit.text, "hello `world`");
+        assert!(apply_source_format(&mut edit, InlineFormat::Code));
+        assert_eq!(edit.text, "hello world");
+
+        // Unwrapping when delimiters are included in selection
+        edit.text = "hello **world**".to_owned();
+        edit.set_selection(6, 15);
+        assert!(apply_source_format(&mut edit, InlineFormat::Bold));
+        assert_eq!(edit.text, "hello world");
+        assert_eq!((edit.anchor, edit.focus), (6, 11));
+
+        // Empty selection inserts balanced delimiters with caret inside and toggles off
+        let mut empty = source_edit_with_selection("hi ", 3, 3);
+        assert!(apply_source_format(&mut empty, InlineFormat::Bold));
+        assert_eq!(empty.text, "hi ****");
+        assert_eq!((empty.anchor, empty.focus), (5, 5));
+        assert!(apply_source_format(&mut empty, InlineFormat::Bold));
+        assert_eq!(empty.text, "hi ");
+        assert_eq!((empty.anchor, empty.focus), (3, 3));
+
+        // Link with selection wraps as [selection](url) with url selected
+        let mut link = source_edit_with_selection("visit docs now", 6, 10);
+        assert!(apply_source_format(&mut link, InlineFormat::Link));
+        assert_eq!(link.text, "visit [docs](url) now");
+        assert_eq!(&link.text[link.anchor..link.focus], "url");
+
+        // Link with empty selection inserts [](url) with caret inside brackets
+        let mut empty_link = source_edit_with_selection("go ", 3, 3);
+        assert!(apply_source_format(&mut empty_link, InlineFormat::Link));
+        assert_eq!(empty_link.text, "go [](url)");
+        assert_eq!((empty_link.anchor, empty_link.focus), (4, 4));
+    }
+
+    #[test]
+    fn apply_source_format_handles_multibyte_utf8() {
+        let mut edit = source_edit_with_selection("你好 世界", 7, 13);
+        assert!(apply_source_format(&mut edit, InlineFormat::Bold));
+        assert_eq!(edit.text, "你好 **世界**");
+        assert_eq!(&edit.text[edit.anchor..edit.focus], "世界");
+        assert!(apply_source_format(&mut edit, InlineFormat::Bold));
+        assert_eq!(edit.text, "你好 世界");
+        assert_eq!(&edit.text[edit.anchor..edit.focus], "世界");
+    }
+
+    #[test]
+    fn indent_source_lines_handles_single_and_multiline_with_spaces_and_tabs() {
+        let mut single = source_edit_with_selection("- item", 6, 6);
+        assert!(indent_source_lines(&mut single, false));
+        assert_eq!(single.text, "  - item");
+        assert_eq!((single.anchor, single.focus), (8, 8));
+        assert!(indent_source_lines(&mut single, true));
+        assert_eq!(single.text, "- item");
+        assert_eq!((single.anchor, single.focus), (6, 6));
+        assert!(!indent_source_lines(&mut single, true));
+
+        let mut multi = source_edit_with_selection("- a\n- b\n- c", 0, 7);
+        assert!(indent_source_lines(&mut multi, false));
+        assert_eq!(multi.text, "  - a\n  - b\n- c");
+        assert_eq!((multi.anchor, multi.focus), (2, 11));
+        assert!(indent_source_lines(&mut multi, true));
+        assert_eq!(multi.text, "- a\n- b\n- c");
+        assert_eq!((multi.anchor, multi.focus), (0, 7));
+
+        let mut mixed = source_edit_with_selection("\ta\n b\n  c\nd", 0, 11);
+        assert!(indent_source_lines(&mut mixed, true));
+        assert_eq!(mixed.text, "a\nb\nc\nd");
+        assert_eq!((mixed.anchor, mixed.focus), (0, 7));
+    }
+
+    #[test]
+    fn handle_source_smart_paste_handles_urls_images_and_ignores_html() {
+        let mut url_edit = source_edit_with_selection("read docs here", 5, 9);
+        let outcome = handle_source_smart_paste(
+            &mut url_edit,
+            &ClipboardContent::new("https://docs.rs/mdx"),
+            None,
+            Language::En,
+        );
+        assert_eq!(outcome, SmartPasteOutcome::Applied);
+        assert_eq!(url_edit.text, "read [docs](https://docs.rs/mdx) here");
+        let expected_caret = "read [docs](https://docs.rs/mdx)".len();
+        assert_eq!(
+            (url_edit.anchor, url_edit.focus),
+            (expected_caret, expected_caret)
+        );
+
+        let mut html_edit = source_edit_with_selection("", 0, 0);
+        let html_clip = ClipboardContent::new("hi bold").with_html("<p>hi <b>bold</b></p>");
+        assert_eq!(
+            handle_source_smart_paste(&mut html_edit, &html_clip, None, Language::En),
+            SmartPasteOutcome::NotHandled
+        );
+        assert_eq!(html_edit.text, "");
+
+        let doc_path = std::env::temp_dir().join("mdx_notes/readme.md");
+        let file_img = std::env::temp_dir().join("mdx_notes/img/logo.svg");
+        let mut img_edit = source_edit_with_selection("", 0, 0);
+        assert_eq!(
+            handle_source_smart_paste(
+                &mut img_edit,
+                &ClipboardContent::new("").with_files([file_img]),
+                Some(&doc_path),
+                Language::En,
+            ),
+            SmartPasteOutcome::Applied
+        );
+        assert_eq!(img_edit.text, "![logo](img/logo.svg)");
     }
 }
