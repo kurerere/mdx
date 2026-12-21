@@ -624,17 +624,17 @@ pub(crate) fn document_action_rail(
         .child(reload_btn)
 }
 
-pub(crate) fn outline_toggle(document: &OpenDocument, lang: Language, k: &Kit) -> El {
+pub(crate) fn outline_toggle(s: &State, lang: Language, k: &Kit) -> El {
     let t = strings(lang);
     let c = &k.c;
-    let fill = if document.outline_open {
+    let fill = if s.sidebar_open {
         c.layer_02
     } else {
         k.alpha(c.page, 0.88)
     };
-    let button = row()
+    let mut button = row()
         .key("outline-toggle")
-        .help(t.outline)
+        .help(t.shortcut_toggle_sidebar)
         .help_side(Side::Right)
         .absolute(10.0, 10.0)
         .w(32.0)
@@ -650,24 +650,18 @@ pub(crate) fn outline_toggle(document: &OpenDocument, lang: Language, k: &Kit) -
                 .color(c.icon_muted)
                 .a11y_hidden(),
         );
+    let help_keys = s.shortcuts.help_keys(ShortcutAction::ToggleSidebar);
+    if !help_keys.is_empty() {
+        button = button.help_keys(help_keys);
+    }
     accessible_expandable_button(
         button,
-        t.outline,
-        document.outline_open,
+        t.shortcut_toggle_sidebar,
+        s.sidebar_open,
         true,
         k,
         |s: &mut State, tx: &mut Tx| {
-            s.outline_drag = None;
-            s.reset_outline_minimap_state();
-            if let Some(document) = s.active_document_mut() {
-                if document.mode == DocumentMode::Source {
-                    document.switch_to_preview();
-                    document.outline_open = true;
-                    tx.instant();
-                } else {
-                    document.outline_open = !document.outline_open;
-                }
-            }
+            s.toggle_sidebar(tx);
         },
     )
 }

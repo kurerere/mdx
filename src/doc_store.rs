@@ -1055,6 +1055,33 @@ impl BlockStore {
             }));
         };
 
+        let flush_pending_rich_slot = |in_text_container: &mut Option<RichBlockKind>,
+                                       container_block_start: &mut Option<usize>,
+                                       slots: &mut Vec<BlockSlot>,
+                                       heading_range: &mut Option<Range<usize>>,
+                                       heading_buf: &mut String,
+                                       inline_span: &mut Option<(usize, usize)>,
+                                       alloc: &mut dyn FnMut() -> u64,
+                                       range_start: usize| {
+            if let Some(pending_kind) = in_text_container.take()
+                && inline_span.is_some()
+            {
+                let bs = container_block_start
+                    .take()
+                    .unwrap_or_else(|| line_start_at(src, range_start));
+                flush_rich_slot(
+                    slots,
+                    pending_kind,
+                    bs,
+                    range_start,
+                    heading_range,
+                    heading_buf,
+                    inline_span,
+                    alloc,
+                );
+            }
+        };
+
         let ensure_list_slot_container =
             |in_text_container: &mut Option<RichBlockKind>,
              container_block_start: &mut Option<usize>,
@@ -1149,43 +1176,29 @@ impl BlockStore {
 
                     match tag {
                         Tag::BlockQuote(_) => {
-                            if let Some(pending_kind) = in_text_container.take()
-                                && inline_span.is_some()
-                            {
-                                let bs = container_block_start
-                                    .take()
-                                    .unwrap_or_else(|| line_start_at(src, range.start));
-                                flush_rich_slot(
-                                    &mut slots,
-                                    pending_kind,
-                                    bs,
-                                    range.start,
-                                    &mut heading_range,
-                                    &mut heading_buf,
-                                    &mut inline_span,
-                                    &mut alloc_id,
-                                );
-                            }
+                            flush_pending_rich_slot(
+                                &mut in_text_container,
+                                &mut container_block_start,
+                                &mut slots,
+                                &mut heading_range,
+                                &mut heading_buf,
+                                &mut inline_span,
+                                &mut alloc_id,
+                                range.start,
+                            );
                             quote_depth += 1;
                         }
                         Tag::List(first_num) => {
-                            if let Some(pending_kind) = in_text_container.take()
-                                && inline_span.is_some()
-                            {
-                                let bs = container_block_start
-                                    .take()
-                                    .unwrap_or_else(|| line_start_at(src, range.start));
-                                flush_rich_slot(
-                                    &mut slots,
-                                    pending_kind,
-                                    bs,
-                                    range.start,
-                                    &mut heading_range,
-                                    &mut heading_buf,
-                                    &mut inline_span,
-                                    &mut alloc_id,
-                                );
-                            }
+                            flush_pending_rich_slot(
+                                &mut in_text_container,
+                                &mut container_block_start,
+                                &mut slots,
+                                &mut heading_range,
+                                &mut heading_buf,
+                                &mut inline_span,
+                                &mut alloc_id,
+                                range.start,
+                            );
                             let lvl = (list_stack.len() as u8).min(MAX_LIST_LEVEL);
                             list_stack.push((first_num.is_some(), lvl));
                         }
@@ -1276,23 +1289,16 @@ impl BlockStore {
                             in_text_container = Some(kind);
                         }
                         Tag::CodeBlock(cb_kind) => {
-                            if let Some(pending_kind) = in_text_container.take()
-                                && inline_span.is_some()
-                            {
-                                let bs = container_block_start
-                                    .take()
-                                    .unwrap_or_else(|| line_start_at(src, range.start));
-                                flush_rich_slot(
-                                    &mut slots,
-                                    pending_kind,
-                                    bs,
-                                    range.start,
-                                    &mut heading_range,
-                                    &mut heading_buf,
-                                    &mut inline_span,
-                                    &mut alloc_id,
-                                );
-                            }
+                            flush_pending_rich_slot(
+                                &mut in_text_container,
+                                &mut container_block_start,
+                                &mut slots,
+                                &mut heading_range,
+                                &mut heading_buf,
+                                &mut inline_span,
+                                &mut alloc_id,
+                                range.start,
+                            );
                             if let Some(emitted) = item_emitted_primary.last_mut() {
                                 *emitted = true;
                             }
@@ -1326,23 +1332,16 @@ impl BlockStore {
                             skip_code_depth = 1;
                         }
                         Tag::Table(_) => {
-                            if let Some(pending_kind) = in_text_container.take()
-                                && inline_span.is_some()
-                            {
-                                let bs = container_block_start
-                                    .take()
-                                    .unwrap_or_else(|| line_start_at(src, range.start));
-                                flush_rich_slot(
-                                    &mut slots,
-                                    pending_kind,
-                                    bs,
-                                    range.start,
-                                    &mut heading_range,
-                                    &mut heading_buf,
-                                    &mut inline_span,
-                                    &mut alloc_id,
-                                );
-                            }
+                            flush_pending_rich_slot(
+                                &mut in_text_container,
+                                &mut container_block_start,
+                                &mut slots,
+                                &mut heading_range,
+                                &mut heading_buf,
+                                &mut inline_span,
+                                &mut alloc_id,
+                                range.start,
+                            );
                             if let Some(emitted) = item_emitted_primary.last_mut() {
                                 *emitted = true;
                             }
@@ -1577,23 +1576,16 @@ impl BlockStore {
                     }
                 }
                 Event::Rule => {
-                    if let Some(pending_kind) = in_text_container.take()
-                        && inline_span.is_some()
-                    {
-                        let bs = container_block_start
-                            .take()
-                            .unwrap_or_else(|| line_start_at(src, range.start));
-                        flush_rich_slot(
-                            &mut slots,
-                            pending_kind,
-                            bs,
-                            range.start,
-                            &mut heading_range,
-                            &mut heading_buf,
-                            &mut inline_span,
-                            &mut alloc_id,
-                        );
-                    }
+                    flush_pending_rich_slot(
+                        &mut in_text_container,
+                        &mut container_block_start,
+                        &mut slots,
+                        &mut heading_range,
+                        &mut heading_buf,
+                        &mut inline_span,
+                        &mut alloc_id,
+                        range.start,
+                    );
                     let start = line_start_at(src, range.start);
                     let end = trim_trailing_line_breaks(src, start, range.end);
                     if depth == 0 {
@@ -1608,23 +1600,16 @@ impl BlockStore {
                     }));
                 }
                 Event::Html(_) => {
-                    if let Some(pending_kind) = in_text_container.take()
-                        && inline_span.is_some()
-                    {
-                        let bs = container_block_start
-                            .take()
-                            .unwrap_or_else(|| line_start_at(src, range.start));
-                        flush_rich_slot(
-                            &mut slots,
-                            pending_kind,
-                            bs,
-                            range.start,
-                            &mut heading_range,
-                            &mut heading_buf,
-                            &mut inline_span,
-                            &mut alloc_id,
-                        );
-                    }
+                    flush_pending_rich_slot(
+                        &mut in_text_container,
+                        &mut container_block_start,
+                        &mut slots,
+                        &mut heading_range,
+                        &mut heading_buf,
+                        &mut inline_span,
+                        &mut alloc_id,
+                        range.start,
+                    );
                     let start = line_start_at(src, range.start);
                     let end = trim_trailing_line_breaks(src, start, range.end);
                     if depth == 0
@@ -2421,115 +2406,7 @@ impl BlockStore {
         if !self.touched {
             return out.write_str(&self.raw_source);
         }
-        if self.slots.is_empty() && self.ref_defs.trim().is_empty() {
-            return Ok(());
-        }
-        if self.slots.len() == 1 && self.ref_defs.trim().is_empty() {
-            let empty_para = match &self.slots[0] {
-                BlockSlot::Edited(block) => matches!(
-                    block.as_ref(),
-                    EditorBlock::Rich {
-                        kind: RichBlockKind::Paragraph,
-                        edit,
-                        ..
-                    } if edit.text.is_empty()
-                ),
-                BlockSlot::Raw(RawBlockMeta {
-                    summary:
-                        RawBlockSummary::Rich {
-                            kind: RichBlockKind::Paragraph,
-                            ..
-                        },
-                    source_range,
-                    ..
-                }) => source_range.is_empty(),
-                _ => false,
-            };
-            if empty_para {
-                return Ok(());
-            }
-        }
-
-        let mut ordered_counters = [0usize; 4];
-        let mut prev_list = false;
-        let mut tail_tracker = TailNewlineWriter::new(out);
-
-        for (idx, slot) in self.slots.iter().enumerate() {
-            let cur_list = slot.is_list();
-            if idx > 0 {
-                if cur_list && prev_list {
-                    tail_tracker.write_char('\n')?;
-                } else {
-                    tail_tracker.write_str("\n\n")?;
-                }
-            }
-
-            match slot {
-                BlockSlot::Edited(block) => {
-                    write_editor_block_markdown(&mut tail_tracker, block, &mut ordered_counters)?;
-                }
-                BlockSlot::Raw(meta) => {
-                    if !cur_list {
-                        ordered_counters = [0; 4];
-                    }
-                    match &meta.summary {
-                        RawBlockSummary::Rich {
-                            kind: RichBlockKind::Bullet { level, .. },
-                            ..
-                        } => {
-                            let s = (*level as usize).min(3);
-                            for counter in ordered_counters.iter_mut().skip(s) {
-                                *counter = 0;
-                            }
-                            let slice = self.raw_source.get(meta.block_range.clone()).unwrap_or("");
-                            tail_tracker.write_str(slice)?;
-                        }
-                        RawBlockSummary::Rich {
-                            kind: RichBlockKind::Task { level, .. },
-                            ..
-                        } => {
-                            let s = (*level as usize).min(3);
-                            for counter in ordered_counters.iter_mut().skip(s) {
-                                *counter = 0;
-                            }
-                            let slice = self.raw_source.get(meta.block_range.clone()).unwrap_or("");
-                            tail_tracker.write_str(slice)?;
-                        }
-                        RawBlockSummary::Rich {
-                            kind: RichBlockKind::Numbered { level, .. },
-                            ..
-                        } => {
-                            let s = (*level as usize).min(3);
-                            for counter in ordered_counters.iter_mut().skip(s + 1) {
-                                *counter = 0;
-                            }
-                            ordered_counters[s] += 1;
-                            let n = ordered_counters[s];
-                            let indent = "    ".repeat((*level).min(MAX_LIST_LEVEL) as usize);
-                            let body = self.raw_source.get(meta.source_range.clone()).unwrap_or("");
-                            write!(tail_tracker, "{indent}{n}. {body}")?;
-                        }
-                        _ => {
-                            let slice = self.raw_source.get(meta.block_range.clone()).unwrap_or("");
-                            tail_tracker.write_str(slice)?;
-                        }
-                    }
-                }
-            }
-
-            prev_list = cur_list;
-        }
-
-        if !self.ref_defs.trim().is_empty() {
-            if tail_tracker.wrote_any {
-                tail_tracker.write_str("\n\n")?;
-            }
-            tail_tracker.write_str(self.ref_defs.trim())?;
-        }
-        if tail_tracker.wrote_any && !tail_tracker.ends_with_newline {
-            tail_tracker.write_char('\n')?;
-        }
-        Ok(())
+        write_slots_markdown(out, &self.raw_source, &self.ref_defs, &self.slots)
     }
 
     pub(crate) fn write_markdown_with_ending<W: fmt::Write>(
@@ -2670,20 +2547,6 @@ pub(crate) enum FingerprintSlot {
     Edited(Box<EditorBlock>),
 }
 
-impl FingerprintSlot {
-    fn is_list(&self) -> bool {
-        match self {
-            Self::Raw { kind, .. } => matches!(
-                kind,
-                RawFingerprintKind::Bullet { .. }
-                    | RawFingerprintKind::Task { .. }
-                    | RawFingerprintKind::Numbered { .. }
-            ),
-            Self::Edited(block) => matches!(block.kind_tag(), BlockKindTag::Rich(k) if k.is_list()),
-        }
-    }
-}
-
 pub(crate) enum FingerprintSnapshot {
     Source {
         text: Arc<str>,
@@ -2714,11 +2577,11 @@ impl FingerprintSnapshot {
                 let mut hasher = FingerprintHasher::new();
                 match line_ending {
                     LineEnding::Lf => {
-                        let _ = write_fingerprint_slots(&mut hasher, raw_source, ref_defs, slots);
+                        let _ = write_slots_markdown(&mut hasher, raw_source, ref_defs, slots);
                     }
                     LineEnding::CrLf => {
                         let mut crlf = CrLfFmtWriter::new(&mut hasher);
-                        let _ = write_fingerprint_slots(&mut crlf, raw_source, ref_defs, slots);
+                        let _ = write_slots_markdown(&mut crlf, raw_source, ref_defs, slots);
                     }
                 }
                 hasher.finish()
@@ -2745,11 +2608,11 @@ impl FingerprintSnapshot {
                 let mut adapter = IoFmtAdapter::new(hashing);
                 match line_ending {
                     LineEnding::Lf => {
-                        let _ = write_fingerprint_slots(&mut adapter, raw_source, ref_defs, slots);
+                        let _ = write_slots_markdown(&mut adapter, raw_source, ref_defs, slots);
                     }
                     LineEnding::CrLf => {
                         let mut crlf = CrLfFmtWriter::new(&mut adapter);
-                        let _ = write_fingerprint_slots(&mut crlf, raw_source, ref_defs, slots);
+                        let _ = write_slots_markdown(&mut crlf, raw_source, ref_defs, slots);
                     }
                 }
                 adapter.into_result()?
@@ -2760,18 +2623,25 @@ impl FingerprintSnapshot {
     }
 }
 
-fn write_fingerprint_slots<W: fmt::Write>(
-    out: &mut W,
-    raw_source: &str,
-    ref_defs: &str,
-    slots: &[FingerprintSlot],
-) -> fmt::Result {
-    if slots.is_empty() && ref_defs.trim().is_empty() {
-        return Ok(());
+trait MarkdownSlotSource {
+    fn is_list(&self) -> bool;
+    fn is_empty_paragraph(&self) -> bool;
+    fn write_markdown<W: fmt::Write>(
+        &self,
+        out: &mut W,
+        raw_source: &str,
+        ordered_counters: &mut [usize; 4],
+    ) -> fmt::Result;
+}
+
+impl MarkdownSlotSource for BlockSlot {
+    fn is_list(&self) -> bool {
+        BlockSlot::is_list(self)
     }
-    if slots.len() == 1 && ref_defs.trim().is_empty() {
-        let empty_para = match &slots[0] {
-            FingerprintSlot::Edited(block) => matches!(
+
+    fn is_empty_paragraph(&self) -> bool {
+        match self {
+            Self::Edited(block) => matches!(
                 block.as_ref(),
                 EditorBlock::Rich {
                     kind: RichBlockKind::Paragraph,
@@ -2779,7 +2649,89 @@ fn write_fingerprint_slots<W: fmt::Write>(
                     ..
                 } if edit.text.is_empty()
             ),
-            FingerprintSlot::Raw {
+            Self::Raw(RawBlockMeta {
+                summary:
+                    RawBlockSummary::Rich {
+                        kind: RichBlockKind::Paragraph,
+                        ..
+                    },
+                source_range,
+                ..
+            }) => source_range.is_empty(),
+            _ => false,
+        }
+    }
+
+    fn write_markdown<W: fmt::Write>(
+        &self,
+        out: &mut W,
+        raw_source: &str,
+        ordered_counters: &mut [usize; 4],
+    ) -> fmt::Result {
+        match self {
+            Self::Edited(block) => write_editor_block_markdown(out, block, ordered_counters),
+            Self::Raw(meta) => match &meta.summary {
+                RawBlockSummary::Rich {
+                    kind: RichBlockKind::Bullet { level, .. } | RichBlockKind::Task { level, .. },
+                    ..
+                } => {
+                    let s = (*level as usize).min(3);
+                    for counter in ordered_counters.iter_mut().skip(s) {
+                        *counter = 0;
+                    }
+                    let slice = raw_source.get(meta.block_range.clone()).unwrap_or("");
+                    out.write_str(slice)
+                }
+                RawBlockSummary::Rich {
+                    kind: RichBlockKind::Numbered { level, .. },
+                    ..
+                } => {
+                    let s = (*level as usize).min(3);
+                    for counter in ordered_counters.iter_mut().skip(s + 1) {
+                        *counter = 0;
+                    }
+                    ordered_counters[s] += 1;
+                    let n = ordered_counters[s];
+                    for _ in 0..(*level).min(MAX_LIST_LEVEL) {
+                        out.write_str("    ")?;
+                    }
+                    let body = raw_source.get(meta.source_range.clone()).unwrap_or("");
+                    write!(out, "{n}. {body}")
+                }
+                _ => {
+                    *ordered_counters = [0; 4];
+                    let slice = raw_source.get(meta.block_range.clone()).unwrap_or("");
+                    out.write_str(slice)
+                }
+            },
+        }
+    }
+}
+
+impl MarkdownSlotSource for FingerprintSlot {
+    fn is_list(&self) -> bool {
+        match self {
+            Self::Raw { kind, .. } => matches!(
+                kind,
+                RawFingerprintKind::Bullet { .. }
+                    | RawFingerprintKind::Task { .. }
+                    | RawFingerprintKind::Numbered { .. }
+            ),
+            Self::Edited(block) => matches!(block.kind_tag(), BlockKindTag::Rich(k) if k.is_list()),
+        }
+    }
+
+    fn is_empty_paragraph(&self) -> bool {
+        match self {
+            Self::Edited(block) => matches!(
+                block.as_ref(),
+                EditorBlock::Rich {
+                    kind: RichBlockKind::Paragraph,
+                    edit,
+                    ..
+                } if edit.text.is_empty()
+            ),
+            Self::Raw {
                 kind:
                     RawFingerprintKind::Other {
                         is_empty_paragraph: true,
@@ -2787,10 +2739,60 @@ fn write_fingerprint_slots<W: fmt::Write>(
                 ..
             } => true,
             _ => false,
-        };
-        if empty_para {
-            return Ok(());
         }
+    }
+
+    fn write_markdown<W: fmt::Write>(
+        &self,
+        out: &mut W,
+        raw_source: &str,
+        ordered_counters: &mut [usize; 4],
+    ) -> fmt::Result {
+        match self {
+            Self::Edited(block) => write_editor_block_markdown(out, block, ordered_counters),
+            Self::Raw { kind, range } => match *kind {
+                RawFingerprintKind::Bullet { level } | RawFingerprintKind::Task { level } => {
+                    let s = (level as usize).min(3);
+                    for counter in ordered_counters.iter_mut().skip(s) {
+                        *counter = 0;
+                    }
+                    let slice = raw_source.get(range.clone()).unwrap_or("");
+                    out.write_str(slice)
+                }
+                RawFingerprintKind::Numbered { level } => {
+                    let s = (level as usize).min(3);
+                    for counter in ordered_counters.iter_mut().skip(s + 1) {
+                        *counter = 0;
+                    }
+                    ordered_counters[s] += 1;
+                    let n = ordered_counters[s];
+                    for _ in 0..level.min(MAX_LIST_LEVEL) {
+                        out.write_str("    ")?;
+                    }
+                    let body = raw_source.get(range.clone()).unwrap_or("");
+                    write!(out, "{n}. {body}")
+                }
+                RawFingerprintKind::Other { .. } => {
+                    *ordered_counters = [0; 4];
+                    let slice = raw_source.get(range.clone()).unwrap_or("");
+                    out.write_str(slice)
+                }
+            },
+        }
+    }
+}
+
+fn write_slots_markdown<W: fmt::Write, S: MarkdownSlotSource>(
+    out: &mut W,
+    raw_source: &str,
+    ref_defs: &str,
+    slots: &[S],
+) -> fmt::Result {
+    if slots.is_empty() && ref_defs.trim().is_empty() {
+        return Ok(());
+    }
+    if slots.len() == 1 && ref_defs.trim().is_empty() && slots[0].is_empty_paragraph() {
+        return Ok(());
     }
 
     let mut ordered_counters = [0usize; 4];
@@ -2807,42 +2809,7 @@ fn write_fingerprint_slots<W: fmt::Write>(
             }
         }
 
-        match slot {
-            FingerprintSlot::Edited(block) => {
-                write_editor_block_markdown(&mut tail_tracker, block, &mut ordered_counters)?;
-            }
-            FingerprintSlot::Raw { kind, range } => {
-                if !cur_list {
-                    ordered_counters = [0; 4];
-                }
-                match *kind {
-                    RawFingerprintKind::Bullet { level } | RawFingerprintKind::Task { level } => {
-                        let s = (level as usize).min(3);
-                        for counter in ordered_counters.iter_mut().skip(s) {
-                            *counter = 0;
-                        }
-                        let slice = raw_source.get(range.clone()).unwrap_or("");
-                        tail_tracker.write_str(slice)?;
-                    }
-                    RawFingerprintKind::Numbered { level } => {
-                        let s = (level as usize).min(3);
-                        for counter in ordered_counters.iter_mut().skip(s + 1) {
-                            *counter = 0;
-                        }
-                        ordered_counters[s] += 1;
-                        let n = ordered_counters[s];
-                        let indent = "    ".repeat(level.min(MAX_LIST_LEVEL) as usize);
-                        let body = raw_source.get(range.clone()).unwrap_or("");
-                        write!(tail_tracker, "{indent}{n}. {body}")?;
-                    }
-                    RawFingerprintKind::Other { .. } => {
-                        let slice = raw_source.get(range.clone()).unwrap_or("");
-                        tail_tracker.write_str(slice)?;
-                    }
-                }
-            }
-        }
-
+        slot.write_markdown(&mut tail_tracker, raw_source, &mut ordered_counters)?;
         prev_list = cur_list;
     }
 
@@ -3389,6 +3356,88 @@ mod tests {
     }
 
     #[test]
+    fn pending_rich_slot_flushes_before_nested_blocks_rules_and_html() {
+        let md = concat!(
+            "- Before quote\n",
+            "  > Quoted text\n",
+            "- Before nested list\n",
+            "  - Nested bullet\n",
+            "- Before code\n",
+            "  ```rust\n",
+            "  let x = 1;\n",
+            "  ```\n",
+            "- Before table\n",
+            "  | A | B |\n",
+            "  | - | - |\n",
+            "  | 1 | 2 |\n",
+            "- Before rule\n",
+            "  ***\n",
+            "- Before html\n",
+            "  <div>raw</div>\n",
+        );
+
+        let mut full_id = 1u64;
+        let (expected_blocks, expected_refs) = markdown_to_blocks(md, &mut full_id);
+
+        let mut store_id = 1u64;
+        let store = BlockStore::from_markdown(md.to_owned(), &mut store_id);
+        assert_eq!(store.len(), expected_blocks.len());
+        assert_eq!(store.len(), 12);
+        assert_eq!(store.ref_defs, expected_refs);
+        assert_eq!(store.to_markdown(), md);
+
+        for (idx, exp) in expected_blocks.iter().enumerate() {
+            store
+                .with_block(idx, None, |got| {
+                    assert_eq!(got.id(), exp.id());
+                    match (got, exp) {
+                        (
+                            EditorBlock::Rich {
+                                kind: gk, edit: ge, ..
+                            },
+                            EditorBlock::Rich {
+                                kind: ek, edit: ee, ..
+                            },
+                        ) => {
+                            assert_eq!(gk, ek, "rich kind mismatch at index {idx}");
+                            assert_eq!(ge.text, ee.text, "rich text mismatch at index {idx}");
+                        }
+                        (
+                            EditorBlock::Code {
+                                language: gl,
+                                fence: gf,
+                                edit: ge,
+                                ..
+                            },
+                            EditorBlock::Code {
+                                language: el,
+                                fence: ef,
+                                edit: ee,
+                                ..
+                            },
+                        ) => {
+                            assert_eq!(gl, el);
+                            assert_eq!(gf, ef);
+                            assert_eq!(ge.text, ee.text);
+                        }
+                        (
+                            EditorBlock::Table { table: gt, .. },
+                            EditorBlock::Table { table: et, .. },
+                        ) => {
+                            assert_eq!(serialize_gfm_table(gt), serialize_gfm_table(et));
+                        }
+                        (EditorBlock::Rule { .. }, EditorBlock::Rule { .. }) => {}
+                        (EditorBlock::Html { raw: gr, .. }, EditorBlock::Html { raw: er, .. }) => {
+                            assert_eq!(gr, er);
+                        }
+                        _ => panic!("mismatched block variant at index {idx}"),
+                    }
+                })
+                .expect("slot exists");
+        }
+    }
+
+    #[test]
     fn p0_nested_tight_loose_lists_containers_and_inline_html_parse_cleanly() {
         let md = concat!(
             "- Bullet one\n",
@@ -3535,7 +3584,7 @@ mod tests {
         let mut store = BlockStore::from_markdown(md, &mut next_id);
         assert_eq!(store.len(), 300);
 
-        let q1 = crate::find_replace::PreparedQuery::new("mark", false, false);
+        let q1 = crate::find_replace::PreparedQuery::new("mark", false, false, false);
         let mut hits1 = 0usize;
         store.for_each_searchable_block(
             |raw, allow| q1.raw_slice_might_match(raw, allow),
@@ -3551,7 +3600,7 @@ mod tests {
 
         // Second search must reuse the plain-text search cache with zero new materializations.
         store.reset_raw_materialization_count();
-        let q2 = crate::find_replace::PreparedQuery::new("markdown", false, false);
+        let q2 = crate::find_replace::PreparedQuery::new("markdown", false, false, false);
         let mut hits2 = 0usize;
         store.for_each_searchable_block(
             |raw, allow| q2.raw_slice_might_match(raw, allow),
@@ -4018,7 +4067,7 @@ mod tests {
 
         for query in ["zzz_nonexistent_query", "q"] {
             store.reset_raw_materialization_count();
-            let q = crate::find_replace::PreparedQuery::new(query, false, false);
+            let q = crate::find_replace::PreparedQuery::new(query, false, false, false);
             let mut hits = 0usize;
             store.for_each_searchable_block(
                 |raw, allow| q.raw_slice_might_match(raw, allow),
@@ -4064,7 +4113,7 @@ mod tests {
         let cap = 200usize;
         store.set_search_cache_max_bytes(cap);
 
-        let q = crate::find_replace::PreparedQuery::new("payload", false, false);
+        let q = crate::find_replace::PreparedQuery::new("payload", false, false, false);
         // Visit blocks 0, 1, 2 (fits in cap).
         for idx in 0..3 {
             store.visit_searchable_block(
@@ -4269,8 +4318,12 @@ mod tests {
                     let mut id_full = 1u64;
                     let store_full = BlockStore::from_markdown(md.to_owned(), &mut id_full);
 
-                    let q =
-                        crate::find_replace::PreparedQuery::new(query, case_sensitive, whole_word);
+                    let q = crate::find_replace::PreparedQuery::new(
+                        query,
+                        case_sensitive,
+                        whole_word,
+                        false,
+                    );
                     let collect = |store: &BlockStore, use_prefilter: bool| {
                         let mut out = Vec::new();
                         store.for_each_searchable_block(

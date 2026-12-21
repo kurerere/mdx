@@ -7,11 +7,35 @@ use crate::i18n::{Language, expand_lines, strings};
 use crate::mermaid;
 use crate::table::subtle_scrollbar_style;
 use crate::ui::markdown_style;
-use rune::{Color, Cursor, Drag, El, Key, TextEdit, TextStyle, Tx, col, el, row};
+use rune::{Color, Cursor, Drag, El, Key, TextEdit, TextStyle, Tx, col, el, memo, row};
 use rune_kit::{
     Button, ButtonVariant, CodeEditor, CodeFrame, CodeView, ControlSize, Kit, Markdown,
 };
 
+#[cfg(test)]
+std::thread_local! {
+    static CODE_SOURCE_VIEW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CODE_CARD_BUILD_NANOS: std::cell::Cell<u128> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_code_source_view_build_counter() {
+    CODE_SOURCE_VIEW_BUILDS.with(|c| c.set(0));
+    CODE_CARD_BUILD_NANOS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn code_source_view_build_count() -> usize {
+    CODE_SOURCE_VIEW_BUILDS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn code_card_build_duration() -> std::time::Duration {
+    let nanos = CODE_CARD_BUILD_NANOS.with(std::cell::Cell::get);
+    std::time::Duration::from_nanos(nanos.min(u128::from(u64::MAX)) as u64)
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct CodeFrameMeta {
     pub(crate) block_id: u64,
     pub(crate) index: usize,
@@ -20,7 +44,6 @@ pub(crate) struct CodeFrameMeta {
     pub(crate) picker_open: bool,
     pub(crate) is_mermaid: bool,
     pub(crate) lang: Language,
-    pub(crate) full_source: String,
     pub(crate) full_lines: usize,
 }
 
@@ -54,12 +77,10 @@ pub(crate) fn wrap_code_frame(
         picker_open,
         is_mermaid,
         lang,
-        full_source,
         full_lines,
     } = meta;
     let t = strings(lang);
     let c = &k.c;
-    let source = full_source;
     let lines = full_lines;
     let collapsible = !is_mermaid && lines > COLLAPSE_LINE_COUNT;
 
@@ -68,8 +89,10 @@ pub(crate) fn wrap_code_frame(
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Small)
         .on_press(move |s: &mut State, tx: &mut Tx| {
-            tx.copy(&source);
-            if let Some(document) = s.active_document_mut() {
+            if let Some(document) = s.active_document_mut()
+                && let Some(edit) = find_code_block_mut(&mut document.blocks, block_id)
+            {
+                tx.copy(&edit.text);
                 document.copied_block = Some(block_id);
             }
         })
@@ -177,8 +200,13 @@ pub(crate) struct CodeCardSpec<'a> {
     pub(crate) expanded: bool,
     pub(crate) copied: bool,
     pub(crate) picker_open: bool,
+    pub(crate) find_sig: u64,
     pub(crate) find_ranges: &'a [(usize, usize, bool)],
     pub(crate) lang: Language,
+}
+
+fn code_source_wrap_width(prose_w: f32) -> f32 {
+    (prose_w.min(760.0) - 29.0).max(120.0)
 }
 
 pub(crate) fn render_code_source_view(
@@ -188,7 +216,9 @@ pub(crate) fn render_code_source_view(
     find_ranges: &[(usize, usize, bool)],
     k: &Kit,
 ) -> El {
-    let wrap_w = (prose_w.min(760.0) - 29.0).max(120.0);
+    #[cfg(test)]
+    CODE_SOURCE_VIEW_BUILDS.with(|c| c.set(c.get() + 1));
+    let wrap_w = code_source_wrap_width(prose_w);
     let hls = highlights_for_ranges(find_ranges, body, k);
     let mut view = CodeView::new(body)
         .language_opt(language.map(str::to_owned))
@@ -210,6 +240,8 @@ pub(crate) fn render_code_source_view(
 }
 
 pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) -> El {
+    #[cfg(test)]
+    let build_start = std::time::Instant::now();
     let CodeCardSpec {
         tab_id,
         reload_gen,
@@ -222,6 +254,7 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
         expanded,
         copied,
         picker_open,
+        find_sig,
         find_ranges,
         lang,
     } = spec;
@@ -241,7 +274,6 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
         picker_open,
         is_mermaid,
         lang,
-        full_source: body.to_owned(),
         full_lines,
     };
     let inner = if is_mermaid {
@@ -282,27 +314,24 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
                 lang,
                 full_lines,
             ))
-            .code_frame(move |card, frame| {
-                code_frame(
-                    card,
-                    frame,
-                    CodeFrameMeta {
-                        block_id: meta.block_id,
-                        index: meta.index,
-                        expanded: meta.expanded,
-                        copied: meta.copied,
-                        picker_open: meta.picker_open,
-                        is_mermaid: meta.is_mermaid,
-                        lang: meta.lang,
-                        full_source: meta.full_source.clone(),
-                        full_lines: meta.full_lines,
-                    },
-                    &frame_kit,
-                )
-            })
+            .code_frame(move |card, frame| code_frame(card, frame, meta, &frame_kit))
             .build(k)
     } else {
-        let code_view = render_code_source_view(display_body, language, prose_w, find_ranges, k);
+        let wrap_w = code_source_wrap_width(prose_w);
+        let code_view = memo(
+            format!("code-view-{tab_id}-{block_id}"),
+            (
+                reload_gen,
+                block_rev,
+                language,
+                expanded,
+                wrap_w.to_bits(),
+                k.dark,
+                k.text_scale().to_bits(),
+                find_sig,
+            ),
+            || render_code_source_view(display_body, language, prose_w, find_ranges, k),
+        );
         wrap_code_frame(code_view, language, meta, k)
     };
     let wrapper = col()
@@ -339,7 +368,10 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
             }
         })
         .child(inner);
-    k.focus_ring(wrapper, 2.0, 2.0)
+    let card = k.focus_ring(wrapper, 2.0, 2.0);
+    #[cfg(test)]
+    CODE_CARD_BUILD_NANOS.with(|c| c.set(c.get() + build_start.elapsed().as_nanos()));
+    card
 }
 
 #[allow(clippy::too_many_arguments)]
