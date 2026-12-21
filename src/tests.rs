@@ -4600,6 +4600,7 @@ mod suite {
             "# Gamma\n\nNew content.\n".to_owned(),
             DocumentMode::Preview,
             doc.next_block_id,
+            doc.cached_text_scale,
         );
         let _retired = doc.apply_prepared_reload(prepared);
         let gamma_key = doc.cached_headings[0].key.clone();
@@ -4612,6 +4613,7 @@ mod suite {
             "# Source\n".to_owned(),
             DocumentMode::Source,
             doc.next_block_id,
+            doc.cached_text_scale,
         );
         let _retired_src = doc.apply_prepared_reload(prepared_src);
         assert!(doc.cached_heading_keys.is_empty());
