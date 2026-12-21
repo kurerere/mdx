@@ -13684,4 +13684,267 @@ let c = 3;
             assert_eq!(saved_len, size);
         }
     }
+
+    #[test]
+    fn table_shift_tab_at_origin_exits_to_previous_block_and_tab_at_end_appends_row() {
+        let mut rt = runtime();
+        let (prev_id, table_id) = {
+            let doc = open_document(&rt.state);
+            let tid = doc.blocks.first_table_id().expect("sample has table");
+            let t_idx = doc.blocks.position_by_id(tid).unwrap();
+            let prev = doc.blocks.id_at(t_idx - 1).unwrap();
+            (prev, tid)
+        };
+
+        // Tab at final cell appends a new blank row and focuses its first cell.
+        click(&mut rt, &table::cell_key(table_id, 5, 3));
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some(table::cell_key(table_id, 6, 0).as_str())
+        );
+
+        // Shift+Tab at cell (0, 0) exits the table and focuses the previous document block.
+        click(&mut rt, &table::cell_key(table_id, 0, 0));
+        assert!(rt.find("table-toolbar").is_some());
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("table-toolbar").is_none());
+        assert_eq!(open_document(&rt.state).focused_block, Some(prev_id));
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some(format!("rich-block-{prev_id}").as_str())
+        );
+
+        // When the table is the very first block, Shift+Tab at (0, 0) falls back to the table wrapper.
+        let mut rt_solo = runtime();
+        rt_solo.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(
+                    "| A | B |\n|:--|:--|\n| 1 | 2 |\n".to_owned(),
+                    PathBuf::from("solo.md"),
+                ),
+            )];
+            s.active = 0;
+        });
+        rt_solo.frame(1.0 / 60.0);
+        let solo_id = open_document(&rt_solo.state)
+            .blocks
+            .first_table_id()
+            .unwrap();
+        click(&mut rt_solo, &table::cell_key(solo_id, 0, 0));
+        rt_solo.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt_solo.frame(1.0 / 60.0);
+        assert!(rt_solo.find("table-toolbar").is_none());
+        assert_eq!(
+            focused_key(&rt_solo).as_deref(),
+            Some(format!("rich-table-{solo_id}").as_str())
+        );
+    }
+
+    #[test]
+    fn table_escape_moves_focus_to_next_block_or_table_wrapper() {
+        let mut rt = runtime();
+        let (table_id, next_id) = {
+            let doc = open_document(&rt.state);
+            let tid = doc.blocks.first_table_id().expect("sample has table");
+            let t_idx = doc.blocks.position_by_id(tid).unwrap();
+            let next = doc.blocks.id_at(t_idx + 1).unwrap();
+            (tid, next)
+        };
+
+        click(&mut rt, &table::cell_key(table_id, 1, 1));
+        assert!(rt.find("table-toolbar").is_some());
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("table-toolbar").is_none());
+        assert_eq!(open_document(&rt.state).focused_block, Some(next_id));
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some(format!("rich-block-{next_id}").as_str())
+        );
+
+        // When no next block exists, Escape focuses the table wrapper instead of dropping focus.
+        let mut rt_last = runtime();
+        rt_last.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(
+                    "Intro\n\n| A | B |\n|:--|:--|\n| 1 | 2 |\n".to_owned(),
+                    PathBuf::from("last.md"),
+                ),
+            )];
+            s.active = 0;
+        });
+        rt_last.frame(1.0 / 60.0);
+        let last_table_id = open_document(&rt_last.state)
+            .blocks
+            .first_table_id()
+            .unwrap();
+        click(&mut rt_last, &table::cell_key(last_table_id, 1, 0));
+        rt_last.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt_last.frame(1.0 / 60.0);
+        assert!(rt_last.find("table-toolbar").is_none());
+        assert_eq!(open_document(&rt_last.state).focused_block, None);
+        assert_eq!(
+            focused_key(&rt_last).as_deref(),
+            Some(format!("rich-table-{last_table_id}").as_str())
+        );
+
+        // Pressing Enter on the focused table wrapper re-enters cell (0, 0).
+        rt_last.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt_last.frame(1.0 / 60.0);
+        assert_eq!(
+            focused_key(&rt_last).as_deref(),
+            Some(table::cell_key(last_table_id, 0, 0).as_str())
+        );
+        assert!(rt_last.find("table-toolbar").is_some());
+    }
+
+    #[test]
+    fn table_toolbar_keyboard_access_exit_hint_and_semantic_roles() {
+        let mut rt = runtime();
+        let table_id = open_document(&rt.state)
+            .blocks
+            .first_table_id()
+            .expect("sample has table");
+
+        // Unfocused table exposes table, row, columnheader, and cell roles with header-aware labels.
+        let els = rt.elements();
+        let table_el = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some(&format!("rich-table-{table_id}")))
+            .expect("table container");
+        assert_eq!(table_el.role, "table");
+        assert!(
+            table_el
+                .description
+                .as_deref()
+                .is_some_and(|d| d.contains("Esc") && d.contains("Alt+F10"))
+        );
+        assert!(els.iter().any(|e| e.role == "row"));
+
+        let hdr_key = table::cell_key(table_id, 0, 0);
+        let hdr_el = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some(hdr_key.as_str()))
+            .expect("header cell");
+        assert_eq!(hdr_el.role, "columnheader");
+        assert_eq!(hdr_el.label.as_deref(), Some("表格列标题第1列：环境变量"));
+
+        let data_key = table::cell_key(table_id, 1, 0);
+        let data_el = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some(data_key.as_str()))
+            .expect("data cell");
+        assert_eq!(data_el.role, "cell");
+        assert_eq!(
+            data_el.label.as_deref(),
+            Some("表格第2行，环境变量（第1列）")
+        );
+
+        // Focus a data cell: toolbar appears with role("toolbar") and localized visible exit hint.
+        click(&mut rt, &data_key);
+        let els_focused = rt.elements();
+        let toolbar_el = els_focused
+            .iter()
+            .find(|e| e.key.as_deref() == Some("table-toolbar"))
+            .expect("table toolbar");
+        assert_eq!(toolbar_el.role, "toolbar");
+        let hint_el = els_focused
+            .iter()
+            .find(|e| e.key.as_deref() == Some("table-exit-hint"))
+            .expect("visible exit hint");
+        assert_eq!(hint_el.text.as_deref(), Some("Esc 退出"));
+
+        // Active cell wrapper carries semantic cell role while input is focused.
+        let active_wrap = els_focused
+            .iter()
+            .find(|e| e.key.as_deref() == Some(&format!("table-{table_id}-wrap-1-0")))
+            .expect("active cell wrapper");
+        assert_eq!(active_wrap.role, "cell");
+
+        // Switch language to English and verify localized exit hint, labels, and table description.
+        rt.update(|s, _| s.appearance.language = Language::En);
+        rt.frame(1.0 / 60.0);
+        let els_en = rt.elements();
+        let table_en = els_en
+            .iter()
+            .find(|e| e.key.as_deref() == Some(&format!("rich-table-{table_id}")))
+            .expect("en table container");
+        assert!(
+            table_en
+                .description
+                .as_deref()
+                .is_some_and(|d| d.contains("Escape") && d.contains("Alt+F10"))
+        );
+        let hint_en = els_en
+            .iter()
+            .find(|e| e.key.as_deref() == Some("table-exit-hint"))
+            .expect("en exit hint");
+        assert_eq!(hint_en.text.as_deref(), Some("Esc to exit"));
+        let active_en = els_en
+            .iter()
+            .find(|e| e.key.as_deref() == Some(data_key.as_str()))
+            .expect("en active cell");
+        assert_eq!(
+            active_en.label.as_deref(),
+            Some("Table row 2, 环境变量, column 1")
+        );
+
+        // Alt+F10 moves focus to the table toolbar and keeps the toolbar open across button navigation.
+        rt.key(KeyEvent {
+            key: Key::Function(10),
+            mods: Mods {
+                alt: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("table-add-row"));
+        assert!(rt.find("table-toolbar").is_some());
+
+        rt.key(KeyEvent {
+            key: Key::Right,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("table-add-col"));
+        assert!(rt.find("table-toolbar").is_some());
+
+        // Escape from a toolbar button returns focus to the active table cell.
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some(data_key.as_str()));
+        assert!(rt.find("table-toolbar").is_some());
+    }
 }
