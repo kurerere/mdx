@@ -5407,6 +5407,424 @@ mod suite {
     }
 
     #[test]
+    fn updater_confirm_restart_detects_background_window_dirty_tabs_and_preserves_single_window_close()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut rt = runtime();
+        let release = scene_release_info();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+
+        rt.update(|s, tx| {
+            tx.animated();
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(
+                    "clean active\n".to_owned(),
+                    PathBuf::from("active-clean.md"),
+                ),
+            )];
+            s.active = 0;
+
+            let mut bg_dirty =
+                OpenDocument::file("initial\n".to_owned(), PathBuf::from("bg-dirty.md"));
+            bg_dirty.switch_to_source();
+            bg_dirty.edit.text = "modified in background\n".to_owned();
+            bg_dirty.edit_rev += 1;
+            bg_dirty.cached_dirty = true;
+
+            attach_open_other_window(
+                s,
+                "win-2",
+                vec![
+                    Tab::document(
+                        10,
+                        large_dirty_reconcile_doc(
+                            Some(PathBuf::from("bg-reverted.md")),
+                            true,
+                            false,
+                        ),
+                    ),
+                    Tab::document(11, bg_dirty),
+                ],
+            );
+
+            // Closed background window with dirty tab must be ignored.
+            let mut closed_dirty =
+                OpenDocument::file("closed\n".to_owned(), PathBuf::from("closed-dirty.md"));
+            closed_dirty.switch_to_source();
+            closed_dirty.edit.text = "closed edit\n".to_owned();
+            closed_dirty.edit_rev += 1;
+            closed_dirty.cached_dirty = true;
+            s.other_windows.insert(
+                "win-closed".to_owned(),
+                windows::WindowSlot::with_tabs(vec![Tab::document(20, closed_dirty)], 0),
+            );
+            s.window_meta.insert(
+                "win-closed".to_owned(),
+                windows::WindowMeta {
+                    open: false,
+                    ..Default::default()
+                },
+            );
+
+            s.updater.set_ready_for_test(release.clone());
+            s.updater
+                .set_current_exe_for_test(PathBuf::from("/tmp/fake-mdx"));
+            s.updater.set_restart_runner_for_test(move |_, _, _, _| {
+                calls_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            });
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Single-window close on the clean active window must still close without prompting.
+        let mut close_tx = Tx::default();
+        assert_eq!(
+            handle_close_request(&mut rt.state, &mut close_tx),
+            CloseResponse::Close
+        );
+        assert!(!rt.state.has_unsaved_documents());
+        assert!(rt.state.has_unsaved_documents_any_window());
+
+        // Opening ConfirmRestart reconciles background dirty flags and displays the unsaved warning.
+        click(&mut rt, "update-indicator");
+        assert_eq!(
+            rt.state.updater.dialog,
+            Some(updater::UpdateDialogKind::ConfirmRestart)
+        );
+        assert!(
+            !rt.state.other_windows["win-2"].tabs[0]
+                .as_document()
+                .unwrap()
+                .needs_dirty_reconcile()
+        );
+        assert!(
+            !rt.state.other_windows["win-2"].tabs[0]
+                .as_document()
+                .unwrap()
+                .is_dirty()
+        );
+        assert!(
+            rt.find("update-unsaved-warning").is_some(),
+            "ConfirmRestart must show unsaved warning when a background window has dirty tabs"
+        );
+
+        // Clicking Restart Now opens unsaved_confirm_dialog instead of restarting immediately.
+        click(&mut rt, "update-confirm-restart");
+        assert_eq!(rt.state.updater.dialog, None);
+        assert_eq!(
+            rt.state.unsaved_confirm,
+            Some(UnsavedConfirmAction::RestartForUpdate)
+        );
+        assert!(matches!(
+            rt.state.updater.phase,
+            updater::UpdatePhase::ReadyToRestart { .. }
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(rt.find("unsaved-confirm-cancel").is_some());
+        assert!(rt.find("unsaved-confirm-discard").is_some());
+        assert!(rt.find("unsaved-confirm-save").is_some());
+        assert_eq!(
+            rt.state
+                .dirty_tabs_for(UnsavedConfirmAction::RestartForUpdate),
+            vec![11]
+        );
+    }
+
+    #[test]
+    fn updater_restart_save_all_across_windows_and_untitled_then_restarts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let active_path = dir.path().join("active.md");
+        let bg_path = dir.path().join("bg.md");
+        let untitled_path = dir.path().join("untitled-saved.md");
+        std::fs::write(&active_path, "old active\n").expect("seed active");
+        std::fs::write(&bg_path, "old bg\n").expect("seed bg");
+
+        let mut rt = runtime();
+        let release = scene_release_info();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+
+        rt.update(|s, tx| {
+            tx.animated();
+            let mut active_doc = OpenDocument::file("old active\n".to_owned(), active_path.clone());
+            active_doc.switch_to_source();
+            active_doc.edit.text = "new active\n".to_owned();
+            active_doc.edit_rev += 1;
+            active_doc.cached_dirty = true;
+            s.tabs = vec![Tab::document(1, active_doc)];
+            s.active = 0;
+
+            let mut bg_doc = OpenDocument::file("old bg\n".to_owned(), bg_path.clone());
+            bg_doc.switch_to_source();
+            bg_doc.edit.text = "new bg\n".to_owned();
+            bg_doc.edit_rev += 1;
+            bg_doc.cached_dirty = true;
+
+            let mut bg_untitled = OpenDocument::blank();
+            bg_untitled.switch_to_source();
+            bg_untitled.edit.text = "new untitled\n".to_owned();
+            bg_untitled.edit_rev += 1;
+            bg_untitled.cached_dirty = true;
+
+            attach_open_other_window(
+                s,
+                "win-2",
+                vec![Tab::document(10, bg_doc), Tab::document(11, bg_untitled)],
+            );
+
+            s.updater.set_ready_for_test(release.clone());
+            s.updater
+                .set_current_exe_for_test(PathBuf::from("/tmp/fake-mdx"));
+            s.updater.set_restart_runner_for_test(move |_, _, _, _| {
+                calls_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            });
+        });
+        rt.frame(1.0 / 60.0);
+
+        click(&mut rt, "update-indicator");
+        click(&mut rt, "update-confirm-restart");
+        assert_eq!(
+            rt.state.unsaved_confirm,
+            Some(UnsavedConfirmAction::RestartForUpdate)
+        );
+
+        // Selecting Save enqueues file-backed saves across active + background windows first.
+        click(&mut rt, "unsaved-confirm-save");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            rt.state.updater.phase,
+            updater::UpdatePhase::ReadyToRestart { .. }
+        ));
+        let pending = rt
+            .state
+            .pending_after_save
+            .as_ref()
+            .expect("pending_after_save should track file-backed saves");
+        assert_eq!(pending.action, UnsavedConfirmAction::RestartForUpdate);
+        assert_eq!(pending.waiting_saves.len(), 2);
+        assert!(!pending.awaiting_save_as);
+
+        // Complete file-backed saves -> advances to Save As for untitled tab in win-2.
+        rt.update(|s, tx| {
+            s.doc_save_worker.flush();
+            assert!(s.apply_completed_document_saves(tx));
+        });
+        assert_eq!(
+            std::fs::read_to_string(&active_path).unwrap(),
+            "new active\n"
+        );
+        assert_eq!(std::fs::read_to_string(&bg_path).unwrap(), "new bg\n");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            rt.state.updater.phase,
+            updater::UpdatePhase::ReadyToRestart { .. }
+        ));
+        let pending = rt
+            .state
+            .pending_after_save
+            .as_ref()
+            .expect("pending_after_save should await Save As for untitled tab");
+        assert!(pending.waiting_saves.is_empty());
+        assert!(pending.awaiting_save_as);
+        assert_eq!(rt.state.other_windows["win-2"].active, 1);
+
+        // Resolve Save As -> completes untitled save -> invokes confirm_restart.
+        rt.update(|s, tx| {
+            save_dialog_result_for_tab(s, 11, Ok(Some(untitled_path.clone())), tx);
+            s.doc_save_worker.flush();
+            assert!(s.apply_completed_document_saves(tx));
+        });
+        assert_eq!(
+            std::fs::read_to_string(&untitled_path).unwrap(),
+            "new untitled\n"
+        );
+        assert!(rt.state.pending_after_save.is_none());
+        assert!(matches!(
+            rt.state.updater.phase,
+            updater::UpdatePhase::Restarting { .. }
+        ));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut quit_requested = false;
+        while Instant::now() < deadline && !quit_requested {
+            rt.update(|s, tx| {
+                updater::poll_updater(s, 1.0, tx);
+            });
+            if rt.take_shell_request().is_some() {
+                quit_requested = true;
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(quit_requested, "restart must quit after all saves succeed");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn updater_restart_discard_invokes_confirm_restart_immediately_without_saving() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bg_path = dir.path().join("discard-bg.md");
+        std::fs::write(&bg_path, "original\n").expect("seed file");
+
+        let mut rt = runtime();
+        let release = scene_release_info();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+
+        rt.update(|s, tx| {
+            tx.animated();
+            let mut bg_doc = OpenDocument::file("original\n".to_owned(), bg_path.clone());
+            bg_doc.switch_to_source();
+            bg_doc.edit.text = "unsaved edits\n".to_owned();
+            bg_doc.edit_rev += 1;
+            bg_doc.cached_dirty = true;
+            attach_open_other_window(s, "win-2", vec![Tab::document(10, bg_doc)]);
+
+            s.updater.set_ready_for_test(release.clone());
+            s.updater
+                .set_current_exe_for_test(PathBuf::from("/tmp/fake-mdx"));
+            s.updater.set_restart_runner_for_test(move |_, _, _, _| {
+                calls_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            });
+        });
+        rt.frame(1.0 / 60.0);
+
+        click(&mut rt, "update-indicator");
+        click(&mut rt, "update-confirm-restart");
+        click(&mut rt, "unsaved-confirm-discard");
+
+        assert!(matches!(
+            rt.state.updater.phase,
+            updater::UpdatePhase::Restarting { .. }
+        ));
+        assert_eq!(std::fs::read_to_string(&bg_path).unwrap(), "original\n");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut quit_requested = false;
+        while Instant::now() < deadline && !quit_requested {
+            rt.update(|s, tx| {
+                updater::poll_updater(s, 1.0, tx);
+            });
+            if rt.take_shell_request().is_some() {
+                quit_requested = true;
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(quit_requested, "discard must trigger restart and quit");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn updater_restart_cancel_save_as_cancel_and_save_error_preserve_ready_state() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocker_file = dir.path().join("blocker");
+        std::fs::write(&blocker_file, "x").expect("seed blocker");
+        let bad_path = blocker_file.join("cannot-write.md");
+
+        let mut rt = runtime();
+        let release = scene_release_info();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+
+        rt.update(|s, tx| {
+            tx.animated();
+            let mut untitled = OpenDocument::blank();
+            untitled.switch_to_source();
+            untitled.edit.text = "keep me\n".to_owned();
+            untitled.edit_rev += 1;
+            untitled.cached_dirty = true;
+            s.tabs = vec![Tab::document(1, untitled)];
+            s.active = 0;
+
+            s.updater.set_ready_for_test(release.clone());
+            s.updater
+                .set_current_exe_for_test(PathBuf::from("/tmp/fake-mdx"));
+            s.updater.set_restart_runner_for_test(move |_, _, _, _| {
+                calls_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            });
+        });
+        rt.frame(1.0 / 60.0);
+
+        // 1. Cancel in unsaved_confirm_dialog restores focus and keeps ReadyToRestart.
+        click(&mut rt, "update-indicator");
+        click(&mut rt, "update-confirm-restart");
+        click(&mut rt, "unsaved-confirm-cancel");
+        assert_eq!(rt.state.unsaved_confirm, None);
+        assert!(rt.state.pending_after_save.is_none());
+        assert!(matches!(
+            rt.state.updater.phase,
+            updater::UpdatePhase::ReadyToRestart { .. }
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("update-indicator"));
+        assert_eq!(rt.state.active_document().unwrap().edit.text, "keep me\n");
+
+        // 2. Canceling Save As clears pending_after_save and preserves ReadyToRestart + edits.
+        click(&mut rt, "update-indicator");
+        click(&mut rt, "update-confirm-restart");
+        click(&mut rt, "unsaved-confirm-save");
+        assert!(
+            rt.state
+                .pending_after_save
+                .as_ref()
+                .is_some_and(|p| p.awaiting_save_as)
+        );
+        rt.update(|s, tx| {
+            save_dialog_result_for_tab(s, 1, Ok(None), tx);
+        });
+        assert!(rt.state.pending_after_save.is_none());
+        assert!(matches!(
+            rt.state.updater.phase,
+            updater::UpdatePhase::ReadyToRestart { .. }
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(rt.state.active_document().unwrap().edit.text, "keep me\n");
+
+        // 3. File save error clears pending_after_save, sets error, and keeps ReadyToRestart.
+        rt.update(|s, _| {
+            let mut bad_doc = OpenDocument::file("old\n".to_owned(), bad_path.clone());
+            bad_doc.switch_to_source();
+            bad_doc.edit.text = "unsaved bad\n".to_owned();
+            bad_doc.edit_rev += 1;
+            bad_doc.cached_dirty = true;
+            s.tabs = vec![Tab::document(2, bad_doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "update-indicator");
+        click(&mut rt, "update-confirm-restart");
+        click(&mut rt, "unsaved-confirm-save");
+        rt.update(|s, tx| {
+            s.doc_save_worker.flush();
+            assert!(s.apply_completed_document_saves(tx));
+        });
+        assert!(rt.state.error.is_some());
+        assert!(rt.state.pending_after_save.is_none());
+        assert!(matches!(
+            rt.state.updater.phase,
+            updater::UpdatePhase::ReadyToRestart { .. }
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(rt.take_shell_request().is_none());
+    }
+
+    #[test]
     fn typing_hash_then_numbered_list_creates_heading_list_and_continues_on_enter() {
         let path = temp_markdown("heading-list-flow", "# Doc\n");
         let mut rt = runtime();
