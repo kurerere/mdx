@@ -1002,7 +1002,10 @@ impl TableEditState {
     }
 }
 
-fn find_table_mut(blocks: &mut BlockStore, block_id: u64) -> Option<&mut TableEditState> {
+pub(crate) fn find_table_mut(
+    blocks: &mut BlockStore,
+    block_id: u64,
+) -> Option<&mut TableEditState> {
     match blocks.materialize_by_id_mut(block_id)? {
         EditorBlock::Table { table, .. } => Some(table.as_mut()),
         _ => None,
@@ -1304,8 +1307,9 @@ fn table_cell_widget(
                 doc.commit_edit_snapshot(block_id, Some((r, c_idx)), true);
             }
         })
-        .on_input_paste(move |s: &mut State, content, _| {
+        .on_input_paste(move |s: &mut State, content, tx| {
             let lang = s.appearance.language;
+            let tab_id = s.active_tab().id;
             let doc_path = s
                 .active_document()
                 .and_then(|d| d.path().map(ToOwned::to_owned));
@@ -1313,14 +1317,18 @@ fn table_cell_widget(
                 return false;
             };
             doc.ensure_edit_snapshot(block_id, Some((r, c_idx)));
-            let outcome = {
+            let (outcome, insert_offset) = {
                 let Some(table) = find_table_mut(&mut doc.blocks, block_id) else {
                     return false;
                 };
                 let Some(edit) = table.cell_mut(r, c_idx) else {
                     return false;
                 };
-                handle_smart_paste(edit, content, doc_path.as_deref(), lang)
+                let insert_offset = edit.anchor.min(edit.focus).min(edit.text.len());
+                (
+                    handle_smart_paste(edit, content, doc_path.as_deref(), lang),
+                    insert_offset,
+                )
             };
             match outcome {
                 SmartPasteOutcome::NotHandled => false,
@@ -1333,6 +1341,20 @@ fn table_cell_widget(
                     doc.mark_block_modified(block_id);
                     doc.commit_edit_snapshot(block_id, Some((r, c_idx)), false);
                     s.error = None;
+                    true
+                }
+                SmartPasteOutcome::DeferredImageSave { image, doc_path } => {
+                    s.enqueue_pasted_image_save(
+                        crate::app::PendingImageSave {
+                            tab_id,
+                            block_id,
+                            table_cell: Some((r, c_idx)),
+                            insert_offset,
+                            doc_path,
+                            image,
+                        },
+                        tx,
+                    );
                     true
                 }
                 SmartPasteOutcome::Error(msg) => {

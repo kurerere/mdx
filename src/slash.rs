@@ -259,9 +259,10 @@ pub(crate) fn slash_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                         .a11y_hidden(),
                 );
             }
-            let item = crate::ui::accessible_button(
+            let item = crate::ui::accessible_option_button(
                 item,
                 cmd_label,
+                active_row,
                 true,
                 k,
                 move |s: &mut State, tx: &mut Tx| {
@@ -454,14 +455,11 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
             |id_suffix: &'static str, badge: &'static str, target_kind: RichBlockKind| {
                 let label = convert_choice_label(id_suffix, lang);
                 let active = cur_kind.same_family(target_kind);
-                crate::ui::focusable_button_ring(
+                crate::ui::accessible_option_button(
                     crate::ui::scaled_row_height(
                         row()
                             .key(format!("block-convert-{id_suffix}"))
-                            .role("button")
-                            .label(label)
                             .help(label)
-                            .focusable(true)
                             .grow(1.0)
                             .min_w(0.0),
                         k,
@@ -478,8 +476,17 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                     })
                     .hover(c.hover)
                     .press(c.pressed)
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                    .child(
+                        text(badge)
+                            .font(crate::ui::scaled_text_style(k, 11.0, 600.0, 14.0))
+                            .color(if active { c.text_base } else { c.text_muted })
+                            .a11y_hidden(),
+                    ),
+                    label,
+                    active,
+                    true,
+                    k,
+                    move |s: &mut State, tx: &mut Tx| {
                         if let Some(doc) = s.active_document_mut() {
                             let snap = doc.snapshot_block_for_history(block_id);
                             if let Some(EditorBlock::Rich { kind, edit, .. }) =
@@ -497,14 +504,7 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                             s.clear_overlay_focus(OverlayKind::BlockMenu);
                             tx.focus(format!("rich-block-{block_id}"), false);
                         }
-                    })
-                    .child(
-                        text(badge)
-                            .font(crate::ui::scaled_text_style(k, 11.0, 600.0, 14.0))
-                            .color(if active { c.text_base } else { c.text_muted })
-                            .a11y_hidden(),
-                    ),
-                    k,
+                    },
                 )
             };
         let mut grid_row_1 = row().w_full().gap(2.0).center_y();
@@ -536,7 +536,7 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                 };
                 s.clear_overlay_focus(OverlayKind::BlockMenu);
                 if !focused {
-                    s.focus_validated_target(format!("block-drag-{}", idx - 1), true, tx);
+                    s.focus_validated_target(format!("block-drag-{block_id}"), true, tx);
                 }
             }),
         ));
@@ -557,7 +557,7 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                 };
                 s.clear_overlay_focus(OverlayKind::BlockMenu);
                 if !focused {
-                    s.focus_validated_target(format!("block-drag-{}", idx + 1), true, tx);
+                    s.focus_validated_target(format!("block-drag-{block_id}"), true, tx);
                 }
             }),
         ));
@@ -601,7 +601,7 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                 s.clear_overlay_focus(OverlayKind::BlockMenu);
                 s.focus_validated_target(editor_key, false, tx);
             } else {
-                let fallback = format!("block-drag-{idx}");
+                let fallback = format!("block-drag-{block_id}");
                 s.restore_overlay_focus(OverlayKind::BlockMenu, Some(&fallback), tx);
             }
         }),
@@ -612,16 +612,20 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
         &ICON_DUPLICATE,
         false,
         Box::new(move |s: &mut State, tx| {
-            let focused = if let Some(doc) = s.active_document_mut() {
+            let (focused, dup_id) = if let Some(doc) = s.active_document_mut() {
                 doc.duplicate_editor_block(idx);
                 doc.block_menu = None;
-                focus_rich_at(doc, idx + 1, tx)
+                (focus_rich_at(doc, idx + 1, tx), doc.blocks.id_at(idx + 1))
             } else {
-                false
+                (false, None)
             };
             s.clear_overlay_focus(OverlayKind::BlockMenu);
             if !focused {
-                s.focus_validated_target(format!("block-drag-{}", idx + 1), true, tx);
+                if let Some(dup_id) = dup_id {
+                    s.focus_validated_target(format!("block-drag-{dup_id}"), true, tx);
+                } else if let Some((fallback, kb)) = s.fallback_focus_target() {
+                    tx.focus(fallback, kb);
+                }
             }
         }),
     ));
@@ -633,13 +637,16 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
             &ICON_TRASH,
             true,
             Box::new(move |s: &mut State, tx| {
-                let (focused, fallback_idx) = if let Some(doc) = s.active_document_mut() {
+                let (focused, fallback_id) = if let Some(doc) = s.active_document_mut() {
                     doc.delete_editor_block(idx);
                     doc.block_menu = None;
                     let len = doc.blocks.len();
                     if len > 0 {
                         let target_idx = idx.min(len - 1);
-                        (focus_rich_at(doc, target_idx, tx), Some(target_idx))
+                        (
+                            focus_rich_at(doc, target_idx, tx),
+                            doc.blocks.id_at(target_idx),
+                        )
                     } else {
                         (false, None)
                     }
@@ -648,8 +655,8 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                 };
                 s.clear_overlay_focus(OverlayKind::BlockMenu);
                 if !focused {
-                    if let Some(target_idx) = fallback_idx {
-                        s.focus_validated_target(format!("block-drag-{target_idx}"), true, tx);
+                    if let Some(target_id) = fallback_id {
+                        s.focus_validated_target(format!("block-drag-{target_id}"), true, tx);
                     } else if let Some((fallback, kb)) = s.fallback_focus_target() {
                         tx.focus(fallback, kb);
                     }
@@ -668,7 +675,12 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
         .child(items);
     let menu = k
         .elevate(menu, &k.elevation.overlay)
-        .anchored_fit(format!("block-drag-{idx}"), Side::Bottom, Align::Start, 4.0)
+        .anchored_fit(
+            format!("block-drag-{block_id}"),
+            Side::Bottom,
+            Align::Start,
+            4.0,
+        )
         .modal_tx(true, |s: &mut State, tx: &mut Tx| {
             s.dismiss_block_menu(tx);
         });

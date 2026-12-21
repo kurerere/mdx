@@ -28,6 +28,29 @@ use rune::{
 };
 use rune_kit::{FieldMetrics, Kit, Markdown, ScrollBar, TextAreaMetrics, glyphs};
 
+#[cfg(test)]
+std::thread_local! {
+    static PREVIEW_ROW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PREVIEW_BUILT_BLOCK_IDS: std::cell::RefCell<Vec<u64>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_preview_row_build_counter() {
+    PREVIEW_ROW_BUILDS.with(|c| c.set(0));
+    PREVIEW_BUILT_BLOCK_IDS.with(|ids| ids.borrow_mut().clear());
+}
+
+#[cfg(test)]
+pub(crate) fn preview_row_build_count() -> usize {
+    PREVIEW_ROW_BUILDS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn preview_built_block_ids() -> Vec<u64> {
+    PREVIEW_BUILT_BLOCK_IDS.with(|ids| ids.borrow().clone())
+}
+
 fn record_rich_field_layout(
     s: &mut State,
     doc_tab_id: u64,
@@ -331,8 +354,9 @@ fn rich_focused_field(
                 doc.commit_edit_snapshot(block_id, None, !full_refresh);
             }
         })
-        .on_input_paste(move |s: &mut State, content, _| {
+        .on_input_paste(move |s: &mut State, content, tx| {
             let lang = s.appearance.language;
+            let tab_id = s.active_tab().id;
             let doc_path = s
                 .active_document()
                 .and_then(|d| d.path().map(ToOwned::to_owned));
@@ -340,11 +364,15 @@ fn rich_focused_field(
                 return false;
             };
             doc.ensure_edit_snapshot(block_id, None);
-            let outcome = {
+            let (outcome, insert_offset) = {
                 let Some((_, _, edit)) = find_rich_block_mut(&mut doc.blocks, block_id) else {
                     return false;
                 };
-                handle_smart_paste(edit, content, doc_path.as_deref(), lang)
+                let insert_offset = edit.anchor.min(edit.focus).min(edit.text.len());
+                (
+                    handle_smart_paste(edit, content, doc_path.as_deref(), lang),
+                    insert_offset,
+                )
             };
             match outcome {
                 SmartPasteOutcome::NotHandled => false,
@@ -364,6 +392,20 @@ fn rich_focused_field(
                     doc.mark_block_modified(block_id);
                     doc.commit_edit_snapshot(block_id, None, false);
                     s.error = None;
+                    true
+                }
+                SmartPasteOutcome::DeferredImageSave { image, doc_path } => {
+                    s.enqueue_pasted_image_save(
+                        crate::app::PendingImageSave {
+                            tab_id,
+                            block_id,
+                            table_cell: None,
+                            insert_offset,
+                            doc_path,
+                            image,
+                        },
+                        tx,
+                    );
                     true
                 }
                 SmartPasteOutcome::Error(msg) => {
@@ -783,9 +825,11 @@ fn handle_rich_submit(s: &mut State, block_id: u64, tx: &mut Tx) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wrap_rich_container(
     block_id: u64,
     kind: RichBlockKind,
+    task_text: &str,
     ordered_num: Option<usize>,
     font_style: TextStyle,
     field: El,
@@ -882,15 +926,17 @@ fn wrap_rich_container(
                         .a11y_hidden(),
                 );
             }
-            let checkbox = accessible_button(
+            let checkbox = accessible_checkbox(
                 hit_target(visual_box)
                     .key(format!("task-check-{block_id}"))
+                    .help(if checked {
+                        t.mark_incomplete
+                    } else {
+                        t.mark_complete
+                    })
                     .radius(6.0),
-                if checked {
-                    t.mark_incomplete
-                } else {
-                    t.mark_complete
-                },
+                crate::i18n::task_checkbox_label(lang, task_text),
+                checked,
                 true,
                 k,
                 move |s: &mut State| {
@@ -972,7 +1018,16 @@ pub(crate) fn rich_block_widget(
             k,
         )
     };
-    wrap_rich_container(block_id, kind, ordered_num, font_style, field, lang, k)
+    wrap_rich_container(
+        block_id,
+        kind,
+        &edit.text,
+        ordered_num,
+        font_style,
+        field,
+        lang,
+        k,
+    )
 }
 
 pub(crate) fn compute_target_slot(
@@ -1023,7 +1078,6 @@ pub(crate) fn block_handle_top_offset(block: &EditorBlock) -> f32 {
 pub(crate) struct GutterBlockSpec {
     pub(crate) doc_tab_id: u64,
     pub(crate) block_id: u64,
-    pub(crate) block_idx: usize,
     pub(crate) is_heading: bool,
     pub(crate) badge: &'static str,
     pub(crate) top_gap: f32,
@@ -1044,7 +1098,6 @@ pub(crate) fn render_block_with_gutter(
     let GutterBlockSpec {
         doc_tab_id,
         block_id,
-        block_idx,
         is_heading,
         badge,
         top_gap,
@@ -1060,7 +1113,7 @@ pub(crate) fn render_block_with_gutter(
 
     let add_btn = crate::ui::focusable_button_ring(
         hit_target(icon(&glyphs::PLUS, 12.0).color(c.icon_muted).a11y_hidden())
-            .key(format!("block-add-{block_idx}"))
+            .key(format!("block-add-{block_id}"))
             .role("button")
             .label(t.insert_block_below)
             .help(t.insert_block_below)
@@ -1094,142 +1147,149 @@ pub(crate) fn render_block_with_gutter(
     } else {
         k.alpha(c.text_base, if k.dark { 0.06 } else { 0.035 })
     };
-    let drag_btn = crate::ui::focusable_button_ring(
-        ensure_min_target(
-            row()
-                .key(format!("block-drag-{block_idx}"))
-                .role("button")
-                .label(t.block_actions_and_drag)
-                .help(t.block_drag_help)
-                .focusable(true)
-                .px(4.0)
-                .gap(2.0)
-                .center()
-                .radius(5.0)
-                .fill(pill_bg)
-                .border(1.0, pill_border)
-                .hover(c.hover)
-                .press(c.pressed)
-                .cursor(Cursor::Grab),
-        )
-        .on_focus_change(move |s: &mut State, focused, _| {
-            if let Some(doc) = s.active_document_mut() {
-                if focused {
-                    doc.focused_gutter_block = Some(block_id);
-                } else if doc.focused_gutter_block == Some(block_id) {
-                    doc.focused_gutter_block = None;
+    let drag_btn = with_expanded_state(
+        crate::ui::focusable_button_ring(
+            ensure_min_target(
+                row()
+                    .key(format!("block-drag-{block_id}"))
+                    .role("button")
+                    .label(t.block_actions_and_drag)
+                    .help(t.block_drag_help)
+                    .focusable(true)
+                    .px(4.0)
+                    .gap(2.0)
+                    .center()
+                    .radius(5.0)
+                    .fill(pill_bg)
+                    .border(1.0, pill_border)
+                    .hover(c.hover)
+                    .press(c.pressed)
+                    .cursor(Cursor::Grab),
+            )
+            .on_focus_change(move |s: &mut State, focused, _| {
+                if let Some(doc) = s.active_document_mut() {
+                    if focused {
+                        doc.focused_gutter_block = Some(block_id);
+                    } else if doc.focused_gutter_block == Some(block_id) {
+                        doc.focused_gutter_block = None;
+                    }
                 }
-            }
-        })
-        .on_key(move |s: &mut State, ev, tx| {
-            let activate = ev.key == Key::Enter || matches!(&ev.key, Key::Text(t) if t == " ");
-            if !activate {
-                return false;
-            }
-            let action = if let Some(doc) = s.active_document_mut()
-                && let Some(pos) = doc.blocks.position_by_id(block_id)
-            {
-                if doc.block_menu == Some(pos) {
-                    doc.block_menu = None;
-                    Some((pos, None))
-                } else {
-                    let first_item = doc.open_block_menu(pos);
-                    Some((pos, first_item))
+            })
+            .on_key(move |s: &mut State, ev, tx| {
+                let activate = ev.key == Key::Enter || matches!(&ev.key, Key::Text(t) if t == " ");
+                if !activate {
+                    return false;
                 }
-            } else {
-                None
-            };
-            if let Some((pos, first_item)) = action {
-                if let Some(first_item) = first_item {
-                    s.push_overlay_focus(OverlayKind::BlockMenu, format!("block-drag-{pos}"), true);
-                    tx.focus(first_item, true);
-                } else {
-                    s.clear_overlay_focus(OverlayKind::BlockMenu);
-                }
-                return true;
-            }
-            false
-        })
-        .on_drag(move |s: &mut State, d, tx| {
-            let Some(doc) = s.active_document_mut() else {
-                return;
-            };
-            let Some(pos) = doc.blocks.position_by_id(block_id) else {
-                return;
-            };
-            match d.phase {
-                Phase::Down => {
-                    let win_y = doc
-                        .block_rects
-                        .get(&block_id)
-                        .map_or(d.start_y, |r| r[1] + handle_top_offset + d.start_y);
-                    doc.block_drag = Some(BlockDragState {
-                        from: pos,
-                        origin_y: win_y,
-                        target_slot: pos,
-                        moved: false,
-                    });
-                    tx.live_only();
-                }
-                Phase::Move => {
-                    let Some(drag) = doc.block_drag.as_ref() else {
-                        return;
-                    };
-                    let moved = drag.moved || d.dy.abs() > 4.0;
-                    let pointer_y = drag.origin_y + d.dy;
-                    let target_slot = if moved {
-                        compute_target_slot(
-                            &doc.blocks,
-                            &doc.block_rects,
-                            &doc.block_doc_y,
-                            &doc.cached_row_heights,
-                            doc.canvas_y,
-                            pointer_y,
-                        )
+                let action = if let Some(doc) = s.active_document_mut()
+                    && let Some(pos) = doc.blocks.position_by_id(block_id)
+                {
+                    if doc.block_menu == Some(pos) {
+                        doc.block_menu = None;
+                        Some(None)
                     } else {
-                        drag.target_slot
-                    };
-                    if let Some(drag) = &mut doc.block_drag {
-                        drag.moved = moved;
-                        drag.target_slot = target_slot;
+                        let first_item = doc.open_block_menu(pos);
+                        Some(first_item)
                     }
-                    if moved {
-                        doc.block_menu = None;
-                    }
-                }
-                Phase::Up => {
-                    let Some(drag) = doc.block_drag.take() else {
-                        return;
-                    };
-                    if d.cancelled() {
-                        tx.instant();
-                        return;
-                    }
-                    if drag.moved {
-                        doc.move_block_slot(drag.from, drag.target_slot);
-                        tx.instant();
-                    } else if doc.block_menu == Some(pos) {
-                        doc.block_menu = None;
-                        s.clear_overlay_focus(OverlayKind::BlockMenu);
-                    } else if let Some(first_item) = doc.open_block_menu(pos) {
+                } else {
+                    None
+                };
+                if let Some(first_item) = action {
+                    if let Some(first_item) = first_item {
                         s.push_overlay_focus(
                             OverlayKind::BlockMenu,
-                            format!("block-drag-{pos}"),
-                            false,
+                            format!("block-drag-{block_id}"),
+                            true,
                         );
-                        tx.focus(first_item, false);
+                        tx.focus(first_item, true);
+                    } else {
+                        s.clear_overlay_focus(OverlayKind::BlockMenu);
+                    }
+                    return true;
+                }
+                false
+            })
+            .on_drag(move |s: &mut State, d, tx| {
+                let Some(doc) = s.active_document_mut() else {
+                    return;
+                };
+                let Some(pos) = doc.blocks.position_by_id(block_id) else {
+                    return;
+                };
+                match d.phase {
+                    Phase::Down => {
+                        let win_y = doc
+                            .block_rects
+                            .get(&block_id)
+                            .map_or(d.start_y, |r| r[1] + handle_top_offset + d.start_y);
+                        doc.block_drag = Some(BlockDragState {
+                            from: pos,
+                            origin_y: win_y,
+                            target_slot: pos,
+                            moved: false,
+                        });
+                        tx.live_only();
+                    }
+                    Phase::Move => {
+                        let Some(drag) = doc.block_drag.as_ref() else {
+                            return;
+                        };
+                        let moved = drag.moved || d.dy.abs() > 4.0;
+                        let pointer_y = drag.origin_y + d.dy;
+                        let target_slot = if moved {
+                            compute_target_slot(
+                                &doc.blocks,
+                                &doc.block_rects,
+                                &doc.block_doc_y,
+                                &doc.cached_row_heights,
+                                doc.canvas_y,
+                                pointer_y,
+                            )
+                        } else {
+                            drag.target_slot
+                        };
+                        if let Some(drag) = &mut doc.block_drag {
+                            drag.moved = moved;
+                            drag.target_slot = target_slot;
+                        }
+                        if moved {
+                            doc.block_menu = None;
+                        }
+                    }
+                    Phase::Up => {
+                        let Some(drag) = doc.block_drag.take() else {
+                            return;
+                        };
+                        if d.cancelled() {
+                            tx.instant();
+                            return;
+                        }
+                        if drag.moved {
+                            doc.move_block_slot(drag.from, drag.target_slot);
+                            tx.instant();
+                        } else if doc.block_menu == Some(pos) {
+                            doc.block_menu = None;
+                            s.clear_overlay_focus(OverlayKind::BlockMenu);
+                        } else if let Some(first_item) = doc.open_block_menu(pos) {
+                            s.push_overlay_focus(
+                                OverlayKind::BlockMenu,
+                                format!("block-drag-{block_id}"),
+                                false,
+                            );
+                            tx.focus(first_item, false);
+                        }
                     }
                 }
-            }
-        })
-        .child(
-            text(badge)
-                .font(TextStyle::new(10.0, 600.0).lh(12.0))
-                .color(c.text_muted)
-                .a11y_hidden(),
-        )
-        .child(icon(&GRIP_ICON, 11.0).color(c.icon_muted).a11y_hidden()),
-        k,
+            })
+            .child(
+                text(badge)
+                    .font(TextStyle::new(10.0, 600.0).lh(12.0))
+                    .color(c.text_muted)
+                    .a11y_hidden(),
+            )
+            .child(icon(&GRIP_ICON, 11.0).color(c.icon_muted).a11y_hidden()),
+            k,
+        ),
+        menu_open,
     );
 
     let mut gutter = row()
@@ -1432,7 +1492,7 @@ pub(crate) fn markdown_document(
                     let append_label = strings(lang).insert_block_below;
                     return memo(
                         format!("doc-append-{doc_tab_id}"),
-                        (total, drop_at_end, dark, lang, text_scale_bits),
+                        (drop_at_end, dark, lang, text_scale_bits),
                         || {
                             let append = row_kit.focus_ring(
                                 el().label(append_label)
@@ -1541,8 +1601,6 @@ pub(crate) fn markdown_document(
                         let find_sig = doc.find_replace.block_find_sig(block_id);
                         #[derive(Hash)]
                         struct RowVersion<E> {
-                            idx: usize,
-                            total: usize,
                             block_rev: u64,
                             top_gap_bits: u32,
                             ordered_num: Option<usize>,
@@ -1574,8 +1632,6 @@ pub(crate) fn markdown_document(
                             | (u16::from(gutter_focused_here) << 10)
                             | (u16::from(is_heading) << 11);
                         let version = RowVersion {
-                            idx,
-                            total,
                             block_rev,
                             top_gap_bits: top_gap.to_bits(),
                             ordered_num,
@@ -1592,6 +1648,11 @@ pub(crate) fn markdown_document(
                         };
                         let row_key = format!("doc-row-{doc_tab_id}-{block_id}");
                         let build_row = || {
+                            #[cfg(test)]
+                            {
+                                PREVIEW_ROW_BUILDS.with(|c| c.set(c.get() + 1));
+                                PREVIEW_BUILT_BLOCK_IDS.with(|ids| ids.borrow_mut().push(block_id));
+                            }
                             let inner = match block {
                                 EditorBlock::Rich { kind, edit, .. } => {
                                     let find_linear =
@@ -1708,7 +1769,7 @@ pub(crate) fn markdown_document(
                             };
 
                             let mut content = col()
-                                .key(format!("preview-block-{idx}"))
+                                .key(format!("preview-block-{block_id}"))
                                 .w_full()
                                 .child(inner);
                             if block_selected {
@@ -1734,7 +1795,6 @@ pub(crate) fn markdown_document(
                                 GutterBlockSpec {
                                     doc_tab_id,
                                     block_id,
-                                    block_idx: idx,
                                     is_heading,
                                     badge: block.badge(),
                                     top_gap,

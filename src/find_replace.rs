@@ -710,7 +710,7 @@ fn option_toggle_button(
     if active {
         btn = btn.fill(active_bg).border(1.0, active_border);
     }
-    crate::ui::accessible_button(btn, label, true, k, on_press)
+    crate::ui::accessible_toggle_button(btn, label, active, true, k, on_press)
 }
 
 fn action_pill_button(
@@ -779,29 +779,32 @@ pub(crate) fn find_replace_bar(document: &OpenDocument, lang: Language, k: &Kit)
     } else {
         &glyphs::CHEVRON_RIGHT
     };
-    let toggle_replace_btn = bar_icon_button(
-        "find-toggle-replace",
-        t.toggle_replace,
-        toggle_glyph,
-        14.0,
-        true,
-        k,
-        |s, tx| {
-            if let Some(doc) = s.active_document_mut() {
-                doc.find_replace.replace_open = !doc.find_replace.replace_open;
-                if doc.find_replace.replace_open && !doc.find_replace.query.text.is_empty() {
-                    doc.find_replace.query.focused = false;
-                    doc.find_replace.replacement.focused = true;
-                    let len = doc.find_replace.replacement.text.len();
-                    doc.find_replace.replacement.set_selection(0, len);
-                    tx.focus("replace-input", false);
-                } else {
-                    doc.find_replace.replacement.focused = false;
-                    doc.find_replace.query.focused = true;
-                    tx.focus("find-input", false);
+    let toggle_replace_btn = crate::ui::with_expanded_state(
+        bar_icon_button(
+            "find-toggle-replace",
+            t.toggle_replace,
+            toggle_glyph,
+            14.0,
+            true,
+            k,
+            |s, tx| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.find_replace.replace_open = !doc.find_replace.replace_open;
+                    if doc.find_replace.replace_open && !doc.find_replace.query.text.is_empty() {
+                        doc.find_replace.query.focused = false;
+                        doc.find_replace.replacement.focused = true;
+                        let len = doc.find_replace.replacement.text.len();
+                        doc.find_replace.replacement.set_selection(0, len);
+                        tx.focus("replace-input", false);
+                    } else {
+                        doc.find_replace.replacement.focused = false;
+                        doc.find_replace.query.focused = true;
+                        tx.focus("find-input", false);
+                    }
                 }
-            }
-        },
+            },
+        ),
+        fr.replace_open,
     );
 
     let find_input = text_input(&fr.query, k.ty.ui_compact)

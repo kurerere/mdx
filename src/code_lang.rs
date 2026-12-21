@@ -1,6 +1,4 @@
-use rune::{
-    Align, Cursor, El, Key, ScrollSpec, Side, TextEdit, Tx, col, icon, row, text, text_input,
-};
+use rune::{Align, El, Key, ScrollSpec, Side, TextEdit, Tx, col, icon, row, text, text_input};
 use rune_kit::{Kit, ScrollBar};
 
 use crate::app::OverlayKind;
@@ -633,26 +631,45 @@ pub(crate) fn code_lang_trigger(
     lang: Language,
     k: &Kit,
 ) -> El {
-    let t = strings(lang);
     let c = &k.c;
     let label = code_language_display(language);
+    let accessible_label = crate::i18n::code_lang_trigger_label(lang, &label, open);
     let hover_bg = k.alpha(c.text_base, if k.dark { 0.09 } else { 0.06 });
     let active_bg = k.alpha(c.text_base, if k.dark { 0.14 } else { 0.09 });
     let mut trigger = row()
         .key(format!("code-lang-{block_id}"))
-        .role("button")
-        .label(t.change_code_language)
-        .focusable(true)
         .min_h(k.text_size(24.0).round())
         .px(7.0)
         .py(2.0)
         .gap(4.0)
         .center_y()
         .radius(5.0)
-        .cursor(Cursor::Pointer)
         .hover(hover_bg)
         .press(c.pressed)
-        .on_press(move |s: &mut State, tx: &mut Tx| {
+        .child(
+            text(label)
+                .font(k.ty.small)
+                .color(if open { c.text_base } else { c.text_muted })
+                .max_w(160.0)
+                .truncate()
+                .a11y_hidden(),
+        )
+        .child(
+            text("▾")
+                .font(crate::ui::scaled_text_style(k, 10.0, 500.0, 12.0))
+                .color(c.text_faint)
+                .a11y_hidden(),
+        );
+    if open {
+        trigger = trigger.fill(active_bg);
+    }
+    crate::ui::accessible_expandable_button(
+        trigger,
+        accessible_label,
+        open,
+        true,
+        k,
+        move |s: &mut State, tx: &mut Tx| {
             let mut closed = false;
             let mut opened_focus = None;
             if let Some(doc) = s.active_document_mut() {
@@ -677,25 +694,8 @@ pub(crate) fn code_lang_trigger(
             } else if closed {
                 restore_code_lang_picker_focus(s, block_id, tx);
             }
-        })
-        .child(
-            text(label)
-                .font(k.ty.small)
-                .color(if open { c.text_base } else { c.text_muted })
-                .max_w(160.0)
-                .truncate()
-                .a11y_hidden(),
-        )
-        .child(
-            text("▾")
-                .font(crate::ui::scaled_text_style(k, 10.0, 500.0, 12.0))
-                .color(c.text_faint)
-                .a11y_hidden(),
-        );
-    if open {
-        trigger = trigger.fill(active_bg);
-    }
-    crate::ui::focusable_button_ring(trigger, k)
+        },
+    )
 }
 
 pub(crate) fn code_lang_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
@@ -864,9 +864,10 @@ pub(crate) fn code_lang_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
         if is_current {
             item = item.child(icon(k.glyph.check, 12.0).color(c.text_accent).a11y_hidden());
         }
-        let item = crate::ui::accessible_button(
+        let item = crate::ui::accessible_option_button(
             item,
             choice.label.clone(),
+            is_selected,
             true,
             k,
             move |s: &mut State, tx: &mut Tx| {
