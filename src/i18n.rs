@@ -1,4 +1,4 @@
-use std::fmt::Display;
+use std::io::ErrorKind;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -6,12 +6,21 @@ use serde::{Deserialize, Serialize};
 use rune::KeyPlatform;
 use rune_kit::shell::TabWords;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+use crate::default_editor::DefaultEditorError;
+use crate::error::AppError;
+use crate::updater::UpdateError;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Language {
-    #[default]
     Zh,
     En,
+}
+
+impl Default for Language {
+    fn default() -> Self {
+        Self::detect_system()
+    }
 }
 
 impl Language {
@@ -21,6 +30,148 @@ impl Language {
             Self::En => 1,
         }
     }
+
+    pub fn from_locale(locale: &str) -> Self {
+        let trimmed = locale.trim();
+        let primary = trimmed
+            .split(['.', '@', '_', '-', ' ', ':'])
+            .next()
+            .unwrap_or("");
+        if primary.eq_ignore_ascii_case("zh") {
+            Self::Zh
+        } else {
+            Self::En
+        }
+    }
+
+    pub fn detect_from_env<F>(mut get_var: F) -> Option<Self>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        fn is_posix_fallback(locale: &str) -> bool {
+            let base = locale.split(['.', '@']).next().unwrap_or("").trim();
+            base.eq_ignore_ascii_case("c") || base.eq_ignore_ascii_case("posix")
+        }
+
+        for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+            if let Some(val) = get_var(key) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() && !is_posix_fallback(trimmed) {
+                    return Some(Self::from_locale(trimmed));
+                }
+            }
+        }
+        if let Some(val) = get_var("LANGUAGE") {
+            for entry in val.split(':') {
+                let trimmed = entry.trim();
+                if !trimmed.is_empty() && !is_posix_fallback(trimmed) {
+                    return Some(Self::from_locale(trimmed));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn detect_system() -> Self {
+        if let Some(lang) = Self::detect_from_env(|k| std::env::var(k).ok()) {
+            return lang;
+        }
+        if let Some(locale) = detect_os_locale() {
+            return Self::from_locale(&locale);
+        }
+        Self::En
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn detect_os_locale() -> Option<String> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
+    }
+    let mut buf = [0u16; 85];
+    // SAFETY: `buf` is a valid writable UTF-16 buffer of length 85 (LOCALE_NAME_MAX_LENGTH).
+    let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 1 {
+        return None;
+    }
+    let end = (len as usize).saturating_sub(1).min(buf.len());
+    Some(String::from_utf16_lossy(&buf[..end]))
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn detect_os_locale() -> Option<String> {
+    use std::ffi::c_void;
+    use std::os::raw::c_char;
+
+    type CFTypeRef = *const c_void;
+    type CFArrayRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFIndex = isize;
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFLocaleCopyPreferredLanguages() -> CFArrayRef;
+        fn CFArrayGetCount(the_array: CFArrayRef) -> CFIndex;
+        fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: CFIndex) -> CFTypeRef;
+        fn CFStringGetLength(the_string: CFStringRef) -> CFIndex;
+        fn CFStringGetMaximumSizeForEncoding(length: CFIndex, encoding: u32) -> CFIndex;
+        fn CFStringGetCString(
+            the_string: CFStringRef,
+            buffer: *mut c_char,
+            buffer_size: CFIndex,
+            encoding: u32,
+        ) -> u8;
+        fn CFRelease(cf: CFTypeRef);
+    }
+
+    // SAFETY: Standard CoreFoundation APIs; `langs` is released via `CFRelease` before returning.
+    unsafe {
+        let langs = CFLocaleCopyPreferredLanguages();
+        if langs.is_null() {
+            return None;
+        }
+        let out = if CFArrayGetCount(langs) > 0 {
+            let first = CFArrayGetValueAtIndex(langs, 0) as CFStringRef;
+            if first.is_null() {
+                None
+            } else {
+                let len = CFStringGetLength(first);
+                let max_bytes =
+                    CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) + 1;
+                if max_bytes <= 1 {
+                    None
+                } else {
+                    let mut buf = vec![0u8; max_bytes as usize];
+                    if CFStringGetCString(
+                        first,
+                        buf.as_mut_ptr().cast::<c_char>(),
+                        max_bytes,
+                        K_CF_STRING_ENCODING_UTF8,
+                    ) != 0
+                    {
+                        let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                        std::str::from_utf8(&buf[..nul]).ok().map(str::to_owned)
+                    } else {
+                        None
+                    }
+                }
+            }
+        } else {
+            None
+        };
+        CFRelease(langs);
+        out
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn detect_os_locale() -> Option<String> {
+    None
 }
 
 pub struct Strings {
@@ -168,6 +319,7 @@ pub struct Strings {
     pub change_code_language: &'static str,
     pub search_language: &'static str,
     pub search_language_placeholder: &'static str,
+    pub code_lang_plaintext: &'static str,
 
     pub heading4: &'static str,
     pub heading5: &'static str,
@@ -175,6 +327,12 @@ pub struct Strings {
     pub heading_generic: &'static str,
     pub task_item: &'static str,
     pub dismiss_error: &'static str,
+    pub error_retry: &'static str,
+    pub error_save_as: &'static str,
+    pub error_open_another_file: &'static str,
+    pub error_show_details: &'static str,
+    pub error_hide_details: &'static str,
+    pub error_copy_details: &'static str,
     pub config_retry: &'static str,
     pub dismiss_config_alert: &'static str,
 
@@ -224,6 +382,7 @@ pub struct Strings {
     pub toggle_replace: &'static str,
     pub match_case: &'static str,
     pub whole_word: &'static str,
+    pub use_regex: &'static str,
     pub previous_match: &'static str,
     pub next_match: &'static str,
     pub close_find: &'static str,
@@ -404,6 +563,7 @@ pub static ZH: Strings = Strings {
     change_code_language: "切换代码语言",
     search_language: "搜索语言",
     search_language_placeholder: "搜索语言…",
+    code_lang_plaintext: "纯文本",
 
     heading4: "四级标题",
     heading5: "五级标题",
@@ -411,6 +571,12 @@ pub static ZH: Strings = Strings {
     heading_generic: "标题",
     task_item: "待办事项",
     dismiss_error: "关闭错误提示",
+    error_retry: "重试",
+    error_save_as: "另存为",
+    error_open_another_file: "打开其他文件",
+    error_show_details: "详情",
+    error_hide_details: "收起详情",
+    error_copy_details: "复制详情",
     config_retry: "重试",
     dismiss_config_alert: "关闭设置提示",
 
@@ -460,6 +626,7 @@ pub static ZH: Strings = Strings {
     toggle_replace: "展开/收起替换",
     match_case: "区分大小写",
     whole_word: "全字匹配",
+    use_regex: "使用正则表达式",
     previous_match: "上一个",
     next_match: "下一个",
     close_find: "关闭查找",
@@ -640,6 +807,7 @@ pub static EN: Strings = Strings {
     change_code_language: "Change code language",
     search_language: "Search languages",
     search_language_placeholder: "Search languages…",
+    code_lang_plaintext: "Plaintext",
 
     heading4: "Heading 4",
     heading5: "Heading 5",
@@ -647,6 +815,12 @@ pub static EN: Strings = Strings {
     heading_generic: "Heading",
     task_item: "Task",
     dismiss_error: "Dismiss error",
+    error_retry: "Retry",
+    error_save_as: "Save As",
+    error_open_another_file: "Open Another File",
+    error_show_details: "Details",
+    error_hide_details: "Hide Details",
+    error_copy_details: "Copy Details",
     config_retry: "Retry",
     dismiss_config_alert: "Dismiss settings alert",
 
@@ -696,6 +870,7 @@ pub static EN: Strings = Strings {
     toggle_replace: "Toggle Replace",
     match_case: "Match Case",
     whole_word: "Whole Word",
+    use_regex: "Use Regular Expression",
     previous_match: "Previous Match",
     next_match: "Next Match",
     close_find: "Close Find",
@@ -790,17 +965,161 @@ pub fn table_column_header(lang: Language, col: usize) -> String {
     }
 }
 
-pub fn error_read_file(lang: Language, name: &str, err: &dyn Display) -> String {
-    match lang {
-        Language::Zh => format!("无法读取 {name}：{err}"),
-        Language::En => format!("Failed to read {name}: {err}"),
-    }
+fn display_file_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
-pub fn error_create_file(lang: Language, err: &dyn Display) -> String {
-    match lang {
-        Language::Zh => format!("无法新建文件：{err}"),
-        Language::En => format!("Failed to create file: {err}"),
+pub fn app_error_message(lang: Language, error: &AppError) -> String {
+    match error {
+        AppError::ReadFile {
+            path,
+            kind,
+            is_reload,
+            ..
+        } => {
+            let name = display_file_name(path);
+            match (lang, kind, *is_reload) {
+                (Language::Zh, ErrorKind::NotFound, true) => {
+                    format!("无法重新加载“{name}”，文件可能已被移动或删除。")
+                }
+                (Language::Zh, ErrorKind::NotFound, false) => {
+                    format!("找不到“{name}”，文件可能已被移动或删除。")
+                }
+                (Language::En, ErrorKind::NotFound, true) => {
+                    format!("Could not reload \"{name}\". The file may have been moved or deleted.")
+                }
+                (Language::En, ErrorKind::NotFound, false) => {
+                    format!("Could not find \"{name}\". The file may have been moved or deleted.")
+                }
+                (Language::Zh, ErrorKind::PermissionDenied, _) => {
+                    format!("没有权限读取“{name}”。")
+                }
+                (Language::En, ErrorKind::PermissionDenied, _) => {
+                    format!("Permission denied while reading \"{name}\".")
+                }
+                (Language::Zh, ErrorKind::InvalidData, _) => {
+                    format!("“{name}”不是有效的 UTF-8 文本文件，无法打开。")
+                }
+                (Language::En, ErrorKind::InvalidData, _) => {
+                    format!("\"{name}\" is not a valid UTF-8 text file and could not be opened.")
+                }
+                (Language::Zh, ErrorKind::IsADirectory, _) => {
+                    format!("“{name}”是文件夹，请选择具体的 Markdown 文件。")
+                }
+                (Language::En, ErrorKind::IsADirectory, _) => {
+                    format!("\"{name}\" is a folder. Choose a Markdown file to open.")
+                }
+                (Language::Zh, _, true) => {
+                    format!("无法从磁盘重新加载“{name}”。")
+                }
+                (Language::Zh, _, false) => {
+                    format!("无法读取“{name}”。")
+                }
+                (Language::En, _, true) => {
+                    format!("Could not reload \"{name}\" from disk.")
+                }
+                (Language::En, _, false) => {
+                    format!("Could not read \"{name}\".")
+                }
+            }
+        }
+        AppError::SaveFile { path, kind, .. } => {
+            let name = display_file_name(path);
+            match (lang, kind) {
+                (Language::Zh, ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem) => {
+                    format!("无法保存“{name}”，当前位置为只读或没有写入权限。")
+                }
+                (Language::En, ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem) => {
+                    format!(
+                        "Could not save \"{name}\". The location is read-only or permission was denied."
+                    )
+                }
+                (Language::Zh, ErrorKind::NotFound) => {
+                    format!("无法保存“{name}”，目标文件夹不存在。")
+                }
+                (Language::En, ErrorKind::NotFound) => {
+                    format!("Could not save \"{name}\". The target folder no longer exists.")
+                }
+                (Language::Zh, ErrorKind::StorageFull | ErrorKind::WriteZero) => {
+                    format!("无法保存“{name}”，磁盘空间不足。")
+                }
+                (Language::En, ErrorKind::StorageFull | ErrorKind::WriteZero) => {
+                    format!("Could not save \"{name}\". Not enough disk space.")
+                }
+                (Language::Zh, ErrorKind::IsADirectory) => {
+                    format!("无法保存“{name}”，目标路径是一个文件夹。")
+                }
+                (Language::En, ErrorKind::IsADirectory) => {
+                    format!("Could not save \"{name}\". The destination is a folder.")
+                }
+                (Language::Zh, _) => {
+                    format!("无法保存“{name}”，请重试或另存到其他位置。")
+                }
+                (Language::En, _) => {
+                    format!("Could not save \"{name}\". Try again or save to another location.")
+                }
+            }
+        }
+        AppError::OpenDialog { .. } => match lang {
+            Language::Zh => "无法打开文件对话框。".to_owned(),
+            Language::En => "Could not open the file dialog.".to_owned(),
+        },
+        AppError::SaveDialog { .. } => match lang {
+            Language::Zh => "无法打开保存对话框。".to_owned(),
+            Language::En => "Could not open the save dialog.".to_owned(),
+        },
+        AppError::PasteImageRequiresSavedDoc { .. } => {
+            strings(lang).paste_image_save_first.to_owned()
+        }
+        AppError::SaveClipboardImage { kind, .. } => match (lang, kind) {
+            (Language::Zh, ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem) => {
+                "无法保存剪贴板图片，文档所在文件夹没有写入权限。".to_owned()
+            }
+            (Language::En, ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem) => {
+                "Could not save the clipboard image. The document folder is not writable."
+                    .to_owned()
+            }
+            (Language::Zh, ErrorKind::StorageFull | ErrorKind::WriteZero) => {
+                "无法保存剪贴板图片，磁盘空间不足。".to_owned()
+            }
+            (Language::En, ErrorKind::StorageFull | ErrorKind::WriteZero) => {
+                "Could not save the clipboard image. Not enough disk space.".to_owned()
+            }
+            (Language::Zh, _) => "无法保存剪贴板图片，请确认文档所在文件夹可写。".to_owned(),
+            (Language::En, _) => {
+                "Could not save the clipboard image. Check that the document folder is writable."
+                    .to_owned()
+            }
+        },
+        AppError::CreateFile { kind, .. } => match (lang, kind) {
+            (Language::Zh, ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem) => {
+                "无法新建文件，当前文件夹为只读或没有写入权限。".to_owned()
+            }
+            (Language::En, ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem) => {
+                "Could not create a new file. The folder is read-only or permission was denied."
+                    .to_owned()
+            }
+            (Language::Zh, ErrorKind::NotFound) => "无法新建文件，目标文件夹不存在。".to_owned(),
+            (Language::En, ErrorKind::NotFound) => {
+                "Could not create a new file. The target folder no longer exists.".to_owned()
+            }
+            (Language::Zh, ErrorKind::StorageFull | ErrorKind::WriteZero) => {
+                "无法新建文件，磁盘空间不足。".to_owned()
+            }
+            (Language::En, ErrorKind::StorageFull | ErrorKind::WriteZero) => {
+                "Could not create a new file. Not enough disk space.".to_owned()
+            }
+            (Language::Zh, _) => "无法在当前文件夹新建文件，请重试。".to_owned(),
+            (Language::En, _) => {
+                "Could not create a new file in this folder. Please try again.".to_owned()
+            }
+        },
+        AppError::DropImageRequiresOpenDoc => strings(lang).drop_image_open_doc_first.to_owned(),
+        AppError::DropMixedImagesSkipped => strings(lang).drop_mixed_images_skipped.to_owned(),
+        AppError::PasteImageTargetGone { .. } => strings(lang).paste_image_target_gone.to_owned(),
     }
 }
 
@@ -831,38 +1150,150 @@ pub fn file_row_label(lang: Language, name: &str) -> String {
     }
 }
 
-pub fn error_save_file(lang: Language, name: &str, err: &dyn Display) -> String {
-    match lang {
-        Language::Zh => format!("无法保存 {name}：{err}"),
-        Language::En => format!("Failed to save {name}: {err}"),
+pub fn default_editor_error_message(lang: Language, error: &DefaultEditorError) -> String {
+    match (lang, error) {
+        (Language::Zh, DefaultEditorError::ResolveExecutable { .. }) => {
+            "无法设为默认编辑器：找不到当前程序路径。".to_owned()
+        }
+        (Language::En, DefaultEditorError::ResolveExecutable { .. }) => {
+            "Could not set as default editor: unable to locate the current app executable."
+                .to_owned()
+        }
+        (Language::Zh, DefaultEditorError::InvalidExecutablePath { .. }) => {
+            "无法设为默认编辑器：程序路径包含不受支持的字符。".to_owned()
+        }
+        (Language::En, DefaultEditorError::InvalidExecutablePath { .. }) => {
+            "Could not set as default editor: the app path contains unsupported characters."
+                .to_owned()
+        }
+        (Language::Zh, DefaultEditorError::DesktopDirectoryUnavailable) => {
+            "无法设为默认编辑器：找不到系统的桌面应用目录。".to_owned()
+        }
+        (Language::En, DefaultEditorError::DesktopDirectoryUnavailable) => {
+            "Could not set as default editor: the system applications folder is unavailable."
+                .to_owned()
+        }
+        (
+            Language::Zh,
+            DefaultEditorError::WriteDesktopEntry {
+                kind: ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem,
+                ..
+            },
+        ) => "无法设为默认编辑器：没有权限写入桌面应用配置。".to_owned(),
+        (
+            Language::En,
+            DefaultEditorError::WriteDesktopEntry {
+                kind: ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem,
+                ..
+            },
+        ) => "Could not set as default editor: permission denied while writing the desktop entry."
+            .to_owned(),
+        (Language::Zh, DefaultEditorError::WriteDesktopEntry { .. }) => {
+            "无法设为默认编辑器：写入桌面应用配置失败。".to_owned()
+        }
+        (Language::En, DefaultEditorError::WriteDesktopEntry { .. }) => {
+            "Could not set as default editor: failed to write the desktop entry.".to_owned()
+        }
+        (Language::Zh, DefaultEditorError::CommandFailed { .. }) => {
+            "无法设为默认编辑器：系统文件关联工具执行失败。".to_owned()
+        }
+        (Language::En, DefaultEditorError::CommandFailed { .. }) => {
+            "Could not set as default editor: the system file association tool failed.".to_owned()
+        }
+        (Language::Zh, DefaultEditorError::RegistryWrite { .. }) => {
+            "无法设为默认编辑器：写入系统文件关联注册表失败。".to_owned()
+        }
+        (Language::En, DefaultEditorError::RegistryWrite { .. }) => {
+            "Could not set as default editor: failed to register file associations in Windows."
+                .to_owned()
+        }
+        (Language::Zh, DefaultEditorError::OpenSystemSettings { .. }) => {
+            "无法打开系统“默认应用”设置，请手动在系统设置中更改。".to_owned()
+        }
+        (Language::En, DefaultEditorError::OpenSystemSettings { .. }) => {
+            "Could not open Windows Default Apps settings. Please update it in System Settings."
+                .to_owned()
+        }
+        (Language::Zh, DefaultEditorError::LaunchServices { .. }) => {
+            "无法设为默认编辑器：系统未能更新 Markdown 文件关联。".to_owned()
+        }
+        (Language::En, DefaultEditorError::LaunchServices { .. }) => {
+            "Could not set as default editor: macOS could not update Markdown file associations."
+                .to_owned()
+        }
+        (Language::Zh, DefaultEditorError::Other { .. }) => {
+            "无法设为默认编辑器，请稍后重试。".to_owned()
+        }
+        (Language::En, DefaultEditorError::Other { .. }) => {
+            "Could not set as default editor. Please try again.".to_owned()
+        }
     }
 }
 
-pub fn error_open_dialog(lang: Language, err: &dyn Display) -> String {
-    match lang {
-        Language::Zh => format!("无法打开文件对话框：{err}"),
-        Language::En => format!("Failed to open file dialog: {err}"),
-    }
-}
-
-pub fn error_save_dialog(lang: Language, err: &dyn Display) -> String {
-    match lang {
-        Language::Zh => format!("无法打开保存对话框：{err}"),
-        Language::En => format!("Failed to open save dialog: {err}"),
-    }
-}
-
-pub fn error_save_clipboard_image(lang: Language, err: &dyn Display) -> String {
-    match lang {
-        Language::Zh => format!("无法保存剪贴板图片：{err}"),
-        Language::En => format!("Failed to save clipboard image: {err}"),
-    }
-}
-
-pub fn error_set_default_editor(lang: Language, err: &str) -> String {
-    match lang {
-        Language::Zh => format!("无法设为默认编辑器：{err}"),
-        Language::En => format!("Failed to set default editor: {err}"),
+pub fn update_error_message(lang: Language, error: &UpdateError) -> String {
+    match (lang, error) {
+        (Language::Zh, UpdateError::Cancelled) => "已取消更新。".to_owned(),
+        (Language::En, UpdateError::Cancelled) => "The update was cancelled.".to_owned(),
+        (Language::Zh, UpdateError::Network { .. }) => {
+            "下载更新失败，请检查网络连接后重试。".to_owned()
+        }
+        (Language::En, UpdateError::Network { .. }) => {
+            "Could not download the update. Check your internet connection and try again."
+                .to_owned()
+        }
+        (Language::Zh, UpdateError::InvalidUrl { .. }) => {
+            "更新地址无效或不受信任，已中止本次更新。".to_owned()
+        }
+        (Language::En, UpdateError::InvalidUrl { .. }) => {
+            "The update download URL is invalid or untrusted, so the update was stopped.".to_owned()
+        }
+        (Language::Zh, UpdateError::ChecksumMismatch { .. }) => {
+            "更新包完整性校验失败，请重试或前往发布页手动下载。".to_owned()
+        }
+        (Language::En, UpdateError::ChecksumMismatch { .. }) => {
+            "The update failed integrity verification. Retry or download it from the release page."
+                .to_owned()
+        }
+        (Language::Zh, UpdateError::ArchiveInvalid { .. }) => {
+            "更新安装包损坏或格式不受支持，请重试或手动下载。".to_owned()
+        }
+        (Language::En, UpdateError::ArchiveInvalid { .. }) => {
+            "The update package is corrupted or unsupported. Retry or download it manually."
+                .to_owned()
+        }
+        (Language::Zh, UpdateError::StagingFailed { .. }) => {
+            "无法准备临时更新目录，请检查磁盘空间和文件夹权限。".to_owned()
+        }
+        (Language::En, UpdateError::StagingFailed { .. }) => {
+            "Could not prepare the temporary update folder. Check disk space and permissions."
+                .to_owned()
+        }
+        (Language::Zh, UpdateError::ResolveExecutable) => {
+            "无法定位当前程序文件，无法自动应用更新。".to_owned()
+        }
+        (Language::En, UpdateError::ResolveExecutable) => {
+            "Could not locate the current app executable to apply the update.".to_owned()
+        }
+        (Language::Zh, UpdateError::InstallFailed { .. }) => {
+            "应用更新失败，请确认程序目录可写且磁盘空间充足。".to_owned()
+        }
+        (Language::En, UpdateError::InstallFailed { .. }) => {
+            "Could not install the update. Check that the app folder is writable and has free space."
+                .to_owned()
+        }
+        (Language::Zh, UpdateError::RestartFailed { .. }) => {
+            "更新重启流程失败，请重试或手动重启应用。".to_owned()
+        }
+        (Language::En, UpdateError::RestartFailed { .. }) => {
+            "Could not restart to finish the update. Please retry or restart the app manually."
+                .to_owned()
+        }
+        (Language::Zh, UpdateError::Other { .. }) => {
+            "更新过程中发生错误，请重试或前往发布页下载。".to_owned()
+        }
+        (Language::En, UpdateError::Other { .. }) => {
+            "An error occurred while updating. Retry or download from the release page.".to_owned()
+        }
     }
 }
 

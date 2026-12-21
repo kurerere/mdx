@@ -18,9 +18,63 @@ pub enum SetDefaultOutcome {
     Unsupported,
 }
 
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DefaultEditorError {
+    ResolveExecutable {
+        kind: Option<std::io::ErrorKind>,
+        detail: String,
+    },
+    InvalidExecutablePath {
+        detail: String,
+    },
+    DesktopDirectoryUnavailable,
+    WriteDesktopEntry {
+        kind: std::io::ErrorKind,
+        detail: String,
+    },
+    CommandFailed {
+        program: &'static str,
+        detail: String,
+    },
+    RegistryWrite {
+        detail: String,
+    },
+    OpenSystemSettings {
+        detail: String,
+    },
+    LaunchServices {
+        code: Option<i32>,
+        detail: String,
+    },
+    #[cfg_attr(not(test), allow(dead_code))]
+    Other {
+        detail: String,
+    },
+}
+
+impl DefaultEditorError {
+    pub fn detail(&self) -> Option<&str> {
+        match self {
+            Self::ResolveExecutable { detail, .. }
+            | Self::InvalidExecutablePath { detail }
+            | Self::WriteDesktopEntry { detail, .. }
+            | Self::CommandFailed { detail, .. }
+            | Self::RegistryWrite { detail }
+            | Self::OpenSystemSettings { detail }
+            | Self::LaunchServices { detail, .. }
+            | Self::Other { detail } => {
+                let trimmed = detail.trim();
+                (!trimmed.is_empty()).then_some(trimmed)
+            }
+            Self::DesktopDirectoryUnavailable => None,
+        }
+    }
+}
+
 pub trait DefaultEditorBackend: Send + Sync {
     fn status(&self) -> DefaultEditorStatus;
-    fn set_as_default(&self) -> Result<SetDefaultOutcome, String>;
+    fn set_as_default(&self) -> Result<SetDefaultOutcome, DefaultEditorError>;
 }
 
 pub struct SystemDefaultEditorBackend;
@@ -32,7 +86,7 @@ impl DefaultEditorBackend for NoopDefaultEditorBackend {
         DefaultEditorStatus::NotDefault
     }
 
-    fn set_as_default(&self) -> Result<SetDefaultOutcome, String> {
+    fn set_as_default(&self) -> Result<SetDefaultOutcome, DefaultEditorError> {
         Ok(SetDefaultOutcome::Unsupported)
     }
 }
@@ -42,7 +96,7 @@ impl DefaultEditorBackend for SystemDefaultEditorBackend {
         platform_status()
     }
 
-    fn set_as_default(&self) -> Result<SetDefaultOutcome, String> {
+    fn set_as_default(&self) -> Result<SetDefaultOutcome, DefaultEditorError> {
         platform_set_as_default()
     }
 }
@@ -57,7 +111,7 @@ pub enum DefaultEditorRequestKind {
 pub enum DefaultEditorResponseKind {
     Status(DefaultEditorStatus),
     SetResult {
-        outcome: Result<SetDefaultOutcome, String>,
+        outcome: Result<SetDefaultOutcome, DefaultEditorError>,
         status: DefaultEditorStatus,
     },
 }
@@ -333,13 +387,15 @@ pub(crate) fn windows_default_icon_value(exe: &Path) -> String {
 }
 
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-fn escape_desktop_exec_arg(raw: &str) -> Result<String, String> {
+fn escape_desktop_exec_arg(raw: &str) -> Result<String, DefaultEditorError> {
     let mut out = String::with_capacity(raw.len() + 2);
     out.push('"');
     for ch in raw.chars() {
         match ch {
             ch if ch.is_control() => {
-                return Err("executable path contains control characters".to_owned());
+                return Err(DefaultEditorError::InvalidExecutablePath {
+                    detail: "executable path contains control characters".to_owned(),
+                });
             }
             '\\' | '"' | '$' | '`' => {
                 out.push('\\');
@@ -354,10 +410,12 @@ fn escape_desktop_exec_arg(raw: &str) -> Result<String, String> {
 }
 
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-pub(crate) fn linux_desktop_entry(exe: &Path) -> Result<String, String> {
+pub(crate) fn linux_desktop_entry(exe: &Path) -> Result<String, DefaultEditorError> {
     let raw = exe
         .to_str()
-        .ok_or_else(|| "executable path is not valid UTF-8".to_owned())?;
+        .ok_or_else(|| DefaultEditorError::InvalidExecutablePath {
+            detail: "executable path is not valid UTF-8".to_owned(),
+        })?;
     let exec = escape_desktop_exec_arg(raw)?;
     Ok(format!(
         "[Desktop Entry]\n\
@@ -539,25 +597,31 @@ mod windows_impl {
         false
     }
 
-    fn reg_err(path: &str, err: impl std::fmt::Display) -> String {
-        format!("{path}: {err}")
+    fn reg_err(path: &str, err: impl std::fmt::Display) -> super::DefaultEditorError {
+        super::DefaultEditorError::RegistryWrite {
+            detail: format!("{path}: {err}"),
+        }
     }
 
-    fn set_default_str(subkey: &str, value: &str) -> Result<(), String> {
+    fn set_default_str(subkey: &str, value: &str) -> Result<(), super::DefaultEditorError> {
         let key = CURRENT_USER
             .create(subkey)
             .map_err(|e| reg_err(subkey, e))?;
         key.set_string("", value).map_err(|e| reg_err(subkey, e))
     }
 
-    fn set_named_str(subkey: &str, name: &str, value: &str) -> Result<(), String> {
+    fn set_named_str(
+        subkey: &str,
+        name: &str,
+        value: &str,
+    ) -> Result<(), super::DefaultEditorError> {
         let key = CURRENT_USER
             .create(subkey)
             .map_err(|e| reg_err(subkey, e))?;
         key.set_string(name, value).map_err(|e| reg_err(subkey, e))
     }
 
-    fn register_windows_hkcu(exe: &Path) -> Result<(), String> {
+    fn register_windows_hkcu(exe: &Path) -> Result<(), super::DefaultEditorError> {
         let clean_exe = strip_verbatim_prefix(exe);
         let exe_name = clean_exe
             .file_name()
@@ -612,14 +676,16 @@ mod windows_impl {
         Ok(())
     }
 
-    fn open_windows_default_apps_settings() -> Result<(), String> {
+    fn open_windows_default_apps_settings() -> Result<(), super::DefaultEditorError> {
         if shell_execute_open("ms-settings:defaultapps?registeredAppUser=mdx") {
             return Ok(());
         }
         if shell_execute_open("ms-settings:defaultapps") {
             return Ok(());
         }
-        Err("unable to open Windows Default Apps settings".to_owned())
+        Err(super::DefaultEditorError::OpenSystemSettings {
+            detail: "unable to open Windows Default Apps settings".to_owned(),
+        })
     }
 
     pub fn status() -> DefaultEditorStatus {
@@ -636,8 +702,12 @@ mod windows_impl {
         }
     }
 
-    pub fn set_as_default() -> Result<SetDefaultOutcome, String> {
-        let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    pub fn set_as_default() -> Result<SetDefaultOutcome, super::DefaultEditorError> {
+        let exe =
+            std::env::current_exe().map_err(|e| super::DefaultEditorError::ResolveExecutable {
+                kind: Some(e.kind()),
+                detail: format!("current_exe: {e}"),
+            })?;
         register_windows_hkcu(&exe)?;
         if status() == DefaultEditorStatus::Default {
             return Ok(SetDefaultOutcome::SetImmediately);
@@ -702,17 +772,29 @@ mod linux_impl {
         }
     }
 
-    pub fn set_as_default() -> Result<SetDefaultOutcome, String> {
-        let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    pub fn set_as_default() -> Result<SetDefaultOutcome, super::DefaultEditorError> {
+        let exe =
+            std::env::current_exe().map_err(|e| super::DefaultEditorError::ResolveExecutable {
+                kind: Some(e.kind()),
+                detail: format!("current_exe: {e}"),
+            })?;
         let desktop_entry = linux_desktop_entry(&exe)?;
         let Some(desktop_path) = desktop_file_path() else {
-            return Err("unable to determine XDG applications directory".to_owned());
+            return Err(super::DefaultEditorError::DesktopDirectoryUnavailable);
         };
         if let Some(apps_dir) = desktop_path.parent() {
-            std::fs::create_dir_all(apps_dir)
-                .map_err(|e| format!("create desktop directory: {e}"))?;
-            std::fs::write(&desktop_path, desktop_entry)
-                .map_err(|e| format!("write desktop entry: {e}"))?;
+            std::fs::create_dir_all(apps_dir).map_err(|e| {
+                super::DefaultEditorError::WriteDesktopEntry {
+                    kind: e.kind(),
+                    detail: format!("create desktop directory: {e}"),
+                }
+            })?;
+            std::fs::write(&desktop_path, desktop_entry).map_err(|e| {
+                super::DefaultEditorError::WriteDesktopEntry {
+                    kind: e.kind(),
+                    detail: format!("write desktop entry: {e}"),
+                }
+            })?;
             let status = match Command::new("xdg-mime")
                 .args([
                     "default",
@@ -726,17 +808,25 @@ mod linux_impl {
                 Err(err) if err.kind() == ErrorKind::NotFound => {
                     return Ok(SetDefaultOutcome::Unsupported);
                 }
-                Err(err) => return Err(format!("xdg-mime: {err}")),
+                Err(err) => {
+                    return Err(super::DefaultEditorError::CommandFailed {
+                        program: "xdg-mime",
+                        detail: format!("xdg-mime: {err}"),
+                    });
+                }
             };
             if !status.success() {
-                return Err(format!("xdg-mime exited with status {status}"));
+                return Err(super::DefaultEditorError::CommandFailed {
+                    program: "xdg-mime",
+                    detail: format!("xdg-mime exited with status {status}"),
+                });
             }
             let _ = Command::new("update-desktop-database")
                 .arg(apps_dir)
                 .status();
             Ok(SetDefaultOutcome::SetImmediately)
         } else {
-            Err("invalid desktop file path".to_owned())
+            Err(super::DefaultEditorError::DesktopDirectoryUnavailable)
         }
     }
 }
@@ -921,12 +1011,16 @@ mod macos_impl {
     }
 
     #[allow(unsafe_code)]
-    pub fn set_as_default() -> Result<SetDefaultOutcome, String> {
+    pub fn set_as_default() -> Result<SetDefaultOutcome, super::DefaultEditorError> {
         let Some(bundle_id) = current_bundle_id() else {
             return Ok(SetDefaultOutcome::Unsupported);
         };
-        let bundle_cf =
-            create_cf_string(&bundle_id).ok_or_else(|| "invalid bundle identifier".to_owned())?;
+        let bundle_cf = create_cf_string(&bundle_id).ok_or_else(|| {
+            super::DefaultEditorError::LaunchServices {
+                code: None,
+                detail: "invalid bundle identifier".to_owned(),
+            }
+        })?;
         let mut targets = Vec::new();
         if let Some(uti) = preferred_uti_for_ext("md") {
             targets.push(uti);
@@ -944,13 +1038,21 @@ mod macos_impl {
         }
 
         for uti in targets {
-            let uti_cf = create_cf_string(&uti).ok_or_else(|| format!("invalid UTI `{uti}`"))?;
+            let uti_cf = create_cf_string(&uti).ok_or_else(|| {
+                super::DefaultEditorError::LaunchServices {
+                    code: None,
+                    detail: format!("invalid UTI `{uti}`"),
+                }
+            })?;
             // SAFETY: Both `uti_cf.0` and `bundle_cf.0` are valid CFStringRefs.
             let rc = unsafe {
                 LSSetDefaultRoleHandlerForContentType(uti_cf.0, K_LS_ROLES_ALL, bundle_cf.0)
             };
             if rc != 0 {
-                return Err(format!("LaunchServices error {rc}"));
+                return Err(super::DefaultEditorError::LaunchServices {
+                    code: Some(rc),
+                    detail: format!("LaunchServices error {rc}"),
+                });
             }
         }
         Ok(SetDefaultOutcome::SetImmediately)
@@ -963,7 +1065,7 @@ fn platform_status() -> DefaultEditorStatus {
 }
 
 #[cfg(target_os = "windows")]
-fn platform_set_as_default() -> Result<SetDefaultOutcome, String> {
+fn platform_set_as_default() -> Result<SetDefaultOutcome, DefaultEditorError> {
     windows_impl::set_as_default()
 }
 
@@ -973,7 +1075,7 @@ fn platform_status() -> DefaultEditorStatus {
 }
 
 #[cfg(target_os = "linux")]
-fn platform_set_as_default() -> Result<SetDefaultOutcome, String> {
+fn platform_set_as_default() -> Result<SetDefaultOutcome, DefaultEditorError> {
     linux_impl::set_as_default()
 }
 
@@ -983,7 +1085,7 @@ fn platform_status() -> DefaultEditorStatus {
 }
 
 #[cfg(target_os = "macos")]
-fn platform_set_as_default() -> Result<SetDefaultOutcome, String> {
+fn platform_set_as_default() -> Result<SetDefaultOutcome, DefaultEditorError> {
     macos_impl::set_as_default()
 }
 
@@ -993,7 +1095,7 @@ fn platform_status() -> DefaultEditorStatus {
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-fn platform_set_as_default() -> Result<SetDefaultOutcome, String> {
+fn platform_set_as_default() -> Result<SetDefaultOutcome, DefaultEditorError> {
     Ok(SetDefaultOutcome::Unsupported)
 }
 
@@ -1086,8 +1188,8 @@ mod tests {
             let err = linux_desktop_entry(Path::new(bad))
                 .expect_err("control characters in executable path should be rejected");
             assert!(
-                err.contains("control characters"),
-                "unexpected error for {bad:?}: {err}"
+                matches!(err, DefaultEditorError::InvalidExecutablePath { ref detail } if detail.contains("control characters")),
+                "unexpected error for {bad:?}: {err:?}"
             );
         }
     }
@@ -1101,7 +1203,10 @@ mod tests {
         let non_utf8 = Path::new(OsStr::from_bytes(b"/opt/\xff/mdx"));
         let err = linux_desktop_entry(non_utf8)
             .expect_err("non-UTF-8 executable path should be rejected");
-        assert!(err.contains("UTF-8"), "unexpected error: {err}");
+        assert!(
+            matches!(err, DefaultEditorError::InvalidExecutablePath { ref detail } if detail.contains("UTF-8")),
+            "unexpected error: {err:?}"
+        );
     }
 
     #[test]
