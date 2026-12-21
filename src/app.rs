@@ -187,6 +187,7 @@ pub(crate) enum UnsavedConfirmAction {
     CloseTabsToRight(u64),
     CloseWindow,
     QuitApp,
+    RestartForUpdate,
     ReloadTab(u64),
 }
 
@@ -455,6 +456,12 @@ pub(crate) enum OpenPersistPolicy {
     Batch(u64),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenScope {
+    Window,
+    AcrossWindows,
+}
+
 #[derive(Default)]
 pub(crate) struct OpenBatchState {
     pub(crate) remaining: usize,
@@ -465,6 +472,7 @@ pub(crate) enum DocumentIoJob {
     Open {
         path: PathBuf,
         window_key: String,
+        scope: OpenScope,
         persist: OpenPersistPolicy,
         text_scale: f32,
         wake_handle: Option<rune::AppHandle<State>>,
@@ -486,6 +494,7 @@ pub(crate) enum DocumentIoResult {
     Open {
         path: PathBuf,
         window_key: String,
+        scope: OpenScope,
         persist: OpenPersistPolicy,
         outcome: std::io::Result<Box<OpenDocument>>,
     },
@@ -637,6 +646,7 @@ fn execute_document_io_job(
         DocumentIoJob::Open {
             path,
             window_key,
+            scope,
             persist,
             text_scale,
             wake_handle,
@@ -654,6 +664,7 @@ fn execute_document_io_job(
                 DocumentIoResult::Open {
                     path,
                     window_key,
+                    scope,
                     persist,
                     outcome,
                 },
@@ -1420,6 +1431,17 @@ impl State {
             .any(|tab| tab.as_document().is_some_and(OpenDocument::is_dirty))
     }
 
+    pub(crate) fn has_unsaved_documents_any_window(&self) -> bool {
+        (self.is_window_open(&self.loaded_window) && self.has_unsaved_documents())
+            || self.other_windows.iter().any(|(key, slot)| {
+                self.is_window_open(key)
+                    && slot
+                        .tabs
+                        .iter()
+                        .any(|tab| tab.as_document().is_some_and(OpenDocument::is_dirty))
+            })
+    }
+
     fn snapshot_config(&self) -> settings::PersistedConfig {
         settings::PersistedConfig {
             theme: self.appearance.theme,
@@ -2057,6 +2079,12 @@ impl State {
     pub(crate) fn open_updater_indicator_dialog(&mut self, tx: &mut Tx) {
         self.settings = None;
         self.clear_overlay_focus(OverlayKind::Settings);
+        if matches!(
+            self.updater.phase,
+            updater::UpdatePhase::ReadyToRestart { .. }
+        ) {
+            self.reconcile_all_dirty_flags();
+        }
         self.push_overlay_focus(OverlayKind::UpdaterDialog, "update-indicator", true);
         self.updater.open_indicator_dialog(tx);
     }
@@ -2348,9 +2376,9 @@ impl State {
                     Vec::new()
                 }
             }
-            UnsavedConfirmAction::CloseWindow | UnsavedConfirmAction::QuitApp => {
-                self.tabs.iter().map(|t| t.id).collect()
-            }
+            UnsavedConfirmAction::CloseWindow
+            | UnsavedConfirmAction::QuitApp
+            | UnsavedConfirmAction::RestartForUpdate => self.tabs.iter().map(|t| t.id).collect(),
             UnsavedConfirmAction::ReloadTab(id) => self
                 .tabs
                 .iter()
@@ -2433,9 +2461,32 @@ impl State {
                 DocumentIoResult::Open {
                     path,
                     window_key,
+                    scope,
                     persist,
                     outcome,
                 } => {
+                    if scope == OpenScope::AcrossWindows
+                        && let Ok(ref doc) = outcome
+                        && let Some((matched_win_key, tab_idx)) =
+                            self.find_open_file_cached_across_windows(&path, doc.canonical_path())
+                    {
+                        self.with_window_slot(&matched_win_key, |s| {
+                            s.tab_context_menu = None;
+                            s.outline_drag = None;
+                            s.outline_minimap_open = false;
+                            s.commit_active_document_block();
+                            s.active = tab_idx;
+                            s.sync_active_document_text_scale();
+                            s.error = None;
+                        });
+                        self.note_window_focus(&matched_win_key);
+                        tx.focus_window(matched_win_key);
+                        if let OpenPersistPolicy::Batch(batch_id) = persist {
+                            self.complete_open_batch_item(batch_id, false);
+                        }
+                        changed = true;
+                        continue;
+                    }
                     if !self.is_window_open(&window_key) {
                         if let OpenPersistPolicy::Batch(batch_id) = persist {
                             self.complete_open_batch_item(batch_id, false);
@@ -2952,7 +3003,10 @@ impl State {
     }
 
     pub(crate) fn reconcile_dirty_flags_for(&mut self, action: UnsavedConfirmAction) {
-        if matches!(action, UnsavedConfirmAction::QuitApp) {
+        if matches!(
+            action,
+            UnsavedConfirmAction::QuitApp | UnsavedConfirmAction::RestartForUpdate
+        ) {
             self.reconcile_all_dirty_flags();
             return;
         }
@@ -2972,7 +3026,10 @@ impl State {
     }
 
     pub(crate) fn dirty_tabs_for(&self, action: UnsavedConfirmAction) -> Vec<u64> {
-        if matches!(action, UnsavedConfirmAction::QuitApp) {
+        if matches!(
+            action,
+            UnsavedConfirmAction::QuitApp | UnsavedConfirmAction::RestartForUpdate
+        ) {
             let mut ids = Vec::new();
             if self.is_window_open(&self.loaded_window) {
                 ids.extend(
@@ -3098,6 +3155,7 @@ impl State {
         self.tab_context_menu = None;
         self.outline_drag = None;
         self.outline_minimap_open = false;
+        self.drag_over = false;
         if let DocumentOrigin::File(ref path) = doc.origin
             && let Some(idx) = self.tabs.iter().position(|t| {
                 t.as_document().is_some_and(|d| {
@@ -3172,11 +3230,25 @@ pub(crate) fn load_file_with_persist_policy(
     path: &Path,
     persist: OpenPersistPolicy,
 ) -> bool {
+    load_file_with_persist_policy_and_scope(s, path, persist, OpenScope::Window)
+}
+
+pub(crate) fn load_file_with_persist_policy_and_scope(
+    s: &mut State,
+    path: &Path,
+    persist: OpenPersistPolicy,
+    scope: OpenScope,
+) -> bool {
     s.outline_drag = None;
     s.outline_minimap_open = false;
 
+    let use_async = s.should_use_async_doc_io();
+
     // Early deduplication: if this file is already open with unsaved edits in the
     // target window, activate it immediately without disk I/O or reparsing.
+    // In async mode, limit UI-thread matching to exact raw paths so canonicalization
+    // runs only on DocumentIoWorker; open_document_in_tab preserves dirty tabs on
+    // completion.
     let mut dirty_match_idx = None;
     let mut any_dirty_with_canonical = false;
     for (idx, tab) in s.tabs.iter().enumerate() {
@@ -3187,12 +3259,13 @@ pub(crate) fn load_file_with_persist_policy(
                 dirty_match_idx = Some(idx);
                 break;
             }
-            if doc.canonical_path().is_some() {
+            if !use_async && doc.canonical_path().is_some() {
                 any_dirty_with_canonical = true;
             }
         }
     }
-    if dirty_match_idx.is_none()
+    if !use_async
+        && dirty_match_idx.is_none()
         && any_dirty_with_canonical
         && let Some(target_canonical) = crate::windows::canonicalize_path(path)
     {
@@ -3218,13 +3291,14 @@ pub(crate) fn load_file_with_persist_policy(
     }
 
     let text_scale = s.effective_text_scale();
-    if s.should_use_async_doc_io() {
+    if use_async {
         if let OpenPersistPolicy::Batch(batch_id) = persist {
             s.note_open_batch_enqueued(batch_id);
         }
         let job = DocumentIoJob::Open {
             path: path.to_path_buf(),
             window_key: s.loaded_window.clone(),
+            scope,
             persist,
             text_scale,
             wake_handle: s.primary_handle.clone(),
@@ -3437,6 +3511,12 @@ pub(crate) fn execute_close_action_force(s: &mut State, action: UnsavedConfirmAc
             s.pending_after_save = None;
             s.persist_config();
             tx.quit();
+        }
+        UnsavedConfirmAction::RestartForUpdate => {
+            s.unsaved_confirm = None;
+            s.pending_after_save = None;
+            s.clear_overlay_focus(OverlayKind::UnsavedConfirm);
+            updater::confirm_restart(s, tx);
         }
         UnsavedConfirmAction::ReloadTab(id) => {
             reload_tab_from_disk_force(s, id, tx);
