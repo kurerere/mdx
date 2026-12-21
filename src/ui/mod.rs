@@ -289,7 +289,8 @@ pub(crate) fn document_area(
     body = body
         .child(outline_toggle(document, lang, k))
         .child(mode_toggle(s, document, lang, k))
-        .child(document_action_rail(s, document, lang, k));
+        .child(document_action_rail(s, document, lang, k))
+        .child(word_count_pill(document, lang, k));
     if document.find_replace.open {
         body = body.child(crate::find_replace::find_replace_bar(document, lang, k));
     }

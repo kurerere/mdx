@@ -20779,6 +20779,15 @@ let c = 3;
             doc.cached_row_offsets, expected.row_offsets,
             "cached_row_offsets mismatch after {context}"
         );
+        assert_eq!(
+            doc.cached_block_text_stats, expected.block_text_stats,
+            "cached_block_text_stats mismatch after {context}"
+        );
+        assert_eq!(
+            doc.text_stats(),
+            expected.total_text_stats,
+            "cached_text_stats mismatch after {context}"
+        );
     }
 
     #[test]

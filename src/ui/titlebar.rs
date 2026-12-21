@@ -477,6 +477,38 @@ pub(crate) fn mode_toggle(s: &State, document: &OpenDocument, lang: Language, k:
     accessible_toggle_button(button, label, source_mode, true, k, toggle_document_mode)
 }
 
+pub(crate) fn word_count_pill(document: &OpenDocument, lang: Language, k: &Kit) -> El {
+    let c = &k.c;
+    let stats = document.text_stats();
+    let minutes = stats.estimated_reading_minutes();
+    let compact = i18n::word_count_pill_label(lang, stats.words);
+    let details = i18n::word_count_details(lang, stats.words, stats.chars, minutes);
+    let fill = k.alpha(c.bg_base, 0.92);
+    let border = control_border(k);
+    let pill = row()
+        .key("word-count-pill")
+        .label(details.clone())
+        .help(details)
+        .help_side(Side::Left)
+        .pin(None, None, Some(14.0), Some(10.0))
+        .min_h(k.text_size(26.0).round().max(26.0))
+        .px(10.0)
+        .py(4.0)
+        .center()
+        .radius(8.0)
+        .fill(fill)
+        .border(1.0, border)
+        .hover(c.hover)
+        .hit()
+        .child(
+            text(compact)
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .a11y_hidden(),
+        );
+    status_region(pill)
+}
+
 struct RailButtonSpec {
     key: &'static str,
     label: &'static str,

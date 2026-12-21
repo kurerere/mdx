@@ -1008,3 +1008,32 @@ pub fn tab_words(lang: Language) -> TabWords {
         saved: t.tab_saved,
     }
 }
+
+pub fn word_count_pill_label(lang: Language, words: usize) -> String {
+    match lang {
+        Language::Zh => format!("{words} 字"),
+        Language::En => {
+            if words == 1 {
+                "1 word".to_owned()
+            } else {
+                format!("{words} words")
+            }
+        }
+    }
+}
+
+pub fn word_count_details(
+    lang: Language,
+    words: usize,
+    chars: usize,
+    reading_minutes: usize,
+) -> String {
+    match lang {
+        Language::Zh => format!("{words} 字 · {chars} 字符 · 预计阅读 {reading_minutes} 分钟"),
+        Language::En => {
+            let word_unit = if words == 1 { "word" } else { "words" };
+            let char_unit = if chars == 1 { "char" } else { "chars" };
+            format!("{words} {word_unit} · {chars} {char_unit} · {reading_minutes} min read")
+        }
+    }
+}
