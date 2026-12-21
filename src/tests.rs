@@ -2453,6 +2453,10 @@ mod suite {
             };
             assert!(handle_key(s, &ev, tx));
         });
+        rt.state.flush_document_saves_sync();
+        rt.update(|s, tx| {
+            s.apply_completed_document_saves(tx);
+        });
         rt.frame(0.0);
 
         assert!(!open_document(&rt.state).is_dirty());
@@ -6643,6 +6647,11 @@ mod suite {
         close_active_tab_button(&mut rt);
         assert!(rt.find("unsaved-confirm-save").is_some());
         click(&mut rt, "unsaved-confirm-save");
+        rt.state.flush_document_saves_sync();
+        rt.update(|s, tx| {
+            s.apply_completed_document_saves(tx);
+        });
+        rt.frame(0.0);
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "Initial\nUpdated line\n"
@@ -6733,6 +6742,11 @@ mod suite {
 
         rt.resolve_file_dialog(Some(out_a.clone())).unwrap();
         rt.frame(0.0);
+        rt.state.flush_document_saves_sync();
+        rt.update(|s, tx| {
+            s.apply_completed_document_saves(tx);
+        });
+        rt.frame(0.0);
 
         // Must have written Tab A's content, not Tab B's.
         assert_eq!(std::fs::read_to_string(&out_a).unwrap(), "Content A\n");
@@ -6745,6 +6759,11 @@ mod suite {
         });
         rt.resolve_file_dialog(Some(path_b.clone())).unwrap();
         rt.frame(0.0);
+        rt.state.flush_document_saves_sync();
+        rt.update(|s, tx| {
+            s.apply_completed_document_saves(tx);
+        });
+        rt.frame(0.0);
         assert_eq!(rt.state.tabs.len(), 1);
         assert_eq!(std::fs::read_to_string(&path_b).unwrap(), "Content A\n");
 
@@ -6752,7 +6771,11 @@ mod suite {
         let bad_target = path_b.join("cannot-create-inside-file.md");
         rt.update(|s, _| {
             let tab_id = s.active_tab().id;
-            assert!(!write_document_to_path_for_tab(s, tab_id, bad_target));
+            assert!(write_document_to_path_for_tab(s, tab_id, bad_target));
+        });
+        rt.state.flush_document_saves_sync();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_document_saves(tx));
             assert!(s.error.is_some());
         });
         assert_eq!(std::fs::read_to_string(&path_b).unwrap(), "Content A\n");
@@ -12464,6 +12487,454 @@ let c = 3;
         assert!(
             cursor > 0 && cursor < "Alpha beta gamma delta epsilon.".len(),
             "cursor at 200% scale should land inside the paragraph text, got {cursor}"
+        );
+    }
+
+    #[test]
+    fn fingerprint_snapshot_write_io_matches_compute_and_block_store_output() {
+        use crate::doc_store::{FingerprintSnapshot, write_io_str_with_ending};
+
+        // 1. Source mode (LF and CRLF)
+        let source_text = "# Heading\n\nParagraph line 1\nParagraph line 2\n";
+        for ending in [LineEnding::Lf, LineEnding::CrLf] {
+            let snap = FingerprintSnapshot::Source {
+                text: source_text.to_owned(),
+                line_ending: ending,
+            };
+            let (out, fp) = snap.write_io(Vec::new()).expect("write_io source");
+            let expected =
+                write_io_str_with_ending(Vec::new(), source_text, ending).expect("expected");
+            assert_eq!(out, expected);
+            assert_eq!(fp, snap.compute());
+        }
+
+        // 2. UntouchedRaw preview document
+        let raw_md = "# Raw Title\r\n\r\nBody paragraph.\r\n";
+        let untouched = OpenDocument::file(raw_md.to_owned(), PathBuf::from("raw.md"));
+        let snap = untouched.fingerprint_snapshot();
+        assert!(matches!(snap, FingerprintSnapshot::UntouchedRaw { .. }));
+        let (out, fp) = snap.write_io(Vec::new()).expect("write_io untouched");
+        assert_eq!(out, raw_md.as_bytes());
+        assert_eq!(fp, snap.compute());
+
+        // 3. Touched Blocks preview document (LF and CRLF)
+        let rich_md = "# Title\n\nFirst para.\n\n- Bullet 1\n- Bullet 2\n\n1. One\n2. Two\n\n[ref]: https://example.com\n";
+        for ending in [LineEnding::Lf, LineEnding::CrLf] {
+            let mut doc = OpenDocument::file(rich_md.to_owned(), PathBuf::from("blocks.md"));
+            doc.line_ending = ending;
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(1) {
+                edit.text.push_str(" Edited.");
+            }
+            doc.mark_blocks_modified();
+            let snap = doc.fingerprint_snapshot();
+            assert!(matches!(snap, FingerprintSnapshot::Blocks { .. }));
+            let (out, fp) = snap.write_io(Vec::new()).expect("write_io blocks");
+            let expected = doc
+                .blocks
+                .write_markdown_io_with_ending(Vec::new(), ending)
+                .expect("expected blocks");
+            assert_eq!(out, expected);
+            assert_eq!(fp, snap.compute());
+        }
+    }
+
+    #[test]
+    fn document_save_worker_offloads_save_without_ui_thread_sync_all() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("offload.md");
+        let save_as_path = dir.path().join("offload-as.md");
+        std::fs::write(&path, "# Start\n\nOriginal.\n").expect("seed");
+
+        let mut s = State::default();
+        load_file(&mut s, &path);
+        {
+            let doc = s.active_document_mut().expect("active doc");
+            doc.switch_to_source();
+            doc.edit.text.push_str("Edited via Ctrl+S.\n");
+            doc.edit_rev += 1;
+            doc.cached_dirty = true;
+        }
+
+        let ui_thread = std::thread::current().id();
+        let sync_before = document_save_sync_all_count_on_current_thread();
+        assert!(!s.doc_save_worker.has_worker());
+
+        // save_active_document enqueues onto background worker with zero UI-thread sync_all.
+        let mut tx = Tx::default();
+        save_active_document(&mut s, &mut tx);
+        assert_eq!(
+            document_save_sync_all_count_on_current_thread(),
+            sync_before,
+            "save_active_document must not run sync_all on UI thread"
+        );
+        assert!(
+            s.doc_save_worker.has_worker(),
+            "DocumentSaveWorker should spawn lazily on first save"
+        );
+
+        s.doc_save_worker.flush();
+        assert_eq!(
+            document_save_sync_all_count_on_current_thread(),
+            sync_before,
+            "sync_all must execute on worker thread, not UI thread"
+        );
+        assert_ne!(
+            s.doc_save_worker.last_worker_thread_id(),
+            Some(ui_thread),
+            "save must complete off the UI thread"
+        );
+        assert!(s.apply_completed_document_saves(&mut tx));
+        assert!(!s.active_document().expect("doc").is_dirty());
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read saved"),
+            "# Start\n\nOriginal.\nEdited via Ctrl+S.\n"
+        );
+
+        // save_dialog_result_for_tab also enqueues without UI-thread sync_all.
+        let tab_id = s.active_tab().id;
+        save_dialog_result_for_tab(&mut s, tab_id, Ok(Some(save_as_path.clone())), &mut tx);
+        assert_eq!(
+            document_save_sync_all_count_on_current_thread(),
+            sync_before,
+            "save_dialog_result_for_tab must not run sync_all on UI thread"
+        );
+        s.doc_save_worker.flush();
+        assert!(s.apply_completed_document_saves(&mut tx));
+        assert_eq!(
+            std::fs::read_to_string(&save_as_path).expect("read save-as"),
+            "# Start\n\nOriginal.\nEdited via Ctrl+S.\n"
+        );
+    }
+
+    #[test]
+    fn document_save_worker_coalesces_same_path_and_preserves_distinct_path_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path_a = dir.path().join("a.md");
+        let path_b = dir.path().join("b.md");
+        std::fs::write(&path_a, "v0\n").expect("seed a");
+
+        let mut s = State::default();
+        load_file(&mut s, &path_a);
+        let tab_id = s.active_tab().id;
+
+        // Rapid consecutive saves to the same (tab_id, path_a) followed by Save As to path_b.
+        for rev in 1..=8 {
+            let doc = s.active_document_mut().expect("doc");
+            doc.switch_to_source();
+            doc.edit.text = format!("version-{rev}\n");
+            doc.edit_rev = rev;
+            doc.cached_dirty = true;
+            assert!(write_document_to_path_for_tab(
+                &mut s,
+                tab_id,
+                path_a.clone()
+            ));
+        }
+        {
+            let doc = s.active_document_mut().expect("doc");
+            doc.edit.text = "version-b\n".to_owned();
+            doc.edit_rev = 9;
+            doc.cached_dirty = true;
+        }
+        assert!(write_document_to_path_for_tab(
+            &mut s,
+            tab_id,
+            path_b.clone()
+        ));
+
+        s.doc_save_worker.flush();
+        let mut tx = Tx::default();
+        assert!(s.apply_completed_document_saves(&mut tx));
+
+        assert_eq!(
+            std::fs::read_to_string(&path_a).expect("read a"),
+            "version-8\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path_b).expect("read b"),
+            "version-b\n"
+        );
+        let doc = s.active_document().expect("doc");
+        assert_eq!(doc.path(), Some(path_b.as_path()));
+        assert!(!doc.is_dirty());
+        assert!(
+            s.doc_save_worker.jobs_completed() <= 9,
+            "completed jobs should never exceed enqueued count"
+        );
+    }
+
+    #[test]
+    fn concurrent_edit_during_in_flight_save_keeps_tab_dirty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("concurrent.md");
+        std::fs::write(&path, "initial\n").expect("seed");
+
+        let mut s = State::default();
+        load_file(&mut s, &path);
+        let tab_id = s.active_tab().id;
+
+        {
+            let doc = s.active_document_mut().expect("doc");
+            doc.switch_to_source();
+            doc.edit.text = "revision-1\n".to_owned();
+            doc.edit_rev = 1;
+            doc.cached_dirty = true;
+        }
+        assert!(write_document_to_path_for_tab(&mut s, tab_id, path.clone()));
+
+        // Edit the document before applying the completed save for revision-1.
+        {
+            let doc = s.active_document_mut().expect("doc");
+            doc.edit.text = "revision-2-unsaved\n".to_owned();
+            doc.edit_rev = 2;
+            doc.cached_dirty = true;
+        }
+
+        s.doc_save_worker.flush();
+        let mut tx = Tx::default();
+        assert!(s.apply_completed_document_saves(&mut tx));
+
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "revision-1\n"
+        );
+        let doc = s.active_document().expect("doc");
+        assert_eq!(
+            doc.saved_fingerprint,
+            crate::doc_store::ContentFingerprint::of_str("revision-1\n")
+        );
+        assert!(
+            doc.is_dirty(),
+            "tab must remain dirty because edit_rev advanced while save was in flight"
+        );
+        assert_eq!(doc.saved_rev, None);
+    }
+
+    #[test]
+    fn continue_pending_save_and_close_handles_multi_tab_untitled_and_error_abort() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p1 = dir.path().join("t1.md");
+        let p2 = dir.path().join("t2.md");
+        let p_untitled = dir.path().join("untitled-saved.md");
+        std::fs::write(&p1, "one\n").expect("seed 1");
+        std::fs::write(&p2, "two\n").expect("seed 2");
+
+        // 1. Multi-tab file-backed + untitled close flow
+        let mut s = State::default();
+        load_file(&mut s, &p1);
+        load_file(&mut s, &p2);
+        open_blank_document(&mut s);
+        for (idx, tab) in s.tabs.iter_mut().enumerate() {
+            if let Some(doc) = tab.as_document_mut() {
+                doc.switch_to_source();
+                doc.edit.text = format!("edited-{idx}\n");
+                doc.edit_rev += 1;
+                doc.cached_dirty = true;
+            }
+        }
+        let untitled_id = s.tabs[2].id;
+        let sync_before = document_save_sync_all_count_on_current_thread();
+
+        let mut tx = Tx::default();
+        continue_pending_save_and_close(&mut s, UnsavedConfirmAction::CloseWindow, &mut tx);
+        assert_eq!(
+            document_save_sync_all_count_on_current_thread(),
+            sync_before,
+            "continue_pending_save_and_close must not run sync_all on UI thread"
+        );
+        let pending = s
+            .pending_after_save
+            .as_ref()
+            .expect("pending_after_save active");
+        assert_eq!(pending.waiting_saves.len(), 2);
+        assert!(!pending.awaiting_save_as);
+
+        // After file-backed saves finish, state machine prompts Save As for the untitled tab.
+        s.doc_save_worker.flush();
+        assert!(s.apply_completed_document_saves(&mut tx));
+        assert_eq!(std::fs::read_to_string(&p1).expect("p1"), "edited-0\n");
+        assert_eq!(std::fs::read_to_string(&p2).expect("p2"), "edited-1\n");
+        let pending = s
+            .pending_after_save
+            .as_ref()
+            .expect("awaiting save-as for untitled");
+        assert!(pending.waiting_saves.is_empty());
+        assert!(pending.awaiting_save_as);
+        assert_eq!(s.active_tab().id, untitled_id);
+
+        // Resolving Save As enqueues untitled save; completing it finishes CloseWindow.
+        save_dialog_result_for_tab(&mut s, untitled_id, Ok(Some(p_untitled.clone())), &mut tx);
+        s.doc_save_worker.flush();
+        assert!(s.apply_completed_document_saves(&mut tx));
+        assert_eq!(
+            std::fs::read_to_string(&p_untitled).expect("untitled"),
+            "edited-2\n"
+        );
+        assert!(s.pending_after_save.is_none());
+
+        // 2. I/O error on one tab aborts pending close and sets error banner.
+        let mut s_err = State::default();
+        let bad_path = p1.join("cannot-write-inside-file.md");
+        s_err.open_document_in_tab(OpenDocument::file("ok\n".to_owned(), p2.clone()));
+        s_err.open_document_in_tab(OpenDocument::file("bad\n".to_owned(), bad_path));
+        for tab in &mut s_err.tabs {
+            if let Some(doc) = tab.as_document_mut() {
+                doc.switch_to_source();
+                doc.edit.text.push_str("dirty\n");
+                doc.edit_rev += 1;
+                doc.cached_dirty = true;
+            }
+        }
+        let close_tab_id = s_err.tabs[0].id;
+        let mut tx_err = Tx::default();
+        continue_pending_save_and_close(
+            &mut s_err,
+            UnsavedConfirmAction::CloseOtherTabs(close_tab_id),
+            &mut tx_err,
+        );
+        s_err.doc_save_worker.flush();
+        assert!(s_err.apply_completed_document_saves(&mut tx_err));
+        assert!(s_err.error.is_some(), "I/O error must surface error banner");
+        assert!(
+            s_err.pending_after_save.is_none(),
+            "pending close must be cancelled on I/O error"
+        );
+        assert_eq!(s_err.tabs.len(), 2, "tabs must remain open when save fails");
+    }
+
+    #[test]
+    fn document_save_worker_drop_and_flush_handle_drain_accepted_saves() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p_flush = dir.path().join("flush.md");
+        let p_drop = dir.path().join("drop.md");
+        std::fs::write(&p_flush, "old\n").expect("seed flush");
+        std::fs::write(&p_drop, "old\n").expect("seed drop");
+
+        // Flush handle waits for in-flight save.
+        let mut s = State::default();
+        load_file(&mut s, &p_flush);
+        {
+            let doc = s.active_document_mut().expect("doc");
+            doc.switch_to_source();
+            doc.edit.text = "flushed-content\n".to_owned();
+            doc.edit_rev += 1;
+            doc.cached_dirty = true;
+        }
+        let handle = s.doc_save_flush_handle();
+        let tab_id = s.active_tab().id;
+        assert!(write_document_to_path_for_tab(
+            &mut s,
+            tab_id,
+            p_flush.clone()
+        ));
+        handle.flush();
+        assert_eq!(
+            std::fs::read_to_string(&p_flush).expect("read flush"),
+            "flushed-content\n"
+        );
+
+        // Dropping State drains accepted saves without explicit flush.
+        {
+            let mut s_drop = State::default();
+            load_file(&mut s_drop, &p_drop);
+            {
+                let doc = s_drop.active_document_mut().expect("doc");
+                doc.switch_to_source();
+                doc.edit.text = "drained-on-drop\n".to_owned();
+                doc.edit_rev += 1;
+                doc.cached_dirty = true;
+            }
+            let tid = s_drop.active_tab().id;
+            assert!(write_document_to_path_for_tab(
+                &mut s_drop,
+                tid,
+                p_drop.clone()
+            ));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&p_drop).expect("read drop"),
+            "drained-on-drop\n"
+        );
+    }
+
+    #[test]
+    fn bench_document_save_latency_median() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let two_mib_md = generate_markdown_of_size(2 * 1024 * 1024);
+        let one_mib_md = generate_markdown_of_size(1024 * 1024);
+
+        let single_path = dir.path().join("single-2mib.md");
+        std::fs::write(&single_path, &two_mib_md).expect("seed 2mib");
+
+        let sync_before = document_save_sync_all_count_on_current_thread();
+
+        let mut single_ui_ms = Vec::with_capacity(10);
+        let mut single_total_ms = Vec::with_capacity(10);
+        for run in 0..10 {
+            let mut s = State::default();
+            load_file(&mut s, &single_path);
+            let doc = s.active_document_mut().expect("active doc");
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(1) {
+                edit.text.push_str(&format!(" edit-{run}"));
+            }
+            doc.mark_blocks_modified();
+            let mut tx = Tx::default();
+            let t0 = std::time::Instant::now();
+            save_active_document(&mut s, &mut tx);
+            single_ui_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            s.doc_save_worker.flush();
+            assert!(s.apply_completed_document_saves(&mut tx));
+            single_total_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            assert!(!s.active_document().expect("doc").is_dirty());
+        }
+        single_ui_ms.sort_by(|a, b| a.total_cmp(b));
+        single_total_ms.sort_by(|a, b| a.total_cmp(b));
+        let single_ui_median = single_ui_ms[single_ui_ms.len() / 2];
+        let single_total_median = single_total_ms[single_total_ms.len() / 2];
+
+        let mut multi_paths = Vec::with_capacity(5);
+        for i in 0..5 {
+            let p = dir.path().join(format!("multi-1mib-{i}.md"));
+            std::fs::write(&p, &one_mib_md).expect("seed 1mib");
+            multi_paths.push(p);
+        }
+
+        let mut multi_ui_ms = Vec::with_capacity(10);
+        let mut multi_total_ms = Vec::with_capacity(10);
+        for run in 0..10 {
+            let mut s = State::default();
+            for p in &multi_paths {
+                load_file(&mut s, p);
+            }
+            for tab in &mut s.tabs {
+                if let Some(doc) = tab.as_document_mut() {
+                    if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(1) {
+                        edit.text.push_str(&format!(" edit-{run}"));
+                    }
+                    doc.mark_blocks_modified();
+                }
+            }
+            let mut tx = Tx::default();
+            let t0 = std::time::Instant::now();
+            continue_pending_save_and_close(&mut s, UnsavedConfirmAction::CloseWindow, &mut tx);
+            multi_ui_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            s.doc_save_worker.flush();
+            assert!(s.apply_completed_document_saves(&mut tx));
+            multi_total_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            assert!(s.pending_after_save.is_none());
+        }
+        multi_ui_ms.sort_by(|a, b| a.total_cmp(b));
+        multi_total_ms.sort_by(|a, b| a.total_cmp(b));
+        let multi_ui_median = multi_ui_ms[multi_ui_ms.len() / 2];
+        let multi_total_median = multi_total_ms[multi_total_ms.len() / 2];
+
+        assert_eq!(
+            document_save_sync_all_count_on_current_thread(),
+            sync_before,
+            "benchmark runs must not execute sync_all on UI thread"
+        );
+        eprintln!(
+            "BENCH POST-FIX (median of 10): 2MiB save_active_document ui={single_ui_median:.3}ms total={single_total_median:.3}ms | 5x1MiB continue_pending_save_and_close ui={multi_ui_median:.3}ms total={multi_total_median:.3}ms"
         );
     }
 }

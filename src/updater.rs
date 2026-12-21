@@ -618,6 +618,7 @@ pub fn confirm_restart(s: &mut State, tx: &mut Tx) {
     let prev_pending = s.pending_changelog.replace(pending);
     s.persist_config();
     let config_flush = s.config_flush_handle();
+    let doc_save_flush = s.doc_save_flush_handle();
 
     let worker_staging_lock = if !is_windows_installer_payload(&staged_binary) {
         // Move the staging dir lock onto the worker so it remains held while config flushes
@@ -636,6 +637,7 @@ pub fn confirm_restart(s: &mut State, tx: &mut Tx) {
     let spawn_res = std::thread::Builder::new()
         .name("mdx-update-restart".to_owned())
         .spawn(move || {
+            doc_save_flush.flush();
             config_flush.flush();
             drop(worker_staging_lock);
 

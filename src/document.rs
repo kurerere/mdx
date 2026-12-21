@@ -520,6 +520,16 @@ impl OpenDocument {
         self.dirty_reconcile_pending || self.dirty_reconcile_in_flight.is_some()
     }
 
+    pub(crate) fn fingerprint_snapshot(&self) -> FingerprintSnapshot {
+        match self.mode {
+            DocumentMode::Source => FingerprintSnapshot::Source {
+                text: self.edit.text.clone(),
+                line_ending: self.line_ending,
+            },
+            DocumentMode::Preview => self.blocks.fingerprint_snapshot(self.line_ending),
+        }
+    }
+
     pub(crate) fn prepare_async_dirty_reconcile(&mut self) -> (u64, u64, FingerprintSnapshot) {
         self.dirty_reconcile_gen = self.dirty_reconcile_gen.wrapping_add(1);
         let edit_rev = self.edit_rev;
@@ -527,13 +537,7 @@ impl OpenDocument {
         self.dirty_reconcile_pending = false;
         self.dirty_reconcile_at = None;
         self.dirty_reconcile_in_flight = Some((edit_rev, generation));
-        let snapshot = match self.mode {
-            DocumentMode::Source => FingerprintSnapshot::Source {
-                text: self.edit.text.clone(),
-                line_ending: self.line_ending,
-            },
-            DocumentMode::Preview => self.blocks.fingerprint_snapshot(self.line_ending),
-        };
+        let snapshot = self.fingerprint_snapshot();
         (edit_rev, generation, snapshot)
     }
 

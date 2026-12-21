@@ -7,8 +7,8 @@ use rune::{
 use rune_kit::shell::{TabDragState, TabTearMove, TabTearOut};
 
 use crate::app::{
-    DEFAULT_WINDOW_SIZE, MIN_WINDOW_SIZE, OpenPersistPolicy, OutlineDragState, State,
-    TITLEBAR_HEIGHT, Tab, TabContextMenuState, UnsavedConfirmAction, handle_close_request,
+    DEFAULT_WINDOW_SIZE, MIN_WINDOW_SIZE, OpenPersistPolicy, OutlineDragState, PendingAfterSave,
+    State, TITLEBAR_HEIGHT, Tab, TabContextMenuState, UnsavedConfirmAction, handle_close_request,
     handle_window_placement, load_file_with_persist_policy, logical_window_size, poll_app,
 };
 use crate::document::OpenDocument;
@@ -26,7 +26,7 @@ pub(crate) struct WindowSlot {
     pub(crate) outline_drag: Option<OutlineDragState>,
     pub(crate) outline_minimap_open: bool,
     pub(crate) unsaved_confirm: Option<UnsavedConfirmAction>,
-    pub(crate) pending_after_save: Option<UnsavedConfirmAction>,
+    pub(crate) pending_after_save: Option<PendingAfterSave>,
     pub(crate) settings: Option<SettingsDialogState>,
     pub(crate) drag_over: bool,
     pub(crate) error: Option<String>,
