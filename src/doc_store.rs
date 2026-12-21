@@ -27,11 +27,17 @@ pub(crate) const MAX_CACHED_SEARCH_BYTES: usize = 2 * 1024 * 1024;
 #[cfg(test)]
 thread_local! {
     static RECORD_PARSE_ON_THREAD: Cell<usize> = const { Cell::new(0) };
+    static RECORD_ALL_ROW_HEIGHTS_ON_THREAD: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
 pub(crate) fn block_store_parse_count_on_current_thread() -> usize {
     RECORD_PARSE_ON_THREAD.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn block_store_all_row_heights_count_on_current_thread() -> usize {
+    RECORD_ALL_ROW_HEIGHTS_ON_THREAD.with(Cell::get)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1783,6 +1789,8 @@ impl BlockStore {
     }
 
     pub(crate) fn all_row_heights(&self, scale: f32) -> Vec<f32> {
+        #[cfg(test)]
+        RECORD_ALL_ROW_HEIGHTS_ON_THREAD.with(|c| c.set(c.get() + 1));
         (0..self.slots.len())
             .map(|i| self.estimate_slot_height(i, false, scale))
             .collect()
