@@ -2,13 +2,13 @@ use crate::app::*;
 use crate::document::*;
 use crate::i18n;
 use crate::i18n::{Language, strings, tab_words};
-use crate::input::toggle_document_mode;
+use crate::input::{toggle_document_mode, toggle_outline};
 use crate::settings::SETTINGS_ICON;
 use crate::shortcuts::ShortcutAction;
 use crate::ui::*;
 use crate::updater;
 use crate::windows::{detach_tab_to_new_window, handle_tab_tear_move, handle_tab_tear_out};
-use rune::{ChromeInsets, Cx, El, Key, Side, Tx, col, icon, row, text};
+use rune::{ChromeInsets, Cx, El, Key, Side, Tx, col, icon, row};
 use rune_kit::shell::{
     TabItem, TabItemStatus, TabOrientation, TabOverflow, TabReorder, TabStrip, TearOutSpec,
     WindowTitlebar,
@@ -624,15 +624,17 @@ pub(crate) fn document_action_rail(
         .child(reload_btn)
 }
 
-pub(crate) fn outline_toggle(document: &OpenDocument, lang: Language, k: &Kit) -> El {
+pub(crate) fn outline_toggle(s: &State, document: &OpenDocument, lang: Language, k: &Kit) -> El {
     let t = strings(lang);
     let c = &k.c;
-    let fill = if document.outline_open {
+    let open = document.outline_open;
+    let fill = if open {
         c.layer_02
     } else {
-        k.alpha(c.page, 0.88)
+        k.alpha(c.bg_base, 0.92)
     };
-    let button = row()
+    let border = control_border(k);
+    let mut button = row()
         .key("outline-toggle")
         .help(t.outline)
         .help_side(Side::Right)
@@ -640,34 +642,19 @@ pub(crate) fn outline_toggle(document: &OpenDocument, lang: Language, k: &Kit) -
         .w(32.0)
         .h(32.0)
         .center()
-        .radius(6.0)
+        .radius(8.0)
         .fill(fill)
+        .border(1.0, border)
         .hover(c.hover)
         .press(c.pressed)
         .child(
-            text("☰")
-                .font(k.ty.ui_medium)
-                .color(c.icon_muted)
+            icon(&OUTLINE_ICON, 16.0)
+                .color(if open { c.text_base } else { c.icon_muted })
                 .a11y_hidden(),
         );
-    accessible_expandable_button(
-        button,
-        t.outline,
-        document.outline_open,
-        true,
-        k,
-        |s: &mut State, tx: &mut Tx| {
-            s.outline_drag = None;
-            s.reset_outline_minimap_state();
-            if let Some(document) = s.active_document_mut() {
-                if document.mode == DocumentMode::Source {
-                    document.switch_to_preview();
-                    document.outline_open = true;
-                    tx.instant();
-                } else {
-                    document.outline_open = !document.outline_open;
-                }
-            }
-        },
-    )
+    let help_keys = s.shortcuts.help_keys(ShortcutAction::ToggleOutline);
+    if !help_keys.is_empty() {
+        button = button.help_keys(help_keys);
+    }
+    accessible_expandable_button(button, t.outline, open, true, k, toggle_outline)
 }

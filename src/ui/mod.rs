@@ -122,6 +122,12 @@ pub(crate) static REFRESH_ICON: Icon = Icon {
     ),
 };
 
+pub(crate) static OUTLINE_ICON: Icon = Icon {
+    name: "mdx-outline",
+    view: 24.0,
+    body: r#"<path d="M4 6.5H20M4 12H15M4 17.5H18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 pub(crate) fn vertical_rule(k: &Kit) -> El {
     el().w(1.0).h_full().fill(k.c.border_muted)
 }
@@ -233,7 +239,6 @@ pub(crate) fn document_area(
                     tab_id,
                     document.structure_rev,
                     outline_w,
-                    body_w,
                     lang,
                     k,
                 ))
@@ -287,11 +292,13 @@ pub(crate) fn document_area(
         ));
     }
     body = body
-        .child(outline_toggle(document, lang, k))
+        .child(outline_toggle(s, document, lang, k))
         .child(mode_toggle(s, document, lang, k))
         .child(document_action_rail(s, document, lang, k));
     if document.find_replace.open {
-        body = body.child(crate::find_replace::find_replace_bar(document, lang, k));
+        body = body.child(crate::find_replace::find_replace_bar(
+            document, pane_w, lang, k,
+        ));
     }
     if dragging_outline {
         body = body.child(

@@ -8,7 +8,7 @@ use rune::{
     Color, Cursor, Curve, Easing, El, GrowthSpec, Key, Orientation, Phase, ScrollSpec, Spring,
     SpringPair, Transition, Tx, Vec2, col, el, memo, row, text,
 };
-use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar, glyphs};
+use rune_kit::{Kit, ScrollBar};
 
 pub(crate) const OUTLINE_PANEL_WIDTH: f32 = 236.0;
 pub(crate) const OUTLINE_MIN_WIDTH: f32 = 160.0;
@@ -43,13 +43,11 @@ pub(crate) fn outline_surface_bg(k: &Kit) -> Color {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn outline_panel(
     headings: &[Heading],
     tab_id: u64,
     structure_rev: u64,
     width: f32,
-    body_w: f32,
     lang: Language,
     k: &Kit,
 ) -> El {
@@ -175,64 +173,6 @@ pub(crate) fn outline_panel(
             )
     };
 
-    let clamped_w = clamp_outline_width(width, body_w);
-    let max_w = outline_max_width(body_w);
-    let at_min = clamped_w <= OUTLINE_MIN_WIDTH + 0.5;
-    let at_max = clamped_w >= max_w - 0.5;
-
-    let width_controls = row()
-        .gap(2.0)
-        .center_y()
-        .child(
-            IconButton::new(&glyphs::CHEVRON_LEFT)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Regular)
-                .label(t.outline_narrower)
-                .help(t.outline_narrower)
-                .disabled(at_min)
-                .on_press(move |s: &mut State, tx: &mut Tx| {
-                    s.outline_drag = None;
-                    s.outline_width =
-                        clamp_outline_width(s.outline_width - OUTLINE_KEY_STEP, body_w);
-                    s.persist_config();
-                    tx.instant();
-                })
-                .build(k)
-                .key("outline-narrower"),
-        )
-        .child(
-            IconButton::new(&glyphs::CHEVRON_RIGHT)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Regular)
-                .label(t.outline_wider)
-                .help(t.outline_wider)
-                .disabled(at_max)
-                .on_press(move |s: &mut State, tx: &mut Tx| {
-                    s.outline_drag = None;
-                    s.outline_width =
-                        clamp_outline_width(s.outline_width + OUTLINE_KEY_STEP, body_w);
-                    s.persist_config();
-                    tx.instant();
-                })
-                .build(k)
-                .key("outline-wider"),
-        )
-        .child(
-            IconButton::new(&crate::ui::REFRESH_ICON)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Regular)
-                .label(t.outline_reset_width)
-                .help(t.outline_reset_width)
-                .on_press(move |s: &mut State, tx: &mut Tx| {
-                    s.outline_drag = None;
-                    s.outline_width = clamp_outline_width(OUTLINE_PANEL_WIDTH, body_w);
-                    s.persist_config();
-                    tx.instant();
-                })
-                .build(k)
-                .key("outline-reset-width"),
-        );
-
     col()
         .key("outline-panel")
         .w(width)
@@ -254,8 +194,7 @@ pub(crate) fn outline_panel(
                         .truncate()
                         .grow(1.0)
                         .min_w(0.0),
-                )
-                .child(width_controls),
+                ),
         )
         .child(
             col()
