@@ -2,7 +2,9 @@ use crate::app::*;
 use crate::i18n::strings;
 use crate::shortcuts::ShortcutAction;
 use crate::ui::*;
-use rune::{Color, Cursor, El, Icon, ScrollSpec, TextStyle, col, el, icon, row, text};
+use rune::{
+    Color, Cursor, El, Icon, IntoPressHandler, ScrollSpec, TextStyle, col, el, icon, row, text,
+};
 use rune_kit::{Kit, ScrollBar, glyphs};
 
 pub(crate) fn empty_surface_tokens(k: &Kit) -> (Color, Color, Color) {
@@ -72,13 +74,13 @@ pub(crate) fn empty_shortcut_badge(
         )
 }
 
-pub(crate) fn empty_secondary_button(
+pub(crate) fn empty_secondary_button<M>(
     k: &Kit,
     key: &str,
     glyph: &'static Icon,
     label: &str,
     shortcut_text: Option<String>,
-    on_press: fn(&mut State),
+    on_press: impl IntoPressHandler<M>,
 ) -> El {
     let c = &k.c;
     let (hairline, soft_surface, hover_border) = empty_surface_tokens(k);
@@ -197,6 +199,16 @@ pub(crate) fn empty_state(s: &State, k: &Kit) -> El {
         }
         let open_btn = k.focus_ring(open_btn, 2.0, 2.0);
 
+        let open_folder_shortcut = s.shortcuts.label(ShortcutAction::OpenFolder);
+        let open_folder_btn = empty_secondary_button(
+            k,
+            "open-folder-button",
+            &glyphs::FOLDER,
+            t.open_folder,
+            (!open_folder_shortcut.is_empty()).then_some(open_folder_shortcut),
+            request_open_folder,
+        );
+
         let new_shortcut = s.shortcuts.label(ShortcutAction::NewDocument);
         let new_btn = empty_secondary_button(
             k,
@@ -212,6 +224,7 @@ pub(crate) fn empty_state(s: &State, k: &Kit) -> El {
             .w(260.0)
             .gap(8.0)
             .child(open_btn)
+            .child(open_folder_btn)
             .child(new_btn);
 
         let hero_logo = row()
