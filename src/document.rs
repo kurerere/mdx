@@ -3,7 +3,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::app::{TITLEBAR_HEIGHT, file_name, scaled_titlebar_height};
+use crate::app::{State, TITLEBAR_HEIGHT, file_name, scaled_titlebar_height};
 use crate::blocks::{self, FenceKind};
 use crate::code_lang::CodeLangPickerState;
 use crate::doc_store::{
@@ -23,7 +23,7 @@ use crate::ui::outline::OUTLINE_SCROLL_SPY_OFFSET;
 use crate::{history, mermaid, selection};
 #[cfg(test)]
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
-use rune::{Align, Drag, MarkRange, Phase, RichStyle, TextEdit, Tx};
+use rune::{Align, Drag, Mark, MarkRange, Phase, RichStyle, TextEdit, Tx};
 use rune_kit::Kit;
 
 pub(crate) const COLLAPSED_CODE_HEIGHT: f32 = 176.0;
@@ -39,6 +39,85 @@ pub(crate) const MERMAID_PREVIEW_DEBOUNCE_SECS: f64 = 0.200;
 pub(crate) struct MermaidPreviewDebounce {
     pub(crate) committed_rev: u64,
     pub(crate) due: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LinkTarget {
+    ExternalUrl(String),
+    LocalMarkdown(PathBuf),
+}
+
+pub(crate) fn link_at_offset(edit: &TextEdit, offset: usize) -> Option<&str> {
+    edit.marks().iter().find_map(|m| match &m.mark {
+        Mark::Link(url) if m.range().contains(&offset) => Some(url.as_str()),
+        _ => None,
+    })
+}
+
+pub(crate) fn resolve_link_target(
+    raw_url: &str,
+    active_doc_path: Option<&Path>,
+) -> Option<LinkTarget> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    let prefix = match trimmed.find(['/', '?', '#']) {
+        Some(idx) => &trimmed[..idx],
+        None => trimmed,
+    };
+    if let Some(colon_idx) = prefix.find(':') {
+        let scheme = &prefix[..colon_idx];
+        if scheme.eq_ignore_ascii_case("http")
+            || scheme.eq_ignore_ascii_case("https")
+            || scheme.eq_ignore_ascii_case("mailto")
+        {
+            return Some(LinkTarget::ExternalUrl(trimmed.to_owned()));
+        }
+        return None;
+    }
+    let path_part = match trimmed.find(['?', '#']) {
+        Some(idx) => &trimmed[..idx],
+        None => trimmed,
+    };
+    if path_part.is_empty() || path_part.starts_with("//") {
+        return None;
+    }
+    let rel_path = Path::new(path_part);
+    if rel_path.is_absolute() {
+        return None;
+    }
+    let is_markdown = rel_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"));
+    if !is_markdown {
+        return None;
+    }
+    let base_dir = active_doc_path?.parent()?;
+    let resolved = base_dir.join(rel_path);
+    if !resolved.is_file() {
+        return None;
+    }
+    let canonical = crate::windows::canonicalize_path(&resolved).unwrap_or(resolved);
+    Some(LinkTarget::LocalMarkdown(canonical))
+}
+
+pub(crate) fn open_link(s: &mut State, raw_url: &str, tx: &mut Tx) -> bool {
+    let active_path = s.active_document().and_then(OpenDocument::path);
+    let Some(target) = resolve_link_target(raw_url, active_path) else {
+        return false;
+    };
+    match target {
+        LinkTarget::ExternalUrl(url) => {
+            let _ = tx.open_url(&url);
+            true
+        }
+        LinkTarget::LocalMarkdown(path) => {
+            crate::windows::handle_open_files(s, &[path], tx);
+            true
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3152,6 +3231,59 @@ impl OpenDocument {
                     }
                 }
             })
+    }
+
+    pub(crate) fn focused_link_at_window_point(
+        &self,
+        wx: f32,
+        wy: f32,
+        sans: &str,
+        mono: &str,
+        rich_style: RichStyle,
+        k: &Kit,
+    ) -> Option<String> {
+        let focused_id = self.focused_block?;
+        if let Some(rect) = self.rich_field_window_rect(focused_id)
+            && wx >= rect[0]
+            && wx <= rect[0] + rect[2]
+            && wy >= rect[1]
+            && wy <= rect[1] + rect[3]
+        {
+            let target = self.hit_test_doc_point(wx, wy, sans, mono, rich_style, k)?;
+            if target.block_id != focused_id {
+                return None;
+            }
+            return self
+                .blocks
+                .with_block_by_id(focused_id, self.focused_block, |b| {
+                    b.rich_edit()
+                        .and_then(|edit| link_at_offset(edit, target.offset))
+                        .map(str::to_owned)
+                })
+                .flatten();
+        }
+        let (r, c) = self
+            .blocks
+            .with_block_by_id(focused_id, self.focused_block, |b| match b {
+                EditorBlock::Table { table, .. } => Some(table.active_cell),
+                _ => None,
+            })
+            .flatten()?;
+        let rect = self.table_cell_window_rect(focused_id, r, c)?;
+        if wx < rect[0] || wx > rect[0] + rect[2] || wy < rect[1] || wy > rect[1] + rect[3] {
+            return None;
+        }
+        let offset = self
+            .hit_test_table_cell_offset(focused_id, r, c, rect, wx, wy, sans, mono, rich_style, k);
+        self.blocks
+            .with_block_by_id(focused_id, self.focused_block, |b| match b {
+                EditorBlock::Table { table, .. } => table
+                    .cell(r, c)
+                    .and_then(|cell| link_at_offset(cell, offset))
+                    .map(str::to_owned),
+                _ => None,
+            })
+            .flatten()
     }
 
     pub(crate) fn select_all_blocks(&mut self, tx: &mut Tx) -> bool {

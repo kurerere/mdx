@@ -1412,7 +1412,7 @@ fn table_cell_widget(
         .focusable(true)
         .press_on_return()
         .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-            if tx.mods().shift {
+            if tx.mods().shift || tx.mods().cmd {
                 return;
             }
             if let Some(doc) = s.active_document_mut() {
@@ -1464,6 +1464,24 @@ fn table_cell_widget(
                 })
                 .flatten()
                 .unwrap_or(0);
+
+            if d.press_mods().cmd {
+                let url = doc
+                    .blocks
+                    .with_block_by_id(block_id, doc.focused_block, |b| match b {
+                        EditorBlock::Table { table, .. } => table
+                            .cell(r, c_idx)
+                            .and_then(|cell| crate::document::link_at_offset(cell, caret))
+                            .map(str::to_owned),
+                        _ => None,
+                    })
+                    .flatten();
+                let opened = url.is_some_and(|url| crate::document::open_link(s, &url, tx));
+                if !opened {
+                    tx.live_only();
+                }
+                return;
+            }
 
             if shift {
                 if let Some(crate::selection::PreviewSelection::TableCells(cell_sel)) =
