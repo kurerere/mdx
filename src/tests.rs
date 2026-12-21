@@ -406,7 +406,7 @@ mod suite {
         assert!(rt.find("source-editor").is_some());
         click(&mut rt, "outline-toggle");
         assert_eq!(open_document(&rt.state).mode, DocumentMode::Preview);
-        assert!(open_document(&rt.state).outline_open);
+        assert!(rt.state.sidebar_open);
         assert!(rt.find("outline-panel").is_some());
         assert!(rt.find("markdown-preview").is_some());
     }
@@ -440,7 +440,7 @@ mod suite {
 
         assert!(rt.state.active_document().is_none());
         assert!(rt.find("mode-toggle").is_none());
-        assert!(rt.find("outline-toggle").is_none());
+        assert!(rt.find("outline-toggle").is_some());
         assert!(rt.find("markdown-preview").is_none());
         assert!(rt.find("empty-toolbar").is_none());
         assert!(rt.find("empty-state").is_some());
@@ -630,7 +630,10 @@ mod suite {
 
         assert!(rt.find("markdown-preview").is_some());
         assert!(rt.find("outline-toggle").is_some());
-        assert!(rt.find("outline-panel").is_none());
+        // Sidebar visibility is per-window so it stays open across tabs, while per-document
+        // active heading state does not leak into the next document.
+        assert!(rt.find("outline-panel").is_some());
+        assert!(open_document(&rt.state).active_heading.is_none());
     }
 
     #[test]
@@ -4468,9 +4471,7 @@ mod suite {
         // 3. Outline sidebar virtualizes rows strictly below 500 and active-heading changes rebuild <= 2.
         rt.update(|s, _| {
             s.outline_minimap_open = false;
-            if let Some(doc) = s.active_document_mut() {
-                doc.outline_open = true;
-            }
+            s.sidebar_open = true;
         });
         for _ in 0..15 {
             rt.frame(1.0 / 60.0);
@@ -4688,9 +4689,7 @@ mod suite {
 
         rt.update(|s, _| {
             s.outline_minimap_open = false;
-            if let Some(doc) = s.active_document_mut() {
-                doc.outline_open = true;
-            }
+            s.sidebar_open = true;
         });
         for _ in 0..15 {
             rt.frame(1.0 / 60.0);
@@ -8131,7 +8130,7 @@ mod suite {
         });
         assert_eq!(rt.state.window_size, Some(DEFAULT_WINDOW_SIZE));
         assert!(rt.state.window_config_save_at.is_none());
-        assert!(settings::load_config_from(&cfg_path).is_none());
+        assert!(settings::load_config_from(&cfg_path).is_missing());
 
         // Dragging resize across multiple frames within 0.5s debounces disk writes.
         rt.frame(0.2);
@@ -8154,7 +8153,7 @@ mod suite {
             poll_app(s, tx.clock(), tx);
         });
         assert!(rt.state.window_config_save_at.is_some());
-        assert!(settings::load_config_from(&cfg_path).is_none());
+        assert!(settings::load_config_from(&cfg_path).is_missing());
 
         // Another resize resets the debounce timer.
         rt.update(|s, tx| {
@@ -8172,7 +8171,7 @@ mod suite {
         rt.update(|s, tx| {
             poll_app(s, tx.clock(), tx);
         });
-        assert!(settings::load_config_from(&cfg_path).is_none());
+        assert!(settings::load_config_from(&cfg_path).is_missing());
 
         // Advancing past debounce flushes to disk.
         rt.frame(0.25);
@@ -8181,7 +8180,9 @@ mod suite {
         });
         assert!(rt.state.window_config_save_at.is_none());
         rt.state.flush_config_sync();
-        let saved = settings::load_config_from(&cfg_path).expect("debounced config saved");
+        let saved = settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("debounced config saved");
         assert_eq!(saved.window_width, Some(1500.0));
         assert_eq!(saved.window_height, Some(950.0));
         assert!(!saved.window_maximized);
@@ -8257,7 +8258,9 @@ mod suite {
             poll_app(s, tx.clock(), tx);
         });
         rt.state.flush_config_sync();
-        let saved_max = settings::load_config_from(&cfg_path).expect("maximized config saved");
+        let saved_max = settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("maximized config saved");
         assert_eq!(
             startup_window_config(Some(&saved_max)),
             ((1320.0, 860.0), true)
@@ -8416,7 +8419,9 @@ mod suite {
         }
 
         // Persisted state should have cleared pending_changelog and updated last_seen_version.
-        let reloaded_cfg = settings::load_config_from(&cfg_path).expect("reload config");
+        let reloaded_cfg = settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("reload config");
         assert_eq!(reloaded_cfg.last_seen_version.as_deref(), Some("0.2.0"));
         assert_eq!(reloaded_cfg.pending_changelog, None);
 
@@ -10275,8 +10280,8 @@ let c = 3;
 
         // Open outline and Find bar so we can verify both survive reload cleanly.
         rt.update(|s, _| {
+            s.sidebar_open = true;
             let doc = open_document_mut(s);
-            doc.outline_open = true;
             doc.find_replace.open = true;
             doc.find_replace.query = rune::TextEdit::new("alpha");
             doc.refresh_find_matches();
@@ -10295,7 +10300,7 @@ let c = 3;
         ));
         assert!(rt.state.unsaved_confirm.is_none());
         assert!(!open_document(&rt.state).is_dirty());
-        assert!(open_document(&rt.state).outline_open);
+        assert!(rt.state.sidebar_open);
         assert_eq!(open_document(&rt.state).markdown_text(), disk_v2);
         assert_eq!(open_document(&rt.state).find_replace.matches.len(), 2);
 
@@ -10766,6 +10771,370 @@ let c = 3;
         assert!(rt.state.shortcuts.is_all_default());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_shortcuts_unbind_via_clear_button_and_backspace_delete() {
+        let dir =
+            std::env::temp_dir().join(format!("mdx-shortcuts-unbind-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.load_config(cfg_path.clone(), Some(tx));
+        });
+        rt.frame(1.0 / 60.0);
+
+        click(&mut rt, "settings-button");
+        click(&mut rt, "settings-nav-shortcuts");
+
+        // 1. Clicking Clear on a bound row stores "none", updates row to unset, and persists.
+        assert!(rt.find("shortcut-clear-reload").is_some());
+        click(&mut rt, "shortcut-clear-reload");
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Reload),
+            "none"
+        );
+        assert!(
+            rt.state
+                .shortcuts
+                .chord(crate::shortcuts::ShortcutAction::Reload)
+                .is_none()
+        );
+        assert!(rt.find("shortcut-clear-reload").is_none());
+        assert!(rt.find("shortcut-reset-reload").is_some());
+        let lang = rt.state.appearance.language;
+        let reload_label = crate::shortcuts::ShortcutAction::Reload.label(lang);
+        assert_eq!(
+            element_info(&rt, "shortcut-bind-reload").label.as_deref(),
+            Some(crate::i18n::shortcut_binding_label(lang, reload_label, &[]).as_str())
+        );
+
+        rt.state.flush_config_sync();
+        let mut reloaded = State::default();
+        reloaded.load_config(cfg_path.clone(), None);
+        assert_eq!(
+            reloaded
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Reload),
+            "none"
+        );
+        assert!(
+            reloaded
+                .shortcuts
+                .chord(crate::shortcuts::ShortcutAction::Reload)
+                .is_none()
+        );
+
+        // 2. Bare Backspace during recording clears the binding and exits recording.
+        click(&mut rt, "shortcut-reset-reload");
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Reload),
+            "mod+r"
+        );
+        click(&mut rt, "shortcut-bind-reload");
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Backspace,
+                mods: Mods::default(),
+            },
+        ));
+        assert_eq!(rt.state.settings.as_ref().unwrap().recording_shortcut, None);
+        assert!(rt.find("shortcut-invalid").is_none());
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Reload),
+            "none"
+        );
+
+        // 3. Bare Delete during recording also clears the binding and exits recording.
+        click(&mut rt, "shortcut-reset-reload");
+        click(&mut rt, "shortcut-bind-reload");
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Delete,
+                mods: Mods::default(),
+            },
+        ));
+        assert_eq!(rt.state.settings.as_ref().unwrap().recording_shortcut, None);
+        assert!(rt.find("shortcut-invalid").is_none());
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Reload),
+            "none"
+        );
+
+        // 4. Modified Backspace (Ctrl/Cmd+Backspace) still records as a chord.
+        click(&mut rt, "shortcut-bind-reload");
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Backspace,
+                mods: Mods {
+                    cmd: cfg!(target_os = "macos"),
+                    ctrl: !cfg!(target_os = "macos"),
+                    ..Mods::default()
+                },
+            },
+        ));
+        assert_eq!(rt.state.settings.as_ref().unwrap().recording_shortcut, None);
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Reload),
+            "mod+backspace"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_shortcuts_inline_errors_and_conflict_replace_and_swap() {
+        let dir = std::env::temp_dir().join(format!(
+            "mdx-shortcuts-conflict-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.load_config(cfg_path.clone(), Some(tx));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let cmd_mods = Mods {
+            cmd: cfg!(target_os = "macos"),
+            ctrl: !cfg!(target_os = "macos"),
+            ..Mods::default()
+        };
+
+        click(&mut rt, "settings-button");
+        click(&mut rt, "settings-nav-shortcuts");
+
+        // Scroll settings-content down to the bottom of the View group.
+        rt.update(|_, tx| tx.scroll_into_view_in("settings-content", "shortcut-row-open-settings"));
+        rt.frame(1.0 / 60.0);
+
+        // Start recording on the lowest row in the View group (OpenSettings).
+        click(&mut rt, "shortcut-bind-open-settings");
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("x".into()),
+                mods: Mods::default(),
+            },
+        ));
+        let row_info = element_info(&rt, "shortcut-row-open-settings");
+        let invalid_info = element_info(&rt, "shortcut-invalid");
+        assert!(
+            invalid_info.rect[1] >= row_info.rect[1] + row_info.rect[3] - 1.0
+                && invalid_info.rect[1] <= row_info.rect[1] + row_info.rect[3] + 24.0,
+            "inline invalid notice must render directly beneath the edited row: row={:?}, invalid={:?}",
+            row_info.rect,
+            invalid_info.rect
+        );
+        rt.update(|_, tx| tx.scroll_into_view_in("settings-content", "shortcut-invalid"));
+        rt.frame(1.0 / 60.0);
+        let invalid_visible = element_info(&rt, "shortcut-invalid");
+        assert!(invalid_visible.visible[3] > 0.0);
+
+        // Trigger a conflict with Find (mod+f) while OpenSettings is bound (mod+comma).
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('f'),
+                mods: cmd_mods,
+            },
+        ));
+        rt.update(|_, tx| tx.scroll_into_view_in("settings-content", "shortcut-conflict"));
+        rt.frame(1.0 / 60.0);
+        let row_info = element_info(&rt, "shortcut-row-open-settings");
+        let conflict_info = element_info(&rt, "shortcut-conflict");
+        assert!(
+            conflict_info.rect[1] >= row_info.rect[1] + row_info.rect[3] - 1.0
+                && conflict_info.rect[1] <= row_info.rect[1] + row_info.rect[3] + 24.0,
+            "inline conflict notice must render directly beneath the edited row: row={:?}, conflict={:?}",
+            row_info.rect,
+            conflict_info.rect
+        );
+        assert!(rt.find("shortcut-conflict-replace").is_some());
+        assert!(rt.find("shortcut-conflict-swap").is_some());
+
+        // Clicking Swap exchanges OpenSettings and Find bindings, clears error, and persists.
+        click(&mut rt, "shortcut-conflict-swap");
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::OpenSettings),
+            "mod+f"
+        );
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Find),
+            "mod+comma"
+        );
+        assert_eq!(rt.state.settings.as_ref().unwrap().recording_shortcut, None);
+        assert!(rt.find("shortcut-conflict").is_none());
+
+        rt.state.flush_config_sync();
+        let mut reloaded = State::default();
+        reloaded.load_config(cfg_path.clone(), None);
+        assert_eq!(
+            reloaded
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::OpenSettings),
+            "mod+f"
+        );
+        assert_eq!(
+            reloaded
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Find),
+            "mod+comma"
+        );
+
+        // Unbind OpenSettings, then trigger a conflict with Reload (mod+r): Swap must be hidden.
+        click(&mut rt, "shortcut-clear-open-settings");
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::OpenSettings),
+            "none"
+        );
+        click(&mut rt, "shortcut-bind-open-settings");
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('r'),
+                mods: cmd_mods,
+            },
+        ));
+        rt.update(|_, tx| tx.scroll_into_view_in("settings-content", "shortcut-conflict"));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("shortcut-conflict").is_some());
+        assert!(rt.find("shortcut-conflict-replace").is_some());
+        assert!(rt.find("shortcut-conflict-swap").is_none());
+
+        // Clicking Replace assigns mod+r to OpenSettings, unbinds Reload, clears error, and persists.
+        click(&mut rt, "shortcut-conflict-replace");
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::OpenSettings),
+            "mod+r"
+        );
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Reload),
+            "none"
+        );
+        assert_eq!(rt.state.settings.as_ref().unwrap().recording_shortcut, None);
+        assert!(rt.find("shortcut-conflict").is_none());
+
+        rt.state.flush_config_sync();
+        let mut reloaded2 = State::default();
+        reloaded2.load_config(cfg_path.clone(), None);
+        assert_eq!(
+            reloaded2
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::OpenSettings),
+            "mod+r"
+        );
+        assert_eq!(
+            reloaded2
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Reload),
+            "none"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toggle_outline_shortcut_works_and_appears_in_settings_and_tooltip() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.open_document_in_tab(OpenDocument::file(
+                "# Title\n\n## Section\n\nBody text.\n".to_owned(),
+                PathBuf::from("outline-shortcut.md"),
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let outline_btn = element_info(&rt, "outline-toggle");
+        assert!(
+            outline_btn.help.is_some(),
+            "outline-toggle must have tooltip help text"
+        );
+        assert!(
+            !rt.state
+                .shortcuts
+                .help_keys(crate::shortcuts::ShortcutAction::ToggleOutline)
+                .is_empty()
+        );
+
+        let outline_mods = Mods {
+            cmd: cfg!(target_os = "macos"),
+            ctrl: !cfg!(target_os = "macos"),
+            shift: true,
+            ..Mods::default()
+        };
+
+        // Press mod+shift+o to open outline in preview mode, then again to close it.
+        assert!(!rt.state.sidebar_open);
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('o'),
+                mods: outline_mods,
+            },
+        ));
+        assert!(rt.state.sidebar_open);
+
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('o'),
+                mods: outline_mods,
+            },
+        ));
+        assert!(!rt.state.sidebar_open);
+
+        // From Source mode, pressing the outline shortcut switches to Preview and opens outline.
+        rt.update(|s, _| toggle_document_mode(s));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('o'),
+                mods: outline_mods,
+            },
+        ));
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Preview);
+        assert!(rt.state.sidebar_open);
+
+        // Verify the row appears under the View group in Settings -> Shortcuts.
+        click(&mut rt, "settings-button");
+        click(&mut rt, "settings-nav-shortcuts");
+        let mode_row = element_info(&rt, "shortcut-row-toggle-mode");
+        let outline_row = element_info(&rt, "shortcut-row-toggle-outline");
+        let zoom_row = element_info(&rt, "shortcut-row-zoom-in");
+        assert!(outline_row.rect[1] > mode_row.rect[1]);
+        assert!(outline_row.rect[1] < zoom_row.rect[1]);
     }
 
     #[test]
@@ -12931,7 +13300,9 @@ let c = 3;
         }
         state.flush_config_sync();
 
-        let loaded = settings::load_config_from(&cfg_path).expect("final snapshot persisted");
+        let loaded = settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("final snapshot persisted");
         assert_eq!(loaded.outline_width, 219.0);
         assert!(
             state.config_write_count() >= 1 && state.config_write_count() < 20,
@@ -12956,7 +13327,9 @@ let c = 3;
         state.persist_config();
         state.flush_config_sync();
         assert_eq!(state.config_write_count(), 1);
-        let saved = settings::load_config_from(&cfg_path).expect("saved dark theme");
+        let saved = settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("saved dark theme");
         assert_eq!(saved.theme, Theme::Dark);
 
         // Loading an unchanged config and running close/quit handlers performs 0 disk writes.
@@ -13008,7 +13381,9 @@ let c = 3;
         assert_eq!(state.config_write_count(), 1);
         let expected_recent: Vec<PathBuf> = files.iter().rev().take(5).cloned().collect();
         assert_eq!(state.recent, expected_recent);
-        let loaded = settings::load_config_from(&cfg_path).expect("batched config saved");
+        let loaded = settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("batched config saved");
         assert_eq!(loaded.recent, expected_recent);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -13047,7 +13422,9 @@ let c = 3;
 
         assert_eq!(rt.state.config_write_count(), 1);
         let expected_recent: Vec<PathBuf> = files.iter().rev().take(5).cloned().collect();
-        let loaded = settings::load_config_from(&cfg_path).expect("batched external config saved");
+        let loaded = settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("batched external config saved");
         assert_eq!(loaded.recent, expected_recent);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -13072,10 +13449,310 @@ let c = 3;
         state.flush_config_sync();
 
         assert_eq!(state.config_write_count(), 1);
-        let loaded = settings::load_config_from(&cfg_path).expect("relaunch config flushed");
+        let loaded = settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("relaunch config flushed");
         assert_eq!(loaded.pending_changelog, Some(pending));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_write_failure_shows_banner_preserves_last_persisted_and_retries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_dir = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfg_dir).expect("create cfg dir");
+        let cfg_path = cfg_dir.join("config.json");
+
+        // Start with a valid persisted Light config.
+        let initial_cfg = settings::PersistedConfig::default();
+        settings::save_config_to(&cfg_path, &initial_cfg).expect("save initial config");
+
+        let mut state = State::default();
+        state.load_config(cfg_path.clone(), None);
+        let initial_persisted = state.last_persisted_config.clone();
+        assert!(initial_persisted.is_some());
+        assert!(state.config_alert.is_none());
+
+        let mut rt = Runtime::new(
+            state,
+            view,
+            DEFAULT_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+
+        // Simulate an unwritable config location.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&cfg_dir, std::fs::Permissions::from_mode(0o555))
+                .expect("make cfg dir read-only");
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::remove_file(&cfg_path).expect("remove initial config");
+            std::fs::create_dir_all(&cfg_path).expect("replace config.json with directory");
+        }
+
+        // Set a document error too so we verify config_alert does not overwrite State.error.
+        rt.update(|s, _| {
+            s.error = Some("Document load failed".to_owned());
+            s.appearance.theme = Theme::Dark;
+            s.persist_config();
+            s.config_writer.flush();
+        });
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Verify failure surfaced without overwriting State.error or last_persisted_config.
+        assert_eq!(rt.state.error.as_deref(), Some("Document load failed"));
+        assert_eq!(rt.state.last_persisted_config, initial_persisted);
+        assert!(matches!(
+            rt.state.config_alert,
+            Some(ConfigAlert::SaveFailed { .. })
+        ));
+        assert!(rt.find("error-bar").is_some());
+        let bar_zh = element_info(&rt, "config-alert-bar");
+        assert_eq!(bar_zh.role, "alert");
+        assert!(!bar_zh.focusable);
+        assert!(
+            bar_zh
+                .label
+                .as_deref()
+                .is_some_and(|l| l.contains("无法保存设置")),
+            "expected Zh save error message, got {:?}",
+            bar_zh.label
+        );
+        assert!(rt.find("config-alert-retry").is_some());
+        assert!(rt.find("config-alert-dismiss").is_some());
+
+        // Switching to English localizes the banner.
+        rt.update(|s, _| s.appearance.language = Language::En);
+        rt.frame(1.0 / 60.0);
+        let bar_en = element_info(&rt, "config-alert-bar");
+        assert!(
+            bar_en
+                .label
+                .as_deref()
+                .is_some_and(|l| l.contains("Failed to save settings")),
+            "expected En save error message, got {:?}",
+            bar_en.label
+        );
+
+        // A subsequent persist_config with the same config retries instead of returning early.
+        let writes_before = rt.state.config_write_count();
+        rt.update(|s, _| {
+            s.persist_config();
+            s.config_writer.flush();
+        });
+        rt.update(|s, tx| {
+            poll_app(s, tx.clock(), tx);
+        });
+        assert_eq!(rt.state.config_write_count(), writes_before + 1);
+        assert_eq!(rt.state.last_persisted_config, initial_persisted);
+
+        // Restore write permissions and click Retry in the banner.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&cfg_dir, std::fs::Permissions::from_mode(0o755))
+                .expect("restore cfg dir permissions");
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::remove_dir_all(&cfg_path).expect("remove blocking directory");
+        }
+
+        click(&mut rt, "config-alert-retry");
+        rt.update(|s, _| s.config_writer.flush());
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.state.config_alert.is_none());
+        assert!(rt.find("config-alert-bar").is_none());
+        assert_eq!(rt.state.error.as_deref(), Some("Document load failed"));
+        let saved = settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("config persisted after retry");
+        assert_eq!(saved.theme, Theme::Dark);
+        assert_eq!(saved.language, Language::En);
+        assert_eq!(
+            rt.state
+                .last_persisted_config
+                .as_ref()
+                .map(|c| (c.theme, c.language)),
+            Some((Theme::Dark, Language::En))
+        );
+    }
+
+    #[test]
+    fn startup_corrupt_config_creates_backup_loads_defaults_and_shows_warning_banner() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        let corrupt_payload = "{ \"theme\": \"dark\", broken json";
+        std::fs::write(&cfg_path, corrupt_payload).expect("write corrupt config");
+
+        let mut state = State::default();
+        state.load_config(cfg_path.clone(), None);
+
+        assert_eq!(state.appearance.theme, Theme::Light);
+        assert_eq!(state.appearance.language, Language::Zh);
+        assert!(state.last_persisted_config.is_none());
+
+        let backup_path = match &state.config_alert {
+            Some(ConfigAlert::StartupLoadFailed {
+                issue: ConfigLoadIssue::Corrupt,
+                backup_path: Some(bp),
+                ..
+            }) => bp.clone(),
+            other => panic!("expected StartupLoadFailed::Corrupt with backup, got {other:?}"),
+        };
+        assert!(backup_path.exists(), "backup file must exist on disk");
+        assert_eq!(
+            std::fs::read_to_string(&backup_path).expect("read backup"),
+            corrupt_payload
+        );
+
+        // Even after a subsequent config write succeeds (e.g., startup changelog check),
+        // the startup backup warning banner remains visible until dismissed.
+        state.consume_startup_changelog("0.1.0");
+        state.flush_config_sync();
+        assert!(matches!(
+            state.config_alert,
+            Some(ConfigAlert::StartupLoadFailed {
+                issue: ConfigLoadIssue::Corrupt,
+                ..
+            })
+        ));
+
+        let mut rt = Runtime::new(
+            state,
+            view,
+            DEFAULT_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+
+        let bar_zh = element_info(&rt, "config-alert-bar");
+        assert_eq!(bar_zh.role, "alert");
+        assert!(!bar_zh.focusable);
+        let backup_display = backup_path.display().to_string();
+        assert!(
+            bar_zh
+                .label
+                .as_deref()
+                .is_some_and(|l| l.contains("配置文件已损坏") && l.contains(&backup_display)),
+            "expected Zh corrupt backup warning naming backup path, got {:?}",
+            bar_zh.label
+        );
+        assert!(rt.find("config-alert-dismiss").is_some());
+
+        rt.update(|s, _| s.appearance.language = Language::En);
+        rt.frame(1.0 / 60.0);
+        let bar_en = element_info(&rt, "config-alert-bar");
+        assert!(
+            bar_en.label.as_deref().is_some_and(
+                |l| l.contains("Settings file was corrupted") && l.contains(&backup_display)
+            ),
+            "expected En corrupt backup warning naming backup path, got {:?}",
+            bar_en.label
+        );
+
+        click(&mut rt, "config-alert-dismiss");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.config_alert.is_none());
+        assert!(rt.find("config-alert-bar").is_none());
+    }
+
+    #[test]
+    fn startup_missing_config_loads_defaults_silently_without_backup_or_banner() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+
+        let mut state = State::default();
+        state.load_config(cfg_path, None);
+
+        assert_eq!(state.appearance.theme, Theme::Light);
+        assert!(state.config_alert.is_none());
+        assert!(state.last_persisted_config.is_none());
+        assert_eq!(
+            std::fs::read_dir(dir.path()).expect("read dir").count(),
+            0,
+            "missing config must not create any backup file"
+        );
+
+        let mut rt = Runtime::new(
+            state,
+            view,
+            DEFAULT_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        assert!(rt.find("config-alert-bar").is_none());
+    }
+
+    #[test]
+    fn startup_unreadable_config_loads_defaults_and_shows_unreadable_warning() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        std::fs::create_dir_all(&cfg_path).expect("create directory at config.json");
+
+        let mut state = State::default();
+        state.load_config(cfg_path, None);
+
+        assert!(matches!(
+            state.config_alert,
+            Some(ConfigAlert::StartupLoadFailed {
+                issue: ConfigLoadIssue::Unreadable,
+                ..
+            })
+        ));
+
+        let mut rt = Runtime::new(
+            state,
+            view,
+            DEFAULT_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        let bar_zh = element_info(&rt, "config-alert-bar");
+        assert!(
+            bar_zh
+                .label
+                .as_deref()
+                .is_some_and(|l| l.contains("无法读取配置文件")),
+            "expected Zh unreadable warning, got {:?}",
+            bar_zh.label
+        );
+
+        rt.update(|s, _| s.appearance.language = Language::En);
+        rt.frame(1.0 / 60.0);
+        let bar_en = element_info(&rt, "config-alert-bar");
+        assert!(
+            bar_en
+                .label
+                .as_deref()
+                .is_some_and(|l| l.contains("Settings file could not be read")),
+            "expected En unreadable warning, got {:?}",
+            bar_en.label
+        );
     }
 
     #[test]
@@ -15534,7 +16211,9 @@ let c = 3;
         assert!(expected_scale > 1.0);
 
         rt.update(|s, _| s.flush_config_sync());
-        let loaded = settings::load_config_from(&cfg_path).expect("config saved");
+        let loaded = settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("config saved");
         assert!((loaded.text_scale - expected_scale).abs() < 1e-4);
 
         // Relaunch restores persisted scale.
@@ -16091,16 +16770,6 @@ let c = 3;
             assert!(numbered_h6.contains(t.slash_ordered_list));
             assert!(numbered_h6.contains(t.heading6));
         }
-
-        // Verify state suffix helper works for both languages.
-        assert_eq!(
-            crate::i18n::label_with_state(Language::En, "Bold", crate::i18n::EN.state_pressed),
-            "Bold (pressed)"
-        );
-        assert_eq!(
-            crate::i18n::label_with_state(Language::Zh, "粗体", crate::i18n::ZH.state_pressed),
-            "粗体（已按下）"
-        );
     }
 
     #[test]
@@ -18949,7 +19618,9 @@ let c = 3;
         assert_eq!(rt.state.outline_width, OUTLINE_PANEL_WIDTH + 16.0);
 
         rt.state.flush_config_sync();
-        let saved = settings::load_config_from(&cfg_path).expect("saved outline width");
+        let saved = settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("saved outline width");
         assert_eq!(saved.outline_width, OUTLINE_PANEL_WIDTH + 16.0);
 
         rt.key(KeyEvent {
@@ -22316,6 +22987,235 @@ Tail paragraph
         }
     }
 
+    fn empty_runtime() -> Runtime<State> {
+        settings::register_bundled_fonts();
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(State::default(), view, DEFAULT_WINDOW_SIZE, env);
+        rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn per_window_sidebar_and_folder_tree_swap_cleanly_in_window_slot() {
+        let tmp_a = tempfile::tempdir().unwrap();
+        let tmp_b = tempfile::tempdir().unwrap();
+        std::fs::write(tmp_a.path().join("a.md"), "# A\n").unwrap();
+        std::fs::write(tmp_b.path().join("b.md"), "# B\n").unwrap();
+
+        let mut state = State::default();
+        state.open_folder(tmp_a.path());
+        state.folder_scan_worker.flush();
+        assert!(state.apply_completed_folder_scans());
+        assert!(state.sidebar_open);
+        assert_eq!(state.folder_tree.root.as_deref(), Some(tmp_a.path()));
+
+        // Switch to secondary window: starts with closed sidebar and no folder root.
+        state.window_meta.insert(
+            "win-2".to_owned(),
+            crate::windows::WindowMeta {
+                open: true,
+                ..Default::default()
+            },
+        );
+        state.swap_loaded_window("win-2");
+        assert!(!state.sidebar_open);
+        assert!(state.folder_tree.root.is_none());
+
+        state.open_folder(tmp_b.path());
+        state.folder_scan_worker.flush();
+        assert!(state.apply_completed_folder_scans());
+        assert!(state.sidebar_open);
+        assert_eq!(state.folder_tree.root.as_deref(), Some(tmp_b.path()));
+
+        // Swapping back to primary window restores window A's sidebar and folder root.
+        state.swap_loaded_window(crate::windows::PRIMARY_WINDOW_KEY);
+        assert!(state.sidebar_open);
+        assert_eq!(state.folder_tree.root.as_deref(), Some(tmp_a.path()));
+        assert_eq!(state.folder_tree.flat_rows.len(), 1);
+        assert_eq!(state.folder_tree.flat_rows[0].name, "a.md");
+
+        // Swapping back to win-2 restores window B's folder root.
+        state.swap_loaded_window("win-2");
+        assert!(state.sidebar_open);
+        assert_eq!(state.folder_tree.root.as_deref(), Some(tmp_b.path()));
+        assert_eq!(state.folder_tree.flat_rows.len(), 1);
+        assert_eq!(state.folder_tree.flat_rows[0].name, "b.md");
+    }
+
+    #[test]
+    fn dual_mode_sidebar_auto_loads_parent_folder_preserves_width_and_opens_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let sub = root.join("guides");
+        std::fs::create_dir(&sub).unwrap();
+        let f1 = root.join("intro.md");
+        let f2 = root.join("second.md");
+        let f3 = sub.join("deep.md");
+        std::fs::write(&f1, "# Intro\n\nBody\n").unwrap();
+        std::fs::write(&f2, "# Second\n\nBody\n").unwrap();
+        std::fs::write(&f3, "# Deep\n\nBody\n").unwrap();
+
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            load_file(s, &f1);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Opening a file auto-populates its parent directory when unpinned.
+        assert!(!rt.state.folder_tree.pinned);
+        assert_eq!(
+            rt.state.folder_tree.root_canonical,
+            std::fs::canonicalize(root).ok()
+        );
+
+        // Toggle sidebar open via ToggleSidebar shortcut (mod+shift+b) and widen it.
+        let toggle_ev = KeyEvent {
+            key: Key::Command('b'),
+            mods: Mods {
+                cmd: true,
+                shift: true,
+                ..Mods::default()
+            },
+        };
+        assert!(dispatch_key(&mut rt, toggle_ev.clone()));
+        assert!(rt.state.sidebar_open);
+        rt.update(|s, _| {
+            s.outline_width = 300.0;
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        // Switch to Files mode via sidebar tab button: sidebar width is preserved.
+        click(&mut rt, "sidebar-tab-files");
+        assert_eq!(
+            rt.state.sidebar_mode,
+            crate::folder_tree::SidebarMode::Files
+        );
+        assert_eq!(rt.state.outline_width, 300.0);
+        assert!(rt.find("files-tree-list").is_some());
+
+        // Click second.md in the tree: opens it in a tab.
+        let second_key = format!(
+            "tree-file-{}",
+            rt.state
+                .folder_tree
+                .root
+                .as_ref()
+                .unwrap()
+                .join("second.md")
+                .to_string_lossy()
+        );
+        click(&mut rt, &second_key);
+        assert_eq!(rt.state.tabs.len(), 2);
+        assert_eq!(
+            open_document(&rt.state).path().and_then(|p| p.file_name()),
+            Some(std::ffi::OsStr::new("second.md"))
+        );
+
+        // Clicking intro.md again focuses the existing tab instead of duplicating it.
+        let intro_key = format!(
+            "tree-file-{}",
+            rt.state
+                .folder_tree
+                .root
+                .as_ref()
+                .unwrap()
+                .join("intro.md")
+                .to_string_lossy()
+        );
+        click(&mut rt, &intro_key);
+        assert_eq!(rt.state.tabs.len(), 2);
+        assert_eq!(
+            open_document(&rt.state).path().and_then(|p| p.file_name()),
+            Some(std::ffi::OsStr::new("intro.md"))
+        );
+
+        // Switch back to Outline mode: width stays 300.0 and headings render.
+        click(&mut rt, "sidebar-tab-outline");
+        assert_eq!(
+            rt.state.sidebar_mode,
+            crate::folder_tree::SidebarMode::Outline
+        );
+        assert_eq!(rt.state.outline_width, 300.0);
+
+        // Toggle sidebar closed via shortcut.
+        assert!(dispatch_key(&mut rt, toggle_ev));
+        assert!(!rt.state.sidebar_open);
+    }
+
+    #[test]
+    fn sidebar_works_on_empty_tab_and_open_initial_paths_opens_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("hello.md"), "# Hello\n").unwrap();
+
+        let mut rt = empty_runtime();
+        assert!(rt.find("open-folder-button").is_some());
+        assert!(rt.find("outline-toggle").is_some());
+
+        // Toggling sidebar on an empty tab opens it cleanly.
+        click(&mut rt, "outline-toggle");
+        assert!(rt.state.sidebar_open);
+        assert!(rt.find("outline-panel").is_some());
+
+        // Opening a directory via open_initial_paths pins it and switches to Files mode.
+        rt.update(|s, _| {
+            open_initial_paths(s, &[tmp.path().to_path_buf()]);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.state.sidebar_open);
+        assert!(rt.state.folder_tree.pinned);
+        assert_eq!(
+            rt.state.sidebar_mode,
+            crate::folder_tree::SidebarMode::Files
+        );
+        assert_eq!(rt.state.folder_tree.flat_rows.len(), 1);
+        assert_eq!(rt.state.folder_tree.flat_rows[0].name, "hello.md");
+
+        // Creating a new file in the root folder creates untitled.md and opens it in a tab.
+        click(&mut rt, "files-new-file");
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(tmp.path().join("untitled.md").exists());
+        assert_eq!(
+            open_document(&rt.state).path().and_then(|p| p.file_name()),
+            Some(std::ffi::OsStr::new("untitled.md"))
+        );
+
+        // Refresh on window focus picks up externally created files.
+        std::fs::write(tmp.path().join("external.md"), "# Ext\n").unwrap();
+        rt.update(|s, tx| {
+            crate::windows::handle_window_focus(s, true, tx);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        assert!(
+            rt.state
+                .folder_tree
+                .flat_rows
+                .iter()
+                .any(|r| r.name == "external.md")
+        );
+    }
+
     fn assert_doc_synced_to_scale(doc: &OpenDocument, expected_scale: f32) {
         assert!(
             (doc.cached_text_scale - expected_scale).abs() < 1e-4,
@@ -22434,6 +23334,35 @@ Tail paragraph
     }
 
     #[test]
+    fn open_folder_and_toggle_sidebar_shortcuts_dispatch_and_handle_missing_root() {
+        let mut rt = empty_runtime();
+        // OpenFolder shortcut (mod+alt+o) is handled by handle_key.
+        let open_folder_ev = KeyEvent {
+            key: Key::Command('o'),
+            mods: Mods {
+                cmd: cfg!(target_os = "macos"),
+                ctrl: !cfg!(target_os = "macos"),
+                alt: true,
+                ..Mods::default()
+            },
+        };
+        assert!(dispatch_key(&mut rt, open_folder_ev));
+
+        // Opening a non-existent folder shows inline status error without panicking.
+        let missing = std::env::temp_dir().join("mdx-definitely-missing-folder-999999");
+        rt.update(|s, _| {
+            s.open_folder(&missing);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.folder_tree.status_error.is_some());
+        assert!(rt.find("files-root-error").is_some());
+    }
+
+    #[test]
     fn zoom_and_apply_loaded_config_use_effective_text_scale_under_system_scaling() {
         let md = generate_markdown_of_size(64 * 1024);
         let mut rt = Runtime::new(
@@ -22494,7 +23423,7 @@ Tail paragraph
         rt.update(|s, tx| {
             s.apply_loaded_config(
                 std::env::temp_dir().join("mdx-test-scale-config.toml"),
-                Some(cfg.clone()),
+                crate::settings::ConfigLoadOutcome::Loaded(Box::new(cfg.clone())),
                 Some(tx),
             );
         });
@@ -23616,7 +24545,7 @@ Tail paragraph
         // Resizing the outline panel while pane_w < 884px must also skip Rich and Rule rebuilds.
         rt.set_viewport((860.0, 1200.0), 2.0);
         rt.update(|s, tx| {
-            open_document_mut(s).outline_open = true;
+            s.sidebar_open = true;
             s.outline_width = 200.0;
             tx.instant();
         });

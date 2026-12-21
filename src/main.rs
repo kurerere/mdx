@@ -8,6 +8,7 @@ mod default_editor;
 mod doc_store;
 mod document;
 mod find_replace;
+mod folder_tree;
 mod format;
 mod history;
 mod hit_test;
@@ -27,6 +28,7 @@ mod tests;
 mod ui;
 mod updater;
 mod windows;
+mod worker;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -76,8 +78,11 @@ fn main() {
     } else {
         None
     };
-    let (initial_window_size, initial_window_maximized) =
-        startup_window_config(startup_config.as_ref().and_then(|(_, cfg)| cfg.as_ref()));
+    let (initial_window_size, initial_window_maximized) = startup_window_config(
+        startup_config
+            .as_ref()
+            .and_then(|(_, loaded)| loaded.as_loaded()),
+    );
 
     #[cfg(any(debug_assertions, test, feature = "dev-scenes"))]
     let scenes = scenes::app_scenes();

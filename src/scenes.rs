@@ -105,8 +105,19 @@ pub(crate) fn app_scenes() -> &'static [SceneEntry] {
         }),
         ("outline", |s| {
             load_scene_doc(s);
-            if let Some(document) = s.active_document_mut() {
-                document.outline_open = true;
+            s.sidebar_mode = crate::folder_tree::SidebarMode::Outline;
+            s.sidebar_open = true;
+        }),
+        ("files-sidebar", |s| {
+            load_scene_doc(s);
+            if let Ok(cwd) = std::env::current_dir() {
+                s.open_folder(&cwd);
+                let _ = s.folder_tree.apply_scan_result(
+                    cwd.clone(),
+                    std::fs::canonicalize(&cwd).ok(),
+                    s.folder_tree.scan_gen,
+                    crate::folder_tree::scan_directory(&cwd, &[]).map_err(|e| e.to_string()),
+                );
             }
         }),
         ("source", |s| {
@@ -295,6 +306,24 @@ pub(crate) fn app_scenes() -> &'static [SceneEntry] {
                 tag: rel.tag,
                 notes: rel.notes,
                 html_url: rel.html_url,
+            });
+        }),
+        ("config-save-error", |s| {
+            load_scene_doc(s);
+            s.appearance.language = Language::En;
+            s.config_alert = Some(ConfigAlert::SaveFailed {
+                error: "Permission denied (os error 13)".to_owned(),
+            });
+        }),
+        ("config-backup-warning", |s| {
+            load_scene_doc(s);
+            s.appearance.language = Language::En;
+            s.config_alert = Some(ConfigAlert::StartupLoadFailed {
+                issue: ConfigLoadIssue::Corrupt,
+                error: "expected value at line 1 column 2".to_owned(),
+                backup_path: Some(PathBuf::from(
+                    "/home/user/.config/mdx/config.corrupt-1734770400.json",
+                )),
             });
         }),
     ]

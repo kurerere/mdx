@@ -63,7 +63,7 @@ pub(crate) enum DocumentOrigin {
 pub(crate) struct Heading {
     pub(crate) level: usize,
     pub(crate) text: String,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) offset: usize,
     pub(crate) key: String,
     pub(crate) block_id: u64,
@@ -244,6 +244,7 @@ pub(crate) fn compute_block_metadata(blocks: &BlockStore, scale: f32) -> BlockMe
             headings.push(Heading {
                 level,
                 text: heading_text.to_owned(),
+                #[cfg(test)]
                 offset: 0,
                 key: key.clone(),
                 block_id: id,
@@ -589,7 +590,6 @@ pub(crate) struct OpenDocument {
     pub(crate) origin: DocumentOrigin,
     pub(crate) canonical_path: Option<PathBuf>,
     pub(crate) mode: DocumentMode,
-    pub(crate) outline_open: bool,
     pub(crate) expanded_code: Vec<u64>,
     pub(crate) copied_block: Option<u64>,
     pub(crate) blocks: BlockStore,
@@ -683,7 +683,6 @@ impl OpenDocument {
             origin,
             canonical_path: None,
             mode,
-            outline_open: false,
             expanded_code: Vec::new(),
             copied_block: None,
             blocks,
@@ -952,6 +951,7 @@ impl OpenDocument {
                 new_headings.push(Heading {
                     level,
                     text: heading_text.to_owned(),
+                    #[cfg(test)]
                     offset: 0,
                     key: String::new(),
                     block_id: id,
@@ -2402,7 +2402,6 @@ impl OpenDocument {
         let text = self.blocks.to_markdown();
         self.edit = TextEdit::new(text);
         self.blocks.clear();
-        self.outline_open = false;
         self.mode = DocumentMode::Source;
         self.update_dirty_flag();
         self.sync_find_matches();
