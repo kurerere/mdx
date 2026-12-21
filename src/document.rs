@@ -6,8 +6,8 @@ use crate::app::{TITLEBAR_HEIGHT, file_name, scaled_titlebar_height};
 use crate::blocks::{self, FenceKind};
 use crate::code_lang::CodeLangPickerState;
 use crate::doc_store::{
-    BlockStore, ContentFingerprint, FingerprintSnapshot, LineEnding, SearchableBlock,
-    fingerprint_str_with_ending,
+    BlockStore, ContentFingerprint, FingerprintSnapshot, LineEnding, MetadataSpliceDelta,
+    PendingMetadataDelta, SearchableBlock, fingerprint_str_with_ending,
 };
 use crate::find_replace::{FindReplaceState, MatchLocation, PreparedQuery};
 use crate::format::{LinkPopoverState, rich_target_edit_mut, selection_range};
@@ -718,8 +718,9 @@ impl OpenDocument {
             .map(|(_, lvl, txt)| (lvl, txt.to_owned()));
         let existing_h_pos = self
             .cached_headings
-            .iter()
-            .position(|h| h.block_id == block_id);
+            .binary_search_by_key(&idx, |h| h.block_index)
+            .ok()
+            .filter(|&pos| self.cached_headings[pos].block_id == block_id);
 
         match (existing_h_pos, heading_now) {
             (Some(h_pos), Some((level, new_text))) => {
@@ -749,8 +750,11 @@ impl OpenDocument {
                 if key_changed {
                     self.structure_rev = self.structure_rev.wrapping_add(1);
                 }
+                self.blocks.clear_matching_single_block_delta(idx);
             }
-            (None, None) => {}
+            (None, None) => {
+                self.blocks.clear_matching_single_block_delta(idx);
+            }
             _ => {
                 self.refresh_block_metadata();
             }
@@ -758,11 +762,249 @@ impl OpenDocument {
     }
 
     pub(crate) fn refresh_block_metadata(&mut self) {
-        let metadata = compute_block_metadata(&self.blocks, self.cached_text_scale);
-        self.apply_block_metadata(metadata);
+        let delta = self.blocks.take_pending_metadata_delta();
+        let old_len = self.cached_row_keys.len();
+        let new_len = self.blocks.len();
+        let caches_consistent = self.cached_ordered_nums.len() == old_len
+            && self.cached_code_indices.len() == old_len
+            && self.cached_row_heights.len() == old_len
+            && self.cached_row_offsets.len() == old_len + 1;
+
+        match delta {
+            PendingMetadataDelta::None if caches_consistent && old_len == new_len => {}
+            PendingMetadataDelta::Splice(splice)
+                if caches_consistent
+                    && splice.start <= splice.old_end
+                    && splice.old_end <= old_len
+                    && splice.start <= splice.new_end
+                    && splice.new_end <= new_len
+                    && old_len - splice.old_end == new_len - splice.new_end =>
+            {
+                self.apply_metadata_splice(splice);
+            }
+            _ => {
+                let metadata = compute_block_metadata(&self.blocks, self.cached_text_scale);
+                self.apply_block_metadata(metadata);
+            }
+        }
+    }
+
+    fn apply_metadata_splice(&mut self, splice: MetadataSpliceDelta) {
+        let start = splice.start;
+        let old_end = splice.old_end;
+        let new_end = splice.new_end;
+        let new_len = self.blocks.len();
+        let index_delta = new_end as isize - old_end as isize;
+        let same_len = old_end == new_end;
+
+        // 1. Update cached_headings and cached_row_keys.
+        let h_start = self
+            .cached_headings
+            .partition_point(|h| h.block_index < start);
+        let h_old_end = self
+            .cached_headings
+            .partition_point(|h| h.block_index < old_end);
+
+        let mut dirty_occ: HashMap<(usize, u64), usize> = HashMap::new();
+        for h in &self.cached_headings[h_start..h_old_end] {
+            dirty_occ.entry((h.level, fnv1a(&h.text))).or_insert(0);
+        }
+
+        let mut new_headings = Vec::new();
+        for idx in start..new_end {
+            if let Some((id, level, heading_text)) = self.blocks.heading_info_at(idx) {
+                let digest = fnv1a(heading_text);
+                dirty_occ.entry((level, digest)).or_insert(0);
+                new_headings.push(Heading {
+                    level,
+                    text: heading_text.to_owned(),
+                    offset: 0,
+                    key: String::new(),
+                    block_id: id,
+                    block_index: idx,
+                });
+            }
+        }
+
+        if index_delta != 0 {
+            for h in &mut self.cached_headings[h_old_end..] {
+                h.block_index = (h.block_index as isize + index_delta) as usize;
+            }
+        }
+        if h_start != h_old_end || !new_headings.is_empty() {
+            self.cached_headings
+                .splice(h_start..h_old_end, new_headings);
+        }
+
+        let mut keys_changed = !same_len;
+        let old_keys = if same_len && !dirty_occ.is_empty() {
+            Some(self.cached_row_keys[start..old_end].to_vec())
+        } else {
+            None
+        };
+
+        if same_len {
+            for idx in start..new_end {
+                if self.blocks.heading_info_at(idx).is_none() {
+                    let id = self.blocks.id_at(idx).unwrap_or(0);
+                    let expected = format!("doc-block-{id}");
+                    if self.cached_row_keys[idx] != expected {
+                        self.cached_row_keys[idx] = expected;
+                        if dirty_occ.is_empty() {
+                            keys_changed = true;
+                        }
+                    }
+                }
+            }
+        } else {
+            let new_keys = (start..new_end).map(|idx| {
+                if self.blocks.heading_info_at(idx).is_some() {
+                    String::new()
+                } else {
+                    let id = self.blocks.id_at(idx).unwrap_or(0);
+                    format!("doc-block-{id}")
+                }
+            });
+            self.cached_row_keys.splice(start..old_end, new_keys);
+        }
+
+        if !dirty_occ.is_empty() {
+            for h in &mut self.cached_headings {
+                let digest = fnv1a(&h.text);
+                if let Some(occ) = dirty_occ.get_mut(&(h.level, digest)) {
+                    let key = format!("h{}-{:016x}-{}", h.level, digest, *occ);
+                    *occ += 1;
+                    if h.key != key {
+                        h.key = key;
+                    }
+                    if self.cached_row_keys[h.block_index] != h.key {
+                        self.cached_row_keys[h.block_index] = h.key.clone();
+                        if h.block_index < start || h.block_index >= new_end {
+                            keys_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(old_keys) = old_keys
+            && !keys_changed
+            && self.cached_row_keys[start..new_end] != old_keys[..]
+        {
+            keys_changed = true;
+        }
+
+        // 2. Update cached_code_indices.
+        let old_code_count = self.cached_code_indices[start..old_end]
+            .iter()
+            .filter(|c| c.is_some())
+            .count();
+        let new_code_count = (start..new_end)
+            .filter(|&idx| self.blocks.is_code_at(idx))
+            .count();
+
+        if old_code_count == 0 && new_code_count == 0 {
+            if !same_len {
+                self.cached_code_indices
+                    .splice(start..old_end, std::iter::repeat_n(None, new_end - start));
+            }
+        } else {
+            let mut code_counter = if new_code_count > 0 {
+                self.cached_code_indices[..start]
+                    .iter()
+                    .rev()
+                    .find_map(|&c| c)
+                    .map_or(0, |n| n + 1)
+            } else {
+                0
+            };
+            if same_len {
+                for idx in start..new_end {
+                    if self.blocks.is_code_at(idx) {
+                        self.cached_code_indices[idx] = Some(code_counter);
+                        code_counter += 1;
+                    } else {
+                        self.cached_code_indices[idx] = None;
+                    }
+                }
+            } else {
+                let mut new_code_slice = Vec::with_capacity(new_end - start);
+                for idx in start..new_end {
+                    if self.blocks.is_code_at(idx) {
+                        new_code_slice.push(Some(code_counter));
+                        code_counter += 1;
+                    } else {
+                        new_code_slice.push(None);
+                    }
+                }
+                self.cached_code_indices
+                    .splice(start..old_end, new_code_slice);
+            }
+            let code_delta = new_code_count as isize - old_code_count as isize;
+            if code_delta != 0 {
+                for n in self.cached_code_indices[new_end..].iter_mut().flatten() {
+                    *n = (*n as isize + code_delta) as usize;
+                }
+            }
+        }
+
+        // 3. Update cached_ordered_nums across the contiguous list run touching start..new_end.
+        if !same_len {
+            self.cached_ordered_nums
+                .splice(start..old_end, std::iter::repeat_n(None, new_end - start));
+        }
+        self.blocks
+            .update_ordered_numbers_range(&mut self.cached_ordered_nums, start, new_end);
+
+        // 4. Update cached_row_heights for start..=(new_end) and recompute cached_row_offsets from start.
+        let scale = self.cached_text_scale;
+        let height_end = (new_end + 1).min(new_len);
+        let mut heights_changed = !same_len;
+        if same_len {
+            for idx in start..height_end {
+                let new_h = self.blocks.estimate_slot_height(idx, false, scale);
+                if self.cached_row_heights[idx].to_bits() != new_h.to_bits() {
+                    self.cached_row_heights[idx] = new_h;
+                    heights_changed = true;
+                }
+            }
+        } else {
+            let new_heights: Vec<f32> = (start..new_end)
+                .map(|idx| self.blocks.estimate_slot_height(idx, false, scale))
+                .collect();
+            self.cached_row_heights.splice(start..old_end, new_heights);
+            if new_end < new_len {
+                self.cached_row_heights[new_end] =
+                    self.blocks.estimate_slot_height(new_end, false, scale);
+            }
+        }
+
+        if heights_changed {
+            self.cached_row_offsets.resize(new_len + 1, 0.0);
+            let mut acc = self.cached_row_offsets[start];
+            for idx in start..new_len {
+                acc += self.cached_row_heights[idx];
+                self.cached_row_offsets[idx + 1] = acc;
+            }
+        }
+
+        // 5. Update structure_rev and prune only removed block IDs.
+        if keys_changed {
+            self.structure_rev = self.structure_rev.wrapping_add(1);
+        }
+        for id in splice.removed_ids {
+            if !self.blocks.contains_id(id) {
+                self.block_revs.remove(&id);
+                self.block_rects.remove(&id);
+                self.rich_field_doc_rects.remove(&id);
+                self.table_cell_doc_rects.remove(&id);
+                self.block_doc_y.remove(&id);
+            }
+        }
     }
 
     pub(crate) fn apply_block_metadata(&mut self, metadata: BlockMetadata) {
+        self.blocks.clear_pending_metadata_delta();
         let keys_changed = self.cached_row_keys != metadata.row_keys;
         self.cached_headings = metadata.headings;
         self.cached_row_keys = metadata.row_keys;
@@ -4278,6 +4520,7 @@ impl OpenDocument {
             } => {
                 self.edit = TextEdit::new("");
                 let old_blocks = std::mem::replace(&mut self.blocks, blocks);
+                self.blocks.clear_pending_metadata_delta();
                 self.next_block_id = self.next_block_id.max(next_block_id);
                 let retired = RetiredReloadData {
                     _blocks: old_blocks,

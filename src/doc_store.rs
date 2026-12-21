@@ -696,6 +696,21 @@ impl<'a> SearchableBlock<'a> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MetadataSpliceDelta {
+    pub(crate) start: usize,
+    pub(crate) old_end: usize,
+    pub(crate) new_end: usize,
+    pub(crate) removed_ids: Vec<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PendingMetadataDelta {
+    None,
+    Full,
+    Splice(MetadataSpliceDelta),
+}
+
 pub(crate) struct BlockStore {
     raw_source: Arc<str>,
     ref_defs: String,
@@ -705,10 +720,13 @@ pub(crate) struct BlockStore {
     live_cache: RefCell<LazyBlockCache>,
     search_cache: RefCell<HashMap<u64, CachedSearchText>>,
     touched: bool,
+    pending_metadata_delta: PendingMetadataDelta,
     #[cfg(test)]
     raw_materializations: Cell<usize>,
     #[cfg(test)]
     searchable_block_visits: Cell<usize>,
+    #[cfg(test)]
+    raw_height_scans: Cell<usize>,
 }
 
 impl BlockStore {
@@ -722,10 +740,13 @@ impl BlockStore {
             live_cache: RefCell::new(LazyBlockCache::default()),
             search_cache: RefCell::new(HashMap::new()),
             touched: false,
+            pending_metadata_delta: PendingMetadataDelta::Full,
             #[cfg(test)]
             raw_materializations: Cell::new(0),
             #[cfg(test)]
             searchable_block_visits: Cell::new(0),
+            #[cfg(test)]
+            raw_height_scans: Cell::new(0),
         }
     }
 
@@ -1438,10 +1459,56 @@ impl BlockStore {
             live_cache: RefCell::new(LazyBlockCache::default()),
             search_cache: RefCell::new(HashMap::new()),
             touched: false,
+            pending_metadata_delta: PendingMetadataDelta::Full,
             #[cfg(test)]
             raw_materializations: Cell::new(0),
             #[cfg(test)]
             searchable_block_visits: Cell::new(0),
+            #[cfg(test)]
+            raw_height_scans: Cell::new(0),
+        }
+    }
+
+    fn record_splice(&mut self, start: usize, old_end: usize, new_end: usize, removed_ids: &[u64]) {
+        match &mut self.pending_metadata_delta {
+            PendingMetadataDelta::Full => {}
+            PendingMetadataDelta::None => {
+                self.pending_metadata_delta = PendingMetadataDelta::Splice(MetadataSpliceDelta {
+                    start,
+                    old_end,
+                    new_end,
+                    removed_ids: removed_ids.to_vec(),
+                });
+            }
+            PendingMetadataDelta::Splice(prev) => {
+                let c_start = prev.start.min(start);
+                let l1_end = prev.new_end.max(old_end);
+                let c_old_end = prev.old_end + (l1_end - prev.new_end);
+                let c_new_end = new_end + (l1_end - old_end);
+                prev.start = c_start;
+                prev.old_end = c_old_end;
+                prev.new_end = c_new_end;
+                prev.removed_ids.extend_from_slice(removed_ids);
+            }
+        }
+    }
+
+    pub(crate) fn take_pending_metadata_delta(&mut self) -> PendingMetadataDelta {
+        std::mem::replace(&mut self.pending_metadata_delta, PendingMetadataDelta::None)
+    }
+
+    pub(crate) fn clear_pending_metadata_delta(&mut self) {
+        self.pending_metadata_delta = PendingMetadataDelta::None;
+    }
+
+    pub(crate) fn clear_matching_single_block_delta(&mut self, idx: usize) {
+        if let PendingMetadataDelta::Splice(delta) = &self.pending_metadata_delta
+            && delta.start == idx
+            && delta.old_end == idx + 1
+            && delta.new_end == idx + 1
+            && delta.removed_ids.is_empty()
+        {
+            self.pending_metadata_delta = PendingMetadataDelta::None;
         }
     }
 
@@ -1460,6 +1527,17 @@ impl BlockStore {
         self.live_cache.borrow_mut().clear();
         self.search_cache.borrow_mut().clear();
         self.touched = false;
+        self.pending_metadata_delta = PendingMetadataDelta::Full;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn raw_height_scan_count(&self) -> usize {
+        self.raw_height_scans.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_raw_height_scan_count(&self) {
+        self.raw_height_scans.set(0);
     }
 
     #[cfg(test)]
@@ -1528,6 +1606,10 @@ impl BlockStore {
         self.slots.get(idx).is_some_and(BlockSlot::is_table)
     }
 
+    pub(crate) fn is_list_at(&self, idx: usize) -> bool {
+        self.slots.get(idx).is_some_and(BlockSlot::is_list)
+    }
+
     pub(crate) fn list_level_at(&self, idx: usize) -> Option<u8> {
         self.slots.get(idx).and_then(BlockSlot::list_level)
     }
@@ -1590,31 +1672,59 @@ impl BlockStore {
             .find_map(|s| s.is_rich().then_some(s.id()))
     }
 
+    fn step_ordered_counter(slot: &BlockSlot, counters: &mut [usize; 4]) -> Option<usize> {
+        if let Some(lvl) = slot.numbered_level() {
+            let s = (lvl as usize).min(3);
+            for counter in counters.iter_mut().skip(s + 1) {
+                *counter = 0;
+            }
+            counters[s] += 1;
+            Some(counters[s])
+        } else if slot.is_list() {
+            if let Some(lvl) = slot.list_level() {
+                let s = (lvl as usize).min(3);
+                for counter in counters.iter_mut().skip(s) {
+                    *counter = 0;
+                }
+            }
+            None
+        } else {
+            *counters = [0; 4];
+            None
+        }
+    }
+
     pub(crate) fn compute_ordered_numbers(&self) -> Vec<Option<usize>> {
         let mut nums = Vec::with_capacity(self.slots.len());
         let mut counters = [0usize; 4];
         for slot in &self.slots {
-            if let Some(lvl) = slot.numbered_level() {
-                let s = (lvl as usize).min(3);
-                for counter in counters.iter_mut().skip(s + 1) {
-                    *counter = 0;
-                }
-                counters[s] += 1;
-                nums.push(Some(counters[s]));
-            } else if slot.is_list() {
-                if let Some(lvl) = slot.list_level() {
-                    let s = (lvl as usize).min(3);
-                    for counter in counters.iter_mut().skip(s) {
-                        *counter = 0;
-                    }
-                }
-                nums.push(None);
-            } else {
-                counters = [0; 4];
-                nums.push(None);
-            }
+            nums.push(Self::step_ordered_counter(slot, &mut counters));
         }
         nums
+    }
+
+    pub(crate) fn update_ordered_numbers_range(
+        &self,
+        nums: &mut [Option<usize>],
+        start: usize,
+        end: usize,
+    ) {
+        let len = self.slots.len().min(nums.len());
+        let mut run_start = start.min(len);
+        while run_start > 0 && self.is_list_at(run_start - 1) {
+            run_start -= 1;
+        }
+        let mut run_end = end.min(len);
+        while run_end < len && self.is_list_at(run_end) {
+            run_end += 1;
+        }
+        let mut counters = [0usize; 4];
+        for (slot, num) in self.slots[run_start..run_end]
+            .iter()
+            .zip(&mut nums[run_start..run_end])
+        {
+            *num = Self::step_ordered_counter(slot, &mut counters);
+        }
     }
 
     pub(crate) fn collapsed_gap_at(&self, idx: usize) -> f32 {
@@ -1632,6 +1742,10 @@ impl BlockStore {
         let Some(slot) = self.slots.get(idx) else {
             return 0.0;
         };
+        #[cfg(test)]
+        if matches!(slot, BlockSlot::Raw(_)) && (sanitize_height_scale(scale) - 1.0).abs() >= 1e-4 {
+            self.raw_height_scans.set(self.raw_height_scans.get() + 1);
+        }
         self.collapsed_gap_at(idx) + slot.content_height(&self.raw_source, expanded_code, scale)
     }
 
@@ -1804,7 +1918,11 @@ impl BlockStore {
     }
 
     pub(crate) fn materialize_mut(&mut self, idx: usize) -> Option<&mut EditorBlock> {
-        let slot = self.slots.get_mut(idx)?;
+        if idx >= self.slots.len() {
+            return None;
+        }
+        self.record_splice(idx, idx + 1, idx + 1, &[]);
+        let slot = &mut self.slots[idx];
         if let BlockSlot::Raw(meta) = slot {
             self.search_cache.borrow_mut().remove(&meta.id);
             let block = self
@@ -1859,6 +1977,7 @@ impl BlockStore {
                 removed_ids.push(id);
             }
         }
+        let replacement_len = replacement.len();
         let replacement_slots: Vec<BlockSlot> = replacement
             .into_iter()
             .map(|b| BlockSlot::Edited(Box::new(b)))
@@ -1866,6 +1985,9 @@ impl BlockStore {
         self.slots.splice(pos..pos, replacement_slots);
         self.reindex_from(pos);
         self.touched = true;
+        if end != pos || replacement_len > 0 {
+            self.record_splice(pos, end, pos + replacement_len, &removed_ids);
+        }
         removed_ids
     }
 
@@ -1874,6 +1996,7 @@ impl BlockStore {
         self.slots.insert(pos, BlockSlot::Edited(Box::new(block)));
         self.reindex_from(pos);
         self.touched = true;
+        self.record_splice(pos, pos, pos + 1, &[]);
     }
 
     pub(crate) fn push_block(&mut self, block: EditorBlock) {
@@ -1882,6 +2005,7 @@ impl BlockStore {
         self.slots.push(BlockSlot::Edited(Box::new(block)));
         self.id_to_index.insert(id, pos);
         self.touched = true;
+        self.record_splice(pos, pos, pos + 1, &[]);
     }
 
     pub(crate) fn replace_block(&mut self, idx: usize, block: EditorBlock) -> Option<u64> {
@@ -1897,6 +2021,11 @@ impl BlockStore {
         self.slots[idx] = BlockSlot::Edited(Box::new(block));
         self.id_to_index.insert(new_id, idx);
         self.touched = true;
+        if old_id != new_id {
+            self.record_splice(idx, idx + 1, idx + 1, &[old_id]);
+        } else {
+            self.record_splice(idx, idx + 1, idx + 1, &[]);
+        }
         Some(old_id)
     }
 
@@ -1910,6 +2039,7 @@ impl BlockStore {
         self.id_to_index.remove(&id);
         self.reindex_from(idx);
         self.touched = true;
+        self.record_splice(idx, idx + 1, idx, &[id]);
         Some(id)
     }
 
@@ -1923,6 +2053,7 @@ impl BlockStore {
         self.id_to_index.remove(&id);
         self.reindex_from(idx);
         self.touched = true;
+        self.record_splice(idx, idx + 1, idx, &[id]);
         match slot {
             BlockSlot::Edited(block) => Some(*block),
             BlockSlot::Raw(meta) => Some(
@@ -1943,6 +2074,11 @@ impl BlockStore {
         self.slots.insert(dest, item);
         self.reindex_from(from.min(dest));
         self.touched = true;
+        if from != dest {
+            let lo = from.min(dest);
+            let hi = from.max(dest) + 1;
+            self.record_splice(lo, hi, hi, &[]);
+        }
     }
 
     pub(crate) fn duplicate_block(&mut self, idx: usize, new_id: u64) -> bool {
@@ -1964,6 +2100,7 @@ impl BlockStore {
         self.slots.insert(idx + 1, copy);
         self.reindex_from(idx + 1);
         self.touched = true;
+        self.record_splice(idx + 1, idx + 1, idx + 2, &[]);
         true
     }
 
