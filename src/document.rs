@@ -1480,61 +1480,65 @@ impl OpenDocument {
         self.block_menu = None;
     }
 
-    pub(crate) fn focus_adjacent_block_from(
-        &mut self,
-        block_id: u64,
-        forward: bool,
-        tx: &mut Tx,
-    ) -> bool {
-        let Some(idx) = self.blocks.position_by_id(block_id) else {
-            return false;
-        };
-        let target = if forward {
-            ((idx + 1)..self.blocks.len()).find(|&i| {
-                self.blocks.is_rich_at(i) || self.blocks.is_code_at(i) || self.blocks.is_table_at(i)
-            })
-        } else {
-            (0..idx).rev().find(|&i| {
-                self.blocks.is_rich_at(i) || self.blocks.is_code_at(i) || self.blocks.is_table_at(i)
-            })
-        };
-        let Some(target_idx) = target else {
-            return false;
-        };
-        let Some(target_id) = self.blocks.id_at(target_idx) else {
-            return false;
-        };
-        if self.blocks.is_rich_at(target_idx) {
-            let caret = if forward { 0 } else { usize::MAX };
-            self.focus_rich_block(target_id, Some(caret));
-            self.bump_block_rev(target_id);
-            tx.focus(format!("rich-block-{target_id}"), true);
-            return true;
+    pub(crate) fn exit_table_focus(&mut self, block_id: u64, forward: bool, tx: &mut Tx) {
+        if let Some(table) = crate::table::find_table_mut(&mut self.blocks, block_id) {
+            table.clear_focus();
         }
-        if self.blocks.is_code_at(target_idx) {
-            self.clear_editor_focus();
-            tx.focus(format!("code-block-{target_id}"), true);
-            return true;
-        }
-        if self.blocks.is_table_at(target_idx) {
-            self.clear_editor_focus();
-            self.focused_block = Some(target_id);
-            if let Some(table) = table::find_table_mut(&mut self.blocks, target_id) {
-                let (r, c) = if forward {
-                    (0, 0)
-                } else {
-                    (
-                        table.total_rows().saturating_sub(1),
-                        table.col_count().saturating_sub(1),
-                    )
-                };
-                let key = table.focus_cell(target_id, r, c);
-                self.bump_block_rev(target_id);
-                tx.focus(key, true);
-                return true;
+        self.focused_block = None;
+        self.focused_table_toolbar = None;
+        self.link_popover = None;
+        self.format_block_picker = false;
+        self.bump_block_rev(block_id);
+
+        let target = self.blocks.position_by_id(block_id).and_then(|idx| {
+            let target_idx = if forward {
+                ((idx + 1)..self.blocks.len()).find(|&i| {
+                    self.blocks.is_rich_at(i)
+                        || self.blocks.is_code_at(i)
+                        || self.blocks.is_table_at(i)
+                })
+            } else {
+                (0..idx).rev().find(|&i| {
+                    self.blocks.is_rich_at(i)
+                        || self.blocks.is_code_at(i)
+                        || self.blocks.is_table_at(i)
+                })
+            }?;
+            let target_id = self.blocks.id_at(target_idx)?;
+            if self.blocks.is_rich_at(target_idx) {
+                Some((0u8, target_id))
+            } else if self.blocks.is_code_at(target_idx) {
+                Some((1u8, target_id))
+            } else if self.blocks.is_table_at(target_idx) {
+                Some((2u8, target_id))
+            } else {
+                None
+            }
+        });
+
+        match target {
+            Some((0, next_id)) => {
+                let caret = if forward { Some(0) } else { Some(usize::MAX) };
+                self.focus_rich_block(next_id, caret);
+                self.bump_block_rev(next_id);
+                let key = format!("rich-block-{next_id}");
+                tx.focus(key.clone(), false);
+                tx.scroll_into_view(key);
+            }
+            Some((1, next_id)) => {
+                let key = format!("code-block-{next_id}");
+                tx.focus(key.clone(), false);
+                tx.scroll_into_view(key);
+            }
+            Some((2, next_id)) => {
+                let key = format!("rich-table-{next_id}");
+                tx.focus(key.clone(), false);
+                tx.scroll_into_view(key);
+            }
+            _ => {
+                tx.focus(format!("rich-table-{block_id}"), false);
             }
         }
-        false
     }
 
     pub(crate) fn cleanup_removed_block(&mut self, removed_id: u64) {

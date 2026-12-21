@@ -144,6 +144,8 @@ pub struct Strings {
     pub add_col: &'static str,
     pub del_row: &'static str,
     pub del_col: &'static str,
+    pub table_exit_hint: &'static str,
+    pub table_a11y_description: &'static str,
     pub table_toolbar: &'static str,
 
     pub change_code_language: &'static str,
@@ -365,6 +367,8 @@ pub static ZH: Strings = Strings {
     add_col: "+ 列",
     del_row: "删行",
     del_col: "删列",
+    table_exit_hint: "Esc 退出",
+    table_a11y_description: "按 Esc 退出表格，按 Alt+F10 聚焦表格工具栏",
     table_toolbar: "表格操作",
 
     change_code_language: "切换代码语言",
@@ -582,6 +586,8 @@ pub static EN: Strings = Strings {
     add_col: "+ Col",
     del_row: "Del Row",
     del_col: "Del Col",
+    table_exit_hint: "Esc to exit",
+    table_a11y_description: "Press Escape to exit table, Alt+F10 for table toolbar",
     table_toolbar: "Table actions",
 
     change_code_language: "Change code language",
@@ -703,7 +709,6 @@ pub fn table_label(lang: Language, rows: usize, cols: usize) -> String {
         Language::En => format!("Table, {rows} rows, {cols} columns"),
     }
 }
-
 pub fn table_cell_label(
     lang: Language,
     row: usize,
