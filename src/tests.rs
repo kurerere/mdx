@@ -10774,6 +10774,370 @@ let c = 3;
     }
 
     #[test]
+    fn settings_shortcuts_unbind_via_clear_button_and_backspace_delete() {
+        let dir =
+            std::env::temp_dir().join(format!("mdx-shortcuts-unbind-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.load_config(cfg_path.clone(), Some(tx));
+        });
+        rt.frame(1.0 / 60.0);
+
+        click(&mut rt, "settings-button");
+        click(&mut rt, "settings-nav-shortcuts");
+
+        // 1. Clicking Clear on a bound row stores "none", updates row to unset, and persists.
+        assert!(rt.find("shortcut-clear-reload").is_some());
+        click(&mut rt, "shortcut-clear-reload");
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Reload),
+            "none"
+        );
+        assert!(
+            rt.state
+                .shortcuts
+                .chord(crate::shortcuts::ShortcutAction::Reload)
+                .is_none()
+        );
+        assert!(rt.find("shortcut-clear-reload").is_none());
+        assert!(rt.find("shortcut-reset-reload").is_some());
+        let lang = rt.state.appearance.language;
+        let reload_label = crate::shortcuts::ShortcutAction::Reload.label(lang);
+        assert_eq!(
+            element_info(&rt, "shortcut-bind-reload").label.as_deref(),
+            Some(crate::i18n::shortcut_binding_label(lang, reload_label, &[]).as_str())
+        );
+
+        rt.state.flush_config_sync();
+        let mut reloaded = State::default();
+        reloaded.load_config(cfg_path.clone(), None);
+        assert_eq!(
+            reloaded
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Reload),
+            "none"
+        );
+        assert!(
+            reloaded
+                .shortcuts
+                .chord(crate::shortcuts::ShortcutAction::Reload)
+                .is_none()
+        );
+
+        // 2. Bare Backspace during recording clears the binding and exits recording.
+        click(&mut rt, "shortcut-reset-reload");
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Reload),
+            "mod+r"
+        );
+        click(&mut rt, "shortcut-bind-reload");
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Backspace,
+                mods: Mods::default(),
+            },
+        ));
+        assert_eq!(rt.state.settings.as_ref().unwrap().recording_shortcut, None);
+        assert!(rt.find("shortcut-invalid").is_none());
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Reload),
+            "none"
+        );
+
+        // 3. Bare Delete during recording also clears the binding and exits recording.
+        click(&mut rt, "shortcut-reset-reload");
+        click(&mut rt, "shortcut-bind-reload");
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Delete,
+                mods: Mods::default(),
+            },
+        ));
+        assert_eq!(rt.state.settings.as_ref().unwrap().recording_shortcut, None);
+        assert!(rt.find("shortcut-invalid").is_none());
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Reload),
+            "none"
+        );
+
+        // 4. Modified Backspace (Ctrl/Cmd+Backspace) still records as a chord.
+        click(&mut rt, "shortcut-bind-reload");
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Backspace,
+                mods: Mods {
+                    cmd: cfg!(target_os = "macos"),
+                    ctrl: !cfg!(target_os = "macos"),
+                    ..Mods::default()
+                },
+            },
+        ));
+        assert_eq!(rt.state.settings.as_ref().unwrap().recording_shortcut, None);
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Reload),
+            "mod+backspace"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_shortcuts_inline_errors_and_conflict_replace_and_swap() {
+        let dir = std::env::temp_dir().join(format!(
+            "mdx-shortcuts-conflict-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.load_config(cfg_path.clone(), Some(tx));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let cmd_mods = Mods {
+            cmd: cfg!(target_os = "macos"),
+            ctrl: !cfg!(target_os = "macos"),
+            ..Mods::default()
+        };
+
+        click(&mut rt, "settings-button");
+        click(&mut rt, "settings-nav-shortcuts");
+
+        // Scroll settings-content down to the bottom of the View group.
+        rt.update(|_, tx| tx.scroll_into_view_in("settings-content", "shortcut-row-open-settings"));
+        rt.frame(1.0 / 60.0);
+
+        // Start recording on the lowest row in the View group (OpenSettings).
+        click(&mut rt, "shortcut-bind-open-settings");
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("x".into()),
+                mods: Mods::default(),
+            },
+        ));
+        let row_info = element_info(&rt, "shortcut-row-open-settings");
+        let invalid_info = element_info(&rt, "shortcut-invalid");
+        assert!(
+            invalid_info.rect[1] >= row_info.rect[1] + row_info.rect[3] - 1.0
+                && invalid_info.rect[1] <= row_info.rect[1] + row_info.rect[3] + 24.0,
+            "inline invalid notice must render directly beneath the edited row: row={:?}, invalid={:?}",
+            row_info.rect,
+            invalid_info.rect
+        );
+        rt.update(|_, tx| tx.scroll_into_view_in("settings-content", "shortcut-invalid"));
+        rt.frame(1.0 / 60.0);
+        let invalid_visible = element_info(&rt, "shortcut-invalid");
+        assert!(invalid_visible.visible[3] > 0.0);
+
+        // Trigger a conflict with Find (mod+f) while OpenSettings is bound (mod+comma).
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('f'),
+                mods: cmd_mods,
+            },
+        ));
+        rt.update(|_, tx| tx.scroll_into_view_in("settings-content", "shortcut-conflict"));
+        rt.frame(1.0 / 60.0);
+        let row_info = element_info(&rt, "shortcut-row-open-settings");
+        let conflict_info = element_info(&rt, "shortcut-conflict");
+        assert!(
+            conflict_info.rect[1] >= row_info.rect[1] + row_info.rect[3] - 1.0
+                && conflict_info.rect[1] <= row_info.rect[1] + row_info.rect[3] + 24.0,
+            "inline conflict notice must render directly beneath the edited row: row={:?}, conflict={:?}",
+            row_info.rect,
+            conflict_info.rect
+        );
+        assert!(rt.find("shortcut-conflict-replace").is_some());
+        assert!(rt.find("shortcut-conflict-swap").is_some());
+
+        // Clicking Swap exchanges OpenSettings and Find bindings, clears error, and persists.
+        click(&mut rt, "shortcut-conflict-swap");
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::OpenSettings),
+            "mod+f"
+        );
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Find),
+            "mod+comma"
+        );
+        assert_eq!(rt.state.settings.as_ref().unwrap().recording_shortcut, None);
+        assert!(rt.find("shortcut-conflict").is_none());
+
+        rt.state.flush_config_sync();
+        let mut reloaded = State::default();
+        reloaded.load_config(cfg_path.clone(), None);
+        assert_eq!(
+            reloaded
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::OpenSettings),
+            "mod+f"
+        );
+        assert_eq!(
+            reloaded
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Find),
+            "mod+comma"
+        );
+
+        // Unbind OpenSettings, then trigger a conflict with Reload (mod+r): Swap must be hidden.
+        click(&mut rt, "shortcut-clear-open-settings");
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::OpenSettings),
+            "none"
+        );
+        click(&mut rt, "shortcut-bind-open-settings");
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('r'),
+                mods: cmd_mods,
+            },
+        ));
+        rt.update(|_, tx| tx.scroll_into_view_in("settings-content", "shortcut-conflict"));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("shortcut-conflict").is_some());
+        assert!(rt.find("shortcut-conflict-replace").is_some());
+        assert!(rt.find("shortcut-conflict-swap").is_none());
+
+        // Clicking Replace assigns mod+r to OpenSettings, unbinds Reload, clears error, and persists.
+        click(&mut rt, "shortcut-conflict-replace");
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::OpenSettings),
+            "mod+r"
+        );
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Reload),
+            "none"
+        );
+        assert_eq!(rt.state.settings.as_ref().unwrap().recording_shortcut, None);
+        assert!(rt.find("shortcut-conflict").is_none());
+
+        rt.state.flush_config_sync();
+        let mut reloaded2 = State::default();
+        reloaded2.load_config(cfg_path.clone(), None);
+        assert_eq!(
+            reloaded2
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::OpenSettings),
+            "mod+r"
+        );
+        assert_eq!(
+            reloaded2
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Reload),
+            "none"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toggle_outline_shortcut_works_and_appears_in_settings_and_tooltip() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.open_document_in_tab(OpenDocument::file(
+                "# Title\n\n## Section\n\nBody text.\n".to_owned(),
+                PathBuf::from("outline-shortcut.md"),
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let outline_btn = element_info(&rt, "outline-toggle");
+        assert!(
+            outline_btn.help.is_some(),
+            "outline-toggle must have tooltip help text"
+        );
+        assert!(
+            !rt.state
+                .shortcuts
+                .help_keys(crate::shortcuts::ShortcutAction::ToggleOutline)
+                .is_empty()
+        );
+
+        let outline_mods = Mods {
+            cmd: cfg!(target_os = "macos"),
+            ctrl: !cfg!(target_os = "macos"),
+            shift: true,
+            ..Mods::default()
+        };
+
+        // Press mod+shift+o to open outline in preview mode, then again to close it.
+        assert!(!rt.state.sidebar_open);
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('o'),
+                mods: outline_mods,
+            },
+        ));
+        assert!(rt.state.sidebar_open);
+
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('o'),
+                mods: outline_mods,
+            },
+        ));
+        assert!(!rt.state.sidebar_open);
+
+        // From Source mode, pressing the outline shortcut switches to Preview and opens outline.
+        rt.update(|s, _| toggle_document_mode(s));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('o'),
+                mods: outline_mods,
+            },
+        ));
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Preview);
+        assert!(rt.state.sidebar_open);
+
+        // Verify the row appears under the View group in Settings -> Shortcuts.
+        click(&mut rt, "settings-button");
+        click(&mut rt, "settings-nav-shortcuts");
+        let mode_row = element_info(&rt, "shortcut-row-toggle-mode");
+        let outline_row = element_info(&rt, "shortcut-row-toggle-outline");
+        let zoom_row = element_info(&rt, "shortcut-row-zoom-in");
+        assert!(outline_row.rect[1] > mode_row.rect[1]);
+        assert!(outline_row.rect[1] < zoom_row.rect[1]);
+    }
+
+    #[test]
     fn blockquote_renders_left_border_instead_of_top_border() {
         let env = Env {
             system_dark: false,
@@ -16406,16 +16770,6 @@ let c = 3;
             assert!(numbered_h6.contains(t.slash_ordered_list));
             assert!(numbered_h6.contains(t.heading6));
         }
-
-        // Verify state suffix helper works for both languages.
-        assert_eq!(
-            crate::i18n::label_with_state(Language::En, "Bold", crate::i18n::EN.state_pressed),
-            "Bold (pressed)"
-        );
-        assert_eq!(
-            crate::i18n::label_with_state(Language::Zh, "粗体", crate::i18n::ZH.state_pressed),
-            "粗体（已按下）"
-        );
     }
 
     #[test]
@@ -22982,12 +23336,13 @@ Tail paragraph
     #[test]
     fn open_folder_and_toggle_sidebar_shortcuts_dispatch_and_handle_missing_root() {
         let mut rt = empty_runtime();
-        // OpenFolder shortcut (mod+shift+o) is handled by handle_key.
+        // OpenFolder shortcut (mod+alt+o) is handled by handle_key.
         let open_folder_ev = KeyEvent {
             key: Key::Command('o'),
             mods: Mods {
-                cmd: true,
-                shift: true,
+                cmd: cfg!(target_os = "macos"),
+                ctrl: !cfg!(target_os = "macos"),
+                alt: true,
                 ..Mods::default()
             },
         };

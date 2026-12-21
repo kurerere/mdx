@@ -632,15 +632,9 @@ pub(crate) fn outline_toggle(s: &State, lang: Language, k: &Kit) -> El {
     } else {
         k.alpha(c.page, 0.88)
     };
-    let sc = s.shortcuts.label(ShortcutAction::ToggleSidebar);
-    let help = if sc.is_empty() {
-        t.shortcut_toggle_sidebar.to_owned()
-    } else {
-        format!("{} ({sc})", t.shortcut_toggle_sidebar)
-    };
-    let button = row()
+    let mut button = row()
         .key("outline-toggle")
-        .help(help)
+        .help(t.shortcut_toggle_sidebar)
         .help_side(Side::Right)
         .absolute(10.0, 10.0)
         .w(32.0)
@@ -656,6 +650,10 @@ pub(crate) fn outline_toggle(s: &State, lang: Language, k: &Kit) -> El {
                 .color(c.icon_muted)
                 .a11y_hidden(),
         );
+    let help_keys = s.shortcuts.help_keys(ShortcutAction::ToggleSidebar);
+    if !help_keys.is_empty() {
+        button = button.help_keys(help_keys);
+    }
     accessible_expandable_button(
         button,
         t.shortcut_toggle_sidebar,
