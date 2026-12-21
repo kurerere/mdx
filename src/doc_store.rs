@@ -385,6 +385,7 @@ pub(crate) fn estimate_block_content_height(
         }
         EditorBlock::Rule { .. } => 21.0,
         EditorBlock::Html { raw, .. } => raw.lines().count().max(1) as f32 * (22.0 * scale) + 12.0,
+        EditorBlock::Image { .. } => crate::image_loader::DEFAULT_IMAGE_BLOCK_HEIGHT,
     }
 }
 
@@ -595,6 +596,11 @@ enum RawBlockSummary {
     Table,
     Rule,
     Html,
+    Image {
+        alt: String,
+        url: String,
+        title: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -614,6 +620,7 @@ impl RawBlockMeta {
             RawBlockSummary::Table => BlockKindTag::Table,
             RawBlockSummary::Rule => BlockKindTag::Rule,
             RawBlockSummary::Html => BlockKindTag::Html,
+            RawBlockSummary::Image { .. } => BlockKindTag::Image,
         }
     }
 
@@ -622,6 +629,9 @@ impl RawBlockMeta {
         match &self.summary {
             RawBlockSummary::Rich { heading_text, .. } => {
                 heading_text.as_ref().map_or(0, String::len)
+            }
+            RawBlockSummary::Image { alt, url, title } => {
+                alt.len() + url.len() + title.as_ref().map_or(0, String::len)
             }
             RawBlockSummary::Code { .. }
             | RawBlockSummary::Table
@@ -781,6 +791,7 @@ impl BlockSlot {
                             let raw = raw_source.get(meta.source_range.clone()).unwrap_or("");
                             raw.lines().count().max(1) as f32 * (22.0 * scale) + 12.0
                         }
+                        RawBlockSummary::Image { .. } => meta.content_height,
                     }
                 }
             }
@@ -815,6 +826,7 @@ impl BlockSlot {
                 RawBlockSummary::Html => {
                     count_text_stats(raw_source.get(meta.source_range.clone()).unwrap_or(""))
                 }
+                RawBlockSummary::Image { alt, .. } => count_text_stats(alt),
             },
             Self::Edited(block) => match block.as_ref() {
                 EditorBlock::Rich { edit, .. } | EditorBlock::Code { edit, .. } => {
@@ -834,6 +846,7 @@ impl BlockSlot {
                 }
                 EditorBlock::Rule { .. } => DocumentTextStats::default(),
                 EditorBlock::Html { raw, .. } => count_text_stats(raw),
+                EditorBlock::Image { alt, .. } => count_text_stats(alt),
             },
         }
     }
@@ -890,7 +903,7 @@ impl CachedSearchText {
                     .collect(),
             }),
             EditorBlock::Html { raw, .. } => Some(Self::Html(raw)),
-            EditorBlock::Rule { .. } => None,
+            EditorBlock::Rule { .. } | EditorBlock::Image { .. } => None,
         }
     }
 
@@ -1116,7 +1129,7 @@ impl<'a> SearchableBlock<'a> {
                 table: SearchableTable::Live(table),
             }),
             EditorBlock::Html { id, raw } => Some(Self::Html { id: *id, text: raw }),
-            EditorBlock::Rule { .. } => None,
+            EditorBlock::Rule { .. } | EditorBlock::Image { .. } => None,
         }
     }
 }
@@ -1212,6 +1225,8 @@ impl BlockStore {
         let mut task_for_item: Option<bool> = None;
         let mut skip_code_depth = 0usize;
         let mut skip_table_depth = 0usize;
+        let mut img_depth = 0usize;
+        let mut standalone_img = crate::rich_md::StandaloneImageState::Inactive;
 
         let record_inline = |span: &mut Option<(usize, usize)>, r: &Range<usize>| match span {
             Some((s, e)) => {
@@ -1498,6 +1513,7 @@ impl BlockStore {
                             };
                             container_block_start = Some(bs);
                             in_text_container = Some(kind);
+                            standalone_img.begin_paragraph(kind == RichBlockKind::Paragraph);
                         }
                         Tag::CodeBlock(cb_kind) => {
                             flush_pending_rich_slot(
@@ -1599,9 +1615,12 @@ impl BlockStore {
                                 &mut item_emitted_primary,
                                 range.start,
                             );
+                            standalone_img.on_other_inline_tag();
                             record_inline(&mut inline_span, &range);
                         }
-                        Tag::Image { dest_url, .. } => {
+                        Tag::Image {
+                            dest_url, title, ..
+                        } => {
                             ensure_list_slot_container(
                                 &mut in_text_container,
                                 &mut container_block_start,
@@ -1611,6 +1630,8 @@ impl BlockStore {
                                 &mut item_emitted_primary,
                                 range.start,
                             );
+                            standalone_img.on_image_start(dest_url.as_ref(), title.as_ref());
+                            img_depth += 1;
                             if heading_range.is_some() {
                                 heading_img_stack.push((heading_buf.len(), dest_url.into_string()));
                             }
@@ -1628,6 +1649,8 @@ impl BlockStore {
                             record_inline(&mut inline_span, &range);
                         }
                         TagEnd::Image => {
+                            img_depth = img_depth.saturating_sub(1);
+                            standalone_img.on_image_end(img_depth);
                             if heading_range.is_some()
                                 && let Some((s, url)) = heading_img_stack.pop()
                             {
@@ -1642,16 +1665,36 @@ impl BlockStore {
                                 let bs = container_block_start
                                     .take()
                                     .unwrap_or_else(|| line_start_at(src, range.start));
-                                flush_rich_slot(
-                                    &mut slots,
-                                    kind,
-                                    bs,
-                                    range.end,
-                                    &mut heading_range,
-                                    &mut heading_buf,
-                                    &mut inline_span,
-                                    &mut alloc_id,
-                                );
+                                if kind == RichBlockKind::Paragraph
+                                    && let Some((alt, url, title)) = standalone_img.take_complete()
+                                {
+                                    heading_range = None;
+                                    heading_buf.clear();
+                                    inline_span = None;
+                                    let block_end = trim_trailing_line_breaks(src, bs, range.end);
+                                    slots.push(BlockSlot::Raw(RawBlockMeta {
+                                        id: alloc_id(),
+                                        summary: RawBlockSummary::Image { alt, url, title },
+                                        source_range: bs..block_end,
+                                        block_range: bs..block_end,
+                                        content_height:
+                                            crate::image_loader::DEFAULT_IMAGE_BLOCK_HEIGHT,
+                                    }));
+                                } else {
+                                    standalone_img.reset();
+                                    flush_rich_slot(
+                                        &mut slots,
+                                        kind,
+                                        bs,
+                                        range.end,
+                                        &mut heading_range,
+                                        &mut heading_buf,
+                                        &mut inline_span,
+                                        &mut alloc_id,
+                                    );
+                                }
+                            } else {
+                                standalone_img.reset();
                             }
                         }
                         TagEnd::Item => {
@@ -1737,6 +1780,7 @@ impl BlockStore {
                         &mut item_emitted_primary,
                         range.start,
                     );
+                    standalone_img.on_text(&t);
                     if heading_range.is_some() {
                         heading_buf.push_str(&t);
                     }
@@ -1752,6 +1796,7 @@ impl BlockStore {
                         &mut item_emitted_primary,
                         range.start,
                     );
+                    standalone_img.on_code(&code);
                     if heading_range.is_some() {
                         heading_buf.push_str(&code);
                     }
@@ -1767,6 +1812,7 @@ impl BlockStore {
                         &mut item_emitted_primary,
                         range.start,
                     );
+                    standalone_img.on_inline_html();
                     if heading_range.is_some() {
                         if crate::rich_md::is_html_br(&html) {
                             if !heading_buf.is_empty() {
@@ -1779,6 +1825,7 @@ impl BlockStore {
                     record_inline(&mut inline_span, &range);
                 }
                 Event::SoftBreak | Event::HardBreak => {
+                    standalone_img.on_break();
                     if heading_range.is_some() && !heading_buf.is_empty() {
                         heading_buf.push('\n');
                     }
@@ -2046,7 +2093,8 @@ impl BlockStore {
                     | EditorBlock::Code { id: bid, .. }
                     | EditorBlock::Table { id: bid, .. }
                     | EditorBlock::Rule { id: bid }
-                    | EditorBlock::Html { id: bid, .. } => *bid = id,
+                    | EditorBlock::Html { id: bid, .. }
+                    | EditorBlock::Image { id: bid, .. } => *bid = id,
                 },
             }
             self.id_to_index.insert(id, idx);
@@ -2108,7 +2156,9 @@ impl BlockStore {
                         caret,
                     })
                 }
-                RawBlockSummary::Rule | RawBlockSummary::Html => None,
+                RawBlockSummary::Rule | RawBlockSummary::Html | RawBlockSummary::Image { .. } => {
+                    None
+                }
             },
             BlockSlot::Edited(block) => match block.as_ref() {
                 EditorBlock::Rich { .. } => {
@@ -2122,7 +2172,9 @@ impl BlockStore {
                     cell: (0, 0),
                     caret: 0,
                 }),
-                EditorBlock::Rule { .. } | EditorBlock::Html { .. } => None,
+                EditorBlock::Rule { .. } | EditorBlock::Html { .. } | EditorBlock::Image { .. } => {
+                    None
+                }
             },
         };
         Some((idx, block_id, anchor))
@@ -2164,6 +2216,139 @@ impl BlockStore {
         self.slots
             .get(idx)
             .and_then(|s| s.heading_info(&self.raw_source))
+    }
+
+    pub(crate) fn image_info_at(&self, idx: usize) -> Option<(u64, &str, &str)> {
+        match self.slots.get(idx)? {
+            BlockSlot::Raw(RawBlockMeta {
+                id,
+                summary: RawBlockSummary::Image { alt, url, .. },
+                ..
+            }) => Some((*id, alt.as_str(), url.as_str())),
+            BlockSlot::Edited(block) => match block.as_ref() {
+                EditorBlock::Image { id, alt, url, .. } => Some((*id, alt.as_str(), url.as_str())),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub(crate) fn rewrite_urls(&mut self, replacements: &[(String, String)]) -> Vec<u64> {
+        if replacements.is_empty() {
+            return Vec::new();
+        }
+        let mut changed_ids = Vec::new();
+        for idx in 0..self.slots.len() {
+            let needs_rewrite = match &self.slots[idx] {
+                BlockSlot::Raw(RawBlockMeta {
+                    summary: RawBlockSummary::Image { url, .. },
+                    ..
+                }) => replacements
+                    .iter()
+                    .any(|(old, _)| url.contains(old.as_str())),
+                BlockSlot::Raw(meta) => {
+                    let slice = self.raw_source.get(meta.source_range.clone()).unwrap_or("");
+                    replacements
+                        .iter()
+                        .any(|(old, _)| slice.contains(old.as_str()))
+                }
+                BlockSlot::Edited(block) => match block.as_ref() {
+                    EditorBlock::Image { url, .. } => replacements
+                        .iter()
+                        .any(|(old, _)| url.contains(old.as_str())),
+                    EditorBlock::Rich { edit, .. } => replacements
+                        .iter()
+                        .any(|(old, _)| edit.text.contains(old.as_str())),
+                    EditorBlock::Table { table, .. } => table
+                        .headers
+                        .iter()
+                        .chain(table.rows.iter().flatten())
+                        .any(|c| {
+                            replacements
+                                .iter()
+                                .any(|(old, _)| c.text.contains(old.as_str()))
+                        }),
+                    _ => false,
+                },
+            };
+            if !needs_rewrite {
+                continue;
+            }
+            if let Some(block) = self.materialize_mut(idx) {
+                let id = block.id();
+                let mut touched = false;
+                match block {
+                    EditorBlock::Image { url, .. } => {
+                        for (old, new) in replacements {
+                            if url.contains(old.as_str()) {
+                                *url = url.replace(old.as_str(), new.as_str());
+                                touched = true;
+                            }
+                        }
+                    }
+                    EditorBlock::Rich { edit, .. } => {
+                        for (old, new) in replacements {
+                            if edit.text.contains(old.as_str()) {
+                                edit.text = edit.text.replace(old.as_str(), new.as_str());
+                                let len = edit.text.len();
+                                edit.anchor = edit.anchor.min(len);
+                                edit.focus = edit.focus.min(len);
+                                touched = true;
+                            }
+                        }
+                    }
+                    EditorBlock::Table { table, .. } => {
+                        let mut dirty_cells = Vec::new();
+                        for (c_idx, cell) in table.headers.iter_mut().enumerate() {
+                            let mut cell_touched = false;
+                            for (old, new) in replacements {
+                                if cell.text.contains(old.as_str()) {
+                                    cell.text = cell.text.replace(old.as_str(), new.as_str());
+                                    let len = cell.text.len();
+                                    cell.anchor = cell.anchor.min(len);
+                                    cell.focus = cell.focus.min(len);
+                                    cell_touched = true;
+                                    touched = true;
+                                }
+                            }
+                            if cell_touched {
+                                dirty_cells.push((0, c_idx));
+                            }
+                        }
+                        for (r_idx, row) in table.rows.iter_mut().enumerate() {
+                            for (c_idx, cell) in row.iter_mut().enumerate() {
+                                let mut cell_touched = false;
+                                for (old, new) in replacements {
+                                    if cell.text.contains(old.as_str()) {
+                                        cell.text = cell.text.replace(old.as_str(), new.as_str());
+                                        let len = cell.text.len();
+                                        cell.anchor = cell.anchor.min(len);
+                                        cell.focus = cell.focus.min(len);
+                                        cell_touched = true;
+                                        touched = true;
+                                    }
+                                }
+                                if cell_touched {
+                                    dirty_cells.push((r_idx + 1, c_idx));
+                                }
+                            }
+                        }
+                        for (r_idx, c_idx) in dirty_cells {
+                            table.mark_cell_dirty(r_idx, c_idx);
+                        }
+                    }
+                    _ => {}
+                }
+                if touched {
+                    changed_ids.push(id);
+                }
+            }
+        }
+        changed_ids
+    }
+
+    pub(crate) fn kind_tag_at(&self, index: usize) -> Option<BlockKindTag> {
+        self.slots.get(index).map(BlockSlot::kind_tag)
     }
 
     pub(crate) fn last_empty_paragraph_id(&self) -> Option<u64> {
@@ -3556,7 +3741,7 @@ fn block_has_focus(block: &EditorBlock) -> bool {
             table.headers.iter().any(|c| c.focused)
                 || table.rows.iter().any(|row| row.iter().any(|c| c.focused))
         }
-        EditorBlock::Rule { .. } | EditorBlock::Html { .. } => false,
+        EditorBlock::Rule { .. } | EditorBlock::Html { .. } | EditorBlock::Image { .. } => false,
     }
 }
 
@@ -3566,7 +3751,7 @@ fn clear_editor_block_focus(block: &mut EditorBlock) {
             edit.focused = false;
         }
         EditorBlock::Table { table, .. } => table.clear_focus(),
-        EditorBlock::Rule { .. } | EditorBlock::Html { .. } => {}
+        EditorBlock::Rule { .. } | EditorBlock::Html { .. } | EditorBlock::Image { .. } => {}
     }
 }
 
@@ -3702,6 +3887,12 @@ fn materialize_raw_block(
                 .get(meta.source_range.clone())
                 .unwrap_or("")
                 .to_owned(),
+        },
+        RawBlockSummary::Image { alt, url, title } => EditorBlock::Image {
+            id: meta.id,
+            alt: alt.clone(),
+            url: url.clone(),
+            title: title.clone(),
         },
     }
 }
@@ -3919,6 +4110,24 @@ mod tests {
                         (EditorBlock::Rule { .. }, EditorBlock::Rule { .. }) => {}
                         (EditorBlock::Html { raw: gr, .. }, EditorBlock::Html { raw: er, .. }) => {
                             assert_eq!(gr, er);
+                        }
+                        (
+                            EditorBlock::Image {
+                                alt: ga,
+                                url: gu,
+                                title: gt,
+                                ..
+                            },
+                            EditorBlock::Image {
+                                alt: ea,
+                                url: eu,
+                                title: et,
+                                ..
+                            },
+                        ) => {
+                            assert_eq!(ga, ea);
+                            assert_eq!(gu, eu);
+                            assert_eq!(gt, et);
                         }
                         _ => panic!("mismatched block variant at index {idx}"),
                     }
@@ -5449,5 +5658,36 @@ let count = 42;
             );
             table = t;
         }
+    }
+
+    #[test]
+    fn block_store_text_stats_handles_raw_and_edited_image_blocks() {
+        let md = "![架构图 overview](arch.png)\n\n![](empty.png)\n";
+        let mut next_id = 1u64;
+        let mut store = BlockStore::from_markdown(md.to_owned(), &mut next_id);
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.raw_materialization_count(), 0);
+
+        let (per_block, total) = store.all_block_text_stats();
+        assert_eq!(
+            store.raw_materialization_count(),
+            0,
+            "image text_stats must not materialize raw blocks"
+        );
+        // "架构图" (3 CJK) + "overview" (1 word) = 4 words
+        assert_eq!(per_block[0], count_text_stats("架构图 overview"));
+        assert_eq!(per_block[0].words, 4);
+        assert_eq!(per_block[1], DocumentTextStats { words: 0, chars: 0 });
+        assert_eq!(total, per_block[0]);
+
+        let first_id = store.id_at(0).expect("first image block id");
+        if let Some(EditorBlock::Image { alt, .. }) = store.materialize_by_id_mut(first_id) {
+            *alt = "Updated caption".to_owned();
+        }
+        assert_eq!(
+            store.slot_text_stats(0),
+            count_text_stats("Updated caption")
+        );
+        assert_eq!(store.slot_text_stats(0).words, 2);
     }
 }

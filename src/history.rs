@@ -578,6 +578,9 @@ impl DocumentHistory {
                 }
                 EditorBlock::Rule { .. } => 0,
                 EditorBlock::Html { raw, .. } => raw.len(),
+                EditorBlock::Image {
+                    alt, url, title, ..
+                } => alt.len() + url.len() + title.as_ref().map_or(0, String::len),
             }
         }
 

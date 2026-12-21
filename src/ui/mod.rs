@@ -127,6 +127,12 @@ pub(crate) static REFRESH_ICON: Icon = Icon {
     ),
 };
 
+pub(crate) static OUTLINE_ICON: Icon = Icon {
+    name: "mdx-outline",
+    view: 24.0,
+    body: r#"<path d="M4 6.5H20M4 12H15M4 17.5H18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 pub(crate) static EXPORT_HTML_ICON: Icon = Icon {
     name: "mdx-export-html",
     view: 24.0,
@@ -246,7 +252,7 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
                 .h_full()
                 .motion(drawer_spring)
                 .transition(drawer_transition)
-                .child(outline_panel(s, outline_w, body_w, lang, k))
+                .child(outline_panel(s, outline_w, lang, k))
                 .child(vertical_rule(k).key("outline-divider")),
         );
     }
@@ -311,7 +317,9 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
             .child(document_action_rail(s, document, lang, k))
             .child(word_count_pill(document, lang, k));
         if document.find_replace.open {
-            body = body.child(crate::find_replace::find_replace_bar(document, lang, k));
+            body = body.child(crate::find_replace::find_replace_bar(
+                document, pane_w, lang, k,
+            ));
         }
     }
     if dragging_outline {
@@ -924,7 +932,8 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 }
                                 EditorBlock::Code { .. }
                                 | EditorBlock::Rule { .. }
-                                | EditorBlock::Html { .. } => {}
+                                | EditorBlock::Html { .. }
+                                | EditorBlock::Image { .. } => {}
                             }
                         }
                     } else if doc.mode == DocumentMode::Source {

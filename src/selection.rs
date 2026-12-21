@@ -505,6 +505,23 @@ fn editor_block_to_html(block: &EditorBlock) -> String {
             out.push_str("</code></pre>");
             out
         }
+        EditorBlock::Image {
+            alt, url, title, ..
+        } => {
+            let mut out = String::with_capacity(alt.len() + url.len() + 32);
+            out.push_str("<img src=\"");
+            push_escaped_html(&mut out, url);
+            out.push_str("\" alt=\"");
+            push_escaped_html(&mut out, alt);
+            out.push('"');
+            if let Some(title) = title.as_deref().filter(|t| !t.is_empty()) {
+                out.push_str(" title=\"");
+                push_escaped_html(&mut out, title);
+                out.push('"');
+            }
+            out.push('>');
+            out
+        }
     }
 }
 
