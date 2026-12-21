@@ -14797,12 +14797,17 @@ let c = 3;
             doc.cached_dirty = true;
         }
         assert!(
-            !state.apply_completed_document_io(&mut tx),
-            "stale reload after edit_rev increment must be discarded"
+            state.apply_completed_document_io(&mut tx),
+            "skipped manual reload after edit_rev increment must surface an inline notice"
         );
         assert!(state.active_document().expect("doc").is_dirty());
+        assert_eq!(
+            state.active_document().expect("doc").notice,
+            Some(DocumentNotice::ReloadSkipped)
+        );
 
         // 2. User toggles DocumentMode while reload is in flight.
+        state.active_document_mut().expect("doc").notice = None;
         assert!(reload_tab_from_disk_force(&mut state, tab_id, &mut tx));
         state.doc_io_worker.flush();
         {
@@ -14810,8 +14815,16 @@ let c = 3;
             doc.mode = DocumentMode::Source;
         }
         assert!(
-            !state.apply_completed_document_io(&mut tx),
-            "stale reload after mode change must be discarded"
+            state.apply_completed_document_io(&mut tx),
+            "skipped manual reload after mode change must surface an inline notice"
+        );
+        assert_eq!(
+            state.active_document().expect("doc").mode,
+            DocumentMode::Source
+        );
+        assert_eq!(
+            state.active_document().expect("doc").notice,
+            Some(DocumentNotice::ReloadSkipped)
         );
 
         // 3. Newer reload supersedes an older generation.
@@ -25193,6 +25206,141 @@ Tail paragraph
     }
 
     #[test]
+    fn save_conflict_blocks_overwrite_and_supports_overwrite_reload_save_as_and_cancel() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("conflict.md");
+        let alt_path = dir.path().join("conflict-copy.md");
+        std::fs::write(&path, "initial\n").expect("seed");
+
+        let mut s = State::default();
+        load_file(&mut s, &path);
+        let tab_id = s.active_tab().id;
+        assert!(
+            s.active_document().expect("doc").disk_metadata.is_some(),
+            "loading a file should record disk metadata"
+        );
+
+        // Local edit + external edit on disk.
+        {
+            let doc = s.active_document_mut().expect("doc");
+            doc.switch_to_source();
+            doc.edit.text = "local-edit\n".to_owned();
+            doc.edit_rev += 1;
+            doc.cached_dirty = true;
+        }
+        std::fs::write(&path, "external-edit\n").expect("external write");
+
+        let mut tx = Tx::default();
+        save_active_document(&mut s, &mut tx);
+        s.doc_save_worker.flush();
+        assert!(s.apply_completed_document_saves(&mut tx));
+
+        // Silent overwrite must be blocked and conflict dialog opened.
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read disk"),
+            "external-edit\n"
+        );
+        assert_eq!(
+            s.save_conflict,
+            Some(SaveConflictDialogState {
+                tab_id,
+                path: path.clone(),
+            })
+        );
+        assert!(matches!(
+            s.active_document().expect("doc").notice,
+            Some(DocumentNotice::ExternalChange { .. })
+        ));
+
+        // 1. Cancel closes dialog without touching disk or local buffer.
+        s.close_save_conflict(&mut tx);
+        assert!(s.save_conflict.is_none());
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read disk"),
+            "external-edit\n"
+        );
+        assert_eq!(s.active_document().expect("doc").edit.text, "local-edit\n");
+
+        // 2. Re-save -> conflict -> Overwrite replaces disk and updates baseline.
+        save_active_document(&mut s, &mut tx);
+        s.doc_save_worker.flush();
+        assert!(s.apply_completed_document_saves(&mut tx));
+        assert!(s.save_conflict.is_some());
+
+        s.resolve_save_conflict_overwrite(&mut tx);
+        s.doc_save_worker.flush();
+        assert!(s.apply_completed_document_saves(&mut tx));
+        assert!(s.save_conflict.is_none());
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read disk"),
+            "local-edit\n"
+        );
+        {
+            let doc = s.active_document().expect("doc");
+            assert_eq!(
+                doc.saved_fingerprint,
+                crate::doc_store::ContentFingerprint::of_str("local-edit\n")
+            );
+            assert!(doc.disk_metadata.is_some());
+            assert!(!doc.is_dirty());
+            assert!(doc.notice.is_none());
+        }
+
+        // 3. External edit v2 + local edit v2 -> conflict -> Reload from disk.
+        {
+            let doc = s.active_document_mut().expect("doc");
+            doc.edit.text = "local-v2\n".to_owned();
+            doc.edit_rev += 1;
+            doc.cached_dirty = true;
+        }
+        std::fs::write(&path, "external-v2\n").expect("external write v2");
+        save_active_document(&mut s, &mut tx);
+        s.doc_save_worker.flush();
+        assert!(s.apply_completed_document_saves(&mut tx));
+        assert!(s.save_conflict.is_some());
+
+        s.resolve_save_conflict_reload(&mut tx);
+        assert!(s.save_conflict.is_none());
+        {
+            let doc = s.active_document().expect("doc");
+            assert_eq!(doc.edit.text, "external-v2\n");
+            assert!(!doc.is_dirty());
+            assert!(doc.notice.is_none());
+        }
+
+        // 4. External edit v3 + local edit v3 -> conflict -> Save As to new path.
+        {
+            let doc = s.active_document_mut().expect("doc");
+            doc.edit.text = "local-v3\n".to_owned();
+            doc.edit_rev += 1;
+            doc.cached_dirty = true;
+        }
+        std::fs::write(&path, "external-v3\n").expect("external write v3");
+        save_active_document(&mut s, &mut tx);
+        s.doc_save_worker.flush();
+        assert!(s.apply_completed_document_saves(&mut tx));
+        assert!(s.save_conflict.is_some());
+
+        s.resolve_save_conflict_save_as(&mut tx);
+        assert!(s.save_conflict.is_none());
+        save_dialog_result_for_tab(&mut s, tab_id, Ok(Some(alt_path.clone())), &mut tx);
+        s.doc_save_worker.flush();
+        assert!(s.apply_completed_document_saves(&mut tx));
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("original disk untouched"),
+            "external-v3\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&alt_path).expect("alt disk written"),
+            "local-v3\n"
+        );
+        assert_eq!(
+            s.active_document().expect("doc").path(),
+            Some(alt_path.as_path())
+        );
+    }
+
+    #[test]
     fn export_entry_points_exist_in_action_rail_tab_context_menu_and_shortcuts() {
         let initial = "# Export Entry Points\n\nHello export.\n";
         let path = temp_markdown("export-ui", initial);
@@ -25511,6 +25659,331 @@ Tail paragraph
             crate::document::resolve_link_target(sibling_md.to_str().unwrap(), Some(&active_doc)),
             None
         );
+    }
+
+    #[test]
+    fn pending_after_save_pauses_on_save_conflict_and_resumes_on_overwrite() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("close-conflict.md");
+        std::fs::write(&path, "initial\n").expect("seed");
+
+        let mut s = State::default();
+        load_file(&mut s, &path);
+        let tab_id = s.active_tab().id;
+        {
+            let doc = s.active_document_mut().expect("doc");
+            doc.switch_to_source();
+            doc.edit.text = "unsaved-close\n".to_owned();
+            doc.edit_rev += 1;
+            doc.cached_dirty = true;
+        }
+        std::fs::write(&path, "disk-changed\n").expect("external write");
+
+        let mut tx = Tx::default();
+        continue_pending_save_and_close(&mut s, UnsavedConfirmAction::CloseTab(tab_id), &mut tx);
+        s.doc_save_worker.flush();
+        assert!(s.apply_completed_document_saves(&mut tx));
+
+        // Tab must stay open and PendingAfterSave must be paused.
+        assert!(
+            s.tabs.iter().any(|t| t.id == tab_id),
+            "conflicting tab must not close"
+        );
+        assert!(
+            s.pending_after_save
+                .as_ref()
+                .is_some_and(|p| p.paused_for_conflict && !p.is_ready_to_advance()),
+            "pending_after_save must pause on conflict"
+        );
+        assert!(s.save_conflict.is_some());
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read disk"),
+            "disk-changed\n"
+        );
+
+        // Choosing Overwrite resumes and completes the pending close.
+        s.resolve_save_conflict_overwrite(&mut tx);
+        s.doc_save_worker.flush();
+        assert!(s.apply_completed_document_saves(&mut tx));
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read disk"),
+            "unsaved-close\n"
+        );
+        assert!(
+            s.tabs.iter().all(|t| t.id != tab_id || t.is_empty()),
+            "tab should close after overwrite completes"
+        );
+        assert!(s.pending_after_save.is_none());
+    }
+
+    #[test]
+    fn window_focus_freshness_check_auto_reloads_clean_tab_and_warns_dirty_tab() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clean_path = dir.path().join("clean.md");
+        let dirty_path = dir.path().join("dirty.md");
+        std::fs::write(&clean_path, "clean-v1\n").expect("seed clean");
+        std::fs::write(&dirty_path, "dirty-v1\n").expect("seed dirty");
+
+        let mut s = State::default();
+        load_file(&mut s, &clean_path);
+        let clean_tab_id = s.active_tab().id;
+        s.active_document_mut().expect("clean").switch_to_source();
+
+        load_file(&mut s, &dirty_path);
+        let dirty_tab_id = s.active_tab().id;
+        {
+            let doc = s.active_document_mut().expect("dirty");
+            doc.switch_to_source();
+            doc.edit.text = "dirty-local\n".to_owned();
+            doc.edit_rev += 1;
+            doc.cached_dirty = true;
+        }
+
+        // Modify both files externally on disk.
+        std::fs::write(&clean_path, "clean-v2\n").expect("external clean");
+        std::fs::write(&dirty_path, "dirty-v2\n").expect("external dirty");
+
+        let mut tx = Tx::default();
+        crate::windows::handle_window_focus(&mut s, true, &mut tx);
+        s.doc_io_worker.flush();
+        assert!(s.apply_completed_document_io(&mut tx));
+
+        let clean_doc = s
+            .tabs
+            .iter()
+            .find(|t| t.id == clean_tab_id)
+            .and_then(Tab::as_document)
+            .expect("clean doc");
+        assert_eq!(clean_doc.edit.text, "clean-v2\n");
+        assert!(!clean_doc.is_dirty());
+        assert!(clean_doc.notice.is_none());
+
+        let dirty_doc = s
+            .tabs
+            .iter()
+            .find(|t| t.id == dirty_tab_id)
+            .and_then(Tab::as_document)
+            .expect("dirty doc");
+        assert_eq!(dirty_doc.edit.text, "dirty-local\n");
+        let detected_fp = match dirty_doc.notice {
+            Some(DocumentNotice::ExternalChange {
+                disk_fingerprint, ..
+            }) => disk_fingerprint,
+            ref other => panic!("expected ExternalChange notice on dirty tab, got {other:?}"),
+        };
+        assert_eq!(
+            detected_fp,
+            crate::doc_store::ContentFingerprint::of_str("dirty-v2\n")
+        );
+
+        // Dismissing for this fingerprint suppresses repeat banners on focus bounce.
+        {
+            let doc = s
+                .tabs
+                .iter_mut()
+                .find(|t| t.id == dirty_tab_id)
+                .and_then(Tab::as_document_mut)
+                .expect("dirty doc");
+            doc.dismissed_external_fingerprint = Some(detected_fp);
+            doc.notice = None;
+        }
+        crate::windows::handle_window_focus(&mut s, true, &mut tx);
+        s.doc_io_worker.flush();
+        let _ = s.apply_completed_document_io(&mut tx);
+        assert!(
+            s.tabs
+                .iter()
+                .find(|t| t.id == dirty_tab_id)
+                .and_then(Tab::as_document)
+                .expect("dirty doc")
+                .notice
+                .is_none(),
+            "dismissed fingerprint should not re-trigger banner"
+        );
+
+        // A new external edit with a different fingerprint re-triggers the notice.
+        std::fs::write(&dirty_path, "dirty-v3\n").expect("external dirty v3");
+        crate::windows::handle_window_focus(&mut s, true, &mut tx);
+        s.doc_io_worker.flush();
+        assert!(s.apply_completed_document_io(&mut tx));
+        assert!(matches!(
+            s.tabs
+                .iter()
+                .find(|t| t.id == dirty_tab_id)
+                .and_then(Tab::as_document)
+                .expect("dirty doc")
+                .notice,
+            Some(DocumentNotice::ExternalChange { .. })
+        ));
+    }
+
+    #[test]
+    fn skipped_manual_reload_surfaces_notice_instead_of_dropping_silently() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("reload-race.md");
+        std::fs::write(&path, "v1\n").expect("seed");
+
+        let mut s = State::default();
+        load_file(&mut s, &path);
+        let tab_id = s.active_tab().id;
+        s.active_document_mut().expect("doc").switch_to_source();
+        s.force_async_doc_io = true;
+
+        std::fs::write(&path, "v2\n").expect("update disk");
+        let mut tx = Tx::default();
+        assert!(reload_tab_from_disk_force(&mut s, tab_id, &mut tx));
+
+        // Concurrent local edit before async reload completes.
+        {
+            let doc = s.active_document_mut().expect("doc");
+            doc.edit.text = "local-race\n".to_owned();
+            doc.edit_rev += 1;
+            doc.cached_dirty = true;
+        }
+
+        s.doc_io_worker.flush();
+        assert!(s.apply_completed_document_io(&mut tx));
+        let doc = s.active_document().expect("doc");
+        assert_eq!(doc.edit.text, "local-race\n");
+        assert_eq!(
+            doc.notice,
+            Some(DocumentNotice::ReloadSkipped),
+            "skipped manual reload after local edit must surface ReloadSkipped notice"
+        );
+
+        // Also test mode switch race.
+        {
+            let doc = s.active_document_mut().expect("doc");
+            doc.notice = None;
+        }
+        assert!(reload_tab_from_disk_force(&mut s, tab_id, &mut tx));
+        s.active_document_mut().expect("doc").switch_to_preview();
+        s.doc_io_worker.flush();
+        assert!(s.apply_completed_document_io(&mut tx));
+        assert_eq!(
+            s.active_document().expect("doc").notice,
+            Some(DocumentNotice::ReloadSkipped),
+            "skipped manual reload after mode switch must surface ReloadSkipped notice"
+        );
+    }
+
+    #[test]
+    fn save_as_over_dirty_duplicate_tab_detaches_instead_of_removing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dirty_target = dir.path().join("dirty-target.md");
+        let clean_target = dir.path().join("clean-target.md");
+        let source_path = dir.path().join("source.md");
+        std::fs::write(&dirty_target, "dirty-initial\n").expect("seed dirty target");
+        std::fs::write(&clean_target, "clean-initial\n").expect("seed clean target");
+        std::fs::write(&source_path, "source-content\n").expect("seed source");
+
+        let mut s = State::default();
+        load_file(&mut s, &dirty_target);
+        let dirty_tab_id = s.active_tab().id;
+        {
+            let doc = s.active_document_mut().expect("dirty doc");
+            doc.switch_to_source();
+            doc.edit.text = "unsaved-work-in-dirty-tab\n".to_owned();
+            doc.edit_rev += 1;
+            doc.cached_dirty = true;
+        }
+
+        load_file(&mut s, &clean_target);
+        let clean_tab_id = s.active_tab().id;
+
+        load_file(&mut s, &source_path);
+        let source_tab_id = s.active_tab().id;
+
+        let mut tx = Tx::default();
+        // Save As source_tab over dirty_target.
+        save_dialog_result_for_tab(
+            &mut s,
+            source_tab_id,
+            Ok(Some(dirty_target.clone())),
+            &mut tx,
+        );
+        s.doc_save_worker.flush();
+        assert!(s.apply_completed_document_saves(&mut tx));
+
+        // Dirty duplicate tab must NOT be removed; it must be detached with notice.
+        let detached = s
+            .tabs
+            .iter()
+            .find(|t| t.id == dirty_tab_id)
+            .and_then(Tab::as_document)
+            .expect("dirty duplicate tab must remain open");
+        assert!(
+            detached.path().is_none(),
+            "dirty duplicate should be detached"
+        );
+        assert!(detached.is_dirty(), "detached duplicate must remain dirty");
+        assert_eq!(detached.edit.text, "unsaved-work-in-dirty-tab\n");
+        assert_eq!(
+            detached.notice,
+            Some(DocumentNotice::DetachedDuplicate {
+                original_path: dirty_target.clone(),
+            })
+        );
+
+        // Save As source_tab over clean_target still removes the clean duplicate tab.
+        save_dialog_result_for_tab(
+            &mut s,
+            source_tab_id,
+            Ok(Some(clean_target.clone())),
+            &mut tx,
+        );
+        s.doc_save_worker.flush();
+        assert!(s.apply_completed_document_saves(&mut tx));
+        assert!(
+            !s.tabs.iter().any(|t| t.id == clean_tab_id),
+            "clean duplicate tab should still be deduplicated"
+        );
+    }
+
+    #[test]
+    fn save_conflict_dialog_and_notice_bar_render_in_headless_runtime() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ui-conflict.md");
+        std::fs::write(&path, "# Hello\n").expect("seed");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            load_file(s, &path);
+            let tab_id = s.active_tab().id;
+            let doc = s.active_document_mut().expect("doc");
+            doc.notice = Some(DocumentNotice::ExternalChange {
+                disk_fingerprint: crate::doc_store::ContentFingerprint::of_str("# External\n"),
+                disk_metadata: None,
+            });
+            s.open_save_conflict(SaveConflictDialogState {
+                tab_id,
+                path: path.clone(),
+            });
+        });
+        rt.frame(0.016);
+
+        assert!(rt.find("document-notice-bar").is_some());
+        assert!(rt.find("notice-reload").is_some());
+        assert!(rt.find("notice-save-as").is_some());
+        assert!(rt.find("notice-dismiss").is_some());
+        assert!(rt.find("save-conflict-cancel").is_some());
+        assert!(rt.find("save-conflict-save-as").is_some());
+        assert!(rt.find("save-conflict-reload").is_some());
+        assert!(rt.find("save-conflict-overwrite").is_some());
+
+        // Verify ReloadSkipped notice and ZH rendering as well.
+        rt.update(|s, tx| {
+            s.close_save_conflict(tx);
+            s.appearance.language = Language::Zh;
+            if let Some(doc) = s.active_document_mut() {
+                doc.notice = Some(DocumentNotice::ReloadSkipped);
+            }
+        });
+        rt.frame(0.016);
+        assert!(rt.find("document-notice-bar").is_some());
+        assert!(rt.find("notice-retry-reload").is_some());
+        assert!(rt.find("notice-dismiss").is_some());
     }
 
     #[test]
