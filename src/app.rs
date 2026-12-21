@@ -189,6 +189,24 @@ pub(crate) enum UnsavedConfirmAction {
     ReloadTab(u64),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConfigLoadIssue {
+    Corrupt,
+    Unreadable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ConfigAlert {
+    SaveFailed {
+        error: String,
+    },
+    StartupLoadFailed {
+        issue: ConfigLoadIssue,
+        error: String,
+        backup_path: Option<PathBuf>,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PendingAfterSave {
     pub(crate) action: UnsavedConfirmAction,
@@ -217,7 +235,9 @@ pub(crate) struct State {
     pub(crate) recent: Vec<PathBuf>,
     pub(crate) config_path: Option<PathBuf>,
     pub(crate) last_persisted_config: Option<settings::PersistedConfig>,
+    pub(crate) pending_persisted_config: Option<settings::PersistedConfig>,
     pub(crate) config_writer: settings::ConfigWriter,
+    pub(crate) config_alert: Option<ConfigAlert>,
     pub(crate) window_size: Option<(f32, f32)>,
     pub(crate) window_maximized: bool,
     pub(crate) window_config_save_at: Option<f64>,
@@ -1348,7 +1368,9 @@ impl Default for State {
             recent: Vec::new(),
             config_path: None,
             last_persisted_config: None,
+            pending_persisted_config: None,
             config_writer: settings::ConfigWriter::new(),
+            config_alert: None,
             window_size: None,
             window_maximized: false,
             window_config_save_at: None,
@@ -1458,18 +1480,16 @@ impl State {
         }
     }
 
-    pub(crate) fn invalidate_document_layouts_for_scale(&mut self, scale: f32) {
-        for tab in &mut self.tabs {
-            if let Some(doc) = tab.as_document_mut() {
-                doc.sync_text_scale(scale);
-            }
+    pub(crate) fn sync_active_document_text_scale(&mut self) {
+        let scale = self.effective_text_scale();
+        if let Some(doc) = self.active_document_mut() {
+            doc.sync_text_scale(scale);
         }
-        for slot in self.other_windows.values_mut() {
-            for tab in &mut slot.tabs {
-                if let Some(doc) = tab.as_document_mut() {
-                    doc.sync_text_scale(scale);
-                }
-            }
+    }
+
+    pub(crate) fn invalidate_document_layouts_for_scale(&mut self, scale: f32) {
+        if let Some(doc) = self.active_document_mut() {
+            doc.sync_text_scale(scale);
         }
     }
 
@@ -1479,7 +1499,7 @@ impl State {
             return false;
         }
         self.appearance.text_scale = clamped;
-        self.invalidate_document_layouts_for_scale(clamped);
+        self.invalidate_document_layouts_for_scale(self.effective_text_scale());
         self.persist_config();
         true
     }
@@ -1499,15 +1519,80 @@ impl State {
     }
 
     pub(crate) fn persist_config(&mut self) {
+        self.apply_completed_config_writes();
         let Some(path) = self.config_path.clone() else {
             return;
         };
         let cfg = self.snapshot_config();
-        if self.last_persisted_config.as_ref() == Some(&cfg) {
+        if self.pending_persisted_config.as_ref() == Some(&cfg) {
             return;
         }
-        self.last_persisted_config = Some(cfg.clone());
-        self.config_writer.enqueue(path, cfg);
+        if self.pending_persisted_config.is_none()
+            && self.last_persisted_config.as_ref() == Some(&cfg)
+        {
+            return;
+        }
+        self.pending_persisted_config = Some(cfg.clone());
+        self.config_writer
+            .enqueue(path, cfg, self.primary_handle.clone());
+    }
+
+    pub(crate) fn retry_persist_config(&mut self, tx: Option<&mut Tx>) {
+        self.apply_completed_config_writes();
+        let Some(path) = self.config_path.clone() else {
+            return;
+        };
+        let cfg = self.snapshot_config();
+        if self.config_writer.has_pending_or_in_flight()
+            && self.pending_persisted_config.as_ref() == Some(&cfg)
+        {
+            return;
+        }
+        self.pending_persisted_config = Some(cfg.clone());
+        self.config_writer
+            .enqueue(path, cfg, self.primary_handle.clone());
+        if self.primary_handle.is_none()
+            && let Some(tx) = tx
+        {
+            tx.wake_after(Duration::from_millis(16));
+        }
+    }
+
+    pub(crate) fn apply_completed_config_writes(&mut self) -> bool {
+        let results = self.config_writer.drain_completed();
+        if results.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        let still_busy = self.config_writer.has_pending_or_in_flight();
+        for res in results {
+            match res.outcome {
+                Ok(()) => {
+                    self.last_persisted_config = Some(res.cfg.clone());
+                    if !still_busy && self.pending_persisted_config.as_ref() == Some(&res.cfg) {
+                        self.pending_persisted_config = None;
+                    }
+                    if matches!(self.config_alert, Some(ConfigAlert::SaveFailed { .. })) {
+                        self.config_alert = None;
+                        changed = true;
+                    }
+                }
+                Err(error) => {
+                    if self.last_persisted_config.as_ref() == Some(&res.cfg) {
+                        self.last_persisted_config = None;
+                    }
+                    if !still_busy && self.pending_persisted_config.as_ref() == Some(&res.cfg) {
+                        self.pending_persisted_config = None;
+                    }
+                    let next_alert = Some(ConfigAlert::SaveFailed { error });
+                    if self.config_alert != next_alert {
+                        self.config_alert = next_alert;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
     }
 
     pub(crate) fn config_flush_handle(&self) -> settings::ConfigFlushHandle {
@@ -1517,6 +1602,7 @@ impl State {
     pub(crate) fn flush_config_sync(&mut self) {
         self.persist_config();
         self.config_writer.flush();
+        self.apply_completed_config_writes();
     }
 
     pub(crate) fn doc_save_flush_handle(&self) -> DocumentSaveFlushHandle {
@@ -1535,14 +1621,42 @@ impl State {
     pub(crate) fn apply_loaded_config(
         &mut self,
         path: PathBuf,
-        cfg: Option<settings::PersistedConfig>,
+        outcome: settings::ConfigLoadOutcome,
         tx: Option<&mut Tx>,
     ) {
-        self.config_path = Some(path);
+        self.config_path = Some(path.clone());
         self.window_config_save_at = None;
-        let Some(cfg) = cfg else {
-            self.last_persisted_config = None;
-            return;
+        self.pending_persisted_config = None;
+        let cfg = match outcome {
+            settings::ConfigLoadOutcome::Loaded(cfg) => {
+                self.config_alert = None;
+                *cfg
+            }
+            settings::ConfigLoadOutcome::Missing => {
+                self.last_persisted_config = None;
+                self.config_alert = None;
+                return;
+            }
+            settings::ConfigLoadOutcome::Corrupt(error) => {
+                let backup_path = settings::backup_config_file(&path).ok();
+                self.last_persisted_config = None;
+                self.config_alert = Some(ConfigAlert::StartupLoadFailed {
+                    issue: ConfigLoadIssue::Corrupt,
+                    error,
+                    backup_path,
+                });
+                return;
+            }
+            settings::ConfigLoadOutcome::Unreadable(error) => {
+                let backup_path = settings::backup_config_file(&path).ok();
+                self.last_persisted_config = None;
+                self.config_alert = Some(ConfigAlert::StartupLoadFailed {
+                    issue: ConfigLoadIssue::Unreadable,
+                    error,
+                    backup_path,
+                });
+                return;
+            }
         };
         self.appearance.theme = cfg.theme;
         self.appearance.language = cfg.language;
@@ -1550,7 +1664,7 @@ impl State {
         self.appearance.code_font = cfg.code_font;
         self.appearance.text_scale = settings::sanitize_text_scale(cfg.text_scale);
         self.shortcuts = cfg.shortcuts;
-        self.invalidate_document_layouts_for_scale(self.appearance.text_scale);
+        self.invalidate_document_layouts_for_scale(self.effective_text_scale());
         if cfg.outline_width.is_finite() {
             self.outline_width = cfg
                 .outline_width
@@ -2315,6 +2429,7 @@ impl State {
         if let Some(idx) = self.tabs.iter().position(|t| t.key_id() == id) {
             self.commit_active_document_block();
             self.active = idx;
+            self.sync_active_document_text_scale();
         }
     }
 
@@ -2333,6 +2448,7 @@ impl State {
             } else if self.active >= self.tabs.len() {
                 self.active = self.tabs.len() - 1;
             }
+            self.sync_active_document_text_scale();
             self.errors.clear_for_tab_save(closing_tab_id);
         } else if !self.tabs[0].is_empty() {
             self.tabs[0].content = TabContent::Empty;
@@ -2356,6 +2472,7 @@ impl State {
         self.tabs.clear();
         self.tabs.push(keep);
         self.active = 0;
+        self.sync_active_document_text_scale();
     }
 
     pub(crate) fn close_tabs_to_left(&mut self, id: &str) {
@@ -2371,6 +2488,7 @@ impl State {
         }
         self.tabs.drain(0..idx);
         self.active = self.active.saturating_sub(idx);
+        self.sync_active_document_text_scale();
     }
 
     pub(crate) fn close_tabs_to_right(&mut self, id: &str) {
@@ -2386,6 +2504,7 @@ impl State {
         }
         self.tabs.truncate(idx + 1);
         self.active = self.active.min(idx);
+        self.sync_active_document_text_scale();
     }
 
     pub(crate) fn affected_tab_ids(&self, action: UnsavedConfirmAction) -> Vec<u64> {
@@ -2526,6 +2645,7 @@ impl State {
                             s.outline_minimap_open = false;
                             s.commit_active_document_block();
                             s.active = tab_idx;
+                            s.sync_active_document_text_scale();
                             s.errors.clear_for_path(&path);
                         });
                         self.note_window_focus(&matched_win_key);
@@ -2588,6 +2708,7 @@ impl State {
                         let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id) else {
                             return (false, None);
                         };
+                        let effective_scale = s.effective_text_scale();
                         let Some(doc) = s.tabs[tab_idx].as_document_mut() else {
                             return (false, None);
                         };
@@ -2607,7 +2728,8 @@ impl State {
                         }
                         let retired = match outcome {
                             Ok(prepared) => {
-                                let retired = doc.apply_prepared_reload(*prepared);
+                                let retired =
+                                    doc.apply_prepared_reload_for_scale(*prepared, effective_scale);
                                 doc.canonical_path = canonical_path;
                                 if doc.find_replace_open() {
                                     doc.scroll_to_current_find_match(tx);
@@ -2947,6 +3069,26 @@ impl State {
         changed
     }
 
+    pub(crate) fn poll_mermaid_preview_debounces(&mut self, now: f64) -> bool {
+        let mut changed = false;
+        for tab in &mut self.tabs {
+            if let Some(doc) = tab.as_document_mut() {
+                changed |= doc.poll_mermaid_preview_debounce(now);
+            }
+        }
+        for (key, slot) in &mut self.other_windows {
+            if !self.window_meta.get(key).is_some_and(|m| m.open) {
+                continue;
+            }
+            for tab in &mut slot.tabs {
+                if let Some(doc) = tab.as_document_mut() {
+                    changed |= doc.poll_mermaid_preview_debounce(now);
+                }
+            }
+        }
+        changed
+    }
+
     pub(crate) fn poll_dirty_reconciles(&mut self, now: f64, tx: &mut Tx) -> bool {
         let changed = self.apply_completed_dirty_reconciles();
         let wake_handle = self.primary_handle.clone();
@@ -3187,6 +3329,7 @@ impl State {
         }
         self.commit_active_document_block();
         self.active = (self.active as isize + delta).rem_euclid(len as isize) as usize;
+        self.sync_active_document_text_scale();
     }
 
     pub(crate) fn open_document_in_tab(&mut self, doc: OpenDocument) {
@@ -3215,6 +3358,7 @@ impl State {
                 **existing = doc;
             }
             self.active = idx;
+            self.sync_active_document_text_scale();
             return;
         }
         self.commit_active_document_block();
@@ -3225,6 +3369,7 @@ impl State {
             self.tabs.push(Tab::document(id, doc));
             self.active = self.tabs.len() - 1;
         }
+        self.sync_active_document_text_scale();
     }
 }
 
@@ -3315,6 +3460,7 @@ pub(crate) fn load_file_with_persist_policy_and_scope(
         s.tab_context_menu = None;
         s.commit_active_document_block();
         s.active = idx;
+        s.sync_active_document_text_scale();
         record_recent(&mut s.recent, path.to_path_buf());
         match persist {
             OpenPersistPolicy::None => {}
@@ -3424,7 +3570,9 @@ pub(crate) fn enqueue_document_save_for_tab(
 ) -> Option<u64> {
     let wake_handle = s.primary_handle.clone();
     let (edit_rev, snapshot) = {
-        let doc = s.find_tab_any_window(tab_id).and_then(Tab::as_document)?;
+        let doc = s
+            .find_tab_any_window_mut(tab_id)
+            .and_then(Tab::as_document_mut)?;
         (doc.edit_rev, doc.fingerprint_snapshot())
     };
     let job_id = s.doc_save_worker.enqueue(DocumentSaveJob {
@@ -3568,22 +3716,16 @@ pub(crate) fn reload_tab_from_disk_force(s: &mut State, tab_id: u64, tx: &mut Tx
     let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id) else {
         return false;
     };
-    let effective_scale = s.effective_text_scale();
-    let Some((path, expected_mode, expected_edit_rev, start_block_id, text_scale, generation)) =
+    let text_scale = s.effective_text_scale();
+    let Some((path, expected_mode, expected_edit_rev, start_block_id, generation)) =
         s.tabs[tab_idx].as_document_mut().and_then(|doc| {
             let path = doc.path()?.to_path_buf();
             doc.reload_gen = doc.reload_gen.wrapping_add(1);
-            let text_scale = if doc.cached_text_scale.is_finite() && doc.cached_text_scale > 0.0 {
-                doc.cached_text_scale
-            } else {
-                effective_scale
-            };
             Some((
                 path,
                 doc.mode,
                 doc.edit_rev,
                 doc.next_block_id,
-                text_scale,
                 doc.reload_gen,
             ))
         })
@@ -3611,7 +3753,7 @@ pub(crate) fn reload_tab_from_disk_force(s: &mut State, tab_id: u64, tx: &mut Tx
             let prepared =
                 PreparedReload::from_contents(contents, expected_mode, start_block_id, text_scale);
             if let Some(doc) = s.tabs[tab_idx].as_document_mut() {
-                doc.apply_prepared_reload(prepared);
+                doc.apply_prepared_reload_for_scale(prepared, text_scale);
                 doc.canonical_path = crate::windows::canonicalize_path(&path);
                 if doc.find_replace_open() {
                     doc.scroll_to_current_find_match(tx);
@@ -3686,6 +3828,7 @@ pub(crate) fn continue_pending_save_and_close(
                 if let Some(idx) = s.tabs.iter().position(|t| t.id == first_untitled_id) {
                     s.commit_active_document_block();
                     s.active = idx;
+                    s.sync_active_document_text_scale();
                 }
             });
         }
@@ -3755,6 +3898,10 @@ pub(crate) fn handle_window_geometry(s: &mut State, geometry: WindowGeometry, tx
 
 pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.poll_window_config_save(now);
+    let config_write_changed = s.apply_completed_config_writes();
+    if s.primary_handle.is_none() && s.config_writer.has_pending_or_in_flight() {
+        tx.wake_after(Duration::from_millis(16));
+    }
     let doc_io_changed = s.apply_completed_document_io(tx);
     if s.primary_handle.is_none() && s.doc_io_worker.has_pending_or_in_flight() {
         tx.wake_after(Duration::from_millis(16));
@@ -3768,13 +3915,16 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx.wake_after(Duration::from_millis(16));
     }
     let dirty_changed = s.poll_dirty_reconciles(now, tx);
+    let mermaid_changed = s.poll_mermaid_preview_debounces(now);
     s.poll_stale_tab_tear();
     let default_editor_changed = s.poll_default_editor(tx);
     let updater_changed = updater::poll_updater(s, now, tx);
-    doc_io_changed
+    config_write_changed
+        || doc_io_changed
         || doc_save_changed
         || image_save_changed
         || dirty_changed
+        || mermaid_changed
         || default_editor_changed
         || updater_changed
 }

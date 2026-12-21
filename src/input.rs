@@ -395,6 +395,7 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             if s.tabs.len() > 1 {
                 s.commit_active_document_block();
                 s.active = s.tabs.len() - 1;
+                s.sync_active_document_text_scale();
                 true
             } else {
                 false
@@ -404,6 +405,7 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             if idx < s.tabs.len() {
                 s.commit_active_document_block();
                 s.active = idx;
+                s.sync_active_document_text_scale();
                 true
             } else {
                 false

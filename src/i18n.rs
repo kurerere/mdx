@@ -1,4 +1,5 @@
 use std::io::ErrorKind;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -316,6 +317,8 @@ pub struct Strings {
     pub error_show_details: &'static str,
     pub error_hide_details: &'static str,
     pub error_copy_details: &'static str,
+    pub config_retry: &'static str,
+    pub dismiss_config_alert: &'static str,
 
     #[allow(dead_code)]
     pub state_pressed: &'static str,
@@ -546,6 +549,8 @@ pub static ZH: Strings = Strings {
     error_show_details: "详情",
     error_hide_details: "收起详情",
     error_copy_details: "复制详情",
+    config_retry: "重试",
+    dismiss_config_alert: "关闭设置提示",
 
     state_pressed: "已按下",
     state_selected: "已选中",
@@ -772,6 +777,8 @@ pub static EN: Strings = Strings {
     error_show_details: "Details",
     error_hide_details: "Hide Details",
     error_copy_details: "Copy Details",
+    config_retry: "Retry",
+    dismiss_config_alert: "Dismiss settings alert",
 
     state_pressed: "pressed",
     state_selected: "selected",
@@ -1188,6 +1195,45 @@ pub fn update_error_message(lang: Language, error: &UpdateError) -> String {
         }
         (Language::En, UpdateError::Other { .. }) => {
             "An error occurred while updating. Retry or download from the release page.".to_owned()
+        }
+    }
+}
+
+pub fn error_save_config(lang: Language, err: &str) -> String {
+    match lang {
+        Language::Zh => format!("无法保存设置：{err}"),
+        Language::En => format!("Failed to save settings: {err}"),
+    }
+}
+
+pub fn warning_corrupt_config(lang: Language, backup_path: Option<&Path>, err: &str) -> String {
+    match (lang, backup_path) {
+        (Language::Zh, Some(path)) => format!(
+            "配置文件已损坏，已备份至 {} 并加载默认设置（{err}）",
+            path.display()
+        ),
+        (Language::Zh, None) => format!("配置文件已损坏，已加载默认设置（{err}）"),
+        (Language::En, Some(path)) => format!(
+            "Settings file was corrupted; backed up to {} and loaded defaults ({err})",
+            path.display()
+        ),
+        (Language::En, None) => format!("Settings file was corrupted; loaded defaults ({err})"),
+    }
+}
+
+pub fn warning_unreadable_config(lang: Language, backup_path: Option<&Path>, err: &str) -> String {
+    match (lang, backup_path) {
+        (Language::Zh, Some(path)) => format!(
+            "无法读取配置文件，已备份至 {} 并加载默认设置（{err}）",
+            path.display()
+        ),
+        (Language::Zh, None) => format!("无法读取配置文件，已加载默认设置（{err}）"),
+        (Language::En, Some(path)) => format!(
+            "Settings file could not be read; backed up to {} and loaded defaults ({err})",
+            path.display()
+        ),
+        (Language::En, None) => {
+            format!("Settings file could not be read; loaded defaults ({err})")
         }
     }
 }

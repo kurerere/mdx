@@ -4887,7 +4887,11 @@ mod tests {
         let lock_path = staging_dir.join(STAGING_LOCK_FILE);
 
         let mut state = State::default();
-        state.apply_loaded_config(cfg_path.clone(), None, None);
+        state.apply_loaded_config(
+            cfg_path.clone(),
+            crate::settings::ConfigLoadOutcome::Missing,
+            None,
+        );
         let release = test_release_info();
         state.updater.phase = UpdatePhase::ReadyToRestart {
             release: release.clone(),
@@ -4905,6 +4909,7 @@ mod tests {
             .updater
             .set_restart_runner_for_test(move |_, _, _, _| {
                 let loaded = crate::settings::load_config_from(&cfg_path_check)
+                    .into_loaded()
                     .ok_or_else(|| "config was not flushed before apply".to_owned())?;
                 let pending = loaded
                     .pending_changelog
@@ -4964,7 +4969,11 @@ mod tests {
         crate::settings::save_config_to(&cfg_path, &initial_cfg).unwrap();
 
         let mut state = State::default();
-        state.apply_loaded_config(cfg_path.clone(), Some(initial_cfg), None);
+        state.apply_loaded_config(
+            cfg_path.clone(),
+            crate::settings::ConfigLoadOutcome::Loaded(Box::new(initial_cfg)),
+            None,
+        );
         let release = test_release_info();
         state.updater.phase = UpdatePhase::ReadyToRestart {
             release: release.clone(),
@@ -5001,7 +5010,9 @@ mod tests {
         assert!(!state.updater.has_staging_lock_for_test());
 
         state.flush_config_sync();
-        let reloaded = crate::settings::load_config_from(&cfg_path).expect("reload config");
+        let reloaded = crate::settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("reload config");
         assert_eq!(reloaded.pending_changelog, Some(prev_pending));
 
         let _ = fs::remove_dir_all(&root);

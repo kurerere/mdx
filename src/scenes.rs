@@ -331,5 +331,23 @@ pub(crate) fn app_scenes() -> &'static [SceneEntry] {
                 s.errors.toggle_details(first_id);
             }
         }),
+        ("config-save-error", |s| {
+            load_scene_doc(s);
+            s.appearance.language = Language::En;
+            s.config_alert = Some(ConfigAlert::SaveFailed {
+                error: "Permission denied (os error 13)".to_owned(),
+            });
+        }),
+        ("config-backup-warning", |s| {
+            load_scene_doc(s);
+            s.appearance.language = Language::En;
+            s.config_alert = Some(ConfigAlert::StartupLoadFailed {
+                issue: ConfigLoadIssue::Corrupt,
+                error: "expected value at line 1 column 2".to_owned(),
+                backup_path: Some(PathBuf::from(
+                    "/home/user/.config/mdx/config.corrupt-1734770400.json",
+                )),
+            });
+        }),
     ]
 }

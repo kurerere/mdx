@@ -12,7 +12,10 @@ use crate::code_lang::code_lang_picker_overlay;
 use crate::document::*;
 use crate::error::ErrorBannerItem;
 use crate::format::{format_toolbar_overlay, is_image_path, markdown_image_for_path};
-use crate::i18n::{Language, app_error_message, strings};
+use crate::i18n::{
+    Language, app_error_message, error_save_config, strings, warning_corrupt_config,
+    warning_unreadable_config,
+};
 use crate::rich_md::{EditorBlock, RichBlockKind, new_rich_edit};
 use crate::settings::settings_dialog;
 use crate::slash::{block_menu_overlay, slash_menu_overlay};
@@ -508,6 +511,75 @@ pub(crate) fn error_bar_stack(items: &[ErrorBannerItem], lang: Language, k: &Kit
     stack
 }
 
+pub(crate) fn config_alert_bar(alert: &ConfigAlert, lang: Language, k: &Kit) -> El {
+    let t = strings(lang);
+    let (message, bg, fg, show_retry) = match alert {
+        ConfigAlert::SaveFailed { error } => (
+            error_save_config(lang, error),
+            k.c.danger.bg,
+            k.c.danger.fg,
+            true,
+        ),
+        ConfigAlert::StartupLoadFailed {
+            issue,
+            error,
+            backup_path,
+        } => {
+            let msg = match issue {
+                ConfigLoadIssue::Corrupt => {
+                    warning_corrupt_config(lang, backup_path.as_deref(), error)
+                }
+                ConfigLoadIssue::Unreadable => {
+                    warning_unreadable_config(lang, backup_path.as_deref(), error)
+                }
+            };
+            (msg, k.c.warning.bg, k.c.warning.fg, false)
+        }
+    };
+    let mut actions = row().gap(6.0).center_y();
+    if show_retry {
+        actions = actions.child(
+            Button::new(t.config_retry)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State, tx: &mut Tx| s.retry_persist_config(Some(tx)))
+                .build(k)
+                .key("config-alert-retry"),
+        );
+    }
+    actions = actions.child(
+        IconButton::new(k.glyph.close)
+            .variant(IconButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .label(t.dismiss_config_alert)
+            .on_press(|s: &mut State| s.config_alert = None)
+            .build(k)
+            .key("config-alert-dismiss"),
+    );
+    alert_banner(
+        row()
+            .key("config-alert-bar")
+            .label(message.clone())
+            .w_full()
+            .min_h(k.text_size(32.0).round())
+            .pl(14.0)
+            .pr(6.0)
+            .py(6.0)
+            .gap(8.0)
+            .center_y()
+            .justify_between()
+            .fill(bg)
+            .child(
+                text(message)
+                    .font(k.ty.small)
+                    .color(fg)
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(actions),
+    )
+}
+
 pub(crate) fn kit_with_scale(dark: bool, text_scale: f32) -> Kit {
     let mut k = Kit::neutral(dark);
     if !dark {
@@ -566,6 +638,11 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     if !s.errors.is_empty() {
         root = root
             .child(error_bar_stack(s.errors.items(), s.appearance.language, &k))
+            .child(horizontal_rule(&k));
+    }
+    if let Some(alert) = &s.config_alert {
+        root = root
+            .child(config_alert_bar(alert, s.appearance.language, &k))
             .child(horizontal_rule(&k));
     }
     let content = if let Some(document) = s.active_document() {
