@@ -166,7 +166,10 @@ pub(crate) fn code_frame(card: El, frame: &CodeFrame<'_>, meta: CodeFrameMeta, k
 }
 
 pub(crate) struct CodeCardSpec<'a> {
+    pub(crate) tab_id: u64,
+    pub(crate) reload_gen: u64,
     pub(crate) block_id: u64,
+    pub(crate) block_rev: u64,
     pub(crate) fence: &'a FenceKind,
     pub(crate) language: Option<&'a str>,
     pub(crate) body: &'a str,
@@ -208,7 +211,10 @@ pub(crate) fn render_code_source_view(
 
 pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) -> El {
     let CodeCardSpec {
+        tab_id,
+        reload_gen,
         block_id,
+        block_rev,
         fence,
         language,
         body,
@@ -250,7 +256,7 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
                 max_diagram_w,
                 lang,
                 k,
-                find_ranges,
+                (tab_id, reload_gen, block_rev),
                 Some(|| render_code_source_view(body, language, prose_w, find_ranges, k)),
             )
         };
@@ -338,7 +344,10 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_code_editor_card(
+    tab_id: u64,
+    reload_gen: u64,
     block_id: u64,
+    mermaid_preview_rev: u64,
     language: Option<&str>,
     edit: &TextEdit,
     code_index: usize,
@@ -413,8 +422,12 @@ pub(crate) fn render_code_editor_card(
             doc.ensure_edit_snapshot(block_id, None);
             find_code_block_mut(&mut doc.blocks, block_id).unwrap_or(&mut doc.fallback_edit)
         })
-        .on_change(move |s: &mut State, _| {
+        .on_change(move |s: &mut State, tx: &mut Tx| {
             if let Some(doc) = s.active_document_mut() {
+                if is_mermaid {
+                    let prev_rev = doc.block_revs.get(&block_id).copied().unwrap_or(0);
+                    doc.schedule_mermaid_preview_debounce(block_id, prev_rev, tx);
+                }
                 doc.bump_block_rev(block_id);
                 doc.refresh_single_block_metadata(block_id);
                 doc.mark_block_modified(block_id);
@@ -465,7 +478,7 @@ pub(crate) fn render_code_editor_card(
             max_diagram_w,
             lang,
             k,
-            (),
+            (tab_id, reload_gen, mermaid_preview_rev),
             None::<fn() -> El>,
         );
         card = card
