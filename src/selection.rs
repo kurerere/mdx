@@ -184,20 +184,30 @@ impl MultiBlockSelection {
         let Some(((start_idx, start), (end_idx, end))) = self.ordered(blocks) else {
             return false;
         };
-        if idx < start_idx || idx > end_idx {
-            return false;
-        }
-        if start_idx == end_idx {
-            return start.offset != end.offset || start.offset == 1;
-        }
-        if idx == start_idx && start.offset == usize::MAX {
-            return false;
-        }
-        if idx == end_idx && end.offset == 0 {
-            return false;
-        }
-        true
+        ordered_covers_non_rich(start_idx, start.offset, end_idx, end.offset, idx)
     }
+}
+
+fn ordered_covers_non_rich(
+    start_idx: usize,
+    start_offset: usize,
+    end_idx: usize,
+    end_offset: usize,
+    idx: usize,
+) -> bool {
+    if idx < start_idx || idx > end_idx {
+        return false;
+    }
+    if start_idx == end_idx {
+        return start_offset != end_offset || start_offset == 1;
+    }
+    if idx == start_idx && start_offset == usize::MAX {
+        return false;
+    }
+    if idx == end_idx && end_offset == 0 {
+        return false;
+    }
+    true
 }
 
 pub(crate) fn slice_rich_edit(edit: &TextEdit, start: usize, end: usize) -> TextEdit {
@@ -544,6 +554,7 @@ pub(crate) fn extract_block_clipboard(block: &EditorBlock) -> ClipboardContent {
     ClipboardContent::new(md).with_html(html)
 }
 
+#[cfg(test)]
 pub(crate) fn extract_selected_markdown(
     blocks: &BlockStore,
     sel: MultiBlockSelection,
@@ -554,66 +565,68 @@ pub(crate) fn extract_selected_markdown(
     let mut prev_is_list = false;
     let mut wrote_any = false;
 
+    let push_md_sep = |out: &mut String, wrote_any: bool, prev_is_list: bool, cur_is_list: bool| {
+        if wrote_any {
+            if prev_is_list && cur_is_list {
+                out.push('\n');
+            } else {
+                out.push_str("\n\n");
+            }
+        }
+    };
+
     for idx in start_idx..=end_idx {
-        let covered_non_rich = sel.covers_non_rich(blocks, idx);
-        let part = blocks.with_block(idx, None, |block| {
-            let cur_is_list = matches!(block, EditorBlock::Rich { kind, .. } if kind.is_list());
-            match block {
-                EditorBlock::Rich { kind, edit, .. } => {
-                    let len = edit.text.len();
-                    let sa = if idx == start_idx {
-                        edit.text.floor_char_boundary(start_pt.offset.min(len))
-                    } else {
-                        0
-                    };
-                    let sb = if idx == end_idx {
-                        edit.text.floor_char_boundary(end_pt.offset.min(len))
-                    } else {
-                        len
-                    };
-                    if start_idx == end_idx && sa >= sb {
-                        return None;
-                    }
+        let covered_non_rich =
+            ordered_covers_non_rich(start_idx, start_pt.offset, end_idx, end_pt.offset, idx);
+        blocks.with_block_uncached(idx, |block| match block {
+            EditorBlock::Rich { kind, edit, .. } => {
+                let len = edit.text.len();
+                let sa = if idx == start_idx {
+                    edit.text.floor_char_boundary(start_pt.offset.min(len))
+                } else {
+                    0
+                };
+                let sb = if idx == end_idx {
+                    edit.text.floor_char_boundary(end_pt.offset.min(len))
+                } else {
+                    len
+                };
+                if start_idx == end_idx && sa >= sb {
+                    return;
+                }
+                let cur_is_list = kind.is_list();
+                push_md_sep(&mut out, wrote_any, prev_is_list, cur_is_list);
+                if sa == 0 && sb == len {
+                    let _ = write_editor_block_markdown(&mut out, block, &mut ordered_counters);
+                } else {
                     let slice = slice_rich_edit(edit, sa, sb);
-                    let mut buf = String::new();
                     if (idx == start_idx && sa > 0) || (start_idx == end_idx && sb < len) {
                         if !cur_is_list {
                             ordered_counters = [0; 4];
                         }
-                        buf.push_str(&serialize_inline_markdown(&slice));
+                        out.push_str(&serialize_inline_markdown(&slice));
                     } else {
                         let tmp = EditorBlock::Rich {
                             id: 0,
                             kind: *kind,
                             edit: slice,
                         };
-                        let _ = write_editor_block_markdown(&mut buf, &tmp, &mut ordered_counters);
+                        let _ = write_editor_block_markdown(&mut out, &tmp, &mut ordered_counters);
                     }
-                    Some((buf, cur_is_list))
                 }
-                _ => {
-                    if !covered_non_rich {
-                        return None;
-                    }
-                    let mut buf = String::new();
-                    let _ = write_editor_block_markdown(&mut buf, block, &mut ordered_counters);
-                    Some((buf, false))
+                prev_is_list = cur_is_list;
+                wrote_any = true;
+            }
+            _ => {
+                if !covered_non_rich {
+                    return;
                 }
+                push_md_sep(&mut out, wrote_any, prev_is_list, false);
+                let _ = write_editor_block_markdown(&mut out, block, &mut ordered_counters);
+                prev_is_list = false;
+                wrote_any = true;
             }
         });
-
-        if let Some(Some((chunk, cur_is_list))) = part {
-            if wrote_any {
-                if prev_is_list && cur_is_list {
-                    out.push('\n');
-                } else {
-                    out.push_str("\n\n");
-                }
-            }
-            out.push_str(&chunk);
-            prev_is_list = cur_is_list;
-            wrote_any = true;
-        }
     }
 
     wrote_any.then_some(out)
@@ -651,10 +664,25 @@ pub(crate) fn extract_preview_selection_clipboard(
                 .flatten()
         }
         PreviewSelection::Blocks(block_sel) => {
-            let md = extract_selected_markdown(blocks, block_sel)?;
             let ((start_idx, start_pt), (end_idx, end_pt)) = block_sel.ordered(blocks)?;
+            let mut md = String::new();
+            let mut ordered_counters = [0usize; 4];
+            let mut prev_is_list = false;
+            let mut wrote_any = false;
+
             let mut html = String::new();
             let mut open_list: Option<HtmlListKind> = None;
+
+            let push_md_sep =
+                |out: &mut String, wrote_any: bool, prev_is_list: bool, cur_is_list: bool| {
+                    if wrote_any {
+                        if prev_is_list && cur_is_list {
+                            out.push('\n');
+                        } else {
+                            out.push_str("\n\n");
+                        }
+                    }
+                };
 
             let close_list = |open: &mut Option<HtmlListKind>, out: &mut String| match open.take() {
                 Some(HtmlListKind::Ordered) => out.push_str("</ol>"),
@@ -662,9 +690,36 @@ pub(crate) fn extract_preview_selection_clipboard(
                 None => {}
             };
 
+            let push_html_piece = |open: &mut Option<HtmlListKind>,
+                                   out: &mut String,
+                                   list_kind: Option<HtmlListKind>,
+                                   piece: &str| {
+                if *open != list_kind {
+                    close_list(open, out);
+                    match list_kind {
+                        Some(HtmlListKind::Ordered) => {
+                            out.push_str("<ol>");
+                            *open = list_kind;
+                        }
+                        Some(HtmlListKind::Unordered) => {
+                            out.push_str("<ul>");
+                            *open = list_kind;
+                        }
+                        None => {}
+                    }
+                }
+                let _ = write!(out, "{piece}");
+            };
+
             for idx in start_idx..=end_idx {
-                let covered_non_rich = block_sel.covers_non_rich(blocks, idx);
-                let chunk = blocks.with_block(idx, None, |block| match block {
+                let covered_non_rich = ordered_covers_non_rich(
+                    start_idx,
+                    start_pt.offset,
+                    end_idx,
+                    end_pt.offset,
+                    idx,
+                );
+                blocks.with_block_uncached(idx, |block| match block {
                     EditorBlock::Rich { kind, edit, .. } => {
                         let len = edit.text.len();
                         let sa = if idx == start_idx {
@@ -678,46 +733,75 @@ pub(crate) fn extract_preview_selection_clipboard(
                             len
                         };
                         if start_idx == end_idx && sa >= sb {
-                            return None;
+                            return;
                         }
-                        let slice = slice_rich_edit(edit, sa, sb);
-                        if (idx == start_idx && sa > 0) || (start_idx == end_idx && sb < len) {
-                            let inline = inline_edit_to_html(&slice);
-                            let fragment = if start_idx == end_idx {
-                                inline
-                            } else {
-                                format!("<p>{inline}</p>")
-                            };
-                            Some((None, fragment))
-                        } else {
-                            let tmp = EditorBlock::Rich {
-                                id: 0,
-                                kind: *kind,
-                                edit: slice,
-                            };
-                            Some((list_kind_for_rich(*kind), editor_block_to_html(&tmp)))
-                        }
-                    }
-                    _ => covered_non_rich.then(|| (None, editor_block_to_html(block))),
-                });
+                        let cur_is_list = kind.is_list();
+                        push_md_sep(&mut md, wrote_any, prev_is_list, cur_is_list);
 
-                if let Some(Some((list_kind, piece))) = chunk {
-                    if open_list != list_kind {
-                        close_list(&mut open_list, &mut html);
-                        match list_kind {
-                            Some(HtmlListKind::Ordered) => {
-                                html.push_str("<ol>");
-                                open_list = list_kind;
+                        if sa == 0 && sb == len {
+                            let _ =
+                                write_editor_block_markdown(&mut md, block, &mut ordered_counters);
+                            let piece = editor_block_to_html(block);
+                            push_html_piece(
+                                &mut open_list,
+                                &mut html,
+                                list_kind_for_rich(*kind),
+                                &piece,
+                            );
+                        } else {
+                            let slice = slice_rich_edit(edit, sa, sb);
+                            if (idx == start_idx && sa > 0) || (start_idx == end_idx && sb < len) {
+                                if !cur_is_list {
+                                    ordered_counters = [0; 4];
+                                }
+                                md.push_str(&serialize_inline_markdown(&slice));
+                                let inline = inline_edit_to_html(&slice);
+                                let fragment = if start_idx == end_idx {
+                                    inline
+                                } else {
+                                    format!("<p>{inline}</p>")
+                                };
+                                push_html_piece(&mut open_list, &mut html, None, &fragment);
+                            } else {
+                                let tmp = EditorBlock::Rich {
+                                    id: 0,
+                                    kind: *kind,
+                                    edit: slice,
+                                };
+                                let _ = write_editor_block_markdown(
+                                    &mut md,
+                                    &tmp,
+                                    &mut ordered_counters,
+                                );
+                                let piece = editor_block_to_html(&tmp);
+                                push_html_piece(
+                                    &mut open_list,
+                                    &mut html,
+                                    list_kind_for_rich(*kind),
+                                    &piece,
+                                );
                             }
-                            Some(HtmlListKind::Unordered) => {
-                                html.push_str("<ul>");
-                                open_list = list_kind;
-                            }
-                            None => {}
                         }
+
+                        prev_is_list = cur_is_list;
+                        wrote_any = true;
                     }
-                    let _ = write!(html, "{piece}");
-                }
+                    _ => {
+                        if !covered_non_rich {
+                            return;
+                        }
+                        push_md_sep(&mut md, wrote_any, prev_is_list, false);
+                        let _ = write_editor_block_markdown(&mut md, block, &mut ordered_counters);
+                        let piece = editor_block_to_html(block);
+                        push_html_piece(&mut open_list, &mut html, None, &piece);
+                        prev_is_list = false;
+                        wrote_any = true;
+                    }
+                });
+            }
+
+            if !wrote_any {
+                return None;
             }
             close_list(&mut open_list, &mut html);
             Some(ClipboardContent::new(md).with_html(html))
@@ -1088,5 +1172,339 @@ mod tests {
             "<pre><code>&lt;div onclick=&quot;alert(1)&quot;&gt;&lt;script&gt;evil()&lt;/script&gt;&lt;/div&gt;</code></pre>"
         ));
         assert!(html.contains("<p>See bad and <a href=\"./dir/a:b\">rel</a>.</p>"));
+    }
+
+    fn build_mixed_raw_markdown(target_blocks: usize) -> String {
+        use std::fmt::Write as _;
+        assert_eq!(target_blocks % 5, 0);
+        let mut md = String::with_capacity(target_blocks * 120);
+        for i in 0..(target_blocks / 5) {
+            let _ = writeln!(
+                md,
+                "Paragraph {i} with **bold**, *italic*, `code`, and [docs][ref].\n"
+            );
+            let _ = writeln!(
+                md,
+                "- Bullet item {i} with **emphasis** and [link](https://example.com/{i})"
+            );
+            let _ = writeln!(md, "1. Numbered item {i} with `inline_code`\n");
+            let _ = writeln!(
+                md,
+                "```rust\nfn item_{i}(x: usize) -> usize {{\n    x + {i}\n}}\n```\n"
+            );
+            let _ = writeln!(
+                md,
+                "| Col A | Col B |\n|:--|:--|\n| **r{i}** | `v{i}` |\n| c1 | c2 |\n"
+            );
+        }
+        md.push_str("[ref]: https://example.com/docs\n");
+        md
+    }
+
+    #[test]
+    fn extract_preview_selection_clipboard_preserves_viewport_live_cache_and_parses_once() {
+        let md = build_mixed_raw_markdown(450);
+        let mut next_id = 1;
+        let blocks = BlockStore::from_markdown(md, &mut next_id);
+        assert_eq!(blocks.len(), 450);
+
+        // Pre-populate live_cache with 20 viewport blocks (0..20).
+        let mut viewport_ids = Vec::with_capacity(20);
+        for idx in 0..20 {
+            let id = blocks.id_at(idx).unwrap();
+            viewport_ids.push(id);
+            blocks.with_block(idx, None, |_| ()).unwrap();
+        }
+        assert_eq!(blocks.live_cache_len(), 20);
+        for &id in &viewport_ids {
+            assert!(blocks.live_cache_contains(id));
+        }
+
+        // Copy 400 uncached raw blocks (30..430): must parse each block once and never evict viewport blocks.
+        let sel_uncached = MultiBlockSelection {
+            anchor: DocPoint {
+                block_id: blocks.id_at(30).unwrap(),
+                offset: 0,
+            },
+            focus: DocPoint {
+                block_id: blocks.id_at(429).unwrap(),
+                offset: usize::MAX,
+            },
+        };
+        blocks.reset_raw_materialization_count();
+        let clip =
+            extract_preview_selection_clipboard(&blocks, PreviewSelection::Blocks(sel_uncached))
+                .expect("clipboard");
+        assert!(!clip.text().is_empty());
+        assert!(clip.html().is_some_and(|h| !h.is_empty()));
+        assert_eq!(
+            blocks.raw_materialization_count(),
+            400,
+            "single-pass copy must materialize each uncached raw block at most once"
+        );
+        assert_eq!(
+            blocks.live_cache_len(),
+            20,
+            "live_cache size must remain unchanged"
+        );
+        for &id in &viewport_ids {
+            assert!(
+                blocks.live_cache_contains(id),
+                "pre-cached viewport block {id} must not be evicted"
+            );
+        }
+
+        // Overlapping selection (10..410) reuses the 10 cached blocks without re-materializing them.
+        let sel_overlap = MultiBlockSelection {
+            anchor: DocPoint {
+                block_id: blocks.id_at(10).unwrap(),
+                offset: 0,
+            },
+            focus: DocPoint {
+                block_id: blocks.id_at(409).unwrap(),
+                offset: usize::MAX,
+            },
+        };
+        blocks.reset_raw_materialization_count();
+        let clip_overlap =
+            extract_preview_selection_clipboard(&blocks, PreviewSelection::Blocks(sel_overlap))
+                .expect("overlapping clipboard");
+        assert!(!clip_overlap.text().is_empty());
+        assert_eq!(blocks.raw_materialization_count(), 390);
+        assert_eq!(blocks.live_cache_len(), 20);
+        for &id in &viewport_ids {
+            assert!(blocks.live_cache_contains(id));
+        }
+
+        // extract_selected_markdown also preserves live_cache and parses once.
+        blocks.reset_raw_materialization_count();
+        let md_only = extract_selected_markdown(&blocks, sel_uncached).expect("markdown");
+        assert_eq!(md_only, clip.text());
+        assert_eq!(blocks.raw_materialization_count(), 400);
+        assert_eq!(blocks.live_cache_len(), 20);
+        for &id in &viewport_ids {
+            assert!(blocks.live_cache_contains(id));
+        }
+    }
+
+    #[test]
+    fn extract_preview_selection_clipboard_exact_output_all_block_types_and_boundaries() {
+        let doc_md = concat!(
+            "# Heading **One**\n\n",
+            "> Quote line 1\n> Quote line 2\n\n",
+            "> ### Quoted Heading\n\n",
+            "- Bullet A\n",
+            "    - Nested Bullet\n",
+            "1. First\n",
+            "2. Second\n",
+            "    1. Sub One\n",
+            "    2. Sub Two\n",
+            "3. Third\n",
+            "- [ ] Todo item\n",
+            "- [x] Done item\n\n",
+            "```rust\nlet x = 1 < 2;\n```\n\n",
+            "| H1 | H2 |\n|:--|:--|\n| **a** | `b` |\n| c | d |\n\n",
+            "---\n\n",
+            "<div onclick=\"x\"><script>bad()</script></div>\n\n",
+            "Tail with [ref][docs] and [bad](javascript:alert(1)) end.\n\n",
+            "[docs]: https://example.com/docs\n"
+        );
+        let mut next_id = 1;
+        let blocks = BlockStore::from_markdown(doc_md.to_owned(), &mut next_id);
+        let last_idx = blocks.len() - 1;
+
+        // 1. Full selection across every block type.
+        let full_sel = MultiBlockSelection {
+            anchor: DocPoint {
+                block_id: blocks.id_at(0).unwrap(),
+                offset: 0,
+            },
+            focus: DocPoint {
+                block_id: blocks.id_at(last_idx).unwrap(),
+                offset: usize::MAX,
+            },
+        };
+        let full_clip =
+            extract_preview_selection_clipboard(&blocks, PreviewSelection::Blocks(full_sel))
+                .expect("full clip");
+        let full_md = extract_selected_markdown(&blocks, full_sel).expect("full md");
+        assert_eq!(full_clip.text(), full_md);
+        assert_eq!(
+            full_clip.text(),
+            concat!(
+                "# Heading **One**\n\n",
+                "> Quote line 1\n> Quote line 2\n\n",
+                "> ### Quoted Heading\n\n",
+                "- Bullet A\n",
+                "    - Nested Bullet\n",
+                "1. First\n",
+                "2. Second\n",
+                "    1. Sub One\n",
+                "    2. Sub Two\n",
+                "3. Third\n",
+                "- [ ] Todo item\n",
+                "- [x] Done item\n\n",
+                "```rust\nlet x = 1 < 2;\n```\n\n",
+                "| H1 | H2 |\n|:--|:--|\n| **a** | `b` |\n| c | d |\n\n",
+                "---\n\n",
+                "<div onclick=\"x\"><script>bad()</script></div>\n\n",
+                "Tail with [ref](https://example.com/docs) and [bad](javascript:alert(1)) end."
+            )
+        );
+        assert_eq!(
+            full_clip.html(),
+            Some(concat!(
+                "<h1>Heading <strong>One</strong></h1>",
+                "<blockquote><p>Quote line 1<br>Quote line 2</p></blockquote>",
+                "<blockquote><h3>Quoted Heading</h3></blockquote>",
+                "<ul><li>Bullet A</li><li>Nested Bullet</li></ul>",
+                "<ol><li>First</li><li>Second</li><li>Sub One</li><li>Sub Two</li><li>Third</li></ol>",
+                "<ul><li><input type=\"checkbox\" disabled> Todo item</li><li><input type=\"checkbox\" disabled checked> Done item</li></ul>",
+                "<pre><code class=\"language-rust\">let x = 1 &lt; 2;</code></pre>",
+                "<table><thead><tr><th>H1</th><th>H2</th></tr></thead><tbody><tr><td><strong>a</strong></td><td><code>b</code></td></tr><tr><td>c</td><td>d</td></tr></tbody></table>",
+                "<hr>",
+                "<pre><code>&lt;div onclick=&quot;x&quot;&gt;&lt;script&gt;bad()&lt;/script&gt;&lt;/div&gt;</code></pre>",
+                "<p>Tail with <a href=\"https://example.com/docs\">ref</a> and bad end.</p>"
+            ))
+        );
+
+        // 2. Partial start offset in heading to partial end offset in tail paragraph.
+        let partial_sel = MultiBlockSelection {
+            anchor: DocPoint {
+                block_id: blocks.id_at(0).unwrap(),
+                offset: "Head".len(),
+            },
+            focus: DocPoint {
+                block_id: blocks.id_at(last_idx).unwrap(),
+                offset: "Tail with ref".len(),
+            },
+        };
+        let partial_clip =
+            extract_preview_selection_clipboard(&blocks, PreviewSelection::Blocks(partial_sel))
+                .expect("partial clip");
+        let partial_md = extract_selected_markdown(&blocks, partial_sel).expect("partial md");
+        assert_eq!(partial_clip.text(), partial_md);
+        assert!(
+            partial_clip
+                .text()
+                .starts_with("ing **One**\n\n> Quote line 1")
+        );
+        assert!(
+            partial_clip
+                .text()
+                .ends_with("Tail with [ref](https://example.com/docs)")
+        );
+        let partial_html = partial_clip.html().unwrap();
+        assert!(partial_html.starts_with("<p>ing <strong>One</strong></p><blockquote>"));
+        assert!(
+            partial_html.ends_with("<p>Tail with <a href=\"https://example.com/docs\">ref</a></p>")
+        );
+
+        // 3. Single-block partial selection emits inline fragment without wrapping <p>.
+        let single_partial = MultiBlockSelection {
+            anchor: DocPoint {
+                block_id: blocks.id_at(last_idx).unwrap(),
+                offset: "Tail ".len(),
+            },
+            focus: DocPoint {
+                block_id: blocks.id_at(last_idx).unwrap(),
+                offset: "Tail with ref".len(),
+            },
+        };
+        let single_clip =
+            extract_preview_selection_clipboard(&blocks, PreviewSelection::Blocks(single_partial))
+                .expect("single clip");
+        assert_eq!(single_clip.text(), "with [ref](https://example.com/docs)");
+        assert_eq!(
+            single_clip.html(),
+            Some("with <a href=\"https://example.com/docs\">ref</a>")
+        );
+
+        // 4. Empty same-block selection returns None.
+        let empty_sel = MultiBlockSelection {
+            anchor: DocPoint {
+                block_id: blocks.id_at(0).unwrap(),
+                offset: 3,
+            },
+            focus: DocPoint {
+                block_id: blocks.id_at(0).unwrap(),
+                offset: 3,
+            },
+        };
+        assert!(
+            extract_preview_selection_clipboard(&blocks, PreviewSelection::Blocks(empty_sel))
+                .is_none()
+        );
+        assert!(extract_selected_markdown(&blocks, empty_sel).is_none());
+
+        // 5. Non-rich boundary offsets: ending at offset 0 before code block excludes code block.
+        let code_idx = (0..blocks.len())
+            .find(|&i| {
+                blocks
+                    .with_block_uncached(i, |b| matches!(b, EditorBlock::Code { .. }))
+                    .unwrap_or(false)
+            })
+            .expect("code block index");
+        let before_code = MultiBlockSelection {
+            anchor: DocPoint {
+                block_id: blocks.id_at(code_idx - 1).unwrap(),
+                offset: 0,
+            },
+            focus: DocPoint {
+                block_id: blocks.id_at(code_idx).unwrap(),
+                offset: 0,
+            },
+        };
+        let before_code_clip =
+            extract_preview_selection_clipboard(&blocks, PreviewSelection::Blocks(before_code))
+                .expect("before code");
+        assert_eq!(before_code_clip.text(), "- [x] Done item");
+        assert_eq!(
+            before_code_clip.html(),
+            Some("<ul><li><input type=\"checkbox\" disabled checked> Done item</li></ul>")
+        );
+    }
+
+    #[test]
+    #[ignore = "benchmark harness; run with cargo test --release -- --ignored --nocapture"]
+    fn bench_extract_preview_selection_clipboard_large_raw() {
+        for &block_count in &[500usize, 2000usize] {
+            let md = build_mixed_raw_markdown(block_count);
+            let mut next_id = 1;
+            let probe = BlockStore::from_markdown(md.clone(), &mut next_id);
+            assert_eq!(probe.len(), block_count);
+            let first_id = probe.id_at(0).unwrap();
+            let last_id = probe.id_at(block_count - 1).unwrap();
+            let sel = PreviewSelection::Blocks(MultiBlockSelection {
+                anchor: DocPoint {
+                    block_id: first_id,
+                    offset: 0,
+                },
+                focus: DocPoint {
+                    block_id: last_id,
+                    offset: usize::MAX,
+                },
+            });
+
+            let mut timings_us = Vec::with_capacity(7);
+            let mut last_mats = 0usize;
+            for _ in 0..7 {
+                let mut nid = 1;
+                let blocks = BlockStore::from_markdown(md.clone(), &mut nid);
+                blocks.reset_raw_materialization_count();
+                let start = std::time::Instant::now();
+                let clip = extract_preview_selection_clipboard(&blocks, sel).expect("clipboard");
+                let elapsed = start.elapsed();
+                assert!(!clip.text().is_empty());
+                assert!(clip.html().is_some_and(|h| !h.is_empty()));
+                last_mats = blocks.raw_materialization_count();
+                timings_us.push(elapsed.as_micros());
+            }
+            timings_us.sort_unstable();
+            let median_us = timings_us[timings_us.len() / 2];
+            println!(
+                "BENCH blocks={block_count} median_us={median_us} raw_materializations={last_mats} all_us={timings_us:?}"
+            );
+        }
     }
 }

@@ -1646,6 +1646,37 @@ impl BlockStore {
         edited + self.live_cache.borrow().entries.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn live_cache_len(&self) -> usize {
+        self.live_cache.borrow().entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_cache_contains(&self, id: u64) -> bool {
+        self.live_cache.borrow().entries.contains_key(&id)
+    }
+
+    pub(crate) fn with_block_uncached<R>(
+        &self,
+        idx: usize,
+        f: impl FnOnce(&EditorBlock) -> R,
+    ) -> Option<R> {
+        let slot = self.slots.get(idx)?;
+        match slot {
+            BlockSlot::Edited(block) => Some(f(block)),
+            BlockSlot::Raw(meta) => {
+                if let Some(entry) = self.live_cache.borrow().entries.get(&meta.id) {
+                    return Some(f(&entry.block));
+                }
+                #[cfg(test)]
+                self.raw_materializations
+                    .set(self.raw_materializations.get() + 1);
+                let block = materialize_raw_block(meta, &self.raw_source, &self.ref_defs);
+                Some(f(&block))
+            }
+        }
+    }
+
     pub(crate) fn with_block<R>(
         &self,
         idx: usize,
@@ -1664,6 +1695,9 @@ impl BlockStore {
                     if let Some(entry) = cache.entries.get_mut(&id) {
                         entry.last_tick = tick;
                     } else {
+                        #[cfg(test)]
+                        self.raw_materializations
+                            .set(self.raw_materializations.get() + 1);
                         let block = materialize_raw_block(meta, &self.raw_source, &self.ref_defs);
                         cache.entries.insert(
                             id,
