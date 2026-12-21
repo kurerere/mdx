@@ -8,13 +8,15 @@ use std::io;
 use std::ops::Range;
 use std::sync::Arc;
 
-use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, MetadataBlockKind, Parser, Tag, TagEnd};
 use rune::{MAX_LIST_LEVEL, TextEdit};
 
 use crate::blocks::{code_block_body, detect_fence_with_kind, extract_link_ref_defs};
+use crate::math::estimate_math_block_height;
 use crate::mermaid::{estimate_mermaid_height_lines, is_mermaid_language};
 use crate::rich_md::{
-    BlockKindTag, EditorBlock, LinkRefMap, RichBlockKind, collapsed_gap_for_tags, line_start_at,
+    BlockKindTag, EditorBlock, LinkRefMap, RichBlockKind, collapsed_gap_for_tags,
+    extract_display_math_body, extract_footnote_def_body, extract_frontmatter_body, line_start_at,
     markdown_options, new_rich_edit, parse_inline_markdown_with_refs, parse_link_ref_defs,
     trim_trailing_line_breaks, write_editor_block_markdown,
 };
@@ -315,7 +317,28 @@ pub(crate) fn estimate_block_content_height(
         }
         EditorBlock::Rule { .. } => 21.0,
         EditorBlock::Html { raw, .. } => raw.lines().count().max(1) as f32 * (22.0 * scale) + 12.0,
+        EditorBlock::Frontmatter { edit, .. } => {
+            estimate_frontmatter_content_height(edit.text.lines().count().max(1), scale)
+        }
+        EditorBlock::MathBlock { edit, .. } => {
+            estimate_math_block_height(edit.text.lines().count().max(1), scale)
+        }
+        EditorBlock::FootnoteDef { edit, .. } => {
+            estimate_rich_content_height(
+                RichBlockKind::Paragraph,
+                &edit.text,
+                PROSE_W - 44.0,
+                scale,
+            ) + 12.0
+        }
     }
+}
+
+pub(crate) fn estimate_frontmatter_content_height(line_count: usize, scale: f32) -> f32 {
+    let scale = sanitize_height_scale(scale);
+    let header_h = (32.0 * scale).round();
+    let visible_lines = line_count.clamp(1, 10) as f32;
+    header_h + visible_lines * (20.0 * scale) + 16.0
 }
 
 pub(crate) fn estimate_rich_content_height(
@@ -396,6 +419,15 @@ enum RawBlockSummary {
     Table,
     Rule,
     Html,
+    Frontmatter {
+        line_count: usize,
+    },
+    MathBlock {
+        line_count: usize,
+    },
+    FootnoteDef {
+        label: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -415,6 +447,9 @@ impl RawBlockMeta {
             RawBlockSummary::Table => BlockKindTag::Table,
             RawBlockSummary::Rule => BlockKindTag::Rule,
             RawBlockSummary::Html => BlockKindTag::Html,
+            RawBlockSummary::Frontmatter { .. } => BlockKindTag::Frontmatter,
+            RawBlockSummary::MathBlock { .. } => BlockKindTag::MathBlock,
+            RawBlockSummary::FootnoteDef { .. } => BlockKindTag::FootnoteDef,
         }
     }
 }
@@ -562,6 +597,21 @@ impl BlockSlot {
                             let raw = raw_source.get(meta.source_range.clone()).unwrap_or("");
                             raw.lines().count().max(1) as f32 * (22.0 * scale) + 12.0
                         }
+                        RawBlockSummary::Frontmatter { line_count } => {
+                            estimate_frontmatter_content_height(*line_count, scale)
+                        }
+                        RawBlockSummary::MathBlock { line_count } => {
+                            estimate_math_block_height(*line_count, scale)
+                        }
+                        RawBlockSummary::FootnoteDef { .. } => {
+                            let raw = raw_source.get(meta.source_range.clone()).unwrap_or("");
+                            estimate_rich_content_height(
+                                RichBlockKind::Paragraph,
+                                raw,
+                                716.0,
+                                scale,
+                            ) + 12.0
+                        }
                     }
                 }
             }
@@ -597,6 +647,9 @@ enum CachedSearchText {
         rows: Vec<Vec<String>>,
     },
     Html(String),
+    Frontmatter(String),
+    MathBlock(String),
+    FootnoteDef(String),
 }
 
 impl CachedSearchText {
@@ -621,6 +674,15 @@ impl CachedSearchText {
                     .collect(),
             }),
             EditorBlock::Html { raw, .. } => Some(Self::Html(raw)),
+            EditorBlock::Frontmatter { mut edit, .. } => {
+                Some(Self::Frontmatter(std::mem::take(&mut edit.text)))
+            }
+            EditorBlock::MathBlock { mut edit, .. } => {
+                Some(Self::MathBlock(std::mem::take(&mut edit.text)))
+            }
+            EditorBlock::FootnoteDef { mut edit, .. } => {
+                Some(Self::FootnoteDef(std::mem::take(&mut edit.text)))
+            }
             EditorBlock::Rule { .. } => None,
         }
     }
@@ -634,12 +696,20 @@ impl CachedSearchText {
                 table: SearchableTable::Cached { headers, rows },
             },
             Self::Html(text) => SearchableBlock::Html { id, text },
+            Self::Frontmatter(text) => SearchableBlock::Frontmatter { id, text },
+            Self::MathBlock(text) => SearchableBlock::MathBlock { id, text },
+            Self::FootnoteDef(text) => SearchableBlock::FootnoteDef { id, text },
         }
     }
 
     fn byte_len(&self) -> usize {
         match self {
-            Self::Rich(text) | Self::Code(text) | Self::Html(text) => text.len(),
+            Self::Rich(text)
+            | Self::Code(text)
+            | Self::Html(text)
+            | Self::Frontmatter(text)
+            | Self::MathBlock(text)
+            | Self::FootnoteDef(text) => text.len(),
             Self::Table { headers, rows } => {
                 let header_bytes: usize = headers.iter().map(String::len).sum();
                 let row_bytes: usize = rows
@@ -792,6 +862,9 @@ pub(crate) enum SearchableBlock<'a> {
     Code { id: u64, text: &'a str },
     Table { id: u64, table: SearchableTable<'a> },
     Html { id: u64, text: &'a str },
+    Frontmatter { id: u64, text: &'a str },
+    MathBlock { id: u64, text: &'a str },
+    FootnoteDef { id: u64, text: &'a str },
 }
 
 impl<'a> SearchableBlock<'a> {
@@ -810,6 +883,18 @@ impl<'a> SearchableBlock<'a> {
                 table: SearchableTable::Live(table),
             }),
             EditorBlock::Html { id, raw } => Some(Self::Html { id: *id, text: raw }),
+            EditorBlock::Frontmatter { id, edit } => Some(Self::Frontmatter {
+                id: *id,
+                text: &edit.text,
+            }),
+            EditorBlock::MathBlock { id, edit } => Some(Self::MathBlock {
+                id: *id,
+                text: &edit.text,
+            }),
+            EditorBlock::FootnoteDef { id, edit, .. } => Some(Self::FootnoteDef {
+                id: *id,
+                text: &edit.text,
+            }),
             EditorBlock::Rule { .. } => None,
         }
     }
@@ -906,6 +991,10 @@ impl BlockStore {
         let mut task_for_item: Option<bool> = None;
         let mut skip_code_depth = 0usize;
         let mut skip_table_depth = 0usize;
+        let mut skip_meta_depth = 0usize;
+        let mut skip_footnote_depth = 0usize;
+        let mut para_display_math_range: Option<Range<usize>> = None;
+        let mut para_has_non_display_math = false;
 
         let record_inline = |span: &mut Option<(usize, usize)>, r: &Range<usize>| match span {
             Some((s, e)) => {
@@ -1038,6 +1127,44 @@ impl BlockStore {
                 }
                 continue;
             }
+            if skip_meta_depth > 0 {
+                match event {
+                    Event::Start(_) => skip_meta_depth += 1,
+                    Event::End(_) => {
+                        skip_meta_depth -= 1;
+                        if skip_meta_depth == 0 {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0
+                                && let Some(start) = top_start.take()
+                            {
+                                covered_ranges
+                                    .push(start..trim_trailing_line_breaks(src, start, range.end));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if skip_footnote_depth > 0 {
+                match event {
+                    Event::Start(_) => skip_footnote_depth += 1,
+                    Event::End(_) => {
+                        skip_footnote_depth -= 1;
+                        if skip_footnote_depth == 0 {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0
+                                && let Some(start) = top_start.take()
+                            {
+                                covered_ranges
+                                    .push(start..trim_trailing_line_breaks(src, start, range.end));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
 
             match event {
                 Event::Start(tag) => {
@@ -1141,6 +1268,8 @@ impl BlockStore {
                             heading_buf.clear();
                             inline_span = None;
                             heading_range = None;
+                            para_display_math_range = None;
+                            para_has_non_display_math = false;
                             let is_primary_list_para = !list_stack.is_empty()
                                 && item_emitted_primary.last() != Some(&true);
                             let kind = if is_primary_list_para
@@ -1179,6 +1308,44 @@ impl BlockStore {
                             };
                             container_block_start = Some(bs);
                             in_text_container = Some(kind);
+                        }
+                        Tag::MetadataBlock(MetadataBlockKind::YamlStyle) => {
+                            let ls = line_start_at(src, range.start);
+                            let end = trim_trailing_line_breaks(src, ls, range.end);
+                            let raw = src.get(ls..end).unwrap_or("");
+                            let body = extract_frontmatter_body(raw);
+                            let line_count = body.lines().count().max(1);
+                            let content_height =
+                                estimate_frontmatter_content_height(line_count, 1.0);
+                            slots.push(BlockSlot::Raw(RawBlockMeta {
+                                id: alloc_id(),
+                                summary: RawBlockSummary::Frontmatter { line_count },
+                                source_range: ls..end,
+                                block_range: ls..end,
+                                content_height,
+                            }));
+                            skip_meta_depth = 1;
+                        }
+                        Tag::FootnoteDefinition(label) => {
+                            let ls = line_start_at(src, range.start);
+                            let end = trim_trailing_line_breaks(src, ls, range.end);
+                            let raw = src.get(ls..end).unwrap_or("");
+                            let label_str = label.into_string();
+                            let body = extract_footnote_def_body(raw, &label_str);
+                            let content_height = estimate_rich_content_height(
+                                RichBlockKind::Paragraph,
+                                &body,
+                                716.0,
+                                1.0,
+                            ) + 12.0;
+                            slots.push(BlockSlot::Raw(RawBlockMeta {
+                                id: alloc_id(),
+                                summary: RawBlockSummary::FootnoteDef { label: label_str },
+                                source_range: ls..end,
+                                block_range: ls..end,
+                                content_height,
+                            }));
+                            skip_footnote_depth = 1;
                         }
                         Tag::CodeBlock(cb_kind) => {
                             if let Some(pending_kind) = in_text_container.take()
@@ -1337,16 +1504,54 @@ impl BlockStore {
                                 let bs = container_block_start
                                     .take()
                                     .unwrap_or_else(|| line_start_at(src, range.start));
-                                flush_rich_slot(
-                                    &mut slots,
-                                    kind,
-                                    bs,
-                                    range.end,
-                                    &mut heading_range,
-                                    &mut heading_buf,
-                                    &mut inline_span,
-                                    &mut alloc_id,
-                                );
+                                let block_end = trim_trailing_line_breaks(src, bs, range.end);
+                                let math_range = if kind == RichBlockKind::Paragraph {
+                                    if !para_has_non_display_math
+                                        && let Some(r) = para_display_math_range.take()
+                                    {
+                                        Some(r)
+                                    } else {
+                                        para_display_math_range = None;
+                                        let raw_para = src.get(bs..block_end).unwrap_or("").trim();
+                                        (raw_para.starts_with("$$")
+                                            && raw_para.ends_with("$$")
+                                            && raw_para.len() >= 4
+                                            && raw_para.contains('\n'))
+                                        .then_some(bs..block_end)
+                                    }
+                                } else {
+                                    para_display_math_range = None;
+                                    None
+                                };
+                                if let Some(math_range) = math_range {
+                                    inline_span = None;
+                                    heading_range = None;
+                                    heading_buf.clear();
+                                    let raw_math = src.get(math_range.clone()).unwrap_or("");
+                                    let body = extract_display_math_body(raw_math);
+                                    let line_count = body.lines().count().max(1);
+                                    let content_height =
+                                        estimate_math_block_height(line_count, 1.0);
+                                    slots.push(BlockSlot::Raw(RawBlockMeta {
+                                        id: alloc_id(),
+                                        summary: RawBlockSummary::MathBlock { line_count },
+                                        source_range: math_range,
+                                        block_range: bs..block_end,
+                                        content_height,
+                                    }));
+                                } else {
+                                    para_display_math_range = None;
+                                    flush_rich_slot(
+                                        &mut slots,
+                                        kind,
+                                        bs,
+                                        range.end,
+                                        &mut heading_range,
+                                        &mut heading_buf,
+                                        &mut inline_span,
+                                        &mut alloc_id,
+                                    );
+                                }
                             }
                         }
                         TagEnd::Item => {
@@ -1432,8 +1637,73 @@ impl BlockStore {
                         &mut item_emitted_primary,
                         range.start,
                     );
+                    if !t.trim().is_empty() {
+                        para_has_non_display_math = true;
+                    }
                     if heading_range.is_some() {
                         heading_buf.push_str(&t);
+                    }
+                    record_inline(&mut inline_span, &range);
+                }
+                Event::InlineMath(tex) => {
+                    ensure_list_slot_container(
+                        &mut in_text_container,
+                        &mut container_block_start,
+                        &mut item_line_start,
+                        &list_stack,
+                        &mut task_for_item,
+                        &mut item_emitted_primary,
+                        range.start,
+                    );
+                    para_has_non_display_math = true;
+                    if heading_range.is_some() {
+                        heading_buf.push('$');
+                        heading_buf.push_str(&tex);
+                        heading_buf.push('$');
+                    }
+                    record_inline(&mut inline_span, &range);
+                }
+                Event::DisplayMath(tex) => {
+                    ensure_list_slot_container(
+                        &mut in_text_container,
+                        &mut container_block_start,
+                        &mut item_line_start,
+                        &list_stack,
+                        &mut task_for_item,
+                        &mut item_emitted_primary,
+                        range.start,
+                    );
+                    if in_text_container == Some(RichBlockKind::Paragraph)
+                        && !para_has_non_display_math
+                        && para_display_math_range.is_none()
+                    {
+                        para_display_math_range = Some(range.clone());
+                    } else {
+                        para_has_non_display_math = true;
+                        para_display_math_range = None;
+                    }
+                    if heading_range.is_some() {
+                        heading_buf.push_str("$$");
+                        heading_buf.push_str(&tex);
+                        heading_buf.push_str("$$");
+                    }
+                    record_inline(&mut inline_span, &range);
+                }
+                Event::FootnoteReference(label) => {
+                    ensure_list_slot_container(
+                        &mut in_text_container,
+                        &mut container_block_start,
+                        &mut item_line_start,
+                        &list_stack,
+                        &mut task_for_item,
+                        &mut item_emitted_primary,
+                        range.start,
+                    );
+                    para_has_non_display_math = true;
+                    if heading_range.is_some() {
+                        heading_buf.push_str("[^");
+                        heading_buf.push_str(&label);
+                        heading_buf.push(']');
                     }
                     record_inline(&mut inline_span, &range);
                 }
@@ -1565,7 +1835,6 @@ impl BlockStore {
                         content_height,
                     }));
                 }
-                _ => {}
             }
         }
 
@@ -1741,6 +2010,56 @@ impl BlockStore {
 
     pub(crate) fn contains_id(&self, block_id: u64) -> bool {
         self.id_to_index.contains_key(&block_id)
+    }
+
+    pub(crate) fn find_footnote_def_id(&self, label: &str) -> Option<u64> {
+        for slot in &self.slots {
+            match slot {
+                BlockSlot::Raw(meta) => {
+                    if let RawBlockSummary::FootnoteDef { label: def_label } = &meta.summary
+                        && def_label == label
+                    {
+                        return Some(meta.id);
+                    }
+                }
+                BlockSlot::Edited(block) => {
+                    if let EditorBlock::FootnoteDef {
+                        id,
+                        label: def_label,
+                        ..
+                    } = block.as_ref()
+                        && def_label == label
+                    {
+                        return Some(*id);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn find_footnote_ref_block_id(&self, label: &str) -> Option<u64> {
+        let needle = format!("[^{label}]");
+        for slot in &self.slots {
+            match slot {
+                BlockSlot::Raw(meta) => {
+                    if matches!(meta.summary, RawBlockSummary::Rich { .. }) {
+                        let raw = self.raw_source.get(meta.source_range.clone()).unwrap_or("");
+                        if raw.contains(&needle) {
+                            return Some(meta.id);
+                        }
+                    }
+                }
+                BlockSlot::Edited(block) => {
+                    if let EditorBlock::Rich { id, edit, .. } = block.as_ref()
+                        && edit.text.contains(&needle)
+                    {
+                        return Some(*id);
+                    }
+                }
+            }
+        }
+        None
     }
 
     pub(crate) fn is_code_at(&self, idx: usize) -> bool {
@@ -2037,7 +2356,9 @@ impl BlockStore {
                 let raw = self.raw_source.get(meta.block_range.clone()).unwrap_or("");
                 let allow_inline_fallback = matches!(
                     meta.summary,
-                    RawBlockSummary::Rich { .. } | RawBlockSummary::Table
+                    RawBlockSummary::Rich { .. }
+                        | RawBlockSummary::Table
+                        | RawBlockSummary::FootnoteDef { .. }
                 );
                 if should_inspect_raw(raw, allow_inline_fallback) {
                     #[cfg(test)]
@@ -2831,13 +3152,22 @@ impl<W: fmt::Write> fmt::Write for TailNewlineWriter<'_, W> {
 fn is_focusable_block(block: &EditorBlock) -> bool {
     matches!(
         block,
-        EditorBlock::Rich { .. } | EditorBlock::Code { .. } | EditorBlock::Table { .. }
+        EditorBlock::Rich { .. }
+            | EditorBlock::Code { .. }
+            | EditorBlock::Table { .. }
+            | EditorBlock::Frontmatter { .. }
+            | EditorBlock::MathBlock { .. }
+            | EditorBlock::FootnoteDef { .. }
     )
 }
 
 fn block_has_focus(block: &EditorBlock) -> bool {
     match block {
-        EditorBlock::Rich { edit, .. } | EditorBlock::Code { edit, .. } => edit.focused,
+        EditorBlock::Rich { edit, .. }
+        | EditorBlock::Code { edit, .. }
+        | EditorBlock::Frontmatter { edit, .. }
+        | EditorBlock::MathBlock { edit, .. }
+        | EditorBlock::FootnoteDef { edit, .. } => edit.focused,
         EditorBlock::Table { table, .. } => {
             table.headers.iter().any(|c| c.focused)
                 || table.rows.iter().any(|row| row.iter().any(|c| c.focused))
@@ -2848,7 +3178,11 @@ fn block_has_focus(block: &EditorBlock) -> bool {
 
 fn clear_editor_block_focus(block: &mut EditorBlock) {
     match block {
-        EditorBlock::Rich { edit, .. } | EditorBlock::Code { edit, .. } => {
+        EditorBlock::Rich { edit, .. }
+        | EditorBlock::Code { edit, .. }
+        | EditorBlock::Frontmatter { edit, .. }
+        | EditorBlock::MathBlock { edit, .. }
+        | EditorBlock::FootnoteDef { edit, .. } => {
             edit.focused = false;
         }
         EditorBlock::Table { table, .. } => table.clear_focus(),
@@ -2989,6 +3323,34 @@ fn materialize_raw_block(
                 .unwrap_or("")
                 .to_owned(),
         },
+        RawBlockSummary::Frontmatter { .. } => {
+            let raw = raw_source.get(meta.source_range.clone()).unwrap_or("");
+            let body = extract_frontmatter_body(raw);
+            let mut edit = TextEdit::new(body);
+            let len = edit.text.len();
+            edit.anchor = len;
+            edit.focus = len;
+            EditorBlock::Frontmatter { id: meta.id, edit }
+        }
+        RawBlockSummary::MathBlock { .. } => {
+            let raw = raw_source.get(meta.source_range.clone()).unwrap_or("");
+            let body = extract_display_math_body(raw);
+            let mut edit = TextEdit::new(body);
+            let len = edit.text.len();
+            edit.anchor = len;
+            edit.focus = len;
+            EditorBlock::MathBlock { id: meta.id, edit }
+        }
+        RawBlockSummary::FootnoteDef { label } => {
+            let raw = raw_source.get(meta.source_range.clone()).unwrap_or("");
+            let body = extract_footnote_def_body(raw, label);
+            let edit = parse_inline_markdown_with_refs(&body, ref_map);
+            EditorBlock::FootnoteDef {
+                id: meta.id,
+                label: label.clone(),
+                edit,
+            }
+        }
     }
 }
 
@@ -3930,6 +4292,9 @@ mod tests {
                 |_, block| match block {
                     SearchableBlock::Rich { text, .. }
                     | SearchableBlock::Code { text, .. }
+                    | SearchableBlock::Frontmatter { text, .. }
+                    | SearchableBlock::MathBlock { text, .. }
+                    | SearchableBlock::FootnoteDef { text, .. }
                     | SearchableBlock::Html { text, .. } => {
                         hits += q.find_matches(text).len();
                     }
@@ -4107,6 +4472,9 @@ mod tests {
                             |idx, block| match block {
                                 SearchableBlock::Rich { text, .. }
                                 | SearchableBlock::Code { text, .. }
+                                | SearchableBlock::Frontmatter { text, .. }
+                                | SearchableBlock::MathBlock { text, .. }
+                                | SearchableBlock::FootnoteDef { text, .. }
                                 | SearchableBlock::Html { text, .. } => {
                                     for r in q.find_matches(text) {
                                         out.push((idx, 0usize, 0usize, r));

@@ -456,7 +456,10 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 }
                                 EditorBlock::Code { .. }
                                 | EditorBlock::Rule { .. }
-                                | EditorBlock::Html { .. } => {}
+                                | EditorBlock::Html { .. }
+                                | EditorBlock::Frontmatter { .. }
+                                | EditorBlock::MathBlock { .. }
+                                | EditorBlock::FootnoteDef { .. } => {}
                             }
                         }
                     } else if doc.mode == DocumentMode::Source {

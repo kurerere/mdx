@@ -13,6 +13,7 @@ mod history;
 mod hit_test;
 mod i18n;
 mod input;
+mod math;
 mod mermaid;
 mod rich_md;
 #[cfg(any(debug_assertions, test, feature = "dev-scenes"))]

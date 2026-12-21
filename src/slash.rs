@@ -18,6 +18,8 @@ pub(crate) enum SlashCommand {
     Quote,
     CodeBlock,
     Mermaid,
+    MathBlock,
+    Frontmatter,
     Table,
     Rule,
 }
@@ -33,6 +35,8 @@ const ALL_COMMANDS: &[SlashCommand] = &[
     SlashCommand::Quote,
     SlashCommand::CodeBlock,
     SlashCommand::Mermaid,
+    SlashCommand::MathBlock,
+    SlashCommand::Frontmatter,
     SlashCommand::Table,
     SlashCommand::Rule,
 ];
@@ -50,6 +54,8 @@ impl SlashCommand {
             Self::Quote => "quote",
             Self::CodeBlock => "code",
             Self::Mermaid => "mermaid",
+            Self::MathBlock => "math",
+            Self::Frontmatter => "frontmatter",
             Self::Table => "table",
             Self::Rule => "rule",
         }
@@ -68,6 +74,8 @@ impl SlashCommand {
             Self::Quote => t.slash_quote,
             Self::CodeBlock => t.slash_code_block,
             Self::Mermaid => t.slash_mermaid,
+            Self::MathBlock => t.slash_math_block,
+            Self::Frontmatter => t.slash_frontmatter,
             Self::Table => t.slash_table,
             Self::Rule => t.slash_rule,
         }
@@ -85,6 +93,8 @@ impl SlashCommand {
             Self::Quote => "❝",
             Self::CodeBlock => "</>",
             Self::Mermaid => "◇",
+            Self::MathBlock => "∑",
+            Self::Frontmatter => "YAML",
             Self::Table => "⊞",
             Self::Rule => "—",
         }
@@ -102,6 +112,8 @@ impl SlashCommand {
             Self::Quote => ">",
             Self::CodeBlock => "```",
             Self::Mermaid => "```mermaid",
+            Self::MathBlock => "$$",
+            Self::Frontmatter => "---",
             Self::Table => "| |",
             Self::Rule => "---",
         }
@@ -127,6 +139,10 @@ impl SlashCommand {
                 "tubiao",
                 "liuchengtu",
             ],
+            Self::MathBlock => &[
+                "math", "latex", "tex", "equation", "formula", "shuxue", "gongshi",
+            ],
+            Self::Frontmatter => &["frontmatter", "yaml", "meta", "metadata", "yuanshuju"],
             Self::Table => &["table", "biaoge"],
             Self::Rule => &["hr", "rule", "divider", "line", "fengexian"],
         }

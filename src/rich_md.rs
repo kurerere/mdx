@@ -3,9 +3,9 @@ use std::collections::{BTreeMap, HashMap};
 #[cfg(test)]
 use std::ops::Range;
 
-#[cfg(test)]
-use pulldown_cmark::CodeBlockKind;
 use pulldown_cmark::{BrokenLink, CowStr, Event, Options, Parser, Tag, TagEnd};
+#[cfg(test)]
+use pulldown_cmark::{CodeBlockKind, MetadataBlockKind};
 use rune::{Block, MAX_LIST_LEVEL, Mark, MarkRange, TextEdit};
 
 use crate::blocks::{FenceKind, serialize_code_block};
@@ -268,6 +268,19 @@ pub(crate) enum EditorBlock {
         id: u64,
         raw: String,
     },
+    Frontmatter {
+        id: u64,
+        edit: TextEdit,
+    },
+    MathBlock {
+        id: u64,
+        edit: TextEdit,
+    },
+    FootnoteDef {
+        id: u64,
+        label: String,
+        edit: TextEdit,
+    },
 }
 
 impl EditorBlock {
@@ -277,7 +290,10 @@ impl EditorBlock {
             | Self::Code { id, .. }
             | Self::Table { id, .. }
             | Self::Rule { id }
-            | Self::Html { id, .. } => *id,
+            | Self::Html { id, .. }
+            | Self::Frontmatter { id, .. }
+            | Self::MathBlock { id, .. }
+            | Self::FootnoteDef { id, .. } => *id,
         }
     }
 
@@ -288,6 +304,9 @@ impl EditorBlock {
             Self::Table { .. } => "⊞",
             Self::Rule { .. } => "—",
             Self::Html { .. } => "H",
+            Self::Frontmatter { .. } => "YAML",
+            Self::MathBlock { .. } => "∑",
+            Self::FootnoteDef { .. } => "[^]",
         }
     }
 
@@ -334,6 +353,25 @@ impl EditorBlock {
                 id,
                 raw: raw.clone(),
             },
+            Self::Frontmatter { edit, .. } => {
+                let mut cloned = edit.clone();
+                cloned.focused = false;
+                Self::Frontmatter { id, edit: cloned }
+            }
+            Self::MathBlock { edit, .. } => {
+                let mut cloned = edit.clone();
+                cloned.focused = false;
+                Self::MathBlock { id, edit: cloned }
+            }
+            Self::FootnoteDef { label, edit, .. } => {
+                let mut cloned = edit.clone();
+                cloned.focused = false;
+                Self::FootnoteDef {
+                    id,
+                    label: label.clone(),
+                    edit: cloned,
+                }
+            }
         }
     }
 
@@ -344,6 +382,9 @@ impl EditorBlock {
             Self::Table { .. } => BlockKindTag::Table,
             Self::Rule { .. } => BlockKindTag::Rule,
             Self::Html { .. } => BlockKindTag::Html,
+            Self::Frontmatter { .. } => BlockKindTag::Frontmatter,
+            Self::MathBlock { .. } => BlockKindTag::MathBlock,
+            Self::FootnoteDef { .. } => BlockKindTag::FootnoteDef,
         }
     }
 }
@@ -355,6 +396,9 @@ pub(crate) enum BlockKindTag {
     Table,
     Rule,
     Html,
+    Frontmatter,
+    MathBlock,
+    FootnoteDef,
 }
 
 impl BlockKindTag {
@@ -365,6 +409,9 @@ impl BlockKindTag {
             Self::Table => (10.0, 14.0),
             Self::Rule => (20.0, 20.0),
             Self::Html => (4.0, 10.0),
+            Self::Frontmatter => (0.0, 16.0),
+            Self::MathBlock => (10.0, 14.0),
+            Self::FootnoteDef => (4.0, 6.0),
         }
     }
 }
@@ -417,7 +464,68 @@ enum InlineOpen {
 }
 
 pub(crate) fn markdown_options() -> Options {
-    Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS
+    Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+        | Options::ENABLE_MATH
+        | Options::ENABLE_FOOTNOTES
+}
+
+pub(crate) fn extract_frontmatter_body(raw: &str) -> String {
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    let mut lines: Vec<&str> = trimmed.lines().collect();
+    if lines.first().is_some_and(|l| l.trim() == "---") {
+        lines.remove(0);
+    }
+    if lines
+        .last()
+        .is_some_and(|l| matches!(l.trim(), "---" | "..."))
+    {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+pub(crate) fn extract_display_math_body(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix("$$")
+        .and_then(|s| s.strip_suffix("$$"))
+        .unwrap_or(trimmed);
+    let inner = inner
+        .strip_prefix("\r\n")
+        .or_else(|| inner.strip_prefix('\n'))
+        .unwrap_or(inner);
+    let inner = inner
+        .strip_suffix("\r\n")
+        .or_else(|| inner.strip_suffix('\n'))
+        .unwrap_or(inner);
+    inner.to_owned()
+}
+
+pub(crate) fn extract_footnote_def_body(raw: &str, label: &str) -> String {
+    let prefix = format!("[^{label}]:");
+    let mut lines = raw.lines();
+    let mut out = String::new();
+    if let Some(first) = lines.next() {
+        let trimmed_start = first.trim_start();
+        let rest = trimmed_start.strip_prefix(&prefix).unwrap_or(trimmed_start);
+        let rest = rest
+            .strip_prefix(' ')
+            .or_else(|| rest.strip_prefix('\t'))
+            .unwrap_or(rest);
+        out.push_str(rest);
+    }
+    for line in lines {
+        out.push('\n');
+        let stripped = line
+            .strip_prefix("    ")
+            .or_else(|| line.strip_prefix('\t'))
+            .unwrap_or_else(|| line.trim_start_matches(' '));
+        out.push_str(stripped);
+    }
+    out
 }
 
 pub(crate) fn is_html_br(html: &str) -> bool {
@@ -614,6 +722,21 @@ pub(crate) fn parse_inline_markdown_with_refs<'a>(
                         marks.push(MarkRange::new(start..text.len(), Mark::Code));
                     }
                 }
+            }
+            Event::InlineMath(tex) => {
+                text.push('$');
+                text.push_str(&tex);
+                text.push('$');
+            }
+            Event::DisplayMath(tex) => {
+                text.push_str("$$");
+                text.push_str(&tex);
+                text.push_str("$$");
+            }
+            Event::FootnoteReference(label) => {
+                text.push_str("[^");
+                text.push_str(&label);
+                text.push(']');
             }
             Event::SoftBreak | Event::HardBreak if !text.is_empty() => {
                 text.push('\n');
@@ -947,6 +1070,10 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
     let mut task_for_item: Option<bool> = None;
     let mut skip_code_depth = 0usize;
     let mut skip_table_depth = 0usize;
+    let mut skip_meta_depth = 0usize;
+    let mut skip_footnote_depth = 0usize;
+    let mut para_display_math: Option<String> = None;
+    let mut para_has_non_display_math = false;
 
     let mut cur_text = String::new();
     let mut cur_marks: Vec<MarkRange> = Vec::new();
@@ -1025,6 +1152,44 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                 Event::End(_) => {
                     skip_table_depth -= 1;
                     if skip_table_depth == 0 {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0
+                            && let Some(start) = top_start.take()
+                        {
+                            covered_ranges
+                                .push(start..trim_trailing_line_breaks(source, start, range.end));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if skip_meta_depth > 0 {
+            match event {
+                Event::Start(_) => skip_meta_depth += 1,
+                Event::End(_) => {
+                    skip_meta_depth -= 1;
+                    if skip_meta_depth == 0 {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0
+                            && let Some(start) = top_start.take()
+                        {
+                            covered_ranges
+                                .push(start..trim_trailing_line_breaks(source, start, range.end));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if skip_footnote_depth > 0 {
+            match event {
+                Event::Start(_) => skip_footnote_depth += 1,
+                Event::End(_) => {
+                    skip_footnote_depth -= 1;
+                    if skip_footnote_depth == 0 {
                         depth = depth.saturating_sub(1);
                         if depth == 0
                             && let Some(start) = top_start.take()
@@ -1127,6 +1292,8 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                         cur_text.clear();
                         cur_marks.clear();
                         inline_stack.clear();
+                        para_display_math = None;
+                        para_has_non_display_math = false;
                         let kind = if let Some(ctx) = list_stack.last()
                             && item_emitted_primary.last() != Some(&true)
                         {
@@ -1155,6 +1322,35 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                             RichBlockKind::Paragraph
                         };
                         in_text_container = Some(kind);
+                    }
+                    Tag::MetadataBlock(MetadataBlockKind::YamlStyle) => {
+                        let ls = line_start_at(source, range.start);
+                        let end = trim_trailing_line_breaks(source, ls, range.end);
+                        let raw = source.get(ls..end).unwrap_or("");
+                        let body = extract_frontmatter_body(raw);
+                        let mut edit = TextEdit::new(body);
+                        let len = edit.text.len();
+                        edit.anchor = len;
+                        edit.focus = len;
+                        blocks.push(EditorBlock::Frontmatter {
+                            id: alloc_id(),
+                            edit,
+                        });
+                        skip_meta_depth = 1;
+                    }
+                    Tag::FootnoteDefinition(label) => {
+                        let ls = line_start_at(source, range.start);
+                        let end = trim_trailing_line_breaks(source, ls, range.end);
+                        let raw = source.get(ls..end).unwrap_or("");
+                        let label_str = label.into_string();
+                        let body = extract_footnote_def_body(raw, &label_str);
+                        let edit = parse_inline_markdown(&body);
+                        blocks.push(EditorBlock::FootnoteDef {
+                            id: alloc_id(),
+                            label: label_str,
+                            edit,
+                        });
+                        skip_footnote_depth = 1;
                     }
                     Tag::CodeBlock(cb_kind) => {
                         if let Some(pending_kind) = in_text_container.take()
@@ -1316,14 +1512,32 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                     }
                     TagEnd::Heading(_) | TagEnd::Paragraph => {
                         if let Some(kind) = in_text_container.take() {
-                            flush_rich(
-                                &mut blocks,
-                                kind,
-                                &mut cur_text,
-                                &mut cur_marks,
-                                &mut inline_stack,
-                                &mut alloc_id,
-                            );
+                            if kind == RichBlockKind::Paragraph
+                                && !para_has_non_display_math
+                                && let Some(tex) = para_display_math.take()
+                            {
+                                cur_text.clear();
+                                cur_marks.clear();
+                                inline_stack.clear();
+                                let mut edit = TextEdit::new(tex);
+                                let len = edit.text.len();
+                                edit.anchor = len;
+                                edit.focus = len;
+                                blocks.push(EditorBlock::MathBlock {
+                                    id: alloc_id(),
+                                    edit,
+                                });
+                            } else {
+                                para_display_math = None;
+                                flush_rich(
+                                    &mut blocks,
+                                    kind,
+                                    &mut cur_text,
+                                    &mut cur_marks,
+                                    &mut inline_stack,
+                                    &mut alloc_id,
+                                );
+                            }
                         }
                     }
                     TagEnd::Item => {
@@ -1394,7 +1608,61 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                     &mut task_for_item,
                     &mut item_emitted_primary,
                 );
+                if !t.trim().is_empty() {
+                    para_has_non_display_math = true;
+                }
                 cur_text.push_str(&t);
+            }
+            Event::InlineMath(tex) => {
+                ensure_list_container(
+                    &mut in_text_container,
+                    &list_stack,
+                    &mut task_for_item,
+                    &mut item_emitted_primary,
+                );
+                para_has_non_display_math = true;
+                cur_text.push('$');
+                cur_text.push_str(&tex);
+                cur_text.push('$');
+            }
+            Event::DisplayMath(tex) => {
+                ensure_list_container(
+                    &mut in_text_container,
+                    &list_stack,
+                    &mut task_for_item,
+                    &mut item_emitted_primary,
+                );
+                if in_text_container == Some(RichBlockKind::Paragraph)
+                    && !para_has_non_display_math
+                    && para_display_math.is_none()
+                {
+                    let inner = extract_display_math_body(
+                        source.get(range.clone()).unwrap_or(tex.as_ref()),
+                    );
+                    para_display_math = Some(inner);
+                } else {
+                    para_has_non_display_math = true;
+                    if let Some(prev) = para_display_math.take() {
+                        cur_text.push_str("$$");
+                        cur_text.push_str(&prev);
+                        cur_text.push_str("$$");
+                    }
+                    cur_text.push_str("$$");
+                    cur_text.push_str(&tex);
+                    cur_text.push_str("$$");
+                }
+            }
+            Event::FootnoteReference(label) => {
+                ensure_list_container(
+                    &mut in_text_container,
+                    &list_stack,
+                    &mut task_for_item,
+                    &mut item_emitted_primary,
+                );
+                para_has_non_display_math = true;
+                cur_text.push_str("[^");
+                cur_text.push_str(&label);
+                cur_text.push(']');
             }
             Event::Code(code) => {
                 ensure_list_container(
@@ -1488,7 +1756,6 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                     raw: raw_chunk.to_owned(),
                 });
             }
-            _ => {}
         }
     }
 
@@ -1582,6 +1849,32 @@ pub(crate) fn write_editor_block_markdown<W: std::fmt::Write>(
         }
         EditorBlock::Html { raw, .. } => {
             out.write_str(raw)?;
+        }
+        EditorBlock::Frontmatter { edit, .. } => {
+            out.write_str("---\n")?;
+            out.write_str(&edit.text)?;
+            if !edit.text.is_empty() && !edit.text.ends_with('\n') {
+                out.write_char('\n')?;
+            }
+            out.write_str("---")?;
+        }
+        EditorBlock::MathBlock { edit, .. } => {
+            out.write_str("$$\n")?;
+            out.write_str(&edit.text)?;
+            if !edit.text.is_empty() && !edit.text.ends_with('\n') {
+                out.write_char('\n')?;
+            }
+            out.write_str("$$")?;
+        }
+        EditorBlock::FootnoteDef { label, edit, .. } => {
+            let inline = serialize_inline_markdown(edit);
+            write!(out, "[^{label}]: ")?;
+            for (line_idx, line) in inline.split('\n').enumerate() {
+                if line_idx > 0 {
+                    out.write_str("\n    ")?;
+                }
+                out.write_str(line)?;
+            }
         }
     }
     Ok(())
@@ -2535,5 +2828,49 @@ mod tests {
         let missing = parse_inline_markdown_with_refs("Keep [unknown] as text.", &ref_map);
         assert_eq!(missing.text, "Keep [unknown] as text.");
         assert!(missing.marks().is_empty());
+    }
+
+    #[test]
+    fn markdown_options_enables_frontmatter_math_and_footnotes() {
+        let opts = markdown_options();
+        assert!(opts.contains(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS));
+        assert!(opts.contains(Options::ENABLE_MATH));
+        assert!(opts.contains(Options::ENABLE_FOOTNOTES));
+    }
+
+    #[test]
+    fn frontmatter_math_and_footnotes_round_trip() {
+        let md = concat!(
+            "---\n",
+            "title: Notes\n",
+            "tags: [math, rust]\n",
+            "---\n\n",
+            "# Heading\n\n",
+            "Inline $E = mc^2$ and ref[^1].\n\n",
+            "$$\n",
+            "\\frac{1}{2}\n",
+            "$$\n\n",
+            "[^1]: Footnote body with $x^2$.\n"
+        );
+        let mut next_id = 1u64;
+        let (blocks, refs) = markdown_to_blocks(md, &mut next_id);
+        assert!(matches!(blocks[0], EditorBlock::Frontmatter { .. }));
+        assert!(matches!(
+            blocks[1],
+            EditorBlock::Rich {
+                kind: RichBlockKind::Heading(1),
+                ..
+            }
+        ));
+        assert!(matches!(blocks[2], EditorBlock::Rich { .. }));
+        assert!(matches!(blocks[3], EditorBlock::MathBlock { .. }));
+        assert!(matches!(blocks[4], EditorBlock::FootnoteDef { ref label, .. } if label == "1"));
+
+        let serialized = blocks_to_markdown(&blocks, &refs);
+        assert!(serialized.starts_with("---\ntitle: Notes\ntags: [math, rust]\n---"));
+        assert!(serialized.contains("$E = mc^2$"));
+        assert!(serialized.contains("[^1]"));
+        assert!(serialized.contains("$$\n\\frac{1}{2}\n$$"));
+        assert!(serialized.contains("[^1]: Footnote body with $x^2$."));
     }
 }
