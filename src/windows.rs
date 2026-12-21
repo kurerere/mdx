@@ -104,9 +104,15 @@ pub(crate) fn enter_window_turn(s: &mut State, key: Option<&str>) {
 
 pub(crate) fn leave_window_turn(s: &mut State, _key: Option<&str>) {
     s.swap_loaded_window(PRIMARY_WINDOW_KEY);
-    for removed in s.pending_remove_windows.drain(..) {
+    let removed_windows = std::mem::take(&mut s.pending_remove_windows);
+    for removed in removed_windows {
         if removed != PRIMARY_WINDOW_KEY {
-            s.other_windows.remove(&removed);
+            s.clear_window_open_activity(&removed);
+            if let Some(slot) = s.other_windows.remove(&removed) {
+                for tab in slot.tabs {
+                    s.clear_tab_io_activity(tab.id);
+                }
+            }
         }
     }
 }

@@ -204,6 +204,59 @@ impl PendingAfterSave {
     }
 }
 
+pub(crate) const TAB_SAVED_BADGE_SECS: f64 = 2.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SavedBadgeState {
+    pub(crate) edit_rev: u64,
+    pub(crate) clear_at: Option<f64>,
+}
+
+#[derive(Default)]
+pub(crate) struct IoActivityState {
+    pub(crate) open_by_window: BTreeMap<String, usize>,
+    pub(crate) reload_by_tab: BTreeMap<u64, usize>,
+    pub(crate) save_by_tab: BTreeMap<u64, usize>,
+    pub(crate) image_save_by_tab: BTreeMap<u64, usize>,
+    pub(crate) saved_badge_by_tab: BTreeMap<u64, SavedBadgeState>,
+}
+
+impl IoActivityState {
+    fn inc_window(map: &mut BTreeMap<String, usize>, key: &str) {
+        *map.entry(key.to_owned()).or_insert(0) += 1;
+    }
+
+    fn dec_window(map: &mut BTreeMap<String, usize>, key: &str) -> bool {
+        let Some(count) = map.get_mut(key) else {
+            return false;
+        };
+        if *count <= 1 {
+            map.remove(key);
+            true
+        } else {
+            *count -= 1;
+            false
+        }
+    }
+
+    fn inc_tab(map: &mut BTreeMap<u64, usize>, tab_id: u64) {
+        *map.entry(tab_id).or_insert(0) += 1;
+    }
+
+    fn dec_tab(map: &mut BTreeMap<u64, usize>, tab_id: u64) -> bool {
+        let Some(count) = map.get_mut(&tab_id) else {
+            return false;
+        };
+        if *count <= 1 {
+            map.remove(&tab_id);
+            true
+        } else {
+            *count -= 1;
+            false
+        }
+    }
+}
+
 pub(crate) struct State {
     pub(crate) tabs: Vec<Tab>,
     pub(crate) active: usize,
@@ -251,6 +304,7 @@ pub(crate) struct State {
     pub(crate) image_save_worker: ImageSaveWorker,
     pub(crate) next_open_batch_id: u64,
     pub(crate) pending_open_batches: BTreeMap<u64, OpenBatchState>,
+    pub(crate) io_activity: IoActivityState,
     #[cfg(test)]
     pub(crate) force_async_doc_io: bool,
 }
@@ -858,9 +912,9 @@ impl DocumentSaveWorker {
         }
     }
 
-    pub(crate) fn enqueue(&mut self, mut job: DocumentSaveJob) -> u64 {
+    pub(crate) fn enqueue(&mut self, mut job: DocumentSaveJob) -> (u64, bool) {
         let mut fallback = None;
-        let job_id = {
+        let (job_id, coalesced) = {
             let (lock, cvar) = &*self.shared;
             let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
             let job_id = inner.next_job_id;
@@ -869,14 +923,17 @@ impl DocumentSaveWorker {
 
             // Coalesce duplicate pending jobs for the same (tab_id, path) while
             // preserving execution order for distinct paths.
+            let mut coalesced = false;
             if let Some(pos) = inner
                 .pending
                 .iter()
                 .position(|existing| existing.tab_id == job.tab_id && existing.path == job.path)
                 && let Some(prev) = inner.pending.remove(pos)
-                && job.wake_handle.is_none()
             {
-                job.wake_handle = prev.wake_handle;
+                coalesced = true;
+                if job.wake_handle.is_none() {
+                    job.wake_handle = prev.wake_handle;
+                }
             }
             inner.pending.push_back(job);
 
@@ -895,7 +952,7 @@ impl DocumentSaveWorker {
                 }
             }
             cvar.notify_all();
-            job_id
+            (job_id, coalesced)
         };
 
         if let Some(job) = fallback {
@@ -916,7 +973,7 @@ impl DocumentSaveWorker {
             }
         }
 
-        job_id
+        (job_id, coalesced)
     }
 
     pub(crate) fn drain_completed(&self) -> Vec<DocumentSaveResult> {
@@ -1382,6 +1439,7 @@ impl Default for State {
             image_save_worker: ImageSaveWorker::new(),
             next_open_batch_id: 1,
             pending_open_batches: BTreeMap::new(),
+            io_activity: IoActivityState::default(),
             #[cfg(test)]
             force_async_doc_io: false,
         }
@@ -2270,8 +2328,10 @@ impl State {
         let Some(idx) = self.tabs.iter().position(|t| t.key_id() == id) else {
             return;
         };
+        let closed_tab_id = self.tabs[idx].id;
         if self.tabs.len() > 1 {
             self.tabs.remove(idx);
+            self.clear_tab_io_activity(closed_tab_id);
             if idx < self.active {
                 self.active -= 1;
             } else if self.active >= self.tabs.len() {
@@ -2280,6 +2340,7 @@ impl State {
             self.error = None;
         } else if !self.tabs[0].is_empty() {
             self.tabs[0].content = TabContent::Empty;
+            self.clear_tab_io_activity(closed_tab_id);
             self.active = 0;
             self.error = None;
         }
@@ -2297,7 +2358,10 @@ impl State {
             self.commit_active_document_block();
         }
         let keep = self.tabs.remove(idx);
-        self.tabs.clear();
+        let removed_ids: Vec<u64> = self.tabs.drain(..).map(|t| t.id).collect();
+        for removed_id in removed_ids {
+            self.clear_tab_io_activity(removed_id);
+        }
         self.tabs.push(keep);
         self.active = 0;
         self.error = None;
@@ -2314,7 +2378,10 @@ impl State {
         if self.active < idx {
             self.commit_active_document_block();
         }
-        self.tabs.drain(0..idx);
+        let removed_ids: Vec<u64> = self.tabs.drain(0..idx).map(|t| t.id).collect();
+        for removed_id in removed_ids {
+            self.clear_tab_io_activity(removed_id);
+        }
         self.active = self.active.saturating_sub(idx);
         self.error = None;
     }
@@ -2330,7 +2397,10 @@ impl State {
         if self.active > idx {
             self.commit_active_document_block();
         }
-        self.tabs.truncate(idx + 1);
+        let removed_ids: Vec<u64> = self.tabs.drain(idx + 1..).map(|t| t.id).collect();
+        for removed_id in removed_ids {
+            self.clear_tab_io_activity(removed_id);
+        }
         self.active = self.active.min(idx);
         self.error = None;
     }
@@ -2447,6 +2517,144 @@ impl State {
         }
     }
 
+    pub(crate) fn is_window_opening(&self, window_key: &str) -> bool {
+        self.io_activity
+            .open_by_window
+            .get(window_key)
+            .is_some_and(|&n| n > 0)
+    }
+
+    pub(crate) fn is_current_window_opening(&self) -> bool {
+        self.is_window_opening(&self.loaded_window)
+    }
+
+    pub(crate) fn start_open_job(&mut self, window_key: &str) {
+        IoActivityState::inc_window(&mut self.io_activity.open_by_window, window_key);
+    }
+
+    pub(crate) fn finish_open_job(&mut self, window_key: &str) -> bool {
+        IoActivityState::dec_window(&mut self.io_activity.open_by_window, window_key)
+    }
+
+    pub(crate) fn clear_window_open_activity(&mut self, window_key: &str) {
+        self.io_activity.open_by_window.remove(window_key);
+    }
+
+    pub(crate) fn is_tab_reloading(&self, tab_id: u64) -> bool {
+        self.io_activity
+            .reload_by_tab
+            .get(&tab_id)
+            .is_some_and(|&n| n > 0)
+    }
+
+    pub(crate) fn is_tab_saving(&self, tab_id: u64) -> bool {
+        self.io_activity
+            .save_by_tab
+            .get(&tab_id)
+            .is_some_and(|&n| n > 0)
+    }
+
+    pub(crate) fn is_tab_image_saving(&self, tab_id: u64) -> bool {
+        self.io_activity
+            .image_save_by_tab
+            .get(&tab_id)
+            .is_some_and(|&n| n > 0)
+    }
+
+    pub(crate) fn is_tab_busy(&self, tab_id: u64) -> bool {
+        self.is_tab_reloading(tab_id)
+            || self.is_tab_saving(tab_id)
+            || self.is_tab_image_saving(tab_id)
+    }
+
+    pub(crate) fn is_tab_saved_recently(&self, tab_id: u64, edit_rev: u64) -> bool {
+        self.io_activity
+            .saved_badge_by_tab
+            .get(&tab_id)
+            .is_some_and(|badge| badge.edit_rev == edit_rev)
+    }
+
+    pub(crate) fn start_reload_job(&mut self, tab_id: u64) {
+        self.io_activity.saved_badge_by_tab.remove(&tab_id);
+        IoActivityState::inc_tab(&mut self.io_activity.reload_by_tab, tab_id);
+    }
+
+    pub(crate) fn finish_reload_job(&mut self, tab_id: u64) -> bool {
+        IoActivityState::dec_tab(&mut self.io_activity.reload_by_tab, tab_id)
+    }
+
+    pub(crate) fn start_save_job(&mut self, tab_id: u64) {
+        self.io_activity.saved_badge_by_tab.remove(&tab_id);
+        IoActivityState::inc_tab(&mut self.io_activity.save_by_tab, tab_id);
+    }
+
+    pub(crate) fn finish_save_job(&mut self, tab_id: u64) -> bool {
+        IoActivityState::dec_tab(&mut self.io_activity.save_by_tab, tab_id)
+    }
+
+    pub(crate) fn start_image_save_job(&mut self, tab_id: u64) {
+        IoActivityState::inc_tab(&mut self.io_activity.image_save_by_tab, tab_id);
+    }
+
+    pub(crate) fn finish_image_save_job(&mut self, tab_id: u64) -> bool {
+        IoActivityState::dec_tab(&mut self.io_activity.image_save_by_tab, tab_id)
+    }
+
+    pub(crate) fn clear_tab_io_activity(&mut self, tab_id: u64) {
+        self.io_activity.reload_by_tab.remove(&tab_id);
+        self.io_activity.save_by_tab.remove(&tab_id);
+        self.io_activity.image_save_by_tab.remove(&tab_id);
+        self.io_activity.saved_badge_by_tab.remove(&tab_id);
+    }
+
+    pub(crate) fn poll_saved_tab_badges(&mut self, now: f64, tx: &mut Tx) -> bool {
+        if self.io_activity.saved_badge_by_tab.is_empty() {
+            return false;
+        }
+        let mut to_remove = Vec::new();
+        let tab_ids: Vec<u64> = self
+            .io_activity
+            .saved_badge_by_tab
+            .keys()
+            .copied()
+            .collect();
+        for tab_id in tab_ids {
+            let valid = self
+                .find_tab_any_window(tab_id)
+                .and_then(Tab::as_document)
+                .is_some_and(|doc| {
+                    !doc.is_dirty()
+                        && self
+                            .io_activity
+                            .saved_badge_by_tab
+                            .get(&tab_id)
+                            .is_some_and(|b| b.edit_rev == doc.edit_rev)
+                });
+            if !valid {
+                to_remove.push(tab_id);
+                continue;
+            }
+            if let Some(badge) = self.io_activity.saved_badge_by_tab.get_mut(&tab_id) {
+                match badge.clear_at {
+                    None => {
+                        let due = now + TAB_SAVED_BADGE_SECS;
+                        badge.clear_at = Some(due);
+                        tx.wake_at(due);
+                    }
+                    Some(due) if now >= due => {
+                        to_remove.push(tab_id);
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        let changed = !to_remove.is_empty();
+        for tab_id in to_remove {
+            self.io_activity.saved_badge_by_tab.remove(&tab_id);
+        }
+        changed
+    }
+
     pub(crate) fn apply_completed_document_io(&mut self, tx: &mut Tx) -> bool {
         let results = self.doc_io_worker.drain_completed();
         if results.is_empty() {
@@ -2462,6 +2670,10 @@ impl State {
                     persist,
                     outcome,
                 } => {
+                    let opening_cleared = self.finish_open_job(&window_key);
+                    if opening_cleared && self.is_window_open(&window_key) {
+                        changed = true;
+                    }
                     if scope == OpenScope::AcrossWindows
                         && let Ok(ref doc) = outcome
                         && let Some((matched_win_key, tab_idx)) =
@@ -2529,11 +2741,15 @@ impl State {
                     generation,
                     outcome,
                 } => {
+                    let reload_cleared = self.finish_reload_job(tab_id);
                     let Some(win_key) = self.find_window_for_tab(tab_id) else {
                         continue;
                     };
                     if !self.is_window_open(&win_key) {
                         continue;
+                    }
+                    if reload_cleared {
+                        changed = true;
                     }
                     let (applied, retired) = self.with_window_slot(&win_key, |s| {
                         let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id) else {
@@ -2596,6 +2812,7 @@ impl State {
 
         for res in results {
             changed = true;
+            let _ = self.finish_save_job(res.tab_id);
             let tab_window = self.find_window_for_tab(res.tab_id);
             let err_msg = match &res.outcome {
                 Ok(_) => None,
@@ -2611,8 +2828,9 @@ impl State {
                 let canonical_path = res.canonical_path.clone();
                 let tab_id = res.tab_id;
                 let edit_rev = res.edit_rev;
-                self.with_window_slot(&win_key, |s| match &res.outcome {
+                let saved_clean = self.with_window_slot(&win_key, |s| match &res.outcome {
                     Ok(fp) => {
+                        let mut clean_save = false;
                         if let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id)
                             && let Some(doc) = s.tabs[tab_idx].as_document_mut()
                         {
@@ -2624,6 +2842,7 @@ impl State {
                                 doc.dirty_reconcile_pending = false;
                                 doc.dirty_reconcile_at = None;
                                 doc.dirty_reconcile_in_flight = None;
+                                clean_save = true;
                             } else {
                                 doc.saved_rev = None;
                                 doc.cached_dirty = true;
@@ -2647,7 +2866,8 @@ impl State {
                                     })
                                 });
                             if duplicate {
-                                s.tabs.remove(i);
+                                let removed = s.tabs.remove(i);
+                                s.clear_tab_io_activity(removed.id);
                             } else {
                                 i += 1;
                             }
@@ -2661,13 +2881,30 @@ impl State {
                         record_recent(&mut s.recent, path);
                         s.persist_config();
                         s.error = None;
+                        clean_save
                     }
                     Err(_) => {
                         s.error = err_msg.clone();
+                        false
                     }
                 });
-            } else if let Some(msg) = &err_msg {
-                self.error = Some(msg.clone());
+                if saved_clean {
+                    self.io_activity.saved_badge_by_tab.insert(
+                        tab_id,
+                        SavedBadgeState {
+                            edit_rev,
+                            clear_at: None,
+                        },
+                    );
+                    tx.wake_after(Duration::ZERO);
+                } else {
+                    self.io_activity.saved_badge_by_tab.remove(&tab_id);
+                }
+            } else {
+                self.io_activity.saved_badge_by_tab.remove(&res.tab_id);
+                if let Some(msg) = &err_msg {
+                    self.error = Some(msg.clone());
+                }
             }
 
             if let Some(msg) = err_msg {
@@ -2748,6 +2985,7 @@ impl State {
     }
 
     pub(crate) fn enqueue_pasted_image_save(&mut self, req: PendingImageSave, tx: &mut Tx) {
+        self.start_image_save_job(req.tab_id);
         let wake_handle = self.primary_handle.clone();
         self.image_save_worker.enqueue(ImageSaveJob {
             tab_id: req.tab_id,
@@ -2793,6 +3031,9 @@ impl State {
         let lang = self.appearance.language;
         let mut changed = false;
         for res in results {
+            if self.finish_image_save_job(res.tab_id) {
+                changed = true;
+            }
             match res.outcome {
                 Ok(saved_path) => {
                     let md =
@@ -3284,9 +3525,11 @@ pub(crate) fn load_file_with_persist_policy_and_scope(
         if let OpenPersistPolicy::Batch(batch_id) = persist {
             s.note_open_batch_enqueued(batch_id);
         }
+        let window_key = s.loaded_window.clone();
+        s.start_open_job(&window_key);
         let job = DocumentIoJob::Open {
             path: path.to_path_buf(),
-            window_key: s.loaded_window.clone(),
+            window_key,
             scope,
             persist,
             text_scale,
@@ -3376,7 +3619,7 @@ pub(crate) fn enqueue_document_save_for_tab(
         let doc = s.find_tab_any_window(tab_id).and_then(Tab::as_document)?;
         (doc.edit_rev, doc.fingerprint_snapshot())
     };
-    let job_id = s.doc_save_worker.enqueue(DocumentSaveJob {
+    let (job_id, coalesced) = s.doc_save_worker.enqueue(DocumentSaveJob {
         job_id: 0,
         tab_id,
         edit_rev,
@@ -3384,6 +3627,11 @@ pub(crate) fn enqueue_document_save_for_tab(
         snapshot,
         wake_handle,
     });
+    if !coalesced {
+        s.start_save_job(tab_id);
+    } else {
+        s.io_activity.saved_badge_by_tab.remove(&tab_id);
+    }
     Some(job_id)
 }
 
@@ -3541,6 +3789,7 @@ pub(crate) fn reload_tab_from_disk_force(s: &mut State, tab_id: u64, tx: &mut Tx
     };
 
     if s.should_use_async_doc_io() {
+        s.start_reload_job(tab_id);
         let job = DocumentIoJob::Reload {
             tab_id,
             path,
@@ -3588,6 +3837,9 @@ pub(crate) fn request_reload_active_document(s: &mut State, tx: &mut Tx) -> bool
         return true;
     }
     let tab_id = s.active_tab().id;
+    if s.is_tab_reloading(tab_id) {
+        return true;
+    }
     s.reconcile_dirty_flags_for(UnsavedConfirmAction::ReloadTab(tab_id));
     let Some(doc) = s.active_document() else {
         return false;
@@ -3721,6 +3973,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx.wake_after(Duration::from_millis(16));
     }
     let dirty_changed = s.poll_dirty_reconciles(now, tx);
+    let saved_badges_changed = s.poll_saved_tab_badges(now, tx);
     s.poll_stale_tab_tear();
     let default_editor_changed = s.poll_default_editor(tx);
     let updater_changed = updater::poll_updater(s, now, tx);
@@ -3728,6 +3981,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         || doc_save_changed
         || image_save_changed
         || dirty_changed
+        || saved_badges_changed
         || default_editor_changed
         || updater_changed
 }

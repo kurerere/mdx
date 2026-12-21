@@ -69,6 +69,9 @@ pub struct Strings {
 
     pub drop_to_open: &'static str,
     pub open_file: &'static str,
+    pub opening_file: &'static str,
+    pub saving_file: &'static str,
+    pub reloading_file: &'static str,
     pub new_document: &'static str,
     pub recent_files: &'static str,
     pub open_markdown_title: &'static str,
@@ -292,6 +295,9 @@ pub static ZH: Strings = Strings {
 
     drop_to_open: "释放以打开",
     open_file: "打开文件",
+    opening_file: "正在打开文档…",
+    saving_file: "正在保存…",
+    reloading_file: "正在刷新…",
     new_document: "新建文档",
     recent_files: "最近打开",
     open_markdown_title: "打开 Markdown",
@@ -511,6 +517,9 @@ pub static EN: Strings = Strings {
 
     drop_to_open: "Drop to open",
     open_file: "Open File",
+    opening_file: "Opening document…",
+    saving_file: "Saving…",
+    reloading_file: "Reloading…",
     new_document: "New Document",
     recent_files: "Recent Files",
     open_markdown_title: "Open Markdown",
