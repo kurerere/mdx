@@ -21658,4 +21658,130 @@ Tail paragraph
         assert!(!rt.state.drag_over);
         assert!(rt.find("drop-indicator").is_none());
     }
+
+    #[test]
+    fn narrow_pane_resize_skips_rich_and_rule_row_rebuilds() {
+        use crate::ui::preview::{
+            preview_built_block_ids, preview_row_build_count, reset_preview_row_build_counter,
+        };
+
+        let md = concat!(
+            "# Heading\n\n",
+            "Paragraph with **bold** and `inline code`.\n\n",
+            "---\n\n",
+            "```rust\nfn main() {}\n```\n\n",
+            "| Col A | Col B |\n|:--|:--|\n| 1 | 2 |\n\n",
+            "<div>Raw HTML block</div>\n",
+        );
+
+        let mut rt = runtime();
+        rt.set_viewport((760.0, 1200.0), 2.0);
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.to_owned(), PathBuf::from("narrow-resize-memo.md")),
+            )];
+            s.active = 0;
+        });
+
+        // Prime initial frames so layout_size("document-body") is settled at 760px (< 884px)
+        // and all blocks are materialized and memoized.
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        let mut rich_ids = Vec::new();
+        let mut rule_id = None;
+        let mut code_id = None;
+        let mut table_id = None;
+        let mut html_id = None;
+        let doc = open_document(&rt.state);
+        for i in 0..doc.blocks.len() {
+            let id = block_id_at(&rt.state, i);
+            doc.blocks.with_block(i, None, |block| match block {
+                EditorBlock::Rich { .. } => rich_ids.push(id),
+                EditorBlock::Rule { .. } => rule_id = Some(id),
+                EditorBlock::Code { .. } => code_id = Some(id),
+                EditorBlock::Table { .. } => table_id = Some(id),
+                EditorBlock::Html { .. } => html_id = Some(id),
+            });
+        }
+        assert!(
+            rich_ids.len() >= 2,
+            "expected heading and paragraph Rich blocks, got {rich_ids:?}"
+        );
+        let rule_id = rule_id.expect("Rule block");
+        let code_id = code_id.expect("Code block");
+        let table_id = table_id.expect("Table block");
+        let html_id = html_id.expect("Html block");
+
+        // Resize the window across narrow widths (pane_w < 884px): Rich and Rule rows must hit
+        // memo cache while Code, Table, and Html rows still rebuild.
+        reset_preview_row_build_counter();
+        for width in [740.0f32, 700.0f32] {
+            rt.set_viewport((width, 1200.0), 2.0);
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+        }
+        let window_built_ids = preview_built_block_ids();
+        let window_builds = preview_row_build_count();
+        for id in &rich_ids {
+            assert!(
+                !window_built_ids.contains(id),
+                "Rich block (id={id}) must not rebuild on narrow window resize, got built_ids={window_built_ids:?}"
+            );
+        }
+        assert!(
+            !window_built_ids.contains(&rule_id),
+            "Rule block (id={rule_id}) must not rebuild on narrow window resize, got built_ids={window_built_ids:?}"
+        );
+        for (kind, id) in [("Code", code_id), ("Table", table_id), ("Html", html_id)] {
+            assert!(
+                window_built_ids.contains(&id),
+                "{kind} block (id={id}) must still rebuild on narrow window resize, got built_ids={window_built_ids:?}"
+            );
+        }
+        assert_eq!(
+            window_builds, 6,
+            "expected only Code, Table, and Html blocks to rebuild across 2 narrow window resizes, got {window_builds} (built_ids={window_built_ids:?})"
+        );
+
+        // Resizing the outline panel while pane_w < 884px must also skip Rich and Rule rebuilds.
+        rt.set_viewport((860.0, 1200.0), 2.0);
+        rt.update(|s, tx| {
+            open_document_mut(s).outline_open = true;
+            s.outline_width = 200.0;
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+
+        reset_preview_row_build_counter();
+        rt.update(|s, tx| {
+            s.outline_width = 224.0;
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        let outline_built_ids = preview_built_block_ids();
+        let outline_builds = preview_row_build_count();
+        for id in &rich_ids {
+            assert!(
+                !outline_built_ids.contains(id),
+                "Rich block (id={id}) must not rebuild on outline resize, got built_ids={outline_built_ids:?}"
+            );
+        }
+        assert!(
+            !outline_built_ids.contains(&rule_id),
+            "Rule block (id={rule_id}) must not rebuild on outline resize, got built_ids={outline_built_ids:?}"
+        );
+        for (kind, id) in [("Code", code_id), ("Table", table_id), ("Html", html_id)] {
+            assert!(
+                outline_built_ids.contains(&id),
+                "{kind} block (id={id}) must still rebuild on outline resize, got built_ids={outline_built_ids:?}"
+            );
+        }
+        assert_eq!(
+            outline_builds, 3,
+            "expected only Code, Table, and Html blocks to rebuild on outline resize, got {outline_builds} (built_ids={outline_built_ids:?})"
+        );
+    }
 }

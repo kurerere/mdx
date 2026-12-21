@@ -1638,6 +1638,12 @@ pub(crate) fn markdown_document(
                             block,
                             EditorBlock::Rich { kind, .. } if kind.heading_level().is_some()
                         );
+                        let row_prose_key = match block {
+                            EditorBlock::Rich { .. } | EditorBlock::Rule { .. } => 0,
+                            EditorBlock::Code { .. }
+                            | EditorBlock::Table { .. }
+                            | EditorBlock::Html { .. } => prose_key,
+                        };
                         let flags = u16::from(focused_here)
                             | (u16::from(active_code_here) << 1)
                             | (u16::from(expanded_here) << 2)
@@ -1661,7 +1667,7 @@ pub(crate) fn markdown_document(
                             table_sel,
                             block_selected,
                             find_sig,
-                            prose_key,
+                            prose_key: row_prose_key,
                             lang,
                             text_scale_bits,
                         };
