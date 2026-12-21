@@ -466,17 +466,27 @@ pub(crate) fn canonical_language_id(language: Option<&str>) -> String {
     }
 }
 
-pub(crate) fn code_language_display(language: Option<&str>) -> String {
+pub(crate) fn option_display_label(opt: &CodeLangOption, lang: Language) -> &'static str {
+    if opt.id.is_empty() {
+        strings(lang).code_lang_plaintext
+    } else {
+        opt.label
+    }
+}
+
+pub(crate) fn code_language_display(language: Option<&str>, lang: Language) -> String {
     let Some(token) = language
         .and_then(|s| s.split_whitespace().next())
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return "Plaintext".to_owned();
+        return strings(lang).code_lang_plaintext.to_owned();
     };
     let lower = token.to_ascii_lowercase();
     if let Some(opt) = find_option(&lower) {
-        opt.label.to_owned()
+        option_display_label(opt, lang).to_owned()
+    } else if token == strings(Language::Zh).code_lang_plaintext {
+        strings(lang).code_lang_plaintext.to_owned()
     } else {
         token.to_owned()
     }
@@ -489,9 +499,12 @@ pub(crate) struct CodeLangChoice {
     pub custom: bool,
 }
 
-fn match_rank(opt: &CodeLangOption, needle: &str) -> Option<u8> {
+fn match_rank(opt: &CodeLangOption, needle: &str, lang: Language) -> Option<u8> {
+    let localized_label = option_display_label(opt, lang);
+    let lower_localized = localized_label.to_ascii_lowercase();
     if opt.id.eq_ignore_ascii_case(needle)
         || opt.label.eq_ignore_ascii_case(needle)
+        || lower_localized == needle
         || opt.aliases.iter().any(|a| a.eq_ignore_ascii_case(needle))
     {
         return Some(0);
@@ -499,6 +512,7 @@ fn match_rank(opt: &CodeLangOption, needle: &str) -> Option<u8> {
     let lower_label = opt.label.to_ascii_lowercase();
     if opt.id.starts_with(needle)
         || lower_label.starts_with(needle)
+        || lower_localized.starts_with(needle)
         || opt
             .aliases
             .iter()
@@ -508,6 +522,7 @@ fn match_rank(opt: &CodeLangOption, needle: &str) -> Option<u8> {
     }
     if opt.id.contains(needle)
         || lower_label.contains(needle)
+        || lower_localized.contains(needle)
         || opt
             .aliases
             .iter()
@@ -518,14 +533,14 @@ fn match_rank(opt: &CodeLangOption, needle: &str) -> Option<u8> {
     None
 }
 
-pub(crate) fn filter_code_languages(query: &str) -> Vec<CodeLangChoice> {
+pub(crate) fn filter_code_languages(query: &str, lang: Language) -> Vec<CodeLangChoice> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return CODE_LANGUAGES
             .iter()
             .map(|opt| CodeLangChoice {
                 id: opt.id.to_owned(),
-                label: opt.label.to_owned(),
+                label: option_display_label(opt, lang).to_owned(),
                 custom: false,
             })
             .collect();
@@ -536,13 +551,13 @@ pub(crate) fn filter_code_languages(query: &str) -> Vec<CodeLangChoice> {
         .iter()
         .enumerate()
         .filter_map(|(idx, opt)| {
-            match_rank(opt, &needle).map(|rank| {
+            match_rank(opt, &needle, lang).map(|rank| {
                 (
                     rank,
                     idx,
                     CodeLangChoice {
                         id: opt.id.to_owned(),
-                        label: opt.label.to_owned(),
+                        label: option_display_label(opt, lang).to_owned(),
                         custom: false,
                     },
                 )
@@ -557,6 +572,7 @@ pub(crate) fn filter_code_languages(query: &str) -> Vec<CodeLangChoice> {
         let exact_builtin = CODE_LANGUAGES.iter().any(|opt| {
             opt.id.eq_ignore_ascii_case(&custom_token)
                 || opt.label.eq_ignore_ascii_case(&custom_token)
+                || option_display_label(opt, lang).eq_ignore_ascii_case(&custom_token)
                 || opt
                     .aliases
                     .iter()
@@ -632,7 +648,7 @@ pub(crate) fn code_lang_trigger(
     k: &Kit,
 ) -> El {
     let c = &k.c;
-    let label = code_language_display(language);
+    let label = code_language_display(language, lang);
     let accessible_label = crate::i18n::code_lang_trigger_label(lang, &label, open);
     let hover_bg = k.alpha(c.text_base, if k.dark { 0.09 } else { 0.06 });
     let active_bg = k.alpha(c.text_base, if k.dark { 0.14 } else { 0.09 });
@@ -720,7 +736,7 @@ pub(crate) fn code_lang_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
     };
 
     let current_id = canonical_language_id(current_lang.as_deref());
-    let choices = filter_code_languages(&picker.query.text);
+    let choices = filter_code_languages(&picker.query.text, s.appearance.language);
     let selected = if choices.is_empty() {
         0
     } else {
@@ -780,7 +796,7 @@ pub(crate) fn code_lang_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
         let choices = s
             .active_document()
             .and_then(|d| d.code_lang_picker.as_ref())
-            .map(|p| filter_code_languages(&p.query.text))
+            .map(|p| filter_code_languages(&p.query.text, s.appearance.language))
             .unwrap_or_default();
         let count = choices.len();
         match ev.key {
@@ -822,7 +838,7 @@ pub(crate) fn code_lang_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
             .active_document()
             .and_then(|d| d.code_lang_picker.as_ref())
             .and_then(|p| {
-                let list = filter_code_languages(&p.query.text);
+                let list = filter_code_languages(&p.query.text, s.appearance.language);
                 if list.is_empty() {
                     None
                 } else {
@@ -928,31 +944,44 @@ mod tests {
         assert_eq!(canonical_language_id(Some("py")), "python");
         assert_eq!(canonical_language_id(Some("mermaid")), "mermaid");
 
-        assert_eq!(code_language_display(None), "Plaintext");
-        assert_eq!(code_language_display(Some("text")), "Plaintext");
-        assert_eq!(code_language_display(Some("rs")), "Rust");
-        assert_eq!(code_language_display(Some("c++")), "C++");
-        assert_eq!(code_language_display(Some("bash")), "Bash");
-        assert_eq!(code_language_display(Some("mermaid")), "Mermaid");
-        assert_eq!(code_language_display(Some("mmd")), "Mermaid");
-        assert_eq!(code_language_display(Some("cobol")), "cobol");
+        assert_eq!(code_language_display(None, Language::En), "Plaintext");
+        assert_eq!(
+            code_language_display(Some("text"), Language::En),
+            "Plaintext"
+        );
+        assert_eq!(code_language_display(None, Language::Zh), "纯文本");
+        assert_eq!(code_language_display(Some("text"), Language::Zh), "纯文本");
+        assert_eq!(code_language_display(Some("rs"), Language::En), "Rust");
+        assert_eq!(code_language_display(Some("c++"), Language::En), "C++");
+        assert_eq!(code_language_display(Some("bash"), Language::En), "Bash");
+        assert_eq!(
+            code_language_display(Some("mermaid"), Language::En),
+            "Mermaid"
+        );
+        assert_eq!(code_language_display(Some("mmd"), Language::En), "Mermaid");
+        assert_eq!(code_language_display(Some("cobol"), Language::En), "cobol");
     }
 
     #[test]
     fn filter_code_languages_ranks_prefix_matches_and_appends_custom_token() {
-        let go_matches = filter_code_languages("go");
+        let go_matches = filter_code_languages("go", Language::En);
         assert_eq!(go_matches[0].id, "go");
         assert!(!go_matches[0].custom);
 
-        let rs_matches = filter_code_languages("rs");
+        let rs_matches = filter_code_languages("rs", Language::En);
         assert!(rs_matches.iter().any(|c| c.id == "rust" && !c.custom));
         assert!(!rs_matches.iter().any(|c| c.custom));
 
-        let mermaid_matches = filter_code_languages("mmd");
+        let mermaid_matches = filter_code_languages("mmd", Language::En);
         assert_eq!(mermaid_matches[0].id, "mermaid");
         assert!(!mermaid_matches[0].custom);
 
-        let custom_matches = filter_code_languages("cobol");
+        let zh_plain = filter_code_languages("纯文本", Language::Zh);
+        assert_eq!(zh_plain[0].id, "");
+        assert_eq!(zh_plain[0].label, "纯文本");
+        assert!(!zh_plain[0].custom);
+
+        let custom_matches = filter_code_languages("cobol", Language::En);
         assert_eq!(
             custom_matches,
             vec![CodeLangChoice {

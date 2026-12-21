@@ -1671,7 +1671,7 @@ fn table_cell_widget(
                     doc.refresh_single_block_metadata(block_id);
                     doc.mark_block_modified(block_id);
                     doc.commit_edit_snapshot(block_id, Some((r, c_idx)), false);
-                    s.error = None;
+                    s.errors.clear_for_clipboard_image(tab_id);
                     true
                 }
                 SmartPasteOutcome::DeferredImageSave { image, doc_path } => {
@@ -1690,8 +1690,10 @@ fn table_cell_widget(
                     );
                     true
                 }
-                SmartPasteOutcome::Error(msg) => {
-                    s.error = Some(msg);
+                SmartPasteOutcome::RequiresSavedDocument => {
+                    s.push_error(crate::error::AppError::paste_image_requires_saved_doc(
+                        tab_id,
+                    ));
                     true
                 }
             }
