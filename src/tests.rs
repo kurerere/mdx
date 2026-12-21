@@ -12466,4 +12466,446 @@ let c = 3;
             "cursor at 200% scale should land inside the paragraph text, got {cursor}"
         );
     }
+
+    fn synthetic_clipboard_png(target_bytes: usize) -> rune::clipboard::ClipboardImage {
+        let mut png = Vec::with_capacity(target_bytes.max(32));
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR");
+        png.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]);
+        png.extend_from_slice(&[0x1f, 0x15, 0xc4, 0x89]);
+        if png.len() < target_bytes {
+            png.resize(target_bytes, 0xAB);
+        }
+        rune::clipboard::ClipboardImage::from_png(png).expect("valid synthetic png")
+    }
+
+    #[test]
+    fn clipboard_png_paste_in_preview_offloads_write_and_inserts_link_on_completion() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc_path = dir.path().join("note.md");
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file("See\n".to_owned(), doc_path.clone()),
+            )];
+            s.active = 0;
+            s.image_save_worker
+                .set_artificial_delay(Some(std::time::Duration::from_millis(60)));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let block_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        click(&mut rt, &format!("rich-block-{block_id}"));
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+
+        let img = synthetic_clipboard_png(1024);
+        let expected_bytes = img.png().to_vec();
+        let start = std::time::Instant::now();
+        rt.paste_content(rune::ClipboardContent::new("").with_image(img));
+        rt.frame(1.0 / 60.0);
+        let paste_dispatch = start.elapsed();
+
+        assert!(
+            paste_dispatch < std::time::Duration::from_millis(50),
+            "UI paste handler blocked for {paste_dispatch:?} (expected return before 60ms disk delay)"
+        );
+        assert!(rt.state.image_save_worker.has_worker());
+        assert_eq!(
+            open_document(&rt.state).markdown_text(),
+            "See\n",
+            "link must not be inserted before PNG write completes on disk"
+        );
+        assert!(
+            !dir.path().join("assets").exists(),
+            "assets directory should not yet be written before worker completes"
+        );
+
+        rt.state.image_save_worker.flush();
+        assert_eq!(rt.state.image_save_worker.jobs_completed(), 1);
+        assert_ne!(
+            rt.state.image_save_worker.last_worker_thread_id(),
+            Some(std::thread::current().id()),
+            "save_pasted_png must run on the background worker thread"
+        );
+
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.error.is_none(),
+            "unexpected error: {:?}",
+            rt.state.error
+        );
+        let md = open_document(&rt.state).markdown_text();
+        assert!(
+            md.starts_with("See![paste-")
+                && md.contains("](assets/paste-")
+                && md.trim_end().ends_with(".png)"),
+            "expected relative markdown image link inserted at caret, got: {md}"
+        );
+        let rel_start = md.find("(assets/").unwrap() + 1;
+        let rel_end = md[rel_start..].find(')').unwrap() + rel_start;
+        let saved_file = dir.path().join(&md[rel_start..rel_end]);
+        assert_eq!(
+            std::fs::read(&saved_file).expect("read saved png"),
+            expected_bytes
+        );
+
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("z".into()),
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            },
+        );
+        assert_eq!(open_document(&rt.state).markdown_text(), "See\n");
+    }
+
+    #[test]
+    fn clipboard_png_paste_in_table_cell_offloads_write_and_updates_cell_with_undo() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc_path = dir.path().join("table.md");
+        let initial_md = "| A | B |\n|---|---|\n| one | two |\n";
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(initial_md.to_owned(), doc_path.clone()),
+            )];
+            s.active = 0;
+            s.image_save_worker
+                .set_artificial_delay(Some(std::time::Duration::from_millis(60)));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let table_id = open_document(&rt.state)
+            .blocks
+            .first_table_id()
+            .expect("table block");
+        click(&mut rt, &table::cell_key(table_id, 1, 1));
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+
+        let img = synthetic_clipboard_png(2048);
+        let expected_bytes = img.png().to_vec();
+        let start = std::time::Instant::now();
+        rt.paste_content(rune::ClipboardContent::new("").with_image(img));
+        rt.frame(1.0 / 60.0);
+        let paste_dispatch = start.elapsed();
+
+        assert!(
+            paste_dispatch < std::time::Duration::from_millis(50),
+            "table paste handler blocked for {paste_dispatch:?}"
+        );
+        assert_eq!(
+            open_document(&rt.state).markdown_text(),
+            initial_md,
+            "table cell must remain unchanged before PNG write completes"
+        );
+
+        rt.state.image_save_worker.flush();
+        assert_ne!(
+            rt.state.image_save_worker.last_worker_thread_id(),
+            Some(std::thread::current().id())
+        );
+
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.error.is_none(),
+            "unexpected error: {:?}",
+            rt.state.error
+        );
+        let md = open_document(&rt.state).markdown_text();
+        assert!(
+            md.contains("two![paste-") && md.contains("](assets/paste-"),
+            "expected image link inside table cell, got: {md}"
+        );
+        let rel_start = md.find("(assets/").unwrap() + 1;
+        let rel_end = md[rel_start..].find(')').unwrap() + rel_start;
+        let saved_file = dir.path().join(&md[rel_start..rel_end]);
+        assert_eq!(
+            std::fs::read(&saved_file).expect("read saved table png"),
+            expected_bytes
+        );
+
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("z".into()),
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            },
+        );
+        assert_eq!(open_document(&rt.state).markdown_text(), initial_md);
+    }
+
+    #[test]
+    fn clipboard_png_paste_error_parity_untitled_and_unwritable_dir() {
+        // 1. Untitled document: fails synchronously without spawning background worker.
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let mut doc = OpenDocument::new("Draft".to_owned(), DocumentOrigin::Untitled);
+            doc.switch_to_preview();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+        let block_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        click(&mut rt, &format!("rich-block-{block_id}"));
+        rt.frame(1.0 / 60.0);
+
+        rt.paste_content(rune::ClipboardContent::new("").with_image(synthetic_clipboard_png(64)));
+        rt.frame(1.0 / 60.0);
+        assert!(
+            !rt.state.image_save_worker.has_worker(),
+            "untitled document paste must not spawn background image-save worker"
+        );
+        assert_eq!(
+            rt.state.error.as_deref(),
+            Some(crate::i18n::strings(rt.state.appearance.language).paste_image_save_first)
+        );
+        assert_eq!(open_document(&rt.state).markdown_text(), "Draft");
+
+        // 2. Unwritable assets path: worker returns I/O error asynchronously, text unchanged.
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Occupy `assets` with a regular file so `create_dir_all(assets)` fails portably.
+        std::fs::write(dir.path().join("assets"), b"not-a-dir").expect("seed blocker file");
+        let doc_path = dir.path().join("readonly.md");
+        let mut rt2 = runtime();
+        rt2.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file("Unchanged".to_owned(), doc_path.clone()),
+            )];
+            s.active = 0;
+        });
+        rt2.frame(1.0 / 60.0);
+        let block_id2 = open_document(&rt2.state).blocks.id_at(0).unwrap();
+        click(&mut rt2, &format!("rich-block-{block_id2}"));
+        rt2.frame(1.0 / 60.0);
+
+        rt2.paste_content(rune::ClipboardContent::new("").with_image(synthetic_clipboard_png(64)));
+        rt2.frame(1.0 / 60.0);
+        rt2.state.image_save_worker.flush();
+        rt2.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt2.frame(1.0 / 60.0);
+
+        assert!(
+            rt2.state.error.is_some(),
+            "expected localized error when assets directory cannot be created"
+        );
+        assert_eq!(
+            open_document(&rt2.state).markdown_text(),
+            "Unchanged",
+            "failed image save must not insert a broken markdown link"
+        );
+    }
+
+    #[test]
+    fn clipboard_png_paste_discards_cleanly_when_tab_block_or_table_cell_removed() {
+        // 1. Tab closed while paste job is in flight.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let doc_path = dir.path().join("closing.md");
+            let mut rt = runtime();
+            rt.update(|s, _| {
+                s.tabs = vec![
+                    Tab::document(1, OpenDocument::file("First".to_owned(), doc_path.clone())),
+                    Tab::empty(2),
+                ];
+                s.active = 0;
+                s.image_save_worker
+                    .set_artificial_delay(Some(std::time::Duration::from_millis(40)));
+            });
+            rt.frame(1.0 / 60.0);
+            let block_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+            click(&mut rt, &format!("rich-block-{block_id}"));
+            rt.frame(1.0 / 60.0);
+
+            rt.paste_content(
+                rune::ClipboardContent::new("").with_image(synthetic_clipboard_png(64)),
+            );
+            rt.frame(1.0 / 60.0);
+
+            // Close tab 1 before the worker completes.
+            rt.update(|s, _| {
+                s.tabs.remove(0);
+                s.active = 0;
+            });
+            rt.state.image_save_worker.flush();
+            rt.update(|s, tx| {
+                poll_app(s, tx.clock(), tx);
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.error.is_none());
+            assert_eq!(rt.state.tabs.len(), 1);
+            assert_eq!(rt.state.tabs[0].id, 2);
+        }
+
+        // 2. Rich block deleted while paste job is in flight.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let doc_path = dir.path().join("deleted_block.md");
+            let mut rt = runtime();
+            rt.update(|s, _| {
+                s.tabs = vec![Tab::document(
+                    1,
+                    OpenDocument::file("First\n\nSecond\n".to_owned(), doc_path.clone()),
+                )];
+                s.active = 0;
+                s.image_save_worker
+                    .set_artificial_delay(Some(std::time::Duration::from_millis(40)));
+            });
+            rt.frame(1.0 / 60.0);
+            let block_id = open_document(&rt.state).blocks.id_at(1).unwrap();
+            click(&mut rt, &format!("rich-block-{block_id}"));
+            rt.frame(1.0 / 60.0);
+
+            rt.paste_content(
+                rune::ClipboardContent::new("").with_image(synthetic_clipboard_png(64)),
+            );
+            rt.frame(1.0 / 60.0);
+
+            // Remove the target block before the worker completes.
+            rt.update(|s, _| {
+                let doc = s.active_document_mut().unwrap();
+                doc.blocks.remove_block(1);
+                doc.refresh_block_metadata();
+                doc.mark_blocks_modified();
+            });
+            rt.state.image_save_worker.flush();
+            rt.update(|s, tx| {
+                poll_app(s, tx.clock(), tx);
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.error.is_none());
+            assert_eq!(open_document(&rt.state).markdown_text(), "First\n");
+        }
+
+        // 3. Table row removed while paste job is in flight.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let doc_path = dir.path().join("deleted_row.md");
+            let mut rt = runtime();
+            rt.update(|s, _| {
+                s.tabs = vec![Tab::document(
+                    1,
+                    OpenDocument::file(
+                        "| A | B |\n| --- | --- |\n| r1a | r1b |\n| r2a | r2b |\n".to_owned(),
+                        doc_path.clone(),
+                    ),
+                )];
+                s.active = 0;
+                s.image_save_worker
+                    .set_artificial_delay(Some(std::time::Duration::from_millis(40)));
+            });
+            rt.frame(1.0 / 60.0);
+            let table_id = open_document(&rt.state)
+                .blocks
+                .first_table_id()
+                .expect("table block");
+            click(&mut rt, &table::cell_key(table_id, 2, 1));
+            rt.frame(1.0 / 60.0);
+
+            rt.paste_content(
+                rune::ClipboardContent::new("").with_image(synthetic_clipboard_png(64)),
+            );
+            rt.frame(1.0 / 60.0);
+
+            // Remove row 2 before the worker completes.
+            rt.update(|s, _| {
+                let doc = s.active_document_mut().unwrap();
+                if let Some(table) = table::find_table_mut(&mut doc.blocks, table_id) {
+                    table.rows.pop();
+                }
+                doc.mark_block_modified(table_id);
+            });
+            rt.state.image_save_worker.flush();
+            rt.update(|s, tx| {
+                poll_app(s, tx.clock(), tx);
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.error.is_none());
+            assert_eq!(
+                open_document(&rt.state).markdown_text(),
+                "| A | B |\n|---|---|\n| r1a | r1b |\n"
+            );
+        }
+    }
+
+    #[test]
+    fn clipboard_png_paste_large_payloads_stay_non_blocking_on_ui_thread() {
+        for (label, size) in [("2MB", 2 * 1024 * 1024), ("10MB", 10 * 1024 * 1024)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let doc_path = dir.path().join("bench.md");
+            let mut rt = runtime();
+            rt.update(|s, _| {
+                s.tabs = vec![Tab::document(
+                    1,
+                    OpenDocument::file("Hello ".to_owned(), doc_path.clone()),
+                )];
+                s.active = 0;
+                s.image_save_worker
+                    .set_artificial_delay(Some(std::time::Duration::from_millis(60)));
+            });
+            rt.frame(1.0 / 60.0);
+            let block_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+            click(&mut rt, &format!("rich-block-{block_id}"));
+            rt.frame(1.0 / 60.0);
+
+            let img = synthetic_clipboard_png(size);
+            let clip = rune::ClipboardContent::new("").with_image(img);
+            let start = std::time::Instant::now();
+            rt.paste_content(clip);
+            rt.frame(1.0 / 60.0);
+            let elapsed = start.elapsed();
+            eprintln!("BENCH_POSTFIX preview {label}: {elapsed:?}");
+
+            assert!(
+                elapsed < std::time::Duration::from_millis(50),
+                "expected UI-thread paste of {label} PNG to return before 60ms disk write, took {elapsed:?}"
+            );
+            assert!(
+                !open_document(&rt.state)
+                    .markdown_text()
+                    .contains("assets/paste-"),
+                "link must not appear before background disk write finishes"
+            );
+
+            rt.state.image_save_worker.flush();
+            rt.update(|s, tx| {
+                assert!(poll_app(s, tx.clock(), tx));
+            });
+            rt.frame(1.0 / 60.0);
+            let md = open_document(&rt.state).markdown_text();
+            assert!(
+                md.contains("assets/paste-"),
+                "expected {label} image link after worker completion, got: {md}"
+            );
+            let rel_start = md.find("(assets/").unwrap() + 1;
+            let rel_end = md[rel_start..].find(')').unwrap() + rel_start;
+            let saved_len = std::fs::metadata(dir.path().join(&md[rel_start..rel_end]))
+                .expect("saved png metadata")
+                .len() as usize;
+            assert_eq!(saved_len, size);
+        }
+    }
 }
