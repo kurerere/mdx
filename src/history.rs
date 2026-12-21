@@ -1,5 +1,7 @@
 use std::collections::VecDeque;
 
+use rune::{MarkRange, TextEdit};
+
 use crate::rich_md::EditorBlock;
 
 pub(crate) const MAX_HISTORY_ENTRIES: usize = 200;
@@ -25,15 +27,6 @@ pub(crate) enum FocusAnchor {
     },
 }
 
-impl FocusAnchor {
-    pub(crate) fn table_cell(self) -> Option<(usize, usize)> {
-        match self {
-            Self::Table { cell, .. } => Some(cell),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub(crate) enum HistoryOp {
     SpliceBlocks {
@@ -47,6 +40,28 @@ pub(crate) enum HistoryOp {
     MoveBlock {
         from: usize,
         to: usize,
+    },
+    TableCell {
+        index: usize,
+        block_id: u64,
+        cell: (usize, usize),
+        before: Box<TextEdit>,
+        after: Box<TextEdit>,
+    },
+    CodeText {
+        index: usize,
+        block_id: u64,
+        start: usize,
+        removed: String,
+        inserted: String,
+    },
+    RichText {
+        index: usize,
+        block_id: u64,
+        start: usize,
+        removed: String,
+        inserted: String,
+        marks: Option<(Vec<MarkRange>, Vec<MarkRange>)>,
     },
     SourceText {
         start: usize,
@@ -205,6 +220,109 @@ impl DocumentHistory {
                     return;
                 }
                 (
+                    HistoryOp::TableCell {
+                        index: top_idx,
+                        block_id: top_bid,
+                        cell: top_cell,
+                        after: top_after,
+                        ..
+                    },
+                    HistoryOp::TableCell {
+                        index: new_idx,
+                        block_id: new_bid,
+                        cell: new_cell,
+                        ..
+                    },
+                ) if top_idx == new_idx && top_bid == new_bid && top_cell == new_cell => {
+                    if let HistoryOp::TableCell { after, .. } = entry.op {
+                        *top_after = after;
+                    }
+                    top.after_rev = entry.after_rev;
+                    top.after_focus = entry.after_focus;
+                    top.timestamp_ms = entry.timestamp_ms;
+                    return;
+                }
+                (
+                    HistoryOp::CodeText {
+                        index: top_idx,
+                        block_id: top_bid,
+                        start: top_start,
+                        removed: top_removed,
+                        inserted: top_inserted,
+                    },
+                    HistoryOp::CodeText {
+                        index: new_idx,
+                        block_id: new_bid,
+                        start: new_start,
+                        removed: new_removed,
+                        inserted: new_inserted,
+                    },
+                ) if top_idx == new_idx && top_bid == new_bid => {
+                    if compose_source_patch(
+                        top_start,
+                        top_removed,
+                        top_inserted,
+                        *new_start,
+                        new_removed,
+                        new_inserted,
+                    ) {
+                        top.after_rev = entry.after_rev;
+                        top.after_focus = entry.after_focus;
+                        top.timestamp_ms = entry.timestamp_ms;
+                        return;
+                    }
+                }
+                (
+                    HistoryOp::RichText {
+                        index: top_idx,
+                        block_id: top_bid,
+                        start: top_start,
+                        removed: top_removed,
+                        inserted: top_inserted,
+                        marks: top_marks,
+                    },
+                    HistoryOp::RichText {
+                        index: new_idx,
+                        block_id: new_bid,
+                        start: new_start,
+                        removed: new_removed,
+                        inserted: new_inserted,
+                        ..
+                    },
+                ) if top_idx == new_idx && top_bid == new_bid => {
+                    if compose_source_patch(
+                        top_start,
+                        top_removed,
+                        top_inserted,
+                        *new_start,
+                        new_removed,
+                        new_inserted,
+                    ) {
+                        if let HistoryOp::RichText {
+                            marks: new_marks, ..
+                        } = entry.op
+                            && let Some((new_before, new_after)) = new_marks
+                        {
+                            match top_marks {
+                                Some((top_before, top_after)) => {
+                                    if *top_before == new_after {
+                                        *top_marks = None;
+                                    } else {
+                                        *top_after = new_after;
+                                    }
+                                }
+                                None => {
+                                    *top_marks = Some((new_before, new_after));
+                                }
+                            }
+                        }
+                        top.after_rev = entry.after_rev;
+                        top.after_focus = entry.after_focus;
+                        top.timestamp_ms = entry.timestamp_ms;
+                        return;
+                    }
+                }
+                (
                     HistoryOp::SourceText {
                         start: top_start,
                         removed: top_removed,
@@ -275,6 +393,74 @@ impl DocumentHistory {
                     removed, inserted, ..
                 } => removed.len() + inserted.len(),
                 _ => 0,
+            })
+            .sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn history_heap_bytes(&self) -> usize {
+        fn text_edit_bytes(edit: &TextEdit) -> usize {
+            edit.text.len() + std::mem::size_of_val(edit.marks())
+        }
+
+        fn block_bytes(block: &EditorBlock) -> usize {
+            match block {
+                EditorBlock::Rich { edit, .. } => text_edit_bytes(edit),
+                EditorBlock::Code { language, edit, .. } => {
+                    edit.text.len() + language.as_ref().map_or(0, String::len)
+                }
+                EditorBlock::Table { table, .. } => {
+                    let headers: usize = table.headers.iter().map(text_edit_bytes).sum();
+                    let rows: usize = table
+                        .rows
+                        .iter()
+                        .flat_map(|r| r.iter())
+                        .map(text_edit_bytes)
+                        .sum();
+                    headers
+                        + rows
+                        + table.row_revs.len() * std::mem::size_of::<u64>()
+                        + table.alignments.len() * std::mem::size_of::<crate::table::TableAlign>()
+                }
+                EditorBlock::Rule { .. } => 0,
+                EditorBlock::Html { raw, .. } => raw.len(),
+            }
+        }
+
+        self.undo_stack
+            .iter()
+            .chain(self.redo_stack.iter())
+            .map(|entry| match &entry.op {
+                HistoryOp::SpliceBlocks { before, after, .. } => {
+                    before.iter().map(block_bytes).sum::<usize>()
+                        + after.iter().map(block_bytes).sum::<usize>()
+                }
+                HistoryOp::PatchBlocks { patches } => patches
+                    .iter()
+                    .map(|(_, before, after)| block_bytes(before) + block_bytes(after))
+                    .sum(),
+                HistoryOp::MoveBlock { .. } => 0,
+                HistoryOp::TableCell { before, after, .. } => {
+                    text_edit_bytes(before) + text_edit_bytes(after)
+                }
+                HistoryOp::CodeText {
+                    removed, inserted, ..
+                }
+                | HistoryOp::SourceText {
+                    removed, inserted, ..
+                } => removed.len() + inserted.len(),
+                HistoryOp::RichText {
+                    removed,
+                    inserted,
+                    marks,
+                    ..
+                } => {
+                    removed.len()
+                        + inserted.len()
+                        + marks.as_ref().map_or(0, |(b, a)| {
+                            (b.len() + a.len()) * std::mem::size_of::<MarkRange>()
+                        })
+                }
             })
             .sum()
     }
@@ -574,6 +760,199 @@ mod tests {
         assert!(
             retained < 4 * 1024,
             "expected < 4 KB retained across {MAX_HISTORY_ENTRIES} edits on 256 KB doc, got {retained} bytes"
+        );
+    }
+
+    #[test]
+    fn table_cell_coalesces_same_cell_and_separates_different_cell_or_window() {
+        let mut h = DocumentHistory::default();
+        let push_cell = |h: &mut DocumentHistory,
+                         cell: (usize, usize),
+                         before: &str,
+                         after: &str,
+                         rev: u64,
+                         ts: u64| {
+            h.push(HistoryEntry {
+                before_rev: rev,
+                after_rev: rev + 1,
+                op: HistoryOp::TableCell {
+                    index: 0,
+                    block_id: 7,
+                    cell,
+                    before: Box::new(TextEdit::new(before)),
+                    after: Box::new(TextEdit::new(after)),
+                },
+                before_focus: Some(FocusAnchor::Table {
+                    block_id: 7,
+                    cell,
+                    caret: before.len(),
+                }),
+                after_focus: Some(FocusAnchor::Table {
+                    block_id: 7,
+                    cell,
+                    caret: after.len(),
+                }),
+                coalesce_key: Some(7),
+                timestamp_ms: ts,
+            });
+        };
+
+        push_cell(&mut h, (1, 0), "a", "ab", 0, 1000);
+        push_cell(&mut h, (1, 0), "ab", "abc", 1, 1300);
+        assert_eq!(h.undo_len(), 1, "rapid edits to same cell should coalesce");
+
+        // Switching cells within 800ms must create a separate entry.
+        push_cell(&mut h, (1, 1), "x", "xy", 2, 1500);
+        assert_eq!(
+            h.undo_len(),
+            2,
+            "editing a different cell must not coalesce into previous cell"
+        );
+
+        // Same cell past 800ms window must create a separate entry.
+        push_cell(&mut h, (1, 1), "xy", "xyz", 3, 2500);
+        assert_eq!(h.undo_len(), 3);
+
+        let e3 = h.pop_undo().unwrap();
+        assert!(matches!(
+            &e3.op,
+            HistoryOp::TableCell { cell: (1, 1), before, after, .. }
+                if before.text == "xy" && after.text == "xyz"
+        ));
+        let e2 = h.pop_undo().unwrap();
+        assert!(matches!(
+            &e2.op,
+            HistoryOp::TableCell { cell: (1, 1), before, after, .. }
+                if before.text == "x" && after.text == "xy"
+        ));
+        let e1 = h.pop_undo().unwrap();
+        assert!(matches!(
+            &e1.op,
+            HistoryOp::TableCell { cell: (1, 0), before, after, .. }
+                if before.text == "a" && after.text == "abc"
+        ));
+    }
+
+    #[test]
+    fn code_and_rich_text_coalesce_in_place_and_merge_marks() {
+        use rune::Mark;
+
+        let mut h = DocumentHistory::default();
+        // CodeText rapid typing + disjoint separation.
+        let mut code = "fn main() {}".to_owned();
+        let push_code =
+            |h: &mut DocumentHistory, code: &mut String, next: &str, rev: u64, ts: u64| {
+                let (start, removed, inserted) = diff_source_text(code, next);
+                *code = next.to_owned();
+                h.push(HistoryEntry {
+                    before_rev: rev,
+                    after_rev: rev + 1,
+                    op: HistoryOp::CodeText {
+                        index: 2,
+                        block_id: 11,
+                        start,
+                        removed,
+                        inserted,
+                    },
+                    before_focus: None,
+                    after_focus: None,
+                    coalesce_key: Some(11),
+                    timestamp_ms: ts,
+                });
+            };
+        push_code(&mut h, &mut code, "fn main() {a}", 0, 1000);
+        push_code(&mut h, &mut code, "fn main() {ab}", 1, 1200);
+        assert_eq!(h.undo_len(), 1);
+        push_code(&mut h, &mut code, "fn xmain() {ab}", 2, 1300);
+        assert_eq!(h.undo_len(), 2, "disjoint code edit must not coalesce");
+
+        // RichText marks merging across coalesced edits.
+        let mut rh = DocumentHistory::default();
+        let m0: Vec<MarkRange> = Vec::new();
+        let m1 = vec![MarkRange::new(0..4, Mark::Bold)];
+        let m2 = vec![MarkRange::new(0..5, Mark::Bold)];
+
+        rh.push(HistoryEntry {
+            before_rev: 0,
+            after_rev: 1,
+            op: HistoryOp::RichText {
+                index: 0,
+                block_id: 3,
+                start: 0,
+                removed: String::new(),
+                inserted: "word".to_owned(),
+                marks: Some((m0.clone(), m1.clone())),
+            },
+            before_focus: None,
+            after_focus: None,
+            coalesce_key: Some(3),
+            timestamp_ms: 1000,
+        });
+        rh.push(HistoryEntry {
+            before_rev: 1,
+            after_rev: 2,
+            op: HistoryOp::RichText {
+                index: 0,
+                block_id: 3,
+                start: 4,
+                removed: String::new(),
+                inserted: "s".to_owned(),
+                marks: Some((m1.clone(), m2.clone())),
+            },
+            before_focus: None,
+            after_focus: None,
+            coalesce_key: Some(3),
+            timestamp_ms: 1200,
+        });
+        assert_eq!(rh.undo_len(), 1);
+        let top = rh.pop_undo().unwrap();
+        match &top.op {
+            HistoryOp::RichText {
+                start,
+                removed,
+                inserted,
+                marks,
+                ..
+            } => {
+                assert_eq!(*start, 0);
+                assert_eq!(removed, "");
+                assert_eq!(inserted, "words");
+                assert_eq!(marks.as_ref(), Some(&(m0, m2)));
+            }
+            other => panic!("expected RichText, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn preview_code_history_memory_stays_bounded_for_200_entries() {
+        let mut h = DocumentHistory::default();
+        let mut text = "let x = 1;\n".repeat(12_000); // ~132 KB
+        for i in 0..MAX_HISTORY_ENTRIES as u64 {
+            let mut next = text.clone();
+            next.push('z');
+            let (start, removed, inserted) = diff_source_text(&text, &next);
+            h.push(HistoryEntry {
+                before_rev: i,
+                after_rev: i + 1,
+                op: HistoryOp::CodeText {
+                    index: 0,
+                    block_id: 1,
+                    start,
+                    removed,
+                    inserted,
+                },
+                before_focus: None,
+                after_focus: None,
+                coalesce_key: None,
+                timestamp_ms: i * 2000,
+            });
+            text = next;
+        }
+        assert_eq!(h.undo_len(), MAX_HISTORY_ENTRIES);
+        let retained = h.history_heap_bytes();
+        assert!(
+            retained < 4 * 1024,
+            "expected < 4 KB retained across {MAX_HISTORY_ENTRIES} code edits, got {retained} bytes"
         );
     }
 }
