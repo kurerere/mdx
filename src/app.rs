@@ -2301,7 +2301,10 @@ impl State {
             AppError::CreateFile { .. } => {
                 self.create_file_in_root();
             }
-            AppError::ExportDocument { .. } => {}
+            AppError::DropImageRequiresOpenDoc
+            | AppError::DropMixedImagesSkipped
+            | AppError::PasteImageTargetGone { .. }
+            | AppError::ExportDocument { .. } => {}
             AppError::AutoSaveConflict { tab_id, .. } => {
                 request_save_as_for_tab(self, tab_id, tx);
             }
@@ -3181,6 +3184,15 @@ impl State {
         None
     }
 
+    fn discard_orphaned_image_save(&mut self, saved_path: &Path, tab_id: u64) {
+        if let Err(err) = std::fs::remove_file(saved_path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            let _ = err;
+        }
+        self.push_error(AppError::PasteImageTargetGone { tab_id });
+    }
+
     pub(crate) fn apply_completed_image_saves(&mut self) -> bool {
         let results = self.image_save_worker.drain_completed();
         if results.is_empty() {
@@ -3210,6 +3222,8 @@ impl State {
                         saved_path.to_string_lossy().replace('\\', "/")
                     };
                     let Some(doc) = self.find_document_by_tab_id_mut(res.tab_id) else {
+                        self.discard_orphaned_image_save(&saved_path, res.tab_id);
+                        changed = true;
                         continue;
                     };
                     if let Some(dir) = res.staged_dir {
@@ -3225,6 +3239,8 @@ impl State {
                                     .and_then(|table| table.cell(r, c))
                                     .is_some();
                             if !cell_exists {
+                                self.discard_orphaned_image_save(&saved_path, res.tab_id);
+                                changed = true;
                                 continue;
                             }
                             doc.ensure_edit_snapshot(block_id, Some((r, c)));
@@ -3248,6 +3264,11 @@ impl State {
                             changed = true;
                         }
                         ImageSaveTarget::RichBlock { block_id } => {
+                            if find_rich_block_mut(&mut doc.blocks, block_id).is_none() {
+                                self.discard_orphaned_image_save(&saved_path, res.tab_id);
+                                changed = true;
+                                continue;
+                            }
                             let is_empty_paragraph = find_rich_block_mut(&mut doc.blocks, block_id)
                                 .is_some_and(|(_, kind, edit)| {
                                     *kind == crate::rich_md::RichBlockKind::Paragraph
@@ -3274,9 +3295,6 @@ impl State {
                                     changed = true;
                                 }
                             } else {
-                                if find_rich_block_mut(&mut doc.blocks, block_id).is_none() {
-                                    continue;
-                                }
                                 doc.ensure_edit_snapshot(block_id, None);
                                 let mut full_refresh = false;
                                 if let Some((_, kind, edit)) =
@@ -3305,6 +3323,8 @@ impl State {
                         }
                         ImageSaveTarget::Source => {
                             if doc.mode != DocumentMode::Source {
+                                self.discard_orphaned_image_save(&saved_path, res.tab_id);
+                                changed = true;
                                 continue;
                             }
                             doc.ensure_source_snapshot();
