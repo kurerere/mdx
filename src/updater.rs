@@ -624,6 +624,7 @@ pub fn confirm_restart(s: &mut State, tx: &mut Tx) {
     let prev_pending = s.pending_changelog.replace(pending);
     s.persist_config();
     let config_flush = s.config_flush_handle();
+    let doc_save_flush = s.doc_save_flush_handle();
 
     let worker_staging_lock = if !is_windows_installer_payload(&staged_binary) {
         // Move the staging dir lock onto the worker so it remains held while config flushes
@@ -642,6 +643,7 @@ pub fn confirm_restart(s: &mut State, tx: &mut Tx) {
     let spawn_res = std::thread::Builder::new()
         .name("mdx-update-restart".to_owned())
         .spawn(move || {
+            doc_save_flush.flush();
             config_flush.flush();
             drop(worker_staging_lock);
 
@@ -3027,6 +3029,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                 None => format_bytes(downloaded),
             };
 
+            let progress_label = crate::i18n::update_progress_label(lang, pct, &size_label);
             let progress_body = col()
                 .w_full()
                 .px(16.0)
@@ -3039,15 +3042,18 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                         .radius(3.0)
                         .fill(k.c.layer_03)
                         .clip_rounded(3.0)
-                        .child(
+                        .child(crate::ui::accessible_progressbar(
                             el().key("update-dialog-progress-bar")
-                                .role("progressbar")
-                                .label(update_downloading_tooltip(lang, pct))
                                 .h_full()
                                 .w(fill_width)
                                 .radius(3.0)
                                 .fill(k.c.text_base),
-                        ),
+                            progress_label,
+                            f64::from(pct),
+                            0.0,
+                            100.0,
+                            format!("{size_label} ({pct}%)"),
+                        )),
                 )
                 .child(crate::ui::status_region(
                     row()

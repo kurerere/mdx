@@ -604,7 +604,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
 
     if let Some(kind) = rich_kind {
         let badge = kind.badge();
-        let type_btn = crate::ui::accessible_button(
+        let type_btn = crate::ui::accessible_expandable_button(
             row()
                 .key("format-block-type")
                 .help(t.turn_into)
@@ -633,6 +633,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                         .a11y_hidden(),
                 ),
             t.change_block_type,
+            doc.format_block_picker,
             true,
             k,
             move |s: &mut State, tx: &mut Tx| {
@@ -712,7 +713,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
         } else {
             c.icon_muted
         };
-        let btn = crate::ui::accessible_button(
+        let btn = crate::ui::accessible_toggle_button(
             row()
                 .key(key)
                 .help(format_shortcut_hint(fmt, lang))
@@ -725,6 +726,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                 .press(c.pressed)
                 .child(icon(glyph, 14.0).color(fg).a11y_hidden()),
             label,
+            active_mark,
             true,
             k,
             move |s: &mut State, tx: &mut Tx| {
@@ -781,7 +783,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
         for &(id_suffix, badge, target_kind) in BLOCK_TYPE_CHOICES {
             let label = block_type_choice_label(id_suffix, lang);
             let is_cur = rich_kind.is_some_and(|k| k.same_family(target_kind));
-            picker = picker.child(crate::ui::accessible_button(
+            picker = picker.child(crate::ui::accessible_option_button(
                 row()
                     .key(format!("format-block-{id_suffix}"))
                     .w_full()
@@ -810,6 +812,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                             .a11y_hidden(),
                     ),
                 label,
+                is_cur,
                 true,
                 k,
                 move |s: &mut State, tx: &mut Tx| {

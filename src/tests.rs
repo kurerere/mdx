@@ -2482,6 +2482,10 @@ mod suite {
             };
             assert!(handle_key(s, &ev, tx));
         });
+        rt.state.flush_document_saves_sync();
+        rt.update(|s, tx| {
+            s.apply_completed_document_saves(tx);
+        });
         rt.frame(0.0);
 
         assert!(!open_document(&rt.state).is_dirty());
@@ -6673,6 +6677,11 @@ mod suite {
         close_active_tab_button(&mut rt);
         assert!(rt.find("unsaved-confirm-save").is_some());
         click(&mut rt, "unsaved-confirm-save");
+        rt.state.flush_document_saves_sync();
+        rt.update(|s, tx| {
+            s.apply_completed_document_saves(tx);
+        });
+        rt.frame(0.0);
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "Initial\nUpdated line\n"
@@ -6763,6 +6772,11 @@ mod suite {
 
         rt.resolve_file_dialog(Some(out_a.clone())).unwrap();
         rt.frame(0.0);
+        rt.state.flush_document_saves_sync();
+        rt.update(|s, tx| {
+            s.apply_completed_document_saves(tx);
+        });
+        rt.frame(0.0);
 
         // Must have written Tab A's content, not Tab B's.
         assert_eq!(std::fs::read_to_string(&out_a).unwrap(), "Content A\n");
@@ -6775,6 +6789,11 @@ mod suite {
         });
         rt.resolve_file_dialog(Some(path_b.clone())).unwrap();
         rt.frame(0.0);
+        rt.state.flush_document_saves_sync();
+        rt.update(|s, tx| {
+            s.apply_completed_document_saves(tx);
+        });
+        rt.frame(0.0);
         assert_eq!(rt.state.tabs.len(), 1);
         assert_eq!(std::fs::read_to_string(&path_b).unwrap(), "Content A\n");
 
@@ -6782,7 +6801,11 @@ mod suite {
         let bad_target = path_b.join("cannot-create-inside-file.md");
         rt.update(|s, _| {
             let tab_id = s.active_tab().id;
-            assert!(!write_document_to_path_for_tab(s, tab_id, bad_target));
+            assert!(write_document_to_path_for_tab(s, tab_id, bad_target));
+        });
+        rt.state.flush_document_saves_sync();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_document_saves(tx));
             assert!(s.error.is_some());
         });
         assert_eq!(std::fs::read_to_string(&path_b).unwrap(), "Content A\n");
@@ -8711,9 +8734,13 @@ let c = 3;
         assert_eq!(rt.state.settings.as_ref().unwrap().recording_shortcut, None);
         assert!(rt.find("shortcut-invalid").is_none());
         assert!(rt.find("shortcut-conflict").is_none());
+        let reload_caps = rt
+            .state
+            .shortcuts
+            .keycaps(crate::shortcuts::ShortcutAction::Reload);
         assert_eq!(
             element_info(&rt, "shortcut-bind-reload").label.as_deref(),
-            Some(reload_label)
+            Some(crate::i18n::shortcut_binding_label(lang, reload_label, &reload_caps).as_str())
         );
 
         // Shift+Tab also cancels recording, clears errors, and returns false.
@@ -9608,7 +9635,7 @@ let c = 3;
         let task_id = open_document(&rt.state).blocks.id_at(0).unwrap();
         let task_key = format!("task-check-{task_id}");
         assert!(element_info(&rt, &task_key).focusable);
-        assert_eq!(element_info(&rt, &task_key).role, "button");
+        assert_eq!(element_info(&rt, &task_key).role, "checkbox");
 
         focus_and_press(&mut rt, &task_key, Key::Enter);
         assert!(
@@ -12505,6 +12532,414 @@ let c = 3;
         );
     }
 
+    fn find_a11y_node<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+        if node.get("key").and_then(|v| v.as_str()) == Some(key) {
+            return Some(node);
+        }
+        if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
+            for child in children {
+                if let Some(found) = find_a11y_node(child, key) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    fn a11y_states(node: &serde_json::Value) -> Vec<&str> {
+        node.get("states")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn rich_block_kind_a11y_label_distinguishes_h1_to_h6_and_nested_headings() {
+        for lang in [Language::En, Language::Zh] {
+            let t = crate::i18n::strings(lang);
+            assert_eq!(RichBlockKind::Heading(1).a11y_label(lang), t.slash_heading1);
+            assert_eq!(RichBlockKind::Heading(2).a11y_label(lang), t.slash_heading2);
+            assert_eq!(RichBlockKind::Heading(3).a11y_label(lang), t.slash_heading3);
+            assert_eq!(RichBlockKind::Heading(4).a11y_label(lang), t.heading4);
+            assert_eq!(RichBlockKind::Heading(5).a11y_label(lang), t.heading5);
+            assert_eq!(RichBlockKind::Heading(6).a11y_label(lang), t.heading6);
+
+            let quote_h2 = RichBlockKind::Quote { heading: Some(2) }.a11y_label(lang);
+            assert!(quote_h2.contains(t.slash_quote));
+            assert!(quote_h2.contains(t.slash_heading2));
+
+            let bullet_h4 = RichBlockKind::Bullet {
+                level: 0,
+                heading: Some(4),
+            }
+            .a11y_label(lang);
+            assert!(bullet_h4.contains(t.slash_bullet_list));
+            assert!(bullet_h4.contains(t.heading4));
+
+            let numbered_h6 = RichBlockKind::Numbered {
+                level: 0,
+                heading: Some(6),
+            }
+            .a11y_label(lang);
+            assert!(numbered_h6.contains(t.slash_ordered_list));
+            assert!(numbered_h6.contains(t.heading6));
+        }
+
+        // Verify state suffix helper works for both languages.
+        assert_eq!(
+            crate::i18n::label_with_state(Language::En, "Bold", crate::i18n::EN.state_pressed),
+            "Bold (pressed)"
+        );
+        assert_eq!(
+            crate::i18n::label_with_state(Language::Zh, "粗体", crate::i18n::ZH.state_pressed),
+            "粗体（已按下）"
+        );
+    }
+
+    #[test]
+    fn mermaid_diagrams_expose_img_role_and_alt_text_in_preview_and_live_edit() {
+        assert_eq!(
+            crate::mermaid::mermaid_diagram_alt(
+                Language::En,
+                "flowchart LR\n    A[Start] --> B[End]"
+            ),
+            "Mermaid flowchart"
+        );
+        assert_eq!(
+            crate::mermaid::mermaid_diagram_alt(
+                Language::En,
+                "pie title Pets\n    \"Dogs\" : 386\n    \"Cats\" : 85"
+            ),
+            "Mermaid pie chart: Pets"
+        );
+        assert_eq!(
+            crate::mermaid::mermaid_diagram_alt(
+                Language::Zh,
+                "sequenceDiagram\n    title Auth Flow\n    Alice->>Bob: Hi"
+            ),
+            "Mermaid 时序图：Auth Flow"
+        );
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_document_in_tab(OpenDocument::file(
+                "```mermaid\nflowchart LR\n    A[Start] --> B[End]\n```\n".into(),
+                PathBuf::from("diagram.md"),
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let block_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        let diagram_key = format!("mermaid-diagram-{block_id}");
+
+        // Preview mode.
+        let tree = rt.accessibility_json();
+        let preview_node = find_a11y_node(&tree, &diagram_key).expect("preview mermaid node");
+        assert_eq!(preview_node["role"], "image");
+        assert_eq!(preview_node["name"], "Mermaid flowchart");
+
+        // Live-edit mode.
+        click(&mut rt, "edit-code-0");
+        let live_tree = rt.accessibility_json();
+        let live_node = find_a11y_node(&live_tree, &diagram_key).expect("live-edit mermaid node");
+        assert_eq!(live_node["role"], "image");
+        assert_eq!(live_node["name"], "Mermaid flowchart");
+    }
+
+    #[test]
+    fn accessible_control_states_and_names_are_exposed_in_a11y_tree() {
+        settings::register_bundled_fonts();
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut state = State::default();
+        state.appearance.language = Language::En;
+        state.error = Some("Disk full".to_owned());
+        state.recent = vec![PathBuf::from("/workspace/docs/guide.md")];
+        let mut rt = Runtime::new(state, view, DEFAULT_WINDOW_SIZE, env);
+        rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
+        rt.frame(1.0 / 60.0);
+
+        // 1. error-bar-close uses dismiss_error (not "Cancel") and recent-0 includes parent dir.
+        let empty_tree = rt.accessibility_json();
+        let err_close = find_a11y_node(&empty_tree, "error-bar-close").expect("error-bar-close");
+        assert_eq!(err_close["name"], crate::i18n::EN.dismiss_error);
+        let recent_0 = find_a11y_node(&empty_tree, "recent-0").expect("recent-0");
+        let recent_name = recent_0["name"].as_str().unwrap_or("");
+        assert!(recent_name.starts_with("guide.md"));
+        assert!(recent_name.contains("docs"));
+
+        // 2. Settings dialog: settings-button expanded, theme cards, system toggle, language, nav, shortcuts.
+        let settings_btn = find_a11y_node(&empty_tree, "settings-button").expect("settings-button");
+        assert!(a11y_states(settings_btn).contains(&"collapsed"));
+
+        click(&mut rt, "settings-button");
+        assert_eq!(
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("settings-button"))
+                .and_then(|e| e.expanded),
+            Some(true)
+        );
+        let settings_tree = rt.accessibility_json();
+        let nav_app =
+            find_a11y_node(&settings_tree, "settings-nav-appearance").expect("nav appearance");
+        assert!(a11y_states(nav_app).contains(&"selected"));
+        let nav_gen = find_a11y_node(&settings_tree, "settings-nav-general").expect("nav general");
+        assert!(a11y_states(nav_gen).contains(&"unselected"));
+        let lang_en = find_a11y_node(&settings_tree, "lang-en").expect("lang-en");
+        assert!(a11y_states(lang_en).contains(&"selected"));
+        let lang_zh = find_a11y_node(&settings_tree, "lang-zh").expect("lang-zh");
+        assert!(a11y_states(lang_zh).contains(&"unselected"));
+
+        click(&mut rt, "theme-card-dark");
+        let dark_tree = rt.accessibility_json();
+        assert!(
+            a11y_states(find_a11y_node(&dark_tree, "theme-card-dark").unwrap())
+                .contains(&"selected")
+        );
+        assert!(
+            a11y_states(find_a11y_node(&dark_tree, "theme-card-light").unwrap())
+                .contains(&"unselected")
+        );
+        assert!(
+            a11y_states(find_a11y_node(&dark_tree, "theme-system").unwrap()).contains(&"unchecked")
+        );
+
+        click(&mut rt, "theme-system");
+        let sys_tree = rt.accessibility_json();
+        assert!(
+            a11y_states(find_a11y_node(&sys_tree, "theme-system").unwrap()).contains(&"checked")
+        );
+
+        // Shortcuts: unset vs bound vs recording.
+        click(&mut rt, "settings-nav-shortcuts");
+        let shortcuts_tree = rt.accessibility_json();
+        let bind_find = find_a11y_node(&shortcuts_tree, "shortcut-bind-find").expect("bind find");
+        let bind_find_name = bind_find["name"].as_str().unwrap_or("");
+        assert!(bind_find_name.starts_with("Find:"));
+        assert!(a11y_states(bind_find).contains(&"unchecked"));
+
+        click(&mut rt, "shortcut-bind-find");
+        let rec_tree = rt.accessibility_json();
+        let bind_find_rec = find_a11y_node(&rec_tree, "shortcut-bind-find").expect("bind find rec");
+        assert!(a11y_states(bind_find_rec).contains(&"checked"));
+        click(&mut rt, "settings-close");
+
+        // 3. Document controls: task checkbox, outline toggle, code-lang trigger & picker, format, find/replace, block drag.
+        rt.update(|s, _| {
+            s.error = None;
+            s.open_document_in_tab(OpenDocument::file(
+                "# Title\n\n- [ ] Buy milk\n\nAlpha beta gamma.\n\n```rust\nfn main() {}\n```\n"
+                    .into(),
+                PathBuf::from("doc.md"),
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let task_id = open_document(&rt.state).blocks.id_at(1).unwrap();
+        let para_id = open_document(&rt.state).blocks.id_at(2).unwrap();
+        let code_id = open_document(&rt.state).blocks.id_at(3).unwrap();
+        let task_key = format!("task-check-{task_id}");
+        let code_lang_key = format!("code-lang-{code_id}");
+
+        let doc_tree = rt.accessibility_json();
+        let task_node = find_a11y_node(&doc_tree, &task_key).expect("task checkbox");
+        assert_eq!(task_node["role"], "check-box");
+        assert!(a11y_states(task_node).contains(&"unchecked"));
+        assert!(
+            task_node["name"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Buy milk")
+        );
+
+        click(&mut rt, &task_key);
+        let doc_tree2 = rt.accessibility_json();
+        let task_node2 = find_a11y_node(&doc_tree2, &task_key).expect("task checkbox checked");
+        assert!(a11y_states(task_node2).contains(&"checked"));
+
+        // Outline toggle: collapsed -> expanded, and raw "☰" is hidden from a11y tree.
+        let outline_btn = find_a11y_node(&doc_tree2, "outline-toggle").expect("outline-toggle");
+        assert!(a11y_states(outline_btn).contains(&"collapsed"));
+        assert!(outline_btn.get("children").is_none());
+        click(&mut rt, "outline-toggle");
+        let outline_tree = rt.accessibility_json();
+        assert!(
+            a11y_states(find_a11y_node(&outline_tree, "outline-toggle").unwrap())
+                .contains(&"expanded")
+        );
+
+        // Code language trigger: Label in Name (starts with "Rust") + collapsed -> expanded, picker option selected.
+        let code_btn = find_a11y_node(&outline_tree, &code_lang_key).expect("code-lang trigger");
+        let code_btn_name = code_btn["name"].as_str().unwrap_or("");
+        assert!(code_btn_name.starts_with("Rust"));
+        assert!(code_btn_name.contains("collapsed"));
+        assert!(a11y_states(code_btn).contains(&"collapsed"));
+
+        click(&mut rt, &code_lang_key);
+        let code_btn_open_el = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(code_lang_key.as_str()))
+            .expect("code-lang trigger open");
+        assert_eq!(code_btn_open_el.expanded, Some(true));
+        let open_label = code_btn_open_el.label.as_deref().unwrap_or("");
+        assert!(open_label.starts_with("Rust"));
+        assert!(open_label.contains("expanded"));
+        let picker_tree = rt.accessibility_json();
+        let first_opt =
+            find_a11y_node(&picker_tree, "code-lang-opt-plain").expect("first code-lang option");
+        assert!(a11y_states(first_opt).contains(&"selected"));
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Format toolbar: bold toggle pressed state + block type expandable state.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(2) {
+                let pos = edit.text.find("beta").unwrap();
+                edit.set_selection(pos, pos + 4);
+                edit.focused = true;
+            }
+            doc.focused_block = Some(para_id);
+        });
+        rt.frame(1.0 / 60.0);
+        let fmt_tree = rt.accessibility_json();
+        assert!(
+            a11y_states(find_a11y_node(&fmt_tree, "format-bold").unwrap()).contains(&"unchecked")
+        );
+        assert!(
+            a11y_states(find_a11y_node(&fmt_tree, "format-block-type").unwrap())
+                .contains(&"collapsed")
+        );
+        click(&mut rt, "format-bold");
+        let fmt_tree2 = rt.accessibility_json();
+        assert!(
+            a11y_states(find_a11y_node(&fmt_tree2, "format-bold").unwrap()).contains(&"checked")
+        );
+
+        // Find/replace: action-find expanded, case toggle pressed, disabled prev/next.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(2) {
+                edit.set_selection(0, 0);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "action-find");
+        let find_tree = rt.accessibility_json();
+        assert!(
+            a11y_states(find_a11y_node(&find_tree, "action-find").unwrap()).contains(&"expanded")
+        );
+        assert!(
+            a11y_states(find_a11y_node(&find_tree, "find-toggle-replace").unwrap())
+                .contains(&"collapsed")
+        );
+        assert!(
+            a11y_states(find_a11y_node(&find_tree, "find-case-toggle").unwrap())
+                .contains(&"unchecked")
+        );
+        assert!(
+            a11y_states(find_a11y_node(&find_tree, "find-prev").unwrap()).contains(&"disabled")
+        );
+        click(&mut rt, "find-case-toggle");
+        click(&mut rt, "find-toggle-replace");
+        let find_tree2 = rt.accessibility_json();
+        assert!(
+            a11y_states(find_a11y_node(&find_tree2, "find-case-toggle").unwrap())
+                .contains(&"checked")
+        );
+        assert!(
+            a11y_states(find_a11y_node(&find_tree2, "find-toggle-replace").unwrap())
+                .contains(&"expanded")
+        );
+        assert!(
+            a11y_states(find_a11y_node(&find_tree2, "action-replace").unwrap())
+                .contains(&"expanded")
+        );
+        assert!(
+            a11y_states(find_a11y_node(&find_tree2, "find-replace-one").unwrap())
+                .contains(&"disabled")
+        );
+
+        // Block drag handle expanded state.
+        let drag0_key = block_drag_key(&rt.state, 0);
+        assert!(
+            a11y_states(find_a11y_node(&find_tree2, &drag0_key).unwrap()).contains(&"collapsed")
+        );
+
+        // Update progressbar semantics.
+        let release = scene_release_info();
+        rt.update(|s, tx| {
+            tx.animated();
+            s.updater.set_downloading_for_test(release, 0.44);
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "update-indicator");
+        let upd_tree = rt.accessibility_json();
+        let pbar =
+            find_a11y_node(&upd_tree, "update-dialog-progress-bar").expect("update progressbar");
+        assert_eq!(pbar["role"], "progress-indicator");
+        assert!(pbar["name"].as_str().unwrap_or("").contains("44%"));
+        assert_eq!(pbar["range"][0], 44.0);
+        assert_eq!(pbar["range"][1], 0.0);
+        assert_eq!(pbar["range"][2], 100.0);
+    }
+
+    #[test]
+    fn fingerprint_snapshot_write_io_matches_compute_and_block_store_output() {
+        use crate::doc_store::{FingerprintSnapshot, write_io_str_with_ending};
+
+        // 1. Source mode (LF and CRLF)
+        let source_text = "# Heading\n\nParagraph line 1\nParagraph line 2\n";
+        for ending in [LineEnding::Lf, LineEnding::CrLf] {
+            let snap = FingerprintSnapshot::Source {
+                text: source_text.to_owned(),
+                line_ending: ending,
+            };
+            let (out, fp) = snap.write_io(Vec::new()).expect("write_io source");
+            let expected =
+                write_io_str_with_ending(Vec::new(), source_text, ending).expect("expected");
+            assert_eq!(out, expected);
+            assert_eq!(fp, snap.compute());
+        }
+
+        // 2. UntouchedRaw preview document
+        let raw_md = "# Raw Title\r\n\r\nBody paragraph.\r\n";
+        let untouched = OpenDocument::file(raw_md.to_owned(), PathBuf::from("raw.md"));
+        let snap = untouched.fingerprint_snapshot();
+        assert!(matches!(snap, FingerprintSnapshot::UntouchedRaw { .. }));
+        let (out, fp) = snap.write_io(Vec::new()).expect("write_io untouched");
+        assert_eq!(out, raw_md.as_bytes());
+        assert_eq!(fp, snap.compute());
+
+        // 3. Touched Blocks preview document (LF and CRLF)
+        let rich_md = "# Title\n\nFirst para.\n\n- Bullet 1\n- Bullet 2\n\n1. One\n2. Two\n\n[ref]: https://example.com\n";
+        for ending in [LineEnding::Lf, LineEnding::CrLf] {
+            let mut doc = OpenDocument::file(rich_md.to_owned(), PathBuf::from("blocks.md"));
+            doc.line_ending = ending;
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(1) {
+                edit.text.push_str(" Edited.");
+            }
+            doc.mark_blocks_modified();
+            let snap = doc.fingerprint_snapshot();
+            assert!(matches!(snap, FingerprintSnapshot::Blocks { .. }));
+            let (out, fp) = snap.write_io(Vec::new()).expect("write_io blocks");
+            let expected = doc
+                .blocks
+                .write_markdown_io_with_ending(Vec::new(), ending)
+                .expect("expected blocks");
+            assert_eq!(out, expected);
+            assert_eq!(fp, snap.compute());
+        }
+    }
+
     #[test]
     fn preview_row_memo_skips_unchanged_rows_on_insert_and_delete() {
         use crate::ui::preview::{
@@ -12585,6 +13020,74 @@ let c = 3;
                 "unchanged row below deletion (block_id={id}) must not rebuild (idx/total must not be in RowVersion)"
             );
         }
+    }
+
+    #[test]
+    fn document_save_worker_offloads_save_without_ui_thread_sync_all() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("offload.md");
+        let save_as_path = dir.path().join("offload-as.md");
+        std::fs::write(&path, "# Start\n\nOriginal.\n").expect("seed");
+
+        let mut s = State::default();
+        load_file(&mut s, &path);
+        {
+            let doc = s.active_document_mut().expect("active doc");
+            doc.switch_to_source();
+            doc.edit.text.push_str("Edited via Ctrl+S.\n");
+            doc.edit_rev += 1;
+            doc.cached_dirty = true;
+        }
+
+        let ui_thread = std::thread::current().id();
+        let sync_before = document_save_sync_all_count_on_current_thread();
+        assert!(!s.doc_save_worker.has_worker());
+
+        // save_active_document enqueues onto background worker with zero UI-thread sync_all.
+        let mut tx = Tx::default();
+        save_active_document(&mut s, &mut tx);
+        assert_eq!(
+            document_save_sync_all_count_on_current_thread(),
+            sync_before,
+            "save_active_document must not run sync_all on UI thread"
+        );
+        assert!(
+            s.doc_save_worker.has_worker(),
+            "DocumentSaveWorker should spawn lazily on first save"
+        );
+
+        s.doc_save_worker.flush();
+        assert_eq!(
+            document_save_sync_all_count_on_current_thread(),
+            sync_before,
+            "sync_all must execute on worker thread, not UI thread"
+        );
+        assert_ne!(
+            s.doc_save_worker.last_worker_thread_id(),
+            Some(ui_thread),
+            "save must complete off the UI thread"
+        );
+        assert!(s.apply_completed_document_saves(&mut tx));
+        assert!(!s.active_document().expect("doc").is_dirty());
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read saved"),
+            "# Start\n\nOriginal.\nEdited via Ctrl+S.\n"
+        );
+
+        // save_dialog_result_for_tab also enqueues without UI-thread sync_all.
+        let tab_id = s.active_tab().id;
+        save_dialog_result_for_tab(&mut s, tab_id, Ok(Some(save_as_path.clone())), &mut tx);
+        assert_eq!(
+            document_save_sync_all_count_on_current_thread(),
+            sync_before,
+            "save_dialog_result_for_tab must not run sync_all on UI thread"
+        );
+        s.doc_save_worker.flush();
+        assert!(s.apply_completed_document_saves(&mut tx));
+        assert_eq!(
+            std::fs::read_to_string(&save_as_path).expect("read save-as"),
+            "# Start\n\nOriginal.\nEdited via Ctrl+S.\n"
+        );
     }
 
     #[test]
@@ -12711,7 +13214,6 @@ let c = 3;
         rt.frame(1.0 / 60.0);
         assert_menu_anchored_below(&mut rt, 3, "after reorder");
     }
-
     fn focused_key(rt: &Runtime<State>) -> Option<String> {
         rt.elements()
             .into_iter()
@@ -12894,6 +13396,338 @@ let c = 3;
         assert!(
             focused.contains(&format!("code-editor-{code_id}/")) && focused.ends_with("/input"),
             "expected code-editor-{code_id}/input to be focused, got {focused:?}"
+        );
+    }
+
+    #[test]
+    fn document_save_worker_coalesces_same_path_and_preserves_distinct_path_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path_a = dir.path().join("a.md");
+        let path_b = dir.path().join("b.md");
+        std::fs::write(&path_a, "v0\n").expect("seed a");
+
+        let mut s = State::default();
+        load_file(&mut s, &path_a);
+        let tab_id = s.active_tab().id;
+
+        // Rapid consecutive saves to the same (tab_id, path_a) followed by Save As to path_b.
+        for rev in 1..=8 {
+            let doc = s.active_document_mut().expect("doc");
+            doc.switch_to_source();
+            doc.edit.text = format!("version-{rev}\n");
+            doc.edit_rev = rev;
+            doc.cached_dirty = true;
+            assert!(write_document_to_path_for_tab(
+                &mut s,
+                tab_id,
+                path_a.clone()
+            ));
+        }
+        {
+            let doc = s.active_document_mut().expect("doc");
+            doc.edit.text = "version-b\n".to_owned();
+            doc.edit_rev = 9;
+            doc.cached_dirty = true;
+        }
+        assert!(write_document_to_path_for_tab(
+            &mut s,
+            tab_id,
+            path_b.clone()
+        ));
+
+        s.doc_save_worker.flush();
+        let mut tx = Tx::default();
+        assert!(s.apply_completed_document_saves(&mut tx));
+
+        assert_eq!(
+            std::fs::read_to_string(&path_a).expect("read a"),
+            "version-8\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path_b).expect("read b"),
+            "version-b\n"
+        );
+        let doc = s.active_document().expect("doc");
+        assert_eq!(doc.path(), Some(path_b.as_path()));
+        assert!(!doc.is_dirty());
+        assert!(
+            s.doc_save_worker.jobs_completed() <= 9,
+            "completed jobs should never exceed enqueued count"
+        );
+    }
+
+    #[test]
+    fn concurrent_edit_during_in_flight_save_keeps_tab_dirty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("concurrent.md");
+        std::fs::write(&path, "initial\n").expect("seed");
+
+        let mut s = State::default();
+        load_file(&mut s, &path);
+        let tab_id = s.active_tab().id;
+
+        {
+            let doc = s.active_document_mut().expect("doc");
+            doc.switch_to_source();
+            doc.edit.text = "revision-1\n".to_owned();
+            doc.edit_rev = 1;
+            doc.cached_dirty = true;
+        }
+        assert!(write_document_to_path_for_tab(&mut s, tab_id, path.clone()));
+
+        // Edit the document before applying the completed save for revision-1.
+        {
+            let doc = s.active_document_mut().expect("doc");
+            doc.edit.text = "revision-2-unsaved\n".to_owned();
+            doc.edit_rev = 2;
+            doc.cached_dirty = true;
+        }
+
+        s.doc_save_worker.flush();
+        let mut tx = Tx::default();
+        assert!(s.apply_completed_document_saves(&mut tx));
+
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "revision-1\n"
+        );
+        let doc = s.active_document().expect("doc");
+        assert_eq!(
+            doc.saved_fingerprint,
+            crate::doc_store::ContentFingerprint::of_str("revision-1\n")
+        );
+        assert!(
+            doc.is_dirty(),
+            "tab must remain dirty because edit_rev advanced while save was in flight"
+        );
+        assert_eq!(doc.saved_rev, None);
+    }
+
+    #[test]
+    fn continue_pending_save_and_close_handles_multi_tab_untitled_and_error_abort() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p1 = dir.path().join("t1.md");
+        let p2 = dir.path().join("t2.md");
+        let p_untitled = dir.path().join("untitled-saved.md");
+        std::fs::write(&p1, "one\n").expect("seed 1");
+        std::fs::write(&p2, "two\n").expect("seed 2");
+
+        // 1. Multi-tab file-backed + untitled close flow
+        let mut s = State::default();
+        load_file(&mut s, &p1);
+        load_file(&mut s, &p2);
+        open_blank_document(&mut s);
+        for (idx, tab) in s.tabs.iter_mut().enumerate() {
+            if let Some(doc) = tab.as_document_mut() {
+                doc.switch_to_source();
+                doc.edit.text = format!("edited-{idx}\n");
+                doc.edit_rev += 1;
+                doc.cached_dirty = true;
+            }
+        }
+        let untitled_id = s.tabs[2].id;
+        let sync_before = document_save_sync_all_count_on_current_thread();
+
+        let mut tx = Tx::default();
+        continue_pending_save_and_close(&mut s, UnsavedConfirmAction::CloseWindow, &mut tx);
+        assert_eq!(
+            document_save_sync_all_count_on_current_thread(),
+            sync_before,
+            "continue_pending_save_and_close must not run sync_all on UI thread"
+        );
+        let pending = s
+            .pending_after_save
+            .as_ref()
+            .expect("pending_after_save active");
+        assert_eq!(pending.waiting_saves.len(), 2);
+        assert!(!pending.awaiting_save_as);
+
+        // After file-backed saves finish, state machine prompts Save As for the untitled tab.
+        s.doc_save_worker.flush();
+        assert!(s.apply_completed_document_saves(&mut tx));
+        assert_eq!(std::fs::read_to_string(&p1).expect("p1"), "edited-0\n");
+        assert_eq!(std::fs::read_to_string(&p2).expect("p2"), "edited-1\n");
+        let pending = s
+            .pending_after_save
+            .as_ref()
+            .expect("awaiting save-as for untitled");
+        assert!(pending.waiting_saves.is_empty());
+        assert!(pending.awaiting_save_as);
+        assert_eq!(s.active_tab().id, untitled_id);
+
+        // Resolving Save As enqueues untitled save; completing it finishes CloseWindow.
+        save_dialog_result_for_tab(&mut s, untitled_id, Ok(Some(p_untitled.clone())), &mut tx);
+        s.doc_save_worker.flush();
+        assert!(s.apply_completed_document_saves(&mut tx));
+        assert_eq!(
+            std::fs::read_to_string(&p_untitled).expect("untitled"),
+            "edited-2\n"
+        );
+        assert!(s.pending_after_save.is_none());
+
+        // 2. I/O error on one tab aborts pending close and sets error banner.
+        let mut s_err = State::default();
+        let bad_path = p1.join("cannot-write-inside-file.md");
+        s_err.open_document_in_tab(OpenDocument::file("ok\n".to_owned(), p2.clone()));
+        s_err.open_document_in_tab(OpenDocument::file("bad\n".to_owned(), bad_path));
+        for tab in &mut s_err.tabs {
+            if let Some(doc) = tab.as_document_mut() {
+                doc.switch_to_source();
+                doc.edit.text.push_str("dirty\n");
+                doc.edit_rev += 1;
+                doc.cached_dirty = true;
+            }
+        }
+        let close_tab_id = s_err.tabs[0].id;
+        let mut tx_err = Tx::default();
+        continue_pending_save_and_close(
+            &mut s_err,
+            UnsavedConfirmAction::CloseOtherTabs(close_tab_id),
+            &mut tx_err,
+        );
+        s_err.doc_save_worker.flush();
+        assert!(s_err.apply_completed_document_saves(&mut tx_err));
+        assert!(s_err.error.is_some(), "I/O error must surface error banner");
+        assert!(
+            s_err.pending_after_save.is_none(),
+            "pending close must be cancelled on I/O error"
+        );
+        assert_eq!(s_err.tabs.len(), 2, "tabs must remain open when save fails");
+    }
+
+    #[test]
+    fn document_save_worker_drop_and_flush_handle_drain_accepted_saves() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p_flush = dir.path().join("flush.md");
+        let p_drop = dir.path().join("drop.md");
+        std::fs::write(&p_flush, "old\n").expect("seed flush");
+        std::fs::write(&p_drop, "old\n").expect("seed drop");
+
+        // Flush handle waits for in-flight save.
+        let mut s = State::default();
+        load_file(&mut s, &p_flush);
+        {
+            let doc = s.active_document_mut().expect("doc");
+            doc.switch_to_source();
+            doc.edit.text = "flushed-content\n".to_owned();
+            doc.edit_rev += 1;
+            doc.cached_dirty = true;
+        }
+        let handle = s.doc_save_flush_handle();
+        let tab_id = s.active_tab().id;
+        assert!(write_document_to_path_for_tab(
+            &mut s,
+            tab_id,
+            p_flush.clone()
+        ));
+        handle.flush();
+        assert_eq!(
+            std::fs::read_to_string(&p_flush).expect("read flush"),
+            "flushed-content\n"
+        );
+
+        // Dropping State drains accepted saves without explicit flush.
+        {
+            let mut s_drop = State::default();
+            load_file(&mut s_drop, &p_drop);
+            {
+                let doc = s_drop.active_document_mut().expect("doc");
+                doc.switch_to_source();
+                doc.edit.text = "drained-on-drop\n".to_owned();
+                doc.edit_rev += 1;
+                doc.cached_dirty = true;
+            }
+            let tid = s_drop.active_tab().id;
+            assert!(write_document_to_path_for_tab(
+                &mut s_drop,
+                tid,
+                p_drop.clone()
+            ));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&p_drop).expect("read drop"),
+            "drained-on-drop\n"
+        );
+    }
+
+    #[test]
+    fn bench_document_save_latency_median() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let two_mib_md = generate_markdown_of_size(2 * 1024 * 1024);
+        let one_mib_md = generate_markdown_of_size(1024 * 1024);
+
+        let single_path = dir.path().join("single-2mib.md");
+        std::fs::write(&single_path, &two_mib_md).expect("seed 2mib");
+
+        let sync_before = document_save_sync_all_count_on_current_thread();
+
+        let mut single_ui_ms = Vec::with_capacity(10);
+        let mut single_total_ms = Vec::with_capacity(10);
+        for run in 0..10 {
+            let mut s = State::default();
+            load_file(&mut s, &single_path);
+            let doc = s.active_document_mut().expect("active doc");
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(1) {
+                edit.text.push_str(&format!(" edit-{run}"));
+            }
+            doc.mark_blocks_modified();
+            let mut tx = Tx::default();
+            let t0 = std::time::Instant::now();
+            save_active_document(&mut s, &mut tx);
+            single_ui_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            s.doc_save_worker.flush();
+            assert!(s.apply_completed_document_saves(&mut tx));
+            single_total_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            assert!(!s.active_document().expect("doc").is_dirty());
+        }
+        single_ui_ms.sort_by(|a, b| a.total_cmp(b));
+        single_total_ms.sort_by(|a, b| a.total_cmp(b));
+        let single_ui_median = single_ui_ms[single_ui_ms.len() / 2];
+        let single_total_median = single_total_ms[single_total_ms.len() / 2];
+
+        let mut multi_paths = Vec::with_capacity(5);
+        for i in 0..5 {
+            let p = dir.path().join(format!("multi-1mib-{i}.md"));
+            std::fs::write(&p, &one_mib_md).expect("seed 1mib");
+            multi_paths.push(p);
+        }
+
+        let mut multi_ui_ms = Vec::with_capacity(10);
+        let mut multi_total_ms = Vec::with_capacity(10);
+        for run in 0..10 {
+            let mut s = State::default();
+            for p in &multi_paths {
+                load_file(&mut s, p);
+            }
+            for tab in &mut s.tabs {
+                if let Some(doc) = tab.as_document_mut() {
+                    if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(1) {
+                        edit.text.push_str(&format!(" edit-{run}"));
+                    }
+                    doc.mark_blocks_modified();
+                }
+            }
+            let mut tx = Tx::default();
+            let t0 = std::time::Instant::now();
+            continue_pending_save_and_close(&mut s, UnsavedConfirmAction::CloseWindow, &mut tx);
+            multi_ui_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            s.doc_save_worker.flush();
+            assert!(s.apply_completed_document_saves(&mut tx));
+            multi_total_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            assert!(s.pending_after_save.is_none());
+        }
+        multi_ui_ms.sort_by(|a, b| a.total_cmp(b));
+        multi_total_ms.sort_by(|a, b| a.total_cmp(b));
+        let multi_ui_median = multi_ui_ms[multi_ui_ms.len() / 2];
+        let multi_total_median = multi_total_ms[multi_total_ms.len() / 2];
+
+        assert_eq!(
+            document_save_sync_all_count_on_current_thread(),
+            sync_before,
+            "benchmark runs must not execute sync_all on UI thread"
+        );
+        eprintln!(
+            "BENCH POST-FIX (median of 10): 2MiB save_active_document ui={single_ui_median:.3}ms total={single_total_median:.3}ms | 5x1MiB continue_pending_save_and_close ui={multi_ui_median:.3}ms total={multi_total_median:.3}ms"
         );
     }
 
