@@ -2851,6 +2851,26 @@ impl State {
         changed
     }
 
+    pub(crate) fn poll_mermaid_preview_debounces(&mut self, now: f64) -> bool {
+        let mut changed = false;
+        for tab in &mut self.tabs {
+            if let Some(doc) = tab.as_document_mut() {
+                changed |= doc.poll_mermaid_preview_debounce(now);
+            }
+        }
+        for (key, slot) in &mut self.other_windows {
+            if !self.window_meta.get(key).is_some_and(|m| m.open) {
+                continue;
+            }
+            for tab in &mut slot.tabs {
+                if let Some(doc) = tab.as_document_mut() {
+                    changed |= doc.poll_mermaid_preview_debounce(now);
+                }
+            }
+        }
+        changed
+    }
+
     pub(crate) fn poll_dirty_reconciles(&mut self, now: f64, tx: &mut Tx) -> bool {
         let changed = self.apply_completed_dirty_reconciles();
         let wake_handle = self.primary_handle.clone();
@@ -3643,6 +3663,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx.wake_after(Duration::from_millis(16));
     }
     let dirty_changed = s.poll_dirty_reconciles(now, tx);
+    let mermaid_changed = s.poll_mermaid_preview_debounces(now);
     s.poll_stale_tab_tear();
     let default_editor_changed = s.poll_default_editor(tx);
     let updater_changed = updater::poll_updater(s, now, tx);
@@ -3650,6 +3671,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         || doc_save_changed
         || image_save_changed
         || dirty_changed
+        || mermaid_changed
         || default_editor_changed
         || updater_changed
 }

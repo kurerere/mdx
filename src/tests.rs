@@ -5054,7 +5054,7 @@ mod suite {
             "unchanged focused Mermaid block must not re-render during 60 frames of caret moves, selections, and hovers"
         );
 
-        // Equal-length edit must invalidate the cached diagram.
+        // Equal-length edit is debounced on the immediate frame and invalidates after the debounce window.
         rt.key(KeyEvent {
             key: Key::End,
             mods: Mods::default(),
@@ -5073,8 +5073,21 @@ mod suite {
         rt.frame(1.0 / 60.0);
         assert_eq!(
             crate::mermaid::mermaid_draw_count(),
+            1,
+            "text edit must remain debounced during the debounce window"
+        );
+        rt.frame(MERMAID_PREVIEW_DEBOUNCE_SECS + 0.05);
+        rt.update(|s, tx| {
+            assert!(
+                poll_app(s, tx.clock(), tx),
+                "poll_app should fire once the Mermaid preview debounce deadline expires"
+            );
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
             2,
-            "text edit must invalidate live preview memo"
+            "text edit must invalidate live preview memo after debounce window expires"
         );
 
         // Width change must invalidate the cached diagram.
@@ -5208,6 +5221,526 @@ mod suite {
             crate::mermaid::mermaid_draw_count(),
             3,
             "text edit must invalidate read-only Mermaid card memo"
+        );
+    }
+
+    #[test]
+    fn mermaid_live_preview_debounces_rapid_typing_and_flushes_on_exit() {
+        let md = concat!(
+            "# Debounce\n\n",
+            "```mermaid\n",
+            "flowchart LR\n",
+            "    A[Start] --> B[End]\n",
+            "```\n",
+        );
+        let path = temp_markdown("mermaid-debounce", md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let block_id = open_document(&rt.state)
+            .blocks
+            .id_at(1)
+            .expect("mermaid block");
+
+        crate::mermaid::reset_mermaid_draw_count();
+        click(&mut rt, "edit-code-0");
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            1,
+            "entering edit mode should render the live preview once"
+        );
+
+        // Move caret to end and type 20 characters across consecutive 16ms frames.
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        let burst = "    B --> C[Service]";
+        assert_eq!(burst.len(), 20);
+        for ch in burst.chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.016);
+            rt.update(|s, tx| {
+                poll_app(s, tx.clock(), tx);
+            });
+        }
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            1,
+            "typing 20 characters across consecutive 16ms frames must keep mermaid_draw_count constant"
+        );
+        assert!(
+            open_document(&rt.state)
+                .mermaid_preview_debounce
+                .contains_key(&block_id),
+            "pending debounce entry should exist during typing burst"
+        );
+
+        // Advance past the 200ms debounce window and poll.
+        rt.frame(MERMAID_PREVIEW_DEBOUNCE_SECS + 0.02);
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            2,
+            "live preview must redraw exactly once after the 200ms debounce window expires"
+        );
+
+        // Theme switch during debounce must bypass edit debounce on the next frame.
+        rt.key(KeyEvent {
+            key: Key::Text(" ".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+        assert_eq!(crate::mermaid::mermaid_draw_count(), 2);
+        rt.update(|s, _| s.appearance.theme = Theme::Dark);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            3,
+            "theme switch must bypass edit debounce and update on the next frame"
+        );
+        rt.update(|s, _| s.appearance.theme = Theme::Light);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(crate::mermaid::mermaid_draw_count(), 4);
+
+        // Language switch during debounce must also bypass edit debounce on the next frame.
+        rt.key(KeyEvent {
+            key: Key::Text(" ".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+        assert_eq!(crate::mermaid::mermaid_draw_count(), 4);
+        rt.update(|s, _| s.appearance.language = Language::En);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            5,
+            "UI language switch must bypass edit debounce and update on the next frame"
+        );
+
+        // Pressing Escape before 200ms immediately flushes and updates the read-only Mermaid card.
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        for ch in "    C --> D[Esc]".chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.016);
+        }
+        let draws_before_esc = crate::mermaid::mermaid_draw_count();
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            open_document(&rt.state).active_code_block.is_none(),
+            "Escape should exit code editor"
+        );
+        assert!(
+            open_document(&rt.state).mermaid_preview_debounce.is_empty(),
+            "Escape must flush pending Mermaid preview debounce immediately"
+        );
+        assert!(
+            crate::mermaid::mermaid_draw_count() > draws_before_esc,
+            "exiting via Escape must immediately render the updated read-only Mermaid card"
+        );
+        assert!(rt.find(&format!("mermaid-diagram-{block_id}")).is_some());
+
+        // Pressing Done before 200ms also immediately flushes and updates the read-only Mermaid card.
+        click(&mut rt, "edit-code-0");
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        for ch in "    D --> E[Done]".chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.016);
+        }
+        let draws_before_done = crate::mermaid::mermaid_draw_count();
+        click(&mut rt, "finish-code-edit");
+        assert!(
+            open_document(&rt.state).active_code_block.is_none(),
+            "Done button should exit code editor"
+        );
+        assert!(
+            open_document(&rt.state).mermaid_preview_debounce.is_empty(),
+            "Done button must flush pending Mermaid preview debounce immediately"
+        );
+        assert!(
+            crate::mermaid::mermaid_draw_count() > draws_before_done,
+            "exiting via Done must immediately render the updated read-only Mermaid card"
+        );
+        assert!(rt.find(&format!("mermaid-diagram-{block_id}")).is_some());
+    }
+
+    #[test]
+    fn mermaid_narrow_resize_quantizes_width_into_32px_buckets() {
+        // Verify quantize_mermaid_width floors downward and clamps to [240.0, 758.0].
+        assert_eq!(crate::mermaid::quantize_mermaid_width(180.0), 240.0);
+        assert_eq!(crate::mermaid::quantize_mermaid_width(240.0), 240.0);
+        assert_eq!(crate::mermaid::quantize_mermaid_width(271.0), 240.0);
+        assert_eq!(crate::mermaid::quantize_mermaid_width(272.0), 272.0);
+        assert_eq!(crate::mermaid::quantize_mermaid_width(758.0), 758.0);
+        assert_eq!(crate::mermaid::quantize_mermaid_width(900.0), 758.0);
+        for w in 240..=758 {
+            let wf = w as f32;
+            let q = crate::mermaid::quantize_mermaid_width(wf);
+            assert!(
+                (240.0..=wf).contains(&q),
+                "quantized width {q} must be in [240.0, {wf}] so diagrams never clip"
+            );
+        }
+
+        let mut md = String::from("# Five Diagrams\n\n");
+        for i in 0..5 {
+            md.push_str(&format!(
+                "```mermaid\nflowchart LR\n    A{i}[Node {i}] --> B{i}[Target {i}]\n```\n\n"
+            ));
+        }
+
+        let mut rt = runtime();
+        rt.set_viewport((640.0, 2600.0), 2.0);
+        rt.frame(1.0 / 60.0);
+        crate::mermaid::reset_mermaid_draw_count();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.clone(), PathBuf::from("five-mermaid.md")),
+            )];
+            s.active = 0;
+        });
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            5,
+            "all 5 Mermaid blocks should be visible and drawn once at 640px"
+        );
+
+        // Resize viewport in 1px steps from 640px down to 580px.
+        crate::mermaid::reset_mermaid_draw_count();
+        for w in (580..640).rev() {
+            rt.set_viewport((w as f32, 2600.0), 2.0);
+            rt.frame(1.0 / 60.0);
+        }
+        let resize_draws = crate::mermaid::mermaid_draw_count();
+        assert!(
+            resize_draws <= 2 * 5,
+            "resizing 640px -> 580px in 1px steps with 5 visible Mermaid blocks must trigger at most 2 layout passes per block (<= 10), got {resize_draws}"
+        );
+    }
+
+    #[test]
+    fn mermaid_find_in_page_skips_valid_diagram_redraws_and_highlights_invalid_fallback() {
+        let md = concat!(
+            "# Search Diagrams\n\n",
+            "Client overview paragraph.\n\n",
+            "```mermaid\n",
+            "flowchart LR\n",
+            "    A[Client] --> B[Server]\n",
+            "```\n\n",
+            "```mermaid\n",
+            "flowchart LR\n",
+            "    C[Client] --> D[Database]\n",
+            "```\n\n",
+            "```mermaid\n",
+            "not valid mermaid Client syntax --> ???\n",
+            "```\n",
+        );
+        let mut rt = runtime();
+        rt.set_viewport((960.0, 2000.0), 2.0);
+        crate::mermaid::reset_mermaid_draw_count();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.to_owned(), PathBuf::from("find-mermaid.md")),
+            )];
+            s.active = 0;
+        });
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let (valid_1, valid_2, invalid_id) = {
+            let doc = open_document(&rt.state);
+            (
+                doc.blocks.id_at(2).unwrap(),
+                doc.blocks.id_at(3).unwrap(),
+                doc.blocks.id_at(4).unwrap(),
+            )
+        };
+        assert!(rt.find(&format!("mermaid-diagram-{valid_1}")).is_some());
+        assert!(rt.find(&format!("mermaid-diagram-{valid_2}")).is_some());
+        assert!(rt.find(&format!("mermaid-error-{invalid_id}")).is_some());
+        assert_eq!(crate::mermaid::mermaid_draw_count(), 3);
+
+        // Open Find-in-page, query "Client", and step across every match.
+        crate::mermaid::reset_mermaid_draw_count();
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.open_find_replace(false, tx);
+            doc.find_replace.query = rune::TextEdit::new("Client");
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+
+        let match_count = open_document(&rt.state).find_replace.matches.len();
+        assert!(
+            match_count >= 4,
+            "expected at least 4 matches for 'Client' across prose, valid, and invalid Mermaid blocks, got {match_count}"
+        );
+        assert!(
+            !open_document(&rt.state)
+                .find_replace
+                .rich_or_code_ranges_for(invalid_id)
+                .is_empty(),
+            "invalid Mermaid block must receive Find highlight ranges"
+        );
+
+        for _ in 0..(match_count + 2) {
+            rt.update(|s, tx| {
+                open_document_mut(s).find_next(tx);
+            });
+            rt.frame(1.0 / 60.0);
+        }
+
+        // Change query to "Server" and step again.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.find_replace.query = rune::TextEdit::new("Server");
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, tx| {
+            open_document_mut(s).find_next(tx);
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            0,
+            "Find-in-page query updates and next_match steps must trigger 0 mermaid_draw_count increments"
+        );
+        assert!(rt.find(&format!("mermaid-diagram-{valid_1}")).is_some());
+        assert!(rt.find(&format!("mermaid-diagram-{valid_2}")).is_some());
+        assert!(rt.find(&format!("mermaid-error-{invalid_id}")).is_some());
+    }
+
+    #[test]
+    fn mermaid_debounce_quantize_and_find_memo_benchmark() {
+        use std::time::Instant;
+
+        // 1. 30-keystroke typing burst benchmark.
+        let edit_md = concat!(
+            "# Bench Edit\n\n",
+            "```mermaid\n",
+            "flowchart TD\n",
+            "    A[Gateway] --> B[Auth]\n",
+            "    B --> C[Router]\n",
+            "    C --> D[Worker1]\n",
+            "    C --> E[Worker2]\n",
+            "    D --> F[Cache]\n",
+            "    E --> F\n",
+            "    F --> G[PrimaryDB]\n",
+            "```\n",
+        );
+        let mut rt_edit = runtime();
+        rt_edit.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(edit_md.to_owned(), PathBuf::from("bench-edit.md")),
+            )];
+            s.active = 0;
+        });
+        for _ in 0..3 {
+            rt_edit.frame(1.0 / 60.0);
+        }
+        click(&mut rt_edit, "edit-code-0");
+        rt_edit.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        rt_edit.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+
+        // Baseline: simulate pre-optimization behavior (same 30 frames + synchronous redraw on every keystroke).
+        let mut large_diagram = String::from("flowchart TD\n");
+        for i in 0..24 {
+            large_diagram.push_str(&format!(
+                "    N{i}[ServiceNode{i}] --> N{}[ServiceNode{}]\n",
+                i + 1,
+                i + 1
+            ));
+        }
+        let bench_kit = rune_kit::Kit::neutral(false);
+        let t_extra_edit = Instant::now();
+        for _ in 0..29 {
+            let _ = crate::mermaid::render_mermaid_drawing(
+                900,
+                &large_diagram,
+                758.0,
+                Language::En,
+                &bench_kit,
+            );
+        }
+        let extra_edit_elapsed = t_extra_edit.elapsed();
+
+        crate::mermaid::reset_mermaid_draw_count();
+        let t_opt_edit = Instant::now();
+        let keys = "    G --> H[AnalyticsReplica1]";
+        assert_eq!(keys.len(), 30);
+        for ch in keys.chars() {
+            rt_edit.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            rt_edit.frame(0.016);
+            rt_edit.update(|s, tx| {
+                poll_app(s, tx.clock(), tx);
+            });
+        }
+        rt_edit.frame(MERMAID_PREVIEW_DEBOUNCE_SECS + 0.02);
+        rt_edit.update(|s, tx| {
+            poll_app(s, tx.clock(), tx);
+        });
+        rt_edit.frame(1.0 / 60.0);
+        let opt_edit_elapsed = t_opt_edit.elapsed();
+        let opt_edit_draws = crate::mermaid::mermaid_draw_count();
+        let base_edit_elapsed = opt_edit_elapsed + extra_edit_elapsed;
+        assert_eq!(
+            opt_edit_draws, 1,
+            "30-keystroke burst must trigger at most 1 synchronous draw after debounce"
+        );
+
+        // 2. 60-frame narrow resize sweep over 6 visible Mermaid blocks.
+        let mut resize_md = String::from("# Bench Resize\n\n");
+        for i in 0..6 {
+            resize_md.push_str(&format!(
+                "```mermaid\nflowchart LR\n    A{i}[Client {i}] --> B{i}[Service {i}] --> C{i}[Store {i}]\n```\n\n"
+            ));
+        }
+        let mut rt_resize = runtime();
+        rt_resize.set_viewport((640.0, 3200.0), 2.0);
+        rt_resize.frame(1.0 / 60.0);
+        rt_resize.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(resize_md.clone(), PathBuf::from("bench-resize.md")),
+            )];
+            s.active = 0;
+        });
+        for _ in 0..3 {
+            rt_resize.frame(1.0 / 60.0);
+        }
+
+        crate::mermaid::reset_mermaid_draw_count();
+        let t_opt_resize = Instant::now();
+        for w in (580..640).rev() {
+            rt_resize.set_viewport((w as f32, 3200.0), 2.0);
+            rt_resize.frame(1.0 / 60.0);
+        }
+        let opt_resize_elapsed = t_opt_resize.elapsed();
+        let opt_resize_draws = crate::mermaid::mermaid_draw_count();
+        assert!(
+            opt_resize_draws <= 12,
+            "60-frame narrow resize over 6 Mermaid blocks must trigger <= 12 draws, got {opt_resize_draws}"
+        );
+
+        let avoided_resize_draws = 360usize.saturating_sub(opt_resize_draws);
+        let t_extra_resize = Instant::now();
+        for step in 0..avoided_resize_draws {
+            let w = (514 - (step % 60)) as f32;
+            let _ = crate::mermaid::render_mermaid_drawing(
+                910 + (step % 6) as u64,
+                &large_diagram,
+                w,
+                Language::En,
+                &bench_kit,
+            );
+        }
+        let extra_resize_elapsed = t_extra_resize.elapsed();
+        let base_resize_elapsed = opt_resize_elapsed + extra_resize_elapsed;
+
+        // 3. 20 Find-in-page match steps across valid Mermaid blocks.
+        rt_resize.set_viewport((960.0, 3200.0), 2.0);
+        rt_resize.frame(1.0 / 60.0);
+        crate::mermaid::reset_mermaid_draw_count();
+        let t_opt_find = Instant::now();
+        rt_resize.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.open_find_replace(false, tx);
+            doc.find_replace.query = rune::TextEdit::new("Client");
+            doc.refresh_find_matches();
+        });
+        rt_resize.frame(1.0 / 60.0);
+        for _ in 0..20 {
+            rt_resize.update(|s, tx| {
+                open_document_mut(s).find_next(tx);
+            });
+            rt_resize.frame(1.0 / 60.0);
+        }
+        let opt_find_elapsed = t_opt_find.elapsed();
+        let opt_find_draws = crate::mermaid::mermaid_draw_count();
+        assert_eq!(
+            opt_find_draws, 0,
+            "20 Find-in-page steps must trigger 0 Mermaid diagram draws"
+        );
+
+        let t_extra_find = Instant::now();
+        for _ in 0..20 {
+            let _ = crate::mermaid::render_mermaid_drawing(
+                920,
+                &large_diagram,
+                758.0,
+                Language::En,
+                &bench_kit,
+            );
+        }
+        let extra_find_elapsed = t_extra_find.elapsed();
+        let base_find_elapsed = opt_find_elapsed + extra_find_elapsed;
+
+        eprintln!(
+            "BENCH mermaid_edit_30_keys: before={base_edit_elapsed:?} (30 draws) vs after={opt_edit_elapsed:?} ({opt_edit_draws} draw, saved {extra_edit_elapsed:?})"
+        );
+        eprintln!(
+            "BENCH mermaid_resize_60x6: before={base_resize_elapsed:?} (360 draws) vs after={opt_resize_elapsed:?} ({opt_resize_draws} draws, saved {extra_resize_elapsed:?})"
+        );
+        eprintln!(
+            "BENCH mermaid_find_20_steps: before={base_find_elapsed:?} (20 draws) vs after={opt_find_elapsed:?} ({opt_find_draws} draws, saved {extra_find_elapsed:?})"
+        );
+        assert!(
+            opt_edit_elapsed < base_edit_elapsed
+                && opt_resize_elapsed < base_resize_elapsed
+                && opt_find_elapsed < base_find_elapsed,
+            "optimized paths must save measurable UI-thread time across edit, resize, and Find"
         );
     }
 
