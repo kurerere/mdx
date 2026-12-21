@@ -211,6 +211,63 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, overlays: &mut Vec<El>) {
         .build(k, overlays);
 }
 
+pub(crate) fn recovery_prompt_dialog(s: &State, k: &Kit, overlays: &mut Vec<El>) {
+    let Some(prompt) = &s.recovery_prompt else {
+        return;
+    };
+    let lang = s.appearance.language;
+    let t = strings(lang);
+    let has_conflicts = !prompt.conflicts.is_empty();
+    let conflict_names = prompt.conflict_names();
+    let desc = i18n::recovery_prompt_description(
+        lang,
+        prompt.untitled_count(),
+        prompt.clean_file_count(),
+        &conflict_names,
+    );
+    let (discard_label, accept_label) = if has_conflicts {
+        (t.recovery_keep_disk, t.recovery_apply_recovered)
+    } else {
+        (t.recovery_discard_drafts, t.recovery_keep_recovered)
+    };
+
+    let footer = row()
+        .gap(8.0)
+        .center_y()
+        .child(
+            Button::new(discard_label)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.discard_recovery_prompt(tx);
+                })
+                .build(k)
+                .key("recovery-prompt-discard"),
+        )
+        .child(
+            Button::new(accept_label)
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.accept_recovery_prompt(tx);
+                })
+                .build(k)
+                .key("recovery-prompt-accept"),
+        );
+
+    Dialog::new("recovery-prompt", t.recovery_prompt_title)
+        .open(true)
+        .width(440.0)
+        .fit()
+        .description(desc)
+        .close_label(discard_label)
+        .on_close_tx(|s: &mut State, tx: &mut Tx| {
+            s.discard_recovery_prompt(tx);
+        })
+        .footer(footer)
+        .build(k, overlays);
+}
+
 pub(crate) fn tab_bar(
     s: &State,
     insets: ChromeInsets,

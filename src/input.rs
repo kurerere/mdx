@@ -20,6 +20,7 @@ pub(crate) fn toggle_document_mode(s: &mut State) {
             }
             DocumentMode::Source => document.switch_to_preview(),
         }
+        s.mark_session_manifest_dirty();
     }
     if switched_to_source && s.sidebar_mode == SidebarMode::Outline {
         s.sidebar_open = false;
@@ -51,7 +52,11 @@ pub(crate) fn toggle_outline(s: &mut State, tx: &mut Tx) {
 }
 
 pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.updater.has_open_dialog() || s.unsaved_confirm.is_some() || s.save_conflict.is_some() {
+    if s.updater.has_open_dialog()
+        || s.unsaved_confirm.is_some()
+        || s.save_conflict.is_some()
+        || s.recovery_prompt.is_some()
+    {
         return false;
     }
 

@@ -896,6 +896,8 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         save_conflict_dialog(s, &k, &mut overlays);
     } else if s.unsaved_confirm.is_some() {
         unsaved_confirm_dialog(s, &k, &mut overlays);
+    } else if s.recovery_prompt.is_some() {
+        recovery_prompt_dialog(s, &k, &mut overlays);
     } else if s.settings.is_some() {
         settings_dialog(s, &k, cx.system_dark(), viewport, &mut overlays);
     } else {
