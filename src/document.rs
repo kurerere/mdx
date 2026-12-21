@@ -31,6 +31,7 @@ pub(crate) const COLLAPSED_PREVIEW_LINES: usize = 14;
 pub(crate) const INLINE_FINGERPRINT_MAX_BLOCKS: usize = 64;
 pub(crate) const INLINE_FINGERPRINT_MAX_BYTES: usize = 8 * 1024;
 pub(crate) const DIRTY_RECONCILE_DEBOUNCE_SECS: f64 = 0.35;
+pub(crate) const MAX_INCREMENTAL_SOURCE_WINDOW_BYTES: usize = 64 * 1024;
 pub(crate) const MERMAID_PREVIEW_DEBOUNCE_SECS: f64 = 0.200;
 
 #[derive(Clone, Copy, Debug)]
@@ -634,11 +635,21 @@ pub(crate) struct OpenDocument {
     pub(crate) dirty_reconcile_in_flight: Option<(u64, u64)>,
     pub(crate) dirty_reconcile_gen: u64,
     pub(crate) reload_gen: u64,
+    pub(crate) recovery_id: String,
+    pub(crate) auto_save_at: Option<f64>,
+    pub(crate) auto_save_in_flight_rev: Option<u64>,
+    pub(crate) auto_save_conflict_rev: Option<u64>,
+    pub(crate) recovery_snapshot_at: Option<f64>,
+    pub(crate) recovery_written_rev: Option<u64>,
     pub(crate) history: history::DocumentHistory,
     pub(crate) pending_edit_snapshot: Option<PendingEditSnapshot>,
     pub(crate) pending_source_snapshot: Option<SourceSnapshot>,
     pub(crate) source_unfocused_top_rev: Option<u64>,
     pub(crate) find_replace: FindReplaceState,
+    #[cfg(test)]
+    full_find_scan_count: usize,
+    #[cfg(test)]
+    incremental_source_find_scan_count: usize,
 }
 
 impl OpenDocument {
@@ -724,11 +735,21 @@ impl OpenDocument {
             dirty_reconcile_in_flight: None,
             dirty_reconcile_gen: 0,
             reload_gen: 0,
+            recovery_id: crate::session::alloc_recovery_id(),
+            auto_save_at: None,
+            auto_save_in_flight_rev: None,
+            auto_save_conflict_rev: None,
+            recovery_snapshot_at: None,
+            recovery_written_rev: None,
             history: history::DocumentHistory::default(),
             pending_edit_snapshot: None,
             pending_source_snapshot: None,
             source_unfocused_top_rev: None,
             find_replace: FindReplaceState::default(),
+            #[cfg(test)]
+            full_find_scan_count: 0,
+            #[cfg(test)]
+            incremental_source_find_scan_count: 0,
         };
         match doc.mode {
             DocumentMode::Preview => doc.refresh_block_metadata(),
@@ -1887,29 +1908,34 @@ impl OpenDocument {
     pub(crate) fn commit_source_snapshot_with_coalesce(&mut self, coalesce: bool) {
         let before_rev = self.edit_rev;
         let prev = self.pending_source_snapshot.take();
-        self.mark_source_modified();
+        self.mark_source_modified_without_find_sync();
         let after_anchor = self.edit.anchor.min(self.edit.text.len());
         let after_caret = self.edit.focus.min(self.edit.text.len());
         let Some(prev) = prev else {
+            self.sync_find_matches();
             return;
         };
         if prev.rev != before_rev {
+            self.sync_find_matches();
             return;
         }
         let before_window_end = prev.window_start + prev.window.len();
         let before_suffix_len = prev.before_len.saturating_sub(before_window_end);
         let after_len = self.edit.text.len();
         let Some(after_window_end) = after_len.checked_sub(before_suffix_len) else {
+            self.sync_find_matches();
             return;
         };
         if after_window_end < prev.window_start
             || !self.edit.text.is_char_boundary(prev.window_start)
             || !self.edit.text.is_char_boundary(after_window_end)
         {
+            self.sync_find_matches();
             return;
         }
         let after_window = &self.edit.text[prev.window_start..after_window_end];
         if after_window.len() < prev.prefix_guard_len + prev.suffix_guard_len {
+            self.sync_find_matches();
             return;
         }
         let before_bytes = prev.window.as_bytes();
@@ -1917,18 +1943,22 @@ impl OpenDocument {
         if prev.prefix_guard_len > 0
             && after_bytes[..prev.prefix_guard_len] != before_bytes[..prev.prefix_guard_len]
         {
+            self.sync_find_matches();
             return;
         }
         if prev.suffix_guard_len > 0
             && after_bytes[after_bytes.len() - prev.suffix_guard_len..]
                 != before_bytes[before_bytes.len() - prev.suffix_guard_len..]
         {
+            self.sync_find_matches();
             return;
         }
         let (local_start, removed, inserted) =
             history::diff_source_text(&prev.window, after_window);
+        let start = prev.window_start + local_start;
+        let old_len = removed.len();
+        let new_len = inserted.len();
         if !removed.is_empty() || !inserted.is_empty() {
-            let start = prev.window_start + local_start;
             self.history.push(history::HistoryEntry {
                 before_rev,
                 after_rev: self.edit_rev,
@@ -1949,6 +1979,7 @@ impl OpenDocument {
                 timestamp_ms: now_ms(),
             });
         }
+        self.sync_find_matches_for_source_delta(start, old_len, new_len);
     }
 
     pub(crate) fn record_source_delta(
@@ -1962,7 +1993,9 @@ impl OpenDocument {
     ) {
         let before_rev = self.edit_rev;
         self.pending_source_snapshot = None;
-        self.mark_source_modified();
+        self.mark_source_modified_without_find_sync();
+        let old_len = removed.len();
+        let new_len = inserted.len();
         if removed != inserted {
             self.history.push(history::HistoryEntry {
                 before_rev,
@@ -1984,6 +2017,7 @@ impl OpenDocument {
                 timestamp_ms: now_ms(),
             });
         }
+        self.sync_find_matches_for_source_delta(start, old_len, new_len);
     }
 
     pub(crate) fn replace_source_range(
@@ -2307,6 +2341,7 @@ impl OpenDocument {
         };
         let mut bumped_block_ids = Vec::new();
         let mut fast_path_block: Option<(u64, bool)> = None;
+        let mut fast_path_source_delta: Option<(usize, usize, usize)> = None;
         match (self.mode, &entry.op) {
             (
                 DocumentMode::Preview,
@@ -2527,6 +2562,7 @@ impl OpenDocument {
                     .text
                     .floor_char_boundary(self.edit.focus.min(self.edit.text.len()));
                 self.edit.set_caret(clamped);
+                fast_path_source_delta = Some((*start, remove_len, insert.len()));
             }
             _ => return false,
         }
@@ -2561,6 +2597,8 @@ impl OpenDocument {
         self.refresh_dirty_after_edit();
         if let Some((block_id, _)) = fast_path_block {
             self.sync_find_matches_for_block(block_id);
+        } else if let Some((start, old_len, new_len)) = fast_path_source_delta {
+            self.sync_find_matches_for_source_delta(start, old_len, new_len);
         } else {
             self.sync_find_matches();
         }
@@ -2670,7 +2708,6 @@ impl OpenDocument {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn switch_to_preview(&mut self) {
         self.switch_to_preview_impl(None);
     }
@@ -2788,11 +2825,15 @@ impl OpenDocument {
         self.sync_find_matches_for_block(block_id);
     }
 
-    pub(crate) fn mark_source_modified(&mut self) {
+    fn mark_source_modified_without_find_sync(&mut self) {
         self.copied_block = None;
         self.edit_rev = self.edit_rev.wrapping_add(1);
         self.refresh_source_headings();
         self.refresh_dirty_after_edit();
+    }
+
+    pub(crate) fn mark_source_modified(&mut self) {
+        self.mark_source_modified_without_find_sync();
         self.sync_find_matches();
     }
 
@@ -4482,14 +4523,40 @@ impl OpenDocument {
         }
     }
 
+    pub(crate) fn sync_find_matches_for_source_delta(
+        &mut self,
+        start: usize,
+        old_len: usize,
+        new_len: usize,
+    ) {
+        if self.find_replace.open {
+            self.refresh_find_matches_for_source_delta(start, old_len, new_len);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn full_find_scan_count(&self) -> usize {
+        self.full_find_scan_count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn incremental_source_find_scan_count(&self) -> usize {
+        self.incremental_source_find_scan_count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_find_scan_counts(&mut self) {
+        self.full_find_scan_count = 0;
+        self.incremental_source_find_scan_count = 0;
+        self.find_replace.reset_prepared_query_build_count();
+    }
+
     pub(crate) fn refresh_find_matches(&mut self) {
-        let prepared = PreparedQuery::new(
-            &self.find_replace.query.text,
-            self.find_replace.case_sensitive,
-            self.find_replace.whole_word,
-            self.find_replace.use_regex,
-        );
-        self.find_replace.regex_error = prepared.regex_error().map(str::to_owned);
+        #[cfg(test)]
+        {
+            self.full_find_scan_count += 1;
+        }
+        let prepared = self.find_replace.ensure_prepared_query();
         let mut matches = Vec::new();
         if !prepared.is_empty() {
             match self.mode {
@@ -4504,7 +4571,7 @@ impl OpenDocument {
                             prepared.raw_slice_might_match(raw, allow_inline_fallback)
                         },
                         |block_index, block| {
-                            collect_block_matches(block_index, block, &prepared, &mut matches);
+                            collect_block_matches(block_index, block, prepared, &mut matches);
                         },
                     );
                 }
@@ -4514,21 +4581,89 @@ impl OpenDocument {
         self.find_replace.bump_rev();
     }
 
-    pub(crate) fn refresh_find_matches_for_block(&mut self, block_id: u64) {
-        if self.mode != DocumentMode::Preview {
+    pub(crate) fn refresh_find_matches_for_source_delta(
+        &mut self,
+        start: usize,
+        old_len: usize,
+        new_len: usize,
+    ) {
+        if self.mode != DocumentMode::Source {
             self.refresh_find_matches();
             return;
         }
-        let prepared = PreparedQuery::new(
-            &self.find_replace.query.text,
-            self.find_replace.case_sensitive,
-            self.find_replace.whole_word,
-            self.find_replace.use_regex,
-        );
-        self.find_replace.regex_error = prepared.regex_error().map(str::to_owned);
+        if self.find_replace.use_regex || !self.find_replace.has_matching_cached_query() {
+            self.refresh_find_matches();
+            return;
+        }
+        if self
+            .find_replace
+            .matches
+            .first()
+            .is_some_and(|m| !matches!(m, MatchLocation::Source { .. }))
+        {
+            self.refresh_find_matches();
+            return;
+        }
+        let Some(new_end) = start.checked_add(new_len) else {
+            self.refresh_find_matches();
+            return;
+        };
+        let text_len = self.edit.text.len();
+        if new_end > text_len
+            || !self.edit.text.is_char_boundary(start)
+            || !self.edit.text.is_char_boundary(new_end)
+        {
+            self.refresh_find_matches();
+            return;
+        }
+
+        let prepared = self.find_replace.ensure_prepared_query();
         if prepared.is_empty() {
-            self.find_replace.clear_matches();
+            self.find_replace.matches.clear();
+            self.find_replace.current = 0;
             self.find_replace.bump_rev();
+            return;
+        }
+        if prepared.has_newline() {
+            self.refresh_find_matches();
+            return;
+        }
+
+        let bytes = self.edit.text.as_bytes();
+        let window_start = bytes[..start]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |nl| nl + 1);
+        let window_end = bytes[new_end..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(text_len, |rel| new_end + rel);
+        if window_end - window_start > MAX_INCREMENTAL_SOURCE_WINDOW_BYTES {
+            self.refresh_find_matches();
+            return;
+        }
+        let Some(old_window_end) = (window_end - new_len).checked_add(old_len) else {
+            self.refresh_find_matches();
+            return;
+        };
+        let delta = new_len as isize - old_len as isize;
+        let window_matches = prepared.find_matches(&self.edit.text[window_start..window_end]);
+        #[cfg(test)]
+        {
+            self.incremental_source_find_scan_count += 1;
+        }
+        self.find_replace.splice_source_matches(
+            window_start,
+            old_window_end,
+            delta,
+            window_matches,
+        );
+        self.find_replace.bump_rev();
+    }
+
+    pub(crate) fn refresh_find_matches_for_block(&mut self, block_id: u64) {
+        if self.mode != DocumentMode::Preview {
+            self.refresh_find_matches();
             return;
         }
         let Some(block_index) = self.blocks.position_by_id(block_id) else {
@@ -4544,12 +4679,18 @@ impl OpenDocument {
             self.refresh_find_matches();
             return;
         }
+        let prepared = self.find_replace.ensure_prepared_query();
+        if prepared.is_empty() {
+            self.find_replace.clear_matches();
+            self.find_replace.bump_rev();
+            return;
+        }
 
         let mut block_matches = Vec::new();
         self.blocks.visit_searchable_block(
             block_index,
             |raw, allow_inline_fallback| prepared.raw_slice_might_match(raw, allow_inline_fallback),
-            |block| collect_block_matches(block_index, block, &prepared, &mut block_matches),
+            |block| collect_block_matches(block_index, block, prepared, &mut block_matches),
         );
 
         self.find_replace
@@ -4656,14 +4797,15 @@ impl OpenDocument {
                     return false;
                 }
                 let min_next = range.start + rep_len;
-                self.find_replace.current = self
-                    .find_replace
-                    .matches
-                    .iter()
-                    .position(
-                        |m| matches!(m, MatchLocation::Source { range: r } if r.start >= min_next),
-                    )
-                    .unwrap_or(0);
+                let next_idx = self.find_replace.matches.partition_point(|m| match m {
+                    MatchLocation::Source { range: r } => r.start < min_next,
+                    _ => false,
+                });
+                self.find_replace.current = if next_idx < self.find_replace.matches.len() {
+                    next_idx
+                } else {
+                    0
+                };
                 self.find_replace.bump_rev();
                 self.scroll_to_current_find_match(tx);
                 true
@@ -5140,8 +5282,45 @@ impl OpenDocument {
         self.dirty_reconcile_pending = false;
         self.dirty_reconcile_at = None;
         self.dirty_reconcile_in_flight = None;
+        self.auto_save_at = None;
+        self.auto_save_in_flight_rev = None;
+        self.auto_save_conflict_rev = None;
+        self.recovery_snapshot_at = None;
+        self.recovery_written_rev = None;
         self.sync_find_matches();
         retired
+    }
+
+    pub(crate) fn apply_recovered_contents(
+        &mut self,
+        recovered: String,
+        disk_fingerprint: ContentFingerprint,
+    ) {
+        let text_scale = self.cached_text_scale;
+        let prepared =
+            PreparedReload::from_contents(recovered, self.mode, self.next_block_id, text_scale);
+        let _ = self.apply_prepared_reload_for_scale(prepared, text_scale);
+        self.saved_fingerprint = disk_fingerprint;
+        self.saved_rev = None;
+        self.cached_dirty = true;
+        self.dirty_reconcile_pending = false;
+        self.dirty_reconcile_at = None;
+        self.dirty_reconcile_in_flight = None;
+        self.auto_save_at = None;
+        self.auto_save_in_flight_rev = None;
+        self.auto_save_conflict_rev = None;
+        self.recovery_snapshot_at = None;
+        self.recovery_written_rev = Some(self.edit_rev);
+    }
+
+    pub(crate) fn set_mode_for_restore(&mut self, mode: DocumentMode) {
+        if self.mode == mode {
+            return;
+        }
+        match mode {
+            DocumentMode::Source => self.switch_to_source(),
+            DocumentMode::Preview => self.switch_to_preview(),
+        }
     }
 
     pub(crate) fn blank() -> Self {
@@ -5305,7 +5484,7 @@ pub(crate) fn find_code_block_mut(blocks: &mut BlockStore, block_id: u64) -> Opt
 fn collect_block_matches(
     block_index: usize,
     block: SearchableBlock<'_>,
-    prepared: &PreparedQuery<'_>,
+    prepared: &PreparedQuery,
     out: &mut Vec<MatchLocation>,
 ) {
     match block {
