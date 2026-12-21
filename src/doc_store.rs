@@ -3584,7 +3584,7 @@ mod tests {
         let mut store = BlockStore::from_markdown(md, &mut next_id);
         assert_eq!(store.len(), 300);
 
-        let q1 = crate::find_replace::PreparedQuery::new("mark", false, false);
+        let q1 = crate::find_replace::PreparedQuery::new("mark", false, false, false);
         let mut hits1 = 0usize;
         store.for_each_searchable_block(
             |raw, allow| q1.raw_slice_might_match(raw, allow),
@@ -3600,7 +3600,7 @@ mod tests {
 
         // Second search must reuse the plain-text search cache with zero new materializations.
         store.reset_raw_materialization_count();
-        let q2 = crate::find_replace::PreparedQuery::new("markdown", false, false);
+        let q2 = crate::find_replace::PreparedQuery::new("markdown", false, false, false);
         let mut hits2 = 0usize;
         store.for_each_searchable_block(
             |raw, allow| q2.raw_slice_might_match(raw, allow),
@@ -4067,7 +4067,7 @@ mod tests {
 
         for query in ["zzz_nonexistent_query", "q"] {
             store.reset_raw_materialization_count();
-            let q = crate::find_replace::PreparedQuery::new(query, false, false);
+            let q = crate::find_replace::PreparedQuery::new(query, false, false, false);
             let mut hits = 0usize;
             store.for_each_searchable_block(
                 |raw, allow| q.raw_slice_might_match(raw, allow),
@@ -4113,7 +4113,7 @@ mod tests {
         let cap = 200usize;
         store.set_search_cache_max_bytes(cap);
 
-        let q = crate::find_replace::PreparedQuery::new("payload", false, false);
+        let q = crate::find_replace::PreparedQuery::new("payload", false, false, false);
         // Visit blocks 0, 1, 2 (fits in cap).
         for idx in 0..3 {
             store.visit_searchable_block(
@@ -4318,8 +4318,12 @@ mod tests {
                     let mut id_full = 1u64;
                     let store_full = BlockStore::from_markdown(md.to_owned(), &mut id_full);
 
-                    let q =
-                        crate::find_replace::PreparedQuery::new(query, case_sensitive, whole_word);
+                    let q = crate::find_replace::PreparedQuery::new(
+                        query,
+                        case_sensitive,
+                        whole_word,
+                        false,
+                    );
                     let collect = |store: &BlockStore, use_prefilter: bool| {
                         let mut out = Vec::new();
                         store.for_each_searchable_block(
