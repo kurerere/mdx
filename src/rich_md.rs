@@ -268,6 +268,12 @@ pub(crate) enum EditorBlock {
         id: u64,
         raw: String,
     },
+    Image {
+        id: u64,
+        alt: String,
+        url: String,
+        title: Option<String>,
+    },
 }
 
 impl EditorBlock {
@@ -277,7 +283,8 @@ impl EditorBlock {
             | Self::Code { id, .. }
             | Self::Table { id, .. }
             | Self::Rule { id }
-            | Self::Html { id, .. } => *id,
+            | Self::Html { id, .. }
+            | Self::Image { id, .. } => *id,
         }
     }
 
@@ -288,6 +295,7 @@ impl EditorBlock {
             Self::Table { .. } => "⊞",
             Self::Rule { .. } => "—",
             Self::Html { .. } => "H",
+            Self::Image { .. } => "IMG",
         }
     }
 
@@ -334,6 +342,14 @@ impl EditorBlock {
                 id,
                 raw: raw.clone(),
             },
+            Self::Image {
+                alt, url, title, ..
+            } => Self::Image {
+                id,
+                alt: alt.clone(),
+                url: url.clone(),
+                title: title.clone(),
+            },
         }
     }
 
@@ -344,6 +360,7 @@ impl EditorBlock {
             Self::Table { .. } => BlockKindTag::Table,
             Self::Rule { .. } => BlockKindTag::Rule,
             Self::Html { .. } => BlockKindTag::Html,
+            Self::Image { .. } => BlockKindTag::Image,
         }
     }
 }
@@ -355,6 +372,7 @@ pub(crate) enum BlockKindTag {
     Table,
     Rule,
     Html,
+    Image,
 }
 
 impl BlockKindTag {
@@ -365,6 +383,118 @@ impl BlockKindTag {
             Self::Table => (10.0, 14.0),
             Self::Rule => (20.0, 20.0),
             Self::Html => (4.0, 10.0),
+            Self::Image => (10.0, 14.0),
+        }
+    }
+}
+
+pub(crate) fn format_markdown_image(alt: &str, url: &str, title: Option<&str>) -> String {
+    let dest = if url.chars().any(char::is_whitespace) || url.contains('(') || url.contains(')') {
+        format!("<{url}>")
+    } else {
+        url.to_owned()
+    };
+    if let Some(title) = title.filter(|t| !t.is_empty()) {
+        let escaped_title = title.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("![{alt}]({dest} \"{escaped_title}\")")
+    } else {
+        format!("![{alt}]({dest})")
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) enum StandaloneImageState {
+    #[default]
+    Inactive,
+    Empty,
+    InImage {
+        url: String,
+        title: Option<String>,
+        alt: String,
+    },
+    Complete {
+        url: String,
+        title: Option<String>,
+        alt: String,
+    },
+    NotStandalone,
+}
+
+impl StandaloneImageState {
+    pub(crate) fn begin_paragraph(&mut self, is_plain_paragraph: bool) {
+        *self = if is_plain_paragraph {
+            Self::Empty
+        } else {
+            Self::Inactive
+        };
+    }
+
+    pub(crate) fn on_image_start(&mut self, url: &str, title: &str) {
+        match self {
+            Self::Empty => {
+                *self = Self::InImage {
+                    url: url.to_owned(),
+                    title: (!title.is_empty()).then(|| title.to_owned()),
+                    alt: String::new(),
+                };
+            }
+            Self::Inactive => {}
+            _ => *self = Self::NotStandalone,
+        }
+    }
+
+    pub(crate) fn on_image_end(&mut self, remaining_img_depth: usize) {
+        if remaining_img_depth == 0
+            && let Self::InImage { url, title, alt } = std::mem::take(self)
+        {
+            *self = Self::Complete { url, title, alt };
+        }
+    }
+
+    pub(crate) fn on_other_inline_tag(&mut self) {
+        if !matches!(self, Self::Inactive | Self::InImage { .. }) {
+            *self = Self::NotStandalone;
+        }
+    }
+
+    pub(crate) fn on_text(&mut self, text: &str) {
+        match self {
+            Self::InImage { alt, .. } => alt.push_str(text),
+            Self::Empty | Self::Complete { .. } if !text.trim().is_empty() => {
+                *self = Self::NotStandalone;
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn on_code(&mut self, code: &str) {
+        match self {
+            Self::InImage { alt, .. } => alt.push_str(code),
+            Self::Empty | Self::Complete { .. } => *self = Self::NotStandalone,
+            _ => {}
+        }
+    }
+
+    pub(crate) fn on_break(&mut self) {
+        if let Self::InImage { alt, .. } = self {
+            alt.push(' ');
+        }
+    }
+
+    pub(crate) fn on_inline_html(&mut self) {
+        if matches!(self, Self::Empty | Self::Complete { .. }) {
+            *self = Self::NotStandalone;
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        *self = Self::Inactive;
+    }
+
+    pub(crate) fn take_complete(&mut self) -> Option<(String, String, Option<String>)> {
+        match std::mem::take(self) {
+            Self::Complete { alt, url, title } => Some((alt, url, title)),
+            _ => None,
         }
     }
 }
@@ -1026,6 +1156,7 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
     let mut cur_marks: Vec<MarkRange> = Vec::new();
     let mut inline_stack: Vec<InlineOpen> = Vec::new();
     let mut img_depth = 0usize;
+    let mut standalone_img = StandaloneImageState::Inactive;
 
     let flush_rich = |blocks: &mut Vec<EditorBlock>,
                       kind: RichBlockKind,
@@ -1229,6 +1360,7 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                             RichBlockKind::Paragraph
                         };
                         in_text_container = Some(kind);
+                        standalone_img.begin_paragraph(kind == RichBlockKind::Paragraph);
                     }
                     Tag::CodeBlock(cb_kind) => {
                         if let Some(pending_kind) = in_text_container.take()
@@ -1307,6 +1439,7 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                             &mut task_for_item,
                             &mut item_emitted_primary,
                         );
+                        standalone_img.on_other_inline_tag();
                         inline_stack.push(InlineOpen::Bold(cur_text.len()));
                     }
                     Tag::Emphasis => {
@@ -1316,6 +1449,7 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                             &mut task_for_item,
                             &mut item_emitted_primary,
                         );
+                        standalone_img.on_other_inline_tag();
                         inline_stack.push(InlineOpen::Italic(cur_text.len()));
                     }
                     Tag::Strikethrough => {
@@ -1325,6 +1459,7 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                             &mut task_for_item,
                             &mut item_emitted_primary,
                         );
+                        standalone_img.on_other_inline_tag();
                         inline_stack.push(InlineOpen::Strike(cur_text.len()));
                     }
                     Tag::Link { dest_url, .. } => {
@@ -1334,15 +1469,19 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                             &mut task_for_item,
                             &mut item_emitted_primary,
                         );
+                        standalone_img.on_other_inline_tag();
                         inline_stack.push(InlineOpen::Link(cur_text.len(), dest_url.into_string()));
                     }
-                    Tag::Image { dest_url, .. } => {
+                    Tag::Image {
+                        dest_url, title, ..
+                    } => {
                         ensure_list_container(
                             &mut in_text_container,
                             &list_stack,
                             &mut task_for_item,
                             &mut item_emitted_primary,
                         );
+                        standalone_img.on_image_start(dest_url.as_ref(), title.as_ref());
                         img_depth += 1;
                         inline_stack
                             .push(InlineOpen::Image(cur_text.len(), dest_url.into_string()));
@@ -1382,6 +1521,7 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                     }
                     TagEnd::Image => {
                         img_depth = img_depth.saturating_sub(1);
+                        standalone_img.on_image_end(img_depth);
                         if let Some(InlineOpen::Image(s, url)) = inline_stack.pop() {
                             let alt = cur_text[s..].to_owned();
                             cur_text.truncate(s);
@@ -1390,14 +1530,31 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                     }
                     TagEnd::Heading(_) | TagEnd::Paragraph => {
                         if let Some(kind) = in_text_container.take() {
-                            flush_rich(
-                                &mut blocks,
-                                kind,
-                                &mut cur_text,
-                                &mut cur_marks,
-                                &mut inline_stack,
-                                &mut alloc_id,
-                            );
+                            if kind == RichBlockKind::Paragraph
+                                && let Some((alt, url, title)) = standalone_img.take_complete()
+                            {
+                                cur_text.clear();
+                                cur_marks.clear();
+                                inline_stack.clear();
+                                blocks.push(EditorBlock::Image {
+                                    id: alloc_id(),
+                                    alt,
+                                    url,
+                                    title,
+                                });
+                            } else {
+                                standalone_img.reset();
+                                flush_rich(
+                                    &mut blocks,
+                                    kind,
+                                    &mut cur_text,
+                                    &mut cur_marks,
+                                    &mut inline_stack,
+                                    &mut alloc_id,
+                                );
+                            }
+                        } else {
+                            standalone_img.reset();
                         }
                     }
                     TagEnd::Item => {
@@ -1468,6 +1625,7 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                     &mut task_for_item,
                     &mut item_emitted_primary,
                 );
+                standalone_img.on_text(&t);
                 cur_text.push_str(&t);
             }
             Event::Code(code) => {
@@ -1477,6 +1635,7 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                     &mut task_for_item,
                     &mut item_emitted_primary,
                 );
+                standalone_img.on_code(&code);
                 if img_depth > 0 {
                     cur_text.push_str(&code);
                 } else {
@@ -1494,6 +1653,7 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                     &mut task_for_item,
                     &mut item_emitted_primary,
                 );
+                standalone_img.on_inline_html();
                 if is_html_br(&html) {
                     if !cur_text.is_empty() {
                         cur_text.push('\n');
@@ -1503,6 +1663,7 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                 }
             }
             Event::SoftBreak | Event::HardBreak => {
+                standalone_img.on_break();
                 if !cur_text.is_empty() {
                     cur_text.push('\n');
                 }
@@ -1656,6 +1817,11 @@ pub(crate) fn write_editor_block_markdown<W: std::fmt::Write>(
         }
         EditorBlock::Html { raw, .. } => {
             out.write_str(raw)?;
+        }
+        EditorBlock::Image {
+            alt, url, title, ..
+        } => {
+            out.write_str(&format_markdown_image(alt, url, title.as_deref()))?;
         }
     }
     Ok(())

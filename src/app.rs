@@ -340,6 +340,7 @@ pub(crate) struct State {
     pub(crate) doc_save_worker: DocumentSaveWorker,
     pub(crate) export_worker: ExportWorker,
     pub(crate) image_save_worker: ImageSaveWorker,
+    pub(crate) image_loader: crate::image_loader::ImageLoader,
     pub(crate) session_worker: SessionRecoveryWorker,
     pub(crate) session_manifest_dirty: bool,
     pub(crate) session_manifest_save_at: Option<f64>,
@@ -664,6 +665,7 @@ pub(crate) struct DocumentSaveJob {
     pub(crate) edit_rev: u64,
     pub(crate) path: PathBuf,
     pub(crate) snapshot: FingerprintSnapshot,
+    pub(crate) staged_dirs: Vec<Arc<tempfile::TempDir>>,
     pub(crate) expected_disk_fingerprint: Option<ContentFingerprint>,
     pub(crate) force_overwrite: bool,
     pub(crate) is_auto_save: bool,
@@ -688,6 +690,7 @@ pub(crate) struct DocumentSaveResult {
     pub(crate) edit_rev: u64,
     pub(crate) path: PathBuf,
     pub(crate) canonical_path: Option<PathBuf>,
+    pub(crate) migrated_images: Vec<crate::format::MigratedImage>,
     pub(crate) is_auto_save: bool,
     pub(crate) outcome: DocumentSaveOutcome,
 }
@@ -791,6 +794,7 @@ fn execute_document_save_job(
         edit_rev,
         path,
         snapshot,
+        staged_dirs,
         expected_disk_fingerprint,
         force_overwrite,
         is_auto_save,
@@ -820,6 +824,7 @@ fn execute_document_save_job(
                         edit_rev,
                         path,
                         canonical_path: None,
+                        migrated_images: Vec::new(),
                         is_auto_save,
                         outcome: DocumentSaveOutcome::Conflict {
                             disk_fingerprint: Some(disk_fingerprint),
@@ -837,6 +842,7 @@ fn execute_document_save_job(
                         edit_rev,
                         path,
                         canonical_path: None,
+                        migrated_images: Vec::new(),
                         is_auto_save,
                         outcome: DocumentSaveOutcome::Conflict {
                             disk_fingerprint: None,
@@ -855,6 +861,7 @@ fn execute_document_save_job(
                         edit_rev,
                         path,
                         canonical_path: None,
+                        migrated_images: Vec::new(),
                         is_auto_save,
                         outcome: DocumentSaveOutcome::IoError(err),
                     },
@@ -869,17 +876,36 @@ fn execute_document_save_job(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
+    let mut migrated_images = Vec::new();
     let write_res: std::io::Result<(ContentFingerprint, Option<DiskMetadata>)> = (|| {
         let mut tmp = tempfile::Builder::new()
             .prefix(".mdx-save-")
             .suffix(".tmp")
             .tempfile_in(parent)?;
-        let fp = {
+        let fp = if staged_dirs.is_empty() {
             let (buf, fp) = snapshot.write_io(BufWriter::new(tmp.as_file_mut()))?;
             let _ = buf
                 .into_inner()
                 .map_err(std::io::IntoInnerError::into_error)?;
             fp
+        } else {
+            let (raw_bytes, _) = snapshot.write_io(Vec::new())?;
+            let raw_md = String::from_utf8(raw_bytes)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            let (rewritten, migrated) = crate::format::migrate_staged_images_in_markdown(
+                &raw_md,
+                &staged_dirs,
+                &target_path,
+            )?;
+            migrated_images = migrated;
+            {
+                let mut writer = BufWriter::new(tmp.as_file_mut());
+                std::io::Write::write_all(&mut writer, rewritten.as_bytes())?;
+                let _ = writer
+                    .into_inner()
+                    .map_err(std::io::IntoInnerError::into_error)?;
+            }
+            ContentFingerprint::of_str(&rewritten)
         };
         #[cfg(test)]
         DOCUMENT_SAVE_SYNC_ALL_COUNT.with(|c| c.set(c.get() + 1));
@@ -924,6 +950,7 @@ fn execute_document_save_job(
             edit_rev,
             path,
             canonical_path,
+            migrated_images,
             is_auto_save,
             outcome,
         },
@@ -941,7 +968,7 @@ pub(crate) struct PendingImageSave {
     pub(crate) tab_id: u64,
     pub(crate) target: ImageSaveTarget,
     pub(crate) insert_offset: usize,
-    pub(crate) doc_path: PathBuf,
+    pub(crate) doc_path: Option<PathBuf>,
     pub(crate) image: rune::clipboard::ClipboardImage,
 }
 
@@ -949,7 +976,8 @@ pub(crate) struct ImageSaveJob {
     pub(crate) tab_id: u64,
     pub(crate) target: ImageSaveTarget,
     pub(crate) insert_offset: usize,
-    pub(crate) doc_path: PathBuf,
+    pub(crate) doc_path: Option<PathBuf>,
+    pub(crate) staged_dir: Option<Arc<tempfile::TempDir>>,
     pub(crate) image: rune::clipboard::ClipboardImage,
     pub(crate) wake_handle: Option<rune::AppHandle<State>>,
 }
@@ -958,7 +986,8 @@ pub(crate) struct ImageSaveResult {
     pub(crate) tab_id: u64,
     pub(crate) target: ImageSaveTarget,
     pub(crate) insert_offset: usize,
-    pub(crate) doc_path: PathBuf,
+    pub(crate) doc_path: Option<PathBuf>,
+    pub(crate) staged_dir: Option<Arc<tempfile::TempDir>>,
     pub(crate) outcome: std::io::Result<PathBuf>,
 }
 
@@ -978,7 +1007,8 @@ impl WorkerPolicy for ImageSavePolicy {
         queue.push_back(job);
     }
     fn execute(job: Self::Job) -> Option<(Self::Result, Self::Wake)> {
-        let outcome = crate::format::save_pasted_png(job.image.png(), &job.doc_path);
+        let (staged_dir, outcome) =
+            execute_image_save_target(job.image.png(), job.doc_path.as_deref(), job.staged_dir);
         let wake_handle = job.wake_handle;
         Some((
             ImageSaveResult {
@@ -986,6 +1016,7 @@ impl WorkerPolicy for ImageSavePolicy {
                 target: job.target,
                 insert_offset: job.insert_offset,
                 doc_path: job.doc_path,
+                staged_dir,
                 outcome,
             },
             wake_handle,
@@ -999,6 +1030,26 @@ impl WorkerPolicy for ImageSavePolicy {
 }
 
 pub(crate) type ImageSaveWorker = SingleThreadWorker<ImageSavePolicy>;
+
+fn execute_image_save_target(
+    png: &[u8],
+    doc_path: Option<&Path>,
+    existing_staged_dir: Option<Arc<tempfile::TempDir>>,
+) -> (Option<Arc<tempfile::TempDir>>, std::io::Result<PathBuf>) {
+    if let Some(doc_path) = doc_path {
+        (None, crate::format::save_pasted_png(png, doc_path))
+    } else {
+        let dir = match existing_staged_dir {
+            Some(d) => d,
+            None => match tempfile::Builder::new().prefix("mdx-staged-").tempdir() {
+                Ok(d) => Arc::new(d),
+                Err(e) => return (None, Err(e)),
+            },
+        };
+        let res = crate::format::save_pasted_png_in_dir(png, dir.path());
+        (Some(dir), res)
+    }
+}
 
 impl Default for State {
     fn default() -> Self {
@@ -1059,6 +1110,7 @@ impl Default for State {
             doc_save_worker: DocumentSaveWorker::new(),
             export_worker: ExportWorker::new(),
             image_save_worker: ImageSaveWorker::new(),
+            image_loader: crate::image_loader::ImageLoader::new(),
             session_worker: SessionRecoveryWorker::new(),
             session_manifest_dirty: false,
             session_manifest_save_at: None,
@@ -2813,6 +2865,13 @@ impl State {
                 let canonical_path = res.canonical_path.clone();
                 let tab_id = res.tab_id;
                 let edit_rev = res.edit_rev;
+                let migrated_images = res.migrated_images.clone();
+                if matches!(res.outcome, DocumentSaveOutcome::Saved { .. }) {
+                    for m in &migrated_images {
+                        self.image_loader
+                            .rekey_local_entry(&m.old_path, &m.new_path);
+                    }
+                }
                 let is_auto_save = res.is_auto_save;
                 let mut draft_to_delete: Option<String> = None;
                 let mut conflict_snapshot: Option<(String, FingerprintSnapshot)> = None;
@@ -2824,6 +2883,13 @@ impl State {
                         if let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id)
                             && let Some(doc) = s.tabs[tab_idx].as_document_mut()
                         {
+                            if !migrated_images.is_empty() {
+                                let replacements: Vec<(String, String)> = migrated_images
+                                    .iter()
+                                    .map(|m| (m.old_url.clone(), m.new_url.clone()))
+                                    .collect();
+                                doc.rewrite_staged_image_urls(&replacements);
+                            }
                             doc.saved_fingerprint = *fingerprint;
                             doc.disk_metadata = *disk_metadata;
                             doc.notice = None;
@@ -2833,6 +2899,7 @@ impl State {
                             doc.auto_save_in_flight_rev = None;
                             doc.auto_save_conflict_rev = None;
                             if doc.edit_rev == edit_rev {
+                                doc.staged_assets_dirs.clear();
                                 doc.saved_rev = Some(doc.edit_rev);
                                 doc.cached_dirty = false;
                                 doc.dirty_reconcile_pending = false;
@@ -3074,11 +3141,19 @@ impl State {
 
     pub(crate) fn enqueue_pasted_image_save(&mut self, req: PendingImageSave, tx: &mut Tx) {
         let wake_handle = self.primary_handle.clone();
+        let staged_dir = if req.doc_path.is_none() {
+            self.find_tab_any_window(req.tab_id)
+                .and_then(Tab::as_document)
+                .and_then(|doc| doc.staged_assets_dirs.first().cloned())
+        } else {
+            None
+        };
         self.image_save_worker.enqueue(ImageSaveJob {
             tab_id: req.tab_id,
             target: req.target,
             insert_offset: req.insert_offset,
             doc_path: req.doc_path,
+            staged_dir,
             image: req.image,
             wake_handle,
         });
@@ -3127,13 +3202,33 @@ impl State {
         for res in results {
             match res.outcome {
                 Ok(saved_path) => {
-                    let md =
-                        crate::format::markdown_image_for_path(&saved_path, Some(&res.doc_path));
+                    let md = crate::format::markdown_image_for_path(
+                        &saved_path,
+                        res.doc_path.as_deref(),
+                    );
+                    let alt = saved_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("image")
+                        .to_owned();
+                    let url = if let Some(doc_path) = res.doc_path.as_deref() {
+                        crate::format::markdown_image_for_path(&saved_path, Some(doc_path))
+                            .strip_prefix(&format!("![{alt}]("))
+                            .and_then(|rest| rest.strip_suffix(')'))
+                            .map(|u| crate::image_loader::strip_angle_brackets(u).to_owned())
+                            .unwrap_or_else(|| saved_path.to_string_lossy().replace('\\', "/"))
+                    } else {
+                        saved_path.to_string_lossy().replace('\\', "/")
+                    };
                     let Some(doc) = self.find_document_by_tab_id_mut(res.tab_id) else {
                         self.discard_orphaned_image_save(&saved_path, res.tab_id);
                         changed = true;
                         continue;
                     };
+                    if let Some(dir) = res.staged_dir {
+                        doc.record_staged_assets_dir(dir);
+                    }
                     match res.target {
                         ImageSaveTarget::TableCell {
                             block_id,
@@ -3174,30 +3269,57 @@ impl State {
                                 changed = true;
                                 continue;
                             }
-                            doc.ensure_edit_snapshot(block_id, None);
-                            let mut full_refresh = false;
-                            if let Some((_, kind, edit)) =
-                                find_rich_block_mut(&mut doc.blocks, block_id)
-                            {
-                                let clamped = edit
-                                    .text
-                                    .floor_char_boundary(res.insert_offset.min(edit.text.len()));
-                                edit.set_caret(clamped);
-                                edit.insert(&md);
-                                let prev_kind = *kind;
-                                crate::rich_md::apply_block_input_rule(kind, edit);
-                                full_refresh = *kind != prev_kind;
-                            }
-                            doc.bump_block_rev(block_id);
-                            if full_refresh {
-                                doc.refresh_block_metadata();
+                            let is_empty_paragraph = find_rich_block_mut(&mut doc.blocks, block_id)
+                                .is_some_and(|(_, kind, edit)| {
+                                    *kind == crate::rich_md::RichBlockKind::Paragraph
+                                        && edit.text.trim().is_empty()
+                                });
+                            if is_empty_paragraph {
+                                if let Some(idx) = doc.blocks.position_by_id(block_id) {
+                                    let tok = doc.begin_splice_history(idx, idx + 1);
+                                    doc.blocks.replace_block(
+                                        idx,
+                                        crate::rich_md::EditorBlock::Image {
+                                            id: block_id,
+                                            alt,
+                                            url,
+                                            title: None,
+                                        },
+                                    );
+                                    doc.focused_block = None;
+                                    doc.bump_block_rev(block_id);
+                                    doc.refresh_block_metadata();
+                                    doc.mark_block_modified(block_id);
+                                    doc.finish_splice_history(tok, idx + 1);
+                                    self.errors.clear_for_clipboard_image(res.tab_id);
+                                    changed = true;
+                                }
                             } else {
-                                doc.refresh_single_block_metadata(block_id);
+                                doc.ensure_edit_snapshot(block_id, None);
+                                let mut full_refresh = false;
+                                if let Some((_, kind, edit)) =
+                                    find_rich_block_mut(&mut doc.blocks, block_id)
+                                {
+                                    let clamped = edit.text.floor_char_boundary(
+                                        res.insert_offset.min(edit.text.len()),
+                                    );
+                                    edit.set_caret(clamped);
+                                    edit.insert(&md);
+                                    let prev_kind = *kind;
+                                    crate::rich_md::apply_block_input_rule(kind, edit);
+                                    full_refresh = *kind != prev_kind;
+                                }
+                                doc.bump_block_rev(block_id);
+                                if full_refresh {
+                                    doc.refresh_block_metadata();
+                                } else {
+                                    doc.refresh_single_block_metadata(block_id);
+                                }
+                                doc.mark_block_modified(block_id);
+                                doc.commit_edit_snapshot(block_id, None, false);
+                                self.errors.clear_for_clipboard_image(res.tab_id);
+                                changed = true;
                             }
-                            doc.mark_block_modified(block_id);
-                            doc.commit_edit_snapshot(block_id, None, false);
-                            self.errors.clear_for_clipboard_image(res.tab_id);
-                            changed = true;
                         }
                         ImageSaveTarget::Source => {
                             if doc.mode != DocumentMode::Source {
@@ -3220,7 +3342,7 @@ impl State {
                 }
                 Err(err) => {
                     self.push_error(AppError::save_clipboard_image(
-                        res.doc_path,
+                        res.doc_path.unwrap_or_default(),
                         &err,
                         res.tab_id,
                     ));
@@ -3229,6 +3351,27 @@ impl State {
             }
         }
         changed
+    }
+
+    pub(crate) fn apply_completed_image_loads(&mut self) -> bool {
+        let updated = self.image_loader.apply_completed();
+        if updated.is_empty() {
+            return false;
+        }
+        let prose_w = 760.0f32;
+        for tab in &mut self.tabs {
+            if let Some(doc) = tab.as_document_mut() {
+                doc.update_image_block_heights(&self.image_loader, prose_w);
+            }
+        }
+        for slot in self.other_windows.values_mut() {
+            for tab in &mut slot.tabs {
+                if let Some(doc) = tab.as_document_mut() {
+                    doc.update_image_block_heights(&self.image_loader, prose_w);
+                }
+            }
+        }
+        true
     }
 
     pub(crate) fn apply_completed_dirty_reconciles(&mut self) -> bool {
@@ -3545,6 +3688,7 @@ impl State {
                             edit_rev: doc.edit_rev,
                             path: path.clone(),
                             snapshot: doc.fingerprint_snapshot(),
+                            staged_dirs: doc.staged_assets_dirs.clone(),
                             expected_disk_fingerprint: Some(doc.saved_fingerprint),
                             force_overwrite: false,
                             is_auto_save: true,
@@ -4532,7 +4676,7 @@ pub(crate) fn enqueue_document_save_for_tab_with_options(
     force_overwrite: bool,
 ) -> Option<u64> {
     let wake_handle = s.primary_handle.clone();
-    let (edit_rev, snapshot, expected_disk_fingerprint) = {
+    let (edit_rev, snapshot, staged_dirs, expected_disk_fingerprint) = {
         let doc = s
             .find_tab_any_window_mut(tab_id)
             .and_then(Tab::as_document_mut)?;
@@ -4543,6 +4687,7 @@ pub(crate) fn enqueue_document_save_for_tab_with_options(
         (
             doc.edit_rev,
             doc.fingerprint_snapshot(),
+            doc.staged_assets_dirs.clone(),
             expected_disk_fingerprint,
         )
     };
@@ -4552,6 +4697,7 @@ pub(crate) fn enqueue_document_save_for_tab_with_options(
         edit_rev,
         path,
         snapshot,
+        staged_dirs,
         expected_disk_fingerprint,
         force_overwrite,
         is_auto_save: false,
@@ -5042,6 +5188,10 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.primary_handle.is_none() && s.image_save_worker.has_pending_or_in_flight() {
         tx.wake_after(Duration::from_millis(16));
     }
+    let image_load_changed = s.apply_completed_image_loads();
+    if s.primary_handle.is_none() && s.image_loader.has_pending_or_in_flight() {
+        tx.wake_after(Duration::from_millis(16));
+    }
     let folder_scan_changed = s.apply_completed_folder_scans();
     if s.primary_handle.is_none() && s.folder_scan_worker.has_pending_or_in_flight() {
         tx.wake_after(Duration::from_millis(16));
@@ -5057,6 +5207,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         || doc_save_changed
         || export_changed
         || image_save_changed
+        || image_load_changed
         || folder_scan_changed
         || dirty_changed
         || auto_save_changed

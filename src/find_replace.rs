@@ -1135,7 +1135,7 @@ fn option_toggle_button(
     let c = &k.c;
     let active_bg = k.alpha(c.border_focus, if k.dark { 0.24 } else { 0.16 });
     let active_border = k.alpha(c.border_focus, if k.dark { 0.65 } else { 0.55 });
-    let min_size = k.text_size(22.0).round().max(crate::ui::MIN_TARGET_SIZE);
+    let min_size = crate::ui::MIN_TARGET_SIZE;
     let mut btn = crate::ui::hit_target(content)
         .key(key)
         .help(label)
@@ -1179,7 +1179,12 @@ fn action_pill_button(
     crate::ui::accessible_button(btn, tooltip, enabled, k, on_press)
 }
 
-pub(crate) fn find_replace_bar(document: &OpenDocument, lang: Language, k: &Kit) -> El {
+pub(crate) fn find_replace_bar(
+    document: &OpenDocument,
+    pane_w: f32,
+    lang: Language,
+    k: &Kit,
+) -> El {
     let fr = &document.find_replace;
     let t = strings(lang);
     let c = &k.c;
@@ -1334,7 +1339,7 @@ pub(crate) fn find_replace_bar(document: &OpenDocument, lang: Language, k: &Kit)
         "find-word-toggle",
         t.whole_word,
         fr.whole_word,
-        icon(&WHOLE_WORD_ICON, k.text_size(14.0).min(24.0))
+        icon(&WHOLE_WORD_ICON, k.text_size(14.0).min(18.0))
             .color(if fr.whole_word {
                 c.text_base
             } else {
@@ -1373,9 +1378,20 @@ pub(crate) fn find_replace_bar(document: &OpenDocument, lang: Language, k: &Kit)
         },
     );
 
-    let shell_w = (244.0 * k.text_scale().clamp(1.0, 1.25)).round();
     let row_min_h = k.text_size(28.0).round();
     let toggle_spacer_w = (24.0 + (k.text_size(14.0).min(24.0) - 14.0).max(0.0)).round();
+    let count_min_w = k.text_size(38.0).min(44.0).round();
+    let max_bar_w = (pane_w - 54.0 - 12.0).max(0.0);
+    let base_shell_w = (244.0 * k.text_scale().clamp(1.0, 1.25)).round();
+    let find_chrome_w = toggle_spacer_w * 4.0 + count_min_w + 20.0 + 18.0;
+    let replace_chrome_w = toggle_spacer_w + k.text_size(98.0).round() + 12.0 + 18.0;
+    let row_chrome_w = if fr.replace_open {
+        find_chrome_w.max(replace_chrome_w)
+    } else {
+        find_chrome_w
+    };
+    let available_shell_w = (max_bar_w - row_chrome_w).max(0.0);
+    let shell_w = base_shell_w.min(available_shell_w);
 
     let find_shell = row()
         .w(shell_w)
@@ -1395,7 +1411,7 @@ pub(crate) fn find_replace_bar(document: &OpenDocument, lang: Language, k: &Kit)
 
     let mut count_row = row()
         .key("find-count")
-        .min_w(k.text_size(38.0).round())
+        .min_w(count_min_w)
         .px(4.0)
         .center()
         .child(text(count_text).font(k.ty.small_medium).color(count_color));
@@ -1571,6 +1587,7 @@ pub(crate) fn find_replace_bar(document: &OpenDocument, lang: Language, k: &Kit)
     let card = col()
         .key("find-replace-bar")
         .pin(None, Some(10.0), Some(54.0), None)
+        .max_w(max_bar_w)
         .px(8.0)
         .py(7.0)
         .radius(10.0)
