@@ -1,7 +1,9 @@
 use std::collections::HashSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
+#[cfg(test)]
+use std::sync::Condvar;
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -20,6 +22,7 @@ use crate::i18n::{
     shortcut_recording_label, strings,
 };
 use crate::shortcuts::{ShortcutAction, ShortcutConfig};
+use crate::worker::{SingleThreadWorker, WorkerFlushHandle, WorkerPolicy};
 use crate::{State, horizontal_rule, kit, vertical_rule};
 
 pub const BUNDLED_BASE_LATIN_FONT: &str = "Inter";
@@ -281,161 +284,60 @@ pub fn save_config_to(path: &Path, cfg: &PersistedConfig) -> std::io::Result<()>
     Ok(())
 }
 
-struct ConfigWriterInner {
-    pending: Option<(PathBuf, PersistedConfig)>,
-    in_flight: bool,
-    shutdown: bool,
-    #[cfg(test)]
-    writes_completed: usize,
+pub(crate) struct ConfigWriterPolicy;
+
+impl WorkerPolicy for ConfigWriterPolicy {
+    type Queue = Option<(PathBuf, PersistedConfig)>;
+    type Job = (PathBuf, PersistedConfig);
+    type EnqueueOutput = ();
+    type Result = ();
+    type Wake = ();
+
+    const THREAD_NAME: &'static str = "mdx-config-writer";
+    const CLEAR_PENDING_ON_DROP: bool = false;
+    const WAKE_ON_FALLBACK: bool = false;
+
+    fn enqueue(queue: &mut Self::Queue, job: Self::Job) {
+        *queue = Some(job);
+    }
+    fn execute((path, cfg): Self::Job) -> Option<(Self::Result, Self::Wake)> {
+        let _ = save_config_to(&path, &cfg);
+        Some(((), ()))
+    }
+    fn should_record_result(_queue: &Self::Queue, _result: &Self::Result) -> bool {
+        false
+    }
 }
 
+pub(crate) type ConfigFlushHandle = WorkerFlushHandle<ConfigWriterPolicy>;
+
+#[derive(Default)]
 pub(crate) struct ConfigWriter {
-    shared: Arc<(Mutex<ConfigWriterInner>, Condvar)>,
-    worker: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Default for ConfigWriter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct ConfigFlushHandle {
-    shared: Arc<(Mutex<ConfigWriterInner>, Condvar)>,
-}
-
-impl ConfigFlushHandle {
-    pub(crate) fn flush(&self) {
-        let (lock, cvar) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while inner.pending.is_some() || inner.in_flight {
-            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-        }
-    }
+    worker: SingleThreadWorker<ConfigWriterPolicy>,
 }
 
 impl ConfigWriter {
     pub(crate) fn new() -> Self {
         Self {
-            shared: Arc::new((
-                Mutex::new(ConfigWriterInner {
-                    pending: None,
-                    in_flight: false,
-                    shutdown: false,
-                    #[cfg(test)]
-                    writes_completed: 0,
-                }),
-                Condvar::new(),
-            )),
-            worker: None,
+            worker: SingleThreadWorker::new(),
         }
     }
-
     pub(crate) fn enqueue(&mut self, path: PathBuf, cfg: PersistedConfig) {
-        let mut fallback = None;
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.pending = Some((path, cfg));
-            if self.worker.is_none() {
-                let shared = Arc::clone(&self.shared);
-                match std::thread::Builder::new()
-                    .name("mdx-config-writer".to_owned())
-                    .spawn(move || config_writer_loop(shared))
-                {
-                    Ok(handle) => {
-                        self.worker = Some(handle);
-                    }
-                    Err(_) => {
-                        fallback = inner.pending.take();
-                    }
-                }
-            }
-            cvar.notify_all();
-        }
-        if let Some((path, cfg)) = fallback {
-            let _ = save_config_to(&path, &cfg);
-            #[cfg(test)]
-            {
-                let (lock, _) = &*self.shared;
-                let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-                inner.writes_completed += 1;
-            }
-        }
+        self.worker.enqueue((path, cfg));
     }
-
     pub(crate) fn flush_handle(&self) -> ConfigFlushHandle {
-        ConfigFlushHandle {
-            shared: Arc::clone(&self.shared),
-        }
+        self.worker.flush_handle()
     }
-
     pub(crate) fn flush(&self) {
-        if self.worker.is_none() {
-            return;
-        }
-        self.flush_handle().flush();
+        self.worker.flush();
     }
-
     #[cfg(test)]
     pub(crate) fn writes_completed(&self) -> usize {
-        let (lock, _) = &*self.shared;
-        lock.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .writes_completed
+        self.worker.jobs_completed()
     }
-
     #[cfg(test)]
     pub(crate) fn has_worker(&self) -> bool {
-        self.worker.is_some()
-    }
-}
-
-fn config_writer_loop(shared: Arc<(Mutex<ConfigWriterInner>, Condvar)>) {
-    let (lock, cvar) = &*shared;
-    loop {
-        let job = {
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if let Some(job) = inner.pending.take() {
-                    inner.in_flight = true;
-                    break Some(job);
-                }
-                if inner.shutdown {
-                    break None;
-                }
-                inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-            }
-        };
-        let Some((path, cfg)) = job else {
-            break;
-        };
-        let _ = save_config_to(&path, &cfg);
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        inner.in_flight = false;
-        #[cfg(test)]
-        {
-            inner.writes_completed += 1;
-        }
-        if inner.pending.is_none() {
-            cvar.notify_all();
-        }
-    }
-}
-
-impl Drop for ConfigWriter {
-    fn drop(&mut self) {
-        let Some(handle) = self.worker.take() else {
-            return;
-        };
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.shutdown = true;
-            cvar.notify_all();
-        }
-        let _ = handle.join();
+        self.worker.has_worker()
     }
 }
 

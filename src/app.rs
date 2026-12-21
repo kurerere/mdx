@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crate::doc_store::{ContentFingerprint, FingerprintSnapshot};
@@ -17,6 +17,7 @@ use crate::ui::outline::*;
 use crate::windows::{
     PRIMARY_WINDOW_KEY, TabTearSession, WindowMeta, WindowSlot, initial_window_meta,
 };
+use crate::worker::{SingleThreadWorker, WorkerFlushHandle, WorkerPolicy, WorkerQueue};
 use crate::{default_editor, updater};
 #[cfg(all(unix, not(target_os = "macos")))]
 use rune::WindowGeometry;
@@ -271,183 +272,45 @@ pub(crate) struct DirtyReconcileResult {
     pub(crate) fingerprint: ContentFingerprint,
 }
 
-struct DirtyReconcileWorkerInner {
-    pending: BTreeMap<u64, DirtyReconcileJob>,
-    completed: Vec<DirtyReconcileResult>,
-    in_flight: bool,
-    shutdown: bool,
-    #[cfg(test)]
-    jobs_completed: usize,
-}
+pub(crate) struct DirtyReconcilePolicy;
 
-pub(crate) struct DirtyReconcileWorker {
-    shared: Arc<(Mutex<DirtyReconcileWorkerInner>, Condvar)>,
-    worker: Option<std::thread::JoinHandle<()>>,
-}
+impl WorkerPolicy for DirtyReconcilePolicy {
+    type Queue = BTreeMap<u64, DirtyReconcileJob>;
+    type Job = DirtyReconcileJob;
+    type EnqueueOutput = ();
+    type Result = DirtyReconcileResult;
+    type Wake = Option<rune::AppHandle<State>>;
 
-impl Default for DirtyReconcileWorker {
-    fn default() -> Self {
-        Self::new()
+    const THREAD_NAME: &'static str = "mdx-dirty-reconcile";
+    const CLEAR_PENDING_ON_DROP: bool = true;
+    const WAKE_ON_FALLBACK: bool = false;
+
+    fn enqueue(queue: &mut Self::Queue, job: Self::Job) {
+        queue.insert(job.tab_id, job);
     }
-}
-
-impl DirtyReconcileWorker {
-    pub(crate) fn new() -> Self {
-        Self {
-            shared: Arc::new((
-                Mutex::new(DirtyReconcileWorkerInner {
-                    pending: BTreeMap::new(),
-                    completed: Vec::new(),
-                    in_flight: false,
-                    shutdown: false,
-                    #[cfg(test)]
-                    jobs_completed: 0,
-                }),
-                Condvar::new(),
-            )),
-            worker: None,
-        }
-    }
-
-    pub(crate) fn enqueue(&mut self, job: DirtyReconcileJob) {
-        let mut fallback = None;
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.pending.insert(job.tab_id, job);
-            if self.worker.is_none() {
-                let shared = Arc::clone(&self.shared);
-                match std::thread::Builder::new()
-                    .name("mdx-dirty-reconcile".to_owned())
-                    .spawn(move || dirty_reconcile_worker_loop(shared))
-                {
-                    Ok(handle) => {
-                        self.worker = Some(handle);
-                    }
-                    Err(_) => {
-                        fallback = inner.pending.pop_first().map(|(_, j)| j);
-                    }
-                }
-            }
-            cvar.notify_all();
-        }
-        if let Some(job) = fallback {
-            let fingerprint = job.snapshot.compute();
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.completed.push(DirtyReconcileResult {
+    fn execute(job: Self::Job) -> Option<(Self::Result, Self::Wake)> {
+        let fingerprint = job.snapshot.compute();
+        Some((
+            DirtyReconcileResult {
                 tab_id: job.tab_id,
                 edit_rev: job.edit_rev,
                 generation: job.generation,
                 fingerprint,
-            });
-            #[cfg(test)]
-            {
-                inner.jobs_completed += 1;
-            }
-            cvar.notify_all();
-        }
+            },
+            job.wake_handle,
+        ))
     }
-
-    pub(crate) fn drain_completed(&self) -> Vec<DirtyReconcileResult> {
-        let (lock, _) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut inner.completed)
+    fn should_record_result(queue: &Self::Queue, result: &Self::Result) -> bool {
+        !queue.contains_key(&result.tab_id)
     }
-
-    pub(crate) fn has_pending_or_in_flight(&self) -> bool {
-        let (lock, _) = &*self.shared;
-        let inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        inner.in_flight || !inner.pending.is_empty()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn flush(&self) {
-        if self.worker.is_none() {
-            return;
-        }
-        let (lock, cvar) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while inner.in_flight || !inner.pending.is_empty() {
-            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_worker(&self) -> bool {
-        self.worker.is_some()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn jobs_completed(&self) -> usize {
-        let (lock, _) = &*self.shared;
-        lock.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .jobs_completed
-    }
-}
-
-fn dirty_reconcile_worker_loop(shared: Arc<(Mutex<DirtyReconcileWorkerInner>, Condvar)>) {
-    let (lock, cvar) = &*shared;
-    loop {
-        let job = {
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if let Some((_, job)) = inner.pending.pop_first() {
-                    inner.in_flight = true;
-                    break Some(job);
-                }
-                if inner.shutdown {
-                    break None;
-                }
-                inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-            }
-        };
-        let Some(job) = job else {
-            break;
-        };
-        let fingerprint = job.snapshot.compute();
-        let wake_handle = job.wake_handle;
-        {
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if !inner.pending.contains_key(&job.tab_id) {
-                inner.completed.push(DirtyReconcileResult {
-                    tab_id: job.tab_id,
-                    edit_rev: job.edit_rev,
-                    generation: job.generation,
-                    fingerprint,
-                });
-            }
-            inner.in_flight = false;
-            #[cfg(test)]
-            {
-                inner.jobs_completed += 1;
-            }
-            if inner.pending.is_empty() {
-                cvar.notify_all();
-            }
-        }
-        if let Some(handle) = wake_handle {
+    fn wake(wake: Self::Wake) {
+        if let Some(handle) = wake {
             handle.update_if(|s, _tx| s.apply_completed_dirty_reconciles());
         }
     }
 }
 
-impl Drop for DirtyReconcileWorker {
-    fn drop(&mut self) {
-        let Some(handle) = self.worker.take() else {
-            return;
-        };
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.shutdown = true;
-            inner.pending.clear();
-            cvar.notify_all();
-        }
-        let _ = handle.join();
-    }
-}
+pub(crate) type DirtyReconcileWorker = SingleThreadWorker<DirtyReconcilePolicy>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OpenPersistPolicy {
@@ -509,135 +372,32 @@ pub(crate) enum DocumentIoResult {
     },
 }
 
-struct DocumentIoWorkerInner {
-    pending: VecDeque<DocumentIoJob>,
-    completed: VecDeque<DocumentIoResult>,
-    in_flight: bool,
-    shutdown: bool,
-    #[cfg(test)]
-    jobs_completed: usize,
-    #[cfg(test)]
-    last_worker_thread_id: Option<std::thread::ThreadId>,
+pub(crate) struct DocumentIoPolicy;
+
+impl WorkerPolicy for DocumentIoPolicy {
+    type Queue = VecDeque<DocumentIoJob>;
+    type Job = DocumentIoJob;
+    type EnqueueOutput = ();
+    type Result = DocumentIoResult;
+    type Wake = Option<rune::AppHandle<State>>;
+
+    const THREAD_NAME: &'static str = "mdx-doc-io";
+    const CLEAR_PENDING_ON_DROP: bool = true;
+
+    fn enqueue(queue: &mut Self::Queue, job: Self::Job) {
+        queue.push_back(job);
+    }
+    fn execute(job: Self::Job) -> Option<(Self::Result, Self::Wake)> {
+        execute_document_io_job(job)
+    }
+    fn wake(wake: Self::Wake) {
+        if let Some(handle) = wake {
+            handle.update_if(|s, tx| s.apply_completed_document_io(tx));
+        }
+    }
 }
 
-pub(crate) struct DocumentIoWorker {
-    shared: Arc<(Mutex<DocumentIoWorkerInner>, Condvar)>,
-    worker: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Default for DocumentIoWorker {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl DocumentIoWorker {
-    pub(crate) fn new() -> Self {
-        Self {
-            shared: Arc::new((
-                Mutex::new(DocumentIoWorkerInner {
-                    pending: VecDeque::new(),
-                    completed: VecDeque::new(),
-                    in_flight: false,
-                    shutdown: false,
-                    #[cfg(test)]
-                    jobs_completed: 0,
-                    #[cfg(test)]
-                    last_worker_thread_id: None,
-                }),
-                Condvar::new(),
-            )),
-            worker: None,
-        }
-    }
-
-    pub(crate) fn enqueue(&mut self, job: DocumentIoJob) {
-        let mut fallback = None;
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.pending.push_back(job);
-            if self.worker.is_none() {
-                let shared = Arc::clone(&self.shared);
-                match std::thread::Builder::new()
-                    .name("mdx-doc-io".to_owned())
-                    .spawn(move || document_io_worker_loop(shared))
-                {
-                    Ok(handle) => {
-                        self.worker = Some(handle);
-                    }
-                    Err(_) => {
-                        fallback = inner.pending.pop_front();
-                    }
-                }
-            }
-            cvar.notify_all();
-        }
-        if let Some(job) = fallback
-            && let Some((result, wake_handle)) = execute_document_io_job(job)
-        {
-            {
-                let (lock, cvar) = &*self.shared;
-                let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-                inner.completed.push_back(result);
-                #[cfg(test)]
-                {
-                    inner.jobs_completed += 1;
-                    inner.last_worker_thread_id = Some(std::thread::current().id());
-                }
-                cvar.notify_all();
-            }
-            if let Some(handle) = wake_handle {
-                handle.update_if(|s, tx| s.apply_completed_document_io(tx));
-            }
-        }
-    }
-
-    pub(crate) fn drain_completed(&self) -> Vec<DocumentIoResult> {
-        let (lock, _) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        inner.completed.drain(..).collect()
-    }
-
-    pub(crate) fn has_pending_or_in_flight(&self) -> bool {
-        let (lock, _) = &*self.shared;
-        let inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        inner.in_flight || !inner.pending.is_empty()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn flush(&self) {
-        if self.worker.is_none() {
-            return;
-        }
-        let (lock, cvar) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while inner.in_flight || !inner.pending.is_empty() {
-            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_worker(&self) -> bool {
-        self.worker.is_some()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn jobs_completed(&self) -> usize {
-        let (lock, _) = &*self.shared;
-        lock.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .jobs_completed
-    }
-
-    #[cfg(test)]
-    pub(crate) fn last_worker_thread_id(&self) -> Option<std::thread::ThreadId> {
-        let (lock, _) = &*self.shared;
-        lock.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .last_worker_thread_id
-    }
-}
+pub(crate) type DocumentIoWorker = SingleThreadWorker<DocumentIoPolicy>;
 
 fn execute_document_io_job(
     job: DocumentIoJob,
@@ -710,67 +470,6 @@ fn execute_document_io_job(
     }
 }
 
-fn document_io_worker_loop(shared: Arc<(Mutex<DocumentIoWorkerInner>, Condvar)>) {
-    let (lock, cvar) = &*shared;
-    loop {
-        let job = {
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if let Some(job) = inner.pending.pop_front() {
-                    inner.in_flight = true;
-                    break Some(job);
-                }
-                if inner.shutdown {
-                    break None;
-                }
-                inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-            }
-        };
-        let Some(job) = job else {
-            break;
-        };
-        let completed = execute_document_io_job(job);
-        let wake_handle = {
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let wake_handle = if let Some((result, wake_handle)) = completed {
-                inner.completed.push_back(result);
-                #[cfg(test)]
-                {
-                    inner.jobs_completed += 1;
-                    inner.last_worker_thread_id = Some(std::thread::current().id());
-                }
-                wake_handle
-            } else {
-                None
-            };
-            inner.in_flight = false;
-            if inner.pending.is_empty() {
-                cvar.notify_all();
-            }
-            wake_handle
-        };
-        if let Some(handle) = wake_handle {
-            handle.update_if(|s, tx| s.apply_completed_document_io(tx));
-        }
-    }
-}
-
-impl Drop for DocumentIoWorker {
-    fn drop(&mut self) {
-        let Some(handle) = self.worker.take() else {
-            return;
-        };
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.shutdown = true;
-            inner.pending.clear();
-            cvar.notify_all();
-        }
-        let _ = handle.join();
-    }
-}
-
 #[cfg(test)]
 thread_local! {
     static DOCUMENT_SAVE_SYNC_ALL_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -799,172 +498,75 @@ pub(crate) struct DocumentSaveResult {
     pub(crate) outcome: std::io::Result<ContentFingerprint>,
 }
 
-struct DocumentSaveWorkerInner {
+pub(crate) struct DocumentSaveQueue {
     pending: VecDeque<DocumentSaveJob>,
-    completed: VecDeque<DocumentSaveResult>,
     next_job_id: u64,
-    in_flight: bool,
-    shutdown: bool,
-    #[cfg(test)]
-    jobs_completed: usize,
-    #[cfg(test)]
-    last_worker_thread_id: Option<std::thread::ThreadId>,
 }
 
-#[derive(Clone)]
-pub(crate) struct DocumentSaveFlushHandle {
-    shared: Arc<(Mutex<DocumentSaveWorkerInner>, Condvar)>,
-}
-
-impl DocumentSaveFlushHandle {
-    pub(crate) fn flush(&self) {
-        let (lock, cvar) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while inner.in_flight || !inner.pending.is_empty() {
-            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-}
-
-pub(crate) struct DocumentSaveWorker {
-    shared: Arc<(Mutex<DocumentSaveWorkerInner>, Condvar)>,
-    worker: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Default for DocumentSaveWorker {
+impl Default for DocumentSaveQueue {
     fn default() -> Self {
-        Self::new()
+        Self {
+            pending: VecDeque::new(),
+            next_job_id: 1,
+        }
     }
 }
 
-impl DocumentSaveWorker {
-    pub(crate) fn new() -> Self {
-        Self {
-            shared: Arc::new((
-                Mutex::new(DocumentSaveWorkerInner {
-                    pending: VecDeque::new(),
-                    completed: VecDeque::new(),
-                    next_job_id: 1,
-                    in_flight: false,
-                    shutdown: false,
-                    #[cfg(test)]
-                    jobs_completed: 0,
-                    #[cfg(test)]
-                    last_worker_thread_id: None,
-                }),
-                Condvar::new(),
-            )),
-            worker: None,
-        }
+impl WorkerQueue<DocumentSaveJob> for DocumentSaveQueue {
+    fn pop_next(&mut self) -> Option<DocumentSaveJob> {
+        self.pending.pop_front()
     }
+    fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+    fn clear_pending(&mut self) {
+        self.pending.clear();
+    }
+}
 
-    pub(crate) fn enqueue(&mut self, mut job: DocumentSaveJob) -> u64 {
-        let mut fallback = None;
-        let job_id = {
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let job_id = inner.next_job_id;
-            inner.next_job_id = inner.next_job_id.wrapping_add(1).max(1);
-            job.job_id = job_id;
+pub(crate) struct DocumentSavePolicy;
 
-            // Coalesce duplicate pending jobs for the same (tab_id, path) while
-            // preserving execution order for distinct paths.
-            if let Some(pos) = inner
-                .pending
-                .iter()
-                .position(|existing| existing.tab_id == job.tab_id && existing.path == job.path)
-                && let Some(prev) = inner.pending.remove(pos)
-                && job.wake_handle.is_none()
-            {
-                job.wake_handle = prev.wake_handle;
-            }
-            inner.pending.push_back(job);
+impl WorkerPolicy for DocumentSavePolicy {
+    type Queue = DocumentSaveQueue;
+    type Job = DocumentSaveJob;
+    type EnqueueOutput = u64;
+    type Result = DocumentSaveResult;
+    type Wake = Option<rune::AppHandle<State>>;
 
-            if self.worker.is_none() {
-                let shared = Arc::clone(&self.shared);
-                match std::thread::Builder::new()
-                    .name("mdx-doc-save".to_owned())
-                    .spawn(move || document_save_worker_loop(shared))
-                {
-                    Ok(handle) => {
-                        self.worker = Some(handle);
-                    }
-                    Err(_) => {
-                        fallback = inner.pending.pop_front();
-                    }
-                }
-            }
-            cvar.notify_all();
-            job_id
-        };
+    const THREAD_NAME: &'static str = "mdx-doc-save";
+    const CLEAR_PENDING_ON_DROP: bool = false;
 
-        if let Some(job) = fallback {
-            let (result, wake_handle) = execute_document_save_job(job);
-            {
-                let (lock, cvar) = &*self.shared;
-                let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-                inner.completed.push_back(result);
-                #[cfg(test)]
-                {
-                    inner.jobs_completed += 1;
-                    inner.last_worker_thread_id = Some(std::thread::current().id());
-                }
-                cvar.notify_all();
-            }
-            if let Some(handle) = wake_handle {
-                handle.update_if(|s, tx| s.apply_completed_document_saves(tx));
-            }
+    fn enqueue(queue: &mut Self::Queue, mut job: Self::Job) -> u64 {
+        let job_id = queue.next_job_id;
+        queue.next_job_id = queue.next_job_id.wrapping_add(1).max(1);
+        job.job_id = job_id;
+
+        // Coalesce duplicate pending jobs for the same (tab_id, path) while
+        // preserving execution order for distinct paths.
+        if let Some(pos) = queue
+            .pending
+            .iter()
+            .position(|existing| existing.tab_id == job.tab_id && existing.path == job.path)
+            && let Some(prev) = queue.pending.remove(pos)
+            && job.wake_handle.is_none()
+        {
+            job.wake_handle = prev.wake_handle;
         }
-
+        queue.pending.push_back(job);
         job_id
     }
-
-    pub(crate) fn drain_completed(&self) -> Vec<DocumentSaveResult> {
-        let (lock, _) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        inner.completed.drain(..).collect()
+    fn execute(job: Self::Job) -> Option<(Self::Result, Self::Wake)> {
+        Some(execute_document_save_job(job))
     }
-
-    pub(crate) fn has_pending_or_in_flight(&self) -> bool {
-        let (lock, _) = &*self.shared;
-        let inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        inner.in_flight || !inner.pending.is_empty()
-    }
-
-    pub(crate) fn flush_handle(&self) -> DocumentSaveFlushHandle {
-        DocumentSaveFlushHandle {
-            shared: Arc::clone(&self.shared),
+    fn wake(wake: Self::Wake) {
+        if let Some(handle) = wake {
+            handle.update_if(|s, tx| s.apply_completed_document_saves(tx));
         }
-    }
-
-    pub(crate) fn flush(&self) {
-        if self.worker.is_none() {
-            return;
-        }
-        self.flush_handle().flush();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_worker(&self) -> bool {
-        self.worker.is_some()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn jobs_completed(&self) -> usize {
-        let (lock, _) = &*self.shared;
-        lock.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .jobs_completed
-    }
-
-    #[cfg(test)]
-    pub(crate) fn last_worker_thread_id(&self) -> Option<std::thread::ThreadId> {
-        let (lock, _) = &*self.shared;
-        lock.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .last_worker_thread_id
     }
 }
+
+pub(crate) type DocumentSaveFlushHandle = WorkerFlushHandle<DocumentSavePolicy>;
+pub(crate) type DocumentSaveWorker = SingleThreadWorker<DocumentSavePolicy>;
 
 fn execute_document_save_job(
     job: DocumentSaveJob,
@@ -1032,60 +634,6 @@ fn execute_document_save_job(
     )
 }
 
-fn document_save_worker_loop(shared: Arc<(Mutex<DocumentSaveWorkerInner>, Condvar)>) {
-    let (lock, cvar) = &*shared;
-    loop {
-        let job = {
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if let Some(job) = inner.pending.pop_front() {
-                    inner.in_flight = true;
-                    break Some(job);
-                }
-                if inner.shutdown {
-                    break None;
-                }
-                inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-            }
-        };
-        let Some(job) = job else {
-            break;
-        };
-        let (result, wake_handle) = execute_document_save_job(job);
-        {
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.completed.push_back(result);
-            inner.in_flight = false;
-            #[cfg(test)]
-            {
-                inner.jobs_completed += 1;
-                inner.last_worker_thread_id = Some(std::thread::current().id());
-            }
-            if inner.pending.is_empty() {
-                cvar.notify_all();
-            }
-        }
-        if let Some(handle) = wake_handle {
-            handle.update_if(|s, tx| s.apply_completed_document_saves(tx));
-        }
-    }
-}
-
-impl Drop for DocumentSaveWorker {
-    fn drop(&mut self) {
-        let Some(handle) = self.worker.take() else {
-            return;
-        };
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.shutdown = true;
-            cvar.notify_all();
-        }
-        let _ = handle.join();
-    }
-}
-
 pub(crate) struct PendingImageSave {
     pub(crate) tab_id: u64,
     pub(crate) block_id: u64,
@@ -1114,224 +662,44 @@ pub(crate) struct ImageSaveResult {
     pub(crate) outcome: std::io::Result<PathBuf>,
 }
 
-struct ImageSaveWorkerInner {
-    pending: VecDeque<ImageSaveJob>,
-    completed: VecDeque<ImageSaveResult>,
-    in_flight: bool,
-    shutdown: bool,
-    #[cfg(test)]
-    jobs_completed: usize,
-    #[cfg(test)]
-    last_worker_thread_id: Option<std::thread::ThreadId>,
-    #[cfg(test)]
-    artificial_delay: Option<Duration>,
-}
+pub(crate) struct ImageSavePolicy;
 
-pub(crate) struct ImageSaveWorker {
-    shared: Arc<(Mutex<ImageSaveWorkerInner>, Condvar)>,
-    worker: Option<std::thread::JoinHandle<()>>,
-}
+impl WorkerPolicy for ImageSavePolicy {
+    type Queue = VecDeque<ImageSaveJob>;
+    type Job = ImageSaveJob;
+    type EnqueueOutput = ();
+    type Result = ImageSaveResult;
+    type Wake = Option<rune::AppHandle<State>>;
 
-impl Default for ImageSaveWorker {
-    fn default() -> Self {
-        Self::new()
+    const THREAD_NAME: &'static str = "mdx-image-save";
+    const CLEAR_PENDING_ON_DROP: bool = true;
+
+    fn enqueue(queue: &mut Self::Queue, job: Self::Job) {
+        queue.push_back(job);
     }
-}
-
-impl ImageSaveWorker {
-    pub(crate) fn new() -> Self {
-        Self {
-            shared: Arc::new((
-                Mutex::new(ImageSaveWorkerInner {
-                    pending: VecDeque::new(),
-                    completed: VecDeque::new(),
-                    in_flight: false,
-                    shutdown: false,
-                    #[cfg(test)]
-                    jobs_completed: 0,
-                    #[cfg(test)]
-                    last_worker_thread_id: None,
-                    #[cfg(test)]
-                    artificial_delay: None,
-                }),
-                Condvar::new(),
-            )),
-            worker: None,
-        }
-    }
-
-    pub(crate) fn enqueue(&mut self, job: ImageSaveJob) {
-        let mut fallback = None;
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.pending.push_back(job);
-            if self.worker.is_none() {
-                let shared = Arc::clone(&self.shared);
-                match std::thread::Builder::new()
-                    .name("mdx-image-save".to_owned())
-                    .spawn(move || image_save_worker_loop(shared))
-                {
-                    Ok(handle) => {
-                        self.worker = Some(handle);
-                    }
-                    Err(_) => {
-                        fallback = inner.pending.pop_front();
-                    }
-                }
-            }
-            cvar.notify_all();
-        }
-        if let Some(job) = fallback {
-            let outcome = crate::format::save_pasted_png(job.image.png(), &job.doc_path);
-            let wake_handle = job.wake_handle;
-            {
-                let (lock, cvar) = &*self.shared;
-                let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-                inner.completed.push_back(ImageSaveResult {
-                    tab_id: job.tab_id,
-                    block_id: job.block_id,
-                    table_cell: job.table_cell,
-                    insert_offset: job.insert_offset,
-                    doc_path: job.doc_path,
-                    outcome,
-                });
-                #[cfg(test)]
-                {
-                    inner.jobs_completed += 1;
-                    inner.last_worker_thread_id = Some(std::thread::current().id());
-                }
-                cvar.notify_all();
-            }
-            if let Some(handle) = wake_handle {
-                handle.update_if(|s, _tx| s.apply_completed_image_saves());
-            }
-        }
-    }
-
-    pub(crate) fn drain_completed(&self) -> Vec<ImageSaveResult> {
-        let (lock, _) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        inner.completed.drain(..).collect()
-    }
-
-    pub(crate) fn has_pending_or_in_flight(&self) -> bool {
-        let (lock, _) = &*self.shared;
-        let inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        inner.in_flight || !inner.pending.is_empty()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn flush(&self) {
-        if self.worker.is_none() {
-            return;
-        }
-        let (lock, cvar) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while inner.in_flight || !inner.pending.is_empty() {
-            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_worker(&self) -> bool {
-        self.worker.is_some()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn jobs_completed(&self) -> usize {
-        let (lock, _) = &*self.shared;
-        lock.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .jobs_completed
-    }
-
-    #[cfg(test)]
-    pub(crate) fn last_worker_thread_id(&self) -> Option<std::thread::ThreadId> {
-        let (lock, _) = &*self.shared;
-        lock.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .last_worker_thread_id
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_artificial_delay(&self, delay: Option<Duration>) {
-        let (lock, _) = &*self.shared;
-        lock.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .artificial_delay = delay;
-    }
-}
-
-fn image_save_worker_loop(shared: Arc<(Mutex<ImageSaveWorkerInner>, Condvar)>) {
-    let (lock, cvar) = &*shared;
-    loop {
-        let job_with_delay = {
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if let Some(job) = inner.pending.pop_front() {
-                    inner.in_flight = true;
-                    #[cfg(test)]
-                    let delay = inner.artificial_delay;
-                    #[cfg(not(test))]
-                    let delay: Option<Duration> = None;
-                    break Some((job, delay));
-                }
-                if inner.shutdown {
-                    break None;
-                }
-                inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-            }
-        };
-        let Some((job, delay)) = job_with_delay else {
-            break;
-        };
-        if let Some(delay) = delay {
-            std::thread::sleep(delay);
-        }
+    fn execute(job: Self::Job) -> Option<(Self::Result, Self::Wake)> {
         let outcome = crate::format::save_pasted_png(job.image.png(), &job.doc_path);
         let wake_handle = job.wake_handle;
-        {
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.completed.push_back(ImageSaveResult {
+        Some((
+            ImageSaveResult {
                 tab_id: job.tab_id,
                 block_id: job.block_id,
                 table_cell: job.table_cell,
                 insert_offset: job.insert_offset,
                 doc_path: job.doc_path,
                 outcome,
-            });
-            inner.in_flight = false;
-            #[cfg(test)]
-            {
-                inner.jobs_completed += 1;
-                inner.last_worker_thread_id = Some(std::thread::current().id());
-            }
-            if inner.pending.is_empty() {
-                cvar.notify_all();
-            }
-        }
-        if let Some(handle) = wake_handle {
+            },
+            wake_handle,
+        ))
+    }
+    fn wake(wake: Self::Wake) {
+        if let Some(handle) = wake {
             handle.update_if(|s, _tx| s.apply_completed_image_saves());
         }
     }
 }
 
-impl Drop for ImageSaveWorker {
-    fn drop(&mut self) {
-        let Some(handle) = self.worker.take() else {
-            return;
-        };
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.shutdown = true;
-            inner.pending.clear();
-            cvar.notify_all();
-        }
-        let _ = handle.join();
-    }
-}
+pub(crate) type ImageSaveWorker = SingleThreadWorker<ImageSavePolicy>;
 
 impl Default for State {
     fn default() -> Self {

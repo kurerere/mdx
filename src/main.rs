@@ -27,6 +27,7 @@ mod tests;
 mod ui;
 mod updater;
 mod windows;
+mod worker;
 
 use std::path::PathBuf;
 use std::sync::Arc;
