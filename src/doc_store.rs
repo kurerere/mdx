@@ -1055,6 +1055,33 @@ impl BlockStore {
             }));
         };
 
+        let flush_pending_rich_slot = |in_text_container: &mut Option<RichBlockKind>,
+                                       container_block_start: &mut Option<usize>,
+                                       slots: &mut Vec<BlockSlot>,
+                                       heading_range: &mut Option<Range<usize>>,
+                                       heading_buf: &mut String,
+                                       inline_span: &mut Option<(usize, usize)>,
+                                       alloc: &mut dyn FnMut() -> u64,
+                                       range_start: usize| {
+            if let Some(pending_kind) = in_text_container.take()
+                && inline_span.is_some()
+            {
+                let bs = container_block_start
+                    .take()
+                    .unwrap_or_else(|| line_start_at(src, range_start));
+                flush_rich_slot(
+                    slots,
+                    pending_kind,
+                    bs,
+                    range_start,
+                    heading_range,
+                    heading_buf,
+                    inline_span,
+                    alloc,
+                );
+            }
+        };
+
         let ensure_list_slot_container =
             |in_text_container: &mut Option<RichBlockKind>,
              container_block_start: &mut Option<usize>,
@@ -1149,43 +1176,29 @@ impl BlockStore {
 
                     match tag {
                         Tag::BlockQuote(_) => {
-                            if let Some(pending_kind) = in_text_container.take()
-                                && inline_span.is_some()
-                            {
-                                let bs = container_block_start
-                                    .take()
-                                    .unwrap_or_else(|| line_start_at(src, range.start));
-                                flush_rich_slot(
-                                    &mut slots,
-                                    pending_kind,
-                                    bs,
-                                    range.start,
-                                    &mut heading_range,
-                                    &mut heading_buf,
-                                    &mut inline_span,
-                                    &mut alloc_id,
-                                );
-                            }
+                            flush_pending_rich_slot(
+                                &mut in_text_container,
+                                &mut container_block_start,
+                                &mut slots,
+                                &mut heading_range,
+                                &mut heading_buf,
+                                &mut inline_span,
+                                &mut alloc_id,
+                                range.start,
+                            );
                             quote_depth += 1;
                         }
                         Tag::List(first_num) => {
-                            if let Some(pending_kind) = in_text_container.take()
-                                && inline_span.is_some()
-                            {
-                                let bs = container_block_start
-                                    .take()
-                                    .unwrap_or_else(|| line_start_at(src, range.start));
-                                flush_rich_slot(
-                                    &mut slots,
-                                    pending_kind,
-                                    bs,
-                                    range.start,
-                                    &mut heading_range,
-                                    &mut heading_buf,
-                                    &mut inline_span,
-                                    &mut alloc_id,
-                                );
-                            }
+                            flush_pending_rich_slot(
+                                &mut in_text_container,
+                                &mut container_block_start,
+                                &mut slots,
+                                &mut heading_range,
+                                &mut heading_buf,
+                                &mut inline_span,
+                                &mut alloc_id,
+                                range.start,
+                            );
                             let lvl = (list_stack.len() as u8).min(MAX_LIST_LEVEL);
                             list_stack.push((first_num.is_some(), lvl));
                         }
@@ -1276,23 +1289,16 @@ impl BlockStore {
                             in_text_container = Some(kind);
                         }
                         Tag::CodeBlock(cb_kind) => {
-                            if let Some(pending_kind) = in_text_container.take()
-                                && inline_span.is_some()
-                            {
-                                let bs = container_block_start
-                                    .take()
-                                    .unwrap_or_else(|| line_start_at(src, range.start));
-                                flush_rich_slot(
-                                    &mut slots,
-                                    pending_kind,
-                                    bs,
-                                    range.start,
-                                    &mut heading_range,
-                                    &mut heading_buf,
-                                    &mut inline_span,
-                                    &mut alloc_id,
-                                );
-                            }
+                            flush_pending_rich_slot(
+                                &mut in_text_container,
+                                &mut container_block_start,
+                                &mut slots,
+                                &mut heading_range,
+                                &mut heading_buf,
+                                &mut inline_span,
+                                &mut alloc_id,
+                                range.start,
+                            );
                             if let Some(emitted) = item_emitted_primary.last_mut() {
                                 *emitted = true;
                             }
@@ -1326,23 +1332,16 @@ impl BlockStore {
                             skip_code_depth = 1;
                         }
                         Tag::Table(_) => {
-                            if let Some(pending_kind) = in_text_container.take()
-                                && inline_span.is_some()
-                            {
-                                let bs = container_block_start
-                                    .take()
-                                    .unwrap_or_else(|| line_start_at(src, range.start));
-                                flush_rich_slot(
-                                    &mut slots,
-                                    pending_kind,
-                                    bs,
-                                    range.start,
-                                    &mut heading_range,
-                                    &mut heading_buf,
-                                    &mut inline_span,
-                                    &mut alloc_id,
-                                );
-                            }
+                            flush_pending_rich_slot(
+                                &mut in_text_container,
+                                &mut container_block_start,
+                                &mut slots,
+                                &mut heading_range,
+                                &mut heading_buf,
+                                &mut inline_span,
+                                &mut alloc_id,
+                                range.start,
+                            );
                             if let Some(emitted) = item_emitted_primary.last_mut() {
                                 *emitted = true;
                             }
@@ -1577,23 +1576,16 @@ impl BlockStore {
                     }
                 }
                 Event::Rule => {
-                    if let Some(pending_kind) = in_text_container.take()
-                        && inline_span.is_some()
-                    {
-                        let bs = container_block_start
-                            .take()
-                            .unwrap_or_else(|| line_start_at(src, range.start));
-                        flush_rich_slot(
-                            &mut slots,
-                            pending_kind,
-                            bs,
-                            range.start,
-                            &mut heading_range,
-                            &mut heading_buf,
-                            &mut inline_span,
-                            &mut alloc_id,
-                        );
-                    }
+                    flush_pending_rich_slot(
+                        &mut in_text_container,
+                        &mut container_block_start,
+                        &mut slots,
+                        &mut heading_range,
+                        &mut heading_buf,
+                        &mut inline_span,
+                        &mut alloc_id,
+                        range.start,
+                    );
                     let start = line_start_at(src, range.start);
                     let end = trim_trailing_line_breaks(src, start, range.end);
                     if depth == 0 {
@@ -1608,23 +1600,16 @@ impl BlockStore {
                     }));
                 }
                 Event::Html(_) => {
-                    if let Some(pending_kind) = in_text_container.take()
-                        && inline_span.is_some()
-                    {
-                        let bs = container_block_start
-                            .take()
-                            .unwrap_or_else(|| line_start_at(src, range.start));
-                        flush_rich_slot(
-                            &mut slots,
-                            pending_kind,
-                            bs,
-                            range.start,
-                            &mut heading_range,
-                            &mut heading_buf,
-                            &mut inline_span,
-                            &mut alloc_id,
-                        );
-                    }
+                    flush_pending_rich_slot(
+                        &mut in_text_container,
+                        &mut container_block_start,
+                        &mut slots,
+                        &mut heading_range,
+                        &mut heading_buf,
+                        &mut inline_span,
+                        &mut alloc_id,
+                        range.start,
+                    );
                     let start = line_start_at(src, range.start);
                     let end = trim_trailing_line_breaks(src, start, range.end);
                     if depth == 0
@@ -3368,6 +3353,88 @@ mod tests {
         assert!(store.materialize_mut(3).is_some());
         store.mark_touched();
         assert_eq!(store.to_markdown(), md);
+    }
+
+    #[test]
+    fn pending_rich_slot_flushes_before_nested_blocks_rules_and_html() {
+        let md = concat!(
+            "- Before quote\n",
+            "  > Quoted text\n",
+            "- Before nested list\n",
+            "  - Nested bullet\n",
+            "- Before code\n",
+            "  ```rust\n",
+            "  let x = 1;\n",
+            "  ```\n",
+            "- Before table\n",
+            "  | A | B |\n",
+            "  | - | - |\n",
+            "  | 1 | 2 |\n",
+            "- Before rule\n",
+            "  ***\n",
+            "- Before html\n",
+            "  <div>raw</div>\n",
+        );
+
+        let mut full_id = 1u64;
+        let (expected_blocks, expected_refs) = markdown_to_blocks(md, &mut full_id);
+
+        let mut store_id = 1u64;
+        let store = BlockStore::from_markdown(md.to_owned(), &mut store_id);
+        assert_eq!(store.len(), expected_blocks.len());
+        assert_eq!(store.len(), 12);
+        assert_eq!(store.ref_defs, expected_refs);
+        assert_eq!(store.to_markdown(), md);
+
+        for (idx, exp) in expected_blocks.iter().enumerate() {
+            store
+                .with_block(idx, None, |got| {
+                    assert_eq!(got.id(), exp.id());
+                    match (got, exp) {
+                        (
+                            EditorBlock::Rich {
+                                kind: gk, edit: ge, ..
+                            },
+                            EditorBlock::Rich {
+                                kind: ek, edit: ee, ..
+                            },
+                        ) => {
+                            assert_eq!(gk, ek, "rich kind mismatch at index {idx}");
+                            assert_eq!(ge.text, ee.text, "rich text mismatch at index {idx}");
+                        }
+                        (
+                            EditorBlock::Code {
+                                language: gl,
+                                fence: gf,
+                                edit: ge,
+                                ..
+                            },
+                            EditorBlock::Code {
+                                language: el,
+                                fence: ef,
+                                edit: ee,
+                                ..
+                            },
+                        ) => {
+                            assert_eq!(gl, el);
+                            assert_eq!(gf, ef);
+                            assert_eq!(ge.text, ee.text);
+                        }
+                        (
+                            EditorBlock::Table { table: gt, .. },
+                            EditorBlock::Table { table: et, .. },
+                        ) => {
+                            assert_eq!(serialize_gfm_table(gt), serialize_gfm_table(et));
+                        }
+                        (EditorBlock::Rule { .. }, EditorBlock::Rule { .. }) => {}
+                        (EditorBlock::Html { raw: gr, .. }, EditorBlock::Html { raw: er, .. }) => {
+                            assert_eq!(gr, er);
+                        }
+                        _ => panic!("mismatched block variant at index {idx}"),
+                    }
+                })
+                .expect("slot exists");
+        }
     }
 
     #[test]
