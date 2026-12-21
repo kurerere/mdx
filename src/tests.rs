@@ -11820,6 +11820,7 @@ let c = 3;
     }
 
     #[test]
+    #[ignore = "run in release mode with -- --ignored --nocapture"]
     fn numbered_list_single_block_metadata_refresh_outperforms_full_refresh_on_large_doc() {
         let mut md = String::new();
         for i in 0..1000 {
@@ -12056,6 +12057,56 @@ let c = 3;
     }
 
     #[test]
+    fn source_mode_start_of_file_bounded_snapshot_and_undo_redo() {
+        let line = "# Section Heading\n\nLorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor.\n\n";
+        let mut fixture = String::with_capacity(128 * 1024 + 1024);
+        while fixture.len() < 128 * 1024 {
+            fixture.push_str(line);
+        }
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let mut doc = OpenDocument::new(fixture.clone(), DocumentOrigin::Untitled);
+            doc.edit.set_caret(0);
+            doc.ensure_source_snapshot();
+            let pre_commit_bytes = doc.pending_source_snapshot_heap_bytes();
+            assert!(
+                pre_commit_bytes > 0 && pre_commit_bytes < 16 * 1024,
+                "expected bounded pre-edit window < 16 KB, got {pre_commit_bytes} bytes"
+            );
+            *open_document_mut(s) = doc;
+        });
+
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            for _ in 0..32 {
+                doc.ensure_source_snapshot();
+                doc.edit.insert("a");
+                doc.commit_source_snapshot();
+            }
+            assert_eq!(
+                doc.pending_source_snapshot_heap_bytes(),
+                0,
+                "pending_source_snapshot must retain 0 bytes after commit"
+            );
+        });
+
+        let expected_after = format!("{}{}", "a".repeat(32), fixture);
+        assert_eq!(open_document(&rt.state).markdown_text(), expected_after);
+
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            assert!(doc.apply_undo(tx));
+            assert_eq!(doc.pending_source_snapshot_heap_bytes(), 0);
+            assert_eq!(doc.edit.text, fixture);
+            assert!(doc.apply_redo(tx));
+            assert_eq!(doc.pending_source_snapshot_heap_bytes(), 0);
+            assert_eq!(doc.edit.text, expected_after);
+        });
+    }
+
+    #[test]
+    #[ignore = "run in release mode with -- --ignored --nocapture"]
     fn benchmark_source_mode_start_of_file_large_document_history() {
         let line = "# Section Heading\n\nLorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor.\n\n";
         let mut fixture = String::with_capacity(2 * 1024 * 1024 + 1024);
@@ -21403,6 +21454,7 @@ Tail paragraph
     }
 
     #[test]
+    #[ignore = "run in release mode with -- --ignored --nocapture"]
     fn incremental_splice_metadata_refresh_outperforms_full_rebuild_on_large_doc() {
         let mut md = String::new();
         for i in 0..500 {
