@@ -76,6 +76,31 @@ pub(crate) struct SourceSnapshot {
     pub(crate) rev: u64,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum PendingEditTarget {
+    Rich {
+        kind: RichBlockKind,
+        text: String,
+        marks: Vec<MarkRange>,
+        caret: usize,
+    },
+    Code {
+        text: String,
+        caret: usize,
+    },
+    TableCell {
+        cell: (usize, usize),
+        edit: Box<TextEdit>,
+        caret: usize,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PendingEditSnapshot {
+    pub(crate) block_id: u64,
+    pub(crate) target: PendingEditTarget,
+}
+
 pub(crate) struct BlockMetadata {
     pub(crate) headings: Vec<Heading>,
     pub(crate) row_keys: Vec<String>,
@@ -195,6 +220,230 @@ impl PreparedReload {
     }
 }
 
+/// Per-axis `[start, len]` bounds for a table's rows or columns.
+///
+/// Tracks validity and strict monotonicity (`end[i] <= start[i + 1]` and
+/// `end[i] < end[i + 1]`) incrementally in `O(1)` per write so hit-testing can
+/// use zero-allocation `O(log N)` binary search whenever geometry is dense and
+/// ordered, while automatically falling back to a linear scan for sparse or
+/// unsorted synthetic geometry.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct AxisBounds {
+    entries: Vec<Option<[f32; 2]>>,
+    invalid_count: usize,
+    order_violations: usize,
+}
+
+impl AxisBounds {
+    #[inline]
+    fn is_valid_bound(entry: Option<[f32; 2]>) -> bool {
+        matches!(
+            entry,
+            Some([start, len])
+                if start.is_finite()
+                    && len.is_finite()
+                    && len >= 0.0
+                    && (start + len).is_finite()
+        )
+    }
+
+    #[inline]
+    fn is_ordered_pair(a: Option<[f32; 2]>, b: Option<[f32; 2]>) -> bool {
+        match (a, b) {
+            (Some([s0, l0]), Some([s1, l1])) => {
+                let e0 = s0 + l0;
+                let e1 = s1 + l1;
+                s0.is_finite()
+                    && l0.is_finite()
+                    && l0 >= 0.0
+                    && e0.is_finite()
+                    && s1.is_finite()
+                    && l1.is_finite()
+                    && l1 >= 0.0
+                    && e1.is_finite()
+                    && e0 <= s1
+                    && e0 < e1
+            }
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_binary_searchable(&self) -> bool {
+        self.invalid_count == 0 && self.order_violations == 0
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, idx: usize) -> Option<[f32; 2]> {
+        self.entries.get(idx).copied().flatten()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn set(&mut self, idx: usize, bounds: [f32; 2]) {
+        if let Some(Some(existing)) = self.entries.get(idx)
+            && existing[0].to_bits() == bounds[0].to_bits()
+            && existing[1].to_bits() == bounds[1].to_bits()
+        {
+            return;
+        }
+        if idx >= self.entries.len() {
+            while self.entries.len() < idx {
+                if !self.entries.is_empty() {
+                    self.order_violations += 1;
+                }
+                self.invalid_count += 1;
+                self.entries.push(None);
+            }
+            let entry = Some(bounds);
+            if !Self::is_valid_bound(entry) {
+                self.invalid_count += 1;
+            }
+            if let Some(&prev) = self.entries.last()
+                && !Self::is_ordered_pair(prev, entry)
+            {
+                self.order_violations += 1;
+            }
+            self.entries.push(entry);
+            return;
+        }
+
+        let old = self.entries[idx];
+        if !Self::is_valid_bound(old) {
+            self.invalid_count -= 1;
+        }
+        if idx > 0 && !Self::is_ordered_pair(self.entries[idx - 1], old) {
+            self.order_violations -= 1;
+        }
+        if idx + 1 < self.entries.len() && !Self::is_ordered_pair(old, self.entries[idx + 1]) {
+            self.order_violations -= 1;
+        }
+
+        let new_entry = Some(bounds);
+        self.entries[idx] = new_entry;
+        if !Self::is_valid_bound(new_entry) {
+            self.invalid_count += 1;
+        }
+        if idx > 0 && !Self::is_ordered_pair(self.entries[idx - 1], new_entry) {
+            self.order_violations += 1;
+        }
+        if idx + 1 < self.entries.len() && !Self::is_ordered_pair(new_entry, self.entries[idx + 1])
+        {
+            self.order_violations += 1;
+        }
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        while self.entries.len() > len {
+            let removed = self.entries.pop().unwrap();
+            if !Self::is_valid_bound(removed) {
+                self.invalid_count -= 1;
+            }
+            if let Some(&prev) = self.entries.last()
+                && !Self::is_ordered_pair(prev, removed)
+            {
+                self.order_violations -= 1;
+            }
+        }
+    }
+
+    pub(crate) fn hit_test(&self, q: f32) -> Option<(usize, [f32; 2])> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        if self.is_binary_searchable() && q.is_finite() {
+            let idx = self.entries.partition_point(|entry| {
+                let [start, len] = entry.unwrap();
+                start + len < q
+            });
+            if idx == self.entries.len() {
+                let last = self.entries.len() - 1;
+                return Some((last, self.entries[last].unwrap()));
+            }
+            let cur = self.entries[idx].unwrap();
+            if cur[0] <= q {
+                return Some((idx, cur));
+            }
+            if idx == 0 {
+                return Some((0, cur));
+            }
+            let prev = self.entries[idx - 1].unwrap();
+            let d_prev = q - (prev[0] + prev[1]);
+            let d_cur = cur[0] - q;
+            return if d_prev <= d_cur {
+                Some((idx - 1, prev))
+            } else {
+                Some((idx, cur))
+            };
+        }
+
+        // Fallback linear scan for sparse, unsorted, or non-finite bounds.
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if let Some([start, len]) = *entry
+                && q >= start
+                && q <= start + len
+            {
+                return Some((idx, [start, len]));
+            }
+        }
+        let mut best: Option<(f32, usize, [f32; 2])> = None;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if let Some([start, len]) = *entry {
+                let dist = (start - q).max(q - (start + len)).max(0.0);
+                if best.is_none_or(|(bd, ..)| dist < bd) {
+                    best = Some((dist, idx, [start, len]));
+                }
+            }
+        }
+        best.map(|(_, idx, bounds)| (idx, bounds))
+    }
+}
+
+/// Per-table cached row vertical bounds (`[y_doc, height]`) and column
+/// horizontal bounds (`[x, width]`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct TableLayoutRects {
+    pub(crate) rows: AxisBounds,
+    pub(crate) cols: AxisBounds,
+}
+
+impl TableLayoutRects {
+    #[inline]
+    pub(crate) fn record_cell(&mut self, r: usize, c: usize, rect: [f32; 4]) {
+        self.rows.set(r, [rect[1], rect[3]]);
+        self.cols.set(c, [rect[0], rect[2]]);
+    }
+
+    #[inline]
+    pub(crate) fn sync_dims(&mut self, row_count: usize, col_count: usize) {
+        self.rows.truncate(row_count);
+        self.cols.truncate(col_count);
+    }
+
+    #[inline]
+    pub(crate) fn sync_cols(&mut self, col_count: usize) {
+        self.cols.truncate(col_count);
+    }
+
+    #[inline]
+    pub(crate) fn cell_doc_rect(&self, r: usize, c: usize) -> Option<[f32; 4]> {
+        let [y_doc, h] = self.rows.get(r)?;
+        let [x, w] = self.cols.get(c)?;
+        Some([x, y_doc, w, h])
+    }
+
+    #[inline]
+    pub(crate) fn hit_test(&self, wx: f32, y_doc: f32) -> Option<(usize, usize, [f32; 4])> {
+        let (r, [ry_doc, rh]) = self.rows.hit_test(y_doc)?;
+        let (c, [cx, cw]) = self.cols.hit_test(wx)?;
+        Some((r, c, [cx, ry_doc, cw, rh]))
+    }
+}
+
 pub(crate) struct OpenDocument {
     pub(crate) edit: TextEdit,
     pub(crate) saved_fingerprint: ContentFingerprint,
@@ -218,7 +467,7 @@ pub(crate) struct OpenDocument {
     pub(crate) fallback_edit: TextEdit,
     pub(crate) block_rects: HashMap<u64, [f32; 4]>,
     pub(crate) rich_field_doc_rects: HashMap<u64, [f32; 4]>,
-    pub(crate) table_cell_doc_rects: HashMap<(u64, usize, usize), [f32; 4]>,
+    pub(crate) table_cell_doc_rects: HashMap<u64, TableLayoutRects>,
     pub(crate) canvas_y: f32,
     pub(crate) block_doc_y: HashMap<u64, f32>,
     pub(crate) active_heading: Option<String>,
@@ -244,7 +493,7 @@ pub(crate) struct OpenDocument {
     pub(crate) dirty_reconcile_gen: u64,
     pub(crate) reload_gen: u64,
     pub(crate) history: history::DocumentHistory,
-    pub(crate) pending_edit_snapshot: Option<(u64, EditorBlock, history::FocusAnchor)>,
+    pub(crate) pending_edit_snapshot: Option<PendingEditSnapshot>,
     pub(crate) pending_source_snapshot: Option<SourceSnapshot>,
     pub(crate) find_replace: FindReplaceState,
 }
@@ -430,7 +679,7 @@ impl OpenDocument {
             self.rich_field_doc_rects
                 .retain(|id, _| self.blocks.contains_id(*id));
             self.table_cell_doc_rects
-                .retain(|(id, _, _), _| self.blocks.contains_id(*id));
+                .retain(|id, _| self.blocks.contains_id(*id));
             self.block_doc_y
                 .retain(|id, _| self.blocks.contains_id(*id));
         }
@@ -665,60 +914,81 @@ impl OpenDocument {
         let Some(idx) = self.blocks.position_by_id(block_id) else {
             return;
         };
-        if let Some((snap_id, _, anchor)) = &mut self.pending_edit_snapshot
-            && *snap_id == block_id
-            && anchor.table_cell() == table_cell
-        {
-            if let Some(current_anchor) = self
-                .blocks
-                .with_block(idx, self.focused_block, |b| match (b, table_cell) {
-                    (EditorBlock::Rich { edit, .. }, None) => Some(history::FocusAnchor::Rich {
-                        block_id,
-                        caret: edit.focus.min(edit.text.len()),
-                    }),
-                    (EditorBlock::Code { edit, .. }, None) => Some(history::FocusAnchor::Code {
-                        block_id,
-                        caret: edit.focus.min(edit.text.len()),
-                    }),
-                    (EditorBlock::Table { table, .. }, Some((r, c))) => {
-                        let caret = table.cell(r, c).map_or(0, |e| e.focus.min(e.text.len()));
-                        Some(history::FocusAnchor::Table {
-                            block_id,
-                            cell: (r, c),
-                            caret,
-                        })
-                    }
-                    _ => None,
-                })
-                .flatten()
-            {
-                *anchor = current_anchor;
-            }
-            return;
-        }
-        let Some(block) = self.blocks.snapshot_block(idx) else {
-            return;
-        };
-        let anchor = match (&block, table_cell) {
-            (EditorBlock::Rich { edit, .. }, None) => history::FocusAnchor::Rich {
-                block_id,
-                caret: edit.focus.min(edit.text.len()),
-            },
-            (EditorBlock::Code { edit, .. }, None) => history::FocusAnchor::Code {
-                block_id,
-                caret: edit.focus.min(edit.text.len()),
-            },
-            (EditorBlock::Table { table, .. }, Some((r, c))) => {
-                let caret = table.cell(r, c).map_or(0, |e| e.focus.min(e.text.len()));
-                history::FocusAnchor::Table {
-                    block_id,
-                    cell: (r, c),
-                    caret,
+        let blocks = &self.blocks;
+        let focused_block = self.focused_block;
+        let pending = &mut self.pending_edit_snapshot;
+        blocks.with_block(idx, focused_block, |block| match (block, table_cell) {
+            (EditorBlock::Rich { kind, edit, .. }, None) => {
+                let caret = edit.focus.min(edit.text.len());
+                if let Some(PendingEditSnapshot {
+                    block_id: snap_id,
+                    target: PendingEditTarget::Rich { caret: c, .. },
+                }) = pending
+                    && *snap_id == block_id
+                {
+                    *c = caret;
+                    return;
                 }
+                *pending = Some(PendingEditSnapshot {
+                    block_id,
+                    target: PendingEditTarget::Rich {
+                        kind: *kind,
+                        text: edit.text.clone(),
+                        marks: edit.marks().to_vec(),
+                        caret,
+                    },
+                });
             }
-            _ => return,
-        };
-        self.pending_edit_snapshot = Some((block_id, block, anchor));
+            (EditorBlock::Code { edit, .. }, None) => {
+                let caret = edit.focus.min(edit.text.len());
+                if let Some(PendingEditSnapshot {
+                    block_id: snap_id,
+                    target: PendingEditTarget::Code { caret: c, .. },
+                }) = pending
+                    && *snap_id == block_id
+                {
+                    *c = caret;
+                    return;
+                }
+                *pending = Some(PendingEditSnapshot {
+                    block_id,
+                    target: PendingEditTarget::Code {
+                        text: edit.text.clone(),
+                        caret,
+                    },
+                });
+            }
+            (EditorBlock::Table { table, .. }, Some((r, c))) => {
+                let Some(cell_edit) = table.cell(r, c) else {
+                    return;
+                };
+                let caret = cell_edit.focus.min(cell_edit.text.len());
+                if let Some(PendingEditSnapshot {
+                    block_id: snap_id,
+                    target:
+                        PendingEditTarget::TableCell {
+                            cell: prev_cell,
+                            caret: prev_caret,
+                            ..
+                        },
+                }) = pending
+                    && *snap_id == block_id
+                    && *prev_cell == (r, c)
+                {
+                    *prev_caret = caret;
+                    return;
+                }
+                *pending = Some(PendingEditSnapshot {
+                    block_id,
+                    target: PendingEditTarget::TableCell {
+                        cell: (r, c),
+                        edit: Box::new(cell_edit.clone()),
+                        caret,
+                    },
+                });
+            }
+            _ => {}
+        });
     }
 
     pub(crate) fn commit_edit_snapshot(
@@ -732,49 +1002,222 @@ impl OpenDocument {
             self.pending_edit_snapshot = None;
             return;
         };
-        let Some(after_block) = self.blocks.snapshot_block(idx) else {
-            self.pending_edit_snapshot = None;
-            return;
-        };
-        let after_focus = match (&after_block, table_cell) {
-            (EditorBlock::Rich { edit, .. }, None) => Some(history::FocusAnchor::Rich {
-                block_id,
-                caret: edit.focus.min(edit.text.len()),
-            }),
-            (EditorBlock::Code { edit, .. }, None) => Some(history::FocusAnchor::Code {
-                block_id,
-                caret: edit.focus.min(edit.text.len()),
-            }),
+        let blocks = &self.blocks;
+        let focused_block = self.focused_block;
+        let edit_rev = self.edit_rev;
+        let pending = &mut self.pending_edit_snapshot;
+        let history = &mut self.history;
+        let found = blocks.with_block(idx, focused_block, |block| match (block, table_cell) {
+            (EditorBlock::Rich { kind, edit, .. }, None) => {
+                let after_caret = edit.focus.min(edit.text.len());
+                let after_focus = Some(history::FocusAnchor::Rich {
+                    block_id,
+                    caret: after_caret,
+                });
+                if let Some(PendingEditSnapshot {
+                    block_id: snap_id,
+                    target:
+                        PendingEditTarget::Rich {
+                            kind: before_kind,
+                            text: before_text,
+                            marks: before_marks,
+                            caret: before_caret,
+                        },
+                }) = pending
+                    && *snap_id == block_id
+                {
+                    if *before_kind == *kind {
+                        let (start, removed, inserted) =
+                            history::diff_source_text(before_text, &edit.text);
+                        let marks_changed = before_marks.as_slice() != edit.marks();
+                        if !removed.is_empty() || !inserted.is_empty() || marks_changed {
+                            before_text.replace_range(start..start + removed.len(), &inserted);
+                            let marks = if marks_changed {
+                                let prev = std::mem::replace(before_marks, edit.marks().to_vec());
+                                Some((prev, before_marks.clone()))
+                            } else {
+                                None
+                            };
+                            history.push(history::HistoryEntry {
+                                before_rev,
+                                after_rev: edit_rev,
+                                op: history::HistoryOp::RichText {
+                                    index: idx,
+                                    block_id,
+                                    start,
+                                    removed,
+                                    inserted,
+                                    marks,
+                                },
+                                before_focus: Some(history::FocusAnchor::Rich {
+                                    block_id,
+                                    caret: *before_caret,
+                                }),
+                                after_focus,
+                                coalesce_key: coalesce.then_some(block_id),
+                                timestamp_ms: now_ms(),
+                            });
+                        }
+                        *before_caret = after_caret;
+                    } else {
+                        let prev_kind = *before_kind;
+                        let prev_caret = *before_caret;
+                        let prev_text = std::mem::replace(before_text, edit.text.clone());
+                        let prev_marks = std::mem::replace(before_marks, edit.marks().to_vec());
+                        *before_kind = *kind;
+                        *before_caret = after_caret;
+                        let before_block = EditorBlock::Rich {
+                            id: block_id,
+                            kind: prev_kind,
+                            edit: new_rich_edit(prev_text, prev_marks),
+                        };
+                        let after_block = EditorBlock::Rich {
+                            id: block_id,
+                            kind: *kind,
+                            edit: edit.clone(),
+                        };
+                        history.push(history::HistoryEntry {
+                            before_rev,
+                            after_rev: edit_rev,
+                            op: history::HistoryOp::SpliceBlocks {
+                                index: idx,
+                                before: vec![before_block],
+                                after: vec![after_block],
+                            },
+                            before_focus: Some(history::FocusAnchor::Rich {
+                                block_id,
+                                caret: prev_caret,
+                            }),
+                            after_focus,
+                            coalesce_key: None,
+                            timestamp_ms: now_ms(),
+                        });
+                    }
+                } else {
+                    *pending = Some(PendingEditSnapshot {
+                        block_id,
+                        target: PendingEditTarget::Rich {
+                            kind: *kind,
+                            text: edit.text.clone(),
+                            marks: edit.marks().to_vec(),
+                            caret: after_caret,
+                        },
+                    });
+                }
+            }
+            (EditorBlock::Code { edit, .. }, None) => {
+                let after_caret = edit.focus.min(edit.text.len());
+                let after_focus = Some(history::FocusAnchor::Code {
+                    block_id,
+                    caret: after_caret,
+                });
+                if let Some(PendingEditSnapshot {
+                    block_id: snap_id,
+                    target:
+                        PendingEditTarget::Code {
+                            text: before_text,
+                            caret: before_caret,
+                        },
+                }) = pending
+                    && *snap_id == block_id
+                {
+                    let (start, removed, inserted) =
+                        history::diff_source_text(before_text, &edit.text);
+                    if !removed.is_empty() || !inserted.is_empty() {
+                        before_text.replace_range(start..start + removed.len(), &inserted);
+                        history.push(history::HistoryEntry {
+                            before_rev,
+                            after_rev: edit_rev,
+                            op: history::HistoryOp::CodeText {
+                                index: idx,
+                                block_id,
+                                start,
+                                removed,
+                                inserted,
+                            },
+                            before_focus: Some(history::FocusAnchor::Code {
+                                block_id,
+                                caret: *before_caret,
+                            }),
+                            after_focus,
+                            coalesce_key: coalesce.then_some(block_id),
+                            timestamp_ms: now_ms(),
+                        });
+                    }
+                    *before_caret = after_caret;
+                } else {
+                    *pending = Some(PendingEditSnapshot {
+                        block_id,
+                        target: PendingEditTarget::Code {
+                            text: edit.text.clone(),
+                            caret: after_caret,
+                        },
+                    });
+                }
+            }
             (EditorBlock::Table { table, .. }, Some((r, c))) => {
-                let caret = table.cell(r, c).map_or(0, |e| e.focus.min(e.text.len()));
-                Some(history::FocusAnchor::Table {
+                let Some(cell_edit) = table.cell(r, c) else {
+                    *pending = None;
+                    return;
+                };
+                let after_caret = cell_edit.focus.min(cell_edit.text.len());
+                let after_focus = Some(history::FocusAnchor::Table {
                     block_id,
                     cell: (r, c),
-                    caret,
-                })
+                    caret: after_caret,
+                });
+                let after_cell = Box::new(cell_edit.clone());
+                if let Some(PendingEditSnapshot {
+                    block_id: snap_id,
+                    target:
+                        PendingEditTarget::TableCell {
+                            cell: prev_cell,
+                            edit: before_cell,
+                            caret: before_caret,
+                        },
+                }) = pending
+                    && *snap_id == block_id
+                    && *prev_cell == (r, c)
+                {
+                    let prev_edit = std::mem::replace(before_cell, after_cell.clone());
+                    let prev_caret = *before_caret;
+                    *before_caret = after_caret;
+                    history.push(history::HistoryEntry {
+                        before_rev,
+                        after_rev: edit_rev,
+                        op: history::HistoryOp::TableCell {
+                            index: idx,
+                            block_id,
+                            cell: (r, c),
+                            before: prev_edit,
+                            after: after_cell,
+                        },
+                        before_focus: Some(history::FocusAnchor::Table {
+                            block_id,
+                            cell: (r, c),
+                            caret: prev_caret,
+                        }),
+                        after_focus,
+                        coalesce_key: coalesce.then_some(block_id),
+                        timestamp_ms: now_ms(),
+                    });
+                } else {
+                    *pending = Some(PendingEditSnapshot {
+                        block_id,
+                        target: PendingEditTarget::TableCell {
+                            cell: (r, c),
+                            edit: after_cell,
+                            caret: after_caret,
+                        },
+                    });
+                }
             }
-            _ => self.current_focus_anchor(),
-        };
-        if let Some((snap_id, before_block, before_focus)) = self.pending_edit_snapshot.take()
-            && snap_id == block_id
-            && before_focus.table_cell() == table_cell
-        {
-            self.history.push(history::HistoryEntry {
-                before_rev,
-                after_rev: self.edit_rev,
-                op: history::HistoryOp::SpliceBlocks {
-                    index: idx,
-                    before: vec![before_block],
-                    after: vec![after_block.clone()],
-                },
-                before_focus: Some(before_focus),
-                after_focus,
-                coalesce_key: coalesce.then_some(block_id),
-                timestamp_ms: now_ms(),
-            });
-        }
-        if let Some(af) = after_focus {
-            self.pending_edit_snapshot = Some((block_id, after_block, af));
+            _ => {
+                *pending = None;
+            }
+        });
+        if found.is_none() {
+            self.pending_edit_snapshot = None;
         }
     }
 
@@ -1003,6 +1446,32 @@ impl OpenDocument {
         Some((block_id, new_h != prev_h))
     }
 
+    fn apply_text_delta_to_edit(
+        edit: &mut TextEdit,
+        start: usize,
+        remove_len: usize,
+        insert: &str,
+        marks: Option<&[MarkRange]>,
+    ) -> bool {
+        let end = start.saturating_add(remove_len);
+        if end > edit.text.len()
+            || !edit.text.is_char_boundary(start)
+            || !edit.text.is_char_boundary(end)
+        {
+            return false;
+        }
+        edit.text.replace_range(start..end, insert);
+        let clamped = edit
+            .text
+            .floor_char_boundary(edit.focus.min(edit.text.len()));
+        edit.set_caret(clamped);
+        if let Some(m) = marks {
+            edit.set_marks(m.to_vec());
+        }
+        edit.sync_invariants();
+        true
+    }
+
     pub(crate) fn apply_undo(&mut self, tx: &mut Tx) -> bool {
         let Some(entry) = self.history.pop_undo() else {
             return false;
@@ -1063,6 +1532,117 @@ impl OpenDocument {
             }
             (DocumentMode::Preview, history::HistoryOp::MoveBlock { from, to }) => {
                 self.blocks.move_block(*to, *from);
+            }
+            (
+                DocumentMode::Preview,
+                history::HistoryOp::TableCell {
+                    index,
+                    block_id,
+                    cell: (r, c),
+                    before,
+                    ..
+                },
+            ) => {
+                if self.blocks.id_at(*index) != Some(*block_id) {
+                    return false;
+                }
+                let expanded = self.expanded_code.contains(block_id);
+                let prev_h =
+                    self.blocks
+                        .estimate_slot_height(*index, expanded, self.cached_text_scale);
+                let Some(EditorBlock::Table { id, table }) = self.blocks.materialize_mut(*index)
+                else {
+                    return false;
+                };
+                if *id != *block_id {
+                    return false;
+                }
+                let Some(cell_edit) = table.cell_mut(*r, *c) else {
+                    return false;
+                };
+                *cell_edit = (**before).clone();
+                table.mark_cell_dirty(*r, *c);
+                self.blocks.mark_touched();
+                let new_h =
+                    self.blocks
+                        .estimate_slot_height(*index, expanded, self.cached_text_scale);
+                bumped_block_ids.push(*block_id);
+                fast_path_block = Some((*block_id, new_h != prev_h));
+            }
+            (
+                DocumentMode::Preview,
+                history::HistoryOp::CodeText {
+                    index,
+                    block_id,
+                    start,
+                    removed,
+                    inserted,
+                },
+            ) => {
+                if self.blocks.id_at(*index) != Some(*block_id) {
+                    return false;
+                }
+                let expanded = self.expanded_code.contains(block_id);
+                let prev_h =
+                    self.blocks
+                        .estimate_slot_height(*index, expanded, self.cached_text_scale);
+                let Some(EditorBlock::Code { id, edit, .. }) = self.blocks.materialize_mut(*index)
+                else {
+                    return false;
+                };
+                if *id != *block_id
+                    || !Self::apply_text_delta_to_edit(edit, *start, inserted.len(), removed, None)
+                {
+                    return false;
+                }
+                self.blocks.mark_touched();
+                let new_h =
+                    self.blocks
+                        .estimate_slot_height(*index, expanded, self.cached_text_scale);
+                bumped_block_ids.push(*block_id);
+                fast_path_block = Some((*block_id, new_h != prev_h));
+            }
+            (
+                DocumentMode::Preview,
+                history::HistoryOp::RichText {
+                    index,
+                    block_id,
+                    start,
+                    removed,
+                    inserted,
+                    marks,
+                },
+            ) => {
+                if self.blocks.id_at(*index) != Some(*block_id) {
+                    return false;
+                }
+                let expanded = self.expanded_code.contains(block_id);
+                let prev_h =
+                    self.blocks
+                        .estimate_slot_height(*index, expanded, self.cached_text_scale);
+                let Some(EditorBlock::Rich { id, edit, .. }) = self.blocks.materialize_mut(*index)
+                else {
+                    return false;
+                };
+                if *id != *block_id
+                    || !Self::apply_text_delta_to_edit(
+                        edit,
+                        *start,
+                        inserted.len(),
+                        removed,
+                        marks
+                            .as_ref()
+                            .map(|(before_marks, _)| before_marks.as_slice()),
+                    )
+                {
+                    return false;
+                }
+                self.blocks.mark_touched();
+                let new_h =
+                    self.blocks
+                        .estimate_slot_height(*index, expanded, self.cached_text_scale);
+                bumped_block_ids.push(*block_id);
+                fast_path_block = Some((*block_id, new_h != prev_h));
             }
             (
                 DocumentMode::Source,
@@ -1199,6 +1779,117 @@ impl OpenDocument {
             }
             (DocumentMode::Preview, history::HistoryOp::MoveBlock { from, to }) => {
                 self.blocks.move_block(*from, *to);
+            }
+            (
+                DocumentMode::Preview,
+                history::HistoryOp::TableCell {
+                    index,
+                    block_id,
+                    cell: (r, c),
+                    after,
+                    ..
+                },
+            ) => {
+                if self.blocks.id_at(*index) != Some(*block_id) {
+                    return false;
+                }
+                let expanded = self.expanded_code.contains(block_id);
+                let prev_h =
+                    self.blocks
+                        .estimate_slot_height(*index, expanded, self.cached_text_scale);
+                let Some(EditorBlock::Table { id, table }) = self.blocks.materialize_mut(*index)
+                else {
+                    return false;
+                };
+                if *id != *block_id {
+                    return false;
+                }
+                let Some(cell_edit) = table.cell_mut(*r, *c) else {
+                    return false;
+                };
+                *cell_edit = (**after).clone();
+                table.mark_cell_dirty(*r, *c);
+                self.blocks.mark_touched();
+                let new_h =
+                    self.blocks
+                        .estimate_slot_height(*index, expanded, self.cached_text_scale);
+                bumped_block_ids.push(*block_id);
+                fast_path_block = Some((*block_id, new_h != prev_h));
+            }
+            (
+                DocumentMode::Preview,
+                history::HistoryOp::CodeText {
+                    index,
+                    block_id,
+                    start,
+                    removed,
+                    inserted,
+                },
+            ) => {
+                if self.blocks.id_at(*index) != Some(*block_id) {
+                    return false;
+                }
+                let expanded = self.expanded_code.contains(block_id);
+                let prev_h =
+                    self.blocks
+                        .estimate_slot_height(*index, expanded, self.cached_text_scale);
+                let Some(EditorBlock::Code { id, edit, .. }) = self.blocks.materialize_mut(*index)
+                else {
+                    return false;
+                };
+                if *id != *block_id
+                    || !Self::apply_text_delta_to_edit(edit, *start, removed.len(), inserted, None)
+                {
+                    return false;
+                }
+                self.blocks.mark_touched();
+                let new_h =
+                    self.blocks
+                        .estimate_slot_height(*index, expanded, self.cached_text_scale);
+                bumped_block_ids.push(*block_id);
+                fast_path_block = Some((*block_id, new_h != prev_h));
+            }
+            (
+                DocumentMode::Preview,
+                history::HistoryOp::RichText {
+                    index,
+                    block_id,
+                    start,
+                    removed,
+                    inserted,
+                    marks,
+                },
+            ) => {
+                if self.blocks.id_at(*index) != Some(*block_id) {
+                    return false;
+                }
+                let expanded = self.expanded_code.contains(block_id);
+                let prev_h =
+                    self.blocks
+                        .estimate_slot_height(*index, expanded, self.cached_text_scale);
+                let Some(EditorBlock::Rich { id, edit, .. }) = self.blocks.materialize_mut(*index)
+                else {
+                    return false;
+                };
+                if *id != *block_id
+                    || !Self::apply_text_delta_to_edit(
+                        edit,
+                        *start,
+                        removed.len(),
+                        inserted,
+                        marks
+                            .as_ref()
+                            .map(|(_, after_marks)| after_marks.as_slice()),
+                    )
+                {
+                    return false;
+                }
+                self.blocks.mark_touched();
+                let new_h =
+                    self.blocks
+                        .estimate_slot_height(*index, expanded, self.cached_text_scale);
+                bumped_block_ids.push(*block_id);
+                fast_path_block = Some((*block_id, new_h != prev_h));
             }
             (
                 DocumentMode::Source,
@@ -1617,6 +2308,44 @@ impl OpenDocument {
             .map(|r| [r[0], r[1] + self.canvas_y, r[2], r[3]])
     }
 
+    pub(crate) fn record_table_cell_doc_rect(
+        &mut self,
+        block_id: u64,
+        r: usize,
+        c: usize,
+        rect: [f32; 4],
+    ) {
+        self.table_cell_doc_rects
+            .entry(block_id)
+            .or_default()
+            .record_cell(r, c, rect);
+    }
+
+    pub(crate) fn sync_table_layout_dims(
+        &mut self,
+        block_id: u64,
+        row_count: usize,
+        col_count: usize,
+    ) {
+        if row_count == 0 || col_count == 0 {
+            self.table_cell_doc_rects.remove(&block_id);
+            return;
+        }
+        if let Some(table_rects) = self.table_cell_doc_rects.get_mut(&block_id) {
+            table_rects.sync_dims(row_count, col_count);
+        }
+    }
+
+    pub(crate) fn sync_table_layout_cols(&mut self, block_id: u64, col_count: usize) {
+        if col_count == 0 {
+            self.table_cell_doc_rects.remove(&block_id);
+            return;
+        }
+        if let Some(table_rects) = self.table_cell_doc_rects.get_mut(&block_id) {
+            table_rects.sync_cols(col_count);
+        }
+    }
+
     pub(crate) fn table_cell_window_rect(
         &self,
         block_id: u64,
@@ -1624,7 +2353,8 @@ impl OpenDocument {
         c: usize,
     ) -> Option<[f32; 4]> {
         self.table_cell_doc_rects
-            .get(&(block_id, r, c))
+            .get(&block_id)?
+            .cell_doc_rect(r, c)
             .map(|rect| [rect[0], rect[1] + self.canvas_y, rect[2], rect[3]])
     }
 
@@ -1634,32 +2364,18 @@ impl OpenDocument {
         wx: f32,
         wy: f32,
     ) -> Option<(usize, usize, [f32; 4])> {
-        let mut candidates: Vec<(usize, usize, [f32; 4])> = self
-            .table_cell_doc_rects
-            .iter()
-            .filter(|((id, _, _), _)| *id == block_id)
-            .map(|((_, r, c), rect)| (*r, *c, [rect[0], rect[1] + self.canvas_y, rect[2], rect[3]]))
-            .collect();
-        if candidates.is_empty() {
-            return None;
-        }
-        candidates.sort_unstable_by_key(|(r, c, _)| (*r, *c));
-        for &(r, c, rect) in &candidates {
-            if wx >= rect[0] && wx <= rect[0] + rect[2] && wy >= rect[1] && wy <= rect[1] + rect[3]
-            {
-                return Some((r, c, rect));
-            }
-        }
-        let mut best: Option<(f32, usize, usize, [f32; 4])> = None;
-        for (r, c, rect) in candidates {
-            let dx = (rect[0] - wx).max(wx - (rect[0] + rect[2])).max(0.0);
-            let dy = (rect[1] - wy).max(wy - (rect[1] + rect[3])).max(0.0);
-            let dist = dy * 1000.0 + dx;
-            if best.is_none_or(|(bd, ..)| dist < bd) {
-                best = Some((dist, r, c, rect));
-            }
-        }
-        best.map(|(_, r, c, rect)| (r, c, rect))
+        let table_rects = self.table_cell_doc_rects.get(&block_id)?;
+        let (r, c, doc_rect) = table_rects.hit_test(wx, wy - self.canvas_y)?;
+        Some((
+            r,
+            c,
+            [
+                doc_rect[0],
+                doc_rect[1] + self.canvas_y,
+                doc_rect[2],
+                doc_rect[3],
+            ],
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1921,8 +2637,7 @@ impl OpenDocument {
     pub(crate) fn evict_block_layout_cache(&mut self, block_id: u64) {
         self.block_rects.remove(&block_id);
         self.rich_field_doc_rects.remove(&block_id);
-        self.table_cell_doc_rects
-            .retain(|&(id, _, _), _| id != block_id);
+        self.table_cell_doc_rects.remove(&block_id);
         self.block_doc_y.remove(&block_id);
     }
 
