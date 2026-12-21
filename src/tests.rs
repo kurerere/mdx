@@ -16502,6 +16502,144 @@ let c = 3;
         );
     }
 
+    fn build_large_table_markdown(data_rows: usize, cols: usize) -> String {
+        let mut md = String::with_capacity(data_rows * cols * 24);
+        md.push('|');
+        for c in 0..cols {
+            md.push_str(&format!(" Header {c} |"));
+        }
+        md.push('\n');
+        md.push('|');
+        for _ in 0..cols {
+            md.push_str(":--|");
+        }
+        md.push('\n');
+        for r in 0..data_rows {
+            md.push('|');
+            for c in 0..cols {
+                md.push_str(&format!(" row {r} col {c} text |"));
+            }
+            md.push('\n');
+        }
+        md
+    }
+
+    #[test]
+    fn preview_table_single_cell_undo_redo_zero_table_clones_and_incremental_metrics() {
+        let md = build_large_table_markdown(60, 10);
+        let mut doc = OpenDocument::file(md, PathBuf::from("table-compact-undo.md"));
+        let table_id = doc.blocks.first_table_id().expect("table block");
+        let k = crate::kit(false);
+        let rich = rune::RichStyle::default();
+        let avail = 750.0;
+
+        // Prime table metrics cache.
+        {
+            let rev = doc.block_revs.get(&table_id).copied().unwrap_or(0);
+            let _ = doc.blocks.with_block_by_id(table_id, None, |b| {
+                let EditorBlock::Table { table, .. } = b else {
+                    panic!("expected table");
+                };
+                crate::table::measure_table_columns(table, rev, rich, avail, false, &k)
+            });
+        }
+
+        // Single-cell edit sequence (simulating on_edit + on_input_change).
+        crate::table::reset_table_clone_counters();
+        doc.ensure_edit_snapshot(table_id, Some((15, 3)));
+        let original_text = doc
+            .blocks
+            .with_block_by_id(table_id, None, |b| match b {
+                EditorBlock::Table { table, .. } => table.cell(15, 3).unwrap().text.clone(),
+                _ => unreachable!(),
+            })
+            .unwrap();
+
+        if let Some(EditorBlock::Table { table, .. }) = doc.blocks.materialize_by_id_mut(table_id)
+            && let Some(cell) = table.cell_mut(15, 3)
+        {
+            cell.text = "a_very_wide_cell_token_that_widens_column_three_significantly".to_owned();
+            let len = cell.text.len();
+            cell.set_caret(len);
+            table.mark_cell_dirty(15, 3);
+        }
+        doc.bump_block_rev(table_id);
+        doc.refresh_single_block_metadata(table_id);
+        doc.mark_block_modified(table_id);
+        doc.commit_edit_snapshot(table_id, Some((15, 3)), true);
+
+        assert_eq!(
+            crate::table::table_state_clones(),
+            0,
+            "single-cell typing must not clone TableEditState"
+        );
+        assert_eq!(
+            crate::table::table_cached_metrics_clones(),
+            0,
+            "single-cell typing must not clone CachedTableMetrics"
+        );
+
+        let edited_widths = {
+            let rev = doc.block_revs.get(&table_id).copied().unwrap_or(0);
+            doc.blocks
+                .with_block_by_id(table_id, None, |b| {
+                    let EditorBlock::Table { table, .. } = b else {
+                        panic!("expected table");
+                    };
+                    crate::table::measure_table_columns(table, rev, rich, avail, false, &k)
+                })
+                .unwrap()
+        };
+
+        // Undo restores cell text, marks only (15, 3) dirty, restores focus, and clones 0 tables.
+        let mut tx = Tx::default();
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(crate::table::table_state_clones(), 0);
+        assert_eq!(crate::table::table_cached_metrics_clones(), 0);
+        assert_eq!(doc.focused_block, Some(table_id));
+        let undone_state = doc
+            .blocks
+            .with_block_by_id(table_id, doc.focused_block, |b| match b {
+                EditorBlock::Table { table, .. } => {
+                    (table.active_cell, table.cell(15, 3).unwrap().text.clone())
+                }
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(undone_state, ((15, 3), original_text));
+
+        // Incremental measure_table_columns after undo updates cleanly without cloning metrics.
+        let undone_widths = {
+            let rev = doc.block_revs.get(&table_id).copied().unwrap_or(0);
+            doc.blocks
+                .with_block_by_id(table_id, doc.focused_block, |b| {
+                    let EditorBlock::Table { table, .. } = b else {
+                        panic!("expected table");
+                    };
+                    crate::table::measure_table_columns(table, rev, rich, avail, false, &k)
+                })
+                .unwrap()
+        };
+        assert_eq!(crate::table::table_cached_metrics_clones(), 0);
+        assert!(undone_widths[3] <= edited_widths[3] + 0.5);
+
+        // Redo restores edited text with zero table clones.
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(crate::table::table_state_clones(), 0);
+        assert_eq!(crate::table::table_cached_metrics_clones(), 0);
+        let redone_text = doc
+            .blocks
+            .with_block_by_id(table_id, doc.focused_block, |b| match b {
+                EditorBlock::Table { table, .. } => table.cell(15, 3).unwrap().text.clone(),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(
+            redone_text,
+            "a_very_wide_cell_token_that_widens_column_three_significantly"
+        );
+    }
+
     #[test]
     fn preview_atomic_block_drags_gate_unchanged_moves_and_release() {
         let md = "```rust\nlet x = 1;\n```\n\n---\n\n<div>html block</div>\n\nTrailing paragraph for atomic drag.\n";
@@ -16616,5 +16754,447 @@ let c = 3;
             );
             rt.frame(0.001);
         }
+    }
+
+    #[test]
+    fn preview_rich_block_marks_and_kind_transition_undo_redo() {
+        let md = "Hello **bold** world\n\nTrailing paragraph.\n";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("rich-compact-undo.md"));
+        let para_id = doc.blocks.id_at(0).unwrap();
+        let trailing_id = doc.blocks.id_at(1).unwrap();
+
+        let (orig_text, orig_marks) = doc
+            .blocks
+            .with_block_by_id(para_id, None, |b| match b {
+                EditorBlock::Rich { edit, .. } => (edit.text.clone(), edit.marks().to_vec()),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert!(!orig_marks.is_empty());
+
+        // 1. Edit text before bold mark (marks shift).
+        doc.ensure_edit_snapshot(para_id, None);
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(para_id) {
+            edit.set_caret(0);
+            edit.insert("Oh! ");
+        }
+        doc.bump_block_rev(para_id);
+        doc.refresh_single_block_metadata(para_id);
+        doc.mark_block_modified(para_id);
+        doc.commit_edit_snapshot(para_id, None, false);
+
+        let (shifted_text, shifted_marks) = doc
+            .blocks
+            .with_block_by_id(para_id, None, |b| match b {
+                EditorBlock::Rich { edit, .. } => (edit.text.clone(), edit.marks().to_vec()),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(shifted_text, "Oh! Hello bold world");
+        assert_ne!(shifted_marks, orig_marks);
+
+        // Seed layout caches to verify single-block fast-path eviction.
+        doc.block_rects.insert(para_id, [0.0, 0.0, 400.0, 24.0]);
+        doc.block_rects
+            .insert(trailing_id, [0.0, 40.0, 400.0, 24.0]);
+        let mut tx = Tx::default();
+        assert!(doc.apply_undo(&mut tx));
+        assert!(!doc.block_rects.contains_key(&para_id));
+        assert!(doc.block_rects.contains_key(&trailing_id));
+        let (undone_text, undone_marks) = doc
+            .blocks
+            .with_block_by_id(para_id, doc.focused_block, |b| match b {
+                EditorBlock::Rich { edit, .. } => (edit.text.clone(), edit.marks().to_vec()),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(undone_text, orig_text);
+        assert_eq!(undone_marks, orig_marks);
+
+        assert!(doc.apply_redo(&mut tx));
+        let (redone_text, redone_marks) = doc
+            .blocks
+            .with_block_by_id(para_id, doc.focused_block, |b| match b {
+                EditorBlock::Rich { edit, .. } => (edit.text.clone(), edit.marks().to_vec()),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(redone_text, shifted_text);
+        assert_eq!(redone_marks, shifted_marks);
+
+        // 2. Trigger RichBlockKind transition (Paragraph -> Heading(1)) via block input rule.
+        doc.ensure_edit_snapshot(trailing_id, None);
+        if let Some(EditorBlock::Rich { kind, edit, .. }) =
+            doc.blocks.materialize_by_id_mut(trailing_id)
+        {
+            edit.text = "# ".to_owned();
+            edit.set_caret(2);
+            edit.sync_invariants();
+            assert!(crate::rich_md::apply_block_input_rule(kind, edit));
+            assert_eq!(*kind, crate::rich_md::RichBlockKind::Heading(1));
+        }
+        doc.bump_block_rev(trailing_id);
+        doc.refresh_block_metadata();
+        doc.mark_block_modified(trailing_id);
+        doc.commit_edit_snapshot(trailing_id, None, false);
+
+        assert!(doc.apply_undo(&mut tx));
+        let (kind_after_undo, text_after_undo) = doc
+            .blocks
+            .with_block_by_id(trailing_id, doc.focused_block, |b| match b {
+                EditorBlock::Rich { kind, edit, .. } => (*kind, edit.text.clone()),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(kind_after_undo, crate::rich_md::RichBlockKind::Paragraph);
+        assert_eq!(text_after_undo, "Trailing paragraph.");
+
+        assert!(doc.apply_redo(&mut tx));
+        let (kind_after_redo, text_after_redo) = doc
+            .blocks
+            .with_block_by_id(trailing_id, doc.focused_block, |b| match b {
+                EditorBlock::Rich { kind, edit, .. } => (*kind, edit.text.clone()),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(kind_after_redo, crate::rich_md::RichBlockKind::Heading(1));
+        assert_eq!(text_after_redo, "");
+    }
+
+    #[test]
+    fn preview_code_block_utf8_and_invalid_boundary_guard() {
+        let md = "```rust\nfn café() { /* 🌍 */ }\n```\n";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("code-utf8-undo.md"));
+        let code_id = doc.blocks.first_code_id().expect("code block");
+
+        doc.ensure_edit_snapshot(code_id, None);
+        if let Some(EditorBlock::Code { edit, .. }) = doc.blocks.materialize_by_id_mut(code_id) {
+            let pos = edit.text.find("🌍").unwrap();
+            edit.set_caret(pos);
+            edit.insert("你好");
+        }
+        doc.bump_block_rev(code_id);
+        doc.refresh_single_block_metadata(code_id);
+        doc.mark_block_modified(code_id);
+        doc.commit_edit_snapshot(code_id, None, false);
+
+        let mut tx = Tx::default();
+        assert!(doc.apply_undo(&mut tx));
+        let undone = doc
+            .blocks
+            .with_block_by_id(code_id, doc.focused_block, |b| match b {
+                EditorBlock::Code { edit, .. } => edit.text.clone(),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(undone, "fn café() { /* 🌍 */ }");
+
+        assert!(doc.apply_redo(&mut tx));
+        let redone = doc
+            .blocks
+            .with_block_by_id(code_id, doc.focused_block, |b| match b {
+                EditorBlock::Code { edit, .. } => edit.text.clone(),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(redone, "fn café() { /* 你好🌍 */ }");
+
+        // Invalid UTF-8 char boundary must fail cleanly without panicking.
+        let mid_utf8 = redone.find('é').unwrap() + 1;
+        doc.history.push(crate::history::HistoryEntry {
+            before_rev: doc.edit_rev,
+            after_rev: doc.edit_rev + 1,
+            op: crate::history::HistoryOp::CodeText {
+                index: 0,
+                block_id: code_id,
+                start: mid_utf8,
+                removed: String::new(),
+                inserted: "x".to_owned(),
+            },
+            before_focus: None,
+            after_focus: None,
+            coalesce_key: None,
+            timestamp_ms: 0,
+        });
+        assert!(!doc.apply_undo(&mut tx));
+    }
+
+    #[test]
+    fn preview_compact_undo_benchmark_500x10_table_and_long_code_block() {
+        use std::time::Instant;
+
+        // 1. 500x10 table: 200 separated single-cell edits + 200 undos + 200 redos.
+        let table_md = build_large_table_markdown(500, 10);
+        let mut table_doc = OpenDocument::file(table_md, PathBuf::from("bench-500x10.md"));
+        let table_id = table_doc.blocks.first_table_id().unwrap();
+
+        // Prime table metrics so any accidental full-table clone is caught.
+        {
+            let k = crate::kit(false);
+            let _ = table_doc.blocks.with_block_by_id(table_id, None, |b| {
+                let EditorBlock::Table { table, .. } = b else {
+                    panic!("expected table");
+                };
+                crate::table::measure_table_columns(
+                    table,
+                    0,
+                    rune::RichStyle::default(),
+                    750.0,
+                    false,
+                    &k,
+                )
+            });
+        }
+
+        crate::table::reset_table_clone_counters();
+        let t_table_type = Instant::now();
+        for step in 0..crate::history::MAX_HISTORY_ENTRIES {
+            table_doc.ensure_edit_snapshot(table_id, Some((250, 4)));
+            if let Some(EditorBlock::Table { table, .. }) =
+                table_doc.blocks.materialize_by_id_mut(table_id)
+                && let Some(cell) = table.cell_mut(250, 4)
+            {
+                cell.text = format!("cell step {step}");
+                let len = cell.text.len();
+                cell.set_caret(len);
+                table.mark_cell_dirty(250, 4);
+            }
+            table_doc.bump_block_rev(table_id);
+            table_doc.refresh_single_block_metadata(table_id);
+            table_doc.mark_block_modified(table_id);
+            table_doc.commit_edit_snapshot(table_id, Some((250, 4)), false);
+        }
+        let table_type_ms = t_table_type.elapsed().as_secs_f64() * 1000.0;
+        let table_history_bytes = table_doc.history.history_heap_bytes();
+        assert_eq!(
+            table_doc.history.undo_len(),
+            crate::history::MAX_HISTORY_ENTRIES
+        );
+        assert_eq!(
+            crate::table::table_state_clones(),
+            0,
+            "200 table cell edits must perform 0 full-table clones"
+        );
+        assert_eq!(
+            crate::table::table_cached_metrics_clones(),
+            0,
+            "200 table cell edits must perform 0 CachedTableMetrics clones"
+        );
+        assert!(
+            table_history_bytes < 32 * 1024,
+            "expected < 32 KB retained for 200 single-cell edits on 500x10 table, got {table_history_bytes} bytes"
+        );
+
+        let mut tx = Tx::default();
+        let t_table_undo = Instant::now();
+        for _ in 0..crate::history::MAX_HISTORY_ENTRIES {
+            assert!(table_doc.apply_undo(&mut tx));
+        }
+        for _ in 0..crate::history::MAX_HISTORY_ENTRIES {
+            assert!(table_doc.apply_redo(&mut tx));
+        }
+        let table_undo_redo_ms = t_table_undo.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(crate::table::table_state_clones(), 0);
+        assert_eq!(crate::table::table_cached_metrics_clones(), 0);
+
+        // 2. Long code block (~128 KB): 200 separated single-char edits + 200 undos + 200 redos.
+        let mut code_md = String::from("```rust\n");
+        for i in 0..4_000 {
+            code_md.push_str(&format!("let value_{i:04}: usize = {i} * 2 + 1;\n"));
+        }
+        code_md.push_str("```\n");
+        let mut code_doc = OpenDocument::file(code_md, PathBuf::from("bench-long-code.md"));
+        let code_id = code_doc.blocks.first_code_id().unwrap();
+
+        let t_code_type = Instant::now();
+        for _ in 0..crate::history::MAX_HISTORY_ENTRIES {
+            code_doc.ensure_edit_snapshot(code_id, None);
+            if let Some(EditorBlock::Code { edit, .. }) =
+                code_doc.blocks.materialize_by_id_mut(code_id)
+            {
+                edit.text.push('x');
+                let len = edit.text.len();
+                edit.set_caret(len);
+            }
+            code_doc.bump_block_rev(code_id);
+            code_doc.refresh_single_block_metadata(code_id);
+            code_doc.mark_block_modified(code_id);
+            code_doc.commit_edit_snapshot(code_id, None, false);
+        }
+        let code_type_ms = t_code_type.elapsed().as_secs_f64() * 1000.0;
+        let code_history_bytes = code_doc.history.history_heap_bytes();
+        assert_eq!(
+            code_doc.history.undo_len(),
+            crate::history::MAX_HISTORY_ENTRIES
+        );
+        assert!(
+            code_history_bytes < 4 * 1024,
+            "expected < 4 KB retained for 200 edits on ~128 KB code block, got {code_history_bytes} bytes"
+        );
+
+        let t_code_undo = Instant::now();
+        for _ in 0..crate::history::MAX_HISTORY_ENTRIES {
+            assert!(code_doc.apply_undo(&mut tx));
+        }
+        for _ in 0..crate::history::MAX_HISTORY_ENTRIES {
+            assert!(code_doc.apply_redo(&mut tx));
+        }
+        let code_undo_redo_ms = t_code_undo.elapsed().as_secs_f64() * 1000.0;
+
+        // 3. Direct before-vs-after comparison of 200 snapshot+history pushes (legacy full-block SpliceBlocks vs compact deltas).
+        let legacy_table_md = build_large_table_markdown(500, 10);
+        let mut legacy_table_doc =
+            OpenDocument::file(legacy_table_md, PathBuf::from("bench-legacy-table.md"));
+        let legacy_table_id = legacy_table_doc.blocks.first_table_id().unwrap();
+        let legacy_table_idx = legacy_table_doc
+            .blocks
+            .position_by_id(legacy_table_id)
+            .unwrap();
+        let t_legacy_table = Instant::now();
+        let mut legacy_table_pending = legacy_table_doc.blocks.snapshot_block(legacy_table_idx);
+        for step in 0..crate::history::MAX_HISTORY_ENTRIES {
+            if let Some(EditorBlock::Table { table, .. }) = legacy_table_doc
+                .blocks
+                .materialize_by_id_mut(legacy_table_id)
+                && let Some(cell) = table.cell_mut(250, 4)
+            {
+                cell.text = format!("cell step {step}");
+                let len = cell.text.len();
+                cell.set_caret(len);
+                table.mark_cell_dirty(250, 4);
+            }
+            let after_block = legacy_table_doc
+                .blocks
+                .snapshot_block(legacy_table_idx)
+                .unwrap();
+            if let Some(before_block) = legacy_table_pending.take() {
+                legacy_table_doc.history.push(crate::history::HistoryEntry {
+                    before_rev: step as u64,
+                    after_rev: step as u64 + 1,
+                    op: crate::history::HistoryOp::SpliceBlocks {
+                        index: legacy_table_idx,
+                        before: vec![before_block],
+                        after: vec![after_block.clone()],
+                    },
+                    before_focus: None,
+                    after_focus: None,
+                    coalesce_key: None,
+                    timestamp_ms: step as u64 * 2000,
+                });
+            }
+            legacy_table_pending = Some(after_block);
+        }
+        let legacy_table_ms = t_legacy_table.elapsed().as_secs_f64() * 1000.0;
+        let legacy_table_history_bytes = legacy_table_doc.history.history_heap_bytes();
+
+        let compact_table_md = build_large_table_markdown(500, 10);
+        let mut compact_table_doc =
+            OpenDocument::file(compact_table_md, PathBuf::from("bench-compact-table.md"));
+        let compact_table_id = compact_table_doc.blocks.first_table_id().unwrap();
+        let t_compact_table = Instant::now();
+        for step in 0..crate::history::MAX_HISTORY_ENTRIES {
+            compact_table_doc.ensure_edit_snapshot(compact_table_id, Some((250, 4)));
+            if let Some(EditorBlock::Table { table, .. }) = compact_table_doc
+                .blocks
+                .materialize_by_id_mut(compact_table_id)
+                && let Some(cell) = table.cell_mut(250, 4)
+            {
+                cell.text = format!("cell step {step}");
+                let len = cell.text.len();
+                cell.set_caret(len);
+                table.mark_cell_dirty(250, 4);
+            }
+            compact_table_doc.edit_rev += 1;
+            compact_table_doc.commit_edit_snapshot(compact_table_id, Some((250, 4)), false);
+        }
+        let compact_table_ms = t_compact_table.elapsed().as_secs_f64() * 1000.0;
+
+        let mut legacy_code_md = String::from("```rust\n");
+        for i in 0..4_000 {
+            legacy_code_md.push_str(&format!("let value_{i:04}: usize = {i} * 2 + 1;\n"));
+        }
+        legacy_code_md.push_str("```\n");
+        let mut legacy_code_doc = OpenDocument::file(
+            legacy_code_md.clone(),
+            PathBuf::from("bench-legacy-code.md"),
+        );
+        let legacy_code_id = legacy_code_doc.blocks.first_code_id().unwrap();
+        let legacy_code_idx = legacy_code_doc
+            .blocks
+            .position_by_id(legacy_code_id)
+            .unwrap();
+        let t_legacy_code = Instant::now();
+        let mut legacy_code_pending = legacy_code_doc.blocks.snapshot_block(legacy_code_idx);
+        for step in 0..crate::history::MAX_HISTORY_ENTRIES {
+            if let Some(EditorBlock::Code { edit, .. }) =
+                legacy_code_doc.blocks.materialize_by_id_mut(legacy_code_id)
+            {
+                edit.text.push('x');
+                let len = edit.text.len();
+                edit.set_caret(len);
+            }
+            let after_block = legacy_code_doc
+                .blocks
+                .snapshot_block(legacy_code_idx)
+                .unwrap();
+            if let Some(before_block) = legacy_code_pending.take() {
+                legacy_code_doc.history.push(crate::history::HistoryEntry {
+                    before_rev: step as u64,
+                    after_rev: step as u64 + 1,
+                    op: crate::history::HistoryOp::SpliceBlocks {
+                        index: legacy_code_idx,
+                        before: vec![before_block],
+                        after: vec![after_block.clone()],
+                    },
+                    before_focus: None,
+                    after_focus: None,
+                    coalesce_key: None,
+                    timestamp_ms: step as u64 * 2000,
+                });
+            }
+            legacy_code_pending = Some(after_block);
+        }
+        let legacy_code_ms = t_legacy_code.elapsed().as_secs_f64() * 1000.0;
+        let legacy_code_history_bytes = legacy_code_doc.history.history_heap_bytes();
+
+        let mut compact_code_doc =
+            OpenDocument::file(legacy_code_md, PathBuf::from("bench-compact-code.md"));
+        let compact_code_id = compact_code_doc.blocks.first_code_id().unwrap();
+        let t_compact_code = Instant::now();
+        for _ in 0..crate::history::MAX_HISTORY_ENTRIES {
+            compact_code_doc.ensure_edit_snapshot(compact_code_id, None);
+            if let Some(EditorBlock::Code { edit, .. }) = compact_code_doc
+                .blocks
+                .materialize_by_id_mut(compact_code_id)
+            {
+                edit.text.push('x');
+                let len = edit.text.len();
+                edit.set_caret(len);
+            }
+            compact_code_doc.edit_rev += 1;
+            compact_code_doc.commit_edit_snapshot(compact_code_id, None, false);
+        }
+        let compact_code_ms = t_compact_code.elapsed().as_secs_f64() * 1000.0;
+
+        assert!(
+            table_history_bytes * 100 < legacy_table_history_bytes,
+            "compact table history ({table_history_bytes}B) must be >100x smaller than full-table snapshots ({legacy_table_history_bytes}B)"
+        );
+        assert!(
+            code_history_bytes * 100 < legacy_code_history_bytes,
+            "compact code history ({code_history_bytes}B) must be >100x smaller than full-block snapshots ({legacy_code_history_bytes}B)"
+        );
+        assert!(
+            compact_table_ms < legacy_table_ms,
+            "compact table snapshot commit ({compact_table_ms:.2}ms) must be faster than full-table snapshot commit ({legacy_table_ms:.2}ms)"
+        );
+        assert!(
+            compact_code_ms < legacy_code_ms,
+            "compact code snapshot commit ({compact_code_ms:.2}ms) must be faster than full-block snapshot commit ({legacy_code_ms:.2}ms)"
+        );
+
+        eprintln!(
+            "[bench] Compact Preview Undo (200 entries):\n  500x10 table: before={legacy_table_ms:.2}ms ({legacy_table_history_bytes}B) -> after={compact_table_ms:.2}ms ({table_history_bytes}B); full_edit={table_type_ms:.2}ms undo+redo={table_undo_redo_ms:.2}ms\n  128KB code:   before={legacy_code_ms:.2}ms ({legacy_code_history_bytes}B) -> after={compact_code_ms:.2}ms ({code_history_bytes}B); full_edit={code_type_ms:.2}ms undo+redo={code_undo_redo_ms:.2}ms"
+        );
     }
 }
