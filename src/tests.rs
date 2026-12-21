@@ -19838,6 +19838,253 @@ let c = 3;
         }
     }
 
+    #[test]
+    fn table_navigation_guards_history_snapshots_to_row_appending_moves() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(
+                    "Intro paragraph\n\n| H1 | H2 | H3 |\n|:--|:--|:--|\n| r1c1 | r1c2 | r1c3 |\n| r2c1 | r2c2 | r2c3 |\n"
+                        .to_owned(),
+                    PathBuf::from("table-nav.md"),
+                ),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let table_id = open_document(&rt.state)
+            .blocks
+            .first_table_id()
+            .expect("document has table");
+        let table_total_rows = |rt: &Runtime<State>| -> usize {
+            open_document(&rt.state)
+                .blocks
+                .with_block_by_id(
+                    table_id,
+                    open_document(&rt.state).focused_block,
+                    |b| match b {
+                        EditorBlock::Table { table, .. } => table.total_rows(),
+                        _ => unreachable!(),
+                    },
+                )
+                .unwrap()
+        };
+        assert_eq!(table_total_rows(&rt), 3);
+
+        // Non-appending Tab across all cells from (0, 0) to (2, 2) must clone 0 TableEditState.
+        click(&mut rt, &table::cell_key(table_id, 0, 0));
+        crate::table::reset_table_clone_counters();
+        let expected_tab_cells = [
+            (0, 1),
+            (0, 2),
+            (1, 0),
+            (1, 1),
+            (1, 2),
+            (2, 0),
+            (2, 1),
+            (2, 2),
+        ];
+        for (r, c) in expected_tab_cells {
+            rt.key(KeyEvent {
+                key: Key::Tab,
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(
+                focused_key(&rt).as_deref(),
+                Some(table::cell_key(table_id, r, c).as_str())
+            );
+            assert_eq!(
+                crate::table::table_state_clones(),
+                0,
+                "non-appending Tab to ({r}, {c}) must not clone TableEditState"
+            );
+        }
+        assert_eq!(table_total_rows(&rt), 3);
+
+        // Shift+Tab moving backwards (including row wrap) must clone 0 TableEditState.
+        for (r, c) in [(2, 1), (2, 0), (1, 2)] {
+            rt.key(KeyEvent {
+                key: Key::Tab,
+                mods: Mods {
+                    shift: true,
+                    ..Mods::default()
+                },
+            });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(
+                focused_key(&rt).as_deref(),
+                Some(table::cell_key(table_id, r, c).as_str())
+            );
+            assert_eq!(
+                crate::table::table_state_clones(),
+                0,
+                "Shift+Tab to ({r}, {c}) must not clone TableEditState"
+            );
+        }
+
+        // Non-appending Enter moving down rows must clone 0 TableEditState.
+        click(&mut rt, &table::cell_key(table_id, 0, 1));
+        crate::table::reset_table_clone_counters();
+        for r in [1, 2] {
+            rt.key(KeyEvent {
+                key: Key::Enter,
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(
+                focused_key(&rt).as_deref(),
+                Some(table::cell_key(table_id, r, 1).as_str())
+            );
+            assert_eq!(
+                crate::table::table_state_clones(),
+                0,
+                "non-appending Enter to ({r}, 1) must not clone TableEditState"
+            );
+        }
+        assert_eq!(table_total_rows(&rt), 3);
+
+        // Shift+Tab at (0, 0) exits table focus without cloning TableEditState.
+        click(&mut rt, &table::cell_key(table_id, 0, 0));
+        crate::table::reset_table_clone_counters();
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("table-toolbar").is_none());
+        assert_eq!(
+            crate::table::table_state_clones(),
+            0,
+            "Shift+Tab exit at (0, 0) must not clone TableEditState"
+        );
+
+        // Tab at final cell (total_rows - 1, col_count - 1) appends a row, records history, and undoes cleanly.
+        click(&mut rt, &table::cell_key(table_id, 2, 2));
+        crate::table::reset_table_clone_counters();
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(table_total_rows(&rt), 4);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some(table::cell_key(table_id, 3, 0).as_str())
+        );
+        assert!(crate::table::table_state_clones() > 0);
+        rt.update(|s, tx| assert!(open_document_mut(s).apply_undo(tx)));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(table_total_rows(&rt), 3);
+
+        // Enter on last row (total_rows - 1) appends a row, records history, and undoes cleanly.
+        click(&mut rt, &table::cell_key(table_id, 2, 1));
+        crate::table::reset_table_clone_counters();
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(table_total_rows(&rt), 4);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some(table::cell_key(table_id, 3, 1).as_str())
+        );
+        assert!(crate::table::table_state_clones() > 0);
+        rt.update(|s, tx| assert!(open_document_mut(s).apply_undo(tx)));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(table_total_rows(&rt), 3);
+    }
+
+    #[test]
+    fn header_only_table_navigation_snapshots_only_when_appending_first_body_row() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(
+                    "| A | B |\n|:--|:--|\n".to_owned(),
+                    PathBuf::from("header-only.md"),
+                ),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let table_id = open_document(&rt.state)
+            .blocks
+            .first_table_id()
+            .expect("document has table");
+        let table_total_rows = |rt: &Runtime<State>| -> usize {
+            open_document(&rt.state)
+                .blocks
+                .with_block_by_id(
+                    table_id,
+                    open_document(&rt.state).focused_block,
+                    |b| match b {
+                        EditorBlock::Table { table, .. } => table.total_rows(),
+                        _ => unreachable!(),
+                    },
+                )
+                .unwrap()
+        };
+        assert_eq!(table_total_rows(&rt), 1);
+
+        // Tab from (0, 0) to (0, 1) does not append and clones 0 tables.
+        click(&mut rt, &table::cell_key(table_id, 0, 0));
+        crate::table::reset_table_clone_counters();
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some(table::cell_key(table_id, 0, 1).as_str())
+        );
+        assert_eq!(table_total_rows(&rt), 1);
+        assert_eq!(crate::table::table_state_clones(), 0);
+
+        // Tab on final header cell (0, 1) appends the first body row and restores on undo.
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(table_total_rows(&rt), 2);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some(table::cell_key(table_id, 1, 0).as_str())
+        );
+        assert!(crate::table::table_state_clones() > 0);
+        rt.update(|s, tx| assert!(open_document_mut(s).apply_undo(tx)));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(table_total_rows(&rt), 1);
+
+        // Enter on any header cell (0, 0) appends the first body row and restores on undo.
+        click(&mut rt, &table::cell_key(table_id, 0, 0));
+        crate::table::reset_table_clone_counters();
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(table_total_rows(&rt), 2);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some(table::cell_key(table_id, 1, 0).as_str())
+        );
+        assert!(crate::table::table_state_clones() > 0);
+        rt.update(|s, tx| assert!(open_document_mut(s).apply_undo(tx)));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(table_total_rows(&rt), 1);
+    }
+
     fn assert_doc_metadata_matches_full_rebuild(doc: &OpenDocument, context: &str) {
         let expected = crate::document::compute_block_metadata(&doc.blocks, doc.cached_text_scale);
         assert_eq!(

@@ -971,6 +971,11 @@ impl TableEditState {
         }
     }
 
+    pub(crate) fn will_move_next_append_row(&self) -> bool {
+        let (r, c) = self.active_cell;
+        c + 1 >= self.col_count() && r + 1 >= self.total_rows()
+    }
+
     pub(crate) fn move_next_cell(&mut self, block_id: u64) -> String {
         let cols = self.col_count();
         let (r, c) = self.active_cell;
@@ -1026,6 +1031,11 @@ impl TableEditState {
             }
             _ => None,
         }
+    }
+
+    pub(crate) fn will_move_down_append_row(&self) -> bool {
+        let (r, _) = self.active_cell;
+        r + 1 >= self.total_rows()
     }
 
     pub(crate) fn move_down_cell(&mut self, block_id: u64) -> String {
@@ -1666,7 +1676,17 @@ fn table_cell_widget(
             }
 
             if ev.key == Key::Tab && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt {
-                let snap = doc.snapshot_block_for_history(block_id);
+                let will_append = !ev.mods.shift
+                    && doc
+                        .blocks
+                        .with_block(idx, doc.focused_block, |b| match b {
+                            EditorBlock::Table { table, .. } => table.will_move_next_append_row(),
+                            _ => false,
+                        })
+                        .unwrap_or(false);
+                let snap = will_append
+                    .then(|| doc.snapshot_block_for_history(block_id))
+                    .flatten();
                 let res = find_table_mut(&mut doc.blocks, block_id).map(|table| {
                     let before_rows = table.rows.len();
                     let key = if ev.mods.shift {
@@ -1724,7 +1744,16 @@ fn table_cell_widget(
             let Some(doc) = s.active_document_mut() else {
                 return;
             };
-            let snap = doc.snapshot_block_for_history(block_id);
+            let will_append = doc
+                .blocks
+                .with_block_by_id(block_id, doc.focused_block, |b| match b {
+                    EditorBlock::Table { table, .. } => table.will_move_down_append_row(),
+                    _ => false,
+                })
+                .unwrap_or(false);
+            let snap = will_append
+                .then(|| doc.snapshot_block_for_history(block_id))
+                .flatten();
             let res = find_table_mut(&mut doc.blocks, block_id).map(|table| {
                 let before_rows = table.rows.len();
                 let key = table.move_down_cell(block_id);
@@ -3198,6 +3227,49 @@ mod tests {
         assert_eq!(cloned.headers.len(), table.headers.len());
         assert_eq!(cloned.rows.len(), table.rows.len());
         assert_eq!(cloned.row_revs, table.row_revs);
+    }
+
+    #[test]
+    fn row_append_predicates_match_navigation_boundaries_and_edge_cases() {
+        // Multi-row table: 1 header row + 2 body rows, 3 columns.
+        let mut table = build_mixed_table(2, 3);
+        assert_eq!(table.total_rows(), 3);
+        assert_eq!(table.col_count(), 3);
+
+        for r in 0..table.total_rows() {
+            for c in 0..table.col_count() {
+                table.active_cell = (r, c);
+                assert_eq!(
+                    table.will_move_next_append_row(),
+                    r == 2 && c == 2,
+                    "will_move_next_append_row mismatch at ({r}, {c})"
+                );
+                assert_eq!(
+                    table.will_move_down_append_row(),
+                    r == 2,
+                    "will_move_down_append_row mismatch at ({r}, {c})"
+                );
+            }
+        }
+
+        // Out-of-bounds active_cell matches the append branch of move_next_cell and move_down_cell.
+        table.active_cell = (5, 4);
+        assert!(table.will_move_next_append_row());
+        assert!(table.will_move_down_append_row());
+
+        // Header-only table (rows.is_empty(), total_rows() == 1).
+        let mut header_only = TableEditState::default_new(Language::En);
+        header_only.rows.clear();
+        assert_eq!(header_only.total_rows(), 1);
+        assert_eq!(header_only.col_count(), 2);
+
+        header_only.active_cell = (0, 0);
+        assert!(!header_only.will_move_next_append_row());
+        assert!(header_only.will_move_down_append_row());
+
+        header_only.active_cell = (0, 1);
+        assert!(header_only.will_move_next_append_row());
+        assert!(header_only.will_move_down_append_row());
     }
 
     #[test]
