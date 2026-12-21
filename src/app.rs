@@ -488,6 +488,7 @@ pub(crate) enum DocumentIoResult {
     Reload {
         tab_id: u64,
         path: PathBuf,
+        canonical_path: Option<PathBuf>,
         expected_mode: DocumentMode,
         expected_edit_rev: u64,
         generation: u64,
@@ -635,8 +636,14 @@ fn execute_document_io_job(
             persist,
             wake_handle,
         } => {
-            let outcome = std::fs::read_to_string(&path)
-                .map(|contents| Box::new(OpenDocument::file(contents, path.clone())));
+            let outcome = std::fs::read_to_string(&path).map(|contents| {
+                let canonical_path = crate::windows::canonicalize_path(&path);
+                Box::new(OpenDocument::file_with_canonical_path(
+                    contents,
+                    path.clone(),
+                    canonical_path,
+                ))
+            });
             Some((
                 DocumentIoResult::Open {
                     path,
@@ -656,6 +663,7 @@ fn execute_document_io_job(
             generation,
             wake_handle,
         } => {
+            let canonical_path = crate::windows::canonicalize_path(&path);
             let outcome = std::fs::read_to_string(&path).map(|contents| {
                 Box::new(PreparedReload::from_contents(
                     contents,
@@ -667,6 +675,7 @@ fn execute_document_io_job(
                 DocumentIoResult::Reload {
                     tab_id,
                     path,
+                    canonical_path,
                     expected_mode,
                     expected_edit_rev,
                     generation,
@@ -767,6 +776,7 @@ pub(crate) struct DocumentSaveResult {
     pub(crate) tab_id: u64,
     pub(crate) edit_rev: u64,
     pub(crate) path: PathBuf,
+    pub(crate) canonical_path: Option<PathBuf>,
     pub(crate) outcome: std::io::Result<ContentFingerprint>,
 }
 
@@ -951,7 +961,7 @@ fn execute_document_save_job(
 
     let target_path = if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
     {
-        std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone())
+        crate::windows::canonicalize_path(&path).unwrap_or_else(|| path.clone())
     } else {
         path.clone()
     };
@@ -984,12 +994,19 @@ fn execute_document_save_job(
         Ok(fp)
     })();
 
+    let canonical_path = if outcome.is_ok() {
+        crate::windows::canonicalize_path(&path)
+    } else {
+        None
+    };
+
     (
         DocumentSaveResult {
             job_id,
             tab_id,
             edit_rev,
             path,
+            canonical_path,
             outcome,
         },
         wake_handle,
@@ -2431,6 +2448,7 @@ impl State {
                 DocumentIoResult::Reload {
                     tab_id,
                     path,
+                    canonical_path,
                     expected_mode,
                     expected_edit_rev,
                     generation,
@@ -2452,15 +2470,21 @@ impl State {
                         if doc.reload_gen != generation
                             || doc.mode != expected_mode
                             || doc.edit_rev != expected_edit_rev
-                            || doc
-                                .path()
-                                .is_none_or(|p| !crate::windows::paths_match(p, &path))
+                            || doc.path().is_none_or(|p| {
+                                !crate::windows::cached_paths_match(
+                                    p,
+                                    doc.canonical_path(),
+                                    &path,
+                                    canonical_path.as_deref(),
+                                )
+                            })
                         {
                             return (false, None);
                         }
                         let retired = match outcome {
                             Ok(prepared) => {
                                 let retired = doc.apply_prepared_reload(*prepared);
+                                doc.canonical_path = canonical_path;
                                 if doc.find_replace_open() {
                                     doc.scroll_to_current_find_match(tx);
                                 }
@@ -2509,6 +2533,7 @@ impl State {
 
             if let Some(win_key) = tab_window {
                 let path = res.path.clone();
+                let canonical_path = res.canonical_path.clone();
                 let tab_id = res.tab_id;
                 let edit_rev = res.edit_rev;
                 self.with_window_slot(&win_key, |s| match &res.outcome {
@@ -2517,7 +2542,7 @@ impl State {
                             && let Some(doc) = s.tabs[tab_idx].as_document_mut()
                         {
                             doc.saved_fingerprint = *fp;
-                            doc.origin = DocumentOrigin::File(path.clone());
+                            doc.set_file_path(path.clone(), canonical_path.clone());
                             if doc.edit_rev == edit_rev {
                                 doc.saved_rev = Some(doc.edit_rev);
                                 doc.cached_dirty = false;
@@ -2536,10 +2561,16 @@ impl State {
                         let mut i = 0usize;
                         while i < s.tabs.len() {
                             let duplicate = s.tabs[i].id != tab_id
-                                && s.tabs[i]
-                                    .as_document()
-                                    .and_then(OpenDocument::path)
-                                    .is_some_and(|p| p == path.as_path());
+                                && s.tabs[i].as_document().is_some_and(|d| {
+                                    d.path().is_some_and(|p| {
+                                        crate::windows::cached_paths_match(
+                                            p,
+                                            d.canonical_path(),
+                                            path.as_path(),
+                                            canonical_path.as_deref(),
+                                        )
+                                    })
+                                });
                             if duplicate {
                                 s.tabs.remove(i);
                             } else {
@@ -3018,10 +3049,16 @@ impl State {
         self.outline_minimap_open = false;
         if let DocumentOrigin::File(ref path) = doc.origin
             && let Some(idx) = self.tabs.iter().position(|t| {
-                matches!(
-                    &t.content,
-                    TabContent::Document(d) if matches!(&d.origin, DocumentOrigin::File(p) if crate::windows::paths_match(p, path))
-                )
+                t.as_document().is_some_and(|d| {
+                    d.path().is_some_and(|p| {
+                        crate::windows::cached_paths_match(
+                            p,
+                            d.canonical_path(),
+                            path,
+                            doc.canonical_path(),
+                        )
+                    })
+                })
             })
         {
             self.commit_active_document_block();
@@ -3087,15 +3124,32 @@ pub(crate) fn load_file_with_persist_policy(
 
     // Early deduplication: if this file is already open with unsaved edits in the
     // target window, activate it immediately without disk I/O or reparsing.
-    if let Some(idx) = s.tabs.iter().position(|t| {
-        matches!(
-            &t.content,
-            TabContent::Document(d) if matches!(&d.origin, DocumentOrigin::File(p) if crate::windows::paths_match(p, path))
-        )
-    }) && s.tabs[idx]
-        .as_document()
-        .is_some_and(OpenDocument::is_dirty)
+    let mut dirty_match_idx = None;
+    let mut any_dirty_with_canonical = false;
+    for (idx, tab) in s.tabs.iter().enumerate() {
+        if let Some(doc) = tab.as_document()
+            && doc.is_dirty()
+        {
+            if doc.path() == Some(path) {
+                dirty_match_idx = Some(idx);
+                break;
+            }
+            if doc.canonical_path().is_some() {
+                any_dirty_with_canonical = true;
+            }
+        }
+    }
+    if dirty_match_idx.is_none()
+        && any_dirty_with_canonical
+        && let Some(target_canonical) = crate::windows::canonicalize_path(path)
     {
+        dirty_match_idx = s.tabs.iter().position(|t| {
+            t.as_document().is_some_and(|d| {
+                d.is_dirty() && d.canonical_path() == Some(target_canonical.as_path())
+            })
+        });
+    }
+    if let Some(idx) = dirty_match_idx {
         s.tab_context_menu = None;
         s.commit_active_document_block();
         s.active = idx;
@@ -3126,7 +3180,12 @@ pub(crate) fn load_file_with_persist_policy(
     match std::fs::read_to_string(path) {
         Ok(contents) => {
             let path_buf = path.to_path_buf();
-            s.open_document_in_tab(OpenDocument::file(contents, path_buf.clone()));
+            let canonical_path = crate::windows::canonicalize_path(&path_buf);
+            s.open_document_in_tab(OpenDocument::file_with_canonical_path(
+                contents,
+                path_buf.clone(),
+                canonical_path,
+            ));
             record_recent(&mut s.recent, path_buf);
             match persist {
                 OpenPersistPolicy::None => {}
@@ -3367,6 +3426,7 @@ pub(crate) fn reload_tab_from_disk_force(s: &mut State, tab_id: u64, tx: &mut Tx
             let prepared = PreparedReload::from_contents(contents, expected_mode, start_block_id);
             if let Some(doc) = s.tabs[tab_idx].as_document_mut() {
                 doc.apply_prepared_reload(prepared);
+                doc.canonical_path = crate::windows::canonicalize_path(&path);
                 if doc.find_replace_open() {
                     doc.scroll_to_current_find_match(tx);
                 }

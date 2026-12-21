@@ -324,10 +324,11 @@ impl EditorBlock {
                     edit: cloned,
                 }
             }
-            Self::Table { table, .. } => Self::Table {
-                id,
-                table: table.clone(),
-            },
+            Self::Table { table, .. } => {
+                let mut cloned = table.clone();
+                cloned.clear_focus();
+                Self::Table { id, table: cloned }
+            }
             Self::Rule { .. } => Self::Rule { id },
             Self::Html { raw, .. } => Self::Html {
                 id,
