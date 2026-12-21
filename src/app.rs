@@ -1123,9 +1123,11 @@ impl State {
                 .is_some_and(OpenDocument::has_rich_format_selection);
         }
         if let Some(rest) = key.strip_prefix("block-drag-") {
-            return rest.parse::<usize>().ok().is_some_and(|idx| {
-                self.active_document()
-                    .is_some_and(|doc| doc.mode == DocumentMode::Preview && idx < doc.blocks.len())
+            return rest.parse::<u64>().ok().is_some_and(|block_id| {
+                self.active_document().is_some_and(|doc| {
+                    doc.mode == DocumentMode::Preview
+                        && doc.blocks.position_by_id(block_id).is_some()
+                })
             });
         }
         if let Some(rest) = key.strip_prefix("code-lang-") {
@@ -1296,14 +1298,15 @@ impl State {
     }
 
     pub(crate) fn dismiss_block_menu(&mut self, tx: &mut Tx) -> bool {
-        let idx = self
-            .active_document_mut()
-            .and_then(|doc| doc.block_menu.take());
-        let Some(idx) = idx else {
+        let block_id = self.active_document_mut().and_then(|doc| {
+            let idx = doc.block_menu.take()?;
+            Some(doc.blocks.id_at(idx))
+        });
+        let Some(block_id) = block_id else {
             return false;
         };
-        let fallback = format!("block-drag-{idx}");
-        self.restore_overlay_focus(OverlayKind::BlockMenu, Some(&fallback), tx);
+        let fallback = block_id.map(|id| format!("block-drag-{id}"));
+        self.restore_overlay_focus(OverlayKind::BlockMenu, fallback.as_deref(), tx);
         true
     }
 
