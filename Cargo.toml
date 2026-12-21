@@ -19,7 +19,7 @@ sha2 = "0.10"
 tar = "0.4"
 tempfile = "3"
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-registry = "0.6"
