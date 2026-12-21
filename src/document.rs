@@ -585,7 +585,6 @@ pub(crate) struct OpenDocument {
     pub(crate) origin: DocumentOrigin,
     pub(crate) canonical_path: Option<PathBuf>,
     pub(crate) mode: DocumentMode,
-    pub(crate) outline_open: bool,
     pub(crate) expanded_code: Vec<u64>,
     pub(crate) copied_block: Option<u64>,
     pub(crate) blocks: BlockStore,
@@ -676,7 +675,6 @@ impl OpenDocument {
             origin,
             canonical_path: None,
             mode,
-            outline_open: false,
             expanded_code: Vec::new(),
             copied_block: None,
             blocks,
@@ -2519,7 +2517,7 @@ impl OpenDocument {
                 self.clear_layout_caches();
                 self.refresh_block_metadata();
             }
-        } else if self.outline_open {
+        } else {
             self.refresh_source_headings();
         }
         self.restore_focus_anchor(target_focus, tx);
@@ -2756,9 +2754,7 @@ impl OpenDocument {
     pub(crate) fn mark_source_modified(&mut self) {
         self.copied_block = None;
         self.edit_rev = self.edit_rev.wrapping_add(1);
-        if self.outline_open {
-            self.refresh_source_headings();
-        }
+        self.refresh_source_headings();
         self.refresh_dirty_after_edit();
         self.sync_find_matches();
     }

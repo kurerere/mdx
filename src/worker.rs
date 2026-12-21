@@ -1,0 +1,424 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+#[cfg(test)]
+use std::time::Duration;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) trait WorkerQueue<Job>: Default + Send + 'static {
+    fn pop_next(&mut self) -> Option<Job>;
+    fn is_empty(&self) -> bool;
+    fn clear_pending(&mut self);
+}
+
+impl<Job: Send + 'static> WorkerQueue<Job> for VecDeque<Job> {
+    fn pop_next(&mut self) -> Option<Job> {
+        self.pop_front()
+    }
+    fn is_empty(&self) -> bool {
+        VecDeque::is_empty(self)
+    }
+    fn clear_pending(&mut self) {
+        self.clear();
+    }
+}
+
+impl<Job: Send + 'static> WorkerQueue<Job> for Option<Job> {
+    fn pop_next(&mut self) -> Option<Job> {
+        self.take()
+    }
+    fn is_empty(&self) -> bool {
+        self.is_none()
+    }
+    fn clear_pending(&mut self) {
+        *self = None;
+    }
+}
+
+impl<K: Ord + Send + 'static, Job: Send + 'static> WorkerQueue<Job> for BTreeMap<K, Job> {
+    fn pop_next(&mut self) -> Option<Job> {
+        self.pop_first().map(|(_, job)| job)
+    }
+    fn is_empty(&self) -> bool {
+        BTreeMap::is_empty(self)
+    }
+    fn clear_pending(&mut self) {
+        self.clear();
+    }
+}
+
+pub(crate) trait WorkerPolicy: 'static {
+    type Queue: WorkerQueue<Self::Job>;
+    type Job: Send + 'static;
+    type EnqueueOutput;
+    type Result: Send + 'static;
+    type Wake: Send + 'static;
+
+    const THREAD_NAME: &'static str;
+    const CLEAR_PENDING_ON_DROP: bool;
+    const WAKE_ON_FALLBACK: bool = true;
+
+    fn enqueue(queue: &mut Self::Queue, job: Self::Job) -> Self::EnqueueOutput;
+    fn execute(job: Self::Job) -> Option<(Self::Result, Self::Wake)>;
+    fn should_record_result(_queue: &Self::Queue, _result: &Self::Result) -> bool {
+        true
+    }
+    fn wake(_wake: Self::Wake) {}
+}
+
+struct WorkerInner<P: WorkerPolicy> {
+    pending: P::Queue,
+    completed: Vec<P::Result>,
+    in_flight: bool,
+    shutdown: bool,
+    #[cfg(test)]
+    jobs_completed: usize,
+    #[cfg(test)]
+    last_worker_thread_id: Option<std::thread::ThreadId>,
+    #[cfg(test)]
+    artificial_delay: Option<Duration>,
+}
+
+impl<P: WorkerPolicy> WorkerInner<P> {
+    fn record_result(&mut self, result: P::Result) {
+        if P::should_record_result(&self.pending, &result) {
+            self.completed.push(result);
+        }
+        #[cfg(test)]
+        {
+            self.jobs_completed += 1;
+            self.last_worker_thread_id = Some(std::thread::current().id());
+        }
+    }
+}
+
+type SharedWorker<P> = Arc<(Mutex<WorkerInner<P>>, Condvar)>;
+
+pub(crate) struct WorkerFlushHandle<P: WorkerPolicy> {
+    shared: SharedWorker<P>,
+}
+
+impl<P: WorkerPolicy> Clone for WorkerFlushHandle<P> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
+impl<P: WorkerPolicy> WorkerFlushHandle<P> {
+    pub(crate) fn flush(&self) {
+        let mut inner = lock(&self.shared.0);
+        while inner.in_flight || !inner.pending.is_empty() {
+            inner = self.shared.1.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+pub(crate) struct SingleThreadWorker<P: WorkerPolicy> {
+    shared: SharedWorker<P>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    #[cfg(test)]
+    force_spawn_failure: bool,
+}
+
+impl<P: WorkerPolicy> Default for SingleThreadWorker<P> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<P: WorkerPolicy> SingleThreadWorker<P> {
+    pub(crate) fn new() -> Self {
+        let inner = WorkerInner {
+            pending: P::Queue::default(),
+            completed: Vec::new(),
+            in_flight: false,
+            shutdown: false,
+            #[cfg(test)]
+            jobs_completed: 0,
+            #[cfg(test)]
+            last_worker_thread_id: None,
+            #[cfg(test)]
+            artificial_delay: None,
+        };
+        Self {
+            shared: Arc::new((Mutex::new(inner), Condvar::new())),
+            worker: None,
+            #[cfg(test)]
+            force_spawn_failure: false,
+        }
+    }
+
+    pub(crate) fn enqueue(&mut self, job: P::Job) -> P::EnqueueOutput {
+        let mut fallback = None;
+        let output = {
+            let mut inner = lock(&self.shared.0);
+            let output = P::enqueue(&mut inner.pending, job);
+            if self.worker.is_none() {
+                let shared = Arc::clone(&self.shared);
+                #[cfg(test)]
+                let fail = self.force_spawn_failure;
+                #[cfg(not(test))]
+                let fail = false;
+                let spawned = if fail {
+                    Err(std::io::Error::other("forced spawn failure"))
+                } else {
+                    std::thread::Builder::new()
+                        .name(P::THREAD_NAME.to_owned())
+                        .spawn(move || worker_loop(shared))
+                };
+                match spawned {
+                    Ok(handle) => self.worker = Some(handle),
+                    Err(_) => fallback = inner.pending.pop_next(),
+                }
+            }
+            self.shared.1.notify_all();
+            output
+        };
+        if let Some(job) = fallback
+            && let Some((result, wake)) = P::execute(job)
+        {
+            lock(&self.shared.0).record_result(result);
+            self.shared.1.notify_all();
+            if P::WAKE_ON_FALLBACK {
+                P::wake(wake);
+            }
+        }
+        output
+    }
+
+    pub(crate) fn drain_completed(&self) -> Vec<P::Result> {
+        std::mem::take(&mut lock(&self.shared.0).completed)
+    }
+    pub(crate) fn has_pending_or_in_flight(&self) -> bool {
+        let inner = lock(&self.shared.0);
+        inner.in_flight || !inner.pending.is_empty()
+    }
+    pub(crate) fn flush_handle(&self) -> WorkerFlushHandle<P> {
+        WorkerFlushHandle {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+    pub(crate) fn flush(&self) {
+        if self.worker.is_some() {
+            self.flush_handle().flush();
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn has_worker(&self) -> bool {
+        self.worker.is_some()
+    }
+    #[cfg(test)]
+    pub(crate) fn jobs_completed(&self) -> usize {
+        lock(&self.shared.0).jobs_completed
+    }
+    #[cfg(test)]
+    pub(crate) fn last_worker_thread_id(&self) -> Option<std::thread::ThreadId> {
+        lock(&self.shared.0).last_worker_thread_id
+    }
+    #[cfg(test)]
+    pub(crate) fn set_artificial_delay(&self, delay: Option<Duration>) {
+        lock(&self.shared.0).artificial_delay = delay;
+    }
+    #[cfg(test)]
+    pub(crate) fn set_force_spawn_failure(&mut self, fail: bool) {
+        self.force_spawn_failure = fail;
+    }
+}
+
+fn worker_loop<P: WorkerPolicy>(shared: SharedWorker<P>) {
+    loop {
+        #[cfg(test)]
+        let mut delay: Option<Duration> = None;
+        let job = {
+            let mut inner = lock(&shared.0);
+            loop {
+                if let Some(job) = inner.pending.pop_next() {
+                    inner.in_flight = true;
+                    #[cfg(test)]
+                    {
+                        delay = inner.artificial_delay;
+                    }
+                    break Some(job);
+                }
+                if inner.shutdown {
+                    break None;
+                }
+                inner = shared.1.wait(inner).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let Some(job) = job else {
+            break;
+        };
+        #[cfg(test)]
+        if let Some(delay) = delay {
+            std::thread::sleep(delay);
+        }
+        let completed = P::execute(job);
+        let wake = {
+            let mut inner = lock(&shared.0);
+            let wake = completed.map(|(result, wake)| {
+                inner.record_result(result);
+                wake
+            });
+            inner.in_flight = false;
+            if inner.pending.is_empty() {
+                shared.1.notify_all();
+            }
+            wake
+        };
+        if let Some(wake) = wake {
+            P::wake(wake);
+        }
+    }
+}
+
+impl<P: WorkerPolicy> Drop for SingleThreadWorker<P> {
+    fn drop(&mut self) {
+        let Some(handle) = self.worker.take() else {
+            return;
+        };
+        {
+            let mut inner = lock(&self.shared.0);
+            inner.shutdown = true;
+            if P::CLEAR_PENDING_ON_DROP {
+                inner.pending.clear_pending();
+            }
+            self.shared.1.notify_all();
+        }
+        let _ = handle.join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
+    use std::time::Duration;
+
+    use super::{SingleThreadWorker, WorkerPolicy};
+
+    type TestJob = Box<dyn FnOnce() -> Option<(usize, Option<Arc<AtomicUsize>>)> + Send>;
+    struct TestPolicy<const CLEAR: bool, const WAKE_FALLBACK: bool>;
+
+    impl<const CLEAR: bool, const WAKE_FALLBACK: bool> WorkerPolicy
+        for TestPolicy<CLEAR, WAKE_FALLBACK>
+    {
+        type Queue = VecDeque<TestJob>;
+        type Job = TestJob;
+        type EnqueueOutput = ();
+        type Result = usize;
+        type Wake = Option<Arc<AtomicUsize>>;
+        const THREAD_NAME: &'static str = "mdx-test-worker";
+        const CLEAR_PENDING_ON_DROP: bool = CLEAR;
+        const WAKE_ON_FALLBACK: bool = WAKE_FALLBACK;
+
+        fn enqueue(q: &mut Self::Queue, job: Self::Job) {
+            q.push_back(job);
+        }
+        fn execute(job: Self::Job) -> Option<(Self::Result, Self::Wake)> {
+            job()
+        }
+        fn wake(wake: Self::Wake) {
+            if let Some(c) = wake {
+                c.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn run_drop_policy<const CLEAR: bool>() -> Vec<usize> {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (s, r) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        let (s2, r2, l1, l2) = (s.clone(), r.clone(), log.clone(), log.clone());
+        let mut w = SingleThreadWorker::<TestPolicy<CLEAR, true>>::new();
+        w.enqueue(Box::new(move || {
+            s2.wait();
+            r2.wait();
+            l1.lock().unwrap().push(1);
+            Some((1, None))
+        }));
+        w.enqueue(Box::new(move || {
+            l2.lock().unwrap().push(2);
+            Some((2, None))
+        }));
+        s.wait();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            r.wait();
+        });
+        drop(w);
+        t.join().unwrap();
+        log.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn lazy_spawn_wake_and_none_result() {
+        let cur = std::thread::current().id();
+        let mut w = SingleThreadWorker::<TestPolicy<true, true>>::new();
+        assert!(!w.has_worker());
+        w.flush();
+        assert!(!w.has_worker());
+        w.enqueue(Box::new(|| None));
+        assert!(w.has_worker());
+        w.flush();
+        assert!(w.drain_completed().is_empty() && w.jobs_completed() == 0);
+        assert_eq!(w.last_worker_thread_id(), None);
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wake = wakes.clone();
+        w.enqueue(Box::new(move || Some((42, Some(wake)))));
+        w.flush();
+        assert_eq!(w.drain_completed(), vec![42]);
+        assert!(w.jobs_completed() == 1 && w.last_worker_thread_id() != Some(cur));
+        for _ in 0..50 {
+            if wakes.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn synchronous_fallback_flush_drop_and_poison_recovery() {
+        let cur = std::thread::current().id();
+        let (wakes, silent) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (w_ref, s_ref) = (wakes.clone(), silent.clone());
+        let mut w1 = SingleThreadWorker::<TestPolicy<true, true>>::new();
+        w1.set_force_spawn_failure(true);
+        w1.enqueue(Box::new(move || Some((7, Some(w_ref)))));
+        assert!(!w1.has_worker() && w1.last_worker_thread_id() == Some(cur));
+        assert!(w1.drain_completed() == vec![7] && wakes.load(Ordering::SeqCst) == 1);
+
+        let mut w2 = SingleThreadWorker::<TestPolicy<true, false>>::new();
+        w2.set_force_spawn_failure(true);
+        w2.enqueue(Box::new(move || Some((9, Some(s_ref)))));
+        assert!(w2.drain_completed() == vec![9] && silent.load(Ordering::SeqCst) == 0);
+
+        let mut w3 = SingleThreadWorker::<TestPolicy<false, true>>::new();
+        let handle = w3.flush_handle().clone();
+        w3.set_artificial_delay(Some(Duration::from_millis(15)));
+        w3.enqueue(Box::new(|| Some((1, None))));
+        w3.enqueue(Box::new(|| Some((2, None))));
+        std::thread::spawn(move || handle.flush()).join().unwrap();
+        assert!(!w3.has_pending_or_in_flight() && w3.drain_completed() == vec![1, 2]);
+        assert_eq!(run_drop_policy::<true>(), vec![1]);
+        assert_eq!(run_drop_policy::<false>(), vec![1, 2]);
+
+        let mut poisoned = SingleThreadWorker::<TestPolicy<true, true>>::new();
+        let shared = poisoned.shared.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = shared.0.lock().unwrap();
+            panic!("poison worker mutex");
+        })
+        .join();
+        assert!(poisoned.shared.0.is_poisoned());
+        poisoned.enqueue(Box::new(|| Some((99, None))));
+        poisoned.flush();
+        assert!(poisoned.drain_completed() == vec![99] && poisoned.jobs_completed() == 1);
+    }
+}
