@@ -12466,4 +12466,531 @@ let c = 3;
             "cursor at 200% scale should land inside the paragraph text, got {cursor}"
         );
     }
+
+    fn focused_key(rt: &Runtime<State>) -> Option<String> {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.focused)
+            .and_then(|e| e.key)
+    }
+
+    fn focused_path(rt: &Runtime<State>) -> Option<String> {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.focused)
+            .map(|e| e.path)
+    }
+
+    #[test]
+    fn block_drag_keyboard_open_focuses_first_item_and_escape_restores_focus() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(
+                    "# Heading\n\nParagraph text.\n\n```rust\nfn main() {}\n```\n".to_owned(),
+                    PathBuf::from("focus-block-menu.md"),
+                ),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        // 1. Rich block: Enter on block-drag-1 opens block_menu and focuses block-convert-para.
+        rt.update(|_, tx| tx.focus("block-drag-1", true));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("block-drag-1"));
+
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).block_menu, Some(1));
+        assert_eq!(focused_key(&rt).as_deref(), Some("block-convert-para"));
+
+        // Escape closes block_menu and restores focus to block-drag-1.
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).block_menu, None);
+        assert_eq!(focused_key(&rt).as_deref(), Some("block-drag-1"));
+
+        // 2. Non-rich (code) block at index 2: Space opens block_menu and focuses block-menu-up.
+        rt.update(|_, tx| tx.focus("block-drag-2", true));
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Text(" ".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).block_menu, Some(2));
+        assert_eq!(focused_key(&rt).as_deref(), Some("block-menu-up"));
+
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).block_menu, None);
+        assert_eq!(focused_key(&rt).as_deref(), Some("block-drag-2"));
+    }
+
+    #[test]
+    fn format_block_type_focuses_active_choice_and_escape_restores_trigger() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(
+                    "# Heading One\n\nBody paragraph.\n".to_owned(),
+                    PathBuf::from("focus-format-picker.md"),
+                ),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let h1_id = open_document(&rt.state).blocks.id_at(0).expect("h1 block");
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.focus_rich_block(h1_id, Some(0));
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(h1_id) {
+                edit.set_selection(0, 7);
+            }
+            tx.focus(format!("rich-block-{h1_id}"), false);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("format-block-type").is_some());
+
+        click(&mut rt, "format-block-type");
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).format_block_picker);
+        assert!(rt.find("format-block-menu").is_some());
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some("format-block-h1"),
+            "opening format-block-menu must focus the active block type choice instead of the editor"
+        );
+
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        assert!(!open_document(&rt.state).format_block_picker);
+        assert_eq!(focused_key(&rt).as_deref(), Some("format-block-type"));
+    }
+
+    #[test]
+    fn code_lang_picker_restores_focus_to_trigger_or_active_editor() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(
+                    "# Title\n\n```rust\nlet x = 1;\n```\n".to_owned(),
+                    PathBuf::from("focus-code-lang.md"),
+                ),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let code_id = open_document(&rt.state)
+            .blocks
+            .id_at(1)
+            .expect("code block");
+        let trigger_key = format!("code-lang-{code_id}");
+
+        // 1. Non-active code block: Escape restores focus to code-lang-{block_id}.
+        click(&mut rt, &trigger_key);
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).code_lang_picker.is_some());
+        assert_eq!(focused_key(&rt).as_deref(), Some("code-lang-search"));
+
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).code_lang_picker.is_none());
+        assert_eq!(focused_key(&rt).as_deref(), Some(trigger_key.as_str()));
+
+        // 2. Non-active code block: selecting an option also restores focus to code-lang-{block_id}.
+        click(&mut rt, &trigger_key);
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "code-lang-opt-python");
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).code_lang_picker.is_none());
+        assert_eq!(focused_key(&rt).as_deref(), Some(trigger_key.as_str()));
+
+        // 3. Active code block: Escape restores focus to code-editor-{block_id}/input.
+        rt.update(|s, _| {
+            open_document_mut(s).active_code_block = Some(code_id);
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, &trigger_key);
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).code_lang_picker.is_none());
+        let focused = focused_path(&rt).unwrap_or_default();
+        assert!(
+            focused.contains(&format!("code-editor-{code_id}/")) && focused.ends_with("/input"),
+            "expected code-editor-{code_id}/input to be focused, got {focused:?}"
+        );
+    }
+
+    #[test]
+    fn block_menu_copy_restores_focus_to_active_block_or_trigger() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(
+                    "# Title\n\nCopyable paragraph.\n".to_owned(),
+                    PathBuf::from("focus-block-copy.md"),
+                ),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let para_id = open_document(&rt.state)
+            .blocks
+            .id_at(1)
+            .expect("paragraph block");
+
+        // 1. Non-active block: activating block-menu-copy restores focus to block-drag-1.
+        rt.update(|_, tx| tx.focus("block-drag-1", true));
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).block_menu, Some(1));
+
+        click(&mut rt, "block-menu-copy");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).block_menu, None);
+        assert_eq!(focused_key(&rt).as_deref(), Some("block-drag-1"));
+
+        // 2. Active rich block: activating block-menu-copy restores focus to rich-block-{id}.
+        rt.update(|s, tx| {
+            open_document_mut(s).focus_rich_block(para_id, Some(0));
+            tx.focus(format!("rich-block-{para_id}"), false);
+        });
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, tx| {
+            open_document_mut(s).open_block_menu(1);
+            s.push_overlay_focus(crate::app::OverlayKind::BlockMenu, "block-drag-1", true);
+            tx.focus("block-convert-para", true);
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "block-menu-copy");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).block_menu, None);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some(format!("rich-block-{para_id}").as_str())
+        );
+    }
+
+    #[test]
+    fn tab_context_menu_escape_restores_focus_and_deleted_trigger_falls_back() {
+        let mut rt = runtime();
+        let tab_key = active_tab_key(&rt.state);
+        let tab_id = rt.state.active_tab().id;
+
+        rt.update(|s, tx| {
+            s.push_overlay_focus(
+                crate::app::OverlayKind::TabContextMenu,
+                format!("t-{tab_id}"),
+                true,
+            );
+            s.tab_context_menu = Some(TabContextMenuState {
+                tab_id,
+                x: 40.0,
+                y: 28.0,
+            });
+            tx.focus("tab-ctx-close", true);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.tab_context_menu.is_some());
+
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.tab_context_menu.is_none());
+        assert_eq!(focused_key(&rt).as_deref(), Some(tab_key.as_str()));
+
+        // Deleted/invalid trigger key falls back to active editor block or active tab.
+        rt.update(|s, _| {
+            s.push_overlay_focus(crate::app::OverlayKind::BlockMenu, "block-drag-999", true);
+            open_document_mut(s).block_menu = Some(0);
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).block_menu, None);
+        assert_eq!(focused_key(&rt).as_deref(), Some(tab_key.as_str()));
+    }
+
+    #[test]
+    fn outline_minimap_keyboard_navigation_and_escape_dismissal() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(
+                    "# Alpha\n\nIntro.\n\n## Beta\n\nBody.\n\n## Gamma\n\nTail.\n".to_owned(),
+                    PathBuf::from("minimap-keyboard.md"),
+                ),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let minimap = element_info(&rt, "outline-minimap");
+        assert!(minimap.focusable, "outline-minimap must be focusable");
+        assert_eq!(minimap.role, "button");
+        assert_eq!(minimap.label.as_deref(), Some("Document outline"));
+
+        let first_heading_key = open_document(&rt.state).cached_headings[0].key.clone();
+        let second_heading_key = open_document(&rt.state).cached_headings[1].key.clone();
+        let first_row_key = format!("minimap-row-{first_heading_key}");
+        let second_row_key = format!("minimap-row-{second_heading_key}");
+
+        // Focus outline-minimap and open with Enter.
+        rt.update(|_, tx| tx.focus("outline-minimap", true));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("outline-minimap"));
+
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.outline_minimap_open);
+        let card = element_info(&rt, "outline-minimap-card");
+        assert!((card.rect[2] - OUTLINE_MINIMAP_CARD_WIDTH).abs() < 1.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some(first_row_key.as_str()));
+
+        // Tab moves to the next heading row and keeps the card open.
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.outline_minimap_open);
+        assert_eq!(focused_key(&rt).as_deref(), Some(second_row_key.as_str()));
+
+        // Escape dismisses the card and restores focus to outline-minimap.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        assert!(!rt.state.outline_minimap_open);
+        assert_eq!(focused_key(&rt).as_deref(), Some("outline-minimap"));
+
+        // Space also opens the minimap card.
+        rt.key(KeyEvent {
+            key: Key::Text(" ".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.outline_minimap_open);
+        assert_eq!(focused_key(&rt).as_deref(), Some(first_row_key.as_str()));
+    }
+
+    #[test]
+    fn outline_minimap_hover_scr39_dismissal_without_moving_focus_or_reopening() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(
+                    "# Alpha\n\nParagraph.\n\n## Beta\n\nMore text.\n".to_owned(),
+                    PathBuf::from("minimap-hover-scr39.md"),
+                ),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let para_id = open_document(&rt.state).blocks.id_at(1).expect("para");
+        let para_key = format!("rich-block-{para_id}");
+        rt.update(|s, tx| {
+            open_document_mut(s).focus_rich_block(para_id, Some(0));
+            tx.focus(para_key.clone(), false);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some(para_key.as_str()));
+
+        // Hover over outline-minimap and advance past the 40ms hover delay.
+        let (mx, my) = rt.find("outline-minimap").expect("outline-minimap center");
+        rt.pointer_move(mx, my);
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.outline_minimap_open);
+        assert!(rt.state.outline_minimap_hovered);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some(para_key.as_str()),
+            "pointer hover must not steal keyboard focus"
+        );
+
+        // Press Escape without moving pointer: card closes, focus stays on paragraph.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        assert!(!rt.state.outline_minimap_open);
+        assert!(rt.state.outline_minimap_dismissed_while_hovered);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some(para_key.as_str()),
+            "Escape on hover-triggered minimap must not move keyboard focus"
+        );
+
+        // Moving pointer slightly inside the minimap must not immediately re-open it.
+        rt.pointer_move(mx + 1.0, my + 1.0);
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(!rt.state.outline_minimap_open);
+
+        // Moving pointer away and back re-enables hover opening.
+        rt.pointer_move(900.0, 400.0);
+        for _ in 0..12 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(!rt.state.outline_minimap_hovered);
+        assert!(!rt.state.outline_minimap_dismissed_while_hovered);
+
+        let (mx2, my2) = rt.find("outline-minimap").expect("outline-minimap center");
+        rt.pointer_move(mx2, my2);
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.outline_minimap_open);
+    }
+
+    #[test]
+    fn modal_exclusivity_clears_updater_modals_and_settings() {
+        let mut rt = runtime();
+        let make_dirty_doc = |name: &str| {
+            let mut doc = OpenDocument::file(
+                format!("# {name}\n\nOriginal.\n"),
+                PathBuf::from(format!("{name}.md")),
+            );
+            let id = doc.blocks.id_at(1).unwrap();
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(id) {
+                edit.text = "Dirty edit".to_owned();
+            }
+            doc.mark_blocks_modified();
+            doc
+        };
+        let sample_release = || updater::ReleaseInfo {
+            version: "9.9.9".to_owned(),
+            tag: "v9.9.9".to_owned(),
+            notes: "Release notes".to_owned(),
+            html_url: "https://example.com/releases/v9.9.9".to_owned(),
+            asset_name: "mdx.zip".to_owned(),
+            download_url: "https://example.com/mdx.zip".to_owned(),
+            checksum_url: None,
+            asset_size: Some(1024),
+        };
+        let sample_changelog = || updater::PendingChangelog {
+            from_version: Some("0.1.8".to_owned()),
+            version: "0.1.9".to_owned(),
+            tag: "v0.1.9".to_owned(),
+            notes: "Changelog notes".to_owned(),
+            html_url: "https://example.com/releases/v0.1.9".to_owned(),
+        };
+
+        // Test all four dirty-tab close handlers against both updater.dialog and updater.changelog.
+        for use_changelog in [false, true] {
+            for mode in 0..4 {
+                rt.update(|s, _| {
+                    s.tabs = vec![
+                        Tab::document(1, make_dirty_doc("left")),
+                        Tab::document(2, make_dirty_doc("middle")),
+                        Tab::document(3, make_dirty_doc("right")),
+                    ];
+                    s.active = 1;
+                    s.unsaved_confirm = None;
+                    s.settings = None;
+                    if use_changelog {
+                        s.updater.dialog = None;
+                        s.updater.changelog = Some(sample_changelog());
+                    } else {
+                        s.updater.phase = updater::UpdatePhase::Available(sample_release());
+                        s.updater.dialog = Some(updater::UpdateDialogKind::ConfirmUpdate);
+                        s.updater.changelog = None;
+                    }
+                    match mode {
+                        0 => s.request_close_tab_by_id("2"),
+                        1 => s.request_close_other_tabs("2"),
+                        2 => s.request_close_tabs_to_left("2"),
+                        _ => s.request_close_tabs_to_right("2"),
+                    }
+                });
+                rt.frame(1.0 / 60.0);
+                assert!(rt.state.unsaved_confirm.is_some());
+                assert_eq!(rt.state.updater.dialog, None);
+                assert_eq!(rt.state.updater.changelog, None);
+                assert!(rt.find("unsaved-confirm-cancel").is_some());
+                assert!(rt.find("changelog-dismiss").is_none());
+            }
+        }
+
+        // Opening settings clears active updater dialog/changelog.
+        rt.update(|s, _| {
+            s.unsaved_confirm = None;
+            s.updater.phase = updater::UpdatePhase::Available(sample_release());
+            s.updater.dialog = Some(updater::UpdateDialogKind::ConfirmUpdate);
+            s.updater.changelog = Some(sample_changelog());
+            s.open_settings();
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.settings.is_some());
+        assert_eq!(rt.state.updater.dialog, None);
+        assert_eq!(rt.state.updater.changelog, None);
+
+        // Opening updater dialog while settings is open clears settings.
+        rt.update(|s, tx| {
+            s.open_updater_indicator_dialog(tx);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.settings.is_none());
+        assert_eq!(
+            rt.state.updater.dialog,
+            Some(updater::UpdateDialogKind::ConfirmUpdate)
+        );
+    }
 }

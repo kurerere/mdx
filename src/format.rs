@@ -10,6 +10,7 @@ use rune::{
 };
 use rune_kit::Kit;
 
+use crate::app::OverlayKind;
 use crate::doc_store::BlockStore;
 use crate::i18n::{Language, error_save_clipboard_image, strings};
 use crate::rich_md::{EditorBlock, RichBlockKind};
@@ -504,6 +505,15 @@ const BLOCK_TYPE_CHOICES: &[(&str, &str, RichBlockKind)] = &[
     ("quote", "❝", RichBlockKind::Quote { heading: None }),
 ];
 
+pub(crate) fn format_block_choice_key_for_kind(rich_kind: RichBlockKind) -> &'static str {
+    BLOCK_TYPE_CHOICES
+        .iter()
+        .find_map(|&(id_suffix, _, target_kind)| {
+            rich_kind.same_family(target_kind).then_some(id_suffix)
+        })
+        .unwrap_or(BLOCK_TYPE_CHOICES[0].0)
+}
+
 pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlays: &mut Vec<El>) {
     let Some(doc) = s.active_document() else {
         return;
@@ -626,10 +636,25 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             true,
             k,
             move |s: &mut State, tx: &mut Tx| {
+                let mut opened_target = None;
+                let mut closed = false;
                 if let Some(doc) = s.active_document_mut() {
-                    doc.format_block_picker = !doc.format_block_picker;
-                    doc.link_popover = None;
-                    tx.focus(target_widget_key(block_id, None), false);
+                    if doc.format_block_picker {
+                        doc.format_block_picker = false;
+                        closed = true;
+                    } else {
+                        opened_target = doc.open_format_block_picker(block_id);
+                    }
+                }
+                if let Some(target) = opened_target {
+                    s.push_overlay_focus(OverlayKind::FormatBlockPicker, "format-block-type", true);
+                    tx.focus(target, true);
+                } else if closed {
+                    s.restore_overlay_focus(
+                        OverlayKind::FormatBlockPicker,
+                        Some("format-block-type"),
+                        tx,
+                    );
                 }
             },
         );
@@ -708,10 +733,11 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                 };
                 if matches!(fmt, InlineFormat::Link) {
                     if doc.link_popover.is_some() {
-                        doc.link_popover = None;
-                        tx.focus(target_widget_key(block_id, table_cell), false);
+                        s.dismiss_link_popover(tx);
                     } else {
+                        let return_key = target_widget_key(block_id, table_cell);
                         doc.open_link_popover(block_id, table_cell, tx);
+                        s.push_overlay_focus(OverlayKind::LinkPopover, return_key, false);
                     }
                     return;
                 }
@@ -725,6 +751,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                     doc.refresh_single_block_metadata(block_id);
                     doc.mark_blocks_modified();
                     doc.record_block_history(snap, false);
+                    s.clear_overlay_focus(OverlayKind::FormatBlockPicker);
                     tx.focus(target_widget_key(block_id, table_cell), false);
                 }
             },
@@ -799,6 +826,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                         doc.refresh_block_metadata();
                         doc.mark_blocks_modified();
                         doc.record_block_history(snap, false);
+                        s.clear_overlay_focus(OverlayKind::FormatBlockPicker);
                         tx.focus(target_widget_key(block_id, None), false);
                     }
                 },
@@ -843,11 +871,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             })
             .on_input_key(|s: &mut State, ev, tx| {
                 if ev.key == Key::Escape {
-                    if let Some(doc) = s.active_document_mut()
-                        && let Some(lp) = doc.link_popover.take()
-                    {
-                        tx.focus(target_widget_key(lp.block_id, lp.table_cell), false);
-                    }
+                    s.dismiss_link_popover(tx);
                     return true;
                 }
                 false
