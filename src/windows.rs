@@ -175,6 +175,7 @@ impl State {
         self.drag_over = incoming.drag_over;
         self.error = incoming.error;
         self.ensure_loaded_tabs_non_empty();
+        self.sync_active_document_text_scale();
     }
 
     pub(crate) fn with_window_slot<R>(&mut self, key: &str, f: impl FnOnce(&mut Self) -> R) -> R {
@@ -324,6 +325,18 @@ impl State {
         }
         for slot in self.other_windows.values() {
             if let Some(tab) = slot.tabs.iter().find(|t| t.id == tab_id) {
+                return Some(tab);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn find_tab_any_window_mut(&mut self, tab_id: u64) -> Option<&mut Tab> {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            return Some(tab);
+        }
+        for slot in self.other_windows.values_mut() {
+            if let Some(tab) = slot.tabs.iter_mut().find(|t| t.id == tab_id) {
                 return Some(tab);
             }
         }
@@ -567,8 +580,12 @@ pub(crate) fn move_tab_to_window(
         tx.close_window();
     } else if tab_idx < s.active {
         s.active -= 1;
+        s.sync_active_document_text_scale();
     } else if s.active >= s.tabs.len() {
         s.active = s.tabs.len() - 1;
+        s.sync_active_document_text_scale();
+    } else {
+        s.sync_active_document_text_scale();
     }
     true
 }
@@ -595,6 +612,7 @@ pub(crate) fn detach_tab_to_new_window(
     } else if s.active >= s.tabs.len() {
         s.active = s.tabs.len() - 1;
     }
+    s.sync_active_document_text_scale();
 
     let new_key = format!("win-{}", s.next_window_id);
     s.next_window_id += 1;
@@ -835,6 +853,7 @@ pub(crate) fn open_external_paths(s: &mut State, paths: &[PathBuf], tx: &mut Tx)
                 s.outline_minimap_open = false;
                 s.commit_active_document_block();
                 s.active = tab_idx;
+                s.sync_active_document_text_scale();
                 s.error = None;
             });
             focus_target = win_key;
