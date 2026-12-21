@@ -381,8 +381,10 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     VIEW_REBUILD_COUNT.with(|c| c.set(c.get() + 1));
     s.updater.set_reduced_motion(cx.is_reduced_motion());
     let dark = s.appearance.theme.is_dark(cx.system_dark());
+    let system_text_scale = cx.system_text_scale();
+    s.set_system_text_scale(system_text_scale);
     let text_scale =
-        crate::settings::effective_text_scale(cx.system_text_scale(), s.appearance.text_scale);
+        crate::settings::effective_text_scale(system_text_scale, s.appearance.text_scale);
     let k = kit_with_scale(dark, text_scale);
     cx.caption_color(k.c.icon_muted);
     let insets = cx.chrome_insets();

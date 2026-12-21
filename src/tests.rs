@@ -12284,6 +12284,273 @@ let c = 3;
     }
 
     #[test]
+    fn worker_propagates_text_scale_on_open_and_reload_without_ui_rescan() {
+        let dir =
+            std::env::temp_dir().join(format!("mdx-doc-io-text-scale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let big_md = generate_markdown_of_size(2 * 1024 * 1024);
+        let updated_md = format!("{big_md}\n\n## Appended Reload Section\n\nReloaded body.\n");
+
+        for (case_idx, (app_scale, system_scale)) in
+            [(1.5_f32, 1.0_f32), (1.0_f32, 2.0_f32), (1.5_f32, 2.0_f32)]
+                .into_iter()
+                .enumerate()
+        {
+            let expected_scale = crate::settings::effective_text_scale(system_scale, app_scale);
+            let path = dir.join(format!("scaled-{case_idx}.md"));
+            std::fs::write(&path, &big_md).expect("write initial big md");
+
+            let mut rt = Runtime::new(
+                State {
+                    force_async_doc_io: true,
+                    ..Default::default()
+                },
+                view,
+                DEFAULT_WINDOW_SIZE,
+                Env {
+                    system_dark: false,
+                    scale: 1.0,
+                },
+            );
+            rt.set_system_text_scale(system_scale);
+            rt.update(|s, _| {
+                s.appearance.text_scale = app_scale;
+            });
+            // Run one view pass so State caches system_text_scale from Cx.
+            rt.frame(1.0 / 60.0);
+            assert!(
+                (rt.state.effective_text_scale() - expected_scale).abs() < 1e-4,
+                "case {case_idx}: cached effective_text_scale mismatch"
+            );
+
+            let parses_before = crate::doc_store::block_store_parse_count_on_current_thread();
+            let heights_before =
+                crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+
+            // 1. Async open at active effective text scale.
+            rt.update(|s, _| {
+                load_file(s, &path);
+            });
+            rt.state.doc_io_worker.flush();
+            rt.update(|s, tx| {
+                assert!(s.apply_completed_document_io(tx));
+            });
+            // First preview layout passes must not rescan row heights on the UI thread.
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+
+            assert_eq!(
+                crate::doc_store::block_store_parse_count_on_current_thread(),
+                parses_before,
+                "case {case_idx}: open must not parse on UI thread"
+            );
+            assert_eq!(
+                crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+                heights_before,
+                "case {case_idx}: open + first preview layout must not rescan row heights on UI thread"
+            );
+            let tab_id = rt.state.active_tab().id;
+            {
+                let doc = rt.state.active_document().expect("opened doc");
+                assert!((doc.cached_text_scale - expected_scale).abs() < 1e-4);
+            }
+
+            // 2. Async reload from disk at the same active effective text scale.
+            std::fs::write(&path, &updated_md).expect("write updated big md");
+            rt.update(|s, tx| {
+                assert!(reload_tab_from_disk_force(s, tab_id, tx));
+            });
+            rt.state.doc_io_worker.flush();
+            rt.update(|s, tx| {
+                assert!(s.apply_completed_document_io(tx));
+            });
+            rt.frame(1.0 / 60.0);
+
+            assert_eq!(
+                crate::doc_store::block_store_parse_count_on_current_thread(),
+                parses_before,
+                "case {case_idx}: reload must not parse on UI thread"
+            );
+            assert_eq!(
+                crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+                heights_before,
+                "case {case_idx}: reload + preview layout must not rescan row heights on UI thread"
+            );
+
+            // Verify worker-computed row heights and offsets match expected_scale.
+            let doc = rt.state.active_document().expect("reloaded doc");
+            assert!((doc.cached_text_scale - expected_scale).abs() < 1e-4);
+            let expected_heights = doc.blocks.all_row_heights(expected_scale);
+            assert_eq!(doc.cached_row_heights, expected_heights);
+            assert_eq!(doc.cached_row_offsets.len(), expected_heights.len() + 1);
+            let mut acc = 0.0f32;
+            for (i, &h) in expected_heights.iter().enumerate() {
+                assert!((doc.cached_row_offsets[i] - acc).abs() < 1e-2);
+                acc += h;
+            }
+            assert!((doc.cached_row_offsets[expected_heights.len()] - acc).abs() < 1e-2);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_recomputes_row_heights_when_zoom_changes_mid_flight_and_sanitizes_scales() {
+        let dir =
+            std::env::temp_dir().join(format!("mdx-doc-io-midflight-scale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("midflight.md");
+        let md = generate_markdown_of_size(256 * 1024);
+        std::fs::write(&path, &md).expect("write initial md");
+
+        let mut state = State {
+            force_async_doc_io: true,
+            ..Default::default()
+        };
+        state.appearance.text_scale = 1.5;
+        let mut tx = Tx::default();
+
+        load_file(&mut state, &path);
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+        let tab_id = state.active_tab().id;
+        assert!((state.active_document().expect("doc").cached_text_scale - 1.5).abs() < 1e-4);
+
+        // Start async reload at 1.5, let worker finish, then change zoom to 1.75 before apply.
+        std::fs::write(&path, format!("{md}\n\n## Updated\n\nNew content.\n"))
+            .expect("write updated md");
+        assert!(reload_tab_from_disk_force(&mut state, tab_id, &mut tx));
+        state.doc_io_worker.flush();
+
+        state.appearance.text_scale = 1.75;
+        assert!(
+            state
+                .active_document_mut()
+                .expect("doc")
+                .sync_text_scale(1.75)
+        );
+
+        let heights_before =
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+            heights_before + 1,
+            "mid-flight zoom change must trigger fallback row height recomputation on apply"
+        );
+        let doc = state.active_document().expect("doc");
+        assert!((doc.cached_text_scale - 1.75).abs() < 1e-4);
+        let expected_heights = doc.blocks.all_row_heights(1.75);
+        assert_eq!(doc.cached_row_heights, expected_heights);
+
+        // Non-finite and non-positive scales fall back to 1.0.
+        for bad_scale in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -1.5] {
+            let doc = OpenDocument::new_with_text_scale(
+                "# Heading\n\nBody\n".to_owned(),
+                DocumentOrigin::File(path.clone()),
+                bad_scale,
+            );
+            assert!((doc.cached_text_scale - 1.0).abs() < 1e-6);
+
+            let prepared = PreparedReload::from_contents(
+                "# Heading\n\nBody\n".to_owned(),
+                DocumentMode::Preview,
+                1,
+                bad_scale,
+            );
+            match prepared.body {
+                PreparedReloadBody::Preview { text_scale, .. } => {
+                    assert!((text_scale - 1.0).abs() < 1e-6);
+                }
+                PreparedReloadBody::Source { .. } => panic!("expected preview reload"),
+            }
+        }
+
+        // Source-mode reload skips block height computation.
+        let heights_before_source =
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+        let source_prepared = PreparedReload::from_contents(
+            "# Heading\n\nBody\n".to_owned(),
+            DocumentMode::Source,
+            1,
+            2.0,
+        );
+        assert!(matches!(
+            source_prepared.body,
+            PreparedReloadBody::Source { .. }
+        ));
+        assert_eq!(
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+            heights_before_source
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_scaled_reload_ui_commit_before_vs_after() {
+        let dir =
+            std::env::temp_dir().join(format!("mdx-bench-scaled-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("big-5mb.md");
+        let big_md = generate_markdown_of_size(5 * 1024 * 1024);
+        std::fs::write(&path, &big_md).expect("write 5MB fixture");
+
+        for (label, scale) in [("1.5x_app", 1.5_f32), ("2.0x_system", 2.0_f32)] {
+            // Simulate BEFORE: worker prepared reload at hardcoded 1.0 while doc is at `scale`.
+            let mut doc_before =
+                OpenDocument::file_with_text_scale(big_md.clone(), path.clone(), scale);
+            let prepared_before = PreparedReload::from_contents(
+                big_md.clone(),
+                DocumentMode::Preview,
+                doc_before.next_block_id,
+                1.0,
+            );
+            let heights_before_count =
+                crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+            let t_before = std::time::Instant::now();
+            let _retired = doc_before.apply_prepared_reload(prepared_before);
+            let before_ui_commit = t_before.elapsed();
+            assert_eq!(
+                crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+                heights_before_count + 1
+            );
+
+            // Measure AFTER: worker prepares reload at active `scale`.
+            let mut doc_after =
+                OpenDocument::file_with_text_scale(big_md.clone(), path.clone(), scale);
+            let prepared_after = PreparedReload::from_contents(
+                big_md.clone(),
+                DocumentMode::Preview,
+                doc_after.next_block_id,
+                scale,
+            );
+            let heights_after_count =
+                crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+            let t_after = std::time::Instant::now();
+            let _retired = doc_after.apply_prepared_reload(prepared_after);
+            let after_ui_commit = t_after.elapsed();
+            assert_eq!(
+                crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+                heights_after_count
+            );
+
+            eprintln!(
+                "BENCH SCALED RELOAD ({label}, 5MB): before_ui_commit={:.3}ms after_ui_commit={:.3}ms",
+                before_ui_commit.as_secs_f64() * 1000.0,
+                after_ui_commit.as_secs_f64() * 1000.0,
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn open_external_paths_async_batches_config_and_discards_closed_window() {
         let dir = std::env::temp_dir().join(format!("mdx-doc-io-ext-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

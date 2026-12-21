@@ -288,6 +288,7 @@ pub(crate) enum PreparedReloadBody {
         blocks: BlockStore,
         next_block_id: u64,
         metadata: BlockMetadata,
+        text_scale: f32,
     },
 }
 
@@ -297,10 +298,27 @@ pub(crate) struct PreparedReload {
     pub(crate) body: PreparedReloadBody,
 }
 
+pub(crate) fn sanitize_effective_text_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(
+            crate::settings::EFFECTIVE_TEXT_SCALE_MIN,
+            crate::settings::EFFECTIVE_TEXT_SCALE_MAX,
+        )
+    } else {
+        1.0
+    }
+}
+
 impl PreparedReload {
-    pub(crate) fn from_contents(contents: String, mode: DocumentMode, start_block_id: u64) -> Self {
+    pub(crate) fn from_contents(
+        contents: String,
+        mode: DocumentMode,
+        start_block_id: u64,
+        text_scale: f32,
+    ) -> Self {
         let line_ending = LineEnding::detect(&contents);
         let saved_fingerprint = ContentFingerprint::of_str(&contents);
+        let text_scale = sanitize_effective_text_scale(text_scale);
         let body = match mode {
             DocumentMode::Source => PreparedReloadBody::Source {
                 edit: TextEdit::new(contents),
@@ -308,11 +326,12 @@ impl PreparedReload {
             DocumentMode::Preview => {
                 let mut next_block_id = start_block_id;
                 let blocks = BlockStore::from_markdown(contents, &mut next_block_id);
-                let metadata = compute_block_metadata(&blocks, 1.0);
+                let metadata = compute_block_metadata(&blocks, text_scale);
                 PreparedReloadBody::Preview {
                     blocks,
                     next_block_id,
                     metadata,
+                    text_scale,
                 }
             }
         };
@@ -607,6 +626,15 @@ pub(crate) struct OpenDocument {
 
 impl OpenDocument {
     pub(crate) fn new(contents: String, origin: DocumentOrigin) -> Self {
+        Self::new_with_text_scale(contents, origin, 1.0)
+    }
+
+    pub(crate) fn new_with_text_scale(
+        contents: String,
+        origin: DocumentOrigin,
+        text_scale: f32,
+    ) -> Self {
+        let cached_text_scale = sanitize_effective_text_scale(text_scale);
         let mode = match origin {
             DocumentOrigin::Untitled => DocumentMode::Source,
             DocumentOrigin::File(_) => DocumentMode::Preview,
@@ -669,7 +697,7 @@ impl OpenDocument {
             cached_code_indices: Vec::new(),
             cached_row_heights: Vec::new(),
             cached_row_offsets: Vec::new(),
-            cached_text_scale: 1.0,
+            cached_text_scale,
             cached_dirty: false,
             edit_rev: 0,
             saved_rev: Some(0),
@@ -802,14 +830,7 @@ impl OpenDocument {
     }
 
     pub(crate) fn sync_text_scale(&mut self, scale: f32) -> bool {
-        let scale = if scale.is_finite() && scale > 0.0 {
-            scale.clamp(
-                crate::settings::EFFECTIVE_TEXT_SCALE_MIN,
-                crate::settings::EFFECTIVE_TEXT_SCALE_MAX,
-            )
-        } else {
-            1.0
-        };
+        let scale = sanitize_effective_text_scale(scale);
         if (self.cached_text_scale - scale).abs() < 1e-4 {
             return false;
         }
@@ -4387,6 +4408,7 @@ impl OpenDocument {
                 blocks,
                 next_block_id,
                 metadata,
+                text_scale,
             } => {
                 self.edit = TextEdit::new("");
                 let old_blocks = std::mem::replace(&mut self.blocks, blocks);
@@ -4416,7 +4438,7 @@ impl OpenDocument {
                         metadata.row_offsets,
                     ),
                 };
-                if (self.cached_text_scale - 1.0).abs() >= 1e-4 {
+                if (self.cached_text_scale - text_scale).abs() >= 1e-4 {
                     let row_heights = self.blocks.all_row_heights(self.cached_text_scale);
                     let mut row_offsets = Vec::with_capacity(row_heights.len() + 1);
                     row_offsets.push(0.0);
@@ -4448,15 +4470,20 @@ impl OpenDocument {
     }
 
     pub(crate) fn file(contents: String, path: PathBuf) -> Self {
-        Self::new(contents, DocumentOrigin::File(path))
+        Self::file_with_text_scale(contents, path, 1.0)
+    }
+
+    pub(crate) fn file_with_text_scale(contents: String, path: PathBuf, text_scale: f32) -> Self {
+        Self::new_with_text_scale(contents, DocumentOrigin::File(path), text_scale)
     }
 
     pub(crate) fn file_with_canonical_path(
         contents: String,
         path: PathBuf,
         canonical_path: Option<PathBuf>,
+        text_scale: f32,
     ) -> Self {
-        let mut doc = Self::file(contents, path);
+        let mut doc = Self::file_with_text_scale(contents, path, text_scale);
         doc.canonical_path = canonical_path;
         doc
     }
