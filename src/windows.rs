@@ -13,6 +13,8 @@ use crate::app::{
     load_file_with_persist_policy_and_scope, logical_window_size, poll_app,
 };
 use crate::document::OpenDocument;
+use crate::error::ErrorQueue;
+use crate::folder_tree::FolderTreeState;
 use crate::i18n::Language;
 use crate::settings::SettingsDialogState;
 
@@ -24,6 +26,8 @@ pub(crate) struct WindowSlot {
     pub(crate) active: usize,
     pub(crate) tab_drag: TabDragState,
     pub(crate) tab_context_menu: Option<TabContextMenuState>,
+    pub(crate) sidebar_open: bool,
+    pub(crate) folder_tree: FolderTreeState,
     pub(crate) outline_drag: Option<OutlineDragState>,
     pub(crate) outline_minimap_open: bool,
     pub(crate) outline_minimap_hovered: bool,
@@ -33,7 +37,7 @@ pub(crate) struct WindowSlot {
     pub(crate) pending_after_save: Option<PendingAfterSave>,
     pub(crate) settings: Option<SettingsDialogState>,
     pub(crate) drag_over: bool,
-    pub(crate) error: Option<String>,
+    pub(crate) errors: ErrorQueue,
 }
 
 impl WindowSlot {
@@ -52,6 +56,8 @@ impl WindowSlot {
             active,
             tab_drag: TabDragState::default(),
             tab_context_menu: None,
+            sidebar_open: false,
+            folder_tree: FolderTreeState::default(),
             outline_drag: None,
             outline_minimap_open: false,
             outline_minimap_hovered: false,
@@ -61,7 +67,7 @@ impl WindowSlot {
             pending_after_save: None,
             settings: None,
             drag_over: false,
-            error: None,
+            errors: ErrorQueue::default(),
         }
     }
 }
@@ -133,6 +139,8 @@ impl State {
             active: self.active,
             tab_drag: std::mem::take(&mut self.tab_drag),
             tab_context_menu: self.tab_context_menu.take(),
+            sidebar_open: self.sidebar_open,
+            folder_tree: std::mem::take(&mut self.folder_tree),
             outline_drag: self.outline_drag.take(),
             outline_minimap_open: self.outline_minimap_open,
             outline_minimap_hovered: self.outline_minimap_hovered,
@@ -142,7 +150,7 @@ impl State {
             pending_after_save: self.pending_after_save.take(),
             settings: self.settings.take(),
             drag_over: self.drag_over,
-            error: self.error.take(),
+            errors: std::mem::take(&mut self.errors),
         };
         self.other_windows.insert(outgoing_key, outgoing);
 
@@ -154,6 +162,8 @@ impl State {
         self.active = incoming.active;
         self.tab_drag = incoming.tab_drag;
         self.tab_context_menu = incoming.tab_context_menu;
+        self.sidebar_open = incoming.sidebar_open;
+        self.folder_tree = incoming.folder_tree;
         self.outline_drag = incoming.outline_drag;
         self.outline_minimap_open = incoming.outline_minimap_open;
         self.outline_minimap_hovered = incoming.outline_minimap_hovered;
@@ -164,7 +174,7 @@ impl State {
         self.pending_after_save = incoming.pending_after_save;
         self.settings = incoming.settings;
         self.drag_over = incoming.drag_over;
-        self.error = incoming.error;
+        self.errors = incoming.errors;
         self.ensure_loaded_tabs_non_empty();
         self.sync_active_document_text_scale();
     }
@@ -548,7 +558,7 @@ pub(crate) fn move_tab_to_window(
         .min(target_slot.tabs.len());
     target_slot.tabs.insert(idx, tab);
     target_slot.active = idx;
-    target_slot.error = None;
+    target_slot.errors.clear();
     target_slot.tab_context_menu = None;
     s.note_window_focus(&target_key);
     tx.focus_window(target_key);
@@ -558,11 +568,13 @@ pub(crate) fn move_tab_to_window(
         s.tabs.push(Tab::empty(empty_id));
         s.active = 0;
         s.tab_drag = TabDragState::default();
+        s.sidebar_open = false;
+        s.folder_tree.clear();
         s.outline_drag = None;
         s.outline_minimap_open = false;
         s.unsaved_confirm = None;
         s.pending_after_save = None;
-        s.error = None;
+        s.errors.clear();
         if let Some(meta) = s.window_meta.get_mut(&source_key) {
             meta.open = false;
         }
@@ -718,6 +730,7 @@ pub(crate) fn build_secondary_window_spec(
 pub(crate) fn handle_window_focus(s: &mut State, focused: bool, tx: &mut Tx) {
     if focused {
         s.refresh_default_editor_status();
+        s.refresh_folder_tree();
         let key = tx.window_key().unwrap_or(PRIMARY_WINDOW_KEY).to_owned();
         s.note_window_focus(&key);
     }
@@ -743,13 +756,15 @@ pub(crate) fn handle_window_close(s: &mut State, tx: &mut Tx) {
         s.active = 0;
         s.tab_drag = TabDragState::default();
         s.tab_context_menu = None;
+        s.sidebar_open = false;
+        s.folder_tree.clear();
         s.outline_drag = None;
         s.outline_minimap_open = false;
         s.unsaved_confirm = None;
         s.pending_after_save = None;
         s.settings = None;
         s.drag_over = false;
-        s.error = None;
+        s.errors.clear();
     } else {
         s.window_meta.remove(&key);
         if !s.pending_remove_windows.contains(&key) {
@@ -815,6 +830,16 @@ pub(crate) fn open_external_paths(s: &mut State, paths: &[PathBuf], tx: &mut Tx)
     let mut focus_target = default_target.clone();
     let batch_id = s.begin_open_batch();
     for path in paths {
+        if path.is_dir() {
+            if default_target == PRIMARY_WINDOW_KEY && !s.is_window_open(PRIMARY_WINDOW_KEY) {
+                s.reopen_primary_window(tx);
+            }
+            s.with_window_slot(&default_target, |s| {
+                s.open_folder(path);
+            });
+            focus_target = default_target.clone();
+            continue;
+        }
         let existing_match = s.find_open_file_raw_across_windows(path).or_else(|| {
             if s.should_use_async_doc_io() || !s.has_any_cached_canonical_across_windows() {
                 return None;
@@ -830,7 +855,7 @@ pub(crate) fn open_external_paths(s: &mut State, paths: &[PathBuf], tx: &mut Tx)
                 s.commit_active_document_block();
                 s.active = tab_idx;
                 s.sync_active_document_text_scale();
-                s.error = None;
+                s.errors.clear_for_path(path);
             });
             focus_target = win_key;
         } else {

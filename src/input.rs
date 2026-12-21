@@ -1,5 +1,6 @@
 use crate::app::*;
 use crate::document::*;
+use crate::folder_tree::SidebarMode;
 use crate::format::{self};
 use crate::rich_md::{EditorBlock, RichBlockKind, split_rich_edit};
 use crate::selection;
@@ -10,25 +11,42 @@ use rune::{Key, KeyEvent, Tx};
 pub(crate) fn toggle_document_mode(s: &mut State) {
     s.outline_drag = None;
     s.reset_outline_minimap_state();
+    let mut switched_to_source = false;
     if let Some(document) = s.active_document_mut() {
         match document.mode {
-            DocumentMode::Preview => document.switch_to_source(),
+            DocumentMode::Preview => {
+                document.switch_to_source();
+                switched_to_source = true;
+            }
             DocumentMode::Source => document.switch_to_preview(),
         }
+    }
+    if switched_to_source && s.sidebar_mode == SidebarMode::Outline {
+        s.sidebar_open = false;
     }
 }
 
 pub(crate) fn toggle_outline(s: &mut State, tx: &mut Tx) {
     s.outline_drag = None;
     s.reset_outline_minimap_state();
-    if let Some(document) = s.active_document_mut() {
-        if document.mode == DocumentMode::Source {
-            document.switch_to_preview();
-            document.outline_open = true;
-            tx.instant();
-        } else {
-            document.outline_open = !document.outline_open;
-        }
+    let Some(document) = s.active_document_mut() else {
+        return;
+    };
+    let switched_from_source = if document.mode == DocumentMode::Source {
+        document.switch_to_preview();
+        true
+    } else {
+        false
+    };
+    if switched_from_source {
+        s.sidebar_mode = SidebarMode::Outline;
+        s.sidebar_open = true;
+        tx.instant();
+    } else if s.sidebar_open && s.sidebar_mode == SidebarMode::Outline {
+        s.sidebar_open = false;
+    } else {
+        s.sidebar_mode = SidebarMode::Outline;
+        s.sidebar_open = true;
     }
 }
 
@@ -122,11 +140,11 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.key == Key::Escape
-        && s.error.is_some()
+        && !s.errors.is_empty()
         && s.active_document()
             .is_none_or(|d| d.focused_block.is_none() && d.active_code_block.is_none())
     {
-        s.error = None;
+        s.errors.dismiss_latest();
         return true;
     }
 
@@ -381,6 +399,10 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         request_open_file(s, tx);
         return true;
     }
+    if s.shortcuts.matches(ShortcutAction::OpenFolder, ev, tx) {
+        request_open_folder(s, tx);
+        return true;
+    }
     if s.shortcuts.matches(ShortcutAction::NewDocument, ev, tx) {
         open_blank_document(s);
         return true;
@@ -398,6 +420,10 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         return false;
+    }
+    if s.shortcuts.matches(ShortcutAction::ToggleSidebar, ev, tx) {
+        s.toggle_sidebar(tx);
+        return true;
     }
     if s.shortcuts.matches(ShortcutAction::ToggleOutline, ev, tx) {
         if s.active_document().is_some() {
@@ -436,7 +462,7 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.commit_active_document_block();
                 s.active = s.tabs.len() - 1;
                 s.sync_active_document_text_scale();
-                s.error = None;
+                s.sync_auto_folder_root();
                 true
             } else {
                 false
@@ -447,7 +473,7 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.commit_active_document_block();
                 s.active = idx;
                 s.sync_active_document_text_scale();
-                s.error = None;
+                s.sync_auto_folder_root();
                 true
             } else {
                 false

@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use crate::State;
 use crate::i18n::{
     changelog_updated_title, strings, update_available_tooltip, update_downloading_tooltip,
-    update_ready_tooltip, update_restart_prompt, update_restarting_prompt,
+    update_error_message, update_ready_tooltip, update_restart_prompt, update_restarting_prompt,
     update_restarting_tooltip,
 };
 use crate::table::subtle_scrollbar_style;
@@ -84,6 +84,105 @@ pub enum UpdateDialogKind {
     Error,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateError {
+    Cancelled,
+    Network { detail: String },
+    InvalidUrl { detail: String },
+    ChecksumMismatch { detail: String },
+    ArchiveInvalid { detail: String },
+    StagingFailed { detail: String },
+    ResolveExecutable,
+    InstallFailed { detail: String },
+    RestartFailed { detail: String },
+    Other { detail: String },
+}
+
+impl UpdateError {
+    pub fn detail(&self) -> Option<&str> {
+        match self {
+            Self::Cancelled | Self::ResolveExecutable => None,
+            Self::Network { detail }
+            | Self::InvalidUrl { detail }
+            | Self::ChecksumMismatch { detail }
+            | Self::ArchiveInvalid { detail }
+            | Self::StagingFailed { detail }
+            | Self::InstallFailed { detail }
+            | Self::RestartFailed { detail }
+            | Self::Other { detail } => {
+                let trimmed = detail.trim();
+                (!trimmed.is_empty()).then_some(trimmed)
+            }
+        }
+    }
+
+    pub fn from_download_error(detail: String) -> Self {
+        let lower = detail.to_ascii_lowercase();
+        if lower.contains("cancelled") {
+            Self::Cancelled
+        } else if lower.contains("refusing")
+            || lower.contains("invalid current update url")
+            || lower.contains("redirect")
+            || lower.contains("location header")
+        {
+            Self::InvalidUrl { detail }
+        } else if lower.contains("checksum")
+            || lower.contains("sha-256")
+            || lower.contains("sha256")
+        {
+            Self::ChecksumMismatch { detail }
+        } else if lower.contains("download")
+            || lower.contains("http ")
+            || lower.contains("network")
+            || lower.contains("timeout")
+        {
+            Self::Network { detail }
+        } else if lower.contains("zip")
+            || lower.contains("tar")
+            || lower.contains("archive format")
+            || lower.contains("unsafe archive")
+            || lower.contains("not found in")
+            || lower.contains("extracted binary")
+            || lower.contains("exceeds maximum")
+        {
+            Self::ArchiveInvalid { detail }
+        } else if lower.contains("staging")
+            || lower.contains("archive file")
+            || lower.contains("flushing archive")
+            || lower.contains("finalizing archive")
+            || lower.contains("writing archive")
+            || lower.contains("rewinding archive")
+        {
+            Self::StagingFailed { detail }
+        } else {
+            Self::Other { detail }
+        }
+    }
+
+    pub fn from_apply_error(detail: String) -> Self {
+        let lower = detail.to_ascii_lowercase();
+        if lower.contains("launching")
+            || lower.contains("restart")
+            || lower.contains("shellexecutew")
+        {
+            Self::RestartFailed { detail }
+        } else if lower.contains("installing")
+            || lower.contains("copy")
+            || lower.contains("rename")
+            || lower.contains("permission")
+            || lower.contains("disk full")
+            || lower.contains("create directory")
+            || lower.contains("stat ")
+            || lower.contains("executable")
+            || lower.contains("bundle")
+        {
+            Self::InstallFailed { detail }
+        } else {
+            Self::Other { detail }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum UpdatePhase {
     #[default]
@@ -107,7 +206,7 @@ pub enum UpdatePhase {
     },
     Failed {
         release: ReleaseInfo,
-        message: String,
+        error: UpdateError,
     },
 }
 
@@ -216,6 +315,7 @@ type RestartRunner = Arc<dyn Fn(&Path, &Path, &Path, &str) -> Result<(), String>
 pub struct UpdaterState {
     pub phase: UpdatePhase,
     pub dialog: Option<UpdateDialogKind>,
+    pub error_details_open: bool,
     pub changelog: Option<PendingChangelog>,
     pub display_progress: f32,
     pub target_progress: f32,
@@ -278,12 +378,14 @@ impl UpdaterState {
         };
         tx.animated();
         self.changelog = None;
+        self.error_details_open = false;
         self.dialog = Some(kind);
     }
 
     pub fn close_dialog(&mut self, tx: &mut Tx) {
         tx.animated();
         self.dialog = None;
+        self.error_details_open = false;
     }
 
     pub fn has_open_dialog(&self) -> bool {
@@ -455,6 +557,7 @@ impl UpdaterState {
                         });
                     }
                     Err(message) => {
+                        let error = UpdateError::from_download_error(message);
                         handle.update(move |s, tx| {
                             tx.animated();
                             s.updater.cancel_flag = None;
@@ -462,7 +565,8 @@ impl UpdaterState {
                             s.updater.last_clock = None;
                             s.updater.display_progress = 0.0;
                             s.updater.target_progress = 0.0;
-                            s.updater.phase = UpdatePhase::Failed { release, message };
+                            s.updater.error_details_open = false;
+                            s.updater.phase = UpdatePhase::Failed { release, error };
                             if s.updater.dialog == Some(UpdateDialogKind::Downloading) {
                                 s.settings = None;
                                 s.clear_overlay_focus(crate::app::OverlayKind::Settings);
@@ -668,9 +772,10 @@ pub fn confirm_restart(s: &mut State, tx: &mut Tx) {
         Some(path) => path,
         None => {
             s.updater.staging_lock = None;
+            s.updater.error_details_open = false;
             s.updater.phase = UpdatePhase::Failed {
                 release,
-                message: "Unable to resolve current executable path".to_owned(),
+                error: UpdateError::ResolveExecutable,
             };
             s.settings = None;
             s.clear_overlay_focus(crate::app::OverlayKind::Settings);
@@ -749,9 +854,12 @@ pub fn confirm_restart(s: &mut State, tx: &mut Tx) {
             s.updater.staging_lock = None;
             s.pending_changelog = prev_pending;
             s.persist_config();
+            s.updater.error_details_open = false;
             s.updater.phase = UpdatePhase::Failed {
                 release,
-                message: format!("Failed to start update restart thread: {e}"),
+                error: UpdateError::RestartFailed {
+                    detail: format!("Failed to start update restart thread: {e}"),
+                },
             };
             s.settings = None;
             s.clear_overlay_focus(crate::app::OverlayKind::Settings);
@@ -789,9 +897,10 @@ pub fn finish_pending_restart(s: &mut State, tx: &mut Tx) -> bool {
             s.updater.last_clock = None;
             s.updater.display_progress = 0.0;
             s.updater.target_progress = 0.0;
+            s.updater.error_details_open = false;
             s.updater.phase = UpdatePhase::Failed {
                 release: pending.release,
-                message,
+                error: UpdateError::from_apply_error(message),
             };
             s.settings = None;
             s.clear_overlay_focus(crate::app::OverlayKind::Settings);
@@ -3296,33 +3405,83 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
             dialog.footer(footer).build(k, overlays);
         }
         UpdateDialogKind::Error => {
-            let err_msg = match &s.updater.phase {
-                UpdatePhase::Failed { message, .. } => message.clone(),
-                _ => String::new(),
+            let (err_msg, err_detail) = match &s.updater.phase {
+                UpdatePhase::Failed { error, .. } => (
+                    update_error_message(lang, error),
+                    error.detail().map(str::to_owned),
+                ),
+                _ => (String::new(), None),
             };
             let release_url = release.html_url.clone();
+            let details_open = s.updater.error_details_open;
+
+            let mut alert_col = col()
+                .key("update-error-message")
+                .label(err_msg.clone())
+                .w_full()
+                .padding(12.0)
+                .gap(8.0)
+                .radius(8.0)
+                .fill(k.c.danger.bg)
+                .border(0.5, k.c.danger.border)
+                .child(
+                    text(err_msg)
+                        .font(k.ty.ui_compact.lh(18.0))
+                        .color(k.c.danger.fg)
+                        .wrap()
+                        .w_full(),
+                );
+
+            if let Some(detail) = err_detail {
+                let copy_detail = detail.clone();
+                let mut detail_actions = row().gap(8.0).center_y().child(
+                    Button::new(if details_open {
+                        t.error_hide_details
+                    } else {
+                        t.error_show_details
+                    })
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut State| {
+                        s.updater.error_details_open = !s.updater.error_details_open;
+                    })
+                    .build(k)
+                    .key("update-error-details"),
+                );
+                if details_open {
+                    detail_actions = detail_actions.child(
+                        Button::new(t.error_copy_details)
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |_: &mut State, tx: &mut Tx| {
+                                tx.copy(&copy_detail);
+                            })
+                            .build(k)
+                            .key("update-error-copy-details"),
+                    );
+                }
+                alert_col = alert_col.child(detail_actions);
+                if details_open {
+                    alert_col = alert_col.child(
+                        text(detail)
+                            .key("update-error-detail-text")
+                            .font(rune::TextStyle {
+                                size: k.text_size(11.0),
+                                line_height: k.text_size(16.0),
+                                ..k.ty.mono
+                            })
+                            .color(k.c.text_muted)
+                            .wrap()
+                            .w_full(),
+                    );
+                }
+            }
 
             let body = col()
                 .w_full()
                 .px(16.0)
                 .pb(14.0)
-                .child(crate::ui::alert_banner(
-                    col()
-                        .key("update-error-message")
-                        .label(err_msg.clone())
-                        .w_full()
-                        .padding(12.0)
-                        .radius(8.0)
-                        .fill(k.c.danger.bg)
-                        .border(0.5, k.c.danger.border)
-                        .child(
-                            text(err_msg)
-                                .font(k.ty.ui_compact.lh(18.0))
-                                .color(k.c.danger.fg)
-                                .wrap()
-                                .w_full(),
-                        ),
-                ));
+                .child(crate::ui::alert_banner(alert_col));
 
             let footer = row()
                 .gap(8.0)
@@ -4841,7 +5000,9 @@ mod tests {
             state.updater.phase,
             UpdatePhase::Failed {
                 release,
-                message: "disk full".to_owned(),
+                error: UpdateError::InstallFailed {
+                    detail: "disk full".to_owned(),
+                },
             }
         );
         assert_eq!(state.updater.dialog, Some(UpdateDialogKind::Error));
@@ -4878,8 +5039,11 @@ mod tests {
         );
         assert!(matches!(
             state.updater.phase,
-            UpdatePhase::Failed { ref release, ref message }
-            if release.version == "0.2.0" && message.contains("exited unexpectedly")
+            UpdatePhase::Failed {
+                ref release,
+                error: UpdateError::RestartFailed { ref detail },
+            }
+            if release.version == "0.2.0" && detail.contains("exited unexpectedly")
         ));
         assert_eq!(state.updater.dialog, Some(UpdateDialogKind::Error));
     }

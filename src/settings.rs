@@ -1,7 +1,9 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
+#[cfg(test)]
+use std::sync::Condvar;
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -14,13 +16,15 @@ use rune_kit::{
     IconButton, IconButtonVariant, Keybind, KeybindVariant, Kit, Placement, ScrollBar, glyphs,
 };
 
-use crate::default_editor::DefaultEditorStatus;
+use crate::default_editor::{DefaultEditorError, DefaultEditorStatus};
+use crate::folder_tree::SidebarMode;
 use crate::i18n::{
-    Language, error_set_default_editor, shortcut_clear_label, shortcut_conflict_message,
+    Language, default_editor_error_message, shortcut_clear_label, shortcut_conflict_message,
     shortcut_conflict_replace_label, shortcut_conflict_swap_label, shortcut_instructions,
     shortcut_invalid_key_message, shortcut_recording_label, strings,
 };
 use crate::shortcuts::{ShortcutAction, ShortcutConfig};
+use crate::worker::{SingleThreadWorker, WorkerFlushHandle, WorkerPolicy};
 use crate::{State, horizontal_rule, kit, vertical_rule};
 
 pub const BUNDLED_BASE_LATIN_FONT: &str = "Inter";
@@ -118,7 +122,7 @@ pub enum SettingsSection {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DefaultEditorFeedback {
     OpenedSystemSettings,
-    Failed(String),
+    Failed(DefaultEditorError),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -127,6 +131,7 @@ pub struct DefaultEditorUiState {
     pub checking: bool,
     pub setting: bool,
     pub feedback: Option<DefaultEditorFeedback>,
+    pub error_details_open: bool,
 }
 
 pub const TEXT_SCALE_MIN: f32 = 0.75;
@@ -204,6 +209,7 @@ pub struct PersistedConfig {
     pub text_scale: f32,
     pub shortcuts: ShortcutConfig,
     pub outline_width: f32,
+    pub sidebar_mode: SidebarMode,
     pub window_width: Option<f32>,
     pub window_height: Option<f32>,
     pub window_maximized: bool,
@@ -216,12 +222,13 @@ impl Default for PersistedConfig {
     fn default() -> Self {
         Self {
             theme: Theme::Light,
-            language: Language::Zh,
+            language: Language::default(),
             base_font: None,
             code_font: None,
             text_scale: TEXT_SCALE_DEFAULT,
             shortcuts: ShortcutConfig::default(),
             outline_width: 236.0,
+            sidebar_mode: SidebarMode::default(),
             window_width: None,
             window_height: None,
             window_maximized: false,
@@ -401,7 +408,7 @@ pub fn save_config_to(path: &Path, cfg: &PersistedConfig) -> std::io::Result<()>
     Ok(())
 }
 
-struct ConfigWriteJob {
+pub(crate) struct ConfigWriteJob {
     path: PathBuf,
     cfg: PersistedConfig,
     wake_handle: Option<rune::AppHandle<State>>,
@@ -413,208 +420,87 @@ pub(crate) struct ConfigWriteResult {
     pub(crate) outcome: Result<(), String>,
 }
 
-struct ConfigWriterInner {
-    pending: Option<ConfigWriteJob>,
-    completed: VecDeque<ConfigWriteResult>,
-    in_flight: bool,
-    shutdown: bool,
-    #[cfg(test)]
-    writes_completed: usize,
-}
+pub(crate) struct ConfigWriterPolicy;
 
-pub(crate) struct ConfigWriter {
-    shared: Arc<(Mutex<ConfigWriterInner>, Condvar)>,
-    worker: Option<std::thread::JoinHandle<()>>,
-}
+impl WorkerPolicy for ConfigWriterPolicy {
+    type Queue = Option<ConfigWriteJob>;
+    type Job = ConfigWriteJob;
+    type EnqueueOutput = ();
+    type Result = ConfigWriteResult;
+    type Wake = Option<rune::AppHandle<State>>;
 
-impl Default for ConfigWriter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+    const THREAD_NAME: &'static str = "mdx-config-writer";
+    const CLEAR_PENDING_ON_DROP: bool = false;
 
-#[derive(Clone)]
-pub(crate) struct ConfigFlushHandle {
-    shared: Arc<(Mutex<ConfigWriterInner>, Condvar)>,
-}
-
-impl ConfigFlushHandle {
-    pub(crate) fn flush(&self) {
-        let (lock, cvar) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while inner.pending.is_some() || inner.in_flight {
-            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-}
-
-impl ConfigWriter {
-    pub(crate) fn new() -> Self {
-        Self {
-            shared: Arc::new((
-                Mutex::new(ConfigWriterInner {
-                    pending: None,
-                    completed: VecDeque::new(),
-                    in_flight: false,
-                    shutdown: false,
-                    #[cfg(test)]
-                    writes_completed: 0,
-                }),
-                Condvar::new(),
-            )),
-            worker: None,
-        }
-    }
-
-    pub(crate) fn enqueue(
-        &mut self,
-        path: PathBuf,
-        cfg: PersistedConfig,
-        mut wake_handle: Option<rune::AppHandle<State>>,
-    ) {
-        let mut fallback = None;
+    fn enqueue(queue: &mut Self::Queue, mut job: Self::Job) {
+        if job.wake_handle.is_none()
+            && let Some(prev) = queue.take()
         {
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if wake_handle.is_none()
-                && let Some(prev) = inner.pending.take()
-            {
-                wake_handle = prev.wake_handle;
-            }
-            inner.pending = Some(ConfigWriteJob {
-                path,
-                cfg,
-                wake_handle,
-            });
-            if self.worker.is_none() {
-                let shared = Arc::clone(&self.shared);
-                match std::thread::Builder::new()
-                    .name("mdx-config-writer".to_owned())
-                    .spawn(move || config_writer_loop(shared))
-                {
-                    Ok(handle) => {
-                        self.worker = Some(handle);
-                    }
-                    Err(_) => {
-                        fallback = inner.pending.take();
-                    }
-                }
-            }
-            cvar.notify_all();
+            job.wake_handle = prev.wake_handle;
         }
-        if let Some(job) = fallback {
-            let outcome = save_config_to(&job.path, &job.cfg).map_err(|e| e.to_string());
-            {
-                let (lock, cvar) = &*self.shared;
-                let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-                inner.completed.push_back(ConfigWriteResult {
-                    cfg: job.cfg,
-                    outcome,
-                });
-                #[cfg(test)]
-                {
-                    inner.writes_completed += 1;
-                }
-                cvar.notify_all();
-            }
-            if let Some(handle) = job.wake_handle {
-                handle.update_if(|s, _tx| s.apply_completed_config_writes());
-            }
-        }
+        *queue = Some(job);
     }
-
-    pub(crate) fn drain_completed(&self) -> Vec<ConfigWriteResult> {
-        let (lock, _) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        inner.completed.drain(..).collect()
-    }
-
-    pub(crate) fn has_pending_or_in_flight(&self) -> bool {
-        let (lock, _) = &*self.shared;
-        let inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        inner.in_flight || inner.pending.is_some()
-    }
-
-    pub(crate) fn flush_handle(&self) -> ConfigFlushHandle {
-        ConfigFlushHandle {
-            shared: Arc::clone(&self.shared),
-        }
-    }
-
-    pub(crate) fn flush(&self) {
-        if self.worker.is_none() {
-            return;
-        }
-        self.flush_handle().flush();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn writes_completed(&self) -> usize {
-        let (lock, _) = &*self.shared;
-        lock.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .writes_completed
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_worker(&self) -> bool {
-        self.worker.is_some()
-    }
-}
-
-fn config_writer_loop(shared: Arc<(Mutex<ConfigWriterInner>, Condvar)>) {
-    let (lock, cvar) = &*shared;
-    loop {
-        let job = {
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if let Some(job) = inner.pending.take() {
-                    inner.in_flight = true;
-                    break Some(job);
-                }
-                if inner.shutdown {
-                    break None;
-                }
-                inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-            }
-        };
-        let Some(job) = job else {
-            break;
-        };
+    fn execute(job: Self::Job) -> Option<(Self::Result, Self::Wake)> {
         let outcome = save_config_to(&job.path, &job.cfg).map_err(|e| e.to_string());
-        {
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.completed.push_back(ConfigWriteResult {
+        Some((
+            ConfigWriteResult {
                 cfg: job.cfg,
                 outcome,
-            });
-            inner.in_flight = false;
-            #[cfg(test)]
-            {
-                inner.writes_completed += 1;
-            }
-            if inner.pending.is_none() {
-                cvar.notify_all();
-            }
-        }
-        if let Some(handle) = job.wake_handle {
+            },
+            job.wake_handle,
+        ))
+    }
+    fn wake(wake: Self::Wake) {
+        if let Some(handle) = wake {
             handle.update_if(|s, _tx| s.apply_completed_config_writes());
         }
     }
 }
 
-impl Drop for ConfigWriter {
-    fn drop(&mut self) {
-        let Some(handle) = self.worker.take() else {
-            return;
-        };
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.shutdown = true;
-            cvar.notify_all();
+pub(crate) type ConfigFlushHandle = WorkerFlushHandle<ConfigWriterPolicy>;
+
+#[derive(Default)]
+pub(crate) struct ConfigWriter {
+    worker: SingleThreadWorker<ConfigWriterPolicy>,
+}
+
+impl ConfigWriter {
+    pub(crate) fn new() -> Self {
+        Self {
+            worker: SingleThreadWorker::new(),
         }
-        let _ = handle.join();
+    }
+    pub(crate) fn enqueue(
+        &mut self,
+        path: PathBuf,
+        cfg: PersistedConfig,
+        wake_handle: Option<rune::AppHandle<State>>,
+    ) {
+        self.worker.enqueue(ConfigWriteJob {
+            path,
+            cfg,
+            wake_handle,
+        });
+    }
+    pub(crate) fn drain_completed(&self) -> Vec<ConfigWriteResult> {
+        self.worker.drain_completed()
+    }
+    pub(crate) fn has_pending_or_in_flight(&self) -> bool {
+        self.worker.has_pending_or_in_flight()
+    }
+    pub(crate) fn flush_handle(&self) -> ConfigFlushHandle {
+        self.worker.flush_handle()
+    }
+    pub(crate) fn flush(&self) {
+        self.worker.flush();
+    }
+    #[cfg(test)]
+    pub(crate) fn writes_completed(&self) -> usize {
+        self.worker.jobs_completed()
+    }
+    #[cfg(test)]
+    pub(crate) fn has_worker(&self) -> bool {
+        self.worker.has_worker()
     }
 }
 
@@ -1601,24 +1487,78 @@ pub fn settings_dialog(
                     .child(default_control),
             );
             if let Some(feedback) = &dialog.default_editor.feedback {
-                let (message, color, is_error) = match feedback {
-                    DefaultEditorFeedback::OpenedSystemSettings => (
-                        t.default_md_editor_opened_settings.to_owned(),
-                        k.c.text_muted,
-                        false,
+                let details_open = dialog.default_editor.error_details_open;
+                let feedback_el = match feedback {
+                    DefaultEditorFeedback::OpenedSystemSettings => crate::ui::status_region(
+                        text(t.default_md_editor_opened_settings.to_owned())
+                            .key("default-md-editor-feedback")
+                            .font(k.ty.ui_compact)
+                            .color(k.c.text_muted),
                     ),
                     DefaultEditorFeedback::Failed(err) => {
-                        (error_set_default_editor(lang, err), k.c.danger.fg, true)
+                        let message = default_editor_error_message(lang, err);
+                        let mut err_col = col()
+                            .key("default-md-editor-feedback")
+                            .label(message.clone())
+                            .w_full()
+                            .gap(6.0)
+                            .child(
+                                text(message)
+                                    .font(k.ty.ui_compact)
+                                    .color(k.c.danger.fg)
+                                    .wrap()
+                                    .w_full(),
+                            );
+                        if let Some(detail) = err.detail() {
+                            let detail_owned = detail.to_owned();
+                            let copy_detail = detail_owned.clone();
+                            let mut actions = row().gap(8.0).center_y().child(
+                                Button::new(if details_open {
+                                    t.error_hide_details
+                                } else {
+                                    t.error_show_details
+                                })
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .on_press(|s: &mut State| {
+                                    if let Some(dialog) = &mut s.settings {
+                                        dialog.default_editor.error_details_open =
+                                            !dialog.default_editor.error_details_open;
+                                    }
+                                })
+                                .build(k)
+                                .key("default-md-editor-error-details"),
+                            );
+                            if details_open {
+                                actions = actions.child(
+                                    Button::new(t.error_copy_details)
+                                        .variant(ButtonVariant::Ghost)
+                                        .control_size(ControlSize::Small)
+                                        .on_press(move |_: &mut State, tx: &mut Tx| {
+                                            tx.copy(&copy_detail);
+                                        })
+                                        .build(k)
+                                        .key("default-md-editor-copy-details"),
+                                );
+                            }
+                            err_col = err_col.child(actions);
+                            if details_open {
+                                err_col = err_col.child(
+                                    text(detail_owned)
+                                        .key("default-md-editor-detail-text")
+                                        .font(rune::TextStyle {
+                                            size: k.text_size(11.0),
+                                            line_height: k.text_size(16.0),
+                                            ..k.ty.mono
+                                        })
+                                        .color(k.c.text_muted)
+                                        .wrap()
+                                        .w_full(),
+                                );
+                            }
+                        }
+                        crate::ui::alert_banner(err_col)
                     }
-                };
-                let feedback_el = text(message)
-                    .key("default-md-editor-feedback")
-                    .font(k.ty.ui_compact)
-                    .color(color);
-                let feedback_el = if is_error {
-                    crate::ui::alert_banner(feedback_el)
-                } else {
-                    crate::ui::status_region(feedback_el)
                 };
                 default_group = default_group.child(feedback_el);
             }
@@ -2231,6 +2171,7 @@ mod tests {
                 ..ShortcutConfig::default()
             },
             outline_width: 312.0,
+            sidebar_mode: SidebarMode::Files,
             window_width: Some(1440.0),
             window_height: Some(900.0),
             window_maximized: true,

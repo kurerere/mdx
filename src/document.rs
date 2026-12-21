@@ -7,8 +7,8 @@ use crate::app::{TITLEBAR_HEIGHT, file_name, scaled_titlebar_height};
 use crate::blocks::{self, FenceKind};
 use crate::code_lang::CodeLangPickerState;
 use crate::doc_store::{
-    BlockStore, ContentFingerprint, FingerprintSnapshot, LineEnding, MetadataSpliceDelta,
-    PendingMetadataDelta, SearchableBlock, fingerprint_str_with_ending,
+    BlockSlotSnapshot, BlockStore, ContentFingerprint, FingerprintSnapshot, LineEnding,
+    MetadataSpliceDelta, PendingMetadataDelta, SearchableBlock, fingerprint_str_with_ending,
 };
 use crate::find_replace::{FindReplaceState, MatchLocation, PreparedQuery};
 use crate::format::{LinkPopoverState, rich_target_edit_mut, selection_range};
@@ -589,7 +589,6 @@ pub(crate) struct OpenDocument {
     pub(crate) origin: DocumentOrigin,
     pub(crate) canonical_path: Option<PathBuf>,
     pub(crate) mode: DocumentMode,
-    pub(crate) outline_open: bool,
     pub(crate) expanded_code: Vec<u64>,
     pub(crate) copied_block: Option<u64>,
     pub(crate) blocks: BlockStore,
@@ -679,7 +678,6 @@ impl OpenDocument {
             origin,
             canonical_path: None,
             mode,
-            outline_open: false,
             expanded_code: Vec::new(),
             copied_block: None,
             blocks,
@@ -1565,8 +1563,8 @@ impl OpenDocument {
                             after_rev: edit_rev,
                             op: history::HistoryOp::SpliceBlocks {
                                 index: idx,
-                                before: vec![before_block],
-                                after: vec![after_block],
+                                before: vec![BlockSlotSnapshot::Edited(before_block)],
+                                after: vec![BlockSlotSnapshot::Edited(after_block)],
                             },
                             before_focus: Some(history::FocusAnchor::Rich {
                                 block_id,
@@ -1736,8 +1734,8 @@ impl OpenDocument {
             after_rev: self.edit_rev,
             op: history::HistoryOp::SpliceBlocks {
                 index: idx,
-                before: vec![before],
-                after: vec![after],
+                before: vec![BlockSlotSnapshot::Edited(before)],
+                after: vec![BlockSlotSnapshot::Edited(after)],
             },
             before_focus,
             after_focus: self.current_focus_anchor(),
@@ -1750,21 +1748,31 @@ impl OpenDocument {
         &self,
         start: usize,
         end_exclusive: usize,
-    ) -> (usize, Vec<EditorBlock>, Option<history::FocusAnchor>, u64) {
-        let before = self.blocks.snapshot_range(start..end_exclusive);
+    ) -> (
+        usize,
+        Vec<BlockSlotSnapshot>,
+        Option<history::FocusAnchor>,
+        u64,
+    ) {
+        let before = self.blocks.snapshot_slot_range(start..end_exclusive);
         (start, before, self.current_focus_anchor(), self.edit_rev)
     }
 
     pub(crate) fn finish_splice_history(
         &mut self,
-        token: (usize, Vec<EditorBlock>, Option<history::FocusAnchor>, u64),
+        token: (
+            usize,
+            Vec<BlockSlotSnapshot>,
+            Option<history::FocusAnchor>,
+            u64,
+        ),
         after_end: usize,
     ) {
         let (index, before, before_focus, before_rev) = token;
         if self.edit_rev == before_rev {
             return;
         }
-        let after = self.blocks.snapshot_range(index..after_end);
+        let after = self.blocks.snapshot_slot_range(index..after_end);
         self.pending_edit_snapshot = None;
         self.history.push(history::HistoryEntry {
             before_rev,
@@ -2126,8 +2134,10 @@ impl OpenDocument {
                     HistoryDirection::Undo => (after, before),
                     HistoryDirection::Redo => (before, after),
                 };
-                if let ([current_block], [target_block]) =
-                    (current_slice.as_slice(), target_slice.as_slice())
+                if let (
+                    [BlockSlotSnapshot::Edited(current_block)],
+                    [BlockSlotSnapshot::Edited(target_block)],
+                ) = (current_slice.as_slice(), target_slice.as_slice())
                     && let Some((block_id, height_changed)) =
                         Self::try_replace_single_block_in_place(
                             &mut self.blocks,
@@ -2142,7 +2152,7 @@ impl OpenDocument {
                     fast_path_block = Some((block_id, height_changed));
                 } else {
                     self.blocks
-                        .splice_blocks(*index, current_slice.len(), target_slice.clone());
+                        .splice_slots(*index, current_slice.len(), target_slice.clone());
                 }
             }
             (DocumentMode::Preview, history::HistoryOp::PatchBlocks { patches }) => {
@@ -2378,7 +2388,6 @@ impl OpenDocument {
         let text = self.blocks.to_markdown();
         self.edit = TextEdit::new(text);
         self.blocks.clear();
-        self.outline_open = false;
         self.mode = DocumentMode::Source;
         self.update_dirty_flag();
         self.sync_find_matches();
@@ -4116,7 +4125,9 @@ impl OpenDocument {
             &self.find_replace.query.text,
             self.find_replace.case_sensitive,
             self.find_replace.whole_word,
+            self.find_replace.use_regex,
         );
+        self.find_replace.regex_error = prepared.regex_error().map(str::to_owned);
         let mut matches = Vec::new();
         if !prepared.is_empty() {
             match self.mode {
@@ -4150,7 +4161,9 @@ impl OpenDocument {
             &self.find_replace.query.text,
             self.find_replace.case_sensitive,
             self.find_replace.whole_word,
+            self.find_replace.use_regex,
         );
+        self.find_replace.regex_error = prepared.regex_error().map(str::to_owned);
         if prepared.is_empty() {
             self.find_replace.clear_matches();
             self.find_replace.bump_rev();
@@ -4250,14 +4263,34 @@ impl OpenDocument {
         let Some(loc) = self.find_replace.current_match().cloned() else {
             return false;
         };
-        let replacement = self.find_replace.replacement.text.clone();
-        let rep_len = replacement.len();
+        let query_text = self.find_replace.query.text.clone();
+        let prepared = PreparedQuery::new(
+            &query_text,
+            self.find_replace.case_sensitive,
+            self.find_replace.whole_word,
+            self.find_replace.use_regex,
+        );
+        if prepared.is_empty() {
+            return false;
+        }
+        let replacement_template = self.find_replace.replacement.text.clone();
 
         match loc {
             MatchLocation::Source { range } => {
                 if self.mode != DocumentMode::Source
-                    || !self.replace_source_range(range.start..range.end, &replacement, false)
+                    || range.end > self.edit.text.len()
+                    || !self.edit.text.is_char_boundary(range.start)
+                    || !self.edit.text.is_char_boundary(range.end)
                 {
+                    return false;
+                }
+                let replacement = prepared.expand_replacement(
+                    &self.edit.text,
+                    range.clone(),
+                    &replacement_template,
+                );
+                let rep_len = replacement.len();
+                if !self.replace_source_range(range.start..range.end, &replacement, false) {
                     return false;
                 }
                 let min_next = range.start + rep_len;
@@ -4295,17 +4328,23 @@ impl OpenDocument {
                 let Some(block) = self.blocks.materialize_by_id_mut(block_id) else {
                     return false;
                 };
-                let applied = match block {
+                let applied_len = match block {
                     EditorBlock::Rich { edit, .. } | EditorBlock::Code { edit, .. } => {
                         if range.end <= edit.text.len()
                             && edit.text.is_char_boundary(range.start)
                             && edit.text.is_char_boundary(range.end)
                         {
+                            let replacement = prepared.expand_replacement(
+                                &edit.text,
+                                range.clone(),
+                                &replacement_template,
+                            );
+                            let len = replacement.len();
                             edit.set_selection(range.start, range.end);
                             edit.insert(&replacement);
-                            true
+                            Some(len)
                         } else {
-                            false
+                            None
                         }
                     }
                     EditorBlock::Html { raw, .. }
@@ -4313,14 +4352,17 @@ impl OpenDocument {
                             && raw.is_char_boundary(range.start)
                             && raw.is_char_boundary(range.end) =>
                     {
+                        let replacement =
+                            prepared.expand_replacement(raw, range.clone(), &replacement_template);
+                        let len = replacement.len();
                         raw.replace_range(range.start..range.end, &replacement);
-                        true
+                        Some(len)
                     }
-                    _ => false,
+                    _ => None,
                 };
-                if !applied {
+                let Some(rep_len) = applied_len else {
                     return false;
-                }
+                };
                 self.bump_block_rev(block_id);
                 self.refresh_single_block_metadata(block_id);
                 self.mark_block_modified(block_id);
@@ -4365,6 +4407,9 @@ impl OpenDocument {
                 {
                     return false;
                 }
+                let replacement =
+                    prepared.expand_replacement(&cell.text, range.clone(), &replacement_template);
+                let rep_len = replacement.len();
                 cell.set_selection(range.start, range.end);
                 cell.insert(&replacement);
                 table.mark_cell_dirty(row, col);
@@ -4402,7 +4447,18 @@ impl OpenDocument {
         if !self.find_replace.open || self.find_replace.matches.is_empty() {
             return 0;
         }
-        let replacement = self.find_replace.replacement.text.clone();
+        let query_text = self.find_replace.query.text.clone();
+        let prepared = PreparedQuery::new(
+            &query_text,
+            self.find_replace.case_sensitive,
+            self.find_replace.whole_word,
+            self.find_replace.use_regex,
+        );
+        if prepared.is_empty() {
+            return 0;
+        }
+        let replacement_template = self.find_replace.replacement.text.clone();
+        let use_regex = self.find_replace.use_regex;
         let count = self.find_replace.matches.len();
 
         match self.mode {
@@ -4419,7 +4475,16 @@ impl OpenDocument {
                         && self.edit.text.is_char_boundary(range.end)
                     {
                         out.push_str(&self.edit.text[cursor..range.start]);
-                        out.push_str(&replacement);
+                        if use_regex {
+                            let expanded = prepared.expand_replacement(
+                                &self.edit.text,
+                                range.clone(),
+                                &replacement_template,
+                            );
+                            out.push_str(&expanded);
+                        } else {
+                            out.push_str(&replacement_template);
+                        }
                         cursor = range.end;
                     }
                 }
@@ -4508,11 +4573,35 @@ impl OpenDocument {
                     match (block_mut, batch) {
                         (EditorBlock::Rich { edit, .. }, BlockBatch::Linear(ranges))
                         | (EditorBlock::Code { edit, .. }, BlockBatch::Linear(ranges)) => {
-                            changed = replace_text_edit_ranges_linear(edit, &ranges, &replacement);
+                            changed = replace_text_edit_ranges_linear_with(
+                                edit,
+                                &ranges,
+                                |text, range| {
+                                    if use_regex {
+                                        std::borrow::Cow::Owned(prepared.expand_replacement(
+                                            text,
+                                            range.clone(),
+                                            &replacement_template,
+                                        ))
+                                    } else {
+                                        std::borrow::Cow::Borrowed(replacement_template.as_str())
+                                    }
+                                },
+                            );
                         }
                         (EditorBlock::Html { raw, .. }, BlockBatch::Linear(ranges)) => {
                             if let Some((rebuilt, _)) =
-                                replace_ranges_linear(raw, &ranges, &replacement)
+                                replace_ranges_linear_with(raw, &ranges, |text, range| {
+                                    if use_regex {
+                                        std::borrow::Cow::Owned(prepared.expand_replacement(
+                                            text,
+                                            range.clone(),
+                                            &replacement_template,
+                                        ))
+                                    } else {
+                                        std::borrow::Cow::Borrowed(replacement_template.as_str())
+                                    }
+                                })
                             {
                                 *raw = rebuilt;
                                 changed = true;
@@ -4521,7 +4610,25 @@ impl OpenDocument {
                         (EditorBlock::Table { table, .. }, BlockBatch::Table(cells)) => {
                             for ((r, c), ranges) in cells {
                                 let cell_changed = table.cell_mut(r, c).is_some_and(|cell| {
-                                    replace_text_edit_ranges_linear(cell, &ranges, &replacement)
+                                    replace_text_edit_ranges_linear_with(
+                                        cell,
+                                        &ranges,
+                                        |text, range| {
+                                            if use_regex {
+                                                std::borrow::Cow::Owned(
+                                                    prepared.expand_replacement(
+                                                        text,
+                                                        range.clone(),
+                                                        &replacement_template,
+                                                    ),
+                                                )
+                                            } else {
+                                                std::borrow::Cow::Borrowed(
+                                                    replacement_template.as_str(),
+                                                )
+                                            }
+                                        },
+                                    )
                                 });
                                 if cell_changed {
                                     changed = true;
@@ -4885,17 +4992,20 @@ fn collect_block_matches(
     }
 }
 
-pub(crate) fn replace_ranges_linear(
+type AppliedReplacement<'a> = (Range<usize>, std::borrow::Cow<'a, str>);
+
+pub(crate) fn replace_ranges_linear_with<'a>(
     text: &str,
     ranges: &[Range<usize>],
-    replacement: &str,
-) -> Option<(String, Vec<Range<usize>>)> {
+    mut replacement_for: impl FnMut(&str, &Range<usize>) -> std::borrow::Cow<'a, str>,
+) -> Option<(String, Vec<AppliedReplacement<'a>>)> {
     if ranges.is_empty() {
         return None;
     }
     let mut applied = Vec::with_capacity(ranges.len());
     let mut cursor = 0usize;
     let mut removed_len = 0usize;
+    let mut added_len = 0usize;
     for range in ranges {
         if range.start >= cursor
             && range.start <= range.end
@@ -4903,8 +5013,10 @@ pub(crate) fn replace_ranges_linear(
             && text.is_char_boundary(range.start)
             && text.is_char_boundary(range.end)
         {
+            let rep = replacement_for(text, range);
             removed_len = removed_len.saturating_add(range.end - range.start);
-            applied.push(range.clone());
+            added_len = added_len.saturating_add(rep.len());
+            applied.push((range.clone(), rep));
             cursor = range.end;
         }
     }
@@ -4912,51 +5024,60 @@ pub(crate) fn replace_ranges_linear(
         return None;
     }
 
-    let added_len = applied.len().saturating_mul(replacement.len());
     let expected_len = text
         .len()
         .saturating_sub(removed_len)
         .saturating_add(added_len);
     let mut out = String::with_capacity(expected_len);
     let mut copy_cursor = 0usize;
-    for range in &applied {
+    for (range, rep) in &applied {
         out.push_str(&text[copy_cursor..range.start]);
-        out.push_str(replacement);
+        out.push_str(rep);
         copy_cursor = range.end;
     }
     out.push_str(&text[copy_cursor..]);
     Some((out, applied))
 }
 
-pub(crate) fn replace_text_edit_ranges_linear(
-    edit: &mut TextEdit,
+#[allow(dead_code)]
+pub(crate) fn replace_ranges_linear(
+    text: &str,
     ranges: &[Range<usize>],
     replacement: &str,
+) -> Option<(String, Vec<Range<usize>>)> {
+    replace_ranges_linear_with(text, ranges, |_, _| std::borrow::Cow::Borrowed(replacement))
+        .map(|(out, applied)| (out, applied.into_iter().map(|(r, _)| r).collect()))
+}
+
+pub(crate) fn replace_text_edit_ranges_linear_with<'a>(
+    edit: &mut TextEdit,
+    ranges: &[Range<usize>],
+    replacement_for: impl FnMut(&str, &Range<usize>) -> std::borrow::Cow<'a, str>,
 ) -> bool {
-    let Some((rebuilt, applied)) = replace_ranges_linear(&edit.text, ranges, replacement) else {
+    let Some((rebuilt, applied)) = replace_ranges_linear_with(&edit.text, ranges, replacement_for)
+    else {
         return false;
     };
 
     let remapped_marks = if !edit.marks().is_empty() {
-        let rep_len = replacement.len();
         let mut prefix_deltas = Vec::with_capacity(applied.len() + 1);
         let mut cum_delta = 0isize;
         prefix_deltas.push(0isize);
-        for range in &applied {
+        for (range, rep) in &applied {
             let match_len = range.end - range.start;
-            cum_delta += rep_len as isize - match_len as isize;
+            cum_delta += rep.len() as isize - match_len as isize;
             prefix_deltas.push(cum_delta);
         }
 
         let remap_pos = |pos: usize| -> usize {
-            let idx = applied.partition_point(|r| r.end <= pos);
-            if let Some(range) = applied.get(idx)
+            let idx = applied.partition_point(|(r, _)| r.end <= pos);
+            if let Some((range, rep)) = applied.get(idx)
                 && pos > range.start
             {
                 range
                     .start
                     .saturating_add_signed(prefix_deltas[idx])
-                    .saturating_add(rep_len)
+                    .saturating_add(rep.len())
             } else {
                 pos.saturating_add_signed(prefix_deltas[idx])
             }
@@ -4980,10 +5101,21 @@ pub(crate) fn replace_text_edit_ranges_linear(
     if let Some(marks) = remapped_marks {
         edit.set_marks(marks);
     }
-    let first_end = applied[0].start.saturating_add(replacement.len());
+    let first_end = applied[0].0.start.saturating_add(applied[0].1.len());
     edit.set_caret(first_end);
     edit.sync_invariants();
     true
+}
+
+#[allow(dead_code)]
+pub(crate) fn replace_text_edit_ranges_linear(
+    edit: &mut TextEdit,
+    ranges: &[Range<usize>],
+    replacement: &str,
+) -> bool {
+    replace_text_edit_ranges_linear_with(edit, ranges, |_, _| {
+        std::borrow::Cow::Borrowed(replacement)
+    })
 }
 
 #[derive(Clone, Copy)]

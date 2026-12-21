@@ -1,22 +1,24 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crate::doc_store::{ContentFingerprint, FingerprintSnapshot};
 use crate::document::*;
-use crate::i18n::{
-    Language, error_open_dialog, error_read_file, error_save_clipboard_image, error_save_dialog,
-    error_save_file, strings,
+use crate::error::{AppError, ErrorQueue};
+use crate::folder_tree::{
+    FolderScanJob, FolderScanWorker, FolderTreeState, SidebarMode, create_new_markdown_file,
 };
+use crate::i18n::{Language, strings};
 use crate::settings::{self, AppearanceSettings, SettingsDialogState};
 use crate::shortcuts::ShortcutConfig;
 use crate::ui::outline::*;
 use crate::windows::{
     PRIMARY_WINDOW_KEY, TabTearSession, WindowMeta, WindowSlot, initial_window_meta,
 };
+use crate::worker::{SingleThreadWorker, WorkerFlushHandle, WorkerPolicy, WorkerQueue};
 use crate::{default_editor, updater};
 #[cfg(all(unix, not(target_os = "macos")))]
 use rune::WindowGeometry;
@@ -228,6 +230,9 @@ pub(crate) struct State {
     pub(crate) next_tab_id: u64,
     pub(crate) tab_drag: TabDragState,
     pub(crate) tab_context_menu: Option<TabContextMenuState>,
+    pub(crate) sidebar_open: bool,
+    pub(crate) sidebar_mode: SidebarMode,
+    pub(crate) folder_tree: FolderTreeState,
     pub(crate) outline_width: f32,
     pub(crate) outline_drag: Option<OutlineDragState>,
     pub(crate) outline_minimap_open: bool,
@@ -256,7 +261,7 @@ pub(crate) struct State {
     pub(crate) default_editor_last_status: Option<default_editor::DefaultEditorStatus>,
     pub(crate) updater: updater::UpdaterState,
     pub(crate) drag_over: bool,
-    pub(crate) error: Option<String>,
+    pub(crate) errors: ErrorQueue,
     pub(crate) loaded_window: String,
     pub(crate) other_windows: BTreeMap<String, WindowSlot>,
     pub(crate) window_meta: BTreeMap<String, WindowMeta>,
@@ -269,6 +274,7 @@ pub(crate) struct State {
     pub(crate) doc_io_worker: DocumentIoWorker,
     pub(crate) doc_save_worker: DocumentSaveWorker,
     pub(crate) image_save_worker: ImageSaveWorker,
+    pub(crate) folder_scan_worker: FolderScanWorker,
     pub(crate) next_open_batch_id: u64,
     pub(crate) pending_open_batches: BTreeMap<u64, OpenBatchState>,
     #[cfg(test)]
@@ -291,183 +297,45 @@ pub(crate) struct DirtyReconcileResult {
     pub(crate) fingerprint: ContentFingerprint,
 }
 
-struct DirtyReconcileWorkerInner {
-    pending: BTreeMap<u64, DirtyReconcileJob>,
-    completed: Vec<DirtyReconcileResult>,
-    in_flight: bool,
-    shutdown: bool,
-    #[cfg(test)]
-    jobs_completed: usize,
-}
+pub(crate) struct DirtyReconcilePolicy;
 
-pub(crate) struct DirtyReconcileWorker {
-    shared: Arc<(Mutex<DirtyReconcileWorkerInner>, Condvar)>,
-    worker: Option<std::thread::JoinHandle<()>>,
-}
+impl WorkerPolicy for DirtyReconcilePolicy {
+    type Queue = BTreeMap<u64, DirtyReconcileJob>;
+    type Job = DirtyReconcileJob;
+    type EnqueueOutput = ();
+    type Result = DirtyReconcileResult;
+    type Wake = Option<rune::AppHandle<State>>;
 
-impl Default for DirtyReconcileWorker {
-    fn default() -> Self {
-        Self::new()
+    const THREAD_NAME: &'static str = "mdx-dirty-reconcile";
+    const CLEAR_PENDING_ON_DROP: bool = true;
+    const WAKE_ON_FALLBACK: bool = false;
+
+    fn enqueue(queue: &mut Self::Queue, job: Self::Job) {
+        queue.insert(job.tab_id, job);
     }
-}
-
-impl DirtyReconcileWorker {
-    pub(crate) fn new() -> Self {
-        Self {
-            shared: Arc::new((
-                Mutex::new(DirtyReconcileWorkerInner {
-                    pending: BTreeMap::new(),
-                    completed: Vec::new(),
-                    in_flight: false,
-                    shutdown: false,
-                    #[cfg(test)]
-                    jobs_completed: 0,
-                }),
-                Condvar::new(),
-            )),
-            worker: None,
-        }
-    }
-
-    pub(crate) fn enqueue(&mut self, job: DirtyReconcileJob) {
-        let mut fallback = None;
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.pending.insert(job.tab_id, job);
-            if self.worker.is_none() {
-                let shared = Arc::clone(&self.shared);
-                match std::thread::Builder::new()
-                    .name("mdx-dirty-reconcile".to_owned())
-                    .spawn(move || dirty_reconcile_worker_loop(shared))
-                {
-                    Ok(handle) => {
-                        self.worker = Some(handle);
-                    }
-                    Err(_) => {
-                        fallback = inner.pending.pop_first().map(|(_, j)| j);
-                    }
-                }
-            }
-            cvar.notify_all();
-        }
-        if let Some(job) = fallback {
-            let fingerprint = job.snapshot.compute();
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.completed.push(DirtyReconcileResult {
+    fn execute(job: Self::Job) -> Option<(Self::Result, Self::Wake)> {
+        let fingerprint = job.snapshot.compute();
+        Some((
+            DirtyReconcileResult {
                 tab_id: job.tab_id,
                 edit_rev: job.edit_rev,
                 generation: job.generation,
                 fingerprint,
-            });
-            #[cfg(test)]
-            {
-                inner.jobs_completed += 1;
-            }
-            cvar.notify_all();
-        }
+            },
+            job.wake_handle,
+        ))
     }
-
-    pub(crate) fn drain_completed(&self) -> Vec<DirtyReconcileResult> {
-        let (lock, _) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut inner.completed)
+    fn should_record_result(queue: &Self::Queue, result: &Self::Result) -> bool {
+        !queue.contains_key(&result.tab_id)
     }
-
-    pub(crate) fn has_pending_or_in_flight(&self) -> bool {
-        let (lock, _) = &*self.shared;
-        let inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        inner.in_flight || !inner.pending.is_empty()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn flush(&self) {
-        if self.worker.is_none() {
-            return;
-        }
-        let (lock, cvar) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while inner.in_flight || !inner.pending.is_empty() {
-            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_worker(&self) -> bool {
-        self.worker.is_some()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn jobs_completed(&self) -> usize {
-        let (lock, _) = &*self.shared;
-        lock.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .jobs_completed
-    }
-}
-
-fn dirty_reconcile_worker_loop(shared: Arc<(Mutex<DirtyReconcileWorkerInner>, Condvar)>) {
-    let (lock, cvar) = &*shared;
-    loop {
-        let job = {
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if let Some((_, job)) = inner.pending.pop_first() {
-                    inner.in_flight = true;
-                    break Some(job);
-                }
-                if inner.shutdown {
-                    break None;
-                }
-                inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-            }
-        };
-        let Some(job) = job else {
-            break;
-        };
-        let fingerprint = job.snapshot.compute();
-        let wake_handle = job.wake_handle;
-        {
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if !inner.pending.contains_key(&job.tab_id) {
-                inner.completed.push(DirtyReconcileResult {
-                    tab_id: job.tab_id,
-                    edit_rev: job.edit_rev,
-                    generation: job.generation,
-                    fingerprint,
-                });
-            }
-            inner.in_flight = false;
-            #[cfg(test)]
-            {
-                inner.jobs_completed += 1;
-            }
-            if inner.pending.is_empty() {
-                cvar.notify_all();
-            }
-        }
-        if let Some(handle) = wake_handle {
+    fn wake(wake: Self::Wake) {
+        if let Some(handle) = wake {
             handle.update_if(|s, _tx| s.apply_completed_dirty_reconciles());
         }
     }
 }
 
-impl Drop for DirtyReconcileWorker {
-    fn drop(&mut self) {
-        let Some(handle) = self.worker.take() else {
-            return;
-        };
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.shutdown = true;
-            inner.pending.clear();
-            cvar.notify_all();
-        }
-        let _ = handle.join();
-    }
-}
+pub(crate) type DirtyReconcileWorker = SingleThreadWorker<DirtyReconcilePolicy>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OpenPersistPolicy {
@@ -529,135 +397,32 @@ pub(crate) enum DocumentIoResult {
     },
 }
 
-struct DocumentIoWorkerInner {
-    pending: VecDeque<DocumentIoJob>,
-    completed: VecDeque<DocumentIoResult>,
-    in_flight: bool,
-    shutdown: bool,
-    #[cfg(test)]
-    jobs_completed: usize,
-    #[cfg(test)]
-    last_worker_thread_id: Option<std::thread::ThreadId>,
+pub(crate) struct DocumentIoPolicy;
+
+impl WorkerPolicy for DocumentIoPolicy {
+    type Queue = VecDeque<DocumentIoJob>;
+    type Job = DocumentIoJob;
+    type EnqueueOutput = ();
+    type Result = DocumentIoResult;
+    type Wake = Option<rune::AppHandle<State>>;
+
+    const THREAD_NAME: &'static str = "mdx-doc-io";
+    const CLEAR_PENDING_ON_DROP: bool = true;
+
+    fn enqueue(queue: &mut Self::Queue, job: Self::Job) {
+        queue.push_back(job);
+    }
+    fn execute(job: Self::Job) -> Option<(Self::Result, Self::Wake)> {
+        execute_document_io_job(job)
+    }
+    fn wake(wake: Self::Wake) {
+        if let Some(handle) = wake {
+            handle.update_if(|s, tx| s.apply_completed_document_io(tx));
+        }
+    }
 }
 
-pub(crate) struct DocumentIoWorker {
-    shared: Arc<(Mutex<DocumentIoWorkerInner>, Condvar)>,
-    worker: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Default for DocumentIoWorker {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl DocumentIoWorker {
-    pub(crate) fn new() -> Self {
-        Self {
-            shared: Arc::new((
-                Mutex::new(DocumentIoWorkerInner {
-                    pending: VecDeque::new(),
-                    completed: VecDeque::new(),
-                    in_flight: false,
-                    shutdown: false,
-                    #[cfg(test)]
-                    jobs_completed: 0,
-                    #[cfg(test)]
-                    last_worker_thread_id: None,
-                }),
-                Condvar::new(),
-            )),
-            worker: None,
-        }
-    }
-
-    pub(crate) fn enqueue(&mut self, job: DocumentIoJob) {
-        let mut fallback = None;
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.pending.push_back(job);
-            if self.worker.is_none() {
-                let shared = Arc::clone(&self.shared);
-                match std::thread::Builder::new()
-                    .name("mdx-doc-io".to_owned())
-                    .spawn(move || document_io_worker_loop(shared))
-                {
-                    Ok(handle) => {
-                        self.worker = Some(handle);
-                    }
-                    Err(_) => {
-                        fallback = inner.pending.pop_front();
-                    }
-                }
-            }
-            cvar.notify_all();
-        }
-        if let Some(job) = fallback
-            && let Some((result, wake_handle)) = execute_document_io_job(job)
-        {
-            {
-                let (lock, cvar) = &*self.shared;
-                let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-                inner.completed.push_back(result);
-                #[cfg(test)]
-                {
-                    inner.jobs_completed += 1;
-                    inner.last_worker_thread_id = Some(std::thread::current().id());
-                }
-                cvar.notify_all();
-            }
-            if let Some(handle) = wake_handle {
-                handle.update_if(|s, tx| s.apply_completed_document_io(tx));
-            }
-        }
-    }
-
-    pub(crate) fn drain_completed(&self) -> Vec<DocumentIoResult> {
-        let (lock, _) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        inner.completed.drain(..).collect()
-    }
-
-    pub(crate) fn has_pending_or_in_flight(&self) -> bool {
-        let (lock, _) = &*self.shared;
-        let inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        inner.in_flight || !inner.pending.is_empty()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn flush(&self) {
-        if self.worker.is_none() {
-            return;
-        }
-        let (lock, cvar) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while inner.in_flight || !inner.pending.is_empty() {
-            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_worker(&self) -> bool {
-        self.worker.is_some()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn jobs_completed(&self) -> usize {
-        let (lock, _) = &*self.shared;
-        lock.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .jobs_completed
-    }
-
-    #[cfg(test)]
-    pub(crate) fn last_worker_thread_id(&self) -> Option<std::thread::ThreadId> {
-        let (lock, _) = &*self.shared;
-        lock.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .last_worker_thread_id
-    }
-}
+pub(crate) type DocumentIoWorker = SingleThreadWorker<DocumentIoPolicy>;
 
 fn execute_document_io_job(
     job: DocumentIoJob,
@@ -730,67 +495,6 @@ fn execute_document_io_job(
     }
 }
 
-fn document_io_worker_loop(shared: Arc<(Mutex<DocumentIoWorkerInner>, Condvar)>) {
-    let (lock, cvar) = &*shared;
-    loop {
-        let job = {
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if let Some(job) = inner.pending.pop_front() {
-                    inner.in_flight = true;
-                    break Some(job);
-                }
-                if inner.shutdown {
-                    break None;
-                }
-                inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-            }
-        };
-        let Some(job) = job else {
-            break;
-        };
-        let completed = execute_document_io_job(job);
-        let wake_handle = {
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let wake_handle = if let Some((result, wake_handle)) = completed {
-                inner.completed.push_back(result);
-                #[cfg(test)]
-                {
-                    inner.jobs_completed += 1;
-                    inner.last_worker_thread_id = Some(std::thread::current().id());
-                }
-                wake_handle
-            } else {
-                None
-            };
-            inner.in_flight = false;
-            if inner.pending.is_empty() {
-                cvar.notify_all();
-            }
-            wake_handle
-        };
-        if let Some(handle) = wake_handle {
-            handle.update_if(|s, tx| s.apply_completed_document_io(tx));
-        }
-    }
-}
-
-impl Drop for DocumentIoWorker {
-    fn drop(&mut self) {
-        let Some(handle) = self.worker.take() else {
-            return;
-        };
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.shutdown = true;
-            inner.pending.clear();
-            cvar.notify_all();
-        }
-        let _ = handle.join();
-    }
-}
-
 #[cfg(test)]
 thread_local! {
     static DOCUMENT_SAVE_SYNC_ALL_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -819,172 +523,75 @@ pub(crate) struct DocumentSaveResult {
     pub(crate) outcome: std::io::Result<ContentFingerprint>,
 }
 
-struct DocumentSaveWorkerInner {
+pub(crate) struct DocumentSaveQueue {
     pending: VecDeque<DocumentSaveJob>,
-    completed: VecDeque<DocumentSaveResult>,
     next_job_id: u64,
-    in_flight: bool,
-    shutdown: bool,
-    #[cfg(test)]
-    jobs_completed: usize,
-    #[cfg(test)]
-    last_worker_thread_id: Option<std::thread::ThreadId>,
 }
 
-#[derive(Clone)]
-pub(crate) struct DocumentSaveFlushHandle {
-    shared: Arc<(Mutex<DocumentSaveWorkerInner>, Condvar)>,
-}
-
-impl DocumentSaveFlushHandle {
-    pub(crate) fn flush(&self) {
-        let (lock, cvar) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while inner.in_flight || !inner.pending.is_empty() {
-            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-}
-
-pub(crate) struct DocumentSaveWorker {
-    shared: Arc<(Mutex<DocumentSaveWorkerInner>, Condvar)>,
-    worker: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Default for DocumentSaveWorker {
+impl Default for DocumentSaveQueue {
     fn default() -> Self {
-        Self::new()
+        Self {
+            pending: VecDeque::new(),
+            next_job_id: 1,
+        }
     }
 }
 
-impl DocumentSaveWorker {
-    pub(crate) fn new() -> Self {
-        Self {
-            shared: Arc::new((
-                Mutex::new(DocumentSaveWorkerInner {
-                    pending: VecDeque::new(),
-                    completed: VecDeque::new(),
-                    next_job_id: 1,
-                    in_flight: false,
-                    shutdown: false,
-                    #[cfg(test)]
-                    jobs_completed: 0,
-                    #[cfg(test)]
-                    last_worker_thread_id: None,
-                }),
-                Condvar::new(),
-            )),
-            worker: None,
-        }
+impl WorkerQueue<DocumentSaveJob> for DocumentSaveQueue {
+    fn pop_next(&mut self) -> Option<DocumentSaveJob> {
+        self.pending.pop_front()
     }
+    fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+    fn clear_pending(&mut self) {
+        self.pending.clear();
+    }
+}
 
-    pub(crate) fn enqueue(&mut self, mut job: DocumentSaveJob) -> u64 {
-        let mut fallback = None;
-        let job_id = {
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let job_id = inner.next_job_id;
-            inner.next_job_id = inner.next_job_id.wrapping_add(1).max(1);
-            job.job_id = job_id;
+pub(crate) struct DocumentSavePolicy;
 
-            // Coalesce duplicate pending jobs for the same (tab_id, path) while
-            // preserving execution order for distinct paths.
-            if let Some(pos) = inner
-                .pending
-                .iter()
-                .position(|existing| existing.tab_id == job.tab_id && existing.path == job.path)
-                && let Some(prev) = inner.pending.remove(pos)
-                && job.wake_handle.is_none()
-            {
-                job.wake_handle = prev.wake_handle;
-            }
-            inner.pending.push_back(job);
+impl WorkerPolicy for DocumentSavePolicy {
+    type Queue = DocumentSaveQueue;
+    type Job = DocumentSaveJob;
+    type EnqueueOutput = u64;
+    type Result = DocumentSaveResult;
+    type Wake = Option<rune::AppHandle<State>>;
 
-            if self.worker.is_none() {
-                let shared = Arc::clone(&self.shared);
-                match std::thread::Builder::new()
-                    .name("mdx-doc-save".to_owned())
-                    .spawn(move || document_save_worker_loop(shared))
-                {
-                    Ok(handle) => {
-                        self.worker = Some(handle);
-                    }
-                    Err(_) => {
-                        fallback = inner.pending.pop_front();
-                    }
-                }
-            }
-            cvar.notify_all();
-            job_id
-        };
+    const THREAD_NAME: &'static str = "mdx-doc-save";
+    const CLEAR_PENDING_ON_DROP: bool = false;
 
-        if let Some(job) = fallback {
-            let (result, wake_handle) = execute_document_save_job(job);
-            {
-                let (lock, cvar) = &*self.shared;
-                let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-                inner.completed.push_back(result);
-                #[cfg(test)]
-                {
-                    inner.jobs_completed += 1;
-                    inner.last_worker_thread_id = Some(std::thread::current().id());
-                }
-                cvar.notify_all();
-            }
-            if let Some(handle) = wake_handle {
-                handle.update_if(|s, tx| s.apply_completed_document_saves(tx));
-            }
+    fn enqueue(queue: &mut Self::Queue, mut job: Self::Job) -> u64 {
+        let job_id = queue.next_job_id;
+        queue.next_job_id = queue.next_job_id.wrapping_add(1).max(1);
+        job.job_id = job_id;
+
+        // Coalesce duplicate pending jobs for the same (tab_id, path) while
+        // preserving execution order for distinct paths.
+        if let Some(pos) = queue
+            .pending
+            .iter()
+            .position(|existing| existing.tab_id == job.tab_id && existing.path == job.path)
+            && let Some(prev) = queue.pending.remove(pos)
+            && job.wake_handle.is_none()
+        {
+            job.wake_handle = prev.wake_handle;
         }
-
+        queue.pending.push_back(job);
         job_id
     }
-
-    pub(crate) fn drain_completed(&self) -> Vec<DocumentSaveResult> {
-        let (lock, _) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        inner.completed.drain(..).collect()
+    fn execute(job: Self::Job) -> Option<(Self::Result, Self::Wake)> {
+        Some(execute_document_save_job(job))
     }
-
-    pub(crate) fn has_pending_or_in_flight(&self) -> bool {
-        let (lock, _) = &*self.shared;
-        let inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        inner.in_flight || !inner.pending.is_empty()
-    }
-
-    pub(crate) fn flush_handle(&self) -> DocumentSaveFlushHandle {
-        DocumentSaveFlushHandle {
-            shared: Arc::clone(&self.shared),
+    fn wake(wake: Self::Wake) {
+        if let Some(handle) = wake {
+            handle.update_if(|s, tx| s.apply_completed_document_saves(tx));
         }
-    }
-
-    pub(crate) fn flush(&self) {
-        if self.worker.is_none() {
-            return;
-        }
-        self.flush_handle().flush();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_worker(&self) -> bool {
-        self.worker.is_some()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn jobs_completed(&self) -> usize {
-        let (lock, _) = &*self.shared;
-        lock.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .jobs_completed
-    }
-
-    #[cfg(test)]
-    pub(crate) fn last_worker_thread_id(&self) -> Option<std::thread::ThreadId> {
-        let (lock, _) = &*self.shared;
-        lock.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .last_worker_thread_id
     }
 }
+
+pub(crate) type DocumentSaveFlushHandle = WorkerFlushHandle<DocumentSavePolicy>;
+pub(crate) type DocumentSaveWorker = SingleThreadWorker<DocumentSavePolicy>;
 
 fn execute_document_save_job(
     job: DocumentSaveJob,
@@ -1052,60 +659,6 @@ fn execute_document_save_job(
     )
 }
 
-fn document_save_worker_loop(shared: Arc<(Mutex<DocumentSaveWorkerInner>, Condvar)>) {
-    let (lock, cvar) = &*shared;
-    loop {
-        let job = {
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if let Some(job) = inner.pending.pop_front() {
-                    inner.in_flight = true;
-                    break Some(job);
-                }
-                if inner.shutdown {
-                    break None;
-                }
-                inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-            }
-        };
-        let Some(job) = job else {
-            break;
-        };
-        let (result, wake_handle) = execute_document_save_job(job);
-        {
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.completed.push_back(result);
-            inner.in_flight = false;
-            #[cfg(test)]
-            {
-                inner.jobs_completed += 1;
-                inner.last_worker_thread_id = Some(std::thread::current().id());
-            }
-            if inner.pending.is_empty() {
-                cvar.notify_all();
-            }
-        }
-        if let Some(handle) = wake_handle {
-            handle.update_if(|s, tx| s.apply_completed_document_saves(tx));
-        }
-    }
-}
-
-impl Drop for DocumentSaveWorker {
-    fn drop(&mut self) {
-        let Some(handle) = self.worker.take() else {
-            return;
-        };
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.shutdown = true;
-            cvar.notify_all();
-        }
-        let _ = handle.join();
-    }
-}
-
 pub(crate) struct PendingImageSave {
     pub(crate) tab_id: u64,
     pub(crate) block_id: u64,
@@ -1134,224 +687,44 @@ pub(crate) struct ImageSaveResult {
     pub(crate) outcome: std::io::Result<PathBuf>,
 }
 
-struct ImageSaveWorkerInner {
-    pending: VecDeque<ImageSaveJob>,
-    completed: VecDeque<ImageSaveResult>,
-    in_flight: bool,
-    shutdown: bool,
-    #[cfg(test)]
-    jobs_completed: usize,
-    #[cfg(test)]
-    last_worker_thread_id: Option<std::thread::ThreadId>,
-    #[cfg(test)]
-    artificial_delay: Option<Duration>,
-}
+pub(crate) struct ImageSavePolicy;
 
-pub(crate) struct ImageSaveWorker {
-    shared: Arc<(Mutex<ImageSaveWorkerInner>, Condvar)>,
-    worker: Option<std::thread::JoinHandle<()>>,
-}
+impl WorkerPolicy for ImageSavePolicy {
+    type Queue = VecDeque<ImageSaveJob>;
+    type Job = ImageSaveJob;
+    type EnqueueOutput = ();
+    type Result = ImageSaveResult;
+    type Wake = Option<rune::AppHandle<State>>;
 
-impl Default for ImageSaveWorker {
-    fn default() -> Self {
-        Self::new()
+    const THREAD_NAME: &'static str = "mdx-image-save";
+    const CLEAR_PENDING_ON_DROP: bool = true;
+
+    fn enqueue(queue: &mut Self::Queue, job: Self::Job) {
+        queue.push_back(job);
     }
-}
-
-impl ImageSaveWorker {
-    pub(crate) fn new() -> Self {
-        Self {
-            shared: Arc::new((
-                Mutex::new(ImageSaveWorkerInner {
-                    pending: VecDeque::new(),
-                    completed: VecDeque::new(),
-                    in_flight: false,
-                    shutdown: false,
-                    #[cfg(test)]
-                    jobs_completed: 0,
-                    #[cfg(test)]
-                    last_worker_thread_id: None,
-                    #[cfg(test)]
-                    artificial_delay: None,
-                }),
-                Condvar::new(),
-            )),
-            worker: None,
-        }
-    }
-
-    pub(crate) fn enqueue(&mut self, job: ImageSaveJob) {
-        let mut fallback = None;
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.pending.push_back(job);
-            if self.worker.is_none() {
-                let shared = Arc::clone(&self.shared);
-                match std::thread::Builder::new()
-                    .name("mdx-image-save".to_owned())
-                    .spawn(move || image_save_worker_loop(shared))
-                {
-                    Ok(handle) => {
-                        self.worker = Some(handle);
-                    }
-                    Err(_) => {
-                        fallback = inner.pending.pop_front();
-                    }
-                }
-            }
-            cvar.notify_all();
-        }
-        if let Some(job) = fallback {
-            let outcome = crate::format::save_pasted_png(job.image.png(), &job.doc_path);
-            let wake_handle = job.wake_handle;
-            {
-                let (lock, cvar) = &*self.shared;
-                let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-                inner.completed.push_back(ImageSaveResult {
-                    tab_id: job.tab_id,
-                    block_id: job.block_id,
-                    table_cell: job.table_cell,
-                    insert_offset: job.insert_offset,
-                    doc_path: job.doc_path,
-                    outcome,
-                });
-                #[cfg(test)]
-                {
-                    inner.jobs_completed += 1;
-                    inner.last_worker_thread_id = Some(std::thread::current().id());
-                }
-                cvar.notify_all();
-            }
-            if let Some(handle) = wake_handle {
-                handle.update_if(|s, _tx| s.apply_completed_image_saves());
-            }
-        }
-    }
-
-    pub(crate) fn drain_completed(&self) -> Vec<ImageSaveResult> {
-        let (lock, _) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        inner.completed.drain(..).collect()
-    }
-
-    pub(crate) fn has_pending_or_in_flight(&self) -> bool {
-        let (lock, _) = &*self.shared;
-        let inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        inner.in_flight || !inner.pending.is_empty()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn flush(&self) {
-        if self.worker.is_none() {
-            return;
-        }
-        let (lock, cvar) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while inner.in_flight || !inner.pending.is_empty() {
-            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_worker(&self) -> bool {
-        self.worker.is_some()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn jobs_completed(&self) -> usize {
-        let (lock, _) = &*self.shared;
-        lock.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .jobs_completed
-    }
-
-    #[cfg(test)]
-    pub(crate) fn last_worker_thread_id(&self) -> Option<std::thread::ThreadId> {
-        let (lock, _) = &*self.shared;
-        lock.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .last_worker_thread_id
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_artificial_delay(&self, delay: Option<Duration>) {
-        let (lock, _) = &*self.shared;
-        lock.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .artificial_delay = delay;
-    }
-}
-
-fn image_save_worker_loop(shared: Arc<(Mutex<ImageSaveWorkerInner>, Condvar)>) {
-    let (lock, cvar) = &*shared;
-    loop {
-        let job_with_delay = {
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if let Some(job) = inner.pending.pop_front() {
-                    inner.in_flight = true;
-                    #[cfg(test)]
-                    let delay = inner.artificial_delay;
-                    #[cfg(not(test))]
-                    let delay: Option<Duration> = None;
-                    break Some((job, delay));
-                }
-                if inner.shutdown {
-                    break None;
-                }
-                inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-            }
-        };
-        let Some((job, delay)) = job_with_delay else {
-            break;
-        };
-        if let Some(delay) = delay {
-            std::thread::sleep(delay);
-        }
+    fn execute(job: Self::Job) -> Option<(Self::Result, Self::Wake)> {
         let outcome = crate::format::save_pasted_png(job.image.png(), &job.doc_path);
         let wake_handle = job.wake_handle;
-        {
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.completed.push_back(ImageSaveResult {
+        Some((
+            ImageSaveResult {
                 tab_id: job.tab_id,
                 block_id: job.block_id,
                 table_cell: job.table_cell,
                 insert_offset: job.insert_offset,
                 doc_path: job.doc_path,
                 outcome,
-            });
-            inner.in_flight = false;
-            #[cfg(test)]
-            {
-                inner.jobs_completed += 1;
-                inner.last_worker_thread_id = Some(std::thread::current().id());
-            }
-            if inner.pending.is_empty() {
-                cvar.notify_all();
-            }
-        }
-        if let Some(handle) = wake_handle {
+            },
+            wake_handle,
+        ))
+    }
+    fn wake(wake: Self::Wake) {
+        if let Some(handle) = wake {
             handle.update_if(|s, _tx| s.apply_completed_image_saves());
         }
     }
 }
 
-impl Drop for ImageSaveWorker {
-    fn drop(&mut self) {
-        let Some(handle) = self.worker.take() else {
-            return;
-        };
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.shutdown = true;
-            inner.pending.clear();
-            cvar.notify_all();
-        }
-        let _ = handle.join();
-    }
-}
+pub(crate) type ImageSaveWorker = SingleThreadWorker<ImageSavePolicy>;
 
 impl Default for State {
     fn default() -> Self {
@@ -1361,6 +734,9 @@ impl Default for State {
             next_tab_id: 2,
             tab_drag: TabDragState::default(),
             tab_context_menu: None,
+            sidebar_open: false,
+            sidebar_mode: SidebarMode::default(),
+            folder_tree: FolderTreeState::default(),
             outline_width: OUTLINE_PANEL_WIDTH,
             outline_drag: None,
             outline_minimap_open: false,
@@ -1389,7 +765,7 @@ impl Default for State {
             default_editor_last_status: None,
             updater: updater::UpdaterState::default(),
             drag_over: false,
-            error: None,
+            errors: ErrorQueue::default(),
             loaded_window: PRIMARY_WINDOW_KEY.to_owned(),
             other_windows: BTreeMap::new(),
             window_meta: initial_window_meta(),
@@ -1402,6 +778,7 @@ impl Default for State {
             doc_io_worker: DocumentIoWorker::new(),
             doc_save_worker: DocumentSaveWorker::new(),
             image_save_worker: ImageSaveWorker::new(),
+            folder_scan_worker: FolderScanWorker::new(),
             next_open_batch_id: 1,
             pending_open_batches: BTreeMap::new(),
             #[cfg(test)]
@@ -1473,6 +850,7 @@ impl State {
             text_scale: self.appearance.text_scale,
             shortcuts: self.shortcuts.clone(),
             outline_width: self.outline_width,
+            sidebar_mode: self.sidebar_mode,
             window_width: self.window_size.map(|(w, _)| w),
             window_height: self.window_size.map(|(_, h)| h),
             window_maximized: self.window_maximized,
@@ -1672,6 +1050,7 @@ impl State {
                 .outline_width
                 .clamp(OUTLINE_MIN_WIDTH, OUTLINE_MAX_WIDTH);
         }
+        self.sidebar_mode = cfg.sidebar_mode;
         self.window_size = sanitize_window_size(cfg.window_width, cfg.window_height);
         self.window_maximized = cfg.window_maximized;
         self.last_seen_version = cfg.last_seen_version;
@@ -1869,11 +1248,10 @@ impl State {
                 .is_some_and(|doc| doc.mode == DocumentMode::Source);
         }
         if key == "outline-minimap" {
-            return self.active_document().is_some_and(|doc| {
-                doc.mode == DocumentMode::Preview
-                    && !doc.outline_open
-                    && !doc.cached_headings.is_empty()
-            });
+            return !self.sidebar_open
+                && self.active_document().is_some_and(|doc| {
+                    doc.mode == DocumentMode::Preview && !doc.cached_headings.is_empty()
+                });
         }
         if key == "format-block-type" {
             return self
@@ -2243,6 +1621,7 @@ impl State {
                 checking: !setting,
                 setting,
                 feedback: None,
+                error_details_open: false,
             },
             ..SettingsDialogState::default()
         });
@@ -2280,6 +1659,7 @@ impl State {
             dialog.default_editor.setting = true;
             dialog.default_editor.checking = false;
             dialog.default_editor.feedback = None;
+            dialog.default_editor.error_details_open = false;
         }
         let wake = self.default_editor_wake();
         self.default_editor_worker.submit(
@@ -2314,6 +1694,7 @@ impl State {
                         dialog.default_editor.status = Some(status);
                         dialog.default_editor.checking = false;
                         dialog.default_editor.setting = false;
+                        dialog.default_editor.error_details_open = false;
                         dialog.default_editor.feedback = match outcome {
                             Ok(default_editor::SetDefaultOutcome::SetImmediately)
                             | Ok(default_editor::SetDefaultOutcome::Unsupported) => None,
@@ -2344,6 +1725,65 @@ impl State {
         self.default_editor_worker.flush_for_test();
     }
 
+    pub(crate) fn push_error(&mut self, error: AppError) -> u64 {
+        self.errors.push(error)
+    }
+
+    pub(crate) fn retry_error_banner(&mut self, id: u64, tx: &mut Tx) {
+        let Some(error) = self.errors.get(id).map(|item| item.error.clone()) else {
+            return;
+        };
+        self.errors.dismiss(id);
+        match error {
+            AppError::ReadFile {
+                path,
+                tab_id,
+                is_reload,
+                ..
+            } => {
+                if is_reload {
+                    let target_tab = tab_id.unwrap_or_else(|| self.active_tab().id);
+                    reload_tab_from_disk_force(self, target_tab, tx);
+                } else {
+                    load_file(self, &path);
+                }
+            }
+            AppError::SaveFile { path, tab_id, .. } => {
+                write_document_to_path_for_tab(self, tab_id, path);
+            }
+            AppError::OpenDialog { .. } => {
+                request_open_file(self, tx);
+            }
+            AppError::SaveDialog { tab_id, .. } => {
+                request_save_as_for_tab(self, tab_id, tx);
+            }
+            AppError::PasteImageRequiresSavedDoc { tab_id }
+            | AppError::SaveClipboardImage { tab_id, .. } => {
+                request_save_as_for_tab(self, tab_id, tx);
+            }
+            AppError::CreateFile { .. } => {
+                self.create_file_in_root();
+            }
+        }
+    }
+
+    pub(crate) fn save_as_from_error_banner(&mut self, id: u64, tx: &mut Tx) {
+        let Some(tab_id) = self
+            .errors
+            .get(id)
+            .and_then(|item| item.error.save_as_tab_id())
+        else {
+            return;
+        };
+        self.errors.dismiss(id);
+        request_save_as_for_tab(self, tab_id, tx);
+    }
+
+    pub(crate) fn open_another_from_error_banner(&mut self, id: u64, tx: &mut Tx) {
+        self.errors.dismiss(id);
+        request_open_file(self, tx);
+    }
+
     #[cfg(any(debug_assertions, test, feature = "dev-scenes"))]
     pub(crate) fn reset_to_empty(&mut self) {
         self.tabs = vec![Tab::empty(1)];
@@ -2352,7 +1792,7 @@ impl State {
         self.tab_context_menu = None;
         self.outline_drag = None;
         self.reset_outline_minimap_state();
-        self.error = None;
+        self.errors.clear();
     }
 
     pub(crate) fn new_empty_tab(&mut self) {
@@ -2363,7 +1803,6 @@ impl State {
         let id = self.alloc_tab_id();
         self.tabs.push(Tab::empty(id));
         self.active = self.tabs.len() - 1;
-        self.error = None;
     }
 
     pub(crate) fn select_tab_by_id(&mut self, id: &str) {
@@ -2374,7 +1813,7 @@ impl State {
             self.commit_active_document_block();
             self.active = idx;
             self.sync_active_document_text_scale();
-            self.error = None;
+            self.sync_auto_folder_root();
         }
     }
 
@@ -2385,6 +1824,7 @@ impl State {
         let Some(idx) = self.tabs.iter().position(|t| t.key_id() == id) else {
             return;
         };
+        let closing_tab_id = self.tabs[idx].id;
         if self.tabs.len() > 1 {
             self.tabs.remove(idx);
             if idx < self.active {
@@ -2393,11 +1833,11 @@ impl State {
                 self.active = self.tabs.len() - 1;
             }
             self.sync_active_document_text_scale();
-            self.error = None;
+            self.errors.clear_for_tab_save(closing_tab_id);
         } else if !self.tabs[0].is_empty() {
             self.tabs[0].content = TabContent::Empty;
             self.active = 0;
-            self.error = None;
+            self.errors.clear_for_tab_save(closing_tab_id);
         }
     }
 
@@ -2417,7 +1857,6 @@ impl State {
         self.tabs.push(keep);
         self.active = 0;
         self.sync_active_document_text_scale();
-        self.error = None;
     }
 
     pub(crate) fn close_tabs_to_left(&mut self, id: &str) {
@@ -2434,7 +1873,6 @@ impl State {
         self.tabs.drain(0..idx);
         self.active = self.active.saturating_sub(idx);
         self.sync_active_document_text_scale();
-        self.error = None;
     }
 
     pub(crate) fn close_tabs_to_right(&mut self, id: &str) {
@@ -2451,7 +1889,6 @@ impl State {
         self.tabs.truncate(idx + 1);
         self.active = self.active.min(idx);
         self.sync_active_document_text_scale();
-        self.error = None;
     }
 
     pub(crate) fn affected_tab_ids(&self, action: UnsavedConfirmAction) -> Vec<u64> {
@@ -2593,7 +2030,7 @@ impl State {
                             s.commit_active_document_block();
                             s.active = tab_idx;
                             s.sync_active_document_text_scale();
-                            s.error = None;
+                            s.errors.clear_for_path(&path);
                         });
                         self.note_window_focus(&matched_win_key);
                         tx.focus_window(matched_win_key);
@@ -2614,16 +2051,12 @@ impl State {
                             s.outline_drag = None;
                             s.outline_minimap_open = false;
                             s.open_document_in_tab(*doc);
+                            s.errors.clear_for_path(&path);
                             record_recent(&mut s.recent, path);
-                            s.error = None;
                             true
                         }
                         Err(e) => {
-                            s.error = Some(error_read_file(
-                                s.appearance.language,
-                                &file_name(&path),
-                                &e,
-                            ));
+                            s.push_error(AppError::read_file(path, &e, None, false));
                             false
                         }
                     });
@@ -2685,15 +2118,11 @@ impl State {
                                 if doc.find_replace_open() {
                                     doc.scroll_to_current_find_match(tx);
                                 }
-                                s.error = None;
+                                s.errors.clear_for_path(&path);
                                 retired
                             }
                             Err(e) => {
-                                s.error = Some(error_read_file(
-                                    s.appearance.language,
-                                    &file_name(&path),
-                                    &e,
-                                ));
+                                s.push_error(AppError::read_file(path, &e, Some(tab_id), true));
                                 None
                             }
                         };
@@ -2719,13 +2148,9 @@ impl State {
         for res in results {
             changed = true;
             let tab_window = self.find_window_for_tab(res.tab_id);
-            let err_msg = match &res.outcome {
+            let save_err = match &res.outcome {
                 Ok(_) => None,
-                Err(e) => Some(error_save_file(
-                    self.appearance.language,
-                    &file_name(&res.path),
-                    e,
-                )),
+                Err(e) => Some(AppError::save_file(res.path.clone(), e, res.tab_id)),
             };
 
             if let Some(win_key) = tab_window {
@@ -2781,25 +2206,29 @@ impl State {
                             .or_else(|| s.tabs.iter().position(|t| t.id == tab_id))
                             .unwrap_or(0);
                         record_recent(&mut s.recent, path);
+                        s.sync_auto_folder_root();
+                        s.refresh_folder_tree();
                         s.persist_config();
-                        s.error = None;
+                        s.errors.clear_for_tab_save(tab_id);
                     }
                     Err(_) => {
-                        s.error = err_msg.clone();
+                        if let Some(err) = save_err.clone() {
+                            s.push_error(err);
+                        }
                     }
                 });
-            } else if let Some(msg) = &err_msg {
-                self.error = Some(msg.clone());
+            } else if let Some(err) = &save_err {
+                self.push_error(err.clone());
             }
 
-            if let Some(msg) = err_msg {
+            if let Some(err) = save_err {
                 if self
                     .pending_after_save
                     .as_ref()
                     .is_some_and(|p| p.waiting_saves.contains_key(&res.tab_id))
                 {
                     self.pending_after_save = None;
-                    self.error = Some(msg.clone());
+                    self.push_error(err.clone());
                 }
                 for slot in self.other_windows.values_mut() {
                     if slot
@@ -2808,7 +2237,7 @@ impl State {
                         .is_some_and(|p| p.waiting_saves.contains_key(&res.tab_id))
                     {
                         slot.pending_after_save = None;
-                        slot.error = Some(msg.clone());
+                        slot.errors.push(err.clone());
                     }
                 }
             } else {
@@ -2912,7 +2341,6 @@ impl State {
         if results.is_empty() {
             return false;
         }
-        let lang = self.appearance.language;
         let mut changed = false;
         for res in results {
             match res.outcome {
@@ -2947,7 +2375,7 @@ impl State {
                         doc.refresh_single_block_metadata(res.block_id);
                         doc.mark_block_modified(res.block_id);
                         doc.commit_edit_snapshot(res.block_id, Some((r, c)), false);
-                        self.error = None;
+                        self.errors.clear_for_clipboard_image(res.tab_id);
                         changed = true;
                     } else {
                         if find_rich_block_mut(&mut doc.blocks, res.block_id).is_none() {
@@ -2975,12 +2403,16 @@ impl State {
                         }
                         doc.mark_block_modified(res.block_id);
                         doc.commit_edit_snapshot(res.block_id, None, false);
-                        self.error = None;
+                        self.errors.clear_for_clipboard_image(res.tab_id);
                         changed = true;
                     }
                 }
                 Err(err) => {
-                    self.error = Some(error_save_clipboard_image(lang, &err));
+                    self.push_error(AppError::save_clipboard_image(
+                        res.doc_path,
+                        &err,
+                        res.tab_id,
+                    ));
                     changed = true;
                 }
             }
@@ -3284,7 +2716,7 @@ impl State {
         self.commit_active_document_block();
         self.active = (self.active as isize + delta).rem_euclid(len as isize) as usize;
         self.sync_active_document_text_scale();
-        self.error = None;
+        self.sync_auto_folder_root();
     }
 
     pub(crate) fn open_document_in_tab(&mut self, doc: OpenDocument) {
@@ -3314,6 +2746,7 @@ impl State {
             }
             self.active = idx;
             self.sync_active_document_text_scale();
+            self.sync_auto_folder_root();
             return;
         }
         self.commit_active_document_block();
@@ -3325,6 +2758,157 @@ impl State {
             self.active = self.tabs.len() - 1;
         }
         self.sync_active_document_text_scale();
+        self.sync_auto_folder_root();
+    }
+
+    pub(crate) fn toggle_sidebar(&mut self, tx: &mut Tx) {
+        self.outline_drag = None;
+        self.reset_outline_minimap_state();
+        if self.sidebar_open {
+            self.sidebar_open = false;
+            return;
+        }
+        if self.sidebar_mode == SidebarMode::Outline
+            && let Some(document) = self.active_document_mut()
+            && document.mode == DocumentMode::Source
+        {
+            document.switch_to_preview();
+            self.sidebar_open = true;
+            tx.instant();
+            return;
+        }
+        self.sidebar_open = true;
+        if self.sidebar_mode == SidebarMode::Files {
+            self.sync_auto_folder_root();
+        }
+    }
+
+    pub(crate) fn set_sidebar_mode(&mut self, mode: SidebarMode) {
+        if self.sidebar_mode == mode {
+            return;
+        }
+        self.sidebar_mode = mode;
+        if mode == SidebarMode::Files {
+            self.sync_auto_folder_root();
+            if self.folder_tree.root.is_some() && self.folder_tree.entries.is_empty() {
+                self.refresh_folder_tree();
+            }
+        }
+        self.persist_config();
+    }
+
+    fn enqueue_folder_scan_job(&mut self, dir: PathBuf, ancestor_canonicals: Vec<PathBuf>) {
+        let job = FolderScanJob {
+            window_key: self.loaded_window.clone(),
+            dir,
+            ancestor_canonicals,
+            scan_gen: self.folder_tree.scan_gen,
+            wake_handle: self.primary_handle.clone(),
+        };
+        self.folder_scan_worker.enqueue(job);
+    }
+
+    pub(crate) fn open_folder(&mut self, path: &Path) {
+        self.outline_drag = None;
+        self.reset_outline_minimap_state();
+        let root = path.to_path_buf();
+        self.folder_tree.set_root(root.clone(), true);
+        let ancestors = self.folder_tree.ancestor_canonicals_for(&root);
+        self.enqueue_folder_scan_job(root, ancestors);
+        self.sidebar_open = true;
+        if self.sidebar_mode != SidebarMode::Files {
+            self.sidebar_mode = SidebarMode::Files;
+            self.persist_config();
+        }
+        self.errors.clear_open_dialog();
+    }
+
+    pub(crate) fn sync_auto_folder_root(&mut self) {
+        if self.folder_tree.pinned {
+            return;
+        }
+        let parent = self.active_document().and_then(|doc| {
+            let from_canon = doc
+                .canonical_path()
+                .and_then(Path::parent)
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf);
+            from_canon.or_else(|| {
+                doc.path().and_then(|p| {
+                    let par = p.parent().filter(|parent| !parent.as_os_str().is_empty());
+                    par.map(Path::to_path_buf)
+                        .or_else(|| std::env::current_dir().ok())
+                })
+            })
+        });
+        let Some(parent_dir) = parent else {
+            return;
+        };
+        if self.folder_tree.root.as_deref() == Some(parent_dir.as_path()) {
+            return;
+        }
+        self.folder_tree.set_root(parent_dir.clone(), false);
+        let ancestors = self.folder_tree.ancestor_canonicals_for(&parent_dir);
+        self.enqueue_folder_scan_job(parent_dir, ancestors);
+    }
+
+    pub(crate) fn toggle_folder_expand(&mut self, dir: &Path) {
+        if self.folder_tree.toggle_expand(dir) {
+            let ancestors = self.folder_tree.ancestor_canonicals_for(dir);
+            self.enqueue_folder_scan_job(dir.to_path_buf(), ancestors);
+        }
+    }
+
+    pub(crate) fn toggle_folder_show_all(&mut self) {
+        self.folder_tree.toggle_show_all_files();
+    }
+
+    pub(crate) fn refresh_folder_tree(&mut self) {
+        let dirs = self.folder_tree.dirs_to_refresh();
+        for (dir, ancestors) in dirs {
+            self.enqueue_folder_scan_job(dir, ancestors);
+        }
+    }
+
+    pub(crate) fn create_file_in_root(&mut self) {
+        let Some(root) = self.folder_tree.root.clone() else {
+            return;
+        };
+        match create_new_markdown_file(&root) {
+            Ok(path) => {
+                self.errors.clear_create_file(&root);
+                self.refresh_folder_tree();
+                load_file(self, &path);
+            }
+            Err(e) => {
+                self.push_error(AppError::create_file(root, &e));
+            }
+        }
+    }
+
+    pub(crate) fn apply_completed_folder_scans(&mut self) -> bool {
+        let results = self.folder_scan_worker.drain_completed();
+        if results.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for res in results {
+            if !self.is_window_open(&res.window_key) {
+                continue;
+            }
+            let applied = self.with_window_slot(&res.window_key, |s| {
+                s.folder_tree.apply_scan_result(
+                    res.dir,
+                    res.dir_canonical,
+                    res.scan_gen,
+                    res.outcome,
+                )
+            });
+            if applied {
+                changed = true;
+            }
+        }
+        changed
     }
 }
 
@@ -3416,13 +3000,14 @@ pub(crate) fn load_file_with_persist_policy_and_scope(
         s.commit_active_document_block();
         s.active = idx;
         s.sync_active_document_text_scale();
+        s.sync_auto_folder_root();
         record_recent(&mut s.recent, path.to_path_buf());
         match persist {
             OpenPersistPolicy::None => {}
             OpenPersistPolicy::Immediate => s.persist_config(),
             OpenPersistPolicy::Batch(batch_id) => s.note_open_batch_sync_loaded(batch_id),
         }
-        s.error = None;
+        s.errors.clear_for_path(path);
         return true;
     }
 
@@ -3459,11 +3044,11 @@ pub(crate) fn load_file_with_persist_policy_and_scope(
                 OpenPersistPolicy::Immediate => s.persist_config(),
                 OpenPersistPolicy::Batch(batch_id) => s.note_open_batch_sync_loaded(batch_id),
             }
-            s.error = None;
+            s.errors.clear_for_path(path);
             true
         }
         Err(e) => {
-            s.error = Some(error_read_file(s.appearance.language, &file_name(path), &e));
+            s.push_error(AppError::read_file(path.to_path_buf(), &e, None, false));
             false
         }
     }
@@ -3476,6 +3061,10 @@ pub(crate) fn open_initial_paths(s: &mut State, paths: &[PathBuf]) {
         if s_str.starts_with('-') && !path.exists() {
             continue;
         }
+        if path.is_dir() {
+            s.open_folder(path);
+            continue;
+        }
         load_file_with_persist_policy(s, path, OpenPersistPolicy::Batch(batch_id));
     }
     s.finish_open_batch_enqueue(batch_id);
@@ -3483,14 +3072,29 @@ pub(crate) fn open_initial_paths(s: &mut State, paths: &[PathBuf]) {
 
 pub(crate) fn open_dialog_result(s: &mut State, result: FileDialogResult) {
     match result {
-        Ok(Some(path)) => load_file(s, &path),
+        Ok(Some(path)) => {
+            s.errors.clear_open_dialog();
+            load_file(s, &path);
+        }
         Ok(None) => {}
-        Err(e) => s.error = Some(error_open_dialog(s.appearance.language, &e)),
+        Err(e) => {
+            s.push_error(AppError::open_dialog(&e));
+        }
+    }
+}
+
+pub(crate) fn open_folder_dialog_result(s: &mut State, result: FileDialogResult) {
+    match result {
+        Ok(Some(path)) => s.open_folder(&path),
+        Ok(None) => {}
+        Err(e) => {
+            s.push_error(AppError::open_dialog(&e));
+        }
     }
 }
 
 pub(crate) fn request_open_file(s: &mut State, tx: &mut Tx) {
-    s.error = None;
+    s.errors.clear_open_dialog();
     let t = strings(s.appearance.language);
     let options = FileDialogOptions {
         title: t.open_markdown_title.into(),
@@ -3508,9 +3112,21 @@ pub(crate) fn request_open_file(s: &mut State, tx: &mut Tx) {
     });
 }
 
+pub(crate) fn request_open_folder(s: &mut State, tx: &mut Tx) {
+    s.errors.clear_open_dialog();
+    let t = strings(s.appearance.language);
+    let options = FileDialogOptions {
+        title: t.open_folder_title.into(),
+        ..Default::default()
+    };
+    tx.open_folder(options, |s: &mut State, result, _| {
+        open_folder_dialog_result(s, result);
+    });
+}
+
 pub(crate) fn open_blank_document(s: &mut State) {
     s.open_document_in_tab(OpenDocument::blank());
-    s.error = None;
+    s.errors.clear();
 }
 
 pub(crate) fn enqueue_document_save_for_tab(
@@ -3572,13 +3188,13 @@ pub(crate) fn save_dialog_result_for_tab(
         }
         Err(e) => {
             s.pending_after_save = None;
-            s.error = Some(error_save_dialog(s.appearance.language, &e));
+            s.push_error(AppError::save_dialog(tab_id, &e));
         }
     }
 }
 
 pub(crate) fn request_save_as_for_tab(s: &mut State, tab_id: u64, tx: &mut Tx) {
-    s.error = None;
+    s.errors.clear_for_tab_save(tab_id);
     let lang = s.appearance.language;
     let t = strings(lang);
     let doc_ref = s.find_tab_any_window(tab_id).and_then(Tab::as_document);
@@ -3709,15 +3325,11 @@ pub(crate) fn reload_tab_from_disk_force(s: &mut State, tab_id: u64, tx: &mut Tx
                     doc.scroll_to_current_find_match(tx);
                 }
             }
-            s.error = None;
+            s.errors.clear_for_path(&path);
             true
         }
         Err(e) => {
-            s.error = Some(error_read_file(
-                s.appearance.language,
-                &file_name(&path),
-                &e,
-            ));
+            s.push_error(AppError::read_file(path, &e, Some(tab_id), true));
             false
         }
     }
@@ -3868,6 +3480,10 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.primary_handle.is_none() && s.image_save_worker.has_pending_or_in_flight() {
         tx.wake_after(Duration::from_millis(16));
     }
+    let folder_scan_changed = s.apply_completed_folder_scans();
+    if s.primary_handle.is_none() && s.folder_scan_worker.has_pending_or_in_flight() {
+        tx.wake_after(Duration::from_millis(16));
+    }
     let dirty_changed = s.poll_dirty_reconciles(now, tx);
     let mermaid_changed = s.poll_mermaid_preview_debounces(now);
     s.poll_stale_tab_tear();
@@ -3877,6 +3493,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         || doc_io_changed
         || doc_save_changed
         || image_save_changed
+        || folder_scan_changed
         || dirty_changed
         || mermaid_changed
         || default_editor_changed

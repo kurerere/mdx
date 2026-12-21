@@ -105,8 +105,19 @@ pub(crate) fn app_scenes() -> &'static [SceneEntry] {
         }),
         ("outline", |s| {
             load_scene_doc(s);
-            if let Some(document) = s.active_document_mut() {
-                document.outline_open = true;
+            s.sidebar_mode = crate::folder_tree::SidebarMode::Outline;
+            s.sidebar_open = true;
+        }),
+        ("files-sidebar", |s| {
+            load_scene_doc(s);
+            if let Ok(cwd) = std::env::current_dir() {
+                s.open_folder(&cwd);
+                let _ = s.folder_tree.apply_scan_result(
+                    cwd.clone(),
+                    std::fs::canonicalize(&cwd).ok(),
+                    s.folder_tree.scan_gen,
+                    crate::folder_tree::scan_directory(&cwd, &[]).map_err(|e| e.to_string()),
+                );
             }
         }),
         ("source", |s| {
@@ -296,6 +307,40 @@ pub(crate) fn app_scenes() -> &'static [SceneEntry] {
                 notes: rel.notes,
                 html_url: rel.html_url,
             });
+        }),
+        ("error-banner", |s| {
+            load_scene_doc(s);
+            s.appearance.language = Language::Zh;
+            let tab_id = s.active_tab().id;
+            let io_err = std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Permission denied (os error 13)",
+            );
+            s.push_error(crate::error::AppError::save_file(
+                PathBuf::from("README.md"),
+                &io_err,
+                tab_id,
+            ));
+            if let Some(first_id) = s.errors.items().first().map(|item| item.id) {
+                s.errors.toggle_details(first_id);
+            }
+        }),
+        ("error-banner-en", |s| {
+            load_scene_doc(s);
+            s.appearance.language = Language::En;
+            let tab_id = s.active_tab().id;
+            let io_err = std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Permission denied (os error 13)",
+            );
+            s.push_error(crate::error::AppError::save_file(
+                PathBuf::from("README.md"),
+                &io_err,
+                tab_id,
+            ));
+            if let Some(first_id) = s.errors.items().first().map(|item| item.id) {
+                s.errors.toggle_details(first_id);
+            }
         }),
         ("config-save-error", |s| {
             load_scene_doc(s);
