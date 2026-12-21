@@ -23166,7 +23166,7 @@ Tail paragraph
         rt.update(|s, tx| {
             s.apply_loaded_config(
                 std::env::temp_dir().join("mdx-test-scale-config.toml"),
-                Some(cfg.clone()),
+                crate::settings::ConfigLoadOutcome::Loaded(Box::new(cfg.clone())),
                 Some(tx),
             );
         });
