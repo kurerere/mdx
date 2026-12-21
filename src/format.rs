@@ -328,14 +328,14 @@ pub(crate) enum SmartPasteOutcome {
         image: rune::clipboard::ClipboardImage,
         doc_path: PathBuf,
     },
-    Error(String),
+    RequiresSavedDocument,
 }
 
 pub(crate) fn handle_smart_paste(
     edit: &mut TextEdit,
     content: &ClipboardContent,
     doc_path: Option<&Path>,
-    lang: Language,
+    _lang: Language,
 ) -> SmartPasteOutcome {
     if !content.files().is_empty() {
         let imgs: Vec<String> = content
@@ -354,7 +354,7 @@ pub(crate) fn handle_smart_paste(
         && content.text().trim().is_empty()
     {
         let Some(doc_path) = doc_path else {
-            return SmartPasteOutcome::Error(strings(lang).paste_image_save_first.into());
+            return SmartPasteOutcome::RequiresSavedDocument;
         };
         return SmartPasteOutcome::DeferredImageSave {
             image: image.clone(),
@@ -1122,7 +1122,7 @@ mod tests {
             None,
             Language::Zh,
         );
-        assert!(matches!(err, SmartPasteOutcome::Error(_)));
+        assert_eq!(err, SmartPasteOutcome::RequiresSavedDocument);
 
         let doc_path = std::env::temp_dir().join("mdx_notes/readme.md");
         let file_img = std::env::temp_dir().join("mdx_notes/img/logo.svg");
