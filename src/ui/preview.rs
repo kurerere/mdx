@@ -2008,7 +2008,437 @@ pub(crate) fn block_handle_top_offset(block: &EditorBlock) -> f32 {
         EditorBlock::Table { .. } => 7.0,
         EditorBlock::Rule { .. } => 0.0,
         EditorBlock::Html { .. } => 2.0,
+        EditorBlock::Image { .. } => 6.0,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_image_block(
+    block_id: u64,
+    alt: &str,
+    url: &str,
+    load_state: &crate::image_loader::ImageLoadState,
+    editor: Option<&ImageBlockEditorState>,
+    prose_w: f32,
+    lang: Language,
+    k: &Kit,
+) -> El {
+    let t = strings(lang);
+    let c = &k.c;
+    let hairline = k.alpha(c.text_base, if k.dark { 0.14 } else { 0.11 });
+    let avail_w = (prose_w - 2.0).max(200.0);
+    let accessible_alt = if !alt.trim().is_empty() {
+        alt.to_owned()
+    } else if !url.trim().is_empty() {
+        url.to_owned()
+    } else {
+        t.image_generic.to_owned()
+    };
+
+    let card_visual = match load_state {
+        crate::image_loader::ImageLoadState::Ready {
+            image,
+            intrinsic_size,
+        } => {
+            let [disp_w, disp_h] = crate::image_loader::fitted_image_size(
+                *intrinsic_size,
+                avail_w,
+                crate::image_loader::MAX_IMAGE_DISPLAY_HEIGHT,
+            );
+            let pic = accessible_image(
+                el().key(format!("image-pixels-{block_id}"))
+                    .size(disp_w, disp_h)
+                    .radius(6.0)
+                    .pixels_fit(image.pixels(), rune::SurfaceFit::Fit),
+                accessible_alt,
+            );
+            let mut inner = col().w_full().py(8.0).center().gap(6.0).child(pic);
+            if !alt.trim().is_empty() && editor.is_none() {
+                inner = inner.child(
+                    text(alt.to_owned())
+                        .font(TextStyle {
+                            size: 12.5,
+                            line_height: 18.0,
+                            ..k.ty.ui_compact
+                        })
+                        .color(c.text_muted)
+                        .wrap()
+                        .wrap_anywhere(),
+                );
+            }
+            inner
+        }
+        crate::image_loader::ImageLoadState::Loading => {
+            let mut placeholder = col()
+                .w_full()
+                .h(crate::image_loader::DEFAULT_IMAGE_BLOCK_HEIGHT)
+                .px(16.0)
+                .py(12.0)
+                .center()
+                .gap(4.0)
+                .fill(c.layer_01)
+                .border(1.0, hairline)
+                .radius(8.0)
+                .child(
+                    text(t.image_loading.to_owned())
+                        .font(TextStyle {
+                            size: 13.0,
+                            line_height: 18.0,
+                            ..k.ty.ui_compact
+                        })
+                        .color(c.text_muted),
+                );
+            if !alt.trim().is_empty() {
+                placeholder = placeholder.child(
+                    text(alt.to_owned())
+                        .font(TextStyle {
+                            size: 12.0,
+                            line_height: 17.0,
+                            ..k.ty.ui_compact
+                        })
+                        .color(c.text_faint)
+                        .wrap()
+                        .wrap_anywhere(),
+                );
+            }
+            accessible_image(
+                placeholder.key(format!("image-loading-{block_id}")),
+                accessible_alt,
+            )
+        }
+        crate::image_loader::ImageLoadState::Failed(err_detail) => {
+            let err_border = k.alpha(c.danger.icon, if k.dark { 0.40 } else { 0.30 });
+            let err_label = if !alt.trim().is_empty() {
+                format!("{}: {} ({})", t.image_load_failed, alt.trim(), url)
+            } else {
+                format!("{}: {}", t.image_load_failed, url)
+            };
+            let mut fallback = col()
+                .key(format!("image-error-{block_id}"))
+                .w_full()
+                .min_h(crate::image_loader::IMAGE_ERROR_CARD_HEIGHT)
+                .px(14.0)
+                .py(12.0)
+                .gap(4.0)
+                .fill(c.layer_01)
+                .border(1.0, err_border)
+                .radius(8.0)
+                .child(
+                    text(t.image_load_failed.to_owned())
+                        .font(TextStyle {
+                            size: 13.0,
+                            line_height: 18.0,
+                            weight: 600.0,
+                            ..k.ty.ui_compact
+                        })
+                        .color(c.danger.fg),
+                );
+            if !alt.trim().is_empty() {
+                fallback = fallback.child(
+                    text(alt.to_owned())
+                        .font(TextStyle {
+                            size: 12.5,
+                            line_height: 18.0,
+                            ..k.ty.ui_compact
+                        })
+                        .color(c.text_base)
+                        .wrap()
+                        .wrap_anywhere()
+                        .w_full(),
+                );
+            }
+            if !url.trim().is_empty() {
+                fallback = fallback.child(
+                    text(url.to_owned())
+                        .font(TextStyle {
+                            size: 12.0,
+                            line_height: 17.0,
+                            ..k.ty.small
+                        })
+                        .color(c.text_muted)
+                        .wrap()
+                        .wrap_anywhere()
+                        .w_full(),
+                );
+            }
+            if !err_detail.is_empty() {
+                fallback = fallback.child(
+                    text(err_detail.clone())
+                        .font(TextStyle {
+                            size: 11.5,
+                            line_height: 16.0,
+                            ..k.ty.ui_compact
+                        })
+                        .color(c.text_faint)
+                        .wrap()
+                        .wrap_anywhere()
+                        .w_full(),
+                );
+            }
+            accessible_image(fallback, err_label)
+        }
+    };
+
+    let clickable_card = k.focus_ring(
+        col()
+            .key(format!("rich-image-{block_id}"))
+            .w_full()
+            .cursor(Cursor::Pointer)
+            .focusable(true)
+            .press_on_return()
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                if let Some(doc) = s.active_document_mut()
+                    && doc.open_image_editor(block_id, ImageEditorField::Alt)
+                {
+                    tx.focus(format!("image-alt-input-{block_id}"), false);
+                }
+            })
+            .on_drag(move |s: &mut State, d: &mut Drag, tx| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.atomic_drag_start(block_id, d, tx);
+                } else {
+                    tx.live_only();
+                }
+            })
+            .child(card_visual),
+        2.0,
+        2.0,
+    );
+
+    let mut container = col().w_full().gap(6.0).child(clickable_card);
+
+    if let Some(ed) = editor {
+        let input_style = TextStyle {
+            size: 13.0,
+            line_height: 18.0,
+            ..k.ty.ui_compact
+        };
+        let alt_field = text_input(&ed.alt_edit, input_style)
+            .key(format!("image-alt-input-{block_id}"))
+            .color(c.text_base)
+            .caret(c.text_base, k.selection())
+            .placeholder(t.image_alt_placeholder, c.text_faint)
+            .label(t.image_alt_label)
+            .single_line()
+            .grow(1.0)
+            .min_w(0.0)
+            .px(8.0)
+            .py(5.0)
+            .radius(5.0)
+            .fill(c.bg_base)
+            .border(
+                1.0,
+                if ed.alt_edit.focused {
+                    c.border_focus
+                } else {
+                    hairline
+                },
+            )
+            .on_edit(move |s: &mut State| {
+                let doc = s
+                    .active_document_mut()
+                    .expect("image editor requires an open document");
+                if let Some(ed) = doc.image_editor.as_mut()
+                    && ed.block_id == block_id
+                {
+                    &mut ed.alt_edit
+                } else {
+                    &mut doc.fallback_edit
+                }
+            })
+            .on_focus_change(move |s: &mut State, focused, _| {
+                if let Some(doc) = s.active_document_mut()
+                    && let Some(ed) = doc.image_editor.as_mut()
+                    && ed.block_id == block_id
+                {
+                    ed.alt_edit.focused = focused;
+                    if focused {
+                        ed.active_field = ImageEditorField::Alt;
+                    }
+                    doc.bump_block_rev(block_id);
+                }
+            })
+            .on_input_change(move |s: &mut State, _| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.sync_image_editor_edits();
+                }
+            })
+            .on_input_key(move |s: &mut State, ev, tx| match ev.key {
+                Key::Escape => {
+                    if let Some(doc) = s.active_document_mut() {
+                        doc.commit_image_editor();
+                    }
+                    tx.blur();
+                    true
+                }
+                Key::Tab if !ev.mods.shift => {
+                    if let Some(doc) = s.active_document_mut() {
+                        doc.open_image_editor(block_id, ImageEditorField::Url);
+                    }
+                    tx.focus(format!("image-url-input-{block_id}"), false);
+                    true
+                }
+                _ => false,
+            })
+            .on_submit(move |s: &mut State, tx| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.commit_image_editor();
+                }
+                tx.blur();
+            });
+
+        let url_field = text_input(&ed.url_edit, input_style)
+            .key(format!("image-url-input-{block_id}"))
+            .color(c.text_base)
+            .caret(c.text_base, k.selection())
+            .placeholder(t.image_url_placeholder, c.text_faint)
+            .label(t.image_url_label)
+            .single_line()
+            .grow(1.0)
+            .min_w(0.0)
+            .px(8.0)
+            .py(5.0)
+            .radius(5.0)
+            .fill(c.bg_base)
+            .border(
+                1.0,
+                if ed.url_edit.focused {
+                    c.border_focus
+                } else {
+                    hairline
+                },
+            )
+            .on_edit(move |s: &mut State| {
+                let doc = s
+                    .active_document_mut()
+                    .expect("image editor requires an open document");
+                if let Some(ed) = doc.image_editor.as_mut()
+                    && ed.block_id == block_id
+                {
+                    &mut ed.url_edit
+                } else {
+                    &mut doc.fallback_edit
+                }
+            })
+            .on_focus_change(move |s: &mut State, focused, _| {
+                if let Some(doc) = s.active_document_mut()
+                    && let Some(ed) = doc.image_editor.as_mut()
+                    && ed.block_id == block_id
+                {
+                    ed.url_edit.focused = focused;
+                    if focused {
+                        ed.active_field = ImageEditorField::Url;
+                    }
+                    doc.bump_block_rev(block_id);
+                }
+            })
+            .on_input_change(move |s: &mut State, _| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.sync_image_editor_edits();
+                }
+            })
+            .on_input_key(move |s: &mut State, ev, tx| match ev.key {
+                Key::Escape => {
+                    if let Some(doc) = s.active_document_mut() {
+                        doc.commit_image_editor();
+                    }
+                    tx.blur();
+                    true
+                }
+                Key::Tab if ev.mods.shift => {
+                    if let Some(doc) = s.active_document_mut() {
+                        doc.open_image_editor(block_id, ImageEditorField::Alt);
+                    }
+                    tx.focus(format!("image-alt-input-{block_id}"), false);
+                    true
+                }
+                _ => false,
+            })
+            .on_submit(move |s: &mut State, tx| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.commit_image_editor();
+                }
+                tx.blur();
+            });
+
+        let done_btn = accessible_button(
+            row()
+                .key(format!("image-edit-done-{block_id}"))
+                .px(10.0)
+                .py(5.0)
+                .radius(5.0)
+                .fill(c.bg_base)
+                .border(1.0, hairline)
+                .center()
+                .child(
+                    text(t.image_edit_done.to_owned())
+                        .font(TextStyle {
+                            size: 12.0,
+                            line_height: 16.0,
+                            weight: 500.0,
+                            ..k.ty.ui_compact
+                        })
+                        .color(c.text_base),
+                ),
+            t.image_edit_done,
+            true,
+            k,
+            move |s: &mut State, tx: &mut Tx| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.commit_image_editor();
+                }
+                tx.blur();
+            },
+        );
+
+        let editor_bar = col()
+            .key(format!("image-editor-bar-{block_id}"))
+            .w_full()
+            .px(10.0)
+            .py(8.0)
+            .gap(6.0)
+            .fill(c.layer_01)
+            .border(1.0, c.border_focus)
+            .radius(8.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .align(Align::Center)
+                    .child(
+                        text(t.image_alt_label.to_owned())
+                            .font(TextStyle {
+                                size: 12.0,
+                                line_height: 16.0,
+                                ..k.ty.ui_compact
+                            })
+                            .color(c.text_muted)
+                            .w(68.0),
+                    )
+                    .child(alt_field),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .align(Align::Center)
+                    .child(
+                        text(t.image_url_label.to_owned())
+                            .font(TextStyle {
+                                size: 12.0,
+                                line_height: 16.0,
+                                ..k.ty.ui_compact
+                            })
+                            .color(c.text_muted)
+                            .w(68.0),
+                    )
+                    .child(url_field)
+                    .child(done_btn),
+            );
+        container = container.child(editor_bar);
+    }
+
+    container
 }
 
 pub(crate) struct GutterBlockSpec {
@@ -2537,7 +2967,27 @@ pub(crate) fn markdown_document(
                                 )
                             }
                             EditorBlock::Rule { .. } | EditorBlock::Html { .. } => (None, None),
+                            EditorBlock::Image { .. } => {
+                                let ed_sig = doc
+                                    .image_editor
+                                    .as_ref()
+                                    .filter(|e| e.block_id == block_id)
+                                    .map(|e| match e.active_field {
+                                        ImageEditorField::Alt => edit_visual_sig(&e.alt_edit),
+                                        ImageEditorField::Url => edit_visual_sig(&e.url_edit),
+                                    });
+                                (ed_sig, None)
+                            }
                         };
+                        let image_loader_rev = if matches!(block, EditorBlock::Image { .. }) {
+                            s.image_loader.revision()
+                        } else {
+                            0
+                        };
+                        let image_editing_here = doc
+                            .image_editor
+                            .as_ref()
+                            .is_some_and(|e| e.block_id == block_id);
                         let sel_range = match block {
                             EditorBlock::Rich { edit, .. } => doc
                                 .selection
@@ -2574,6 +3024,8 @@ pub(crate) fn markdown_document(
                             prose_key: u32,
                             lang: Language,
                             text_scale_bits: u32,
+                            image_loader_rev: u64,
+                            image_editing_here: bool,
                         }
                         let is_heading = matches!(
                             block,
@@ -2587,7 +3039,8 @@ pub(crate) fn markdown_document(
                             EditorBlock::Code { .. }
                             | EditorBlock::MathBlock { .. }
                             | EditorBlock::Table { .. }
-                            | EditorBlock::Html { .. } => prose_key,
+                            | EditorBlock::Html { .. }
+                            | EditorBlock::Image { .. } => prose_key,
                         };
                         let flags = u16::from(focused_here)
                             | (u16::from(active_code_here) << 1)
@@ -2618,6 +3071,8 @@ pub(crate) fn markdown_document(
                             prose_key: row_prose_key,
                             lang,
                             text_scale_bits,
+                            image_loader_rev,
+                            image_editing_here,
                         };
                         let row_key = format!("doc-row-{doc_tab_id}-{block_id}");
                         let build_row = || {
@@ -2789,6 +3244,27 @@ pub(crate) fn markdown_document(
                                             .radius(6.0);
                                     }
                                     html_box
+                                }
+                                EditorBlock::Image { alt, url, .. } => {
+                                    let load_state = s.image_loader.get_or_request(
+                                        url,
+                                        doc.path(),
+                                        s.primary_handle.clone(),
+                                    );
+                                    let editor = doc
+                                        .image_editor
+                                        .as_ref()
+                                        .filter(|e| e.block_id == block_id);
+                                    render_image_block(
+                                        block_id,
+                                        alt,
+                                        url,
+                                        &load_state,
+                                        editor,
+                                        prose_w,
+                                        lang,
+                                        &row_kit,
+                                    )
                                 }
                             };
 

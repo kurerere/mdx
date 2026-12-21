@@ -1,0 +1,736 @@
+use std::collections::{HashMap, VecDeque};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+use rune::{Image, ImageCache, ImageLimits};
+
+use crate::app::State;
+
+pub(crate) const DEFAULT_IMAGE_BLOCK_HEIGHT: f32 = 220.0;
+pub(crate) const IMAGE_ERROR_CARD_HEIGHT: f32 = 88.0;
+pub(crate) const MAX_IMAGE_DISPLAY_HEIGHT: f32 = 640.0;
+pub(crate) const IMAGE_CAPTION_HEIGHT: f32 = 24.0;
+pub(crate) const IMAGE_CARD_VERTICAL_PAD: f32 = 16.0;
+pub(crate) const IMAGE_EDITOR_BAR_HEIGHT: f32 = 88.0;
+
+pub(crate) const DEFAULT_REMOTE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const DEFAULT_MAX_REDIRECTS: u32 = 5;
+pub(crate) const DEFAULT_MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub(crate) struct RemoteImagePolicy {
+    pub(crate) allow_http: bool,
+    pub(crate) timeout: Duration,
+    pub(crate) max_redirects: u32,
+    pub(crate) max_bytes: usize,
+    pub(crate) image_limits: ImageLimits,
+}
+
+impl Default for RemoteImagePolicy {
+    fn default() -> Self {
+        Self {
+            allow_http: false,
+            timeout: DEFAULT_REMOTE_TIMEOUT,
+            max_redirects: DEFAULT_MAX_REDIRECTS,
+            max_bytes: DEFAULT_MAX_IMAGE_BYTES,
+            image_limits: ImageLimits::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ImageSourceKey {
+    Local(PathBuf),
+    Remote(String),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ImageLoadState {
+    Loading,
+    Ready {
+        image: Image,
+        intrinsic_size: [f32; 2],
+    },
+    Failed(String),
+}
+
+pub(crate) fn strip_angle_brackets(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('<') && trimmed.ends_with('>') && trimmed.len() >= 2 {
+        trimmed[1..trimmed.len() - 1].trim()
+    } else {
+        trimmed
+    }
+}
+
+fn decode_percent_spaces(s: &str) -> String {
+    s.replace("%20", " ")
+}
+
+fn has_url_scheme(s: &str) -> Option<&str> {
+    let idx = s.find("://")?;
+    let scheme = &s[..idx];
+    if !scheme.is_empty()
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        Some(scheme)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn resolve_image_source(
+    raw_url: &str,
+    doc_path: Option<&Path>,
+    policy: &RemoteImagePolicy,
+) -> Result<ImageSourceKey, String> {
+    let trimmed = strip_angle_brackets(raw_url);
+    if trimmed.is_empty() {
+        return Err("Empty image source".to_owned());
+    }
+
+    if let Some(scheme) = has_url_scheme(trimmed) {
+        if scheme.eq_ignore_ascii_case("https") {
+            return Ok(ImageSourceKey::Remote(trimmed.to_owned()));
+        }
+        if scheme.eq_ignore_ascii_case("http") {
+            if policy.allow_http {
+                return Ok(ImageSourceKey::Remote(trimmed.to_owned()));
+            }
+            return Err("Only HTTPS remote images are allowed".to_owned());
+        }
+        if scheme.eq_ignore_ascii_case("file") {
+            let local = if let Some(rest) = trimmed
+                .strip_prefix("file:///")
+                .or_else(|| trimmed.strip_prefix("FILE:///"))
+            {
+                if rest.as_bytes().get(1) == Some(&b':') {
+                    decode_percent_spaces(rest)
+                } else {
+                    format!("/{}", decode_percent_spaces(rest))
+                }
+            } else if let Some(rest) = trimmed
+                .strip_prefix("file://")
+                .or_else(|| trimmed.strip_prefix("FILE://"))
+            {
+                decode_percent_spaces(rest)
+            } else {
+                trimmed.to_owned()
+            };
+            return Ok(ImageSourceKey::Local(PathBuf::from(local)));
+        }
+        return Err(format!("Unsupported image URL scheme: {scheme}"));
+    }
+
+    let decoded = decode_percent_spaces(trimmed);
+    let candidate = PathBuf::from(&decoded);
+    if candidate.is_absolute() {
+        Ok(ImageSourceKey::Local(candidate))
+    } else if let Some(base_dir) = doc_path
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        Ok(ImageSourceKey::Local(base_dir.join(candidate)))
+    } else {
+        Ok(ImageSourceKey::Local(candidate))
+    }
+}
+
+pub(crate) fn fitted_image_size(intrinsic: [f32; 2], max_w: f32, max_h: f32) -> [f32; 2] {
+    let iw = intrinsic[0].max(1.0);
+    let ih = intrinsic[1].max(1.0);
+    let mw = max_w.max(64.0);
+    let mh = max_h.max(64.0);
+    let scale = (mw / iw).min(mh / ih).min(1.0);
+    [(iw * scale).max(1.0), (ih * scale).max(1.0)]
+}
+
+pub(crate) fn estimate_image_block_height(
+    state: Option<&ImageLoadState>,
+    has_alt: bool,
+    editing: bool,
+    prose_w: f32,
+) -> f32 {
+    let avail_w = (prose_w - 2.0).max(200.0);
+    let base = match state {
+        Some(ImageLoadState::Ready { intrinsic_size, .. }) => {
+            let [_, h] = fitted_image_size(*intrinsic_size, avail_w, MAX_IMAGE_DISPLAY_HEIGHT);
+            let caption = if has_alt && !editing {
+                IMAGE_CAPTION_HEIGHT
+            } else {
+                0.0
+            };
+            h + caption + IMAGE_CARD_VERTICAL_PAD
+        }
+        Some(ImageLoadState::Failed(_)) => IMAGE_ERROR_CARD_HEIGHT,
+        Some(ImageLoadState::Loading) | None => DEFAULT_IMAGE_BLOCK_HEIGHT,
+    };
+    if editing {
+        base + IMAGE_EDITOR_BAR_HEIGHT
+    } else {
+        base
+    }
+}
+
+struct ImageLoadJob {
+    key: ImageSourceKey,
+    policy: RemoteImagePolicy,
+    wake_handle: Option<rune::AppHandle<State>>,
+}
+
+struct ImageLoadResult {
+    key: ImageSourceKey,
+    state: ImageLoadState,
+}
+
+struct ImageLoaderInner {
+    policy: RemoteImagePolicy,
+    entries: HashMap<ImageSourceKey, ImageLoadState>,
+    pending: VecDeque<ImageLoadJob>,
+    completed: VecDeque<ImageLoadResult>,
+    in_flight: bool,
+    shutdown: bool,
+    revision: u64,
+    worker: Option<std::thread::JoinHandle<()>>,
+    #[cfg(test)]
+    jobs_completed: usize,
+    #[cfg(test)]
+    last_worker_thread_id: Option<std::thread::ThreadId>,
+    #[cfg(test)]
+    artificial_delay: Option<Duration>,
+}
+
+pub(crate) struct ImageLoader {
+    shared: Arc<(Mutex<ImageLoaderInner>, Condvar)>,
+    rune_cache: Arc<ImageCache>,
+}
+
+impl Default for ImageLoader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ImageLoader {
+    pub(crate) fn new() -> Self {
+        Self {
+            shared: Arc::new((
+                Mutex::new(ImageLoaderInner {
+                    policy: RemoteImagePolicy::default(),
+                    entries: HashMap::new(),
+                    pending: VecDeque::new(),
+                    completed: VecDeque::new(),
+                    in_flight: false,
+                    shutdown: false,
+                    revision: 0,
+                    worker: None,
+                    #[cfg(test)]
+                    jobs_completed: 0,
+                    #[cfg(test)]
+                    last_worker_thread_id: None,
+                    #[cfg(test)]
+                    artificial_delay: None,
+                }),
+                Condvar::new(),
+            )),
+            rune_cache: Arc::new(ImageCache::new(Arc::new(|| {}))),
+        }
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        let (lock, _) = &*self.shared;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).revision
+    }
+
+    pub(crate) fn peek(&self, raw_url: &str, doc_path: Option<&Path>) -> Option<ImageLoadState> {
+        let (lock, _) = &*self.shared;
+        let inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let key = match resolve_image_source(raw_url, doc_path, &inner.policy) {
+            Ok(key) => key,
+            Err(err) => return Some(ImageLoadState::Failed(err)),
+        };
+        inner.entries.get(&key).cloned()
+    }
+
+    pub(crate) fn get_or_request(
+        &self,
+        raw_url: &str,
+        doc_path: Option<&Path>,
+        wake_handle: Option<rune::AppHandle<State>>,
+    ) -> ImageLoadState {
+        let mut fallback_job: Option<ImageLoadJob> = None;
+        let state = {
+            let (lock, cvar) = &*self.shared;
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let key = match resolve_image_source(raw_url, doc_path, &inner.policy) {
+                Ok(key) => key,
+                Err(err) => return ImageLoadState::Failed(err),
+            };
+            if let Some(existing) = inner.entries.get(&key) {
+                return existing.clone();
+            }
+            inner.entries.insert(key.clone(), ImageLoadState::Loading);
+            let job = ImageLoadJob {
+                key,
+                policy: inner.policy.clone(),
+                wake_handle,
+            };
+            inner.pending.push_back(job);
+            if inner.worker.is_none() {
+                let shared = Arc::clone(&self.shared);
+                let rune_cache = Arc::clone(&self.rune_cache);
+                match std::thread::Builder::new()
+                    .name("mdx-image-loader".to_owned())
+                    .spawn(move || image_loader_worker_loop(shared, rune_cache))
+                {
+                    Ok(handle) => {
+                        inner.worker = Some(handle);
+                    }
+                    Err(_) => {
+                        fallback_job = inner.pending.pop_front();
+                    }
+                }
+            }
+            cvar.notify_all();
+            ImageLoadState::Loading
+        };
+
+        if let Some(job) = fallback_job {
+            let loaded = execute_image_load(&job.key, &job.policy, &self.rune_cache);
+            let wake_handle = job.wake_handle;
+            {
+                let (lock, cvar) = &*self.shared;
+                let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+                inner.completed.push_back(ImageLoadResult {
+                    key: job.key,
+                    state: loaded,
+                });
+                #[cfg(test)]
+                {
+                    inner.jobs_completed += 1;
+                    inner.last_worker_thread_id = Some(std::thread::current().id());
+                }
+                cvar.notify_all();
+            }
+            if let Some(handle) = wake_handle {
+                handle.update_if(|s, _tx| s.apply_completed_image_loads());
+            }
+        }
+
+        state
+    }
+
+    pub(crate) fn apply_completed(&self) -> Vec<ImageSourceKey> {
+        let (lock, _) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.completed.is_empty() {
+            return Vec::new();
+        }
+        let mut updated = Vec::with_capacity(inner.completed.len());
+        while let Some(res) = inner.completed.pop_front() {
+            inner.entries.insert(res.key.clone(), res.state);
+            updated.push(res.key);
+        }
+        inner.revision = inner.revision.wrapping_add(1);
+        updated
+    }
+
+    pub(crate) fn has_pending_or_in_flight(&self) -> bool {
+        let (lock, _) = &*self.shared;
+        let inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        inner.in_flight || !inner.pending.is_empty()
+    }
+
+    pub(crate) fn rekey_local_entry(&self, old_path: &Path, new_path: &Path) {
+        let (lock, _) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let old_key = ImageSourceKey::Local(old_path.to_path_buf());
+        if let Some(state) = inner.entries.remove(&old_key) {
+            inner
+                .entries
+                .insert(ImageSourceKey::Local(new_path.to_path_buf()), state);
+            inner.revision = inner.revision.wrapping_add(1);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush(&self) {
+        let (lock, cvar) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.worker.is_none() {
+            return;
+        }
+        while inner.in_flight || !inner.pending.is_empty() {
+            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn jobs_completed(&self) -> usize {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .jobs_completed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_worker_thread_id(&self) -> Option<std::thread::ThreadId> {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_worker_thread_id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_artificial_delay(&self, delay: Option<Duration>) {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .artificial_delay = delay;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_policy(&self, policy: RemoteImagePolicy) {
+        let (lock, _) = &*self.shared;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).policy = policy;
+    }
+}
+
+impl Drop for ImageLoader {
+    fn drop(&mut self) {
+        let handle = {
+            let (lock, cvar) = &*self.shared;
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            inner.shutdown = true;
+            inner.pending.clear();
+            cvar.notify_all();
+            inner.worker.take()
+        };
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn image_loader_worker_loop(
+    shared: Arc<(Mutex<ImageLoaderInner>, Condvar)>,
+    rune_cache: Arc<ImageCache>,
+) {
+    let (lock, cvar) = &*shared;
+    loop {
+        let job_with_delay = {
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(job) = inner.pending.pop_front() {
+                    inner.in_flight = true;
+                    #[cfg(test)]
+                    let delay = inner.artificial_delay;
+                    #[cfg(not(test))]
+                    let delay: Option<Duration> = None;
+                    break Some((job, delay));
+                }
+                if inner.shutdown {
+                    break None;
+                }
+                inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let Some((job, delay)) = job_with_delay else {
+            break;
+        };
+        if let Some(delay) = delay {
+            std::thread::sleep(delay);
+        }
+        let state = execute_image_load(&job.key, &job.policy, &rune_cache);
+        let wake_handle = job.wake_handle;
+        {
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            inner.completed.push_back(ImageLoadResult {
+                key: job.key,
+                state,
+            });
+            inner.in_flight = false;
+            #[cfg(test)]
+            {
+                inner.jobs_completed += 1;
+                inner.last_worker_thread_id = Some(std::thread::current().id());
+            }
+            if inner.pending.is_empty() {
+                cvar.notify_all();
+            }
+        }
+        if let Some(handle) = wake_handle {
+            handle.update_if(|s, _tx| s.apply_completed_image_loads());
+        }
+    }
+}
+
+fn read_local_image_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("Cannot read file: {e}"))?;
+    if !meta.is_file() {
+        return Err("Path is not a file".to_owned());
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(format!(
+            "Image exceeds maximum size ({} MB)",
+            max_bytes / (1024 * 1024)
+        ));
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Cannot read file: {e}"))?;
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "Image exceeds maximum size ({} MB)",
+            max_bytes / (1024 * 1024)
+        ));
+    }
+    Ok(bytes)
+}
+
+fn fetch_remote_image_bytes(url: &str, policy: &RemoteImagePolicy) -> Result<Vec<u8>, String> {
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(policy.timeout))
+        .https_only(!policy.allow_http)
+        .max_redirects(policy.max_redirects)
+        .build();
+    let agent: ureq::Agent = config.into();
+    let response = agent
+        .get(url)
+        .call()
+        .map_err(|e| format!("Network fetch failed: {e}"))?;
+    let mut bytes = Vec::new();
+    response
+        .into_body()
+        .into_reader()
+        .take((policy.max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed reading remote image: {e}"))?;
+    if bytes.len() > policy.max_bytes {
+        return Err(format!(
+            "Remote image exceeds maximum size ({} MB)",
+            policy.max_bytes / (1024 * 1024)
+        ));
+    }
+    Ok(bytes)
+}
+
+fn execute_image_load(
+    key: &ImageSourceKey,
+    policy: &RemoteImagePolicy,
+    rune_cache: &ImageCache,
+) -> ImageLoadState {
+    let bytes = match key {
+        ImageSourceKey::Local(path) => read_local_image_bytes(path, policy.max_bytes),
+        ImageSourceKey::Remote(url) => fetch_remote_image_bytes(url, policy),
+    };
+    let bytes = match bytes {
+        Ok(b) => b,
+        Err(err) => return ImageLoadState::Failed(err),
+    };
+    let image = rune_cache.load_with_limits(bytes, policy.image_limits);
+    match image.wait() {
+        Ok([w, h]) => {
+            let intrinsic_size = image.intrinsic_size().unwrap_or([w as f32, h as f32]);
+            ImageLoadState::Ready {
+                image,
+                intrinsic_size,
+            }
+        }
+        Err(err) => ImageLoadState::Failed(format!("Unsupported or invalid image: {}", err.0)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn decode_b64(input: &str) -> Vec<u8> {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = Vec::new();
+        let mut buf = 0u32;
+        let mut bits = 0u8;
+        for b in input.bytes() {
+            if b == b'=' || b.is_ascii_whitespace() {
+                continue;
+            }
+            let val = TABLE.iter().position(|&c| c == b).expect("valid b64") as u32;
+            buf = (buf << 6) | val;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push(((buf >> bits) & 0xFF) as u8);
+            }
+        }
+        out
+    }
+
+    const PNG_64X48_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAEAAAAAwCAIAAAAuKetIAAAAU0lEQVR4nO3PQQ3AIADAQEANEhGLmIngcVnSU9DOfe74s6UDXjWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaB9pEgB3E2WCYUAAAAASUVORK5CYII=";
+    const JPEG_64X48_B64: &str = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAwAEADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDKooor7g+UCiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooA//9k=";
+    const WEBP_64X48_B64: &str = "UklGRlIAAABXRUJQVlA4IEYAAAAwBACdASpAADAAPm02mEkkIyKhIqgAgA2JZwB2APwAACAfwH082pp8GYAA/pxHn//6En4JPwSfun///mCV+QbtFtiAAAAA";
+
+    #[test]
+    fn image_loader_decodes_local_png_jpeg_webp_off_ui_thread_and_deduplicates_by_content() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc_path = dir.path().join("doc.md");
+        std::fs::write(dir.path().join("a.png"), decode_b64(PNG_64X48_B64)).expect("write png");
+        std::fs::write(dir.path().join("a_copy.png"), decode_b64(PNG_64X48_B64))
+            .expect("write png copy");
+        std::fs::write(dir.path().join("b.jpg"), decode_b64(JPEG_64X48_B64)).expect("write jpg");
+        std::fs::write(dir.path().join("c.webp"), decode_b64(WEBP_64X48_B64)).expect("write webp");
+
+        let loader = ImageLoader::new();
+        let main_tid = std::thread::current().id();
+        for name in ["a.png", "a_copy.png", "b.jpg", "c.webp"] {
+            let state = loader.get_or_request(name, Some(&doc_path), None);
+            assert!(matches!(state, ImageLoadState::Loading));
+        }
+        loader.flush();
+        assert!(!loader.apply_completed().is_empty());
+        assert_eq!(loader.jobs_completed(), 4);
+        assert_ne!(
+            loader.last_worker_thread_id(),
+            Some(main_tid),
+            "image decoding must happen on background worker thread"
+        );
+
+        let img_a = match loader.peek("a.png", Some(&doc_path)) {
+            Some(ImageLoadState::Ready {
+                image,
+                intrinsic_size,
+            }) => {
+                assert_eq!(intrinsic_size, [64.0, 48.0]);
+                image
+            }
+            other => panic!("expected Ready for a.png, got {other:?}"),
+        };
+        let img_copy = match loader.peek("a_copy.png", Some(&doc_path)) {
+            Some(ImageLoadState::Ready {
+                image,
+                intrinsic_size,
+            }) => {
+                assert_eq!(intrinsic_size, [64.0, 48.0]);
+                image
+            }
+            other => panic!("expected Ready for a_copy.png, got {other:?}"),
+        };
+        assert_eq!(
+            img_a.id(),
+            img_copy.id(),
+            "identical image payloads should share the same content-keyed texture id"
+        );
+
+        for name in ["b.jpg", "c.webp"] {
+            match loader.peek(name, Some(&doc_path)) {
+                Some(ImageLoadState::Ready { intrinsic_size, .. }) => {
+                    assert_eq!(
+                        intrinsic_size,
+                        [64.0, 48.0],
+                        "dimensions mismatch for {name}"
+                    );
+                }
+                other => panic!("expected Ready for {name}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn image_loader_blocks_insecure_http_by_default_and_fetches_valid_remote_when_allowed() {
+        let loader = ImageLoader::new();
+        let state = loader.get_or_request("http://example.com/pic.png", None, None);
+        assert!(
+            matches!(state, ImageLoadState::Failed(ref msg) if msg.contains("HTTPS")),
+            "default policy must reject insecure http:// URLs, got {state:?}"
+        );
+
+        let png_bytes = decode_b64(PNG_64X48_B64);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let body_clone = png_bytes.clone();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 512];
+                while req_buf.len() < 8192 {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body_clone.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&body_clone);
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        });
+
+        let test_loader = ImageLoader::new();
+        test_loader.set_policy(RemoteImagePolicy {
+            allow_http: true,
+            ..RemoteImagePolicy::default()
+        });
+        let url = format!("http://{addr}/remote.png");
+        let st = test_loader.get_or_request(&url, None, None);
+        assert!(matches!(st, ImageLoadState::Loading));
+        test_loader.flush();
+        assert!(!test_loader.apply_completed().is_empty());
+        server.join().expect("join server");
+
+        match test_loader.peek(&url, None) {
+            Some(ImageLoadState::Ready { intrinsic_size, .. }) => {
+                assert_eq!(intrinsic_size, [64.0, 48.0]);
+            }
+            other => panic!("expected Ready for loopback remote PNG, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn image_loader_reports_missing_files_cleanly_and_rekeys_local_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc_path = dir.path().join("doc.md");
+        let old_path = dir.path().join("staged.png");
+        let new_path = dir.path().join("assets").join("moved.png");
+        std::fs::create_dir_all(new_path.parent().unwrap()).expect("mkdir assets");
+        std::fs::write(&old_path, decode_b64(PNG_64X48_B64)).expect("write staged");
+
+        let loader = ImageLoader::new();
+        let _ = loader.get_or_request("does-not-exist.png", Some(&doc_path), None);
+        let _ = loader.get_or_request(&old_path.to_string_lossy(), None, None);
+        loader.flush();
+        assert!(!loader.apply_completed().is_empty());
+
+        assert!(matches!(
+            loader.peek("does-not-exist.png", Some(&doc_path)),
+            Some(ImageLoadState::Failed(_))
+        ));
+        assert!(matches!(
+            loader.peek(&old_path.to_string_lossy(), None),
+            Some(ImageLoadState::Ready { .. })
+        ));
+
+        loader.rekey_local_entry(&old_path, &new_path);
+        assert!(matches!(
+            loader.peek("assets/moved.png", Some(&doc_path)),
+            Some(ImageLoadState::Ready { intrinsic_size, .. }) if intrinsic_size == [64.0, 48.0]
+        ));
+    }
+}

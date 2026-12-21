@@ -8,7 +8,7 @@ use crate::shortcuts::ShortcutAction;
 use crate::ui::*;
 use crate::updater;
 use crate::windows::{detach_tab_to_new_window, handle_tab_tear_move, handle_tab_tear_out};
-use rune::{ChromeInsets, Cx, El, Key, Side, Tx, col, icon, row, text};
+use rune::{ChromeInsets, Cx, El, Key, Side, Tx, col, icon, row};
 use rune_kit::shell::{
     TabItem, TabItemStatus, TabOrientation, TabOverflow, TabReorder, TabStrip, TearOutSpec,
     WindowTitlebar,
@@ -843,11 +843,13 @@ pub(crate) fn document_action_rail(
 pub(crate) fn outline_toggle(s: &State, lang: Language, k: &Kit) -> El {
     let t = strings(lang);
     let c = &k.c;
-    let fill = if s.sidebar_open {
+    let open = s.sidebar_open;
+    let fill = if open {
         c.layer_02
     } else {
-        k.alpha(c.page, 0.88)
+        k.alpha(c.bg_base, 0.92)
     };
+    let border = control_border(k);
     let mut button = row()
         .key("outline-toggle")
         .help(t.shortcut_toggle_sidebar)
@@ -856,14 +858,14 @@ pub(crate) fn outline_toggle(s: &State, lang: Language, k: &Kit) -> El {
         .w(32.0)
         .h(32.0)
         .center()
-        .radius(6.0)
+        .radius(8.0)
         .fill(fill)
+        .border(1.0, border)
         .hover(c.hover)
         .press(c.pressed)
         .child(
-            text("☰")
-                .font(k.ty.ui_medium)
-                .color(c.icon_muted)
+            icon(&OUTLINE_ICON, 16.0)
+                .color(if open { c.text_base } else { c.icon_muted })
                 .a11y_hidden(),
         );
     let help_keys = s.shortcuts.help_keys(ShortcutAction::ToggleSidebar);
@@ -873,7 +875,7 @@ pub(crate) fn outline_toggle(s: &State, lang: Language, k: &Kit) -> El {
     accessible_expandable_button(
         button,
         t.shortcut_toggle_sidebar,
-        s.sidebar_open,
+        open,
         true,
         k,
         |s: &mut State, tx: &mut Tx| {
