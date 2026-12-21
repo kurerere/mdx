@@ -552,7 +552,8 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             doc.blocks
                 .with_block_by_id(fid, doc.focused_block, |b| match b {
                     EditorBlock::Rich { kind, edit, .. } => {
-                        if edit.text.starts_with('/') && doc.slash_dismissed_block != Some(fid) {
+                        if crate::slash::active_slash_query(b, doc.slash_dismissed_block).is_some()
+                        {
                             return None;
                         }
                         selection_range(edit)?;

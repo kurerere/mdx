@@ -303,11 +303,18 @@ fn rich_focused_field(
                 .map_or(&mut doc.fallback_edit, |(_, _, e)| e)
         })
         .on_focus_change(move |s: &mut State, focused, _| {
-            if focused && let Some(doc) = s.active_document_mut() {
-                doc.blocks.clear_focus_except(Some(block_id));
-                doc.focused_block = Some(block_id);
-                doc.active_code_block = None;
-                doc.block_menu = None;
+            if let Some(doc) = s.active_document_mut() {
+                if focused {
+                    if doc.slash_dismissed_block != Some(block_id) {
+                        doc.slash_dismissed_block = None;
+                    }
+                    doc.blocks.clear_focus_except(Some(block_id));
+                    doc.focused_block = Some(block_id);
+                    doc.active_code_block = None;
+                    doc.block_menu = None;
+                } else if doc.slash_dismissed_block == Some(block_id) {
+                    doc.slash_dismissed_block = None;
+                }
             }
         })
         .on_input_selection(move |s: &mut State, _| {
@@ -337,7 +344,6 @@ fn rich_focused_field(
         })
         .on_input_change(move |s: &mut State, _| {
             if let Some(doc) = s.active_document_mut() {
-                doc.slash_dismissed_block = None;
                 doc.format_block_picker = false;
                 let mut full_refresh = false;
                 if let Some((_, kind, edit)) = find_rich_block_mut(&mut doc.blocks, block_id) {
@@ -348,18 +354,23 @@ fn rich_focused_field(
                     if *kind != prev_kind {
                         full_refresh = true;
                     }
-                    if let Some(rest) = edit.text.strip_prefix('/')
-                        && !rest.contains('\n')
-                    {
-                        let count = filter_commands(rest).len();
-                        if count == 0 {
-                            doc.slash_selected = 0;
-                        } else {
-                            doc.slash_selected = doc.slash_selected.min(count - 1);
-                        }
-                    } else {
-                        doc.slash_selected = 0;
+                    if doc.slash_dismissed_block == Some(block_id) && !edit.text.starts_with('/') {
+                        doc.slash_dismissed_block = None;
                     }
+                }
+                let slash_count = doc
+                    .blocks
+                    .with_block_by_id(block_id, doc.focused_block, |b| {
+                        active_slash_query(b, doc.slash_dismissed_block)
+                            .map(|q| filter_commands(q).len())
+                    })
+                    .flatten();
+                if let Some(count) = slash_count
+                    && count > 0
+                {
+                    doc.slash_selected = doc.slash_selected.min(count - 1);
+                } else {
+                    doc.slash_selected = 0;
                 }
                 doc.bump_block_rev(block_id);
                 if full_refresh {
@@ -1653,6 +1664,12 @@ pub(crate) fn markdown_document(
                             block,
                             EditorBlock::Rich { kind, .. } if kind.heading_level().is_some()
                         );
+                        let row_prose_key = match block {
+                            EditorBlock::Rich { .. } | EditorBlock::Rule { .. } => 0,
+                            EditorBlock::Code { .. }
+                            | EditorBlock::Table { .. }
+                            | EditorBlock::Html { .. } => prose_key,
+                        };
                         let flags = u16::from(focused_here)
                             | (u16::from(active_code_here) << 1)
                             | (u16::from(expanded_here) << 2)
@@ -1676,7 +1693,7 @@ pub(crate) fn markdown_document(
                             table_sel,
                             block_selected,
                             find_sig,
-                            prose_key,
+                            prose_key: row_prose_key,
                             lang,
                             text_scale_bits,
                         };
@@ -1714,7 +1731,10 @@ pub(crate) fn markdown_document(
                                     let c_idx = code_idx.unwrap_or(0);
                                     if active_code_here {
                                         render_code_editor_card(
+                                            doc_tab_id,
+                                            doc.reload_gen,
                                             block_id,
+                                            doc.mermaid_preview_rev(block_id),
                                             language.as_deref(),
                                             edit,
                                             c_idx,
@@ -1729,7 +1749,10 @@ pub(crate) fn markdown_document(
                                             doc.find_replace.rich_or_code_ranges_for(block_id);
                                         render_code_card(
                                             CodeCardSpec {
+                                                tab_id: doc_tab_id,
+                                                reload_gen: doc.reload_gen,
                                                 block_id,
+                                                block_rev,
                                                 fence,
                                                 language: language.as_deref(),
                                                 body: &edit.text,
@@ -1872,7 +1895,6 @@ pub(crate) fn preview_content(
     let hit_kit = k.clone();
     let press_hit_kit = k.clone();
     let hit_rich_style = rich_style_for_kit(k);
-    let preview_text_scale = k.text_scale();
     col()
         .key("content-pane")
         .motion(drawer_spring)
@@ -2369,6 +2391,7 @@ pub(crate) fn preview_content(
                             }
                             let viewport_h =
                                 s.window_size.map_or(DEFAULT_WINDOW_SIZE.1, |(_, h)| h);
+                            let preview_text_scale = s.effective_text_scale();
                             let changed = s.active_document_mut().is_some_and(|doc| {
                                 let scale_changed = doc.sync_text_scale(preview_text_scale);
                                 let y_changed = (doc.canvas_y - rect[1]).abs() > 0.5;
