@@ -208,7 +208,7 @@ pub(crate) struct OpenDocument {
     pub(crate) next_block_id: u64,
     pub(crate) focused_block: Option<u64>,
     pub(crate) focused_gutter_block: Option<u64>,
-    pub(crate) table_toolbar_focused_block: Option<u64>,
+    pub(crate) focused_table_toolbar: Option<u64>,
     pub(crate) active_code_block: Option<u64>,
     pub(crate) slash_dismissed_block: Option<u64>,
     pub(crate) slash_selected: usize,
@@ -284,7 +284,7 @@ impl OpenDocument {
             next_block_id,
             focused_block: None,
             focused_gutter_block: None,
-            table_toolbar_focused_block: None,
+            focused_table_toolbar: None,
             active_code_block: None,
             slash_dismissed_block: None,
             slash_selected: 0,
@@ -522,6 +522,16 @@ impl OpenDocument {
         self.dirty_reconcile_pending || self.dirty_reconcile_in_flight.is_some()
     }
 
+    pub(crate) fn fingerprint_snapshot(&self) -> FingerprintSnapshot {
+        match self.mode {
+            DocumentMode::Source => FingerprintSnapshot::Source {
+                text: self.edit.text.clone(),
+                line_ending: self.line_ending,
+            },
+            DocumentMode::Preview => self.blocks.fingerprint_snapshot(self.line_ending),
+        }
+    }
+
     pub(crate) fn prepare_async_dirty_reconcile(&mut self) -> (u64, u64, FingerprintSnapshot) {
         self.dirty_reconcile_gen = self.dirty_reconcile_gen.wrapping_add(1);
         let edit_rev = self.edit_rev;
@@ -529,13 +539,7 @@ impl OpenDocument {
         self.dirty_reconcile_pending = false;
         self.dirty_reconcile_at = None;
         self.dirty_reconcile_in_flight = Some((edit_rev, generation));
-        let snapshot = match self.mode {
-            DocumentMode::Source => FingerprintSnapshot::Source {
-                text: self.edit.text.clone(),
-                line_ending: self.line_ending,
-            },
-            DocumentMode::Preview => self.blocks.fingerprint_snapshot(self.line_ending),
-        };
+        let snapshot = self.fingerprint_snapshot();
         (edit_rev, generation, snapshot)
     }
 
@@ -1418,7 +1422,7 @@ impl OpenDocument {
         self.blocks.clear_focus();
         self.focused_block = None;
         self.focused_gutter_block = None;
-        self.table_toolbar_focused_block = None;
+        self.focused_table_toolbar = None;
         self.active_code_block = None;
         self.close_floating_overlays();
         self.block_drag = None;
@@ -1468,7 +1472,7 @@ impl OpenDocument {
             }
         }
         self.focused_block = Some(block_id);
-        self.table_toolbar_focused_block = None;
+        self.focused_table_toolbar = None;
         self.active_code_block = None;
         self.link_popover = None;
         self.format_block_picker = false;
@@ -1481,31 +1485,35 @@ impl OpenDocument {
             table.clear_focus();
         }
         self.focused_block = None;
-        self.table_toolbar_focused_block = None;
+        self.focused_table_toolbar = None;
         self.link_popover = None;
         self.format_block_picker = false;
         self.bump_block_rev(block_id);
 
         let target = self.blocks.position_by_id(block_id).and_then(|idx| {
-            let indices: Box<dyn Iterator<Item = usize>> = if forward {
-                Box::new((idx + 1)..self.blocks.len())
+            let target_idx = if forward {
+                ((idx + 1)..self.blocks.len()).find(|&i| {
+                    self.blocks.is_rich_at(i)
+                        || self.blocks.is_code_at(i)
+                        || self.blocks.is_table_at(i)
+                })
             } else {
-                Box::new((0..idx).rev())
-            };
-            for target_idx in indices {
-                let Some(found) = self.blocks.with_block(target_idx, None, |b| match b {
-                    EditorBlock::Rich { id, .. } => Some((0u8, *id)),
-                    EditorBlock::Code { id, .. } => Some((1u8, *id)),
-                    EditorBlock::Table { id, .. } => Some((2u8, *id)),
-                    EditorBlock::Rule { .. } | EditorBlock::Html { .. } => None,
-                }) else {
-                    continue;
-                };
-                if let Some(found) = found {
-                    return Some(found);
-                }
+                (0..idx).rev().find(|&i| {
+                    self.blocks.is_rich_at(i)
+                        || self.blocks.is_code_at(i)
+                        || self.blocks.is_table_at(i)
+                })
+            }?;
+            let target_id = self.blocks.id_at(target_idx)?;
+            if self.blocks.is_rich_at(target_idx) {
+                Some((0u8, target_id))
+            } else if self.blocks.is_code_at(target_idx) {
+                Some((1u8, target_id))
+            } else if self.blocks.is_table_at(target_idx) {
+                Some((2u8, target_id))
+            } else {
+                None
             }
-            None
         });
 
         match target {
@@ -1540,8 +1548,8 @@ impl OpenDocument {
         if self.focused_gutter_block == Some(removed_id) {
             self.focused_gutter_block = None;
         }
-        if self.table_toolbar_focused_block == Some(removed_id) {
-            self.table_toolbar_focused_block = None;
+        if self.focused_table_toolbar == Some(removed_id) {
+            self.focused_table_toolbar = None;
         }
         if self.active_code_block == Some(removed_id) {
             self.active_code_block = None;
@@ -1562,10 +1570,10 @@ impl OpenDocument {
             {
                 self.focused_block = None;
             }
-            if let Some(id) = self.table_toolbar_focused_block
+            if let Some(id) = self.focused_table_toolbar
                 && removed_ids.contains(&id)
             {
-                self.table_toolbar_focused_block = None;
+                self.focused_table_toolbar = None;
             }
             if let Some(id) = self.active_code_block
                 && removed_ids.contains(&id)
@@ -1585,10 +1593,10 @@ impl OpenDocument {
         {
             self.focused_block = None;
         }
-        if let Some(id) = self.table_toolbar_focused_block
+        if let Some(id) = self.focused_table_toolbar
             && removed_set.contains(&id)
         {
-            self.table_toolbar_focused_block = None;
+            self.focused_table_toolbar = None;
         }
         if let Some(id) = self.active_code_block
             && removed_set.contains(&id)

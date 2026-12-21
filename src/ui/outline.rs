@@ -91,13 +91,9 @@ pub(crate) fn outline_panel(
                 } else {
                     Color::TRANSPARENT
                 };
-                list = list.child(crate::ui::focusable_button_ring(
+                list = list.child(crate::ui::accessible_option_button(
                     row()
                         .key(row_key)
-                        .role("button")
-                        .label(label)
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
                         .w_full()
                         .min_h(panel_kit.text_size(30.0).round())
                         .pl(indent)
@@ -108,12 +104,6 @@ pub(crate) fn outline_panel(
                         .fill(active_fill)
                         .hover(c.hover)
                         .press(c.pressed)
-                        .on_press(move |s: &mut State, tx: &mut Tx| {
-                            if let Some(doc) = s.active_document_mut() {
-                                doc.active_heading = Some(key_for_state.clone());
-                            }
-                            tx.scroll_key_to(key.clone(), 24.0);
-                        })
                         .child(
                             text(h.text.clone())
                                 .font(if h.level == 1 || is_active {
@@ -126,9 +116,19 @@ pub(crate) fn outline_panel(
                                 } else {
                                     c.text_muted
                                 })
-                                .truncate(),
+                                .truncate()
+                                .a11y_hidden(),
                         ),
+                    label,
+                    is_active,
+                    true,
                     &panel_kit,
+                    move |s: &mut State, tx: &mut Tx| {
+                        if let Some(doc) = s.active_document_mut() {
+                            doc.active_heading = Some(key_for_state.clone());
+                        }
+                        tx.scroll_key_to(key.clone(), 24.0);
+                    },
                 ));
             }
             list
@@ -169,6 +169,7 @@ pub(crate) fn outline_resize_handle(
     body_w: f32,
     dragging: bool,
     drawer_spring: Spring,
+    reduced_motion: bool,
     lang: Language,
     k: &Kit,
 ) -> El {
@@ -182,10 +183,13 @@ pub(crate) fn outline_resize_handle(
         .a11y_hidden()
         .transition(Transition::none());
     if !dragging {
-        indicator = indicator.group_opacity(0.0, 1.0).group_motion(
-            Curve::tween(0.10, Easing::EASE_OUT),
-            Curve::tween(0.14, Easing::EASE_IN_OUT),
-        );
+        indicator = indicator.group_opacity(0.0, 1.0);
+        if !reduced_motion {
+            indicator = indicator.group_motion(
+                Curve::tween(0.10, Easing::EASE_OUT),
+                Curve::tween(0.14, Easing::EASE_IN_OUT),
+            );
+        }
     }
 
     el().key("outline-resize-handle")

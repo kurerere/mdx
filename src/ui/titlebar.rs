@@ -8,7 +8,7 @@ use crate::shortcuts::ShortcutAction;
 use crate::ui::*;
 use crate::updater;
 use crate::windows::{handle_tab_tear_move, handle_tab_tear_out};
-use rune::{ChromeInsets, Cursor, Cx, El, Side, Tx, col, icon, row, text};
+use rune::{ChromeInsets, Cx, El, Side, Tx, col, icon, row, text};
 use rune_kit::shell::{
     TabItem, TabItemStatus, TabOrientation, TabOverflow, TabStrip, TearOutSpec, WindowTitlebar,
 };
@@ -224,7 +224,7 @@ pub(crate) fn tab_bar(
         .trailing_padding(8.0)
         .fill(c.page)
         .tabs(strip);
-    if let Some(indicator) = updater::update_indicator(s, k) {
+    if let Some(indicator) = updater::update_indicator(s, k, cx.is_reduced_motion()) {
         titlebar = titlebar.trailing(indicator);
     }
     titlebar.build(k).on_layout_tx(|s: &mut State, rect, tx| {
@@ -301,12 +301,8 @@ pub(crate) fn settings_button(s: &State, k: &Kit) -> El {
     let border = control_border(k);
     let mut button = row()
         .key("settings-button")
-        .role("button")
-        .label(t.settings)
         .help(t.settings)
         .help_side(Side::Right)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
         .pin(Some(10.0), None, None, Some(10.0))
         .w(32.0)
         .h(32.0)
@@ -316,14 +312,6 @@ pub(crate) fn settings_button(s: &State, k: &Kit) -> El {
         .border(1.0, border)
         .hover(c.hover)
         .press(c.pressed)
-        .on_press(|s: &mut State, tx: &mut Tx| {
-            if s.settings.is_some() {
-                s.close_settings(tx);
-            } else {
-                s.push_overlay_focus(OverlayKind::Settings, "settings-button", true);
-                s.open_settings();
-            }
-        })
         .child(
             icon(&SETTINGS_ICON, 16.0)
                 .color(if open { c.text_base } else { c.icon_muted })
@@ -333,7 +321,21 @@ pub(crate) fn settings_button(s: &State, k: &Kit) -> El {
     if !help_keys.is_empty() {
         button = button.help_keys(help_keys);
     }
-    k.focus_ring(button, 2.0, 2.0)
+    accessible_expandable_button(
+        button,
+        t.settings,
+        open,
+        true,
+        k,
+        |s: &mut State, tx: &mut Tx| {
+            if s.settings.is_some() {
+                s.close_settings(tx);
+            } else {
+                s.push_overlay_focus(OverlayKind::Settings, "settings-button", true);
+                s.open_settings();
+            }
+        },
+    )
 }
 
 pub(crate) fn mode_toggle(s: &State, document: &OpenDocument, lang: Language, k: &Kit) -> El {
@@ -353,12 +355,8 @@ pub(crate) fn mode_toggle(s: &State, document: &OpenDocument, lang: Language, k:
     let border = control_border(k);
     let mut button = row()
         .key("mode-toggle")
-        .role("button")
-        .label(label)
         .help(label)
         .help_side(Side::Left)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
         .pin(None, Some(10.0), Some(14.0), None)
         .w(32.0)
         .h(32.0)
@@ -368,7 +366,6 @@ pub(crate) fn mode_toggle(s: &State, document: &OpenDocument, lang: Language, k:
         .border(1.0, border)
         .hover(c.hover)
         .press(c.pressed)
-        .on_press(toggle_document_mode)
         .child(
             icon(glyph, 16.0)
                 .color(if source_mode {
@@ -382,7 +379,7 @@ pub(crate) fn mode_toggle(s: &State, document: &OpenDocument, lang: Language, k:
     if !help_keys.is_empty() {
         button = button.help_keys(help_keys);
     }
-    k.focus_ring(button, 2.0, 2.0)
+    accessible_toggle_button(button, label, source_mode, true, k, toggle_document_mode)
 }
 
 struct RailButtonSpec {
@@ -392,6 +389,7 @@ struct RailButtonSpec {
     glyph: &'static rune::Icon,
     glyph_size: f32,
     active: bool,
+    expandable: bool,
     enabled: bool,
 }
 
@@ -417,8 +415,6 @@ fn rail_icon_button(
     };
     let mut button = row()
         .key(spec.key)
-        .role("button")
-        .label(spec.label)
         .help(spec.label)
         .help_side(Side::Left)
         .w(32.0)
@@ -436,16 +432,14 @@ fn rail_icon_button(
     if !help_keys.is_empty() {
         button = button.help_keys(help_keys);
     }
-    if !spec.enabled {
-        return button.disabled(true);
+    if spec.enabled {
+        button = button.hover(c.hover).press(c.pressed);
     }
-    button = button
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .hover(c.hover)
-        .press(c.pressed)
-        .on_press(on_press);
-    k.focus_ring(button, 2.0, 2.0)
+    if spec.expandable {
+        accessible_expandable_button(button, spec.label, spec.active, spec.enabled, k, on_press)
+    } else {
+        accessible_button(button, spec.label, spec.enabled, k, on_press)
+    }
 }
 
 pub(crate) fn document_action_rail(
@@ -468,6 +462,7 @@ pub(crate) fn document_action_rail(
             glyph: &glyphs::SEARCH,
             glyph_size: 15.0,
             active: find_active,
+            expandable: true,
             enabled: true,
         },
         k,
@@ -492,6 +487,7 @@ pub(crate) fn document_action_rail(
             glyph: &REPLACE_ICON,
             glyph_size: 16.0,
             active: replace_active,
+            expandable: true,
             enabled: true,
         },
         k,
@@ -515,6 +511,7 @@ pub(crate) fn document_action_rail(
             glyph: &REFRESH_ICON,
             glyph_size: 16.0,
             active: false,
+            expandable: false,
             enabled: can_reload,
         },
         k,
@@ -542,12 +539,8 @@ pub(crate) fn outline_toggle(document: &OpenDocument, lang: Language, k: &Kit) -
     };
     let button = row()
         .key("outline-toggle")
-        .role("button")
-        .label(t.outline)
         .help(t.outline)
         .help_side(Side::Right)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
         .absolute(10.0, 10.0)
         .w(32.0)
         .h(32.0)
@@ -556,7 +549,19 @@ pub(crate) fn outline_toggle(document: &OpenDocument, lang: Language, k: &Kit) -
         .fill(fill)
         .hover(c.hover)
         .press(c.pressed)
-        .on_press(|s: &mut State, tx: &mut Tx| {
+        .child(
+            text("☰")
+                .font(k.ty.ui_medium)
+                .color(c.icon_muted)
+                .a11y_hidden(),
+        );
+    accessible_expandable_button(
+        button,
+        t.outline,
+        document.outline_open,
+        true,
+        k,
+        |s: &mut State, tx: &mut Tx| {
             s.outline_drag = None;
             s.reset_outline_minimap_state();
             if let Some(document) = s.active_document_mut() {
@@ -568,7 +573,6 @@ pub(crate) fn outline_toggle(document: &OpenDocument, lang: Language, k: &Kit) -
                     document.outline_open = !document.outline_open;
                 }
             }
-        })
-        .child(text("☰").font(k.ty.ui_medium).color(c.icon_muted));
-    k.focus_ring(button, 2.0, 2.0)
+        },
+    )
 }
