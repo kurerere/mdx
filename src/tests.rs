@@ -8138,7 +8138,7 @@ mod suite {
         });
         assert_eq!(rt.state.window_size, Some(DEFAULT_WINDOW_SIZE));
         assert!(rt.state.window_config_save_at.is_none());
-        assert!(settings::load_config_from(&cfg_path).is_none());
+        assert!(settings::load_config_from(&cfg_path).is_missing());
 
         // Dragging resize across multiple frames within 0.5s debounces disk writes.
         rt.frame(0.2);
@@ -8161,7 +8161,7 @@ mod suite {
             poll_app(s, tx.clock(), tx);
         });
         assert!(rt.state.window_config_save_at.is_some());
-        assert!(settings::load_config_from(&cfg_path).is_none());
+        assert!(settings::load_config_from(&cfg_path).is_missing());
 
         // Another resize resets the debounce timer.
         rt.update(|s, tx| {
@@ -8179,7 +8179,7 @@ mod suite {
         rt.update(|s, tx| {
             poll_app(s, tx.clock(), tx);
         });
-        assert!(settings::load_config_from(&cfg_path).is_none());
+        assert!(settings::load_config_from(&cfg_path).is_missing());
 
         // Advancing past debounce flushes to disk.
         rt.frame(0.25);
@@ -8188,7 +8188,9 @@ mod suite {
         });
         assert!(rt.state.window_config_save_at.is_none());
         rt.state.flush_config_sync();
-        let saved = settings::load_config_from(&cfg_path).expect("debounced config saved");
+        let saved = settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("debounced config saved");
         assert_eq!(saved.window_width, Some(1500.0));
         assert_eq!(saved.window_height, Some(950.0));
         assert!(!saved.window_maximized);
@@ -8264,7 +8266,9 @@ mod suite {
             poll_app(s, tx.clock(), tx);
         });
         rt.state.flush_config_sync();
-        let saved_max = settings::load_config_from(&cfg_path).expect("maximized config saved");
+        let saved_max = settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("maximized config saved");
         assert_eq!(
             startup_window_config(Some(&saved_max)),
             ((1320.0, 860.0), true)
@@ -8423,7 +8427,9 @@ mod suite {
         }
 
         // Persisted state should have cleared pending_changelog and updated last_seen_version.
-        let reloaded_cfg = settings::load_config_from(&cfg_path).expect("reload config");
+        let reloaded_cfg = settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("reload config");
         assert_eq!(reloaded_cfg.last_seen_version.as_deref(), Some("0.2.0"));
         assert_eq!(reloaded_cfg.pending_changelog, None);
 
@@ -10776,6 +10782,370 @@ let c = 3;
     }
 
     #[test]
+    fn settings_shortcuts_unbind_via_clear_button_and_backspace_delete() {
+        let dir =
+            std::env::temp_dir().join(format!("mdx-shortcuts-unbind-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.load_config(cfg_path.clone(), Some(tx));
+        });
+        rt.frame(1.0 / 60.0);
+
+        click(&mut rt, "settings-button");
+        click(&mut rt, "settings-nav-shortcuts");
+
+        // 1. Clicking Clear on a bound row stores "none", updates row to unset, and persists.
+        assert!(rt.find("shortcut-clear-reload").is_some());
+        click(&mut rt, "shortcut-clear-reload");
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Reload),
+            "none"
+        );
+        assert!(
+            rt.state
+                .shortcuts
+                .chord(crate::shortcuts::ShortcutAction::Reload)
+                .is_none()
+        );
+        assert!(rt.find("shortcut-clear-reload").is_none());
+        assert!(rt.find("shortcut-reset-reload").is_some());
+        let lang = rt.state.appearance.language;
+        let reload_label = crate::shortcuts::ShortcutAction::Reload.label(lang);
+        assert_eq!(
+            element_info(&rt, "shortcut-bind-reload").label.as_deref(),
+            Some(crate::i18n::shortcut_binding_label(lang, reload_label, &[]).as_str())
+        );
+
+        rt.state.flush_config_sync();
+        let mut reloaded = State::default();
+        reloaded.load_config(cfg_path.clone(), None);
+        assert_eq!(
+            reloaded
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Reload),
+            "none"
+        );
+        assert!(
+            reloaded
+                .shortcuts
+                .chord(crate::shortcuts::ShortcutAction::Reload)
+                .is_none()
+        );
+
+        // 2. Bare Backspace during recording clears the binding and exits recording.
+        click(&mut rt, "shortcut-reset-reload");
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Reload),
+            "mod+r"
+        );
+        click(&mut rt, "shortcut-bind-reload");
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Backspace,
+                mods: Mods::default(),
+            },
+        ));
+        assert_eq!(rt.state.settings.as_ref().unwrap().recording_shortcut, None);
+        assert!(rt.find("shortcut-invalid").is_none());
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Reload),
+            "none"
+        );
+
+        // 3. Bare Delete during recording also clears the binding and exits recording.
+        click(&mut rt, "shortcut-reset-reload");
+        click(&mut rt, "shortcut-bind-reload");
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Delete,
+                mods: Mods::default(),
+            },
+        ));
+        assert_eq!(rt.state.settings.as_ref().unwrap().recording_shortcut, None);
+        assert!(rt.find("shortcut-invalid").is_none());
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Reload),
+            "none"
+        );
+
+        // 4. Modified Backspace (Ctrl/Cmd+Backspace) still records as a chord.
+        click(&mut rt, "shortcut-bind-reload");
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Backspace,
+                mods: Mods {
+                    cmd: cfg!(target_os = "macos"),
+                    ctrl: !cfg!(target_os = "macos"),
+                    ..Mods::default()
+                },
+            },
+        ));
+        assert_eq!(rt.state.settings.as_ref().unwrap().recording_shortcut, None);
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Reload),
+            "mod+backspace"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_shortcuts_inline_errors_and_conflict_replace_and_swap() {
+        let dir = std::env::temp_dir().join(format!(
+            "mdx-shortcuts-conflict-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.load_config(cfg_path.clone(), Some(tx));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let cmd_mods = Mods {
+            cmd: cfg!(target_os = "macos"),
+            ctrl: !cfg!(target_os = "macos"),
+            ..Mods::default()
+        };
+
+        click(&mut rt, "settings-button");
+        click(&mut rt, "settings-nav-shortcuts");
+
+        // Scroll settings-content down to the bottom of the View group.
+        rt.update(|_, tx| tx.scroll_into_view_in("settings-content", "shortcut-row-open-settings"));
+        rt.frame(1.0 / 60.0);
+
+        // Start recording on the lowest row in the View group (OpenSettings).
+        click(&mut rt, "shortcut-bind-open-settings");
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("x".into()),
+                mods: Mods::default(),
+            },
+        ));
+        let row_info = element_info(&rt, "shortcut-row-open-settings");
+        let invalid_info = element_info(&rt, "shortcut-invalid");
+        assert!(
+            invalid_info.rect[1] >= row_info.rect[1] + row_info.rect[3] - 1.0
+                && invalid_info.rect[1] <= row_info.rect[1] + row_info.rect[3] + 24.0,
+            "inline invalid notice must render directly beneath the edited row: row={:?}, invalid={:?}",
+            row_info.rect,
+            invalid_info.rect
+        );
+        rt.update(|_, tx| tx.scroll_into_view_in("settings-content", "shortcut-invalid"));
+        rt.frame(1.0 / 60.0);
+        let invalid_visible = element_info(&rt, "shortcut-invalid");
+        assert!(invalid_visible.visible[3] > 0.0);
+
+        // Trigger a conflict with Find (mod+f) while OpenSettings is bound (mod+comma).
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('f'),
+                mods: cmd_mods,
+            },
+        ));
+        rt.update(|_, tx| tx.scroll_into_view_in("settings-content", "shortcut-conflict"));
+        rt.frame(1.0 / 60.0);
+        let row_info = element_info(&rt, "shortcut-row-open-settings");
+        let conflict_info = element_info(&rt, "shortcut-conflict");
+        assert!(
+            conflict_info.rect[1] >= row_info.rect[1] + row_info.rect[3] - 1.0
+                && conflict_info.rect[1] <= row_info.rect[1] + row_info.rect[3] + 24.0,
+            "inline conflict notice must render directly beneath the edited row: row={:?}, conflict={:?}",
+            row_info.rect,
+            conflict_info.rect
+        );
+        assert!(rt.find("shortcut-conflict-replace").is_some());
+        assert!(rt.find("shortcut-conflict-swap").is_some());
+
+        // Clicking Swap exchanges OpenSettings and Find bindings, clears error, and persists.
+        click(&mut rt, "shortcut-conflict-swap");
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::OpenSettings),
+            "mod+f"
+        );
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Find),
+            "mod+comma"
+        );
+        assert_eq!(rt.state.settings.as_ref().unwrap().recording_shortcut, None);
+        assert!(rt.find("shortcut-conflict").is_none());
+
+        rt.state.flush_config_sync();
+        let mut reloaded = State::default();
+        reloaded.load_config(cfg_path.clone(), None);
+        assert_eq!(
+            reloaded
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::OpenSettings),
+            "mod+f"
+        );
+        assert_eq!(
+            reloaded
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Find),
+            "mod+comma"
+        );
+
+        // Unbind OpenSettings, then trigger a conflict with Reload (mod+r): Swap must be hidden.
+        click(&mut rt, "shortcut-clear-open-settings");
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::OpenSettings),
+            "none"
+        );
+        click(&mut rt, "shortcut-bind-open-settings");
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('r'),
+                mods: cmd_mods,
+            },
+        ));
+        rt.update(|_, tx| tx.scroll_into_view_in("settings-content", "shortcut-conflict"));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("shortcut-conflict").is_some());
+        assert!(rt.find("shortcut-conflict-replace").is_some());
+        assert!(rt.find("shortcut-conflict-swap").is_none());
+
+        // Clicking Replace assigns mod+r to OpenSettings, unbinds Reload, clears error, and persists.
+        click(&mut rt, "shortcut-conflict-replace");
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::OpenSettings),
+            "mod+r"
+        );
+        assert_eq!(
+            rt.state
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Reload),
+            "none"
+        );
+        assert_eq!(rt.state.settings.as_ref().unwrap().recording_shortcut, None);
+        assert!(rt.find("shortcut-conflict").is_none());
+
+        rt.state.flush_config_sync();
+        let mut reloaded2 = State::default();
+        reloaded2.load_config(cfg_path.clone(), None);
+        assert_eq!(
+            reloaded2
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::OpenSettings),
+            "mod+r"
+        );
+        assert_eq!(
+            reloaded2
+                .shortcuts
+                .spec(crate::shortcuts::ShortcutAction::Reload),
+            "none"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toggle_outline_shortcut_works_and_appears_in_settings_and_tooltip() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.open_document_in_tab(OpenDocument::file(
+                "# Title\n\n## Section\n\nBody text.\n".to_owned(),
+                PathBuf::from("outline-shortcut.md"),
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let outline_btn = element_info(&rt, "outline-toggle");
+        assert!(
+            outline_btn.help.is_some(),
+            "outline-toggle must have tooltip help text"
+        );
+        assert!(
+            !rt.state
+                .shortcuts
+                .help_keys(crate::shortcuts::ShortcutAction::ToggleOutline)
+                .is_empty()
+        );
+
+        let outline_mods = Mods {
+            cmd: cfg!(target_os = "macos"),
+            ctrl: !cfg!(target_os = "macos"),
+            shift: true,
+            ..Mods::default()
+        };
+
+        // Press mod+shift+o to open outline in preview mode, then again to close it.
+        assert!(!open_document(&rt.state).outline_open);
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('o'),
+                mods: outline_mods,
+            },
+        ));
+        assert!(open_document(&rt.state).outline_open);
+
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('o'),
+                mods: outline_mods,
+            },
+        ));
+        assert!(!open_document(&rt.state).outline_open);
+
+        // From Source mode, pressing the outline shortcut opens outline in Source mode without switching modes.
+        rt.update(toggle_document_mode);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('o'),
+                mods: outline_mods,
+            },
+        ));
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+        assert!(open_document(&rt.state).outline_open);
+
+        // Verify the row appears under the View group in Settings -> Shortcuts.
+        click(&mut rt, "settings-button");
+        click(&mut rt, "settings-nav-shortcuts");
+        let mode_row = element_info(&rt, "shortcut-row-toggle-mode");
+        let outline_row = element_info(&rt, "shortcut-row-toggle-outline");
+        let zoom_row = element_info(&rt, "shortcut-row-zoom-in");
+        assert!(outline_row.rect[1] > mode_row.rect[1]);
+        assert!(outline_row.rect[1] < zoom_row.rect[1]);
+    }
+
+    #[test]
     fn blockquote_renders_left_border_instead_of_top_border() {
         let env = Env {
             system_dark: false,
@@ -12938,7 +13308,9 @@ let c = 3;
         }
         state.flush_config_sync();
 
-        let loaded = settings::load_config_from(&cfg_path).expect("final snapshot persisted");
+        let loaded = settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("final snapshot persisted");
         assert_eq!(loaded.outline_width, 219.0);
         assert!(
             state.config_write_count() >= 1 && state.config_write_count() < 20,
@@ -12963,7 +13335,9 @@ let c = 3;
         state.persist_config();
         state.flush_config_sync();
         assert_eq!(state.config_write_count(), 1);
-        let saved = settings::load_config_from(&cfg_path).expect("saved dark theme");
+        let saved = settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("saved dark theme");
         assert_eq!(saved.theme, Theme::Dark);
 
         // Loading an unchanged config and running close/quit handlers performs 0 disk writes.
@@ -13015,7 +13389,9 @@ let c = 3;
         assert_eq!(state.config_write_count(), 1);
         let expected_recent: Vec<PathBuf> = files.iter().rev().take(5).cloned().collect();
         assert_eq!(state.recent, expected_recent);
-        let loaded = settings::load_config_from(&cfg_path).expect("batched config saved");
+        let loaded = settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("batched config saved");
         assert_eq!(loaded.recent, expected_recent);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -13054,7 +13430,9 @@ let c = 3;
 
         assert_eq!(rt.state.config_write_count(), 1);
         let expected_recent: Vec<PathBuf> = files.iter().rev().take(5).cloned().collect();
-        let loaded = settings::load_config_from(&cfg_path).expect("batched external config saved");
+        let loaded = settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("batched external config saved");
         assert_eq!(loaded.recent, expected_recent);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -13079,10 +13457,310 @@ let c = 3;
         state.flush_config_sync();
 
         assert_eq!(state.config_write_count(), 1);
-        let loaded = settings::load_config_from(&cfg_path).expect("relaunch config flushed");
+        let loaded = settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("relaunch config flushed");
         assert_eq!(loaded.pending_changelog, Some(pending));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_write_failure_shows_banner_preserves_last_persisted_and_retries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_dir = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfg_dir).expect("create cfg dir");
+        let cfg_path = cfg_dir.join("config.json");
+
+        // Start with a valid persisted Light config.
+        let initial_cfg = settings::PersistedConfig::default();
+        settings::save_config_to(&cfg_path, &initial_cfg).expect("save initial config");
+
+        let mut state = State::default();
+        state.load_config(cfg_path.clone(), None);
+        let initial_persisted = state.last_persisted_config.clone();
+        assert!(initial_persisted.is_some());
+        assert!(state.config_alert.is_none());
+
+        let mut rt = Runtime::new(
+            state,
+            view,
+            DEFAULT_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+
+        // Simulate an unwritable config location.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&cfg_dir, std::fs::Permissions::from_mode(0o555))
+                .expect("make cfg dir read-only");
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::remove_file(&cfg_path).expect("remove initial config");
+            std::fs::create_dir_all(&cfg_path).expect("replace config.json with directory");
+        }
+
+        // Set a document error too so we verify config_alert does not overwrite State.error.
+        rt.update(|s, _| {
+            s.error = Some("Document load failed".to_owned());
+            s.appearance.theme = Theme::Dark;
+            s.persist_config();
+            s.config_writer.flush();
+        });
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Verify failure surfaced without overwriting State.error or last_persisted_config.
+        assert_eq!(rt.state.error.as_deref(), Some("Document load failed"));
+        assert_eq!(rt.state.last_persisted_config, initial_persisted);
+        assert!(matches!(
+            rt.state.config_alert,
+            Some(ConfigAlert::SaveFailed { .. })
+        ));
+        assert!(rt.find("error-bar").is_some());
+        let bar_zh = element_info(&rt, "config-alert-bar");
+        assert_eq!(bar_zh.role, "alert");
+        assert!(!bar_zh.focusable);
+        assert!(
+            bar_zh
+                .label
+                .as_deref()
+                .is_some_and(|l| l.contains("无法保存设置")),
+            "expected Zh save error message, got {:?}",
+            bar_zh.label
+        );
+        assert!(rt.find("config-alert-retry").is_some());
+        assert!(rt.find("config-alert-dismiss").is_some());
+
+        // Switching to English localizes the banner.
+        rt.update(|s, _| s.appearance.language = Language::En);
+        rt.frame(1.0 / 60.0);
+        let bar_en = element_info(&rt, "config-alert-bar");
+        assert!(
+            bar_en
+                .label
+                .as_deref()
+                .is_some_and(|l| l.contains("Failed to save settings")),
+            "expected En save error message, got {:?}",
+            bar_en.label
+        );
+
+        // A subsequent persist_config with the same config retries instead of returning early.
+        let writes_before = rt.state.config_write_count();
+        rt.update(|s, _| {
+            s.persist_config();
+            s.config_writer.flush();
+        });
+        rt.update(|s, tx| {
+            poll_app(s, tx.clock(), tx);
+        });
+        assert_eq!(rt.state.config_write_count(), writes_before + 1);
+        assert_eq!(rt.state.last_persisted_config, initial_persisted);
+
+        // Restore write permissions and click Retry in the banner.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&cfg_dir, std::fs::Permissions::from_mode(0o755))
+                .expect("restore cfg dir permissions");
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::remove_dir_all(&cfg_path).expect("remove blocking directory");
+        }
+
+        click(&mut rt, "config-alert-retry");
+        rt.update(|s, _| s.config_writer.flush());
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.state.config_alert.is_none());
+        assert!(rt.find("config-alert-bar").is_none());
+        assert_eq!(rt.state.error.as_deref(), Some("Document load failed"));
+        let saved = settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("config persisted after retry");
+        assert_eq!(saved.theme, Theme::Dark);
+        assert_eq!(saved.language, Language::En);
+        assert_eq!(
+            rt.state
+                .last_persisted_config
+                .as_ref()
+                .map(|c| (c.theme, c.language)),
+            Some((Theme::Dark, Language::En))
+        );
+    }
+
+    #[test]
+    fn startup_corrupt_config_creates_backup_loads_defaults_and_shows_warning_banner() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        let corrupt_payload = "{ \"theme\": \"dark\", broken json";
+        std::fs::write(&cfg_path, corrupt_payload).expect("write corrupt config");
+
+        let mut state = State::default();
+        state.load_config(cfg_path.clone(), None);
+
+        assert_eq!(state.appearance.theme, Theme::Light);
+        assert_eq!(state.appearance.language, Language::Zh);
+        assert!(state.last_persisted_config.is_none());
+
+        let backup_path = match &state.config_alert {
+            Some(ConfigAlert::StartupLoadFailed {
+                issue: ConfigLoadIssue::Corrupt,
+                backup_path: Some(bp),
+                ..
+            }) => bp.clone(),
+            other => panic!("expected StartupLoadFailed::Corrupt with backup, got {other:?}"),
+        };
+        assert!(backup_path.exists(), "backup file must exist on disk");
+        assert_eq!(
+            std::fs::read_to_string(&backup_path).expect("read backup"),
+            corrupt_payload
+        );
+
+        // Even after a subsequent config write succeeds (e.g., startup changelog check),
+        // the startup backup warning banner remains visible until dismissed.
+        state.consume_startup_changelog("0.1.0");
+        state.flush_config_sync();
+        assert!(matches!(
+            state.config_alert,
+            Some(ConfigAlert::StartupLoadFailed {
+                issue: ConfigLoadIssue::Corrupt,
+                ..
+            })
+        ));
+
+        let mut rt = Runtime::new(
+            state,
+            view,
+            DEFAULT_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+
+        let bar_zh = element_info(&rt, "config-alert-bar");
+        assert_eq!(bar_zh.role, "alert");
+        assert!(!bar_zh.focusable);
+        let backup_display = backup_path.display().to_string();
+        assert!(
+            bar_zh
+                .label
+                .as_deref()
+                .is_some_and(|l| l.contains("配置文件已损坏") && l.contains(&backup_display)),
+            "expected Zh corrupt backup warning naming backup path, got {:?}",
+            bar_zh.label
+        );
+        assert!(rt.find("config-alert-dismiss").is_some());
+
+        rt.update(|s, _| s.appearance.language = Language::En);
+        rt.frame(1.0 / 60.0);
+        let bar_en = element_info(&rt, "config-alert-bar");
+        assert!(
+            bar_en.label.as_deref().is_some_and(
+                |l| l.contains("Settings file was corrupted") && l.contains(&backup_display)
+            ),
+            "expected En corrupt backup warning naming backup path, got {:?}",
+            bar_en.label
+        );
+
+        click(&mut rt, "config-alert-dismiss");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.config_alert.is_none());
+        assert!(rt.find("config-alert-bar").is_none());
+    }
+
+    #[test]
+    fn startup_missing_config_loads_defaults_silently_without_backup_or_banner() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+
+        let mut state = State::default();
+        state.load_config(cfg_path, None);
+
+        assert_eq!(state.appearance.theme, Theme::Light);
+        assert!(state.config_alert.is_none());
+        assert!(state.last_persisted_config.is_none());
+        assert_eq!(
+            std::fs::read_dir(dir.path()).expect("read dir").count(),
+            0,
+            "missing config must not create any backup file"
+        );
+
+        let mut rt = Runtime::new(
+            state,
+            view,
+            DEFAULT_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        assert!(rt.find("config-alert-bar").is_none());
+    }
+
+    #[test]
+    fn startup_unreadable_config_loads_defaults_and_shows_unreadable_warning() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        std::fs::create_dir_all(&cfg_path).expect("create directory at config.json");
+
+        let mut state = State::default();
+        state.load_config(cfg_path, None);
+
+        assert!(matches!(
+            state.config_alert,
+            Some(ConfigAlert::StartupLoadFailed {
+                issue: ConfigLoadIssue::Unreadable,
+                ..
+            })
+        ));
+
+        let mut rt = Runtime::new(
+            state,
+            view,
+            DEFAULT_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        let bar_zh = element_info(&rt, "config-alert-bar");
+        assert!(
+            bar_zh
+                .label
+                .as_deref()
+                .is_some_and(|l| l.contains("无法读取配置文件")),
+            "expected Zh unreadable warning, got {:?}",
+            bar_zh.label
+        );
+
+        rt.update(|s, _| s.appearance.language = Language::En);
+        rt.frame(1.0 / 60.0);
+        let bar_en = element_info(&rt, "config-alert-bar");
+        assert!(
+            bar_en
+                .label
+                .as_deref()
+                .is_some_and(|l| l.contains("Settings file could not be read")),
+            "expected En unreadable warning, got {:?}",
+            bar_en.label
+        );
     }
 
     #[test]
@@ -15541,7 +16219,9 @@ let c = 3;
         assert!(expected_scale > 1.0);
 
         rt.update(|s, _| s.flush_config_sync());
-        let loaded = settings::load_config_from(&cfg_path).expect("config saved");
+        let loaded = settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("config saved");
         assert!((loaded.text_scale - expected_scale).abs() < 1e-4);
 
         // Relaunch restores persisted scale.
@@ -16098,16 +16778,6 @@ let c = 3;
             assert!(numbered_h6.contains(t.slash_ordered_list));
             assert!(numbered_h6.contains(t.heading6));
         }
-
-        // Verify state suffix helper works for both languages.
-        assert_eq!(
-            crate::i18n::label_with_state(Language::En, "Bold", crate::i18n::EN.state_pressed),
-            "Bold (pressed)"
-        );
-        assert_eq!(
-            crate::i18n::label_with_state(Language::Zh, "粗体", crate::i18n::ZH.state_pressed),
-            "粗体（已按下）"
-        );
     }
 
     #[test]
@@ -18956,7 +19626,9 @@ let c = 3;
         assert_eq!(rt.state.outline_width, OUTLINE_PANEL_WIDTH + 16.0);
 
         rt.state.flush_config_sync();
-        let saved = settings::load_config_from(&cfg_path).expect("saved outline width");
+        let saved = settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("saved outline width");
         assert_eq!(saved.outline_width, OUTLINE_PANEL_WIDTH + 16.0);
 
         rt.key(KeyEvent {
@@ -22501,7 +23173,7 @@ Tail paragraph
         rt.update(|s, tx| {
             s.apply_loaded_config(
                 std::env::temp_dir().join("mdx-test-scale-config.toml"),
-                Some(cfg.clone()),
+                crate::settings::ConfigLoadOutcome::Loaded(Box::new(cfg.clone())),
                 Some(tx),
             );
         });

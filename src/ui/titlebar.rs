@@ -624,7 +624,7 @@ pub(crate) fn document_action_rail(
         .child(reload_btn)
 }
 
-pub(crate) fn outline_toggle(document: &OpenDocument, lang: Language, k: &Kit) -> El {
+pub(crate) fn outline_toggle(s: &State, document: &OpenDocument, lang: Language, k: &Kit) -> El {
     let t = strings(lang);
     let c = &k.c;
     let fill = if document.outline_open {
@@ -632,7 +632,7 @@ pub(crate) fn outline_toggle(document: &OpenDocument, lang: Language, k: &Kit) -
     } else {
         k.alpha(c.page, 0.88)
     };
-    let button = row()
+    let mut button = row()
         .key("outline-toggle")
         .help(t.outline)
         .help_side(Side::Right)
@@ -650,21 +650,18 @@ pub(crate) fn outline_toggle(document: &OpenDocument, lang: Language, k: &Kit) -
                 .color(c.icon_muted)
                 .a11y_hidden(),
         );
+    let help_keys = s.shortcuts.help_keys(ShortcutAction::ToggleOutline);
+    if !help_keys.is_empty() {
+        button = button.help_keys(help_keys);
+    }
     accessible_expandable_button(
         button,
         t.outline,
         document.outline_open,
         true,
         k,
-        |s: &mut State, _tx: &mut Tx| {
-            s.outline_drag = None;
-            s.reset_outline_minimap_state();
-            if let Some(document) = s.active_document_mut() {
-                document.outline_open = !document.outline_open;
-                if document.outline_open && document.mode == DocumentMode::Source {
-                    document.refresh_source_headings();
-                }
-            }
+        |s: &mut State, tx: &mut Tx| {
+            crate::input::toggle_outline(s, tx);
         },
     )
 }
