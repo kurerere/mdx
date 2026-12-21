@@ -19078,7 +19078,7 @@ let c = 3;
 
     #[test]
     fn clipboard_png_paste_error_parity_untitled_and_unwritable_dir() {
-        // 1. Untitled document: fails synchronously without spawning background worker.
+        // 1. Untitled document: stages PNG asynchronously via background worker with no save-first error.
         let mut rt = runtime();
         rt.update(|s, _| {
             let mut doc = OpenDocument::new("Draft".to_owned(), DocumentOrigin::Untitled);
@@ -19094,20 +19094,28 @@ let c = 3;
         rt.paste_content(rune::ClipboardContent::new("").with_image(synthetic_clipboard_png(64)));
         rt.frame(1.0 / 60.0);
         assert!(
-            !rt.state.image_save_worker.has_worker(),
-            "untitled document paste must not spawn background image-save worker"
+            rt.state.image_save_worker.has_worker(),
+            "untitled document paste should stage PNG on background image-save worker"
         );
-        assert_eq!(
-            rt.state.errors.items().first().map(|item| {
-                crate::i18n::app_error_message(rt.state.appearance.language, &item.error)
-            }),
-            Some(
-                crate::i18n::strings(rt.state.appearance.language)
-                    .paste_image_save_first
-                    .to_owned()
-            )
+        rt.state.image_save_worker.flush();
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.errors.is_empty(),
+            "untitled document paste must not show paste_image_save_first error, got {:?}",
+            rt.state.errors
         );
-        assert_eq!(open_document(&rt.state).markdown_text(), "Draft");
+        assert!(
+            !open_document(&rt.state).staged_assets_dirs.is_empty(),
+            "untitled document should retain its staged temp directory"
+        );
+        let staged_md = open_document(&rt.state).markdown_text();
+        assert!(
+            staged_md.contains("Draft![paste-"),
+            "expected staged markdown image link appended to Draft, got {staged_md:?}"
+        );
 
         // 2. Unwritable assets path: worker returns I/O error asynchronously, text unchanged.
         let dir = tempfile::tempdir().expect("tempdir");
@@ -20035,7 +20043,7 @@ let c = 3;
     }
 
     #[test]
-    fn outline_header_width_buttons_clamp_and_disable_at_bounds() {
+    fn outline_header_omits_width_buttons_while_resize_handle_works() {
         let mut rt = runtime();
         rt.update(|s, _| {
             s.appearance.language = Language::En;
@@ -20045,70 +20053,161 @@ let c = 3;
             rt.frame(1.0 / 60.0);
         }
 
-        let narrower = element_info(&rt, "outline-narrower");
-        let wider = element_info(&rt, "outline-wider");
-        let reset = element_info(&rt, "outline-reset-width");
-        assert_eq!(narrower.label.as_deref(), Some("Narrower outline"));
-        assert_eq!(wider.label.as_deref(), Some("Wider outline"));
-        assert_eq!(reset.label.as_deref(), Some("Reset outline width"));
-        assert!(narrower.rect[2] >= MIN_TARGET_SIZE && narrower.rect[3] >= MIN_TARGET_SIZE);
-        assert!(wider.rect[2] >= MIN_TARGET_SIZE && wider.rect[3] >= MIN_TARGET_SIZE);
-        assert!(reset.rect[2] >= MIN_TARGET_SIZE && reset.rect[3] >= MIN_TARGET_SIZE);
-        assert!(!narrower.disabled);
-        assert!(!wider.disabled);
+        assert!(rt.find("outline-narrower").is_none());
+        assert!(rt.find("outline-wider").is_none());
+        assert!(rt.find("outline-reset-width").is_none());
+        assert!(rt.find("outline-resize-handle").is_some());
 
-        // Click Wider and Narrower.
-        click(&mut rt, "outline-wider");
+        // Keyboard resize on outline-resize-handle still adjusts and resets width.
+        rt.update(|_, tx| tx.focus("outline-resize-handle", true));
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Right,
+            mods: Mods::default(),
+        });
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.outline_width, OUTLINE_PANEL_WIDTH + 16.0);
 
-        click(&mut rt, "outline-narrower");
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.outline_width, OUTLINE_PANEL_WIDTH);
+    }
 
-        // Clamp to minimum -> Narrower becomes disabled.
-        rt.update(|s, _| s.outline_width = OUTLINE_MIN_WIDTH + 8.0);
+    #[test]
+    fn outline_toggle_shortcut_works_in_preview_and_source_modes() {
+        let mut rt = runtime();
         rt.frame(1.0 / 60.0);
-        click(&mut rt, "outline-narrower");
-        rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.outline_width, OUTLINE_MIN_WIDTH);
-        assert!(element_info(&rt, "outline-narrower").disabled);
-        assert!(!element_info(&rt, "outline-wider").disabled);
 
-        // Reset restores default width.
-        click(&mut rt, "outline-reset-width");
-        rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.outline_width, OUTLINE_PANEL_WIDTH);
-
-        // Clamp to maximum -> Wider becomes disabled.
-        let body_w = rt
-            .presented("document-body")
-            .map(|(r, _)| r[2])
-            .unwrap_or(DEFAULT_WINDOW_WIDTH);
-        let max_w = outline_max_width(body_w);
-        rt.update(|s, _| s.outline_width = max_w - 8.0);
-        rt.frame(1.0 / 60.0);
-        click(&mut rt, "outline-wider");
-        rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.outline_width, max_w);
-        assert!(element_info(&rt, "outline-wider").disabled);
-        assert!(!element_info(&rt, "outline-narrower").disabled);
-
-        // Verify Chinese labels.
-        rt.update(|s, _| s.appearance.language = Language::Zh);
-        rt.frame(1.0 / 60.0);
-        assert_eq!(
-            element_info(&rt, "outline-narrower").label.as_deref(),
-            Some("收窄大纲")
+        let toggle = element_info(&rt, "outline-toggle");
+        assert!(toggle.rect[2] >= 32.0 && toggle.rect[3] >= 32.0);
+        assert!(!rt.state.sidebar_open);
+        assert!(
+            !rt.state
+                .shortcuts
+                .help_keys(crate::shortcuts::ShortcutAction::ToggleOutline)
+                .is_empty()
         );
+
+        let mod_shift_o = KeyEvent {
+            key: Key::Command('o'),
+            mods: Mods {
+                cmd: cfg!(target_os = "macos"),
+                ctrl: !cfg!(target_os = "macos"),
+                shift: true,
+                ..Mods::default()
+            },
+        };
+
+        // In Preview mode, mod+shift+o opens and closes the outline.
+        rt.update(|s, tx| {
+            assert!(handle_key(s, &mod_shift_o, tx));
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.sidebar_open);
         assert_eq!(
-            element_info(&rt, "outline-wider").label.as_deref(),
-            Some("加宽大纲")
+            rt.state.sidebar_mode,
+            crate::folder_tree::SidebarMode::Outline
         );
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Preview);
+
+        rt.update(|s, tx| {
+            assert!(handle_key(s, &mod_shift_o, tx));
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.sidebar_open);
+
+        // In Source mode, mod+shift+o switches to Preview mode and opens the outline.
+        rt.update(|s, _| toggle_document_mode(s));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+        assert!(!rt.state.sidebar_open);
+
+        rt.update(|s, tx| {
+            assert!(handle_key(s, &mod_shift_o, tx));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Preview);
+        assert!(rt.state.sidebar_open);
         assert_eq!(
-            element_info(&rt, "outline-reset-width").label.as_deref(),
-            Some("重置大纲宽度")
+            rt.state.sidebar_mode,
+            crate::folder_tree::SidebarMode::Outline
         );
+    }
+
+    #[test]
+    fn find_replace_bar_does_not_overlap_outline_at_min_window_size() {
+        for (text_scale, replace_open) in [(1.0_f32, false), (1.0, true), (1.25, true), (1.5, true)]
+        {
+            let mut rt = Runtime::new(
+                State::default(),
+                view,
+                MIN_WINDOW_SIZE,
+                Env {
+                    system_dark: false,
+                    scale: 1.0,
+                },
+            );
+            rt.set_system_text_scale(text_scale);
+            rt.update(|s, tx| {
+                s.appearance.language = Language::En;
+                s.tabs = vec![Tab::document(
+                    1,
+                    OpenDocument::new(TEST_SAMPLE.to_owned(), DocumentOrigin::Untitled),
+                )];
+                s.active = 0;
+                s.sidebar_open = true;
+                s.sidebar_mode = crate::folder_tree::SidebarMode::Outline;
+                if let Some(doc) = s.active_document_mut() {
+                    doc.open_find_replace(replace_open, tx);
+                }
+            });
+            for _ in 0..15 {
+                rt.frame(1.0 / 60.0);
+            }
+
+            let panel = element_info(&rt, "outline-panel");
+            let divider = element_info(&rt, "outline-divider");
+            let bar = element_info(&rt, "find-replace-bar");
+            let rail = element_info(&rt, "document-action-rail");
+            let find_input = element_info(&rt, "find-input");
+
+            assert_in_viewport(&bar, MIN_WINDOW_SIZE);
+            assert!(
+                bar.rect[0] >= panel.rect[0] + panel.rect[2],
+                "find-replace-bar must not overlap outline-panel (scale={text_scale}, replace={replace_open}): bar={:?}, panel={:?}",
+                bar.rect,
+                panel.rect
+            );
+            assert!(
+                bar.rect[0] >= divider.rect[0] + divider.rect[2] + 11.5,
+                "find-replace-bar must stay clear of outline-divider (scale={text_scale}, replace={replace_open}): bar={:?}, divider={:?}",
+                bar.rect,
+                divider.rect
+            );
+            assert!(
+                bar.rect[0] + bar.rect[2] <= rail.rect[0] - 2.0,
+                "find-replace-bar must stay clear of document-action-rail (scale={text_scale}, replace={replace_open}): bar={:?}, rail={:?}",
+                bar.rect,
+                rail.rect
+            );
+            assert!(
+                find_input.rect[2] > 0.0 && find_input.rect[3] > 0.0,
+                "find-input must remain usable (scale={text_scale}, replace={replace_open}): rect={:?}",
+                find_input.rect
+            );
+            if replace_open {
+                let replace_input = element_info(&rt, "replace-input");
+                assert_in_viewport(&replace_input, MIN_WINDOW_SIZE);
+                assert!(
+                    replace_input.rect[2] > 0.0 && replace_input.rect[3] > 0.0,
+                    "replace-input must remain usable (scale={text_scale}): rect={:?}",
+                    replace_input.rect
+                );
+            }
+        }
     }
 
     #[test]
@@ -24704,6 +24803,579 @@ Tail paragraph
         }
     }
 
+    fn decode_test_b64(input: &str) -> Vec<u8> {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = Vec::new();
+        let mut buf = 0u32;
+        let mut bits = 0u8;
+        for b in input.bytes() {
+            if b == b'=' || b.is_ascii_whitespace() {
+                continue;
+            }
+            let val = TABLE.iter().position(|&c| c == b).expect("valid b64") as u32;
+            buf = (buf << 6) | val;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push(((buf >> bits) & 0xFF) as u8);
+            }
+        }
+        out
+    }
+
+    const TEST_PNG_64X48_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAEAAAAAwCAIAAAAuKetIAAAAU0lEQVR4nO3PQQ3AIADAQEANEhGLmIngcVnSU9DOfe74s6UDXjWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaB9pEgB3E2WCYUAAAAASUVORK5CYII=";
+    const TEST_JPEG_64X48_B64: &str = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAwAEADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDKooor7g+UCiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooA//9k=";
+    const TEST_WEBP_64X48_B64: &str = "UklGRlIAAABXRUJQVlA4IEYAAAAwBACdASpAADAAPm02mEkkIyKhIqgAgA2JZwB2APwAACAfwH082pp8GYAA/pxHn//6En4JPwSfun///mCV+QbtFtiAAAAA";
+
+    #[test]
+    fn image_block_parser_and_block_store_parity_standalone_reference_and_inline_prose() {
+        let md = "\
+# Gallery
+
+![Local diagram](assets/diagram.png)
+
+![Reference shot][shot]
+
+See ![inline icon](icons/star.png) inside a prose sentence.
+
+[shot]: assets/ref.webp \"Reference title\"
+";
+        let mut next_id = 1u64;
+        let (blocks, _ref_defs) = crate::rich_md::markdown_to_blocks(md, &mut next_id);
+        let mut store_next_id = 1u64;
+        let mut store =
+            crate::doc_store::BlockStore::from_markdown(md.to_owned(), &mut store_next_id);
+
+        assert_eq!(
+            blocks.len(),
+            4,
+            "expected heading + 2 standalone images + 1 prose paragraph"
+        );
+        assert_eq!(store.len(), blocks.len());
+
+        assert!(matches!(
+            &blocks[1],
+            EditorBlock::Image { alt, url, .. }
+            if alt == "Local diagram" && url == "assets/diagram.png"
+        ));
+        assert!(matches!(
+            &blocks[2],
+            EditorBlock::Image { alt, url, title, .. }
+            if alt == "Reference shot"
+                && url == "assets/ref.webp"
+                && title.as_deref() == Some("Reference title")
+        ));
+        assert!(
+            matches!(
+                &blocks[3],
+                EditorBlock::Rich { edit, .. }
+                if edit.text.contains("![inline icon](icons/star.png)")
+            ),
+            "inline images inside prose must remain editable inside EditorBlock::Rich"
+        );
+
+        // Verify BlockStore materialization parity with markdown_to_blocks.
+        for i in 0..blocks.len() {
+            let store_block = store.materialize_mut(i).expect("block exists");
+            assert_eq!(
+                crate::rich_md::blocks_to_markdown(std::slice::from_ref(store_block), ""),
+                crate::rich_md::blocks_to_markdown(&blocks[i..=i], ""),
+                "BlockStore and markdown_to_blocks must match at block {i}"
+            );
+        }
+
+        // Verify round-trip fidelity of inline prose image.
+        let serialized = store.to_markdown();
+        assert!(serialized.contains("![Local diagram](assets/diagram.png)"));
+        assert!(serialized.contains("See ![inline icon](icons/star.png) inside a prose sentence."));
+    }
+
+    #[test]
+    fn image_block_preview_renders_local_png_jpeg_webp_and_updates_virtualized_height() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let assets = dir.path().join("assets");
+        std::fs::create_dir_all(&assets).expect("mkdir assets");
+        std::fs::write(assets.join("one.png"), decode_test_b64(TEST_PNG_64X48_B64)).expect("png");
+        std::fs::write(assets.join("two.jpg"), decode_test_b64(TEST_JPEG_64X48_B64)).expect("jpg");
+        std::fs::write(
+            assets.join("three.webp"),
+            decode_test_b64(TEST_WEBP_64X48_B64),
+        )
+        .expect("webp");
+
+        let md = "\
+![PNG diagram](assets/one.png)
+
+![JPEG photo](assets/two.jpg)
+
+![WebP graphic](assets/three.webp)
+";
+        let doc_path = dir.path().join("gallery.md");
+        std::fs::write(&doc_path, md).expect("write doc");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let mut doc = OpenDocument::file(md.to_owned(), doc_path.clone());
+            doc.switch_to_preview();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+
+        // Initial frame queues async loads and shows loading placeholders without blocking.
+        rt.frame(1.0 / 60.0);
+        let initial_h = open_document(&rt.state).cached_row_heights[0];
+        for _ in 0..3 {
+            rt.state.image_loader.flush();
+            rt.update(|s, tx| {
+                let _ = poll_app(s, tx.clock(), tx);
+            });
+            rt.frame(1.0 / 60.0);
+        }
+
+        let decoded_h = open_document(&rt.state).cached_row_heights[0];
+        assert!(
+            (decoded_h - initial_h).abs() > 1.0,
+            "expected virtualized row height to update from placeholder ({initial_h}) to decoded intrinsic height ({decoded_h})"
+        );
+
+        let id0 = open_document(&rt.state).blocks.id_at(0).unwrap();
+        let id1 = open_document(&rt.state).blocks.id_at(1).unwrap();
+        let id2 = open_document(&rt.state).blocks.id_at(2).unwrap();
+        for (id, alt) in [
+            (id0, "PNG diagram"),
+            (id1, "JPEG photo"),
+            (id2, "WebP graphic"),
+        ] {
+            let key = format!("image-pixels-{id}");
+            assert!(
+                rt.find(&key).is_some(),
+                "expected rendered image node {key} for {alt}"
+            );
+            let node = element_info(&rt, &key);
+            assert_eq!(node.role, "img");
+            assert_eq!(node.label.as_deref(), Some(alt));
+        }
+    }
+
+    #[test]
+    fn image_block_preview_async_remote_fetch_shows_loading_then_renders_and_blocks_http_by_default()
+     {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // 1. Default policy rejects insecure http:// URLs immediately with fallback card.
+        let mut rt_http = runtime();
+        rt_http.update(|s, _| {
+            let mut doc = OpenDocument::new(
+                "![Insecure](http://example.com/blocked.png)\n".to_owned(),
+                DocumentOrigin::Untitled,
+            );
+            doc.switch_to_preview();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt_http.frame(1.0 / 60.0);
+        let blocked_id = open_document(&rt_http.state).blocks.id_at(0).unwrap();
+        assert!(
+            rt_http.find(&format!("image-error-{blocked_id}")).is_some(),
+            "insecure http:// URL should render fallback error card under default HTTPS-only policy"
+        );
+
+        // 2. Valid remote fetch shows loading placeholder while delayed, then renders decoded image.
+        let png_bytes = decode_test_b64(TEST_PNG_64X48_B64);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 512];
+                while req_buf.len() < 8192 {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    png_bytes.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&png_bytes);
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        });
+
+        let remote_url = format!("http://{addr}/banner.png");
+        let md = format!("![Remote banner]({remote_url})\n");
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.image_loader
+                .set_policy(crate::image_loader::RemoteImagePolicy {
+                    allow_http: true,
+                    ..crate::image_loader::RemoteImagePolicy::default()
+                });
+            s.image_loader
+                .set_artificial_delay(Some(std::time::Duration::from_millis(60)));
+            let mut doc = OpenDocument::new(md, DocumentOrigin::Untitled);
+            doc.switch_to_preview();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+        let id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        assert!(
+            rt.find(&format!("image-loading-{id}")).is_some(),
+            "remote image should display loading placeholder while background fetch is in flight"
+        );
+
+        rt.state.image_loader.flush();
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt.frame(1.0 / 60.0);
+        server.join().expect("join server");
+
+        assert!(
+            rt.find(&format!("image-pixels-{id}")).is_some(),
+            "remote image should render once async fetch & decode completes"
+        );
+    }
+
+    #[test]
+    fn image_block_preview_broken_image_shows_accessible_fallback_while_document_stays_editable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc_path = dir.path().join("broken.md");
+        let md = "![Missing chart](assets/missing-chart.png)\n\nEditable paragraph\n";
+        std::fs::write(&doc_path, md).expect("write doc");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let mut doc = OpenDocument::file(md.to_owned(), doc_path.clone());
+            doc.switch_to_preview();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+        rt.state.image_loader.flush();
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let img_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        let err_key = format!("image-error-{img_id}");
+        assert!(
+            rt.find(&err_key).is_some(),
+            "broken image should render fallback card"
+        );
+        let err_node = element_info(&rt, &err_key);
+        let err_label = err_node.label.as_deref().unwrap_or("");
+        assert!(
+            err_label.contains("Missing chart") && err_label.contains("assets/missing-chart.png"),
+            "accessible fallback label should contain alt text and URL, got {err_label:?}"
+        );
+
+        // Rest of the document remains editable.
+        let para_id = open_document(&rt.state).blocks.id_at(1).unwrap();
+        click(&mut rt, &format!("rich-block-{para_id}"));
+        rt.frame(1.0 / 60.0);
+        for ch in " works".chars() {
+            dispatch_key(
+                &mut rt,
+                KeyEvent {
+                    key: Key::Text(ch.to_string()),
+                    mods: Mods::default(),
+                },
+            );
+        }
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("Editable paragraph works"),
+            "document should remain editable next to a broken image, got {:?}",
+            open_document(&rt.state).markdown_text()
+        );
+    }
+
+    #[test]
+    fn image_block_preview_inline_editor_updates_alt_url_with_undo_redo_and_escape_enter() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let assets = dir.path().join("assets");
+        std::fs::create_dir_all(&assets).expect("mkdir assets");
+        std::fs::write(assets.join("a.png"), decode_test_b64(TEST_PNG_64X48_B64)).expect("a.png");
+        std::fs::write(assets.join("b.png"), decode_test_b64(TEST_PNG_64X48_B64)).expect("b.png");
+        let doc_path = dir.path().join("edit.md");
+        let initial_md = "![Old alt](assets/a.png)\n";
+        std::fs::write(&doc_path, initial_md).expect("write doc");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let mut doc = OpenDocument::file(initial_md.to_owned(), doc_path.clone());
+            doc.switch_to_preview();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+        rt.state.image_loader.flush();
+        rt.update(|s, tx| {
+            let _ = poll_app(s, tx.clock(), tx);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let img_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        // Click image block to open inline editor bar.
+        click(&mut rt, &format!("rich-image-{img_id}"));
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.find(&format!("image-alt-input-{img_id}")).is_some(),
+            "clicking image block should open inline alt/URL editor"
+        );
+
+        // Edit alt text and URL.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            let ed = doc.image_editor.as_mut().unwrap();
+            ed.alt_edit.text = "New alt".to_owned();
+            ed.url_edit.text = "assets/b.png".to_owned();
+            doc.sync_image_editor_edits();
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Press Enter in inline editor to commit and return to rendered view.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Enter,
+                mods: Mods::default(),
+            },
+        );
+        assert!(
+            rt.find(&format!("image-alt-input-{img_id}")).is_none(),
+            "pressing Enter should close inline image editor"
+        );
+        assert_eq!(
+            open_document(&rt.state).markdown_text().trim(),
+            "![New alt](assets/b.png)"
+        );
+
+        // Undo reverts to original alt & URL.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("z".into()),
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            },
+        );
+        assert_eq!(
+            open_document(&rt.state).markdown_text().trim(),
+            "![Old alt](assets/a.png)"
+        );
+
+        // Redo reapplies the updated alt & URL cleanly.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("z".into()),
+                mods: Mods {
+                    cmd: true,
+                    shift: true,
+                    ..Mods::default()
+                },
+            },
+        );
+        assert_eq!(
+            open_document(&rt.state).markdown_text().trim(),
+            "![New alt](assets/b.png)"
+        );
+
+        // Reopen and press Escape to close cleanly.
+        click(&mut rt, &format!("rich-image-{img_id}"));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find(&format!("image-alt-input-{img_id}")).is_some());
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        assert!(rt.find(&format!("image-alt-input-{img_id}")).is_none());
+    }
+
+    #[test]
+    fn clipboard_png_paste_in_untitled_preview_and_source_stages_cleans_up_and_migrates_on_save() {
+        // 1. Untitled Preview tab: paste into empty paragraph -> standalone Image block,
+        //    then close without saving -> temp staged directory is automatically removed.
+        let staged_dir_path: std::path::PathBuf;
+        {
+            let mut rt = runtime();
+            rt.update(|s, _| {
+                let mut doc = OpenDocument::new(String::new(), DocumentOrigin::Untitled);
+                doc.switch_to_preview();
+                let id = doc.alloc_block_id();
+                doc.blocks.push_block(EditorBlock::Rich {
+                    id,
+                    kind: crate::rich_md::RichBlockKind::Paragraph,
+                    edit: rune::TextEdit::new(String::new()),
+                });
+                doc.refresh_block_metadata();
+                s.tabs = vec![Tab::document(1, doc), Tab::empty(2)];
+                s.active = 0;
+            });
+            rt.frame(1.0 / 60.0);
+            let block_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+            click(&mut rt, &format!("rich-block-{block_id}"));
+            rt.frame(1.0 / 60.0);
+
+            rt.paste_content(
+                rune::ClipboardContent::new("").with_image(synthetic_clipboard_png(64)),
+            );
+            rt.frame(1.0 / 60.0);
+            rt.state.image_save_worker.flush();
+            rt.update(|s, tx| {
+                assert!(poll_app(s, tx.clock(), tx));
+            });
+            rt.frame(1.0 / 60.0);
+
+            assert!(rt.state.errors.is_empty());
+            assert!(
+                open_document(&rt.state).blocks.image_info_at(0).is_some(),
+                "pasting clipboard PNG into an empty Preview paragraph should create an EditorBlock::Image"
+            );
+            staged_dir_path = open_document(&rt.state).staged_assets_dirs[0]
+                .path()
+                .to_path_buf();
+            assert!(staged_dir_path.exists());
+
+            // Wait for any background image load of the staged PNG to finish before closing tab.
+            rt.state.image_loader.flush();
+            // Close tab without saving -> TempDir drops and cleans up disk directory.
+            rt.update(|s, _| {
+                s.tabs.remove(0);
+                s.active = 0;
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(
+                !staged_dir_path.exists(),
+                "closing unsaved untitled tab must clean up staged temp directory"
+            );
+        }
+
+        // 2. Untitled Preview tab: paste PNG, then Save As -> migrates staged file into <doc_dir>/assets/
+        //    and rewrites Markdown references to relative assets/paste-*.png paths.
+        {
+            let dest_dir = tempfile::tempdir().expect("dest tempdir");
+            let save_path = dest_dir.path().join("saved-note.md");
+
+            let mut rt = runtime();
+            rt.update(|s, _| {
+                let mut doc = OpenDocument::new(String::new(), DocumentOrigin::Untitled);
+                doc.switch_to_preview();
+                let id = doc.alloc_block_id();
+                doc.blocks.push_block(EditorBlock::Rich {
+                    id,
+                    kind: crate::rich_md::RichBlockKind::Paragraph,
+                    edit: rune::TextEdit::new(String::new()),
+                });
+                doc.refresh_block_metadata();
+                s.tabs = vec![Tab::document(1, doc)];
+                s.active = 0;
+            });
+            rt.frame(1.0 / 60.0);
+            let block_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+            click(&mut rt, &format!("rich-block-{block_id}"));
+            rt.frame(1.0 / 60.0);
+
+            rt.paste_content(
+                rune::ClipboardContent::new("").with_image(synthetic_clipboard_png(64)),
+            );
+            rt.frame(1.0 / 60.0);
+            rt.state.image_save_worker.flush();
+            rt.update(|s, tx| {
+                assert!(poll_app(s, tx.clock(), tx));
+            });
+            rt.frame(1.0 / 60.0);
+
+            // Wait for any background image load of the staged PNG to finish before migrating on Save As.
+            rt.state.image_loader.flush();
+            // Trigger Save As to save_path.
+            rt.update(|s, _| {
+                let tab_id = s.active_tab().id;
+                write_document_to_path_for_tab(s, tab_id, save_path.clone());
+            });
+            rt.state.doc_save_worker.flush();
+            rt.update(|s, tx| {
+                assert!(poll_app(s, tx.clock(), tx));
+            });
+            rt.frame(1.0 / 60.0);
+
+            let disk_md = std::fs::read_to_string(&save_path).expect("read saved md");
+            assert!(
+                disk_md.contains("](assets/paste-") && disk_md.contains(".png)"),
+                "saved Markdown should reference relative assets/paste-*.png, got {disk_md:?}"
+            );
+            let live_md = open_document(&rt.state).markdown_text();
+            assert_eq!(
+                live_md, disk_md,
+                "live document should rewrite staged URLs to match saved file"
+            );
+
+            let assets_dir = dest_dir.path().join("assets");
+            let saved_pngs: Vec<_> = std::fs::read_dir(&assets_dir)
+                .expect("assets dir created")
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().starts_with("paste-"))
+                .collect();
+            assert_eq!(
+                saved_pngs.len(),
+                1,
+                "expected 1 migrated PNG in <doc_dir>/assets/"
+            );
+        }
+
+        // 3. Untitled Source tab: paste PNG -> stages cleanly with no error.
+        {
+            let mut rt = runtime();
+            rt.update(|s, _| {
+                let mut doc = OpenDocument::new(String::new(), DocumentOrigin::Untitled);
+                doc.switch_to_source();
+                s.tabs = vec![Tab::document(1, doc)];
+                s.active = 0;
+            });
+            rt.frame(1.0 / 60.0);
+            click(&mut rt, "input");
+            rt.frame(1.0 / 60.0);
+
+            rt.paste_content(
+                rune::ClipboardContent::new("").with_image(synthetic_clipboard_png(64)),
+            );
+            rt.frame(1.0 / 60.0);
+            rt.state.image_save_worker.flush();
+            rt.update(|s, tx| {
+                assert!(poll_app(s, tx.clock(), tx));
+            });
+            rt.frame(1.0 / 60.0);
+
+            assert!(rt.state.errors.is_empty());
+            let md = open_document(&rt.state).markdown_text();
+            assert!(
+                md.contains("![paste-") && md.contains(".png"),
+                "source mode untitled paste should insert staged markdown image link, got {md:?}"
+            );
+        }
+    }
+
     #[test]
     fn async_open_shows_loading_indicator_in_empty_state_and_tab_bar_and_clears_on_success_and_error()
      {
@@ -26753,21 +27425,41 @@ Tail paragraph
             (5, 9)
         );
 
-        // Unsaved clipboard PNG shows paste_image_save_first error
+        // Unsaved clipboard PNG stages into a per-document temp dir without error
         let img = synthetic_clipboard_png(1024);
         rt.paste_content(rune::ClipboardContent::new("").with_image(img.clone()));
         rt.frame(1.0 / 60.0);
-        assert_eq!(
-            rt.state.errors.items().first().map(|item| {
-                crate::i18n::app_error_message(rt.state.appearance.language, &item.error)
-            }),
-            Some(
-                crate::i18n::strings(rt.state.appearance.language)
-                    .paste_image_save_first
-                    .to_owned()
-            )
+        assert!(rt.state.image_save_worker.has_worker());
+        rt.state.image_save_worker.flush();
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.errors.is_empty(),
+            "untitled source PNG paste should stage without error, got {:?}",
+            rt.state.errors.items()
         );
-        assert!(!rt.state.image_save_worker.has_worker());
+        assert!(
+            open_document(&rt.state).edit.text.contains("![paste-"),
+            "expected staged markdown image link in untitled source mode, got: {}",
+            open_document(&rt.state).edit.text
+        );
+        assert!(
+            !open_document(&rt.state).staged_assets_dirs.is_empty(),
+            "expected staged_assets_dirs to be recorded"
+        );
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("z".into()),
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            },
+        );
+        assert_eq!(open_document(&rt.state).edit.text, "read docs here");
 
         // HTML paste does not convert into rich marks in Source mode
         rt.update(|s, _| {
@@ -27814,6 +28506,7 @@ Tail paragraph
                 EditorBlock::Code { .. } => code_id = Some(id),
                 EditorBlock::Table { .. } => table_id = Some(id),
                 EditorBlock::Html { .. } => html_id = Some(id),
+                EditorBlock::Image { .. } => {}
             });
         }
         assert!(
