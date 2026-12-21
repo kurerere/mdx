@@ -20663,4 +20663,373 @@ Tail paragraph
             );
         }
     }
+
+    #[test]
+    fn source_mode_formatting_shortcuts_and_single_step_undo_restore_selection() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new("hello world".to_owned(), DocumentOrigin::Untitled),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+        click(&mut rt, "input");
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.edit.set_selection(6, 11);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let cmd_key = |ch: &str, shift: bool| KeyEvent {
+            key: Key::Text(ch.into()),
+            mods: Mods {
+                cmd: true,
+                shift,
+                ..Mods::default()
+            },
+        };
+
+        // Bold (Cmd+B) + Undo restores exact text and selection
+        rt.key(cmd_key("b", false));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).edit.text, "hello **world**");
+        assert_eq!(
+            (
+                open_document(&rt.state).edit.anchor,
+                open_document(&rt.state).edit.focus
+            ),
+            (8, 13)
+        );
+        dispatch_key(&mut rt, cmd_key("z", false));
+        assert_eq!(open_document(&rt.state).edit.text, "hello world");
+        assert_eq!(
+            (
+                open_document(&rt.state).edit.anchor,
+                open_document(&rt.state).edit.focus
+            ),
+            (6, 11)
+        );
+
+        // Italic (Cmd+I), Code (Cmd+E and Cmd+`), Strike (Cmd+Shift+X)
+        rt.key(cmd_key("i", false));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).edit.text, "hello *world*");
+        rt.key(cmd_key("i", false));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).edit.text, "hello world");
+
+        rt.key(cmd_key("e", false));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).edit.text, "hello `world`");
+        rt.key(cmd_key("`", false));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).edit.text, "hello world");
+
+        rt.key(cmd_key("x", true));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).edit.text, "hello ~~world~~");
+        dispatch_key(&mut rt, cmd_key("z", false));
+        assert_eq!(open_document(&rt.state).edit.text, "hello world");
+        assert_eq!(
+            (
+                open_document(&rt.state).edit.anchor,
+                open_document(&rt.state).edit.focus
+            ),
+            (6, 11)
+        );
+
+        // Link (Cmd+K) on selection wraps as [world](url) with url selected
+        rt.key(cmd_key("k", false));
+        rt.frame(1.0 / 60.0);
+        {
+            let edit = &open_document(&rt.state).edit;
+            assert_eq!(edit.text, "hello [world](url)");
+            assert_eq!(&edit.text[edit.anchor..edit.focus], "url");
+        }
+        dispatch_key(&mut rt, cmd_key("z", false));
+        assert_eq!(open_document(&rt.state).edit.text, "hello world");
+        assert_eq!(
+            (
+                open_document(&rt.state).edit.anchor,
+                open_document(&rt.state).edit.focus
+            ),
+            (6, 11)
+        );
+
+        // Empty selection Cmd+K inserts [](url) with caret inside brackets
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.edit.set_caret(0);
+        });
+        rt.key(cmd_key("k", false));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).edit.text, "[](url)hello world");
+        assert_eq!(
+            (
+                open_document(&rt.state).edit.anchor,
+                open_document(&rt.state).edit.focus
+            ),
+            (1, 1)
+        );
+    }
+
+    #[test]
+    fn source_mode_tab_and_shift_tab_indent_without_losing_focus() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new("- one\n- two\n- three".to_owned(), DocumentOrigin::Untitled),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        click(&mut rt, "input");
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.edit.set_selection(0, 11);
+        });
+        rt.frame(1.0 / 60.0);
+
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).edit.focused);
+        assert_eq!(
+            open_document(&rt.state).edit.text,
+            "  - one\n  - two\n- three"
+        );
+        assert_eq!(
+            (
+                open_document(&rt.state).edit.anchor,
+                open_document(&rt.state).edit.focus
+            ),
+            (2, 15)
+        );
+
+        // Undo restores exact prior text and selection in one step
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("z".into()),
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            },
+        );
+        assert_eq!(open_document(&rt.state).edit.text, "- one\n- two\n- three");
+        assert_eq!(
+            (
+                open_document(&rt.state).edit.anchor,
+                open_document(&rt.state).edit.focus
+            ),
+            (0, 11)
+        );
+
+        // Tab then Shift+Tab returns to original text while keeping focus
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).edit.focused);
+        assert_eq!(open_document(&rt.state).edit.text, "- one\n- two\n- three");
+        assert_eq!(
+            (
+                open_document(&rt.state).edit.anchor,
+                open_document(&rt.state).edit.focus
+            ),
+            (0, 11)
+        );
+
+        // Extra Shift+Tab when already at column 0 keeps focus in editor
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).edit.focused);
+    }
+
+    #[test]
+    fn source_mode_smart_paste_urls_images_html_and_deferred_png_save() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc_path = dir.path().join("note.md");
+
+        // 1. Unsaved untitled document: URL over selection, HTML stays plain text, raw PNG errors
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new("read docs here".to_owned(), DocumentOrigin::Untitled),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "input");
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.edit.set_selection(5, 9);
+        });
+        rt.frame(1.0 / 60.0);
+
+        rt.paste_content(rune::ClipboardContent::new("https://docs.rs/mdx"));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state).edit.text,
+            "read [docs](https://docs.rs/mdx) here"
+        );
+        let after_paren = "read [docs](https://docs.rs/mdx)".len();
+        assert_eq!(
+            (
+                open_document(&rt.state).edit.anchor,
+                open_document(&rt.state).edit.focus
+            ),
+            (after_paren, after_paren)
+        );
+
+        // Undo restores exact prior text and selection
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("z".into()),
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            },
+        );
+        assert_eq!(open_document(&rt.state).edit.text, "read docs here");
+        assert_eq!(
+            (
+                open_document(&rt.state).edit.anchor,
+                open_document(&rt.state).edit.focus
+            ),
+            (5, 9)
+        );
+
+        // Unsaved clipboard PNG shows paste_image_save_first error
+        let img = synthetic_clipboard_png(1024);
+        rt.paste_content(rune::ClipboardContent::new("").with_image(img.clone()));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.error.as_deref(),
+            Some(crate::i18n::strings(rt.state.appearance.language).paste_image_save_first)
+        );
+        assert!(!rt.state.image_save_worker.has_worker());
+
+        // HTML paste does not convert into rich marks in Source mode
+        rt.update(|s, _| {
+            s.error = None;
+            let doc = s.active_document_mut().unwrap();
+            doc.edit.set_caret(doc.edit.text.len());
+        });
+        rt.paste_content(rune::ClipboardContent::new(" plain").with_html("<p><b>plain</b></p>"));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).edit.text, "read docs here plain");
+        assert!(!open_document(&rt.state).edit.is_rich());
+
+        // 2. Saved document in Source mode: local image path + deferred clipboard PNG save
+        rt.update(|s, _| {
+            let mut doc = OpenDocument::file("See ".to_owned(), doc_path.clone());
+            doc.switch_to_source();
+            s.tabs = vec![Tab::document(2, doc)];
+            s.active = 0;
+            s.image_save_worker
+                .set_artificial_delay(Some(std::time::Duration::from_millis(40)));
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "input");
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.edit.set_caret(doc.edit.text.len());
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Local image path text
+        let local_img = dir.path().join("img/diagram.png");
+        rt.paste_content(rune::ClipboardContent::new(local_img.display().to_string()));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state).edit.text,
+            "See ![diagram](img/diagram.png)"
+        );
+
+        // Undo local image path paste
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("z".into()),
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            },
+        );
+        assert_eq!(open_document(&rt.state).edit.text, "See ");
+
+        // Deferred clipboard PNG save in Source mode
+        let expected_bytes = img.png().to_vec();
+        rt.paste_content(rune::ClipboardContent::new("").with_image(img));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.image_save_worker.has_worker());
+        assert_eq!(open_document(&rt.state).edit.text, "See ");
+
+        rt.state.image_save_worker.flush();
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.error.is_none(),
+            "unexpected error: {:?}",
+            rt.state.error
+        );
+        let md = open_document(&rt.state).edit.text.clone();
+        assert!(
+            md.starts_with("See ![paste-")
+                && md.contains("](assets/paste-")
+                && md.ends_with(".png)"),
+            "expected relative markdown image link inserted at caret in source mode, got: {md}"
+        );
+        let rel_start = md.find("(assets/").unwrap() + 1;
+        let rel_end = md[rel_start..].find(')').unwrap() + rel_start;
+        let saved_file = dir.path().join(&md[rel_start..rel_end]);
+        assert_eq!(
+            std::fs::read(&saved_file).expect("read saved png"),
+            expected_bytes
+        );
+
+        // Undo deferred PNG paste in one step
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("z".into()),
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            },
+        );
+        assert_eq!(open_document(&rt.state).edit.text, "See ");
+    }
 }

@@ -400,8 +400,7 @@ fn rich_focused_field(
                     s.enqueue_pasted_image_save(
                         crate::app::PendingImageSave {
                             tab_id,
-                            block_id,
-                            table_cell: None,
+                            target: crate::app::ImageSaveTarget::RichBlock { block_id },
                             insert_offset,
                             doc_path,
                             image,
@@ -2398,7 +2397,9 @@ pub(crate) fn source_content(
             if let Some(document) = s.active_document_mut() {
                 document.commit_source_snapshot();
             }
-        });
+        })
+        .on_input_paste(|s: &mut State, content, tx| handle_source_input_paste(s, content, tx))
+        .on_input_key(|s: &mut State, ev, tx| handle_source_input_key(s, ev, tx));
     let hls = document
         .find_replace
         .source_highlights(&document.edit.text, k);
@@ -2455,4 +2456,66 @@ pub(crate) fn source_content(
                 .pb(18.0)
                 .child(shell),
         )
+}
+
+fn handle_source_input_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    let Some(doc) = s.active_document_mut() else {
+        return false;
+    };
+
+    if let Some(fmt) = format_shortcut_for_key(ev) {
+        doc.ensure_source_snapshot();
+        if format::apply_source_format(&mut doc.edit, fmt) {
+            doc.commit_source_snapshot_with_coalesce(false);
+            return true;
+        }
+    }
+
+    if ev.key == Key::Tab && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt && !ev.mods.logo {
+        doc.ensure_source_snapshot();
+        if format::indent_source_lines(&mut doc.edit, ev.mods.shift) {
+            doc.commit_source_snapshot_with_coalesce(false);
+        }
+        return true;
+    }
+
+    false
+}
+
+fn handle_source_input_paste(s: &mut State, content: &rune::ClipboardContent, tx: &mut Tx) -> bool {
+    let lang = s.appearance.language;
+    let tab_id = s.active_tab().id;
+    let doc_path = s
+        .active_document()
+        .and_then(|d| d.path().map(ToOwned::to_owned));
+    let Some(doc) = s.active_document_mut() else {
+        return false;
+    };
+    doc.ensure_source_snapshot();
+    let insert_offset = doc.edit.anchor.min(doc.edit.focus).min(doc.edit.text.len());
+    match format::handle_source_smart_paste(&mut doc.edit, content, doc_path.as_deref(), lang) {
+        SmartPasteOutcome::NotHandled => false,
+        SmartPasteOutcome::Applied => {
+            doc.commit_source_snapshot_with_coalesce(false);
+            s.error = None;
+            true
+        }
+        SmartPasteOutcome::DeferredImageSave { image, doc_path } => {
+            s.enqueue_pasted_image_save(
+                crate::app::PendingImageSave {
+                    tab_id,
+                    target: crate::app::ImageSaveTarget::Source,
+                    insert_offset,
+                    doc_path,
+                    image,
+                },
+                tx,
+            );
+            true
+        }
+        SmartPasteOutcome::Error(msg) => {
+            s.error = Some(msg);
+            true
+        }
+    }
 }
