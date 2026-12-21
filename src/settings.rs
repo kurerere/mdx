@@ -16,10 +16,10 @@ use rune_kit::{
     IconButton, IconButtonVariant, Keybind, KeybindVariant, Kit, Placement, ScrollBar, glyphs,
 };
 
-use crate::default_editor::DefaultEditorStatus;
+use crate::default_editor::{DefaultEditorError, DefaultEditorStatus};
 use crate::folder_tree::SidebarMode;
 use crate::i18n::{
-    Language, error_set_default_editor, shortcut_clear_label, shortcut_conflict_message,
+    Language, default_editor_error_message, shortcut_clear_label, shortcut_conflict_message,
     shortcut_conflict_replace_label, shortcut_conflict_swap_label, shortcut_instructions,
     shortcut_invalid_key_message, shortcut_recording_label, strings,
 };
@@ -122,7 +122,7 @@ pub enum SettingsSection {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DefaultEditorFeedback {
     OpenedSystemSettings,
-    Failed(String),
+    Failed(DefaultEditorError),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -131,6 +131,7 @@ pub struct DefaultEditorUiState {
     pub checking: bool,
     pub setting: bool,
     pub feedback: Option<DefaultEditorFeedback>,
+    pub error_details_open: bool,
 }
 
 pub const TEXT_SCALE_MIN: f32 = 0.75;
@@ -221,7 +222,7 @@ impl Default for PersistedConfig {
     fn default() -> Self {
         Self {
             theme: Theme::Light,
-            language: Language::Zh,
+            language: Language::default(),
             base_font: None,
             code_font: None,
             text_scale: TEXT_SCALE_DEFAULT,
@@ -1486,24 +1487,78 @@ pub fn settings_dialog(
                     .child(default_control),
             );
             if let Some(feedback) = &dialog.default_editor.feedback {
-                let (message, color, is_error) = match feedback {
-                    DefaultEditorFeedback::OpenedSystemSettings => (
-                        t.default_md_editor_opened_settings.to_owned(),
-                        k.c.text_muted,
-                        false,
+                let details_open = dialog.default_editor.error_details_open;
+                let feedback_el = match feedback {
+                    DefaultEditorFeedback::OpenedSystemSettings => crate::ui::status_region(
+                        text(t.default_md_editor_opened_settings.to_owned())
+                            .key("default-md-editor-feedback")
+                            .font(k.ty.ui_compact)
+                            .color(k.c.text_muted),
                     ),
                     DefaultEditorFeedback::Failed(err) => {
-                        (error_set_default_editor(lang, err), k.c.danger.fg, true)
+                        let message = default_editor_error_message(lang, err);
+                        let mut err_col = col()
+                            .key("default-md-editor-feedback")
+                            .label(message.clone())
+                            .w_full()
+                            .gap(6.0)
+                            .child(
+                                text(message)
+                                    .font(k.ty.ui_compact)
+                                    .color(k.c.danger.fg)
+                                    .wrap()
+                                    .w_full(),
+                            );
+                        if let Some(detail) = err.detail() {
+                            let detail_owned = detail.to_owned();
+                            let copy_detail = detail_owned.clone();
+                            let mut actions = row().gap(8.0).center_y().child(
+                                Button::new(if details_open {
+                                    t.error_hide_details
+                                } else {
+                                    t.error_show_details
+                                })
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .on_press(|s: &mut State| {
+                                    if let Some(dialog) = &mut s.settings {
+                                        dialog.default_editor.error_details_open =
+                                            !dialog.default_editor.error_details_open;
+                                    }
+                                })
+                                .build(k)
+                                .key("default-md-editor-error-details"),
+                            );
+                            if details_open {
+                                actions = actions.child(
+                                    Button::new(t.error_copy_details)
+                                        .variant(ButtonVariant::Ghost)
+                                        .control_size(ControlSize::Small)
+                                        .on_press(move |_: &mut State, tx: &mut Tx| {
+                                            tx.copy(&copy_detail);
+                                        })
+                                        .build(k)
+                                        .key("default-md-editor-copy-details"),
+                                );
+                            }
+                            err_col = err_col.child(actions);
+                            if details_open {
+                                err_col = err_col.child(
+                                    text(detail_owned)
+                                        .key("default-md-editor-detail-text")
+                                        .font(rune::TextStyle {
+                                            size: k.text_size(11.0),
+                                            line_height: k.text_size(16.0),
+                                            ..k.ty.mono
+                                        })
+                                        .color(k.c.text_muted)
+                                        .wrap()
+                                        .w_full(),
+                                );
+                            }
+                        }
+                        crate::ui::alert_banner(err_col)
                     }
-                };
-                let feedback_el = text(message)
-                    .key("default-md-editor-feedback")
-                    .font(k.ty.ui_compact)
-                    .color(color);
-                let feedback_el = if is_error {
-                    crate::ui::alert_banner(feedback_el)
-                } else {
-                    crate::ui::status_region(feedback_el)
                 };
                 default_group = default_group.child(feedback_el);
             }

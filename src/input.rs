@@ -140,12 +140,15 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.key == Key::Escape
-        && (s.error.is_some() || s.export_notice.is_some())
+        && (!s.errors.is_empty() || s.export_notice.is_some())
         && s.active_document()
             .is_none_or(|d| d.focused_block.is_none() && d.active_code_block.is_none())
     {
-        s.error = None;
-        s.export_notice = None;
+        if s.export_notice.is_some() {
+            s.export_notice = None;
+        } else {
+            s.errors.dismiss_latest();
+        }
         return true;
     }
 
@@ -478,7 +481,6 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.active = s.tabs.len() - 1;
                 s.sync_active_document_text_scale();
                 s.sync_auto_folder_root();
-                s.error = None;
                 true
             } else {
                 false
@@ -490,7 +492,6 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.active = idx;
                 s.sync_active_document_text_scale();
                 s.sync_auto_folder_root();
-                s.error = None;
                 true
             } else {
                 false

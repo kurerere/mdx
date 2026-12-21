@@ -10,9 +10,11 @@ pub(crate) use a11y::*;
 use crate::app::*;
 use crate::code_lang::code_lang_picker_overlay;
 use crate::document::*;
+use crate::error::ErrorBannerItem;
 use crate::format::{format_toolbar_overlay, is_image_path, markdown_image_for_path};
 use crate::i18n::{
-    Language, error_save_config, strings, warning_corrupt_config, warning_unreadable_config,
+    Language, app_error_message, error_save_config, strings, warning_corrupt_config,
+    warning_unreadable_config,
 };
 use crate::rich_md::{EditorBlock, RichBlockKind, new_rich_edit};
 use crate::settings::settings_dialog;
@@ -325,38 +327,203 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
     body
 }
 
-pub(crate) fn error_bar(message: &str, lang: Language, k: &Kit) -> El {
+pub(crate) fn error_banner_item(
+    item: &ErrorBannerItem,
+    index: usize,
+    lang: Language,
+    k: &Kit,
+) -> El {
     let t = strings(lang);
-    alert_banner(
-        row()
-            .key("error-bar")
-            .label(message.to_owned())
-            .w_full()
-            .min_h(k.text_size(32.0).round())
-            .pl(14.0)
-            .pr(6.0)
-            .py(6.0)
-            .gap(8.0)
-            .center_y()
-            .justify_between()
-            .fill(k.c.danger.bg)
-            .child(
-                text(message.to_owned())
-                    .font(k.ty.small)
-                    .color(k.c.danger.fg)
-                    .grow(1.0)
-                    .min_w(0.0),
-            )
-            .child(
-                IconButton::new(k.glyph.close)
-                    .variant(IconButtonVariant::Ghost)
+    let id = item.id;
+    let base_headline = app_error_message(lang, &item.error);
+    let headline = if item.count > 1 {
+        match lang {
+            Language::Zh => format!("{base_headline}（×{}）", item.count),
+            Language::En => format!("{base_headline} (×{})", item.count),
+        }
+    } else {
+        base_headline
+    };
+    let banner_key = if index == 0 {
+        "error-bar".to_owned()
+    } else {
+        format!("error-bar-{index}")
+    };
+    let close_key = if index == 0 {
+        "error-bar-close".to_owned()
+    } else {
+        format!("error-bar-close-{index}")
+    };
+    let retry_key = if index == 0 {
+        "error-bar-retry".to_owned()
+    } else {
+        format!("error-bar-retry-{index}")
+    };
+    let save_as_key = if index == 0 {
+        "error-bar-save-as".to_owned()
+    } else {
+        format!("error-bar-save-as-{index}")
+    };
+    let open_key = if index == 0 {
+        "error-bar-open".to_owned()
+    } else {
+        format!("error-bar-open-{index}")
+    };
+    let details_key = if index == 0 {
+        "error-bar-details".to_owned()
+    } else {
+        format!("error-bar-details-{index}")
+    };
+    let copy_details_key = if index == 0 {
+        "error-bar-copy-details".to_owned()
+    } else {
+        format!("error-bar-copy-details-{index}")
+    };
+    let detail_text_key = if index == 0 {
+        "error-bar-detail-text".to_owned()
+    } else {
+        format!("error-bar-detail-text-{index}")
+    };
+
+    let mut actions = row().gap(6.0).center_y();
+    let mut has_actions = false;
+
+    if item.error.can_retry() {
+        has_actions = true;
+        actions = actions.child(
+            Button::new(t.error_retry)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut State, tx: &mut Tx| s.retry_error_banner(id, tx))
+                .build(k)
+                .key(retry_key),
+        );
+    }
+    if item.error.save_as_tab_id().is_some() {
+        has_actions = true;
+        actions = actions.child(
+            Button::new(t.error_save_as)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut State, tx: &mut Tx| s.save_as_from_error_banner(id, tx))
+                .build(k)
+                .key(save_as_key),
+        );
+    }
+    if item.error.can_open_another() {
+        has_actions = true;
+        actions = actions.child(
+            Button::new(t.error_open_another_file)
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    s.open_another_from_error_banner(id, tx)
+                })
+                .build(k)
+                .key(open_key),
+        );
+    }
+    let detail = item.error.detail().map(str::to_owned);
+    if let Some(ref detail_str) = detail {
+        has_actions = true;
+        actions = actions.child(
+            Button::new(if item.details_expanded {
+                t.error_hide_details
+            } else {
+                t.error_show_details
+            })
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut State| {
+                s.errors.toggle_details(id);
+            })
+            .build(k)
+            .key(details_key),
+        );
+        if item.details_expanded {
+            let copy_detail = detail_str.clone();
+            actions = actions.child(
+                Button::new(t.error_copy_details)
+                    .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .label(t.dismiss_error)
-                    .on_press(|s: &mut State| s.error = None)
+                    .on_press(move |_: &mut State, tx: &mut Tx| {
+                        tx.copy(&copy_detail);
+                    })
                     .build(k)
-                    .key("error-bar-close"),
-            ),
-    )
+                    .key(copy_details_key),
+            );
+        }
+    }
+
+    let mut banner = col()
+        .key(banner_key)
+        .label(headline.clone())
+        .w_full()
+        .min_h(k.text_size(32.0).round())
+        .pl(14.0)
+        .pr(6.0)
+        .py(6.0)
+        .gap(6.0)
+        .fill(k.c.danger.bg)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .justify_between()
+                .child(
+                    text(headline)
+                        .font(k.ty.small)
+                        .color(k.c.danger.fg)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    IconButton::new(k.glyph.close)
+                        .variant(IconButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .label(t.dismiss_error)
+                        .on_press(move |s: &mut State| {
+                            s.errors.dismiss(id);
+                        })
+                        .build(k)
+                        .key(close_key),
+                ),
+        );
+
+    if has_actions {
+        banner = banner.child(actions);
+    }
+    if item.details_expanded
+        && let Some(detail_str) = detail
+    {
+        banner = banner.child(
+            text(detail_str)
+                .key(detail_text_key)
+                .font(TextStyle {
+                    size: k.text_size(11.0),
+                    line_height: k.text_size(16.0),
+                    ..k.ty.mono
+                })
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+        );
+    }
+
+    alert_banner(banner)
+}
+
+pub(crate) fn error_bar_stack(items: &[ErrorBannerItem], lang: Language, k: &Kit) -> El {
+    let mut stack = col().key("error-bar-stack").w_full();
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            stack = stack.child(horizontal_rule(k));
+        }
+        stack = stack.child(error_banner_item(item, idx, lang, k));
+    }
+    stack
 }
 
 pub(crate) fn export_notice_bar(
@@ -535,9 +702,9 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         .fill(k.c.page)
         .child(tab_bar(s, insets, &k, cx, &mut overlays))
         .child(horizontal_rule(&k));
-    if let Some(error) = &s.error {
+    if !s.errors.is_empty() {
         root = root
-            .child(error_bar(error, s.appearance.language, &k))
+            .child(error_bar_stack(s.errors.items(), s.appearance.language, &k))
             .child(horizontal_rule(&k));
     } else if let Some(notice) = &s.export_notice {
         root = root

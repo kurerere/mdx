@@ -13,6 +13,7 @@ use crate::app::{
     load_file_with_persist_policy_and_scope, logical_window_size, poll_app,
 };
 use crate::document::OpenDocument;
+use crate::error::ErrorQueue;
 use crate::export::ExportNotice;
 use crate::folder_tree::FolderTreeState;
 use crate::i18n::Language;
@@ -37,7 +38,7 @@ pub(crate) struct WindowSlot {
     pub(crate) pending_after_save: Option<PendingAfterSave>,
     pub(crate) settings: Option<SettingsDialogState>,
     pub(crate) drag_over: bool,
-    pub(crate) error: Option<String>,
+    pub(crate) errors: ErrorQueue,
     pub(crate) export_notice: Option<ExportNotice>,
 }
 
@@ -68,7 +69,7 @@ impl WindowSlot {
             pending_after_save: None,
             settings: None,
             drag_over: false,
-            error: None,
+            errors: ErrorQueue::default(),
             export_notice: None,
         }
     }
@@ -152,7 +153,7 @@ impl State {
             pending_after_save: self.pending_after_save.take(),
             settings: self.settings.take(),
             drag_over: self.drag_over,
-            error: self.error.take(),
+            errors: std::mem::take(&mut self.errors),
             export_notice: self.export_notice.take(),
         };
         self.other_windows.insert(outgoing_key, outgoing);
@@ -177,7 +178,7 @@ impl State {
         self.pending_after_save = incoming.pending_after_save;
         self.settings = incoming.settings;
         self.drag_over = incoming.drag_over;
-        self.error = incoming.error;
+        self.errors = incoming.errors;
         self.export_notice = incoming.export_notice;
         self.ensure_loaded_tabs_non_empty();
         self.sync_active_document_text_scale();
@@ -562,7 +563,7 @@ pub(crate) fn move_tab_to_window(
         .min(target_slot.tabs.len());
     target_slot.tabs.insert(idx, tab);
     target_slot.active = idx;
-    target_slot.error = None;
+    target_slot.errors.clear();
     target_slot.tab_context_menu = None;
     s.note_window_focus(&target_key);
     tx.focus_window(target_key);
@@ -578,7 +579,7 @@ pub(crate) fn move_tab_to_window(
         s.outline_minimap_open = false;
         s.unsaved_confirm = None;
         s.pending_after_save = None;
-        s.error = None;
+        s.errors.clear();
         if let Some(meta) = s.window_meta.get_mut(&source_key) {
             meta.open = false;
         }
@@ -768,7 +769,7 @@ pub(crate) fn handle_window_close(s: &mut State, tx: &mut Tx) {
         s.pending_after_save = None;
         s.settings = None;
         s.drag_over = false;
-        s.error = None;
+        s.errors.clear();
     } else {
         s.window_meta.remove(&key);
         if !s.pending_remove_windows.contains(&key) {
@@ -859,7 +860,7 @@ pub(crate) fn open_external_paths(s: &mut State, paths: &[PathBuf], tx: &mut Tx)
                 s.commit_active_document_block();
                 s.active = tab_idx;
                 s.sync_active_document_text_scale();
-                s.error = None;
+                s.errors.clear_for_path(path);
             });
             focus_target = win_key;
         } else {

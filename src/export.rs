@@ -93,7 +93,7 @@ pub(crate) struct RenderedHtml {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ExportError {
+pub enum ExportError {
     Io(String),
     BrowserLaunch(String),
     BrowserFailed { code: Option<i32>, stderr: String },
