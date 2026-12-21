@@ -1714,7 +1714,9 @@ pub(crate) fn markdown_document(
                                             doc.find_replace.rich_or_code_ranges_for(block_id);
                                         render_code_card(
                                             CodeCardSpec {
+                                                doc_tab_id,
                                                 block_id,
+                                                block_rev,
                                                 fence,
                                                 language: language.as_deref(),
                                                 body: &edit.text,
@@ -1722,6 +1724,7 @@ pub(crate) fn markdown_document(
                                                 expanded: expanded_here,
                                                 copied: copied_here,
                                                 picker_open: lang_picker_here,
+                                                find_sig,
                                                 find_ranges: &find_linear,
                                                 lang,
                                             },
