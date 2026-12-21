@@ -13222,15 +13222,15 @@ let c = 3;
             );
         }
 
-        // Opening N new files across T open tabs should canonicalize each
-        // incoming path at most once (O(N), not O(N * T)).
+        // Opening N new files across T open tabs with cached canonical paths
+        // should perform zero UI-thread canonicalize calls (canonicalization
+        // happens on DocumentIoWorker).
         let before_new = windows::canonicalize_count_on_current_thread();
         windows::open_external_paths(&mut state, &new_files, &mut tx);
-        let ui_canon_calls = windows::canonicalize_count_on_current_thread() - before_new;
-        assert!(
-            ui_canon_calls <= new_files.len(),
-            "expected at most {} UI-thread canonicalize calls, got {ui_canon_calls}",
-            new_files.len()
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_new,
+            "open_external_paths with clean tabs must perform zero UI-thread canonicalize calls"
         );
         state.doc_io_worker.flush();
         let before_apply_new = windows::canonicalize_count_on_current_thread();
@@ -13252,8 +13252,7 @@ let c = 3;
         );
         assert_eq!(state.tabs.len(), initial_files.len() + new_files.len());
 
-        // Clean-tab load_file_with_persist_policy must check is_dirty before path matching
-        // and perform zero UI-thread canonicalize calls.
+        // Clean-tab load_file_with_persist_policy must perform zero UI-thread canonicalize calls.
         let extra = dir.path().join("extra.md");
         std::fs::write(&extra, "# Extra\n").expect("write extra");
         let before_clean_load = windows::canonicalize_count_on_current_thread();
@@ -13270,6 +13269,41 @@ let c = 3;
         state.doc_io_worker.flush();
         assert!(state.apply_completed_document_io(&mut tx));
         assert_eq!(state.tabs.len(), initial_files.len() + new_files.len() + 1);
+
+        // With a dirty tab open, opening a batch of new files via open_external_paths
+        // and load_file_with_persist_policy must still perform zero UI-thread canonicalize calls.
+        {
+            let doc = state.tabs[0].as_document_mut().unwrap();
+            doc.mode = DocumentMode::Source;
+            doc.edit.text = "# Dirty edit\n".to_owned();
+            doc.edit_rev += 1;
+            doc.cached_dirty = true;
+        }
+        let mut dirty_batch_files = Vec::new();
+        for i in 0..8 {
+            let p = dir.path().join(format!("dirty-batch-{i}.md"));
+            std::fs::write(&p, format!("# Dirty Batch {i}\n")).expect("write dirty batch");
+            dirty_batch_files.push(p);
+        }
+        let before_dirty_batch = windows::canonicalize_count_on_current_thread();
+        windows::open_external_paths(&mut state, &dirty_batch_files, &mut tx);
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_dirty_batch,
+            "open_external_paths with a dirty tab open must perform zero UI-thread canonicalize calls"
+        );
+        state.doc_io_worker.flush();
+        let before_apply_dirty_batch = windows::canonicalize_count_on_current_thread();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_apply_dirty_batch,
+            "apply_completed_document_io with a dirty tab open must perform zero UI-thread canonicalize calls"
+        );
+        assert_eq!(
+            state.tabs.len(),
+            initial_files.len() + new_files.len() + 1 + dirty_batch_files.len()
+        );
     }
 
     #[test]
@@ -13311,12 +13345,39 @@ let c = 3;
             std::fs::canonicalize(&real_doc).ok().as_deref()
         );
 
-        // open_external_paths with alias (and symlink on unix) deduplicates to the existing tab.
+        // open_external_paths with alias (and symlink on unix) deduplicates via worker
+        // with zero UI-thread canonicalize calls.
+        let before_alias = windows::canonicalize_count_on_current_thread();
         windows::open_external_paths(&mut state, std::slice::from_ref(&alias_doc), &mut tx);
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_alias,
+            "open_external_paths alias enqueue must not canonicalize on UI thread"
+        );
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_alias,
+            "open_external_paths alias completion must not canonicalize on UI thread"
+        );
         assert_eq!(state.tabs.len(), 1);
         #[cfg(unix)]
         {
+            let before_link = windows::canonicalize_count_on_current_thread();
             windows::open_external_paths(&mut state, std::slice::from_ref(&link_doc), &mut tx);
+            assert_eq!(
+                windows::canonicalize_count_on_current_thread(),
+                before_link,
+                "open_external_paths symlink enqueue must not canonicalize on UI thread"
+            );
+            state.doc_io_worker.flush();
+            assert!(state.apply_completed_document_io(&mut tx));
+            assert_eq!(
+                windows::canonicalize_count_on_current_thread(),
+                before_link,
+                "open_external_paths symlink completion must not canonicalize on UI thread"
+            );
             assert_eq!(state.tabs.len(), 1);
         }
 
@@ -13375,28 +13436,206 @@ let c = 3;
         assert_eq!(state.tabs.len(), 2);
         assert_eq!(state.active, 1);
 
-        let jobs_before = state.doc_io_worker.jobs_completed();
-        let before_dirty = windows::canonicalize_count_on_current_thread();
+        // Dirty tab: exact raw path activates immediately without worker I/O or UI canonicalize.
+        let jobs_before_raw = state.doc_io_worker.jobs_completed();
+        let before_dirty_raw = windows::canonicalize_count_on_current_thread();
         assert!(load_file_with_persist_policy(
             &mut state,
-            &alias_doc,
+            clean_target,
             OpenPersistPolicy::None
         ));
-        assert!(
-            windows::canonicalize_count_on_current_thread() - before_dirty <= 1,
-            "dirty-tab alias match should canonicalize incoming path at most once"
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_dirty_raw,
+            "exact raw-path dirty-tab match must not canonicalize on UI thread"
+        );
+        assert_eq!(state.active, 0, "should activate the dirty tab");
+        assert!(!state.doc_io_worker.has_pending_or_in_flight());
+        assert_eq!(state.doc_io_worker.jobs_completed(), jobs_before_raw);
+
+        // Dirty tab: alias/symlink resolves on worker with zero UI canonicalize and
+        // activates the dirty tab on completion without overwriting unsaved edits.
+        state.active = 1;
+        let before_dirty_alias = windows::canonicalize_count_on_current_thread();
+        assert!(load_file_with_persist_policy(
+            &mut state,
+            &real_doc,
+            OpenPersistPolicy::None
+        ));
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_dirty_alias,
+            "dirty-tab alias enqueue must not canonicalize on UI thread"
+        );
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_dirty_alias,
+            "dirty-tab alias completion must not canonicalize on UI thread"
         );
         assert_eq!(state.active, 0, "should activate the dirty tab");
         assert_eq!(state.tabs.len(), 2);
-        assert!(
-            !state.doc_io_worker.has_pending_or_in_flight(),
-            "dirty-tab activation must not enqueue disk I/O"
-        );
-        assert_eq!(state.doc_io_worker.jobs_completed(), jobs_before);
         assert_eq!(
             state.tabs[0].as_document().unwrap().markdown_text(),
             "# Unsaved Edits\n"
         );
+    }
+
+    #[test]
+    fn cross_window_symlink_and_alias_deduplicates_on_worker_completion() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).expect("create sub dir");
+
+        let main_doc = dir.path().join("main.md");
+        let win2_other = dir.path().join("win2-other.md");
+        let real_doc = dir.path().join("shared.md");
+        std::fs::write(&main_doc, "# Main\n").expect("write main");
+        std::fs::write(&win2_other, "# Win2 Other\n").expect("write win2 other");
+        std::fs::write(&real_doc, "# Shared\n").expect("write shared");
+
+        let alias_doc = sub.join("..").join("shared.md");
+        #[cfg(unix)]
+        let link_doc = {
+            let link = dir.path().join("shared-link.md");
+            std::os::unix::fs::symlink(&real_doc, &link).expect("create symlink");
+            link
+        };
+
+        let mut state = State {
+            force_async_doc_io: true,
+            ..Default::default()
+        };
+        let mut tx = Tx::default();
+
+        // Open main_doc in primary window.
+        assert!(load_file_with_persist_policy(
+            &mut state,
+            &main_doc,
+            OpenPersistPolicy::None
+        ));
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(state.tabs.len(), 1);
+
+        // Attach a second open window ("win-2") with win2_other (active=0) and real_doc (idx=1).
+        let win2_tabs = vec![
+            Tab::document(
+                state.alloc_tab_id(),
+                OpenDocument::file_with_canonical_path(
+                    "# Win2 Other\n".to_owned(),
+                    win2_other.clone(),
+                    windows::canonicalize_path(&win2_other),
+                    1.0,
+                ),
+            ),
+            Tab::document(
+                state.alloc_tab_id(),
+                OpenDocument::file_with_canonical_path(
+                    "# Shared\n".to_owned(),
+                    real_doc.clone(),
+                    windows::canonicalize_path(&real_doc),
+                    1.0,
+                ),
+            ),
+        ];
+        attach_open_other_window(&mut state, "win-2", win2_tabs);
+        state.note_window_focus(windows::PRIMARY_WINDOW_KEY);
+        assert_eq!(
+            state.most_recent_open_window().as_deref(),
+            Some(windows::PRIMARY_WINDOW_KEY)
+        );
+
+        // Open alias (and symlink on unix) via open_external_paths: must perform zero UI
+        // canonicalize calls, focus win-2 at tab 1, and not duplicate into main.
+        let before_alias = windows::canonicalize_count_on_current_thread();
+        windows::open_external_paths(&mut state, std::slice::from_ref(&alias_doc), &mut tx);
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_alias,
+            "cross-window alias open_external_paths must not canonicalize on UI thread"
+        );
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_alias,
+            "cross-window alias completion must not canonicalize on UI thread"
+        );
+        assert_eq!(
+            state.tabs.len(),
+            1,
+            "must not open duplicate in primary window"
+        );
+        assert_eq!(
+            state.most_recent_open_window().as_deref(),
+            Some("win-2"),
+            "must focus win-2 on cross-window alias match"
+        );
+        assert_eq!(state.other_windows["win-2"].active, 1);
+        assert!(state.pending_open_batches.is_empty());
+
+        // Mark real_doc in win-2 dirty, reset active tab and focus back to main, then
+        // open via symlink (or alias on non-unix) and verify dirty edits stay intact.
+        {
+            let doc = state.other_windows.get_mut("win-2").unwrap().tabs[1]
+                .as_document_mut()
+                .unwrap();
+            doc.mode = DocumentMode::Source;
+            doc.edit.text = "# Dirty In Win 2\n".to_owned();
+            doc.edit_rev += 1;
+            doc.cached_dirty = true;
+        }
+        state.other_windows.get_mut("win-2").unwrap().active = 0;
+        state.note_window_focus(windows::PRIMARY_WINDOW_KEY);
+
+        #[cfg(unix)]
+        let cross_target = &link_doc;
+        #[cfg(not(unix))]
+        let cross_target = &alias_doc;
+
+        let before_dirty_cross = windows::canonicalize_count_on_current_thread();
+        windows::open_external_paths(&mut state, std::slice::from_ref(cross_target), &mut tx);
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_dirty_cross
+        );
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_dirty_cross
+        );
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(state.most_recent_open_window().as_deref(), Some("win-2"));
+        assert_eq!(state.other_windows["win-2"].active, 1);
+        assert_eq!(
+            state.other_windows["win-2"].tabs[1]
+                .as_document()
+                .unwrap()
+                .markdown_text(),
+            "# Dirty In Win 2\n"
+        );
+        assert!(state.pending_open_batches.is_empty());
+
+        // Missing file in open_external_paths reports read error and finalizes batch cleanly.
+        let missing = dir.path().join("does-not-exist.md");
+        state.note_window_focus(windows::PRIMARY_WINDOW_KEY);
+        let before_missing = windows::canonicalize_count_on_current_thread();
+        windows::open_external_paths(&mut state, std::slice::from_ref(&missing), &mut tx);
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_missing
+        );
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_missing
+        );
+        assert!(state.error.is_some());
+        assert!(state.pending_open_batches.is_empty());
     }
 
     #[test]
@@ -13443,8 +13682,19 @@ let c = 3;
             std::fs::canonicalize(&saved_path).ok().as_deref()
         );
 
-        // Opening via alias deduplicates to the saved tab.
+        // Opening via alias deduplicates to the saved tab via worker with zero UI canonicalize.
+        let before_alias = windows::canonicalize_count_on_current_thread();
         windows::open_external_paths(&mut state, std::slice::from_ref(&alias_path), &mut tx);
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_alias
+        );
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_alias
+        );
         assert_eq!(state.tabs.len(), 1);
 
         // Saving a second tab onto the alias path removes the duplicate tab with zero UI canonicalize.
