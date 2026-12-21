@@ -77,8 +77,11 @@ fn main() {
     } else {
         None
     };
-    let (initial_window_size, initial_window_maximized) =
-        startup_window_config(startup_config.as_ref().and_then(|(_, cfg)| cfg.as_ref()));
+    let (initial_window_size, initial_window_maximized) = startup_window_config(
+        startup_config
+            .as_ref()
+            .and_then(|(_, loaded)| loaded.as_loaded()),
+    );
 
     #[cfg(any(debug_assertions, test, feature = "dev-scenes"))]
     let scenes = scenes::app_scenes();

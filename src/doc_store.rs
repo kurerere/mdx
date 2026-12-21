@@ -2,7 +2,7 @@ use std::borrow::Cow;
 #[cfg(test)]
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::{self, Write as _};
 use std::io;
 use std::ops::Range;
@@ -105,6 +105,10 @@ impl ContentFingerprint {
         let mut hasher = FingerprintHasher::new();
         hasher.update(s.as_bytes());
         hasher.finish()
+    }
+
+    pub(crate) fn byte_len(&self) -> usize {
+        self.len
     }
 }
 
@@ -715,6 +719,7 @@ struct CachedSearchEntry {
 
 struct SearchTextCache {
     entries: HashMap<u64, CachedSearchEntry>,
+    lru_queue: VecDeque<(u64, u64)>,
     total_bytes: usize,
     max_bytes: usize,
     tick: u64,
@@ -724,6 +729,7 @@ impl Default for SearchTextCache {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
+            lru_queue: VecDeque::new(),
             total_bytes: 0,
             max_bytes: MAX_CACHED_SEARCH_BYTES,
             tick: 0,
@@ -735,7 +741,10 @@ impl SearchTextCache {
     fn touch(&mut self, block_id: u64) -> bool {
         if let Some(entry) = self.entries.get_mut(&block_id) {
             self.tick = self.tick.wrapping_add(1);
-            entry.last_tick = self.tick;
+            let tick = self.tick;
+            entry.last_tick = tick;
+            self.lru_queue.push_back((block_id, tick));
+            self.maybe_compact_lru_queue();
             true
         } else {
             false
@@ -757,32 +766,59 @@ impl SearchTextCache {
             self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
         }
         self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.lru_queue.push_back((block_id, tick));
         self.evict_over_budget(Some(block_id));
     }
 
     fn evict_over_budget(&mut self, protected_id: Option<u64>) {
+        let mut deferred_protected = None;
         while self.total_bytes > self.max_bytes {
-            let evict_id = self
-                .entries
-                .iter()
-                .filter(|&(&cid, _)| Some(cid) != protected_id)
-                .min_by_key(|(_, entry)| entry.last_tick)
-                .map(|(&cid, _)| cid);
-            let Some(eid) = evict_id else {
+            let Some((cid, queued_tick)) = self.lru_queue.pop_front() else {
                 break;
             };
-            self.remove(eid);
+            let is_live = self
+                .entries
+                .get(&cid)
+                .is_some_and(|entry| entry.last_tick == queued_tick);
+            if !is_live {
+                continue;
+            }
+            if Some(cid) == protected_id {
+                deferred_protected = Some((cid, queued_tick));
+                continue;
+            }
+            self.remove(cid);
         }
+        if let Some(protected) = deferred_protected {
+            self.lru_queue.push_front(protected);
+        }
+        self.maybe_compact_lru_queue();
+    }
+
+    fn maybe_compact_lru_queue(&mut self) {
+        let limit = self.entries.len().saturating_mul(2).max(64);
+        if self.lru_queue.len() <= limit {
+            return;
+        }
+        self.lru_queue.retain(|&(cid, queued_tick)| {
+            self.entries
+                .get(&cid)
+                .is_some_and(|entry| entry.last_tick == queued_tick)
+        });
     }
 
     fn remove(&mut self, block_id: u64) {
         if let Some(removed) = self.entries.remove(&block_id) {
             self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            if self.entries.is_empty() {
+                self.lru_queue.clear();
+            }
         }
     }
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.lru_queue.clear();
         self.total_bytes = 0;
         self.tick = 0;
     }
@@ -790,6 +826,11 @@ impl SearchTextCache {
     #[cfg(test)]
     fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn lru_queue_len(&self) -> usize {
+        self.lru_queue.len()
     }
 
     #[cfg(test)]
@@ -2380,115 +2421,7 @@ impl BlockStore {
         if !self.touched {
             return out.write_str(&self.raw_source);
         }
-        if self.slots.is_empty() && self.ref_defs.trim().is_empty() {
-            return Ok(());
-        }
-        if self.slots.len() == 1 && self.ref_defs.trim().is_empty() {
-            let empty_para = match &self.slots[0] {
-                BlockSlot::Edited(block) => matches!(
-                    block.as_ref(),
-                    EditorBlock::Rich {
-                        kind: RichBlockKind::Paragraph,
-                        edit,
-                        ..
-                    } if edit.text.is_empty()
-                ),
-                BlockSlot::Raw(RawBlockMeta {
-                    summary:
-                        RawBlockSummary::Rich {
-                            kind: RichBlockKind::Paragraph,
-                            ..
-                        },
-                    source_range,
-                    ..
-                }) => source_range.is_empty(),
-                _ => false,
-            };
-            if empty_para {
-                return Ok(());
-            }
-        }
-
-        let mut ordered_counters = [0usize; 4];
-        let mut prev_list = false;
-        let mut tail_tracker = TailNewlineWriter::new(out);
-
-        for (idx, slot) in self.slots.iter().enumerate() {
-            let cur_list = slot.is_list();
-            if idx > 0 {
-                if cur_list && prev_list {
-                    tail_tracker.write_char('\n')?;
-                } else {
-                    tail_tracker.write_str("\n\n")?;
-                }
-            }
-
-            match slot {
-                BlockSlot::Edited(block) => {
-                    write_editor_block_markdown(&mut tail_tracker, block, &mut ordered_counters)?;
-                }
-                BlockSlot::Raw(meta) => {
-                    if !cur_list {
-                        ordered_counters = [0; 4];
-                    }
-                    match &meta.summary {
-                        RawBlockSummary::Rich {
-                            kind: RichBlockKind::Bullet { level, .. },
-                            ..
-                        } => {
-                            let s = (*level as usize).min(3);
-                            for counter in ordered_counters.iter_mut().skip(s) {
-                                *counter = 0;
-                            }
-                            let slice = self.raw_source.get(meta.block_range.clone()).unwrap_or("");
-                            tail_tracker.write_str(slice)?;
-                        }
-                        RawBlockSummary::Rich {
-                            kind: RichBlockKind::Task { level, .. },
-                            ..
-                        } => {
-                            let s = (*level as usize).min(3);
-                            for counter in ordered_counters.iter_mut().skip(s) {
-                                *counter = 0;
-                            }
-                            let slice = self.raw_source.get(meta.block_range.clone()).unwrap_or("");
-                            tail_tracker.write_str(slice)?;
-                        }
-                        RawBlockSummary::Rich {
-                            kind: RichBlockKind::Numbered { level, .. },
-                            ..
-                        } => {
-                            let s = (*level as usize).min(3);
-                            for counter in ordered_counters.iter_mut().skip(s + 1) {
-                                *counter = 0;
-                            }
-                            ordered_counters[s] += 1;
-                            let n = ordered_counters[s];
-                            let indent = "    ".repeat((*level).min(MAX_LIST_LEVEL) as usize);
-                            let body = self.raw_source.get(meta.source_range.clone()).unwrap_or("");
-                            write!(tail_tracker, "{indent}{n}. {body}")?;
-                        }
-                        _ => {
-                            let slice = self.raw_source.get(meta.block_range.clone()).unwrap_or("");
-                            tail_tracker.write_str(slice)?;
-                        }
-                    }
-                }
-            }
-
-            prev_list = cur_list;
-        }
-
-        if !self.ref_defs.trim().is_empty() {
-            if tail_tracker.wrote_any {
-                tail_tracker.write_str("\n\n")?;
-            }
-            tail_tracker.write_str(self.ref_defs.trim())?;
-        }
-        if tail_tracker.wrote_any && !tail_tracker.ends_with_newline {
-            tail_tracker.write_char('\n')?;
-        }
-        Ok(())
+        write_slots_markdown(out, &self.raw_source, &self.ref_defs, &self.slots)
     }
 
     pub(crate) fn write_markdown_with_ending<W: fmt::Write>(
@@ -2629,23 +2562,9 @@ pub(crate) enum FingerprintSlot {
     Edited(Box<EditorBlock>),
 }
 
-impl FingerprintSlot {
-    fn is_list(&self) -> bool {
-        match self {
-            Self::Raw { kind, .. } => matches!(
-                kind,
-                RawFingerprintKind::Bullet { .. }
-                    | RawFingerprintKind::Task { .. }
-                    | RawFingerprintKind::Numbered { .. }
-            ),
-            Self::Edited(block) => matches!(block.kind_tag(), BlockKindTag::Rich(k) if k.is_list()),
-        }
-    }
-}
-
 pub(crate) enum FingerprintSnapshot {
     Source {
-        text: String,
+        text: Arc<str>,
         line_ending: LineEnding,
     },
     UntouchedRaw {
@@ -2673,11 +2592,11 @@ impl FingerprintSnapshot {
                 let mut hasher = FingerprintHasher::new();
                 match line_ending {
                     LineEnding::Lf => {
-                        let _ = write_fingerprint_slots(&mut hasher, raw_source, ref_defs, slots);
+                        let _ = write_slots_markdown(&mut hasher, raw_source, ref_defs, slots);
                     }
                     LineEnding::CrLf => {
                         let mut crlf = CrLfFmtWriter::new(&mut hasher);
-                        let _ = write_fingerprint_slots(&mut crlf, raw_source, ref_defs, slots);
+                        let _ = write_slots_markdown(&mut crlf, raw_source, ref_defs, slots);
                     }
                 }
                 hasher.finish()
@@ -2704,11 +2623,11 @@ impl FingerprintSnapshot {
                 let mut adapter = IoFmtAdapter::new(hashing);
                 match line_ending {
                     LineEnding::Lf => {
-                        let _ = write_fingerprint_slots(&mut adapter, raw_source, ref_defs, slots);
+                        let _ = write_slots_markdown(&mut adapter, raw_source, ref_defs, slots);
                     }
                     LineEnding::CrLf => {
                         let mut crlf = CrLfFmtWriter::new(&mut adapter);
-                        let _ = write_fingerprint_slots(&mut crlf, raw_source, ref_defs, slots);
+                        let _ = write_slots_markdown(&mut crlf, raw_source, ref_defs, slots);
                     }
                 }
                 adapter.into_result()?
@@ -2719,18 +2638,25 @@ impl FingerprintSnapshot {
     }
 }
 
-fn write_fingerprint_slots<W: fmt::Write>(
-    out: &mut W,
-    raw_source: &str,
-    ref_defs: &str,
-    slots: &[FingerprintSlot],
-) -> fmt::Result {
-    if slots.is_empty() && ref_defs.trim().is_empty() {
-        return Ok(());
+trait MarkdownSlotSource {
+    fn is_list(&self) -> bool;
+    fn is_empty_paragraph(&self) -> bool;
+    fn write_markdown<W: fmt::Write>(
+        &self,
+        out: &mut W,
+        raw_source: &str,
+        ordered_counters: &mut [usize; 4],
+    ) -> fmt::Result;
+}
+
+impl MarkdownSlotSource for BlockSlot {
+    fn is_list(&self) -> bool {
+        BlockSlot::is_list(self)
     }
-    if slots.len() == 1 && ref_defs.trim().is_empty() {
-        let empty_para = match &slots[0] {
-            FingerprintSlot::Edited(block) => matches!(
+
+    fn is_empty_paragraph(&self) -> bool {
+        match self {
+            Self::Edited(block) => matches!(
                 block.as_ref(),
                 EditorBlock::Rich {
                     kind: RichBlockKind::Paragraph,
@@ -2738,7 +2664,89 @@ fn write_fingerprint_slots<W: fmt::Write>(
                     ..
                 } if edit.text.is_empty()
             ),
-            FingerprintSlot::Raw {
+            Self::Raw(RawBlockMeta {
+                summary:
+                    RawBlockSummary::Rich {
+                        kind: RichBlockKind::Paragraph,
+                        ..
+                    },
+                source_range,
+                ..
+            }) => source_range.is_empty(),
+            _ => false,
+        }
+    }
+
+    fn write_markdown<W: fmt::Write>(
+        &self,
+        out: &mut W,
+        raw_source: &str,
+        ordered_counters: &mut [usize; 4],
+    ) -> fmt::Result {
+        match self {
+            Self::Edited(block) => write_editor_block_markdown(out, block, ordered_counters),
+            Self::Raw(meta) => match &meta.summary {
+                RawBlockSummary::Rich {
+                    kind: RichBlockKind::Bullet { level, .. } | RichBlockKind::Task { level, .. },
+                    ..
+                } => {
+                    let s = (*level as usize).min(3);
+                    for counter in ordered_counters.iter_mut().skip(s) {
+                        *counter = 0;
+                    }
+                    let slice = raw_source.get(meta.block_range.clone()).unwrap_or("");
+                    out.write_str(slice)
+                }
+                RawBlockSummary::Rich {
+                    kind: RichBlockKind::Numbered { level, .. },
+                    ..
+                } => {
+                    let s = (*level as usize).min(3);
+                    for counter in ordered_counters.iter_mut().skip(s + 1) {
+                        *counter = 0;
+                    }
+                    ordered_counters[s] += 1;
+                    let n = ordered_counters[s];
+                    for _ in 0..(*level).min(MAX_LIST_LEVEL) {
+                        out.write_str("    ")?;
+                    }
+                    let body = raw_source.get(meta.source_range.clone()).unwrap_or("");
+                    write!(out, "{n}. {body}")
+                }
+                _ => {
+                    *ordered_counters = [0; 4];
+                    let slice = raw_source.get(meta.block_range.clone()).unwrap_or("");
+                    out.write_str(slice)
+                }
+            },
+        }
+    }
+}
+
+impl MarkdownSlotSource for FingerprintSlot {
+    fn is_list(&self) -> bool {
+        match self {
+            Self::Raw { kind, .. } => matches!(
+                kind,
+                RawFingerprintKind::Bullet { .. }
+                    | RawFingerprintKind::Task { .. }
+                    | RawFingerprintKind::Numbered { .. }
+            ),
+            Self::Edited(block) => matches!(block.kind_tag(), BlockKindTag::Rich(k) if k.is_list()),
+        }
+    }
+
+    fn is_empty_paragraph(&self) -> bool {
+        match self {
+            Self::Edited(block) => matches!(
+                block.as_ref(),
+                EditorBlock::Rich {
+                    kind: RichBlockKind::Paragraph,
+                    edit,
+                    ..
+                } if edit.text.is_empty()
+            ),
+            Self::Raw {
                 kind:
                     RawFingerprintKind::Other {
                         is_empty_paragraph: true,
@@ -2746,10 +2754,60 @@ fn write_fingerprint_slots<W: fmt::Write>(
                 ..
             } => true,
             _ => false,
-        };
-        if empty_para {
-            return Ok(());
         }
+    }
+
+    fn write_markdown<W: fmt::Write>(
+        &self,
+        out: &mut W,
+        raw_source: &str,
+        ordered_counters: &mut [usize; 4],
+    ) -> fmt::Result {
+        match self {
+            Self::Edited(block) => write_editor_block_markdown(out, block, ordered_counters),
+            Self::Raw { kind, range } => match *kind {
+                RawFingerprintKind::Bullet { level } | RawFingerprintKind::Task { level } => {
+                    let s = (level as usize).min(3);
+                    for counter in ordered_counters.iter_mut().skip(s) {
+                        *counter = 0;
+                    }
+                    let slice = raw_source.get(range.clone()).unwrap_or("");
+                    out.write_str(slice)
+                }
+                RawFingerprintKind::Numbered { level } => {
+                    let s = (level as usize).min(3);
+                    for counter in ordered_counters.iter_mut().skip(s + 1) {
+                        *counter = 0;
+                    }
+                    ordered_counters[s] += 1;
+                    let n = ordered_counters[s];
+                    for _ in 0..level.min(MAX_LIST_LEVEL) {
+                        out.write_str("    ")?;
+                    }
+                    let body = raw_source.get(range.clone()).unwrap_or("");
+                    write!(out, "{n}. {body}")
+                }
+                RawFingerprintKind::Other { .. } => {
+                    *ordered_counters = [0; 4];
+                    let slice = raw_source.get(range.clone()).unwrap_or("");
+                    out.write_str(slice)
+                }
+            },
+        }
+    }
+}
+
+fn write_slots_markdown<W: fmt::Write, S: MarkdownSlotSource>(
+    out: &mut W,
+    raw_source: &str,
+    ref_defs: &str,
+    slots: &[S],
+) -> fmt::Result {
+    if slots.is_empty() && ref_defs.trim().is_empty() {
+        return Ok(());
+    }
+    if slots.len() == 1 && ref_defs.trim().is_empty() && slots[0].is_empty_paragraph() {
+        return Ok(());
     }
 
     let mut ordered_counters = [0usize; 4];
@@ -2766,42 +2824,7 @@ fn write_fingerprint_slots<W: fmt::Write>(
             }
         }
 
-        match slot {
-            FingerprintSlot::Edited(block) => {
-                write_editor_block_markdown(&mut tail_tracker, block, &mut ordered_counters)?;
-            }
-            FingerprintSlot::Raw { kind, range } => {
-                if !cur_list {
-                    ordered_counters = [0; 4];
-                }
-                match *kind {
-                    RawFingerprintKind::Bullet { level } | RawFingerprintKind::Task { level } => {
-                        let s = (level as usize).min(3);
-                        for counter in ordered_counters.iter_mut().skip(s) {
-                            *counter = 0;
-                        }
-                        let slice = raw_source.get(range.clone()).unwrap_or("");
-                        tail_tracker.write_str(slice)?;
-                    }
-                    RawFingerprintKind::Numbered { level } => {
-                        let s = (level as usize).min(3);
-                        for counter in ordered_counters.iter_mut().skip(s + 1) {
-                            *counter = 0;
-                        }
-                        ordered_counters[s] += 1;
-                        let n = ordered_counters[s];
-                        let indent = "    ".repeat(level.min(MAX_LIST_LEVEL) as usize);
-                        let body = raw_source.get(range.clone()).unwrap_or("");
-                        write!(tail_tracker, "{indent}{n}. {body}")?;
-                    }
-                    RawFingerprintKind::Other { .. } => {
-                        let slice = raw_source.get(range.clone()).unwrap_or("");
-                        tail_tracker.write_str(slice)?;
-                    }
-                }
-            }
-        }
-
+        slot.write_markdown(&mut tail_tracker, raw_source, &mut ordered_counters)?;
         prev_list = cur_list;
     }
 
@@ -4087,6 +4110,82 @@ mod tests {
     }
 
     #[test]
+    fn search_cache_compacts_stale_entries_on_repeated_touches() {
+        let mut cache = SearchTextCache::default();
+        cache.set_max_bytes(1024);
+
+        cache.insert(1, CachedSearchText::Rich("a".repeat(100)));
+        cache.insert(2, CachedSearchText::Rich("b".repeat(100)));
+        cache.insert(3, CachedSearchText::Rich("c".repeat(100)));
+
+        // Repeatedly touch entry 1 while staying well below max_bytes.
+        for _ in 0..300 {
+            assert!(cache.touch(1));
+            assert!(
+                cache.lru_queue_len() <= cache.len().saturating_mul(2).max(64),
+                "stale queue entries must stay bounded on repeated touches"
+            );
+        }
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.total_bytes, 300);
+
+        // Force eviction of the oldest entry: entry 2 (not repeatedly-touched 1) must be evicted.
+        cache.set_max_bytes(250);
+        assert!(cache.contains_key(1));
+        assert!(!cache.contains_key(2));
+        assert!(cache.contains_key(3));
+        assert_eq!(cache.total_bytes, 200);
+
+        // Clear resets both entries and lru_queue.
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.lru_queue_len(), 0);
+        assert_eq!(cache.total_bytes, 0);
+    }
+
+    #[test]
+    fn search_cache_evict_preserves_protected_entry_and_lru_order() {
+        let mut cache = SearchTextCache::default();
+        cache.set_max_bytes(400);
+
+        // Insert 1 (oldest), 2, 3, 4 (newest), 100 bytes each.
+        for id in 1..=4 {
+            cache.insert(id, CachedSearchText::Rich("x".repeat(100)));
+        }
+        assert_eq!(cache.total_bytes, 400);
+
+        // Lower max_bytes to 200 while protecting the oldest entry (1).
+        // Eviction must skip 1, evict 2 and 3, keep 1 and 4, and keep 1 tracked ahead of 4.
+        cache.max_bytes = 200;
+        cache.evict_over_budget(Some(1));
+        assert!(cache.contains_key(1));
+        assert!(!cache.contains_key(2));
+        assert!(!cache.contains_key(3));
+        assert!(cache.contains_key(4));
+        assert_eq!(cache.total_bytes, 200);
+
+        // Subsequent eviction without protection must evict 1 (older) before 4 (newer).
+        cache.set_max_bytes(100);
+        assert!(!cache.contains_key(1));
+        assert!(cache.contains_key(4));
+        assert_eq!(cache.total_bytes, 100);
+
+        // Protecting the only entry when it alone exceeds max_bytes must terminate and keep it tracked.
+        cache.insert(5, CachedSearchText::Rich("y".repeat(250)));
+        assert!(!cache.contains_key(4));
+        assert!(cache.contains_key(5));
+        assert_eq!(cache.total_bytes, 250);
+        assert_eq!(cache.lru_queue_len(), 1);
+
+        // Unprotected eviction can now evict entry 5 because it stayed in lru_queue.
+        cache.evict_over_budget(None);
+        assert!(!cache.contains_key(5));
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.lru_queue_len(), 0);
+        assert_eq!(cache.total_bytes, 0);
+    }
+
+    #[test]
     fn document_close_find_replace_clears_search_cache() {
         let mut md = String::new();
         for i in 0..100 {
@@ -4272,6 +4371,61 @@ mod tests {
             sel_len,
             sel_bytes,
             sel_post,
+        );
+    }
+
+    #[test]
+    #[ignore = "benchmark for SearchTextCache eviction over 2 MiB budget"]
+    fn bench_search_cache_eviction_over_budget() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // 16,000 blocks of ~180 bytes rendered text ≈ 2.88 MiB (> 2 MiB MAX_CACHED_SEARCH_BYTES).
+        let mut md = String::with_capacity(16_000 * 192);
+        for i in 0..16_000 {
+            md.push_str(&format!(
+                "Paragraph {i:05} with **searchable** payload repeated enough times so that scanning every matching block exceeds the two megabyte search cache budget and forces LRU eviction.\n\n"
+            ));
+        }
+
+        let mut pass1_samples = [0u128; 5];
+        let mut pass2_samples = [0u128; 5];
+        let mut last_matches = 0usize;
+        let mut last_cache_len = 0usize;
+        let mut last_cache_bytes = 0usize;
+
+        for idx in 0..pass1_samples.len() {
+            let mut doc = crate::document::OpenDocument::file(
+                md.clone(),
+                std::path::PathBuf::from("bench-eviction.md"),
+            );
+            doc.find_replace.open = true;
+            doc.find_replace.query = TextEdit::new("searchable");
+
+            let t0 = Instant::now();
+            doc.refresh_find_matches();
+            pass1_samples[idx] = t0.elapsed().as_nanos();
+            black_box(&doc.find_replace.matches);
+
+            let t1 = Instant::now();
+            doc.refresh_find_matches();
+            pass2_samples[idx] = t1.elapsed().as_nanos();
+            black_box(&doc.find_replace.matches);
+
+            last_matches = doc.find_replace.matches.len();
+            last_cache_len = doc.blocks.search_cache_len();
+            last_cache_bytes = doc.blocks.search_cache_bytes();
+        }
+
+        pass1_samples.sort_unstable();
+        pass2_samples.sort_unstable();
+        eprintln!(
+            "16000-block (>2 MiB) eviction bench: pass1_median={:.3}ms pass2_median={:.3}ms matches={} cache_len={} cache_bytes={}",
+            pass1_samples[pass1_samples.len() / 2] as f64 / 1e6,
+            pass2_samples[pass2_samples.len() / 2] as f64 / 1e6,
+            last_matches,
+            last_cache_len,
+            last_cache_bytes,
         );
     }
 

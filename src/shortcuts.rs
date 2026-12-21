@@ -38,6 +38,7 @@ pub enum ShortcutAction {
     ExportHtml,
     ExportPdf,
     ToggleMode,
+    ToggleOutline,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -60,6 +61,7 @@ impl ShortcutAction {
         Self::ExportHtml,
         Self::ExportPdf,
         Self::ToggleMode,
+        Self::ToggleOutline,
         Self::ZoomIn,
         Self::ZoomOut,
         Self::ZoomReset,
@@ -94,6 +96,7 @@ impl ShortcutAction {
             ShortcutGroup::View,
             &[
                 Self::ToggleMode,
+                Self::ToggleOutline,
                 Self::ZoomIn,
                 Self::ZoomOut,
                 Self::ZoomReset,
@@ -118,6 +121,7 @@ impl ShortcutAction {
             Self::ExportHtml => "export-html",
             Self::ExportPdf => "export-pdf",
             Self::ToggleMode => "toggle-mode",
+            Self::ToggleOutline => "toggle-outline",
             Self::ZoomIn => "zoom-in",
             Self::ZoomOut => "zoom-out",
             Self::ZoomReset => "zoom-reset",
@@ -141,6 +145,7 @@ impl ShortcutAction {
             Self::ExportHtml => "mod+shift+e",
             Self::ExportPdf => "mod+shift+p",
             Self::ToggleMode => "mod+/",
+            Self::ToggleOutline => "mod+shift+o",
             Self::ZoomIn => "mod+=",
             Self::ZoomOut => "mod+-",
             Self::ZoomReset => "mod+0",
@@ -169,6 +174,7 @@ impl ShortcutAction {
             Self::ExportHtml => t.export_html,
             Self::ExportPdf => t.export_pdf,
             Self::ToggleMode => t.shortcut_toggle_mode,
+            Self::ToggleOutline => t.shortcut_toggle_outline,
             Self::ZoomIn => t.shortcut_zoom_in,
             Self::ZoomOut => t.shortcut_zoom_out,
             Self::ZoomReset => t.shortcut_zoom_reset,
@@ -194,6 +200,7 @@ pub struct ShortcutConfig {
     pub export_html: String,
     pub export_pdf: String,
     pub toggle_mode: String,
+    pub toggle_outline: String,
     pub zoom_in: String,
     pub zoom_out: String,
     pub zoom_reset: String,
@@ -217,6 +224,7 @@ impl Default for ShortcutConfig {
             export_html: ShortcutAction::ExportHtml.default_spec().to_owned(),
             export_pdf: ShortcutAction::ExportPdf.default_spec().to_owned(),
             toggle_mode: ShortcutAction::ToggleMode.default_spec().to_owned(),
+            toggle_outline: ShortcutAction::ToggleOutline.default_spec().to_owned(),
             zoom_in: ShortcutAction::ZoomIn.default_spec().to_owned(),
             zoom_out: ShortcutAction::ZoomOut.default_spec().to_owned(),
             zoom_reset: ShortcutAction::ZoomReset.default_spec().to_owned(),
@@ -242,6 +250,7 @@ impl ShortcutConfig {
             ShortcutAction::ExportHtml => &self.export_html,
             ShortcutAction::ExportPdf => &self.export_pdf,
             ShortcutAction::ToggleMode => &self.toggle_mode,
+            ShortcutAction::ToggleOutline => &self.toggle_outline,
             ShortcutAction::ZoomIn => &self.zoom_in,
             ShortcutAction::ZoomOut => &self.zoom_out,
             ShortcutAction::ZoomReset => &self.zoom_reset,
@@ -265,6 +274,7 @@ impl ShortcutConfig {
             ShortcutAction::ExportHtml => &mut self.export_html,
             ShortcutAction::ExportPdf => &mut self.export_pdf,
             ShortcutAction::ToggleMode => &mut self.toggle_mode,
+            ShortcutAction::ToggleOutline => &mut self.toggle_outline,
             ShortcutAction::ZoomIn => &mut self.zoom_in,
             ShortcutAction::ZoomOut => &mut self.zoom_out,
             ShortcutAction::ZoomReset => &mut self.zoom_reset,
@@ -459,6 +469,7 @@ mod tests {
         assert_eq!(legacy.spec(ShortcutAction::Reload), "f5");
         assert_eq!(legacy.spec(ShortcutAction::Find), "mod+f");
         assert_eq!(legacy.spec(ShortcutAction::Replace), "mod+shift+r");
+        assert_eq!(legacy.spec(ShortcutAction::ToggleOutline), "mod+shift+o");
     }
 
     #[test]
