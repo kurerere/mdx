@@ -1142,22 +1142,35 @@ pub(crate) fn render_block_with_gutter(
                 }
             }
         })
-        .on_key(move |s: &mut State, ev, _| {
+        .on_key(move |s: &mut State, ev, tx| {
             let activate = ev.key == Key::Enter || matches!(&ev.key, Key::Text(t) if t == " ");
             if !activate {
                 return false;
             }
-            if let Some(doc) = s.active_document_mut()
+            let action = if let Some(doc) = s.active_document_mut()
                 && let Some(pos) = doc.blocks.position_by_id(block_id)
             {
-                doc.block_menu = if doc.block_menu == Some(pos) {
-                    None
+                if doc.block_menu == Some(pos) {
+                    doc.block_menu = None;
+                    Some(None)
                 } else {
-                    doc.code_lang_picker = None;
-                    doc.link_popover = None;
-                    doc.format_block_picker = false;
-                    Some(pos)
-                };
+                    let first_item = doc.open_block_menu(pos);
+                    Some(first_item)
+                }
+            } else {
+                None
+            };
+            if let Some(first_item) = action {
+                if let Some(first_item) = first_item {
+                    s.push_overlay_focus(
+                        OverlayKind::BlockMenu,
+                        format!("block-drag-{block_id}"),
+                        true,
+                    );
+                    tx.focus(first_item, true);
+                } else {
+                    s.clear_overlay_focus(OverlayKind::BlockMenu);
+                }
                 return true;
             }
             false
@@ -1220,15 +1233,16 @@ pub(crate) fn render_block_with_gutter(
                     if drag.moved {
                         doc.move_block_slot(drag.from, drag.target_slot);
                         tx.instant();
-                    } else {
-                        doc.block_menu = if doc.block_menu == Some(pos) {
-                            None
-                        } else {
-                            doc.code_lang_picker = None;
-                            doc.link_popover = None;
-                            doc.format_block_picker = false;
-                            Some(pos)
-                        };
+                    } else if doc.block_menu == Some(pos) {
+                        doc.block_menu = None;
+                        s.clear_overlay_focus(OverlayKind::BlockMenu);
+                    } else if let Some(first_item) = doc.open_block_menu(pos) {
+                        s.push_overlay_focus(
+                            OverlayKind::BlockMenu,
+                            format!("block-drag-{block_id}"),
+                            false,
+                        );
+                        tx.focus(first_item, false);
                     }
                 }
             }

@@ -2,6 +2,7 @@ use rune::{Align, Cursor, El, Icon, ScrollSpec, Side, TextStyle, Tx, col, el, ic
 use rune_kit::{Kit, ScrollBar};
 
 use crate::State;
+use crate::app::OverlayKind;
 use crate::i18n::{Language, strings};
 use crate::rich_md::{EditorBlock, RichBlockKind};
 
@@ -426,14 +427,17 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
         )
     };
 
-    let focus_rich_at = |doc: &mut crate::OpenDocument, target_idx: usize, tx: &mut rune::Tx| {
-        if let Some(target_id) = doc.blocks.id_at(target_idx)
-            && doc.blocks.is_rich_at(target_idx)
-        {
-            doc.focus_rich_block(target_id, Some(0));
-            tx.focus(format!("rich-block-{target_id}"), false);
-        }
-    };
+    let focus_rich_at =
+        |doc: &mut crate::OpenDocument, target_idx: usize, tx: &mut rune::Tx| -> bool {
+            if let Some(target_id) = doc.blocks.id_at(target_idx)
+                && doc.blocks.is_rich_at(target_idx)
+            {
+                doc.focus_rich_block(target_id, Some(0));
+                tx.focus(format!("rich-block-{target_id}"), false);
+                return true;
+            }
+            false
+        };
 
     let mut items = col().w_full().padding(4.0).gap(1.0);
     if let Some(cur_kind) = rich_kind {
@@ -476,6 +480,7 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                                 doc.refresh_block_metadata();
                                 doc.mark_blocks_modified();
                                 doc.record_block_history(snap, false);
+                                s.clear_overlay_focus(OverlayKind::BlockMenu);
                                 tx.focus(format!("rich-block-{block_id}"), false);
                             }
                         })
@@ -508,10 +513,16 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
             &ICON_MOVE_UP,
             false,
             Box::new(move |s: &mut State, tx| {
-                if let Some(doc) = s.active_document_mut() {
+                let focused = if let Some(doc) = s.active_document_mut() {
                     doc.move_block_slot(idx, idx - 1);
                     doc.block_menu = None;
-                    focus_rich_at(doc, idx - 1, tx);
+                    focus_rich_at(doc, idx - 1, tx)
+                } else {
+                    false
+                };
+                s.clear_overlay_focus(OverlayKind::BlockMenu);
+                if !focused {
+                    s.focus_validated_target(format!("block-drag-{block_id}"), true, tx);
                 }
             }),
         ));
@@ -523,10 +534,16 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
             &ICON_MOVE_DOWN,
             false,
             Box::new(move |s: &mut State, tx| {
-                if let Some(doc) = s.active_document_mut() {
+                let focused = if let Some(doc) = s.active_document_mut() {
                     doc.move_block_slot(idx, idx + 2);
                     doc.block_menu = None;
-                    focus_rich_at(doc, idx + 1, tx);
+                    focus_rich_at(doc, idx + 1, tx)
+                } else {
+                    false
+                };
+                s.clear_overlay_focus(OverlayKind::BlockMenu);
+                if !focused {
+                    s.focus_validated_target(format!("block-drag-{block_id}"), true, tx);
                 }
             }),
         ));
@@ -537,7 +554,7 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
         &ICON_COPY,
         false,
         Box::new(move |s: &mut State, tx| {
-            if let Some(doc) = s.active_document_mut() {
+            let active_editor_key = if let Some(doc) = s.active_document_mut() {
                 if let Some(content) = doc.blocks.with_block(idx, doc.focused_block, |block| {
                     crate::selection::extract_block_clipboard(block)
                 }) {
@@ -545,6 +562,33 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                     doc.copied_block = Some(block_id);
                 }
                 doc.block_menu = None;
+                if doc.active_code_block == Some(block_id) {
+                    Some(format!("code-editor-{block_id}/input"))
+                } else if doc.focused_block == Some(block_id) {
+                    doc.blocks
+                        .with_block_by_id(block_id, doc.focused_block, |b| match b {
+                            EditorBlock::Rich { .. } => Some(format!("rich-block-{block_id}")),
+                            EditorBlock::Table { table, .. } => {
+                                let (r, c) = table.active_cell;
+                                table
+                                    .cell(r, c)
+                                    .map(|_| crate::table::cell_key(block_id, r, c))
+                            }
+                            _ => None,
+                        })
+                        .flatten()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(editor_key) = active_editor_key {
+                s.clear_overlay_focus(OverlayKind::BlockMenu);
+                s.focus_validated_target(editor_key, false, tx);
+            } else {
+                let fallback = format!("block-drag-{block_id}");
+                s.restore_overlay_focus(OverlayKind::BlockMenu, Some(&fallback), tx);
             }
         }),
     ));
@@ -554,10 +598,20 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
         &ICON_DUPLICATE,
         false,
         Box::new(move |s: &mut State, tx| {
-            if let Some(doc) = s.active_document_mut() {
+            let (focused, dup_id) = if let Some(doc) = s.active_document_mut() {
                 doc.duplicate_editor_block(idx);
                 doc.block_menu = None;
-                focus_rich_at(doc, idx + 1, tx);
+                (focus_rich_at(doc, idx + 1, tx), doc.blocks.id_at(idx + 1))
+            } else {
+                (false, None)
+            };
+            s.clear_overlay_focus(OverlayKind::BlockMenu);
+            if !focused {
+                if let Some(dup_id) = dup_id {
+                    s.focus_validated_target(format!("block-drag-{dup_id}"), true, tx);
+                } else if let Some((fallback, kb)) = s.fallback_focus_target() {
+                    tx.focus(fallback, kb);
+                }
             }
         }),
     ));
@@ -569,12 +623,28 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
             &ICON_TRASH,
             true,
             Box::new(move |s: &mut State, tx| {
-                if let Some(doc) = s.active_document_mut() {
+                let (focused, fallback_id) = if let Some(doc) = s.active_document_mut() {
                     doc.delete_editor_block(idx);
                     doc.block_menu = None;
                     let len = doc.blocks.len();
                     if len > 0 {
-                        focus_rich_at(doc, idx.min(len - 1), tx);
+                        let target_idx = idx.min(len - 1);
+                        (
+                            focus_rich_at(doc, target_idx, tx),
+                            doc.blocks.id_at(target_idx),
+                        )
+                    } else {
+                        (false, None)
+                    }
+                } else {
+                    (false, None)
+                };
+                s.clear_overlay_focus(OverlayKind::BlockMenu);
+                if !focused {
+                    if let Some(target_id) = fallback_id {
+                        s.focus_validated_target(format!("block-drag-{target_id}"), true, tx);
+                    } else if let Some((fallback, kb)) = s.fallback_focus_target() {
+                        tx.focus(fallback, kb);
                     }
                 }
             }),
@@ -597,10 +667,8 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
             Align::Start,
             4.0,
         )
-        .modal(true, |s: &mut State| {
-            if let Some(doc) = s.active_document_mut() {
-                doc.block_menu = None;
-            }
+        .modal_tx(true, |s: &mut State, tx: &mut Tx| {
+            s.dismiss_block_menu(tx);
         });
     overlays.push(menu);
 }

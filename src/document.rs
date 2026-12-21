@@ -1326,15 +1326,98 @@ impl OpenDocument {
         self.sync_find_matches();
     }
 
+    pub(crate) fn close_floating_overlays(&mut self) {
+        self.link_popover = None;
+        self.format_block_picker = false;
+        self.code_lang_picker = None;
+        self.block_menu = None;
+    }
+
+    pub(crate) fn block_menu_first_item_key(&self, pos: usize) -> Option<&'static str> {
+        let count = self.blocks.len();
+        if pos >= count {
+            return None;
+        }
+        if self.blocks.is_rich_at(pos) {
+            return Some("block-convert-para");
+        }
+        if pos > 0 {
+            Some("block-menu-up")
+        } else if pos + 1 < count {
+            Some("block-menu-down")
+        } else {
+            Some("block-menu-copy")
+        }
+    }
+
+    pub(crate) fn open_block_menu(&mut self, pos: usize) -> Option<&'static str> {
+        let first_item = self.block_menu_first_item_key(pos)?;
+        self.code_lang_picker = None;
+        self.link_popover = None;
+        self.format_block_picker = false;
+        self.block_menu = Some(pos);
+        Some(first_item)
+    }
+
+    pub(crate) fn format_block_picker_initial_key(&self, block_id: u64) -> Option<String> {
+        let rich_kind = self
+            .blocks
+            .with_block_by_id(block_id, self.focused_block, |b| match b {
+                EditorBlock::Rich { kind, .. } => Some(*kind),
+                _ => None,
+            })
+            .flatten()?;
+        let suffix = crate::format::format_block_choice_key_for_kind(rich_kind);
+        Some(format!("format-block-{suffix}"))
+    }
+
+    pub(crate) fn open_format_block_picker(&mut self, block_id: u64) -> Option<String> {
+        let target = self.format_block_picker_initial_key(block_id)?;
+        self.link_popover = None;
+        self.format_block_picker = true;
+        Some(target)
+    }
+
+    pub(crate) fn open_code_lang_picker(&mut self, block_id: u64) -> &'static str {
+        self.block_menu = None;
+        self.link_popover = None;
+        self.format_block_picker = false;
+        self.code_lang_picker = Some(CodeLangPickerState::new(block_id));
+        "code-lang-search"
+    }
+
+    pub(crate) fn has_rich_format_selection(&self) -> bool {
+        if self.mode != DocumentMode::Preview {
+            return false;
+        }
+        if let Some(lp) = &self.link_popover {
+            return self
+                .blocks
+                .with_block_by_id(lp.block_id, self.focused_block, |b| {
+                    matches!(b, EditorBlock::Rich { .. })
+                })
+                .unwrap_or(false);
+        }
+        let Some(fid) = self.focused_block else {
+            return false;
+        };
+        self.blocks
+            .with_block_by_id(fid, self.focused_block, |b| match b {
+                EditorBlock::Rich { edit, .. } => {
+                    !(edit.text.starts_with('/') && self.slash_dismissed_block != Some(fid))
+                        && selection_range(edit).is_some()
+                }
+                _ => false,
+            })
+            .unwrap_or(false)
+    }
+
     pub(crate) fn clear_editor_focus(&mut self) {
         self.blocks.clear_focus();
         self.focused_block = None;
         self.focused_gutter_block = None;
         self.active_code_block = None;
-        self.link_popover = None;
-        self.format_block_picker = false;
-        self.code_lang_picker = None;
-        self.block_menu = None;
+        self.close_floating_overlays();
         self.block_drag = None;
     }
 

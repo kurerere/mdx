@@ -9,7 +9,7 @@ use rune::{Key, KeyEvent, Tx};
 
 pub(crate) fn toggle_document_mode(s: &mut State) {
     s.outline_drag = None;
-    s.outline_minimap_open = false;
+    s.reset_outline_minimap_state();
     if let Some(document) = s.active_document_mut() {
         match document.mode {
             DocumentMode::Preview => document.switch_to_source(),
@@ -69,7 +69,7 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.shortcuts.matches(ShortcutAction::OpenSettings, ev, tx) {
         s.tab_context_menu = None;
         if s.settings.is_some() {
-            s.settings = None;
+            s.close_settings(tx);
         } else {
             s.open_settings();
         }
@@ -78,33 +78,15 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.settings.is_some() {
         return false;
     }
-    if ev.key == Key::Escape && s.tab_context_menu.is_some() {
-        s.tab_context_menu = None;
+    if ev.key == Key::Escape && s.dismiss_top_overlay_on_escape(tx) {
         return true;
     }
     if ev.key == Key::Escape
         && let Some(doc) = s.active_document_mut()
+        && doc.find_replace_open()
     {
-        if doc.code_lang_picker.is_some() {
-            doc.code_lang_picker = None;
-            return true;
-        }
-        if doc.block_menu.is_some() {
-            doc.block_menu = None;
-            return true;
-        }
-        if doc.format_block_picker {
-            doc.format_block_picker = false;
-            return true;
-        }
-        if let Some(lp) = doc.link_popover.take() {
-            tx.focus(format::target_widget_key(lp.block_id, lp.table_cell), false);
-            return true;
-        }
-        if doc.find_replace_open() {
-            doc.close_find_replace(tx);
-            return true;
-        }
+        doc.close_find_replace(tx);
+        return true;
     }
     if ev.key == Key::Escape
         && s.error.is_some()
