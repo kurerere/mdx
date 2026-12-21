@@ -157,6 +157,27 @@ pub(crate) struct OutlineDragState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OverlayKind {
+    TabContextMenu,
+    CodeLangPicker,
+    BlockMenu,
+    FormatBlockPicker,
+    LinkPopover,
+    OutlineMinimap,
+    Settings,
+    UnsavedConfirm,
+    UpdaterDialog,
+    UpdaterChangelog,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OverlayFocusEntry {
+    pub(crate) kind: OverlayKind,
+    pub(crate) trigger_key: String,
+    pub(crate) keyboard: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UnsavedConfirmAction {
     CloseTab(u64),
     CloseOtherTabs(u64),
@@ -189,6 +210,9 @@ pub(crate) struct State {
     pub(crate) outline_width: f32,
     pub(crate) outline_drag: Option<OutlineDragState>,
     pub(crate) outline_minimap_open: bool,
+    pub(crate) outline_minimap_hovered: bool,
+    pub(crate) outline_minimap_dismissed_while_hovered: bool,
+    pub(crate) overlay_focus_stack: Vec<OverlayFocusEntry>,
     pub(crate) recent: Vec<PathBuf>,
     pub(crate) config_path: Option<PathBuf>,
     pub(crate) last_persisted_config: Option<settings::PersistedConfig>,
@@ -1035,6 +1059,9 @@ impl Default for State {
             outline_width: OUTLINE_PANEL_WIDTH,
             outline_drag: None,
             outline_minimap_open: false,
+            outline_minimap_hovered: false,
+            outline_minimap_dismissed_while_hovered: false,
+            overlay_focus_stack: Vec::new(),
             recent: Vec::new(),
             config_path: None,
             last_persisted_config: None,
@@ -1344,8 +1371,399 @@ impl State {
         })
     }
 
+    pub(crate) fn reset_outline_minimap_state(&mut self) {
+        self.outline_minimap_open = false;
+        self.outline_minimap_hovered = false;
+        self.outline_minimap_dismissed_while_hovered = false;
+        self.clear_overlay_focus(OverlayKind::OutlineMinimap);
+    }
+
+    pub(crate) fn push_overlay_focus(
+        &mut self,
+        kind: OverlayKind,
+        trigger_key: impl Into<String>,
+        keyboard: bool,
+    ) {
+        self.overlay_focus_stack.retain(|entry| entry.kind != kind);
+        self.overlay_focus_stack.push(OverlayFocusEntry {
+            kind,
+            trigger_key: trigger_key.into(),
+            keyboard,
+        });
+    }
+
+    pub(crate) fn remove_overlay_focus(&mut self, kind: OverlayKind) -> Option<OverlayFocusEntry> {
+        let idx = self
+            .overlay_focus_stack
+            .iter()
+            .rposition(|entry| entry.kind == kind)?;
+        Some(self.overlay_focus_stack.remove(idx))
+    }
+
+    pub(crate) fn clear_overlay_focus(&mut self, kind: OverlayKind) {
+        self.overlay_focus_stack.retain(|entry| entry.kind != kind);
+    }
+
+    pub(crate) fn has_overlay_focus(&self, kind: OverlayKind) -> bool {
+        self.overlay_focus_stack
+            .iter()
+            .any(|entry| entry.kind == kind)
+    }
+
+    fn is_text_input_focus_key(key: &str) -> bool {
+        key == "source-editor"
+            || key.starts_with("rich-block-")
+            || key.ends_with("/input")
+            || (key.starts_with("table-") && key.contains("-cell-"))
+    }
+
+    pub(crate) fn is_focus_key_valid(&self, key: &str) -> bool {
+        if key.is_empty() {
+            return false;
+        }
+        if key == "settings-button" {
+            return true;
+        }
+        if key == "update-indicator" {
+            return !matches!(self.updater.phase, updater::UpdatePhase::Idle);
+        }
+        if let Some(rest) = key.strip_prefix("t-") {
+            return rest
+                .parse::<u64>()
+                .ok()
+                .is_some_and(|tab_id| self.tabs.iter().any(|t| t.id == tab_id));
+        }
+        if key == "source-editor" {
+            return self
+                .active_document()
+                .is_some_and(|doc| doc.mode == DocumentMode::Source);
+        }
+        if key == "outline-minimap" {
+            return self.active_document().is_some_and(|doc| {
+                doc.mode == DocumentMode::Preview
+                    && !doc.outline_open
+                    && !doc.cached_headings.is_empty()
+            });
+        }
+        if key == "format-block-type" {
+            return self
+                .active_document()
+                .is_some_and(OpenDocument::has_rich_format_selection);
+        }
+        if let Some(rest) = key.strip_prefix("block-drag-") {
+            return rest.parse::<usize>().ok().is_some_and(|idx| {
+                self.active_document()
+                    .is_some_and(|doc| doc.mode == DocumentMode::Preview && idx < doc.blocks.len())
+            });
+        }
+        if let Some(rest) = key.strip_prefix("code-lang-") {
+            return rest.parse::<u64>().ok().is_some_and(|block_id| {
+                self.active_document().is_some_and(|doc| {
+                    doc.mode == DocumentMode::Preview
+                        && doc
+                            .blocks
+                            .with_block_by_id(block_id, doc.focused_block, |b| {
+                                matches!(b, crate::rich_md::EditorBlock::Code { .. })
+                            })
+                            .unwrap_or(false)
+                })
+            });
+        }
+        if let Some(rest) = key
+            .strip_prefix("code-editor-")
+            .and_then(|s| s.strip_suffix("/input"))
+        {
+            return rest.parse::<u64>().ok().is_some_and(|block_id| {
+                self.active_document().is_some_and(|doc| {
+                    doc.mode == DocumentMode::Preview
+                        && doc.active_code_block == Some(block_id)
+                        && doc.blocks.position_by_id(block_id).is_some()
+                })
+            });
+        }
+        if let Some(rest) = key.strip_prefix("rich-block-") {
+            return rest.parse::<u64>().ok().is_some_and(|block_id| {
+                self.active_document().is_some_and(|doc| {
+                    doc.mode == DocumentMode::Preview
+                        && doc
+                            .blocks
+                            .with_block_by_id(block_id, doc.focused_block, |b| {
+                                matches!(b, crate::rich_md::EditorBlock::Rich { .. })
+                            })
+                            .unwrap_or(false)
+                })
+            });
+        }
+        if let Some(rest) = key.strip_prefix("table-")
+            && let Some((id_part, cell_part)) = rest.split_once("-cell-")
+            && let Some((r_part, c_part)) = cell_part.split_once('-')
+            && let (Ok(block_id), Ok(r), Ok(c)) = (
+                id_part.parse::<u64>(),
+                r_part.parse::<usize>(),
+                c_part.parse::<usize>(),
+            )
+        {
+            return self.active_document().is_some_and(|doc| {
+                doc.mode == DocumentMode::Preview
+                    && doc
+                        .blocks
+                        .with_block_by_id(block_id, doc.focused_block, |b| match b {
+                            crate::rich_md::EditorBlock::Table { table, .. } => {
+                                table.cell(r, c).is_some()
+                            }
+                            _ => false,
+                        })
+                        .unwrap_or(false)
+            });
+        }
+        true
+    }
+
+    pub(crate) fn fallback_focus_target(&self) -> Option<(String, bool)> {
+        if let Some(doc) = self.active_document() {
+            match doc.mode {
+                DocumentMode::Source => return Some(("source-editor".to_owned(), false)),
+                DocumentMode::Preview => {
+                    if let Some(code_id) = doc.active_code_block
+                        && doc.blocks.position_by_id(code_id).is_some()
+                    {
+                        return Some((format!("code-editor-{code_id}/input"), false));
+                    }
+                    if let Some(fid) = doc.focused_block
+                        && let Some(target) = doc
+                            .blocks
+                            .with_block_by_id(fid, doc.focused_block, |b| match b {
+                                crate::rich_md::EditorBlock::Rich { .. } => {
+                                    Some(format!("rich-block-{fid}"))
+                                }
+                                crate::rich_md::EditorBlock::Table { table, .. } => {
+                                    let (r, c) = table.active_cell;
+                                    table.cell(r, c).map(|_| crate::table::cell_key(fid, r, c))
+                                }
+                                _ => None,
+                            })
+                            .flatten()
+                    {
+                        return Some((target, false));
+                    }
+                }
+            }
+        }
+        self.tabs
+            .get(self.active)
+            .or_else(|| self.tabs.first())
+            .map(|tab| (format!("t-{}", tab.key_id()), true))
+    }
+
+    pub(crate) fn focus_validated_target(&mut self, key: String, keyboard: bool, tx: &mut Tx) {
+        let resolved = if self.is_focus_key_valid(&key) {
+            Some((key, keyboard))
+        } else {
+            self.fallback_focus_target()
+        };
+        let Some((target, kb)) = resolved else {
+            return;
+        };
+        if let Some(rest) = target
+            .strip_prefix("code-editor-")
+            .and_then(|s| s.strip_suffix("/input"))
+            && let Ok(block_id) = rest.parse::<u64>()
+            && let Some(doc) = self.active_document_mut()
+            && let Some(crate::rich_md::EditorBlock::Code { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(block_id)
+        {
+            edit.focused = true;
+        } else if let Some(rest) = target.strip_prefix("rich-block-")
+            && let Ok(block_id) = rest.parse::<u64>()
+            && let Some(doc) = self.active_document_mut()
+            && let Some(crate::rich_md::EditorBlock::Rich { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(block_id)
+        {
+            edit.focused = true;
+            doc.focused_block = Some(block_id);
+        }
+        tx.focus(target, kb);
+    }
+
+    pub(crate) fn restore_overlay_focus(
+        &mut self,
+        kind: OverlayKind,
+        fallback_key: Option<&str>,
+        tx: &mut Tx,
+    ) {
+        let entry = self.remove_overlay_focus(kind);
+        let candidate = match entry {
+            Some(entry) => Some((entry.trigger_key, entry.keyboard)),
+            None => fallback_key
+                .map(|k| (k.to_owned(), !Self::is_text_input_focus_key(k)))
+                .or_else(|| self.fallback_focus_target()),
+        };
+        if let Some((key, keyboard)) = candidate {
+            self.focus_validated_target(key, keyboard, tx);
+        }
+    }
+
+    pub(crate) fn dismiss_tab_context_menu(&mut self, tx: &mut Tx) -> bool {
+        let Some(menu) = self.tab_context_menu.take() else {
+            return false;
+        };
+        let fallback = format!("t-{}", menu.tab_id);
+        self.restore_overlay_focus(OverlayKind::TabContextMenu, Some(&fallback), tx);
+        true
+    }
+
+    pub(crate) fn dismiss_code_lang_picker(&mut self, tx: &mut Tx) -> bool {
+        let block_id = self
+            .active_document_mut()
+            .and_then(|doc| doc.code_lang_picker.take().map(|p| p.block_id));
+        let Some(block_id) = block_id else {
+            return false;
+        };
+        crate::code_lang::restore_code_lang_picker_focus(self, block_id, tx);
+        true
+    }
+
+    pub(crate) fn dismiss_block_menu(&mut self, tx: &mut Tx) -> bool {
+        let idx = self
+            .active_document_mut()
+            .and_then(|doc| doc.block_menu.take());
+        let Some(idx) = idx else {
+            return false;
+        };
+        let fallback = format!("block-drag-{idx}");
+        self.restore_overlay_focus(OverlayKind::BlockMenu, Some(&fallback), tx);
+        true
+    }
+
+    pub(crate) fn dismiss_format_block_picker(&mut self, tx: &mut Tx) -> bool {
+        let was_open = self.active_document_mut().is_some_and(|doc| {
+            let open = doc.format_block_picker;
+            doc.format_block_picker = false;
+            open
+        });
+        if !was_open {
+            return false;
+        }
+        self.restore_overlay_focus(
+            OverlayKind::FormatBlockPicker,
+            Some("format-block-type"),
+            tx,
+        );
+        true
+    }
+
+    pub(crate) fn dismiss_link_popover(&mut self, tx: &mut Tx) -> bool {
+        let lp = self
+            .active_document_mut()
+            .and_then(|doc| doc.link_popover.take());
+        let Some(lp) = lp else {
+            return false;
+        };
+        let fallback = crate::format::target_widget_key(lp.block_id, lp.table_cell);
+        self.restore_overlay_focus(OverlayKind::LinkPopover, Some(&fallback), tx);
+        true
+    }
+
+    pub(crate) fn open_outline_minimap_keyboard(&mut self, tx: &mut Tx) {
+        let first_row = self.active_document().and_then(|doc| {
+            let key = doc
+                .active_heading_key()
+                .filter(|active| doc.cached_headings.iter().any(|h| h.key == *active))
+                .or_else(|| doc.cached_headings.first().map(|h| h.key.as_str()))?;
+            Some(format!("minimap-row-{key}"))
+        });
+        let Some(first_row) = first_row else {
+            return;
+        };
+        self.outline_minimap_open = true;
+        self.outline_minimap_dismissed_while_hovered = false;
+        self.push_overlay_focus(OverlayKind::OutlineMinimap, "outline-minimap", true);
+        tx.focus(first_row, true);
+    }
+
+    pub(crate) fn dismiss_outline_minimap(&mut self, tx: &mut Tx) -> bool {
+        if !self.outline_minimap_open {
+            return false;
+        }
+        self.outline_minimap_open = false;
+        if self.outline_minimap_hovered {
+            self.outline_minimap_dismissed_while_hovered = true;
+        }
+        let had_recorded = self.remove_overlay_focus(OverlayKind::OutlineMinimap);
+        if let Some(entry) = had_recorded {
+            self.focus_validated_target(entry.trigger_key, entry.keyboard, tx);
+        } else if tx.focus_within("outline-minimap-anchor") {
+            self.focus_validated_target("outline-minimap".to_owned(), true, tx);
+        }
+        true
+    }
+
+    pub(crate) fn dismiss_top_overlay_on_escape(&mut self, tx: &mut Tx) -> bool {
+        if self.dismiss_tab_context_menu(tx) {
+            return true;
+        }
+        if self.dismiss_code_lang_picker(tx) {
+            return true;
+        }
+        if self.dismiss_block_menu(tx) {
+            return true;
+        }
+        if self.dismiss_format_block_picker(tx) {
+            return true;
+        }
+        if self.dismiss_link_popover(tx) {
+            return true;
+        }
+        if self.dismiss_outline_minimap(tx) {
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn close_updater_modals(&mut self) {
+        self.updater.dialog = None;
+        self.updater.changelog = None;
+        self.clear_overlay_focus(OverlayKind::UpdaterDialog);
+        self.clear_overlay_focus(OverlayKind::UpdaterChangelog);
+    }
+
+    pub(crate) fn open_updater_indicator_dialog(&mut self, tx: &mut Tx) {
+        self.settings = None;
+        self.clear_overlay_focus(OverlayKind::Settings);
+        self.push_overlay_focus(OverlayKind::UpdaterDialog, "update-indicator", true);
+        self.updater.open_indicator_dialog(tx);
+    }
+
+    pub(crate) fn open_unsaved_confirm(&mut self, action: UnsavedConfirmAction) {
+        self.tab_context_menu = None;
+        self.clear_overlay_focus(OverlayKind::TabContextMenu);
+        self.settings = None;
+        self.clear_overlay_focus(OverlayKind::Settings);
+        self.close_updater_modals();
+        self.unsaved_confirm = Some(action);
+    }
+
+    pub(crate) fn close_settings(&mut self, tx: &mut Tx) {
+        if self.settings.take().is_some() {
+            self.restore_overlay_focus(OverlayKind::Settings, None, tx);
+        }
+    }
+
+    pub(crate) fn close_unsaved_confirm(&mut self, tx: &mut Tx) {
+        if self.unsaved_confirm.take().is_some() {
+            self.pending_after_save = None;
+            self.restore_overlay_focus(OverlayKind::UnsavedConfirm, None, tx);
+        }
+    }
+
     pub(crate) fn open_settings(&mut self) {
         self.commit_active_document_block();
+        self.tab_context_menu = None;
+        self.clear_overlay_focus(OverlayKind::TabContextMenu);
+        self.unsaved_confirm = None;
+        self.pending_after_save = None;
+        self.clear_overlay_focus(OverlayKind::UnsavedConfirm);
+        self.close_updater_modals();
         settings::preload_system_fonts(self.primary_handle.clone());
         let setting = self.default_editor_worker.is_setting();
         self.settings = Some(SettingsDialogState {
@@ -1462,7 +1880,7 @@ impl State {
         self.next_tab_id = 2;
         self.tab_context_menu = None;
         self.outline_drag = None;
-        self.outline_minimap_open = false;
+        self.reset_outline_minimap_state();
         self.error = None;
     }
 
@@ -1470,7 +1888,7 @@ impl State {
         self.commit_active_document_block();
         self.tab_context_menu = None;
         self.outline_drag = None;
-        self.outline_minimap_open = false;
+        self.reset_outline_minimap_state();
         let id = self.alloc_tab_id();
         self.tabs.push(Tab::empty(id));
         self.active = self.tabs.len() - 1;
@@ -1480,7 +1898,7 @@ impl State {
     pub(crate) fn select_tab_by_id(&mut self, id: &str) {
         self.tab_context_menu = None;
         self.outline_drag = None;
-        self.outline_minimap_open = false;
+        self.reset_outline_minimap_state();
         if let Some(idx) = self.tabs.iter().position(|t| t.key_id() == id) {
             self.commit_active_document_block();
             self.active = idx;
@@ -1491,7 +1909,7 @@ impl State {
     pub(crate) fn close_tab_by_id(&mut self, id: &str) {
         self.tab_context_menu = None;
         self.outline_drag = None;
-        self.outline_minimap_open = false;
+        self.reset_outline_minimap_state();
         let Some(idx) = self.tabs.iter().position(|t| t.key_id() == id) else {
             return;
         };
@@ -2109,9 +2527,7 @@ impl State {
         if self.dirty_tabs_for(action).is_empty() {
             self.close_tab_by_id(id);
         } else {
-            self.tab_context_menu = None;
-            self.settings = None;
-            self.unsaved_confirm = Some(action);
+            self.open_unsaved_confirm(action);
         }
     }
 
@@ -2124,9 +2540,7 @@ impl State {
         if self.dirty_tabs_for(action).is_empty() {
             self.close_other_tabs(id);
         } else {
-            self.tab_context_menu = None;
-            self.settings = None;
-            self.unsaved_confirm = Some(action);
+            self.open_unsaved_confirm(action);
         }
     }
 
@@ -2139,9 +2553,7 @@ impl State {
         if self.dirty_tabs_for(action).is_empty() {
             self.close_tabs_to_left(id);
         } else {
-            self.tab_context_menu = None;
-            self.settings = None;
-            self.unsaved_confirm = Some(action);
+            self.open_unsaved_confirm(action);
         }
     }
 
@@ -2154,9 +2566,7 @@ impl State {
         if self.dirty_tabs_for(action).is_empty() {
             self.close_tabs_to_right(id);
         } else {
-            self.tab_context_menu = None;
-            self.settings = None;
-            self.unsaved_confirm = Some(action);
+            self.open_unsaved_confirm(action);
         }
     }
 
@@ -2582,9 +2992,7 @@ pub(crate) fn request_reload_active_document(s: &mut State, tx: &mut Tx) -> bool
         return true;
     }
     if doc.is_dirty() {
-        s.tab_context_menu = None;
-        s.settings = None;
-        s.unsaved_confirm = Some(UnsavedConfirmAction::ReloadTab(tab_id));
+        s.open_unsaved_confirm(UnsavedConfirmAction::ReloadTab(tab_id));
         return true;
     }
     reload_tab_from_disk_force(s, tab_id, tx);
@@ -2647,9 +3055,7 @@ pub(crate) fn continue_pending_save_and_close(
 pub(crate) fn handle_close_request(s: &mut State, _tx: &mut Tx) -> CloseResponse {
     s.reconcile_all_dirty_flags();
     if s.has_unsaved_documents() {
-        s.tab_context_menu = None;
-        s.settings = None;
-        s.unsaved_confirm = Some(UnsavedConfirmAction::CloseWindow);
+        s.open_unsaved_confirm(UnsavedConfirmAction::CloseWindow);
         CloseResponse::Defer
     } else {
         s.persist_config();
@@ -2662,15 +3068,11 @@ pub(crate) fn handle_quit_request(s: &mut State, tx: &mut Tx) -> QuitResponse {
     if !s.dirty_tabs_for(UnsavedConfirmAction::QuitApp).is_empty() {
         let current_key = s.loaded_window.clone();
         if s.is_window_open(&current_key) {
-            s.tab_context_menu = None;
-            s.settings = None;
-            s.unsaved_confirm = Some(UnsavedConfirmAction::QuitApp);
+            s.open_unsaved_confirm(UnsavedConfirmAction::QuitApp);
         } else {
             let target = s.most_recent_open_window().unwrap_or(current_key);
             s.with_window_slot(&target, |s| {
-                s.tab_context_menu = None;
-                s.settings = None;
-                s.unsaved_confirm = Some(UnsavedConfirmAction::QuitApp);
+                s.open_unsaved_confirm(UnsavedConfirmAction::QuitApp);
             });
             s.note_window_focus(&target);
             tx.focus_window(target);

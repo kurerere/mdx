@@ -438,6 +438,8 @@ impl UpdaterState {
                                 staging_dir,
                             };
                             if s.updater.dialog == Some(UpdateDialogKind::Downloading) {
+                                s.settings = None;
+                                s.clear_overlay_focus(crate::app::OverlayKind::Settings);
                                 s.updater.dialog = Some(UpdateDialogKind::ConfirmRestart);
                             }
                         });
@@ -452,6 +454,8 @@ impl UpdaterState {
                             s.updater.target_progress = 0.0;
                             s.updater.phase = UpdatePhase::Failed { release, message };
                             if s.updater.dialog == Some(UpdateDialogKind::Downloading) {
+                                s.settings = None;
+                                s.clear_overlay_focus(crate::app::OverlayKind::Settings);
                                 s.updater.dialog = Some(UpdateDialogKind::Error);
                             }
                         });
@@ -602,6 +606,8 @@ pub fn confirm_restart(s: &mut State, tx: &mut Tx) {
                 release,
                 message: "Unable to resolve current executable path".to_owned(),
             };
+            s.settings = None;
+            s.clear_overlay_focus(crate::app::OverlayKind::Settings);
             s.updater.dialog = Some(UpdateDialogKind::Error);
             tx.animated();
             return;
@@ -681,6 +687,8 @@ pub fn confirm_restart(s: &mut State, tx: &mut Tx) {
                 release,
                 message: format!("Failed to start update restart thread: {e}"),
             };
+            s.settings = None;
+            s.clear_overlay_focus(crate::app::OverlayKind::Settings);
             s.updater.dialog = Some(UpdateDialogKind::Error);
             tx.animated();
         }
@@ -719,6 +727,8 @@ pub fn finish_pending_restart(s: &mut State, tx: &mut Tx) -> bool {
                 release: pending.release,
                 message,
             };
+            s.settings = None;
+            s.clear_overlay_focus(crate::app::OverlayKind::Settings);
             s.updater.dialog = Some(UpdateDialogKind::Error);
             tx.animated();
         }
@@ -2772,7 +2782,7 @@ pub fn update_indicator(s: &State, k: &Kit) -> Option<El> {
                     exit: Spring::new(0.18, 0.0),
                 }),
         )
-        .on_press(|s: &mut State, tx: &mut Tx| s.updater.open_indicator_dialog(tx))
+        .on_press(|s: &mut State, tx: &mut Tx| s.open_updater_indicator_dialog(tx))
         .child(inner);
 
     Some(k.focus_ring(button, 2.0, 2.0))
@@ -2869,8 +2879,9 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
             .width(dialog_w)
             .fit()
             .close_label(t.changelog_dismiss)
-            .on_close(|s: &mut State| {
+            .on_close_tx(|s: &mut State, tx: &mut Tx| {
                 s.updater.changelog = None;
+                s.restore_overlay_focus(crate::app::OverlayKind::UpdaterChangelog, None, tx);
             });
 
             if let Some(from) = &changelog.from_version
@@ -2924,7 +2935,14 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                 Button::new(t.changelog_dismiss)
                     .variant(ButtonVariant::Contrast)
                     .control_size(ControlSize::Regular)
-                    .on_press(|s: &mut State, tx: &mut Tx| s.updater.close_changelog(tx))
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        s.updater.close_changelog(tx);
+                        s.restore_overlay_focus(
+                            crate::app::OverlayKind::UpdaterChangelog,
+                            None,
+                            tx,
+                        );
+                    })
                     .build(k)
                     .key("changelog-dismiss"),
             );
@@ -2947,8 +2965,13 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                 .fit()
                 .description(format!("v{current} → v{}", release.version))
                 .close_label(t.update_later)
-                .on_close(|s: &mut State| {
+                .on_close_tx(|s: &mut State, tx: &mut Tx| {
                     s.updater.dialog = None;
+                    s.restore_overlay_focus(
+                        crate::app::OverlayKind::UpdaterDialog,
+                        Some("update-indicator"),
+                        tx,
+                    );
                 });
 
             if !release.notes.trim().is_empty() {
@@ -3069,8 +3092,13 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                 .fit()
                 .description(format!("v{}", release.version))
                 .close_label(t.update_hide)
-                .on_close(|s: &mut State| {
+                .on_close_tx(|s: &mut State, tx: &mut Tx| {
                     s.updater.dialog = None;
+                    s.restore_overlay_focus(
+                        crate::app::OverlayKind::UpdaterDialog,
+                        Some("update-indicator"),
+                        tx,
+                    );
                 })
                 .child(progress_body)
                 .footer(footer)
@@ -3089,9 +3117,14 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                 .fit()
                 .description(description)
                 .close_label(t.update_later)
-                .on_close(|s: &mut State| {
+                .on_close_tx(|s: &mut State, tx: &mut Tx| {
                     if !matches!(s.updater.phase, UpdatePhase::Restarting { .. }) {
                         s.updater.dialog = None;
+                        s.restore_overlay_focus(
+                            crate::app::OverlayKind::UpdaterDialog,
+                            Some("update-indicator"),
+                            tx,
+                        );
                     }
                 });
 
@@ -3215,8 +3248,13 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                 .fit()
                 .description(format!("v{}", release.version))
                 .close_label(t.update_later)
-                .on_close(|s: &mut State| {
+                .on_close_tx(|s: &mut State, tx: &mut Tx| {
                     s.updater.dialog = None;
+                    s.restore_overlay_focus(
+                        crate::app::OverlayKind::UpdaterDialog,
+                        Some("update-indicator"),
+                        tx,
+                    );
                 })
                 .child(body)
                 .footer(footer)

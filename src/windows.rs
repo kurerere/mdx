@@ -7,9 +7,10 @@ use rune::{
 use rune_kit::shell::{TabDragState, TabTearMove, TabTearOut};
 
 use crate::app::{
-    DEFAULT_WINDOW_SIZE, MIN_WINDOW_SIZE, OpenPersistPolicy, OutlineDragState, PendingAfterSave,
-    State, TITLEBAR_HEIGHT, Tab, TabContextMenuState, UnsavedConfirmAction, handle_close_request,
-    handle_window_placement, load_file_with_persist_policy, logical_window_size, poll_app,
+    DEFAULT_WINDOW_SIZE, MIN_WINDOW_SIZE, OpenPersistPolicy, OutlineDragState, OverlayFocusEntry,
+    PendingAfterSave, State, TITLEBAR_HEIGHT, Tab, TabContextMenuState, UnsavedConfirmAction,
+    handle_close_request, handle_window_placement, load_file_with_persist_policy,
+    logical_window_size, poll_app,
 };
 use crate::document::OpenDocument;
 use crate::i18n::Language;
@@ -25,6 +26,9 @@ pub(crate) struct WindowSlot {
     pub(crate) tab_context_menu: Option<TabContextMenuState>,
     pub(crate) outline_drag: Option<OutlineDragState>,
     pub(crate) outline_minimap_open: bool,
+    pub(crate) outline_minimap_hovered: bool,
+    pub(crate) outline_minimap_dismissed_while_hovered: bool,
+    pub(crate) overlay_focus_stack: Vec<OverlayFocusEntry>,
     pub(crate) unsaved_confirm: Option<UnsavedConfirmAction>,
     pub(crate) pending_after_save: Option<PendingAfterSave>,
     pub(crate) settings: Option<SettingsDialogState>,
@@ -50,6 +54,9 @@ impl WindowSlot {
             tab_context_menu: None,
             outline_drag: None,
             outline_minimap_open: false,
+            outline_minimap_hovered: false,
+            outline_minimap_dismissed_while_hovered: false,
+            overlay_focus_stack: Vec::new(),
             unsaved_confirm: None,
             pending_after_save: None,
             settings: None,
@@ -128,6 +135,9 @@ impl State {
             tab_context_menu: self.tab_context_menu.take(),
             outline_drag: self.outline_drag.take(),
             outline_minimap_open: self.outline_minimap_open,
+            outline_minimap_hovered: self.outline_minimap_hovered,
+            outline_minimap_dismissed_while_hovered: self.outline_minimap_dismissed_while_hovered,
+            overlay_focus_stack: std::mem::take(&mut self.overlay_focus_stack),
             unsaved_confirm: self.unsaved_confirm.take(),
             pending_after_save: self.pending_after_save.take(),
             settings: self.settings.take(),
@@ -146,6 +156,10 @@ impl State {
         self.tab_context_menu = incoming.tab_context_menu;
         self.outline_drag = incoming.outline_drag;
         self.outline_minimap_open = incoming.outline_minimap_open;
+        self.outline_minimap_hovered = incoming.outline_minimap_hovered;
+        self.outline_minimap_dismissed_while_hovered =
+            incoming.outline_minimap_dismissed_while_hovered;
+        self.overlay_focus_stack = incoming.overlay_focus_stack;
         self.unsaved_confirm = incoming.unsaved_confirm;
         self.pending_after_save = incoming.pending_after_save;
         self.settings = incoming.settings;
