@@ -13684,4 +13684,249 @@ let c = 3;
             assert_eq!(saved_len, size);
         }
     }
+
+    #[test]
+    fn active_code_block_row_memo_reuses_cached_tree_on_unrelated_ui_updates() {
+        use crate::ui::preview::{preview_built_block_ids, reset_preview_row_build_counter};
+
+        let md = "# Heading\n\nIntro paragraph.\n\n```rust\nfn main() {\n    println!(\"hello\");\n}\n```\n\nTrailing paragraph.\n";
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.to_owned(), PathBuf::from("active-code-memo.md")),
+            )];
+            s.active = 0;
+        });
+        rt.frame(0.0);
+
+        let code_id = (0..open_document(&rt.state).blocks.len())
+            .find_map(|i| {
+                let id = block_id_at(&rt.state, i);
+                (open_document(&rt.state)
+                    .blocks
+                    .with_block(i, None, |b| matches!(b, EditorBlock::Code { .. }))
+                    == Some(true))
+                .then_some(id)
+            })
+            .expect("code block");
+
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.active_code_block = Some(code_id);
+            doc.focused_block = Some(code_id);
+            if let Some(edit) = find_code_block_mut(&mut doc.blocks, code_id) {
+                edit.focused = true;
+            }
+            tx.focus(format!("code-editor-{code_id}/input"), false);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find(&format!("code-editor-{code_id}")).is_some());
+
+        // Trigger unrelated UI updates that rebuild view() without affecting the active code row.
+        reset_preview_row_build_counter();
+        for _ in 0..5 {
+            rt.update(|s, _| {
+                s.outline_minimap_hovered = !s.outline_minimap_hovered;
+            });
+            rt.frame(1.0 / 60.0);
+        }
+        let built_ids = preview_built_block_ids();
+        assert!(
+            !built_ids.contains(&code_id),
+            "active code block row (id={code_id}) must reuse memo cache on unrelated UI updates, got built_ids={built_ids:?}"
+        );
+    }
+
+    #[test]
+    fn active_code_block_row_memo_invalidates_on_edit_cursor_selection_lang_copy_and_theme() {
+        use crate::ui::preview::{preview_built_block_ids, reset_preview_row_build_counter};
+
+        let md = "```rust\nfn main() {\n    let x = 1;\n}\n```\n";
+        let mut rt = runtime();
+        let cb = rune::clipboard::memory();
+        rt.use_clipboard(&cb);
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.to_owned(), PathBuf::from("active-code-invalidation.md")),
+            )];
+            s.active = 0;
+        });
+        rt.frame(0.0);
+
+        let code_id = block_id_at(&rt.state, 0);
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.active_code_block = Some(code_id);
+            doc.focused_block = Some(code_id);
+            if let Some(edit) = find_code_block_mut(&mut doc.blocks, code_id) {
+                edit.focused = true;
+                edit.set_caret(0);
+            }
+            tx.focus(format!("code-editor-{code_id}/input"), false);
+        });
+        rt.frame(1.0 / 60.0);
+
+        // 1. Text edit invalidates memo and updates editor text.
+        reset_preview_row_build_counter();
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            if let Some(edit) = find_code_block_mut(&mut doc.blocks, code_id) {
+                edit.text.push_str("\n// edited");
+                edit.set_caret(edit.text.len());
+            }
+            doc.bump_block_rev(code_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            preview_built_block_ids().contains(&code_id),
+            "text edit must invalidate active code block row memo"
+        );
+
+        // 2. Cursor move invalidates memo.
+        reset_preview_row_build_counter();
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            if let Some(edit) = find_code_block_mut(&mut doc.blocks, code_id) {
+                edit.set_caret(3);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            preview_built_block_ids().contains(&code_id),
+            "cursor move must invalidate active code block row memo"
+        );
+
+        // 3. Selection change invalidates memo.
+        reset_preview_row_build_counter();
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            if let Some(edit) = find_code_block_mut(&mut doc.blocks, code_id) {
+                edit.anchor = 0;
+                edit.focus = 7;
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            preview_built_block_ids().contains(&code_id),
+            "selection change must invalidate active code block row memo"
+        );
+
+        // 4. Language switch invalidates memo.
+        reset_preview_row_build_counter();
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            assert!(doc.set_code_block_language(code_id, "python"));
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            preview_built_block_ids().contains(&code_id),
+            "language switch must invalidate active code block row memo"
+        );
+
+        // 5. Copy state change invalidates memo and copies latest text lazily.
+        reset_preview_row_build_counter();
+        click(&mut rt, "copy-code-0");
+        assert!(
+            preview_built_block_ids().contains(&code_id),
+            "copy state change must invalidate active code block row memo"
+        );
+        assert_eq!(open_document(&rt.state).copied_block, Some(code_id));
+        let copied = cb.text().expect("copied code text");
+        assert!(
+            copied.ends_with("// edited"),
+            "copy button must read latest code block text lazily, got: {copied:?}"
+        );
+
+        // 6. Theme switch invalidates memo.
+        reset_preview_row_build_counter();
+        rt.update(|s, _| {
+            s.appearance.theme = Theme::Dark;
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            preview_built_block_ids().contains(&code_id),
+            "theme switch must invalidate active code block row memo"
+        );
+
+        // 7. Queued copy press after block deletion exits cleanly without panicking.
+        let (copy_x, copy_y) = rt.find("copy-code-0").expect("copy-code-0 button");
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.copied_block = None;
+            doc.delete_editor_block(0);
+        });
+        rt.pointer_down(copy_x, copy_y);
+        rt.pointer_up(copy_x, copy_y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).copied_block, None);
+    }
+
+    #[test]
+    fn active_code_block_row_memo_benchmark_10k_lines_100_unrelated_updates() {
+        use crate::ui::preview::{preview_built_block_ids, reset_preview_row_build_counter};
+        use std::time::Instant;
+
+        let mut rust_body = String::with_capacity(10_000 * 32);
+        for i in 0..10_000usize {
+            rust_body.push_str(&format!("let value_{i} = {i} * 2 + 1;\n"));
+        }
+        let rust_md = format!("```rust\n{rust_body}```\n");
+
+        let mut mermaid_body = String::with_capacity(10_000 * 24);
+        mermaid_body.push_str("graph TD\n    A[Start] --> B[End]\n");
+        for i in 0..9_998usize {
+            mermaid_body.push_str(&format!("%% comment line {i}\n"));
+        }
+        let mermaid_md = format!("```mermaid\n{mermaid_body}```\n");
+
+        let mut total_code_rebuilds = 0usize;
+        for (label, md) in [("rust_10k", rust_md), ("mermaid_10k", mermaid_md)] {
+            let mut rt = runtime();
+            rt.update(|s, _| {
+                s.tabs = vec![Tab::document(
+                    1,
+                    OpenDocument::file(md.clone(), PathBuf::from(format!("bench-{label}.md"))),
+                )];
+                s.active = 0;
+            });
+            rt.frame(0.0);
+
+            let code_id = block_id_at(&rt.state, 0);
+            rt.update(|s, tx| {
+                let doc = open_document_mut(s);
+                doc.active_code_block = Some(code_id);
+                doc.focused_block = Some(code_id);
+                if let Some(edit) = find_code_block_mut(&mut doc.blocks, code_id) {
+                    edit.focused = true;
+                }
+                tx.focus(format!("code-editor-{code_id}/input"), false);
+            });
+            rt.frame(1.0 / 60.0);
+
+            reset_preview_row_build_counter();
+            let start = Instant::now();
+            for _ in 0..100 {
+                rt.update(|s, _| {
+                    s.outline_minimap_hovered = !s.outline_minimap_hovered;
+                });
+                rt.frame(1.0 / 60.0);
+            }
+            let elapsed = start.elapsed();
+            let code_rebuilds = preview_built_block_ids()
+                .into_iter()
+                .filter(|&id| id == code_id)
+                .count();
+            eprintln!(
+                "BENCH {label} (100 unrelated updates): total={elapsed:?}, per_frame={:?}, code_rebuilds={code_rebuilds}",
+                elapsed / 100
+            );
+            total_code_rebuilds += code_rebuilds;
+        }
+        assert_eq!(
+            total_code_rebuilds, 0,
+            "active code block row must not rebuild on unrelated UI updates"
+        );
+    }
 }
