@@ -1,5 +1,6 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+#[cfg(test)]
 use std::ops::Range;
 
 #[cfg(test)]
@@ -714,105 +715,195 @@ impl<'a> OpenInlineTag<'a> {
     }
 }
 
-fn serialize_line_marks(text: &str, line_range: Range<usize>, marks: &[MarkRange]) -> String {
-    if line_range.is_empty() {
-        return String::new();
-    }
-    let lo = line_range.start;
-    let hi = line_range.end;
+#[derive(Clone, Copy)]
+enum MarkEventKind<'a> {
+    Link { idx: usize, url: &'a str },
+    Bold,
+    Italic,
+    Strike,
+    Code,
+}
 
-    let mut boundaries = vec![lo, hi];
-    for m in marks {
-        if m.end <= lo || m.start >= hi {
-            continue;
-        }
-        boundaries.push(m.start.max(lo));
-        boundaries.push(m.end.min(hi));
-    }
-    boundaries.sort_unstable();
-    boundaries.dedup();
+#[derive(Clone, Copy)]
+struct MarkEvent<'a> {
+    offset: usize,
+    is_enter: bool,
+    kind: MarkEventKind<'a>,
+}
 
-    let mut out = String::new();
-    let mut open_stack: Vec<OpenInlineTag<'_>> = Vec::new();
+#[derive(Default)]
+struct ActiveMarkCounts<'a> {
+    links: BTreeMap<usize, &'a str>,
+    bold: usize,
+    italic: usize,
+    strike: usize,
+    code: usize,
+}
 
-    for pair in boundaries.windows(2) {
-        let s = pair[0];
-        let e = pair[1];
-        if s >= e {
-            continue;
-        }
-        let mut next = ActiveSpanFlags::default();
-        for m in marks {
-            if m.start <= s && m.end >= e {
-                match &m.mark {
-                    Mark::Link(url) => next.link = Some(url.as_str()),
-                    Mark::Bold => next.bold = true,
-                    Mark::Italic => next.italic = true,
-                    Mark::Strike => next.strike = true,
-                    Mark::Code => next.code = true,
-                    _ => {}
+impl<'a> ActiveMarkCounts<'a> {
+    fn apply(&mut self, ev: MarkEvent<'a>) {
+        match ev.kind {
+            MarkEventKind::Link { idx, url } => {
+                if ev.is_enter {
+                    self.links.insert(idx, url);
+                } else {
+                    self.links.remove(&idx);
+                }
+            }
+            MarkEventKind::Bold => {
+                if ev.is_enter {
+                    self.bold += 1;
+                } else {
+                    debug_assert!(self.bold > 0);
+                    self.bold = self.bold.saturating_sub(1);
+                }
+            }
+            MarkEventKind::Italic => {
+                if ev.is_enter {
+                    self.italic += 1;
+                } else {
+                    debug_assert!(self.italic > 0);
+                    self.italic = self.italic.saturating_sub(1);
+                }
+            }
+            MarkEventKind::Strike => {
+                if ev.is_enter {
+                    self.strike += 1;
+                } else {
+                    debug_assert!(self.strike > 0);
+                    self.strike = self.strike.saturating_sub(1);
+                }
+            }
+            MarkEventKind::Code => {
+                if ev.is_enter {
+                    self.code += 1;
+                } else {
+                    debug_assert!(self.code > 0);
+                    self.code = self.code.saturating_sub(1);
                 }
             }
         }
-
-        if let Some(cut) = open_stack.iter().position(|tag| !tag.is_active_in(&next)) {
-            while open_stack.len() > cut {
-                if let Some(tag) = open_stack.pop() {
-                    tag.write_close(&mut out);
-                }
-            }
-        }
-
-        if let Some(url) = next.link
-            && !open_stack.contains(&OpenInlineTag::Link(url))
-        {
-            let tag = OpenInlineTag::Link(url);
-            tag.write_open(&mut out);
-            open_stack.push(tag);
-        }
-        for (active, tag) in [
-            (next.bold, OpenInlineTag::Bold),
-            (next.italic, OpenInlineTag::Italic),
-            (next.strike, OpenInlineTag::Strike),
-        ] {
-            if active && !open_stack.contains(&tag) {
-                tag.write_open(&mut out);
-                open_stack.push(tag);
-            }
-        }
-
-        let seg = &text[s..e];
-        if next.code {
-            out.push_str(&wrap_inline_code_segment(seg));
-        } else {
-            out.push_str(seg);
-        }
     }
 
-    while let Some(tag) = open_stack.pop() {
-        tag.write_close(&mut out);
+    fn flags(&self) -> ActiveSpanFlags<'a> {
+        ActiveSpanFlags {
+            link: self.links.last_key_value().map(|(_, &url)| url),
+            bold: self.bold > 0,
+            italic: self.italic > 0,
+            strike: self.strike > 0,
+            code: self.code > 0,
+        }
     }
-    out
 }
 
 pub(crate) fn serialize_inline_markdown(edit: &TextEdit) -> String {
-    if edit.marks().is_empty() {
+    let marks = edit.marks();
+    if marks.is_empty() {
         return edit.text.clone();
     }
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    for (idx, b) in edit.text.bytes().enumerate() {
-        if b == b'\n' {
-            out.push(serialize_line_marks(&edit.text, start..idx, edit.marks()));
-            start = idx + 1;
+
+    let text = edit.text.as_str();
+    let len = text.len();
+    let mut events = Vec::with_capacity(marks.len() * 2);
+    for (idx, m) in marks.iter().enumerate() {
+        let s = text.floor_char_boundary(m.start.min(len));
+        let e = text.floor_char_boundary(m.end.min(len));
+        if s >= e {
+            continue;
         }
+        let kind = match &m.mark {
+            Mark::Link(url) => MarkEventKind::Link {
+                idx,
+                url: url.as_str(),
+            },
+            Mark::Bold => MarkEventKind::Bold,
+            Mark::Italic => MarkEventKind::Italic,
+            Mark::Strike => MarkEventKind::Strike,
+            Mark::Code => MarkEventKind::Code,
+            _ => continue,
+        };
+        events.push(MarkEvent {
+            offset: s,
+            is_enter: true,
+            kind,
+        });
+        events.push(MarkEvent {
+            offset: e,
+            is_enter: false,
+            kind,
+        });
     }
-    out.push(serialize_line_marks(
-        &edit.text,
-        start..edit.text.len(),
-        edit.marks(),
-    ));
-    out.join("\n")
+    events.sort_unstable_by_key(|ev| ev.offset);
+
+    let mut out = String::with_capacity(len);
+    let mut open_stack: Vec<OpenInlineTag<'_>> = Vec::new();
+    let mut active = ActiveMarkCounts::default();
+    let mut event_idx = 0usize;
+    let mut line_start = 0usize;
+
+    for (line_idx, line) in text.split('\n').enumerate() {
+        if line_idx > 0 {
+            out.push('\n');
+        }
+        let line_end = line_start + line.len();
+        if line_start < line_end {
+            let mut cur = line_start;
+            while cur < line_end {
+                while event_idx < events.len() && events[event_idx].offset <= cur {
+                    active.apply(events[event_idx]);
+                    event_idx += 1;
+                }
+                let seg_end = if event_idx < events.len() && events[event_idx].offset < line_end {
+                    events[event_idx].offset
+                } else {
+                    line_end
+                };
+
+                let next = active.flags();
+
+                if let Some(cut) = open_stack.iter().position(|tag| !tag.is_active_in(&next)) {
+                    while open_stack.len() > cut {
+                        if let Some(tag) = open_stack.pop() {
+                            tag.write_close(&mut out);
+                        }
+                    }
+                }
+
+                if let Some(url) = next.link
+                    && !open_stack.contains(&OpenInlineTag::Link(url))
+                {
+                    let tag = OpenInlineTag::Link(url);
+                    tag.write_open(&mut out);
+                    open_stack.push(tag);
+                }
+                for (is_active, tag) in [
+                    (next.bold, OpenInlineTag::Bold),
+                    (next.italic, OpenInlineTag::Italic),
+                    (next.strike, OpenInlineTag::Strike),
+                ] {
+                    if is_active && !open_stack.contains(&tag) {
+                        tag.write_open(&mut out);
+                        open_stack.push(tag);
+                    }
+                }
+
+                let seg = &text[cur..seg_end];
+                if next.code {
+                    out.push_str(&wrap_inline_code_segment(seg));
+                } else {
+                    out.push_str(seg);
+                }
+                cur = seg_end;
+            }
+
+            while let Some(tag) = open_stack.pop() {
+                tag.write_close(&mut out);
+            }
+        }
+        line_start = line_end + 1;
+    }
+
+    out
 }
 
 #[cfg(test)]
@@ -2063,6 +2154,285 @@ mod tests {
                 ..
             } if edit.text == "Child"
         ));
+    }
+
+    fn reference_serialize_inline_markdown(edit: &TextEdit) -> String {
+        fn serialize_line(text: &str, line_range: Range<usize>, marks: &[MarkRange]) -> String {
+            if line_range.is_empty() {
+                return String::new();
+            }
+            let lo = line_range.start;
+            let hi = line_range.end;
+            let mut boundaries = vec![lo, hi];
+            for m in marks {
+                if m.start >= m.end || m.end <= lo || m.start >= hi {
+                    continue;
+                }
+                boundaries.push(m.start.max(lo));
+                boundaries.push(m.end.min(hi));
+            }
+            boundaries.sort_unstable();
+            boundaries.dedup();
+
+            let mut out = String::new();
+            let mut open_stack: Vec<OpenInlineTag<'_>> = Vec::new();
+            for pair in boundaries.windows(2) {
+                let s = pair[0];
+                let e = pair[1];
+                if s >= e {
+                    continue;
+                }
+                let mut next = ActiveSpanFlags::default();
+                for m in marks {
+                    if m.start < m.end && m.start <= s && m.end >= e {
+                        match &m.mark {
+                            Mark::Link(url) => next.link = Some(url.as_str()),
+                            Mark::Bold => next.bold = true,
+                            Mark::Italic => next.italic = true,
+                            Mark::Strike => next.strike = true,
+                            Mark::Code => next.code = true,
+                            _ => {}
+                        }
+                    }
+                }
+                if let Some(cut) = open_stack.iter().position(|tag| !tag.is_active_in(&next)) {
+                    while open_stack.len() > cut {
+                        if let Some(tag) = open_stack.pop() {
+                            tag.write_close(&mut out);
+                        }
+                    }
+                }
+                if let Some(url) = next.link
+                    && !open_stack.contains(&OpenInlineTag::Link(url))
+                {
+                    let tag = OpenInlineTag::Link(url);
+                    tag.write_open(&mut out);
+                    open_stack.push(tag);
+                }
+                for (active, tag) in [
+                    (next.bold, OpenInlineTag::Bold),
+                    (next.italic, OpenInlineTag::Italic),
+                    (next.strike, OpenInlineTag::Strike),
+                ] {
+                    if active && !open_stack.contains(&tag) {
+                        tag.write_open(&mut out);
+                        open_stack.push(tag);
+                    }
+                }
+                let seg = &text[s..e];
+                if next.code {
+                    out.push_str(&wrap_inline_code_segment(seg));
+                } else {
+                    out.push_str(seg);
+                }
+            }
+            while let Some(tag) = open_stack.pop() {
+                tag.write_close(&mut out);
+            }
+            out
+        }
+
+        if edit.marks().is_empty() {
+            return edit.text.clone();
+        }
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        for (idx, b) in edit.text.bytes().enumerate() {
+            if b == b'\n' {
+                out.push(serialize_line(&edit.text, start..idx, edit.marks()));
+                start = idx + 1;
+            }
+        }
+        out.push(serialize_line(
+            &edit.text,
+            start..edit.text.len(),
+            edit.marks(),
+        ));
+        out.join("\n")
+    }
+
+    #[test]
+    fn sweep_line_markdown_matches_reference_for_complex_and_edge_cases() {
+        // 1. Overlapping marks (staggered italic + bold + strike).
+        let overlap = new_rich_edit(
+            "abcdef",
+            vec![
+                MarkRange::new(0..4, Mark::Italic),
+                MarkRange::new(2..6, Mark::Bold),
+                MarkRange::new(1..5, Mark::Strike),
+            ],
+        );
+        assert_eq!(
+            serialize_inline_markdown(&overlap),
+            reference_serialize_inline_markdown(&overlap)
+        );
+
+        // 2. Multi-line marks with empty lines, leading/trailing newlines, and marks spanning '\n'.
+        let multiline = new_rich_edit(
+            "\nline one\n\nline two\nline three\n",
+            vec![
+                MarkRange::new(0..31, Mark::Bold),
+                MarkRange::new(1..20, Mark::Link("https://example.com".to_owned())),
+                MarkRange::new(5..25, Mark::Italic),
+                MarkRange::new(9..10, Mark::Strike), // strictly over '\n'
+                MarkRange::new(10..11, Mark::Code),  // strictly over empty-line '\n'
+                MarkRange::new(15..15, Mark::Bold),  // degenerate empty mark
+            ],
+        );
+        let multiline_out = serialize_inline_markdown(&multiline);
+        assert_eq!(
+            multiline_out,
+            reference_serialize_inline_markdown(&multiline)
+        );
+        assert!(multiline_out.starts_with("\n["));
+        assert!(multiline_out.contains("\n\n"));
+        assert!(multiline_out.ends_with('\n'));
+
+        // 3. Overlapping links: highest original slice index wins in both nesting orders.
+        let link_inner_later = new_rich_edit(
+            "hello world",
+            vec![
+                MarkRange::new(0..11, Mark::Link("https://outer.example".to_owned())),
+                MarkRange::new(3..8, Mark::Link("https://inner.example".to_owned())),
+            ],
+        );
+        assert_eq!(
+            serialize_inline_markdown(&link_inner_later),
+            "[hel](https://outer.example)[lo wo](https://inner.example)[rld](https://outer.example)"
+        );
+        assert_eq!(
+            serialize_inline_markdown(&link_inner_later),
+            reference_serialize_inline_markdown(&link_inner_later)
+        );
+
+        let link_outer_later = new_rich_edit(
+            "hello world",
+            vec![
+                MarkRange::new(3..8, Mark::Link("https://inner.example".to_owned())),
+                MarkRange::new(0..11, Mark::Link("https://outer.example".to_owned())),
+            ],
+        );
+        assert_eq!(
+            serialize_inline_markdown(&link_outer_later),
+            "[hello world](https://outer.example)"
+        );
+        assert_eq!(
+            serialize_inline_markdown(&link_outer_later),
+            reference_serialize_inline_markdown(&link_outer_later)
+        );
+
+        // 4. Inline code with backticks, leading/trailing spaces, and degenerate marks inside code.
+        let code_edit = new_rich_edit(
+            "use `a``b` and  padded ",
+            vec![
+                MarkRange::new(4..10, Mark::Code),
+                MarkRange::new(7..7, Mark::Bold), // degenerate mark must not split code span
+                MarkRange::new(15..23, Mark::Code),
+                MarkRange::new(4..10, Mark::Bold),
+            ],
+        );
+        let code_out = serialize_inline_markdown(&code_edit);
+        assert_eq!(code_out, reference_serialize_inline_markdown(&code_edit));
+        assert!(code_out.contains("**``` `a``b` ```**"));
+        assert!(code_out.contains("`  padded  `"));
+
+        // 5. Duplicate/overlapping identical marks keep delimiter active until last one exits.
+        let dup = new_rich_edit(
+            "abcdef",
+            vec![
+                MarkRange::new(0..4, Mark::Bold),
+                MarkRange::new(2..6, Mark::Bold),
+            ],
+        );
+        assert_eq!(serialize_inline_markdown(&dup), "**abcdef**");
+        assert_eq!(
+            serialize_inline_markdown(&dup),
+            reference_serialize_inline_markdown(&dup)
+        );
+    }
+
+    #[test]
+    fn sweep_line_markdown_scales_linearly_past_2500_marks() {
+        let mut text = String::new();
+        let mut marks = Vec::with_capacity(2600);
+        for i in 0..2500usize {
+            if i > 0 && i % 25 == 0 {
+                text.push('\n');
+            } else if i > 0 {
+                text.push(' ');
+            }
+            let start = text.len();
+            text.push_str("word");
+            let end = text.len();
+            let mark = match i % 5 {
+                0 => Mark::Bold,
+                1 => Mark::Italic,
+                2 => Mark::Strike,
+                3 => Mark::Code,
+                _ => Mark::Link(format!("https://example.com/{i}")),
+            };
+            marks.push(MarkRange::new(start..end, mark));
+        }
+        // Add multi-line spanning marks across the whole block.
+        let total_len = text.len();
+        marks.push(MarkRange::new(0..total_len, Mark::Bold));
+        marks.push(MarkRange::new(10..total_len - 10, Mark::Italic));
+
+        let edit = new_rich_edit(text, marks);
+        let start = std::time::Instant::now();
+        let out = serialize_inline_markdown(&edit);
+        let elapsed = start.elapsed();
+
+        assert!(out.contains("`word`"));
+        assert!(out.contains("[word](https://example.com/4)"));
+        assert_eq!(out.matches('\n').count(), 99);
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "2,500+ mark markdown serialization took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "benchmark harness; run with cargo test -- --ignored --nocapture"]
+    fn bench_sweep_line_markdown_vs_reference_2500_marks() {
+        let mut text = String::new();
+        let mut marks = Vec::with_capacity(2600);
+        for i in 0..2500usize {
+            if i > 0 && i % 25 == 0 {
+                text.push('\n');
+            } else if i > 0 {
+                text.push(' ');
+            }
+            let start = text.len();
+            text.push_str("word");
+            let end = text.len();
+            let mark = match i % 5 {
+                0 => Mark::Bold,
+                1 => Mark::Italic,
+                2 => Mark::Strike,
+                3 => Mark::Code,
+                _ => Mark::Link(format!("https://example.com/{i}")),
+            };
+            marks.push(MarkRange::new(start..end, mark));
+        }
+        let total_len = text.len();
+        marks.push(MarkRange::new(0..total_len, Mark::Bold));
+        marks.push(MarkRange::new(10..total_len - 10, Mark::Italic));
+        let edit = new_rich_edit(text, marks);
+
+        let ref_start = std::time::Instant::now();
+        let ref_out = reference_serialize_inline_markdown(&edit);
+        let ref_elapsed = ref_start.elapsed();
+
+        let sweep_start = std::time::Instant::now();
+        let sweep_out = serialize_inline_markdown(&edit);
+        let sweep_elapsed = sweep_start.elapsed();
+
+        assert_eq!(sweep_out, ref_out);
+        println!(
+            "BENCH markdown 2502 marks: reference={ref_elapsed:?} sweep_line={sweep_elapsed:?} speedup={:.1}x",
+            ref_elapsed.as_secs_f64() / sweep_elapsed.as_secs_f64().max(1e-9)
+        );
     }
 
     #[test]

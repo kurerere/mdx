@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use rune::{ClipboardContent, Mark, MarkRange, TextEdit};
@@ -284,6 +285,87 @@ struct HtmlSpanFlags<'a> {
     code: bool,
 }
 
+#[derive(Clone, Copy)]
+enum HtmlMarkEventKind<'a> {
+    Link { idx: usize, href: Option<&'a str> },
+    Bold,
+    Italic,
+    Strike,
+    Code,
+}
+
+#[derive(Clone, Copy)]
+struct HtmlMarkEvent<'a> {
+    offset: usize,
+    is_enter: bool,
+    kind: HtmlMarkEventKind<'a>,
+}
+
+#[derive(Default)]
+struct ActiveHtmlMarkCounts<'a> {
+    links: BTreeMap<usize, Option<&'a str>>,
+    bold: usize,
+    italic: usize,
+    strike: usize,
+    code: usize,
+}
+
+impl<'a> ActiveHtmlMarkCounts<'a> {
+    fn apply(&mut self, ev: HtmlMarkEvent<'a>) {
+        match ev.kind {
+            HtmlMarkEventKind::Link { idx, href } => {
+                if ev.is_enter {
+                    self.links.insert(idx, href);
+                } else {
+                    self.links.remove(&idx);
+                }
+            }
+            HtmlMarkEventKind::Bold => {
+                if ev.is_enter {
+                    self.bold += 1;
+                } else {
+                    debug_assert!(self.bold > 0);
+                    self.bold = self.bold.saturating_sub(1);
+                }
+            }
+            HtmlMarkEventKind::Italic => {
+                if ev.is_enter {
+                    self.italic += 1;
+                } else {
+                    debug_assert!(self.italic > 0);
+                    self.italic = self.italic.saturating_sub(1);
+                }
+            }
+            HtmlMarkEventKind::Strike => {
+                if ev.is_enter {
+                    self.strike += 1;
+                } else {
+                    debug_assert!(self.strike > 0);
+                    self.strike = self.strike.saturating_sub(1);
+                }
+            }
+            HtmlMarkEventKind::Code => {
+                if ev.is_enter {
+                    self.code += 1;
+                } else {
+                    debug_assert!(self.code > 0);
+                    self.code = self.code.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    fn flags(&self) -> HtmlSpanFlags<'a> {
+        HtmlSpanFlags {
+            link: self.links.last_key_value().and_then(|(_, &href)| href),
+            bold: self.bold > 0,
+            italic: self.italic > 0,
+            strike: self.strike > 0,
+            code: self.code > 0,
+        }
+    }
+}
+
 pub(crate) fn inline_edit_to_html(edit: &TextEdit) -> String {
     if edit.text.is_empty() {
         return String::new();
@@ -296,22 +378,41 @@ pub(crate) fn inline_edit_to_html(edit: &TextEdit) -> String {
 
     let len = edit.text.len();
     let marks = edit.marks();
-    let mut boundaries = Vec::with_capacity(marks.len() * 2 + 2);
-    boundaries.push(0);
-    boundaries.push(len);
-    for m in marks {
+    let mut events = Vec::with_capacity(marks.len() * 2);
+    for (idx, m) in marks.iter().enumerate() {
         let s = edit.text.floor_char_boundary(m.start.min(len));
         let e = edit.text.floor_char_boundary(m.end.min(len));
-        if s < e {
-            boundaries.push(s);
-            boundaries.push(e);
+        if s >= e {
+            continue;
         }
+        let kind = match &m.mark {
+            Mark::Link(url) => HtmlMarkEventKind::Link {
+                idx,
+                href: sanitize_html_link_href(url.as_str()),
+            },
+            Mark::Bold => HtmlMarkEventKind::Bold,
+            Mark::Italic => HtmlMarkEventKind::Italic,
+            Mark::Strike => HtmlMarkEventKind::Strike,
+            Mark::Code => HtmlMarkEventKind::Code,
+            _ => continue,
+        };
+        events.push(HtmlMarkEvent {
+            offset: s,
+            is_enter: true,
+            kind,
+        });
+        events.push(HtmlMarkEvent {
+            offset: e,
+            is_enter: false,
+            kind,
+        });
     }
-    boundaries.sort_unstable();
-    boundaries.dedup();
+    events.sort_unstable_by_key(|ev| ev.offset);
 
     let mut out = String::with_capacity(len + 32);
     let mut prev = HtmlSpanFlags::default();
+    let mut active = ActiveHtmlMarkCounts::default();
+    let mut event_idx = 0usize;
 
     let close_flags = |cur: &HtmlSpanFlags<'_>, target: &HtmlSpanFlags<'_>, buf: &mut String| {
         if cur.code {
@@ -335,25 +436,18 @@ pub(crate) fn inline_edit_to_html(edit: &TextEdit) -> String {
         }
     };
 
-    for pair in boundaries.windows(2) {
-        let s = pair[0];
-        let e = pair[1];
-        if s >= e {
-            continue;
+    let mut cur = 0usize;
+    while cur < len {
+        while event_idx < events.len() && events[event_idx].offset <= cur {
+            active.apply(events[event_idx]);
+            event_idx += 1;
         }
-        let mut next = HtmlSpanFlags::default();
-        for m in marks {
-            if m.start <= s && m.end >= e {
-                match &m.mark {
-                    Mark::Link(url) => next.link = sanitize_html_link_href(url.as_str()),
-                    Mark::Bold => next.bold = true,
-                    Mark::Italic => next.italic = true,
-                    Mark::Strike => next.strike = true,
-                    Mark::Code => next.code = true,
-                    _ => {}
-                }
-            }
-        }
+        let seg_end = if event_idx < events.len() {
+            events[event_idx].offset
+        } else {
+            len
+        };
+        let next = active.flags();
 
         close_flags(&prev, &next, &mut out);
 
@@ -382,7 +476,7 @@ pub(crate) fn inline_edit_to_html(edit: &TextEdit) -> String {
             out.push_str("<code>");
         }
 
-        push_escaped_html(&mut out, &edit.text[s..e]);
+        push_escaped_html(&mut out, &edit.text[cur..seg_end]);
         prev = HtmlSpanFlags {
             code: false,
             ..next
@@ -390,6 +484,7 @@ pub(crate) fn inline_edit_to_html(edit: &TextEdit) -> String {
         if next.code {
             out.push_str("</code>");
         }
+        cur = seg_end;
     }
 
     close_flags(&prev, &HtmlSpanFlags::default(), &mut out);
@@ -1506,5 +1601,266 @@ mod tests {
                 "BENCH blocks={block_count} median_us={median_us} raw_materializations={last_mats} all_us={timings_us:?}"
             );
         }
+    }
+
+    fn reference_inline_edit_to_html(edit: &TextEdit) -> String {
+        if edit.text.is_empty() {
+            return String::new();
+        }
+        if edit.marks().is_empty() {
+            let mut out = String::with_capacity(edit.text.len());
+            push_escaped_html(&mut out, &edit.text);
+            return out;
+        }
+        let len = edit.text.len();
+        let marks = edit.marks();
+        let mut boundaries = Vec::with_capacity(marks.len() * 2 + 2);
+        boundaries.push(0);
+        boundaries.push(len);
+        for m in marks {
+            let s = edit.text.floor_char_boundary(m.start.min(len));
+            let e = edit.text.floor_char_boundary(m.end.min(len));
+            if s < e {
+                boundaries.push(s);
+                boundaries.push(e);
+            }
+        }
+        boundaries.sort_unstable();
+        boundaries.dedup();
+
+        let mut out = String::with_capacity(len + 32);
+        let mut prev = HtmlSpanFlags::default();
+        let close_flags =
+            |cur: &HtmlSpanFlags<'_>, target: &HtmlSpanFlags<'_>, buf: &mut String| {
+                if cur.code {
+                    buf.push_str("</code>");
+                }
+                let close_link = cur.link != target.link;
+                let close_bold = cur.bold && (!target.bold || close_link);
+                let close_italic = cur.italic && (!target.italic || close_bold);
+                let close_strike = cur.strike && (!target.strike || close_italic);
+                if close_strike {
+                    buf.push_str("</del>");
+                }
+                if close_italic {
+                    buf.push_str("</em>");
+                }
+                if close_bold {
+                    buf.push_str("</strong>");
+                }
+                if cur.link.is_some() && close_link {
+                    buf.push_str("</a>");
+                }
+            };
+
+        for pair in boundaries.windows(2) {
+            let s = pair[0];
+            let e = pair[1];
+            if s >= e {
+                continue;
+            }
+            let mut next = HtmlSpanFlags::default();
+            for m in marks {
+                let ms = edit.text.floor_char_boundary(m.start.min(len));
+                let me = edit.text.floor_char_boundary(m.end.min(len));
+                if ms < me && ms <= s && me >= e {
+                    match &m.mark {
+                        Mark::Link(url) => next.link = sanitize_html_link_href(url.as_str()),
+                        Mark::Bold => next.bold = true,
+                        Mark::Italic => next.italic = true,
+                        Mark::Strike => next.strike = true,
+                        Mark::Code => next.code = true,
+                        _ => {}
+                    }
+                }
+            }
+
+            close_flags(&prev, &next, &mut out);
+
+            let same_link = prev.link == next.link;
+            let still_bold = prev.bold && same_link;
+            let still_italic = prev.italic && still_bold;
+            let still_strike = prev.strike && still_italic;
+
+            if let Some(url) = next.link
+                && !same_link
+            {
+                out.push_str("<a href=\"");
+                push_escaped_attr(&mut out, url);
+                out.push_str("\">");
+            }
+            if next.bold && !still_bold {
+                out.push_str("<strong>");
+            }
+            if next.italic && !still_italic {
+                out.push_str("<em>");
+            }
+            if next.strike && !still_strike {
+                out.push_str("<del>");
+            }
+            if next.code {
+                out.push_str("<code>");
+            }
+
+            push_escaped_html(&mut out, &edit.text[s..e]);
+            prev = HtmlSpanFlags {
+                code: false,
+                ..next
+            };
+            if next.code {
+                out.push_str("</code>");
+            }
+        }
+
+        close_flags(&prev, &HtmlSpanFlags::default(), &mut out);
+        out
+    }
+
+    #[test]
+    fn sweep_line_html_matches_reference_for_overlaps_links_and_disallowed_schemes() {
+        // 1. Overlapping marks + HTML escaping + newlines.
+        let overlap = new_rich_edit(
+            "a < b\nc & \"d\"",
+            vec![
+                MarkRange::new(0..8, Mark::Bold),
+                MarkRange::new(2..11, Mark::Italic),
+                MarkRange::new(4..13, Mark::Strike),
+                MarkRange::new(6..9, Mark::Code),
+                MarkRange::new(5..5, Mark::Bold), // degenerate
+            ],
+        );
+        assert_eq!(
+            inline_edit_to_html(&overlap),
+            reference_inline_edit_to_html(&overlap)
+        );
+
+        // 2. Later disallowed link clears active link to None while overlapping an earlier allowed link.
+        let disallowed_over_allowed = new_rich_edit(
+            "hello world!",
+            vec![
+                MarkRange::new(0..12, Mark::Link("https://example.com?a=1&b=2".to_owned())),
+                MarkRange::new(3..9, Mark::Link("javascript:alert(1)".to_owned())),
+                MarkRange::new(0..12, Mark::Bold),
+            ],
+        );
+        let html = inline_edit_to_html(&disallowed_over_allowed);
+        assert_eq!(
+            html,
+            reference_inline_edit_to_html(&disallowed_over_allowed)
+        );
+        assert_eq!(
+            html,
+            "<a href=\"https://example.com?a=1&amp;b=2\"><strong>hel</strong></a><strong>lo wor</strong><a href=\"https://example.com?a=1&amp;b=2\"><strong>ld!</strong></a>"
+        );
+
+        // 3. Later allowed link overrides earlier disallowed link and earlier allowed link.
+        let allowed_over_disallowed = new_rich_edit(
+            "hello world!",
+            vec![
+                MarkRange::new(0..12, Mark::Link("javascript:alert(1)".to_owned())),
+                MarkRange::new(3..9, Mark::Link("https://safe.example".to_owned())),
+            ],
+        );
+        assert_eq!(
+            inline_edit_to_html(&allowed_over_disallowed),
+            "hel<a href=\"https://safe.example\">lo wor</a>ld!"
+        );
+        assert_eq!(
+            inline_edit_to_html(&allowed_over_disallowed),
+            reference_inline_edit_to_html(&allowed_over_disallowed)
+        );
+
+        // 4. Overlapping allowed links preserve highest-index precedence.
+        let overlapping_links = new_rich_edit(
+            "abcdef",
+            vec![
+                MarkRange::new(0..6, Mark::Link("https://first.example".to_owned())),
+                MarkRange::new(2..4, Mark::Link("https://second.example".to_owned())),
+            ],
+        );
+        assert_eq!(
+            inline_edit_to_html(&overlapping_links),
+            "<a href=\"https://first.example\">ab</a><a href=\"https://second.example\">cd</a><a href=\"https://first.example\">ef</a>"
+        );
+        assert_eq!(
+            inline_edit_to_html(&overlapping_links),
+            reference_inline_edit_to_html(&overlapping_links)
+        );
+    }
+
+    #[test]
+    fn sweep_line_html_scales_linearly_past_2500_marks() {
+        let mut text = String::new();
+        let mut marks = Vec::with_capacity(2600);
+        for i in 0..2500usize {
+            if i > 0 {
+                text.push(' ');
+            }
+            let start = text.len();
+            text.push_str("item");
+            let end = text.len();
+            let mark = match i % 5 {
+                0 => Mark::Bold,
+                1 => Mark::Italic,
+                2 => Mark::Strike,
+                3 => Mark::Code,
+                _ => Mark::Link(format!("https://example.com/{i}")),
+            };
+            marks.push(MarkRange::new(start..end, mark));
+        }
+        let total_len = text.len();
+        marks.push(MarkRange::new(0..total_len, Mark::Bold));
+
+        let edit = new_rich_edit(text, marks);
+        let start = std::time::Instant::now();
+        let html = inline_edit_to_html(&edit);
+        let elapsed = start.elapsed();
+
+        assert!(html.contains("<code>item</code>"));
+        assert!(html.contains("<a href=\"https://example.com/4\">"));
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "2,500+ mark HTML serialization took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "benchmark harness; run with cargo test -- --ignored --nocapture"]
+    fn bench_sweep_line_html_vs_reference_2500_marks() {
+        let mut text = String::new();
+        let mut marks = Vec::with_capacity(2600);
+        for i in 0..2500usize {
+            if i > 0 {
+                text.push(' ');
+            }
+            let start = text.len();
+            text.push_str("item");
+            let end = text.len();
+            let mark = match i % 5 {
+                0 => Mark::Bold,
+                1 => Mark::Italic,
+                2 => Mark::Strike,
+                3 => Mark::Code,
+                _ => Mark::Link(format!("https://example.com/{i}")),
+            };
+            marks.push(MarkRange::new(start..end, mark));
+        }
+        let total_len = text.len();
+        marks.push(MarkRange::new(0..total_len, Mark::Bold));
+        let edit = new_rich_edit(text, marks);
+
+        let ref_start = std::time::Instant::now();
+        let ref_out = reference_inline_edit_to_html(&edit);
+        let ref_elapsed = ref_start.elapsed();
+
+        let sweep_start = std::time::Instant::now();
+        let sweep_out = inline_edit_to_html(&edit);
+        let sweep_elapsed = sweep_start.elapsed();
+
+        assert_eq!(sweep_out, ref_out);
+        println!(
+            "BENCH html 2501 marks: reference={ref_elapsed:?} sweep_line={sweep_elapsed:?} speedup={:.1}x",
+            ref_elapsed.as_secs_f64() / sweep_elapsed.as_secs_f64().max(1e-9)
+        );
     }
 }
