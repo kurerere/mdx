@@ -1,9 +1,10 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ops::Range;
 
 #[cfg(test)]
 use pulldown_cmark::CodeBlockKind;
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{BrokenLink, CowStr, Event, Options, Parser, Tag, TagEnd};
 use rune::{Block, MAX_LIST_LEVEL, Mark, MarkRange, TextEdit};
 
 use crate::blocks::{FenceKind, serialize_code_block};
@@ -426,20 +427,133 @@ pub(crate) fn is_html_br(html: &str) -> bool {
     inner.eq_ignore_ascii_case("br")
 }
 
-pub(crate) fn parse_inline_markdown_with_refs(raw: &str, ref_defs: &str) -> TextEdit {
-    let owned_with_refs;
-    let input = if raw.contains('[') && !ref_defs.trim().is_empty() {
-        owned_with_refs = format!("{raw}\n\n{}", ref_defs.trim());
-        owned_with_refs.as_str()
-    } else {
-        raw
-    };
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LinkRefDef {
+    pub(crate) dest: String,
+    pub(crate) title: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LinkRefMap {
+    entries: HashMap<String, LinkRefDef>,
+}
+
+impl LinkRefMap {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub(crate) fn get(&self, label: &str) -> Option<&LinkRefDef> {
+        if is_normalized_ascii_label(label) {
+            return self.entries.get(label);
+        }
+        let normalized = normalize_link_label(label);
+        self.entries.get(&normalized)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+fn is_normalized_ascii_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    if bytes.is_empty() {
+        return true;
+    }
+    if bytes[0].is_ascii_whitespace() || bytes[bytes.len() - 1].is_ascii_whitespace() {
+        return false;
+    }
+    let mut prev_space = false;
+    for &b in bytes {
+        if !b.is_ascii() || b.is_ascii_uppercase() {
+            return false;
+        }
+        if b == b' ' {
+            if prev_space {
+                return false;
+            }
+            prev_space = true;
+        } else if b.is_ascii_whitespace() {
+            return false;
+        } else {
+            prev_space = false;
+        }
+    }
+    true
+}
+
+fn normalize_link_label(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    for (idx, part) in label.split_whitespace().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        if part.is_ascii() {
+            for b in part.bytes() {
+                out.push(b.to_ascii_lowercase() as char);
+            }
+        } else {
+            for ch in part.chars() {
+                // Full Unicode case folding (e.g. ẞ/ß -> ss, Σ/σ/ς -> σ).
+                for lc in ch.to_lowercase() {
+                    for uc in lc.to_uppercase() {
+                        for folded in uc.to_lowercase() {
+                            out.push(folded);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn parse_link_ref_defs(ref_defs: &str) -> LinkRefMap {
+    if ref_defs.trim().is_empty() {
+        return LinkRefMap::default();
+    }
+    let parser = Parser::new_ext(ref_defs, markdown_options());
+    let defs = parser.reference_definitions();
+    let mut entries = HashMap::new();
+    for (label, def) in defs.iter() {
+        let key = normalize_link_label(label);
+        entries.entry(key).or_insert_with(|| LinkRefDef {
+            dest: def.dest.as_ref().to_owned(),
+            title: def.title.as_deref().unwrap_or("").to_owned(),
+        });
+    }
+    LinkRefMap { entries }
+}
+
+pub(crate) fn parse_inline_markdown_with_refs<'a>(
+    raw: &'a str,
+    ref_map: &'a LinkRefMap,
+) -> TextEdit {
     let mut text = String::new();
     let mut marks = Vec::new();
     let mut stack: Vec<InlineOpen> = Vec::new();
     let mut img_depth = 0usize;
 
-    for event in Parser::new_ext(input, markdown_options()) {
+    let broken_link_callback = (raw.contains('[') && !ref_map.is_empty()).then_some(
+        |broken: BrokenLink<'a>| -> Option<(CowStr<'a>, CowStr<'a>)> {
+            ref_map.get(broken.reference.as_ref()).map(|def| {
+                (
+                    CowStr::Borrowed(def.dest.as_str()),
+                    CowStr::Borrowed(def.title.as_str()),
+                )
+            })
+        },
+    );
+
+    for event in
+        Parser::new_with_broken_link_callback(raw, markdown_options(), broken_link_callback)
+    {
         match event {
             Event::Start(Tag::Strong) => stack.push(InlineOpen::Bold(text.len())),
             Event::End(TagEnd::Strong) => {
@@ -519,7 +633,8 @@ pub(crate) fn parse_inline_markdown_with_refs(raw: &str, ref_defs: &str) -> Text
 }
 
 pub(crate) fn parse_inline_markdown(raw: &str) -> TextEdit {
-    parse_inline_markdown_with_refs(raw, "")
+    let empty = LinkRefMap::default();
+    parse_inline_markdown_with_refs(raw, &empty)
 }
 
 fn max_backtick_run(s: &str) -> usize {
@@ -1948,5 +2063,106 @@ mod tests {
                 ..
             } if edit.text == "Child"
         ));
+    }
+
+    #[test]
+    fn parse_link_ref_defs_and_inline_resolution_cover_commonmark_cases() {
+        assert!(parse_link_ref_defs("").is_empty());
+        assert!(parse_link_ref_defs("   \n\t  ").is_empty());
+
+        let defs = concat!(
+            "[docs]: https://example.com/docs \"Docs Title\"\n",
+            "[Multi   Space\tLabel]: https://example.com/multi\n",
+            "[dup]: https://first.example.com \"First\"\n",
+            "[DUP]: https://second.example.com \"Second\"\n",
+            "[logo]: https://example.com/logo.png \"Logo\"\n",
+            "[straße]: https://example.com/strasse\n",
+        );
+        let ref_map = parse_link_ref_defs(defs);
+        assert_eq!(ref_map.len(), 5);
+        assert_eq!(
+            ref_map
+                .get("DOCS")
+                .map(|d| (d.dest.as_str(), d.title.as_str())),
+            Some(("https://example.com/docs", "Docs Title"))
+        );
+        assert_eq!(
+            ref_map
+                .get("  multi\n  space   label ")
+                .map(|d| d.dest.as_str()),
+            Some("https://example.com/multi")
+        );
+        // First definition wins per CommonMark.
+        assert_eq!(
+            ref_map
+                .get("dup")
+                .map(|d| (d.dest.as_str(), d.title.as_str())),
+            Some(("https://first.example.com", "First"))
+        );
+        // Unicode case folding (ß / ẞ / SS).
+        assert_eq!(
+            ref_map.get("STRASSE").map(|d| d.dest.as_str()),
+            Some("https://example.com/strasse")
+        );
+        assert_eq!(
+            ref_map.get("STRAẞE").map(|d| d.dest.as_str()),
+            Some("https://example.com/strasse")
+        );
+
+        // Full, collapsed, and shortcut reference links.
+        let full = parse_inline_markdown_with_refs("See [the docs][DOCS].", &ref_map);
+        assert_eq!(full.text, "See the docs.");
+        assert_eq!(
+            full.marks(),
+            &[MarkRange::new(
+                4..12,
+                Mark::Link("https://example.com/docs".to_owned())
+            )]
+        );
+
+        let collapsed = parse_inline_markdown_with_refs("Visit [multi   space label][].", &ref_map);
+        assert_eq!(collapsed.text, "Visit multi   space label.");
+        assert_eq!(
+            collapsed.marks(),
+            &[MarkRange::new(
+                6..25,
+                Mark::Link("https://example.com/multi".to_owned())
+            )]
+        );
+
+        let shortcut = parse_inline_markdown_with_refs("Open [dup] and [STRASSE].", &ref_map);
+        assert_eq!(shortcut.text, "Open dup and STRASSE.");
+        assert_eq!(
+            shortcut.marks(),
+            &[
+                MarkRange::new(5..8, Mark::Link("https://first.example.com".to_owned())),
+                MarkRange::new(13..20, Mark::Link("https://example.com/strasse".to_owned())),
+            ]
+        );
+
+        // Reference images (full, collapsed, shortcut) resolve to `![alt](url)`.
+        let img_full = parse_inline_markdown_with_refs("Brand ![Site Logo][LOGO]!", &ref_map);
+        assert_eq!(
+            img_full.text,
+            "Brand ![Site Logo](https://example.com/logo.png)!"
+        );
+        assert!(img_full.marks().is_empty());
+
+        let img_collapsed = parse_inline_markdown_with_refs("![logo][]", &ref_map);
+        assert_eq!(img_collapsed.text, "![logo](https://example.com/logo.png)");
+
+        let img_shortcut = parse_inline_markdown_with_refs("![logo]", &ref_map);
+        assert_eq!(img_shortcut.text, "![logo](https://example.com/logo.png)");
+
+        // Escaped brackets and inline code containing `[` must not resolve as links.
+        let escaped =
+            parse_inline_markdown_with_refs(r"Literal \[docs\] and `arr[docs]`.", &ref_map);
+        assert_eq!(escaped.text, "Literal [docs] and arr[docs].");
+        assert_eq!(escaped.marks(), &[MarkRange::new(19..28, Mark::Code)]);
+
+        // Unmatched bracketed text stays literal.
+        let missing = parse_inline_markdown_with_refs("Keep [unknown] as text.", &ref_map);
+        assert_eq!(missing.text, "Keep [unknown] as text.");
+        assert!(missing.marks().is_empty());
     }
 }
