@@ -851,7 +851,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             .fill(input_bg)
             .border(
                 1.0,
-                crate::ui::focus_border_color(lp.url_edit.focused, hairline, k),
+                crate::ui::focus_border_color(lp.url_edit.focused, crate::ui::control_border(k), k),
             )
             .color(c.text_base)
             .caret(c.text_base, k.selection())
