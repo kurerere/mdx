@@ -230,7 +230,6 @@ pub(crate) fn document_area(
                 .transition(drawer_transition)
                 .child(outline_panel(
                     &document.cached_headings,
-                    document.active_heading_key(),
                     tab_id,
                     document.structure_rev,
                     outline_w,
