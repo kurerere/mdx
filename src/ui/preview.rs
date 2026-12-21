@@ -1879,7 +1879,6 @@ pub(crate) fn preview_content(
         .floor();
     let hit_kit = k.clone();
     let hit_rich_style = rich_style_for_kit(k);
-    let preview_text_scale = k.text_scale();
     col()
         .key("content-pane")
         .motion(drawer_spring)
@@ -2346,6 +2345,7 @@ pub(crate) fn preview_content(
                             }
                             let viewport_h =
                                 s.window_size.map_or(DEFAULT_WINDOW_SIZE.1, |(_, h)| h);
+                            let preview_text_scale = s.effective_text_scale();
                             let changed = s.active_document_mut().is_some_and(|doc| {
                                 let scale_changed = doc.sync_text_scale(preview_text_scale);
                                 let y_changed = (doc.canvas_y - rect[1]).abs() > 0.5;
