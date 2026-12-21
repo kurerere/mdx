@@ -118,6 +118,20 @@ cargo clippy --all-targets -- -D warnings
 cargo test --locked
 ```
 
+可选：安装 [pre-commit](https://pre-commit.com/) Git 钩子，在本地提交前自动检查 Rust 格式、Clippy、YAML 语法、Shell 脚本与基础文件规范（Linux / macOS / Windows 均支持）：
+
+```bash
+# 安装 pre-commit（三平台通用，任选其一）
+# pipx install pre-commit / uv tool install pre-commit / pip install --user pre-commit
+# macOS 也可使用：brew install pre-commit
+
+# 注册本地 pre-commit 钩子
+pre-commit install
+
+# 手动对全仓库执行所有检查
+pre-commit run --all-files
+```
+
 在 **Windows** 上本地打包便携版 `.zip` 与安装版 `-setup.exe`（需提前安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php)）：
 
 ```powershell

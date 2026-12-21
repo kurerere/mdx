@@ -971,8 +971,8 @@ impl<'a> PreparedQuery<'a> {
     }
 }
 
-#[allow(dead_code)]
-pub(crate) fn find_matches_in_str(
+#[cfg(test)]
+fn find_matches_in_str(
     haystack: &str,
     query: &str,
     case_sensitive: bool,
@@ -981,8 +981,8 @@ pub(crate) fn find_matches_in_str(
     PreparedQuery::new(query, case_sensitive, whole_word, false).find_matches(haystack)
 }
 
-#[allow(dead_code)]
-pub(crate) fn raw_slice_might_match(
+#[cfg(test)]
+fn raw_slice_might_match(
     raw: &str,
     query: &str,
     case_sensitive: bool,

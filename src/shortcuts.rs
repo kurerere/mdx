@@ -36,6 +36,7 @@ pub enum ShortcutAction {
     Save,
     SaveAs,
     ToggleMode,
+    ToggleOutline,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -56,6 +57,7 @@ impl ShortcutAction {
         Self::Save,
         Self::SaveAs,
         Self::ToggleMode,
+        Self::ToggleOutline,
         Self::ZoomIn,
         Self::ZoomOut,
         Self::ZoomReset,
@@ -88,6 +90,7 @@ impl ShortcutAction {
             ShortcutGroup::View,
             &[
                 Self::ToggleMode,
+                Self::ToggleOutline,
                 Self::ZoomIn,
                 Self::ZoomOut,
                 Self::ZoomReset,
@@ -110,6 +113,7 @@ impl ShortcutAction {
             Self::Save => "save",
             Self::SaveAs => "save-as",
             Self::ToggleMode => "toggle-mode",
+            Self::ToggleOutline => "toggle-outline",
             Self::ZoomIn => "zoom-in",
             Self::ZoomOut => "zoom-out",
             Self::ZoomReset => "zoom-reset",
@@ -131,6 +135,7 @@ impl ShortcutAction {
             Self::Save => "mod+s",
             Self::SaveAs => "mod+shift+s",
             Self::ToggleMode => "mod+/",
+            Self::ToggleOutline => "mod+shift+o",
             Self::ZoomIn => "mod+=",
             Self::ZoomOut => "mod+-",
             Self::ZoomReset => "mod+0",
@@ -157,6 +162,7 @@ impl ShortcutAction {
             Self::Save => t.shortcut_save,
             Self::SaveAs => t.shortcut_save_as,
             Self::ToggleMode => t.shortcut_toggle_mode,
+            Self::ToggleOutline => t.shortcut_toggle_outline,
             Self::ZoomIn => t.shortcut_zoom_in,
             Self::ZoomOut => t.shortcut_zoom_out,
             Self::ZoomReset => t.shortcut_zoom_reset,
@@ -180,6 +186,7 @@ pub struct ShortcutConfig {
     pub save: String,
     pub save_as: String,
     pub toggle_mode: String,
+    pub toggle_outline: String,
     pub zoom_in: String,
     pub zoom_out: String,
     pub zoom_reset: String,
@@ -201,6 +208,7 @@ impl Default for ShortcutConfig {
             save: ShortcutAction::Save.default_spec().to_owned(),
             save_as: ShortcutAction::SaveAs.default_spec().to_owned(),
             toggle_mode: ShortcutAction::ToggleMode.default_spec().to_owned(),
+            toggle_outline: ShortcutAction::ToggleOutline.default_spec().to_owned(),
             zoom_in: ShortcutAction::ZoomIn.default_spec().to_owned(),
             zoom_out: ShortcutAction::ZoomOut.default_spec().to_owned(),
             zoom_reset: ShortcutAction::ZoomReset.default_spec().to_owned(),
@@ -224,6 +232,7 @@ impl ShortcutConfig {
             ShortcutAction::Save => &self.save,
             ShortcutAction::SaveAs => &self.save_as,
             ShortcutAction::ToggleMode => &self.toggle_mode,
+            ShortcutAction::ToggleOutline => &self.toggle_outline,
             ShortcutAction::ZoomIn => &self.zoom_in,
             ShortcutAction::ZoomOut => &self.zoom_out,
             ShortcutAction::ZoomReset => &self.zoom_reset,
@@ -245,6 +254,7 @@ impl ShortcutConfig {
             ShortcutAction::Save => &mut self.save,
             ShortcutAction::SaveAs => &mut self.save_as,
             ShortcutAction::ToggleMode => &mut self.toggle_mode,
+            ShortcutAction::ToggleOutline => &mut self.toggle_outline,
             ShortcutAction::ZoomIn => &mut self.zoom_in,
             ShortcutAction::ZoomOut => &mut self.zoom_out,
             ShortcutAction::ZoomReset => &mut self.zoom_reset,
@@ -439,6 +449,7 @@ mod tests {
         assert_eq!(legacy.spec(ShortcutAction::Reload), "f5");
         assert_eq!(legacy.spec(ShortcutAction::Find), "mod+f");
         assert_eq!(legacy.spec(ShortcutAction::Replace), "mod+h");
+        assert_eq!(legacy.spec(ShortcutAction::ToggleOutline), "mod+shift+o");
     }
 
     #[test]
