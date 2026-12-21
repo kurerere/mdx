@@ -240,7 +240,11 @@ pub(crate) fn measure_table_columns(
     {
         let cached_guard = table.cached_metrics.borrow();
         if let Some(cached) = cached_guard.as_ref()
+            && !cached.columns_spliced
             && cached.natural.len() == cols
+            && cached.fit.len() == cols
+            && cached.measured_natural.len() == cols
+            && cached.measured_fit.len() == cols
             && cached.cell_widths.len() == total_rows
             && cached.style == style
             && (lock_columns || cached.block_rev == block_rev)
@@ -251,14 +255,20 @@ pub(crate) fn measure_table_columns(
 
     let dirty: Vec<(usize, usize)> = table.dirty_cells.borrow_mut().drain(..).collect();
 
-    if !dirty.is_empty() {
+    {
         let mut cached_guard = table.cached_metrics.borrow_mut();
         if let Some(cached) = cached_guard.as_mut()
+            && (!dirty.is_empty() || cached.columns_spliced)
             && cached.style == style
             && cached.natural.len() == cols
+            && cached.fit.len() == cols
+            && cached.measured_natural.len() == cols
+            && cached.measured_fit.len() == cols
             && cached.cell_widths.len() == total_rows
             && cached.cell_widths.iter().all(|r| r.len() == cols)
         {
+            let columns_spliced = cached.columns_spliced;
+            cached.columns_spliced = false;
             let mut affected_cols = vec![false; cols];
             for (r, c) in dirty {
                 if r < total_rows && c < cols {
@@ -279,17 +289,20 @@ pub(crate) fn measure_table_columns(
                 }
             }
 
-            let prev_widths = compute_column_widths(&cached.natural, &cached.fit, avail_cells_w);
-            let prev_sum: f32 = prev_widths.iter().sum();
-            if prev_sum <= avail_cells_w + 0.5
-                && cached
-                    .measured_natural
-                    .iter()
-                    .zip(&prev_widths)
-                    .all(|(&nat, &prev_w)| nat <= prev_w + 0.5)
-            {
-                cached.block_rev = block_rev;
-                return prev_widths;
+            if !columns_spliced {
+                let prev_widths =
+                    compute_column_widths(&cached.natural, &cached.fit, avail_cells_w);
+                let prev_sum: f32 = prev_widths.iter().sum();
+                if prev_sum <= avail_cells_w + 0.5
+                    && cached
+                        .measured_natural
+                        .iter()
+                        .zip(&prev_widths)
+                        .all(|(&nat, &prev_w)| nat <= prev_w + 0.5)
+                {
+                    cached.block_rev = block_rev;
+                    return prev_widths;
+                }
             }
 
             cached.block_rev = block_rev;
@@ -347,6 +360,7 @@ pub(crate) fn measure_table_columns(
         {
             cached.block_rev = block_rev;
             cached.full_remeasure_rev = full_remeasure_rev;
+            cached.columns_spliced = false;
             cached.cell_widths = cell_widths;
             cached.measured_natural = measured_natural;
             cached.measured_fit = measured_fit;
@@ -360,6 +374,7 @@ pub(crate) fn measure_table_columns(
     *cached_guard = Some(CachedTableMetrics {
         block_rev,
         full_remeasure_rev,
+        columns_spliced: false,
         style,
         cell_widths,
         measured_natural,
@@ -375,6 +390,7 @@ pub(crate) fn measure_table_columns(
 struct CachedTableMetrics {
     block_rev: u64,
     full_remeasure_rev: u64,
+    columns_spliced: bool,
     style: TableStyleFingerprint,
     cell_widths: Vec<Vec<(f32, f32)>>,
     measured_natural: Vec<f32>,
@@ -390,6 +406,7 @@ impl Clone for CachedTableMetrics {
         Self {
             block_rev: self.block_rev,
             full_remeasure_rev: self.full_remeasure_rev,
+            columns_spliced: self.columns_spliced,
             style: self.style,
             cell_widths: self.cell_widths.clone(),
             measured_natural: self.measured_natural.clone(),
@@ -398,6 +415,15 @@ impl Clone for CachedTableMetrics {
             fit: self.fit.clone(),
         }
     }
+}
+
+#[derive(Debug)]
+pub(crate) struct CachedTableHeights {
+    pub(crate) scale_bits: u32,
+    pub(crate) col_count: usize,
+    pub(crate) row_heights: Vec<f32>,
+    pub(crate) dirty_rows: Vec<usize>,
+    pub(crate) total_row_height: f64,
 }
 
 #[derive(Debug)]
@@ -410,6 +436,7 @@ pub(crate) struct TableEditState {
     committed_header_label_rev: std::cell::Cell<u64>,
     dirty_cells: std::cell::RefCell<Vec<(usize, usize)>>,
     cached_metrics: std::cell::RefCell<Option<CachedTableMetrics>>,
+    pub(crate) cached_heights: std::cell::RefCell<Option<CachedTableHeights>>,
 }
 
 impl Clone for TableEditState {
@@ -425,6 +452,7 @@ impl Clone for TableEditState {
             committed_header_label_rev: std::cell::Cell::new(self.row_rev(0)),
             dirty_cells: std::cell::RefCell::new(Vec::new()),
             cached_metrics: std::cell::RefCell::new(None),
+            cached_heights: std::cell::RefCell::new(None),
         }
     }
 }
@@ -651,6 +679,7 @@ pub(crate) fn parse_gfm_table(raw: &str) -> Option<TableEditState> {
         committed_header_label_rev: std::cell::Cell::new(committed_header_label_rev),
         dirty_cells: std::cell::RefCell::new(Vec::new()),
         cached_metrics: std::cell::RefCell::new(None),
+        cached_heights: std::cell::RefCell::new(None),
     })
 }
 
@@ -753,6 +782,7 @@ impl TableEditState {
             committed_header_label_rev: std::cell::Cell::new(0),
             dirty_cells: std::cell::RefCell::new(Vec::new()),
             cached_metrics: std::cell::RefCell::new(None),
+            cached_heights: std::cell::RefCell::new(None),
         }
     }
 
@@ -782,6 +812,57 @@ impl TableEditState {
         let mut dirty = self.dirty_cells.borrow_mut();
         if !dirty.contains(&(r, c)) {
             dirty.push((r, c));
+        }
+        if let Some(cached) = self.cached_heights.borrow_mut().as_mut()
+            && !cached.dirty_rows.contains(&r)
+        {
+            cached.dirty_rows.push(r);
+        }
+    }
+
+    fn splice_cached_height_row_inserted(&self, new_r: usize, cols: usize) {
+        let mut invalidate = false;
+        if let Some(cached) = self.cached_heights.borrow_mut().as_mut() {
+            if cached.row_heights.len() + 1 == self.total_rows()
+                && cached.col_count == cols
+                && new_r <= cached.row_heights.len()
+            {
+                let scale = f32::from_bits(cached.scale_bits);
+                let min_row_h = 21.0 * scale + 16.0;
+                cached.row_heights.insert(new_r, min_row_h);
+                cached.total_row_height += f64::from(min_row_h);
+                for dr in &mut cached.dirty_rows {
+                    if *dr >= new_r {
+                        *dr += 1;
+                    }
+                }
+            } else {
+                invalidate = true;
+            }
+        }
+        if invalidate {
+            *self.cached_heights.borrow_mut() = None;
+        }
+    }
+
+    fn splice_cached_height_row_deleted(&self, r: usize) {
+        let mut invalidate = false;
+        if let Some(cached) = self.cached_heights.borrow_mut().as_mut() {
+            if r < cached.row_heights.len() && cached.row_heights.len() == self.total_rows() + 1 {
+                let removed_h = cached.row_heights.remove(r);
+                cached.total_row_height -= f64::from(removed_h);
+                cached.dirty_rows.retain(|&dr| dr != r);
+                for dr in &mut cached.dirty_rows {
+                    if *dr > r {
+                        *dr -= 1;
+                    }
+                }
+            } else {
+                invalidate = true;
+            }
+        }
+        if invalidate {
+            *self.cached_heights.borrow_mut() = None;
         }
     }
 
@@ -880,6 +961,7 @@ impl TableEditState {
                 *dr += 1;
             }
         }
+        self.splice_cached_height_row_inserted(new_r, cols);
         self.focus_cell(block_id, new_r, self.active_cell.1)
     }
 
@@ -923,6 +1005,7 @@ impl TableEditState {
             }
         }
         drop(dirty);
+        self.splice_cached_height_row_deleted(r);
         let next_r = r.min(self.rows.len());
         Some(self.focus_cell(block_id, next_r, c))
     }
@@ -938,8 +1021,53 @@ impl TableEditState {
             row_cells.insert(insert_c, new_cell_edit("", false));
         }
         self.bump_row_revs_from(0);
-        *self.cached_metrics.borrow_mut() = None;
-        self.dirty_cells.borrow_mut().clear();
+        *self.cached_heights.borrow_mut() = None;
+        let new_cols = self.col_count();
+        let total_rows = self.total_rows();
+        let mut spliced = false;
+        let mut invalidate_cache = false;
+        if let Some(cached) = self.cached_metrics.borrow_mut().as_mut() {
+            if cached.cell_widths.len() == total_rows
+                && cached.natural.len() + 1 == new_cols
+                && cached.fit.len() + 1 == new_cols
+                && cached.measured_natural.len() + 1 == new_cols
+                && cached.measured_fit.len() + 1 == new_cols
+                && insert_c < new_cols
+                && cached
+                    .cell_widths
+                    .iter()
+                    .all(|row| row.len() + 1 == new_cols)
+            {
+                for row in &mut cached.cell_widths {
+                    row.insert(insert_c, (0.0, 0.0));
+                }
+                cached.measured_natural.insert(insert_c, MIN_COL_WIDTH);
+                cached.measured_fit.insert(insert_c, MIN_COL_WIDTH);
+                cached.natural.insert(insert_c, MIN_COL_WIDTH);
+                cached.fit.insert(insert_c, MIN_COL_WIDTH);
+                cached.columns_spliced = true;
+                spliced = true;
+            } else {
+                invalidate_cache = true;
+            }
+        }
+        if invalidate_cache {
+            *self.cached_metrics.borrow_mut() = None;
+        }
+        let mut dirty = self.dirty_cells.borrow_mut();
+        if spliced {
+            for (_, dc) in dirty.iter_mut() {
+                if *dc >= insert_c {
+                    *dc += 1;
+                }
+            }
+            if !dirty.contains(&(0, insert_c)) {
+                dirty.push((0, insert_c));
+            }
+        } else {
+            dirty.clear();
+        }
+        drop(dirty);
         self.focus_cell(block_id, self.active_cell.0, insert_c)
     }
 
@@ -957,8 +1085,48 @@ impl TableEditState {
             }
         }
         self.bump_row_revs_from(0);
-        *self.cached_metrics.borrow_mut() = None;
-        self.dirty_cells.borrow_mut().clear();
+        *self.cached_heights.borrow_mut() = None;
+        let old_cols = self.col_count() + 1;
+        let total_rows = self.total_rows();
+        let mut spliced = false;
+        let mut invalidate_cache = false;
+        if let Some(cached) = self.cached_metrics.borrow_mut().as_mut() {
+            if cached.cell_widths.len() == total_rows
+                && cached.natural.len() == old_cols
+                && cached.fit.len() == old_cols
+                && cached.measured_natural.len() == old_cols
+                && cached.measured_fit.len() == old_cols
+                && remove_c < old_cols
+                && cached.cell_widths.iter().all(|row| row.len() == old_cols)
+            {
+                for row in &mut cached.cell_widths {
+                    row.remove(remove_c);
+                }
+                cached.measured_natural.remove(remove_c);
+                cached.measured_fit.remove(remove_c);
+                cached.natural.remove(remove_c);
+                cached.fit.remove(remove_c);
+                cached.columns_spliced = true;
+                spliced = true;
+            } else {
+                invalidate_cache = true;
+            }
+        }
+        if invalidate_cache {
+            *self.cached_metrics.borrow_mut() = None;
+        }
+        let mut dirty = self.dirty_cells.borrow_mut();
+        if spliced {
+            dirty.retain(|&(_, dc)| dc != remove_c);
+            for (_, dc) in dirty.iter_mut() {
+                if *dc > remove_c {
+                    *dc -= 1;
+                }
+            }
+        } else {
+            dirty.clear();
+        }
+        drop(dirty);
         let next_c = remove_c.min(self.col_count() - 1);
         Some(self.focus_cell(block_id, r, next_c))
     }
@@ -1001,6 +1169,7 @@ impl TableEditState {
             if invalidate_cache {
                 *self.cached_metrics.borrow_mut() = None;
             }
+            self.splice_cached_height_row_inserted(new_r, cols);
             self.focus_cell(block_id, r + 1, 0)
         }
     }
@@ -1061,6 +1230,7 @@ impl TableEditState {
             if invalidate_cache {
                 *self.cached_metrics.borrow_mut() = None;
             }
+            self.splice_cached_height_row_inserted(new_r, cols);
             self.focus_cell(block_id, r + 1, c)
         }
     }
@@ -1720,7 +1890,7 @@ fn table_cell_widget(
                     doc.open_link_popover(block_id, Some((r, c_idx)), tx);
                     return true;
                 }
-                let snap = doc.snapshot_block_for_history(block_id);
+                doc.ensure_edit_snapshot(block_id, Some((r, c_idx)));
                 let applied = find_table_mut(&mut doc.blocks, block_id).is_some_and(|t| {
                     let ok = t
                         .cell_mut(r, c_idx)
@@ -1734,7 +1904,7 @@ fn table_cell_widget(
                     doc.bump_block_rev(block_id);
                     doc.refresh_single_block_metadata(block_id);
                     doc.mark_block_modified(block_id);
-                    doc.record_block_history(snap, false);
+                    doc.commit_edit_snapshot(block_id, Some((r, c_idx)), false);
                     return true;
                 }
             }
@@ -3211,6 +3381,21 @@ mod tests {
         let rich = RichStyle::default();
         let _ = measure_table_columns(&table, 1, rich, 750.0, false, &k);
         assert!(table.cached_metrics.borrow().is_some());
+        let _ = crate::doc_store::estimate_block_content_height(
+            &EditorBlock::Table {
+                id: 1,
+                table: Box::new(table.clone()),
+            },
+            false,
+            1.0,
+        );
+        *table.cached_heights.borrow_mut() = Some(CachedTableHeights {
+            scale_bits: 1.0f32.to_bits(),
+            col_count: table.col_count(),
+            row_heights: vec![37.0; table.total_rows()],
+            dirty_rows: vec![2],
+            total_row_height: 37.0 * table.total_rows() as f64,
+        });
         table.mark_cell_dirty(2, 1);
         assert!(!table.dirty_cells.borrow().is_empty());
 
@@ -3223,10 +3408,83 @@ mod tests {
             "TableEditState::clone must not clone CachedTableMetrics"
         );
         assert!(cloned.cached_metrics.borrow().is_none());
+        assert!(cloned.cached_heights.borrow().is_none());
         assert!(cloned.dirty_cells.borrow().is_empty());
         assert_eq!(cloned.headers.len(), table.headers.len());
         assert_eq!(cloned.rows.len(), table.rows.len());
         assert_eq!(cloned.row_revs, table.row_revs);
+    }
+
+    #[test]
+    fn column_insert_and_delete_splice_metrics_without_reshaping_untouched_columns() {
+        let _fonts = isolate_test_fonts();
+        let mut table = build_mixed_table(40, 6);
+        let k = crate::kit(false);
+        let rich = RichStyle::default();
+        let avail = 750.0;
+        let mut rev = 1u64;
+
+        // Warm cached_metrics with a full initial measurement.
+        let _ = measure_table_columns(&table, rev, rich, avail, false, &k);
+        assert!(table.cached_metrics.borrow().is_some());
+
+        // insert_col_right shapes at most 1 cell (the new header) and matches fresh_full_widths.
+        table.active_cell = (5, 2);
+        let _ = table.insert_col_right(1, Language::En);
+        rev += 1;
+        reset_test_counters();
+        let w_ins = measure_table_columns(&table, rev, rich, avail, false, &k);
+        assert!(
+            measure_cell_widths_calls() <= 1,
+            "insert_col_right must shape at most 1 cell, got {}",
+            measure_cell_widths_calls()
+        );
+        let expected_ins = fresh_full_widths(&table, rich, avail, &k);
+        assert_eq!(w_ins, expected_ins);
+
+        // insert_col_right while focused (lock_columns=true) also adopts spliced widths in <= 1 call.
+        table.active_cell = (0, 0);
+        let _ = table.insert_col_right(1, Language::En);
+        rev += 1;
+        reset_test_counters();
+        let w_ins_locked = measure_table_columns(&table, rev, rich, avail, true, &k);
+        assert!(
+            measure_cell_widths_calls() <= 1,
+            "locked insert_col_right must shape at most 1 cell, got {}",
+            measure_cell_widths_calls()
+        );
+        let expected_ins_locked = fresh_full_widths(&table, rich, avail, &k);
+        assert_eq!(w_ins_locked, expected_ins_locked);
+
+        // delete_active_col performs 0 shaping calls and matches fresh_full_widths.
+        table.active_cell = (3, 1);
+        assert!(table.delete_active_col(1).is_some());
+        rev += 1;
+        reset_test_counters();
+        let w_del = measure_table_columns(&table, rev, rich, avail, false, &k);
+        assert_eq!(
+            measure_cell_widths_calls(),
+            0,
+            "delete_active_col must perform 0 shaping calls"
+        );
+        let expected_del = fresh_full_widths(&table, rich, avail, &k);
+        assert_eq!(w_del, expected_del);
+
+        // Pending dirty cell to the right of a deleted column shifts cleanly and shapes only that 1 cell.
+        table.rows[4][4] = new_cell_edit("newly edited wide cell in rightmost column", false);
+        table.mark_cell_dirty(5, 4);
+        table.active_cell = (5, 2);
+        assert!(table.delete_active_col(1).is_some());
+        rev += 1;
+        reset_test_counters();
+        let w_del_dirty = measure_table_columns(&table, rev, rich, avail, false, &k);
+        assert_eq!(
+            measure_cell_widths_calls(),
+            1,
+            "delete_active_col with 1 dirty cell in another column must shape only that cell"
+        );
+        let expected_del_dirty = fresh_full_widths(&table, rich, avail, &k);
+        assert_eq!(w_del_dirty, expected_del_dirty);
     }
 
     #[test]

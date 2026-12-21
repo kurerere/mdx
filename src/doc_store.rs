@@ -255,7 +255,24 @@ fn estimate_wrapped_code_lines(text: &str, avail_w: f32, scale: f32) -> usize {
         .max(1)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static ESTIMATE_WRAPPED_LINES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_estimate_wrapped_lines_calls() {
+    ESTIMATE_WRAPPED_LINES_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn estimate_wrapped_lines_calls() -> usize {
+    ESTIMATE_WRAPPED_LINES_CALLS.with(std::cell::Cell::get)
+}
+
 pub(crate) fn estimate_wrapped_lines(text: &str, font_size: f32, avail_w: f32) -> usize {
+    #[cfg(test)]
+    ESTIMATE_WRAPPED_LINES_CALLS.with(|c| c.set(c.get() + 1));
     let eff_w = avail_w.max(font_size);
     let ascii_w = font_size * 0.56;
     let wide_w = font_size * 1.02;
@@ -294,6 +311,8 @@ pub(crate) fn estimate_block_content_height(
         }
         EditorBlock::Table { table, .. } => {
             let cols = table.col_count().max(1);
+            let total_rows = table.total_rows();
+            let scale_bits = scale.to_bits();
             let col_w =
                 ((PROSE_W - 2.0 - cols.saturating_sub(1) as f32) / cols as f32 - 24.0).max(48.0);
             let cell_font = 13.5 * scale;
@@ -307,11 +326,46 @@ pub(crate) fn estimate_block_content_height(
                     .unwrap_or(1);
                 (max_lines as f32 * cell_lh + 16.0).max(min_row_h)
             };
-            let mut total_rows_h = row_height(&table.headers);
-            for row_cells in &table.rows {
-                total_rows_h += 1.0 + row_height(row_cells);
+
+            let mut cache_guard = table.cached_heights.borrow_mut();
+            if let Some(cached) = cache_guard.as_mut()
+                && cached.scale_bits == scale_bits
+                && cached.col_count == cols
+                && cached.row_heights.len() == total_rows
+            {
+                for r in cached.dirty_rows.drain(..) {
+                    if r < total_rows {
+                        let cells = if r == 0 {
+                            &table.headers
+                        } else {
+                            &table.rows[r - 1]
+                        };
+                        let new_h = row_height(cells);
+                        let old_h = cached.row_heights[r];
+                        cached.row_heights[r] = new_h;
+                        cached.total_row_height += f64::from(new_h) - f64::from(old_h);
+                    }
+                }
+                return cached.total_row_height as f32 + table.rows.len() as f32 + 2.0;
             }
-            total_rows_h + 2.0
+
+            let mut row_heights = Vec::with_capacity(total_rows);
+            let header_h = row_height(&table.headers);
+            let mut total_row_height = f64::from(header_h);
+            row_heights.push(header_h);
+            for row_cells in &table.rows {
+                let h = row_height(row_cells);
+                total_row_height += f64::from(h);
+                row_heights.push(h);
+            }
+            *cache_guard = Some(crate::table::CachedTableHeights {
+                scale_bits,
+                col_count: cols,
+                row_heights,
+                dirty_rows: Vec::new(),
+                total_row_height,
+            });
+            total_row_height as f32 + table.rows.len() as f32 + 2.0
         }
         EditorBlock::Rule { .. } => 21.0,
         EditorBlock::Html { raw, .. } => raw.lines().count().max(1) as f32 * (22.0 * scale) + 12.0,
@@ -4278,5 +4332,216 @@ mod tests {
             sel_bytes,
             sel_post,
         );
+    }
+
+    #[test]
+    fn table_height_refresh_300x8_benchmark() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let cols = 8usize;
+        let data_rows = 300usize;
+        let mut md = String::new();
+        md.push('|');
+        for c in 0..cols {
+            md.push_str(&format!(" Header {c} |"));
+        }
+        md.push('\n');
+        md.push('|');
+        for _ in 0..cols {
+            md.push_str(" --- |");
+        }
+        md.push('\n');
+        for r in 0..data_rows {
+            md.push('|');
+            for c in 0..cols {
+                md.push_str(&format!(
+                    " row {r} col {c} sample text for wrapping check |"
+                ));
+            }
+            md.push('\n');
+        }
+
+        let mut doc =
+            crate::document::OpenDocument::file(md, std::path::PathBuf::from("table_300x8.md"));
+        let block_id = doc.blocks.id_at(0).expect("table block");
+        if let Some(table) = crate::table::find_table_mut(&mut doc.blocks, block_id) {
+            table.focus_cell(block_id, 150, 3);
+        }
+        // Warm initial metadata and height cache.
+        doc.refresh_single_block_metadata(block_id);
+
+        reset_estimate_wrapped_lines_calls();
+        let t0 = Instant::now();
+        for i in 0..100usize {
+            if let Some(table) = crate::table::find_table_mut(&mut doc.blocks, block_id) {
+                if let Some(cell) = table.cell_mut(150, 3) {
+                    cell.text.push(char::from(b'a' + (i % 26) as u8));
+                }
+                table.mark_cell_dirty(150, 3);
+            }
+            doc.refresh_single_block_metadata(block_id);
+        }
+        let elapsed = t0.elapsed();
+        let calls = estimate_wrapped_lines_calls();
+        assert_eq!(
+            calls,
+            100 * cols,
+            "each keystroke must only re-estimate the {cols} cells in the dirty row"
+        );
+        black_box(doc.cached_row_heights[0]);
+        eprintln!(
+            "300x8 table 100 keystrokes refresh_single_block_metadata: total={:.3}ms ({:.3}us/keystroke) estimate_wrapped_lines_calls={calls}",
+            elapsed.as_secs_f64() * 1000.0,
+            elapsed.as_secs_f64() * 1_000_000.0 / 100.0,
+        );
+    }
+
+    #[test]
+    fn table_height_cache_matches_uncached_across_edits_rows_cols_and_scale() {
+        let cols = 8usize;
+        let data_rows = 300usize;
+        let mut md = String::new();
+        md.push('|');
+        for c in 0..cols {
+            md.push_str(&format!(" Header {c} |"));
+        }
+        md.push('\n');
+        md.push('|');
+        for _ in 0..cols {
+            md.push_str(" --- |");
+        }
+        md.push('\n');
+        for r in 0..data_rows {
+            md.push('|');
+            for c in 0..cols {
+                md.push_str(&format!(" r{r}c{c} text |"));
+            }
+            md.push('\n');
+        }
+
+        let table = crate::table::parse_gfm_table(&md).expect("parse 300x8 table");
+        let uncached_height = |t: &TableEditState, scale: f32| -> f32 {
+            let fresh = EditorBlock::Table {
+                id: 1,
+                table: Box::new(t.clone()),
+            };
+            estimate_block_content_height(&fresh, false, scale)
+        };
+        let cached_height = |t: TableEditState, scale: f32| -> (TableEditState, f32) {
+            let block = EditorBlock::Table {
+                id: 1,
+                table: Box::new(t),
+            };
+            let h = estimate_block_content_height(&block, false, scale);
+            match block {
+                EditorBlock::Table { table, .. } => (*table, h),
+                _ => unreachable!(),
+            }
+        };
+
+        // Initial cold estimate populates cache and matches uncached exactly.
+        let expected0 = uncached_height(&table, 1.0);
+        let (table, h0) = cached_height(table, 1.0);
+        assert!((h0 - expected0).abs() < 0.01, "{h0} vs {expected0}");
+        assert!(table.cached_heights.borrow().is_some());
+
+        // Clean re-read performs 0 estimate_wrapped_lines calls.
+        reset_estimate_wrapped_lines_calls();
+        let (mut table, h_clean) = cached_height(table, 1.0);
+        assert_eq!(estimate_wrapped_lines_calls(), 0);
+        assert!((h_clean - expected0).abs() < 0.01);
+
+        // Editing a body cell wraps it onto multiple lines and only scans O(C) cells.
+        table.cell_mut(150, 3).unwrap().text =
+            "a very long edited cell value that definitely wraps onto multiple lines inside a narrow table column".to_owned();
+        table.mark_cell_dirty(150, 3);
+        reset_estimate_wrapped_lines_calls();
+        let (mut table, h_body_edit) = cached_height(table, 1.0);
+        assert_eq!(estimate_wrapped_lines_calls(), cols);
+        let expected_body_edit = uncached_height(&table, 1.0);
+        assert!(
+            (h_body_edit - expected_body_edit).abs() < 0.01,
+            "{h_body_edit} vs {expected_body_edit}"
+        );
+
+        // Editing a header cell also scans only O(C) cells.
+        table.cell_mut(0, 0).unwrap().text =
+            "wrapped header cell text that spans multiple lines".to_owned();
+        table.mark_cell_dirty(0, 0);
+        reset_estimate_wrapped_lines_calls();
+        let (mut table, h_head_edit) = cached_height(table, 1.0);
+        assert_eq!(estimate_wrapped_lines_calls(), cols);
+        let expected_head_edit = uncached_height(&table, 1.0);
+        assert!(
+            (h_head_edit - expected_head_edit).abs() < 0.01,
+            "{h_head_edit} vs {expected_head_edit}"
+        );
+
+        // insert_row_below splices cached heights in O(1) without rescanning cells.
+        table.active_cell = (150, 3);
+        let _ = table.insert_row_below(1);
+        reset_estimate_wrapped_lines_calls();
+        let (mut table, h_ins_row) = cached_height(table, 1.0);
+        assert_eq!(estimate_wrapped_lines_calls(), 0);
+        let expected_ins_row = uncached_height(&table, 1.0);
+        assert!(
+            (h_ins_row - expected_ins_row).abs() < 0.01,
+            "{h_ins_row} vs {expected_ins_row}"
+        );
+
+        // delete_active_row splices out the wrapped row in O(1) without rescanning cells.
+        table.active_cell = (150, 3);
+        assert!(table.delete_active_row(1).is_some());
+        reset_estimate_wrapped_lines_calls();
+        let (mut table, h_del_row) = cached_height(table, 1.0);
+        assert_eq!(estimate_wrapped_lines_calls(), 0);
+        let expected_del_row = uncached_height(&table, 1.0);
+        assert!(
+            (h_del_row - expected_del_row).abs() < 0.01,
+            "{h_del_row} vs {expected_del_row}"
+        );
+
+        // Column insert invalidates cache and recomputes accurately; subsequent cell edit is O(C).
+        let _ = table.insert_col_right(1, crate::i18n::Language::En);
+        assert!(table.cached_heights.borrow().is_none());
+        let (mut table, h_ins_col) = cached_height(table, 1.0);
+        let expected_ins_col = uncached_height(&table, 1.0);
+        assert!(
+            (h_ins_col - expected_ins_col).abs() < 0.01,
+            "{h_ins_col} vs {expected_ins_col}"
+        );
+
+        // Column delete invalidates cache and recomputes accurately.
+        assert!(table.delete_active_col(1).is_some());
+        assert!(table.cached_heights.borrow().is_none());
+        let (mut table, h_del_col) = cached_height(table, 1.0);
+        let expected_del_col = uncached_height(&table, 1.0);
+        assert!(
+            (h_del_col - expected_del_col).abs() < 0.01,
+            "{h_del_col} vs {expected_del_col}"
+        );
+
+        // Scale change invalidates and rebuilds cache, then single-cell edit at new scale is O(C).
+        for scale in [1.25f32, 0.85f32] {
+            let (mut t, h_scaled) = cached_height(table, scale);
+            let expected_scaled = uncached_height(&t, scale);
+            assert!(
+                (h_scaled - expected_scaled).abs() < 0.01,
+                "scale {scale}: {h_scaled} vs {expected_scaled}"
+            );
+            t.cell_mut(20, 2).unwrap().text =
+                "updated text at new scale that should wrap across lines cleanly".to_owned();
+            t.mark_cell_dirty(20, 2);
+            reset_estimate_wrapped_lines_calls();
+            let (t, h_scaled_edit) = cached_height(t, scale);
+            assert_eq!(estimate_wrapped_lines_calls(), t.col_count());
+            let expected_scaled_edit = uncached_height(&t, scale);
+            assert!(
+                (h_scaled_edit - expected_scaled_edit).abs() < 0.01,
+                "scale {scale} edit: {h_scaled_edit} vs {expected_scaled_edit}"
+            );
+            table = t;
+        }
     }
 }
