@@ -100,6 +100,23 @@ std::thread_local! {
     static MEASURE_CELL_WIDTHS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static RENDER_CELL_WRAP_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CACHED_METRICS_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TABLE_STATE_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_table_clone_counters() {
+    CACHED_METRICS_CLONES.with(|c| c.set(0));
+    TABLE_STATE_CLONES.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn table_cached_metrics_clones() -> usize {
+    CACHED_METRICS_CLONES.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn table_state_clones() -> usize {
+    TABLE_STATE_CLONES.with(std::cell::Cell::get)
 }
 
 fn measure_cell_widths(cell: &TextEdit, style: TextStyle, rich_style: RichStyle) -> (f32, f32) {
@@ -200,7 +217,7 @@ pub(crate) fn compute_column_widths(natural: &[f32], fit: &[f32], avail_cells_w:
     fit.to_vec()
 }
 
-fn measure_table_columns(
+pub(crate) fn measure_table_columns(
     table: &TableEditState,
     block_rev: u64,
     rich_style: RichStyle,
@@ -383,7 +400,7 @@ impl Clone for CachedTableMetrics {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct TableEditState {
     pub(crate) alignments: Vec<TableAlign>,
     pub(crate) headers: Vec<TextEdit>,
@@ -392,6 +409,22 @@ pub(crate) struct TableEditState {
     pub(crate) row_revs: Vec<u64>,
     dirty_cells: std::cell::RefCell<Vec<(usize, usize)>>,
     cached_metrics: std::cell::RefCell<Option<CachedTableMetrics>>,
+}
+
+impl Clone for TableEditState {
+    fn clone(&self) -> Self {
+        #[cfg(test)]
+        TABLE_STATE_CLONES.with(|c| c.set(c.get() + 1));
+        Self {
+            alignments: self.alignments.clone(),
+            headers: self.headers.clone(),
+            rows: self.rows.clone(),
+            active_cell: self.active_cell,
+            row_revs: self.row_revs.clone(),
+            dirty_cells: std::cell::RefCell::new(Vec::new()),
+            cached_metrics: std::cell::RefCell::new(None),
+        }
+    }
 }
 
 pub(crate) fn cell_key(block_id: u64, r: usize, c: usize) -> String {
@@ -2528,6 +2561,7 @@ mod tests {
         MEASURE_CELL_WIDTHS_CALLS.with(|c| c.set(0));
         RENDER_CELL_WRAP_CALLS.with(|c| c.set(0));
         CACHED_METRICS_CLONES.with(|c| c.set(0));
+        TABLE_STATE_CLONES.with(|c| c.set(0));
     }
 
     fn measure_cell_widths_calls() -> usize {
@@ -2877,37 +2911,43 @@ mod tests {
         );
 
         // Unlocked blur measurement after editing 1 cell.
-        let (table_for_blur, blur_rev) = {
-            let doc = rt.state.active_document().expect("active document");
-            let rev = doc.block_revs.get(&block_id).copied().unwrap_or(0);
-            let tbl = doc
-                .blocks
-                .with_block_by_id(block_id, doc.focused_block, |b| match b {
-                    EditorBlock::Table { table, .. } => Some((**table).clone()),
-                    _ => None,
-                })
-                .flatten()
-                .expect("table block");
-            (tbl, rev)
-        };
         let k = crate::kit(false);
         let rich = RichStyle::default();
+        let (w_inc, inc_blur_elapsed, inc_blur_calls, w_full, full_blur_elapsed, full_blur_calls) = {
+            let doc = rt.state.active_document().expect("active document");
+            let blur_rev = doc.block_revs.get(&block_id).copied().unwrap_or(0);
+            doc.blocks
+                .with_block_by_id(block_id, doc.focused_block, |b| match b {
+                    EditorBlock::Table { table, .. } => {
+                        reset_test_counters();
+                        let t_inc_blur = Instant::now();
+                        let w_inc = measure_table_columns(table, blur_rev, rich, 750.0, false, &k);
+                        let inc_blur_elapsed = t_inc_blur.elapsed();
+                        let inc_blur_calls = measure_cell_widths_calls();
 
-        reset_test_counters();
-        let t_inc_blur = Instant::now();
-        let w_inc = measure_table_columns(&table_for_blur, blur_rev, rich, 750.0, false, &k);
-        let inc_blur_elapsed = t_inc_blur.elapsed();
-        let inc_blur_calls = measure_cell_widths_calls();
+                        // Compare against a full uncached measurement pass (baseline).
+                        *table.cached_metrics.borrow_mut() = None;
+                        table.dirty_cells.borrow_mut().clear();
+                        reset_test_counters();
+                        let t_full_blur = Instant::now();
+                        let w_full =
+                            measure_table_columns(table, blur_rev + 1, rich, 750.0, false, &k);
+                        let full_blur_elapsed = t_full_blur.elapsed();
+                        let full_blur_calls = measure_cell_widths_calls();
+                        (
+                            w_inc,
+                            inc_blur_elapsed,
+                            inc_blur_calls,
+                            w_full,
+                            full_blur_elapsed,
+                            full_blur_calls,
+                        )
+                    }
+                    _ => panic!("expected table block"),
+                })
+                .expect("table block")
+        };
         assert_eq!(inc_blur_calls, 1);
-
-        // Compare against a full uncached measurement pass (baseline).
-        *table_for_blur.cached_metrics.borrow_mut() = None;
-        table_for_blur.dirty_cells.borrow_mut().clear();
-        reset_test_counters();
-        let t_full_blur = Instant::now();
-        let w_full = measure_table_columns(&table_for_blur, blur_rev + 1, rich, 750.0, false, &k);
-        let full_blur_elapsed = t_full_blur.elapsed();
-        let full_blur_calls = measure_cell_widths_calls();
         assert_eq!(full_blur_calls, total_cells);
         assert!(full_blur_calls / inc_blur_calls >= 10);
 
@@ -3120,5 +3160,31 @@ mod tests {
             table_cell_label(Language::Zh, 2, 2, false, Some("")),
             "表格第2行第2列"
         );
+    }
+
+    #[test]
+    fn table_clone_resets_dirty_cells_and_cached_metrics_without_cloning_metrics() {
+        let _fonts = isolate_test_fonts();
+        let mut table = build_mixed_table(20, 5);
+        let k = crate::kit(false);
+        let rich = RichStyle::default();
+        let _ = measure_table_columns(&table, 1, rich, 750.0, false, &k);
+        assert!(table.cached_metrics.borrow().is_some());
+        table.mark_cell_dirty(2, 1);
+        assert!(!table.dirty_cells.borrow().is_empty());
+
+        reset_test_counters();
+        let cloned = table.clone();
+        assert_eq!(table_state_clones(), 1);
+        assert_eq!(
+            cached_metrics_clones(),
+            0,
+            "TableEditState::clone must not clone CachedTableMetrics"
+        );
+        assert!(cloned.cached_metrics.borrow().is_none());
+        assert!(cloned.dirty_cells.borrow().is_empty());
+        assert_eq!(cloned.headers.len(), table.headers.len());
+        assert_eq!(cloned.rows.len(), table.rows.len());
+        assert_eq!(cloned.row_revs, table.row_revs);
     }
 }

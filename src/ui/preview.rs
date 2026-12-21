@@ -1810,11 +1810,7 @@ pub(crate) fn markdown_document(
                                 &row_kit,
                             )
                         };
-                        if active_code_here {
-                            build_row().key(row_key)
-                        } else {
-                            memo(row_key, version, build_row)
-                        }
+                        memo(row_key, version, build_row)
                     })
                     .unwrap_or_else(|| el().key("empty-row"))
             },
