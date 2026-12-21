@@ -46,6 +46,17 @@ pub struct Strings {
     pub preview: &'static str,
     pub source: &'static str,
     pub outline: &'static str,
+    pub files: &'static str,
+    pub open_folder: &'static str,
+    pub open_folder_title: &'static str,
+    pub new_file_in_folder: &'static str,
+    pub refresh_folder: &'static str,
+    pub show_all_files: &'static str,
+    pub show_markdown_only: &'static str,
+    pub no_folder_open: &'static str,
+    pub empty_folder: &'static str,
+    pub loading_folder: &'static str,
+    pub symlink_loop_skipped: &'static str,
     pub outline_minimap: &'static str,
     pub no_headings: &'static str,
     pub resize_outline: &'static str,
@@ -234,6 +245,7 @@ pub struct Strings {
     pub shortcut_save: &'static str,
     pub shortcut_save_as: &'static str,
     pub shortcut_toggle_mode: &'static str,
+    pub shortcut_toggle_sidebar: &'static str,
     pub shortcut_toggle_outline: &'static str,
     pub shortcut_zoom_in: &'static str,
     pub shortcut_zoom_out: &'static str,
@@ -270,6 +282,17 @@ pub static ZH: Strings = Strings {
     preview: "预览",
     source: "源码",
     outline: "大纲",
+    files: "文件",
+    open_folder: "打开文件夹",
+    open_folder_title: "打开文件夹",
+    new_file_in_folder: "新建 Markdown 文件",
+    refresh_folder: "刷新文件夹",
+    show_all_files: "显示全部与隐藏文件",
+    show_markdown_only: "仅显示 Markdown 文件",
+    no_folder_open: "未打开文件夹",
+    empty_folder: "文件夹为空",
+    loading_folder: "正在读取…",
+    symlink_loop_skipped: "已跳过循环符号链接",
     outline_minimap: "文档大纲",
     no_headings: "暂无标题",
     resize_outline: "调整大纲宽度",
@@ -458,6 +481,7 @@ pub static ZH: Strings = Strings {
     shortcut_save: "保存",
     shortcut_save_as: "另存为",
     shortcut_toggle_mode: "切换预览 / 源码",
+    shortcut_toggle_sidebar: "切换侧边栏",
     shortcut_toggle_outline: "切换大纲",
     shortcut_zoom_in: "放大",
     shortcut_zoom_out: "缩小",
@@ -494,6 +518,17 @@ pub static EN: Strings = Strings {
     preview: "Preview",
     source: "Source",
     outline: "Outline",
+    files: "Files",
+    open_folder: "Open Folder",
+    open_folder_title: "Open Folder",
+    new_file_in_folder: "New Markdown File",
+    refresh_folder: "Refresh Folder",
+    show_all_files: "Show All & Hidden Files",
+    show_markdown_only: "Show Markdown Files Only",
+    no_folder_open: "No folder open",
+    empty_folder: "Folder is empty",
+    loading_folder: "Loading…",
+    symlink_loop_skipped: "Symlink loop skipped",
     outline_minimap: "Document outline",
     no_headings: "No headings",
     resize_outline: "Resize outline",
@@ -682,6 +717,7 @@ pub static EN: Strings = Strings {
     shortcut_save: "Save",
     shortcut_save_as: "Save As",
     shortcut_toggle_mode: "Toggle Preview / Source",
+    shortcut_toggle_sidebar: "Toggle Sidebar",
     shortcut_toggle_outline: "Toggle Outline",
     shortcut_zoom_in: "Zoom In",
     shortcut_zoom_out: "Zoom Out",
@@ -758,6 +794,40 @@ pub fn error_read_file(lang: Language, name: &str, err: &dyn Display) -> String 
     match lang {
         Language::Zh => format!("无法读取 {name}：{err}"),
         Language::En => format!("Failed to read {name}: {err}"),
+    }
+}
+
+pub fn error_create_file(lang: Language, err: &dyn Display) -> String {
+    match lang {
+        Language::Zh => format!("无法新建文件：{err}"),
+        Language::En => format!("Failed to create file: {err}"),
+    }
+}
+
+pub fn error_read_folder(lang: Language, err: &str) -> String {
+    match lang {
+        Language::Zh => format!("无法读取文件夹：{err}"),
+        Language::En => format!("Unable to read folder: {err}"),
+    }
+}
+
+pub fn folder_row_label(lang: Language, name: &str, expanded: bool) -> String {
+    let t = strings(lang);
+    let state = if expanded {
+        t.state_expanded
+    } else {
+        t.state_collapsed
+    };
+    match lang {
+        Language::Zh => format!("文件夹 {name}（{state}）"),
+        Language::En => format!("Folder {name} ({state})"),
+    }
+}
+
+pub fn file_row_label(lang: Language, name: &str) -> String {
+    match lang {
+        Language::Zh => format!("打开文件 {name}"),
+        Language::En => format!("Open file {name}"),
     }
 }
 
