@@ -1037,30 +1037,38 @@ pub(crate) fn compute_target_slot(
     block_rects: &HashMap<u64, [f32; 4]>,
     block_doc_y: &HashMap<u64, f32>,
     cached_row_heights: &[f32],
+    cached_row_offsets: &[f32],
     canvas_y: f32,
     y: f32,
 ) -> usize {
-    let mut slot = 0usize;
-    let mut fallback_doc_y = 48.0f32;
-    for i in 0..blocks.len() {
-        let est_h = cached_row_heights.get(i).copied().unwrap_or(48.0);
-        if let Some(id) = blocks.id_at(i) {
-            let block_y = block_doc_y
-                .get(&id)
+    let mut lo = 0usize;
+    let mut hi = blocks.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let est_h = cached_row_heights.get(mid).copied().unwrap_or(48.0);
+        let fallback_doc_y = 48.0
+            + cached_row_offsets
+                .get(mid)
                 .copied()
-                .map(|dy| canvas_y + dy)
-                .or_else(|| block_rects.get(&id).map(|r| r[1]))
-                .unwrap_or(canvas_y + fallback_doc_y);
-            let block_h = block_rects.get(&id).map(|r| r[3]).unwrap_or(est_h);
-            if y > block_y + block_h * 0.5 {
-                slot = i + 1;
-            } else {
-                break;
-            }
+                .unwrap_or(48.0 * mid as f32);
+        let Some(id) = blocks.id_at(mid) else {
+            hi = mid;
+            continue;
+        };
+        let block_y = block_doc_y
+            .get(&id)
+            .copied()
+            .map(|dy| canvas_y + dy)
+            .or_else(|| block_rects.get(&id).map(|r| r[1]))
+            .unwrap_or(canvas_y + fallback_doc_y);
+        let block_h = block_rects.get(&id).map(|r| r[3]).unwrap_or(est_h);
+        if y > block_y + block_h * 0.5 {
+            lo = mid + 1;
+        } else {
+            hi = mid;
         }
-        fallback_doc_y += est_h;
     }
-    slot
+    lo
 }
 
 pub(crate) fn block_handle_top_offset(block: &EditorBlock) -> f32 {
@@ -1233,9 +1241,13 @@ pub(crate) fn render_block_with_gutter(
                     }
                     Phase::Move => {
                         let Some(drag) = doc.block_drag.as_ref() else {
+                            tx.live_only();
                             return;
                         };
-                        let moved = drag.moved || d.dy.abs() > 4.0;
+                        let prev_moved = drag.moved;
+                        let prev_target_slot = drag.target_slot;
+                        let had_block_menu = doc.block_menu.is_some();
+                        let moved = prev_moved || d.dy.abs() > 4.0;
                         let pointer_y = drag.origin_y + d.dy;
                         let target_slot = if moved {
                             compute_target_slot(
@@ -1243,11 +1255,12 @@ pub(crate) fn render_block_with_gutter(
                                 &doc.block_rects,
                                 &doc.block_doc_y,
                                 &doc.cached_row_heights,
+                                &doc.cached_row_offsets,
                                 doc.canvas_y,
                                 pointer_y,
                             )
                         } else {
-                            drag.target_slot
+                            prev_target_slot
                         };
                         if let Some(drag) = &mut doc.block_drag {
                             drag.moved = moved;
@@ -1255,6 +1268,10 @@ pub(crate) fn render_block_with_gutter(
                         }
                         if moved {
                             doc.block_menu = None;
+                        }
+                        let menu_changed = had_block_menu && doc.block_menu.is_none();
+                        if moved == prev_moved && target_slot == prev_target_slot && !menu_changed {
+                            tx.live_only();
                         }
                     }
                     Phase::Up => {
