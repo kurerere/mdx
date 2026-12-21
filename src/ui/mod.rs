@@ -128,6 +128,26 @@ pub(crate) static REFRESH_ICON: Icon = Icon {
     ),
 };
 
+pub(crate) static EXPORT_HTML_ICON: Icon = Icon {
+    name: "mdx-export-html",
+    view: 24.0,
+    body: concat!(
+        r#"<path d="M7.5 8.5L3.5 12l4 3.5M16.5 8.5l4 3.5-4 3.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+        r#"<path d="M12 4.5v10M9.2 11.8L12 14.6l2.8-2.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+        r#"<path d="M8.5 19h7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
+    ),
+};
+
+pub(crate) static EXPORT_PDF_ICON: Icon = Icon {
+    name: "mdx-export-pdf",
+    view: 24.0,
+    body: concat!(
+        r#"<path d="M6.5 3.5h7l4 4v13h-11z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#,
+        r#"<path d="M13.5 3.5v4h4" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#,
+        r#"<path d="M12 10.5v6M9.5 14l2.5 2.5 2.5-2.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    ),
+};
+
 pub(crate) fn vertical_rule(k: &Kit) -> El {
     el().w(1.0).h_full().fill(k.c.border_muted)
 }
@@ -289,7 +309,8 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
     if let Some(document) = s.active_document() {
         body = body
             .child(mode_toggle(s, document, lang, k))
-            .child(document_action_rail(s, document, lang, k));
+            .child(document_action_rail(s, document, lang, k))
+            .child(word_count_pill(document, lang, k));
         if document.find_replace.open {
             body = body.child(crate::find_replace::find_replace_bar(document, lang, k));
         }
@@ -505,6 +526,56 @@ pub(crate) fn error_bar_stack(items: &[ErrorBannerItem], lang: Language, k: &Kit
         stack = stack.child(error_banner_item(item, idx, lang, k));
     }
     stack
+}
+
+pub(crate) fn export_notice_bar(
+    notice: &crate::export::ExportNotice,
+    lang: Language,
+    k: &Kit,
+) -> El {
+    let t = strings(lang);
+    let mut bar = row()
+        .key("export-notice-bar")
+        .label(notice.message.clone())
+        .w_full()
+        .min_h(k.text_size(32.0).round())
+        .pl(14.0)
+        .pr(6.0)
+        .py(6.0)
+        .gap(8.0)
+        .center_y()
+        .justify_between()
+        .fill(k.c.layer_02)
+        .child(
+            text(notice.message.clone())
+                .font(k.ty.small)
+                .color(k.c.text_base)
+                .grow(1.0)
+                .min_w(0.0),
+        );
+    if let Some(open_path) = notice.open_path.clone() {
+        let uri = crate::export::file_path_to_uri(&open_path);
+        bar = bar.child(
+            Button::new(t.open_in_browser)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(move |_s: &mut State, tx: &mut rune::Tx| {
+                    let _ = tx.open_url(&uri);
+                })
+                .build(k)
+                .key("export-notice-open-browser"),
+        );
+    }
+    bar = bar.child(
+        IconButton::new(k.glyph.close)
+            .variant(IconButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .label(t.dismiss_notice)
+            .on_press(|s: &mut State| s.export_notice = None)
+            .build(k)
+            .key("export-notice-close"),
+    );
+    status_region(bar)
 }
 
 pub(crate) fn config_alert_bar(alert: &ConfigAlert, lang: Language, k: &Kit) -> El {
@@ -801,7 +872,9 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     #[cfg(test)]
     VIEW_REBUILD_COUNT.with(|c| c.set(c.get() + 1));
     s.updater.set_reduced_motion(cx.is_reduced_motion());
-    let dark = s.appearance.theme.is_dark(cx.system_dark());
+    let system_dark = cx.system_dark();
+    s.set_system_dark(system_dark);
+    let dark = s.appearance.theme.is_dark(system_dark);
     let system_text_scale = cx.system_text_scale();
     s.set_system_text_scale(system_text_scale);
     let text_scale =
@@ -820,6 +893,10 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     if !s.errors.is_empty() {
         root = root
             .child(error_bar_stack(s.errors.items(), s.appearance.language, &k))
+            .child(horizontal_rule(&k));
+    } else if let Some(notice) = &s.export_notice {
+        root = root
+            .child(export_notice_bar(notice, s.appearance.language, &k))
             .child(horizontal_rule(&k));
     }
     if let Some(alert) = &s.config_alert {

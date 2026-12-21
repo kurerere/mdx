@@ -451,6 +451,135 @@ fn estimate_code_content_height(
     }
 }
 
+const WORDS_PER_MINUTE: usize = 200;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DocumentTextStats {
+    pub(crate) words: usize,
+    pub(crate) chars: usize,
+}
+
+impl DocumentTextStats {
+    pub(crate) fn add_assign(&mut self, other: Self) {
+        self.words = self.words.saturating_add(other.words);
+        self.chars = self.chars.saturating_add(other.chars);
+    }
+
+    pub(crate) fn sub_assign(&mut self, other: Self) {
+        self.words = self.words.saturating_sub(other.words);
+        self.chars = self.chars.saturating_sub(other.chars);
+    }
+
+    pub(crate) fn estimated_reading_minutes(&self) -> usize {
+        if self.words == 0 {
+            0
+        } else {
+            self.words.div_ceil(WORDS_PER_MINUTE)
+        }
+    }
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3040}'..='\u{309F}'
+            | '\u{30A0}'..='\u{30FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{20000}'..='\u{2A6DF}'
+            | '\u{2A700}'..='\u{2B73F}'
+            | '\u{2B740}'..='\u{2B81F}'
+            | '\u{2B820}'..='\u{2CEAF}'
+            | '\u{2CEB0}'..='\u{2EBEF}'
+            | '\u{30000}'..='\u{3134F}'
+    )
+}
+
+pub(crate) fn count_text_stats(text: &str) -> DocumentTextStats {
+    let mut words = 0usize;
+    let mut chars = 0usize;
+    let mut in_latin_word = false;
+
+    for ch in text.chars() {
+        if !ch.is_whitespace() {
+            chars += 1;
+        }
+        if is_cjk_char(ch) {
+            in_latin_word = false;
+            words += 1;
+        } else if ch.is_alphanumeric() {
+            if !in_latin_word {
+                words += 1;
+                in_latin_word = true;
+            }
+        } else if ch == '\'' || ch == '\u{2019}' {
+            // Keep contractions like "don't" as a single Latin word when already inside one.
+        } else {
+            in_latin_word = false;
+        }
+    }
+
+    DocumentTextStats { words, chars }
+}
+
+fn strip_raw_fenced_code_slice(raw: &str) -> &str {
+    let Some(first_nl) = raw.find('\n') else {
+        return "";
+    };
+    let open_line = raw[..first_nl].trim_start();
+    let fence_ch = open_line.chars().next();
+    let fence_len = match fence_ch {
+        Some(ch @ ('`' | '~')) => open_line.chars().take_while(|&c| c == ch).count(),
+        _ => return raw,
+    };
+    let rest = &raw[first_nl + 1..];
+    let rest_no_trailing_nl = rest.strip_suffix('\n').unwrap_or(rest);
+    let last_line_start = rest_no_trailing_nl.rfind('\n').map_or(0, |idx| idx + 1);
+    let last_line = rest_no_trailing_nl[last_line_start..].trim();
+    if let Some(fc) = fence_ch
+        && last_line.len() >= fence_len
+        && last_line.chars().all(|c| c == fc)
+    {
+        if last_line_start == 0 {
+            ""
+        } else {
+            &rest_no_trailing_nl[..last_line_start - 1]
+        }
+    } else {
+        rest_no_trailing_nl
+    }
+}
+
+fn is_table_delimiter_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    !trimmed.is_empty()
+        && trimmed.contains('-')
+        && trimmed
+            .chars()
+            .all(|c| c == '|' || c == '-' || c == ':' || c.is_whitespace())
+}
+
+fn count_raw_table_stats(raw: &str) -> DocumentTextStats {
+    let mut total = DocumentTextStats::default();
+    for line in raw.lines() {
+        if is_table_delimiter_line(line) {
+            continue;
+        }
+        let trimmed = line.trim();
+        let inner = trimmed
+            .strip_prefix('|')
+            .unwrap_or(trimmed)
+            .strip_suffix('|')
+            .unwrap_or(trimmed);
+        for cell in inner.split('|') {
+            total.add_assign(count_text_stats(cell));
+        }
+    }
+    total
+}
+
 #[derive(Clone, Debug)]
 enum RawBlockSummary {
     Rich {
@@ -656,6 +785,56 @@ impl BlockSlot {
                 }
             }
             Self::Edited(block) => estimate_block_content_height(block, expanded_code, scale),
+        }
+    }
+
+    fn text_stats(&self, raw_source: &str) -> DocumentTextStats {
+        match self {
+            Self::Raw(meta) => match &meta.summary {
+                RawBlockSummary::Rich {
+                    heading_text: Some(text),
+                    ..
+                } => count_text_stats(text),
+                RawBlockSummary::Rich {
+                    heading_text: None, ..
+                } => count_text_stats(raw_source.get(meta.source_range.clone()).unwrap_or("")),
+                RawBlockSummary::Code { is_fenced, .. } => {
+                    let raw = raw_source.get(meta.source_range.clone()).unwrap_or("");
+                    let body = if *is_fenced {
+                        strip_raw_fenced_code_slice(raw)
+                    } else {
+                        raw
+                    };
+                    count_text_stats(body)
+                }
+                RawBlockSummary::Table => {
+                    let raw = raw_source.get(meta.source_range.clone()).unwrap_or("");
+                    count_raw_table_stats(raw)
+                }
+                RawBlockSummary::Rule => DocumentTextStats::default(),
+                RawBlockSummary::Html => {
+                    count_text_stats(raw_source.get(meta.source_range.clone()).unwrap_or(""))
+                }
+            },
+            Self::Edited(block) => match block.as_ref() {
+                EditorBlock::Rich { edit, .. } | EditorBlock::Code { edit, .. } => {
+                    count_text_stats(&edit.text)
+                }
+                EditorBlock::Table { table, .. } => {
+                    let mut total = DocumentTextStats::default();
+                    for cell in &table.headers {
+                        total.add_assign(count_text_stats(&cell.text));
+                    }
+                    for row in &table.rows {
+                        for cell in row {
+                            total.add_assign(count_text_stats(&cell.text));
+                        }
+                    }
+                    total
+                }
+                EditorBlock::Rule { .. } => DocumentTextStats::default(),
+                EditorBlock::Html { raw, .. } => count_text_stats(raw),
+            },
         }
     }
 }
@@ -2020,6 +2199,24 @@ impl BlockStore {
         (0..self.slots.len())
             .map(|i| self.estimate_slot_height(i, false, scale))
             .collect()
+    }
+
+    pub(crate) fn slot_text_stats(&self, idx: usize) -> DocumentTextStats {
+        let Some(slot) = self.slots.get(idx) else {
+            return DocumentTextStats::default();
+        };
+        slot.text_stats(&self.raw_source)
+    }
+
+    pub(crate) fn all_block_text_stats(&self) -> (Vec<DocumentTextStats>, DocumentTextStats) {
+        let mut per_block = Vec::with_capacity(self.slots.len());
+        let mut total = DocumentTextStats::default();
+        for slot in &self.slots {
+            let stats = slot.text_stats(&self.raw_source);
+            total.add_assign(stats);
+            per_block.push(stats);
+        }
+        (per_block, total)
     }
 
     #[cfg(test)]
@@ -4514,6 +4711,94 @@ mod tests {
             sel_bytes,
             sel_post,
         );
+    }
+
+    #[test]
+    fn count_text_stats_handles_cjk_english_mixed_and_empty() {
+        let empty = count_text_stats("");
+        assert_eq!(empty, DocumentTextStats { words: 0, chars: 0 });
+        assert_eq!(empty.estimated_reading_minutes(), 0);
+
+        let whitespace = count_text_stats("   \n\t  ");
+        assert_eq!(whitespace, DocumentTextStats { words: 0, chars: 0 });
+        assert_eq!(whitespace.estimated_reading_minutes(), 0);
+
+        let cjk = count_text_stats("你好，世界！");
+        assert_eq!(cjk, DocumentTextStats { words: 4, chars: 6 });
+        assert_eq!(cjk.estimated_reading_minutes(), 1);
+
+        let english = count_text_stats("Hello, world! Don't panic.");
+        assert_eq!(
+            english,
+            DocumentTextStats {
+                words: 4,
+                chars: 23
+            }
+        );
+        assert_eq!(english.estimated_reading_minutes(), 1);
+
+        let mixed = count_text_stats("使用 Rust 编写 mdx 编辑器");
+        assert_eq!(
+            mixed,
+            DocumentTextStats {
+                words: 9,
+                chars: 14
+            }
+        );
+
+        let long_doc = DocumentTextStats {
+            words: 401,
+            chars: 1200,
+        };
+        assert_eq!(long_doc.estimated_reading_minutes(), 3);
+    }
+
+    #[test]
+    fn block_store_text_stats_counts_raw_slots_without_materializing() {
+        let md = "\
+# 你好 World
+
+纯中文段落测试。
+
+```rust
+let count = 42;
+```
+
+| 名称 | Value |
+| --- | --- |
+| 甲 | one two |
+
+---
+";
+        let mut next_id = 1u64;
+        let store = BlockStore::from_markdown(md.to_owned(), &mut next_id);
+        assert_eq!(store.raw_materialization_count(), 0);
+
+        let (per_block, total) = store.all_block_text_stats();
+        assert_eq!(
+            store.raw_materialization_count(),
+            0,
+            "all_block_text_stats must not materialize raw blocks"
+        );
+        assert_eq!(per_block.len(), store.len());
+
+        // Heading: "你好 World" -> 3 words (你, 好, World)
+        assert_eq!(per_block[0].words, 3);
+        // Paragraph: "纯中文段落测试。" -> 7 words
+        assert_eq!(per_block[1].words, 7);
+        // Code block: "let count = 42;" -> 3 words (let, count, 42; excludes ```rust fence)
+        assert_eq!(per_block[2].words, 3);
+        // Table: "名称" (2) + "Value" (1) + "甲" (1) + "one two" (2) = 6 words
+        assert_eq!(per_block[3].words, 6);
+        // Rule: "---" -> 0 words, 0 chars
+        assert_eq!(per_block[4], DocumentTextStats { words: 0, chars: 0 });
+        assert_eq!(total.words, 19);
+
+        // Single-slot query also avoids materialization.
+        for (idx, &expected) in per_block.iter().enumerate() {
+            assert_eq!(store.slot_text_stats(idx), expected);
+        }
+        assert_eq!(store.raw_materialization_count(), 0);
     }
 
     #[test]

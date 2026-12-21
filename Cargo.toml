@@ -9,7 +9,7 @@ dev-scenes = []
 
 [dependencies]
 flate2 = "1"
-pulldown-cmark = { version = "=0.13.6", default-features = false }
+pulldown-cmark = { version = "=0.13.6", default-features = false, features = ["html"] }
 regex = "1"
 rune = { git = "https://github.com/anomalyco/rune", rev = "8e1b520d4b2a3127c18b0819eafb609ee5cfe5fe", features = ["native-file-dialog", "segmenter-dictionaries"] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "8e1b520d4b2a3127c18b0819eafb609ee5cfe5fe", features = ["markdown", "mermaid"] }
@@ -22,8 +22,15 @@ tempfile = "3"
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace", "block2", "objc2-uniform-type-identifiers"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSError", "NSString", "NSURL"] }
+objc2-uniform-type-identifiers = { version = "0.3", default-features = false, features = ["std", "UTType"] }
+
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-registry = "0.6"
+windows-registry = "0.101"
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
