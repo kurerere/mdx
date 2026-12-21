@@ -2890,6 +2890,26 @@ impl State {
         }
     }
 
+    pub(crate) fn reconcile_dirty_flags_for(&mut self, action: UnsavedConfirmAction) {
+        if matches!(action, UnsavedConfirmAction::QuitApp) {
+            self.reconcile_all_dirty_flags();
+            return;
+        }
+        self.apply_completed_dirty_reconciles();
+        let affected = self.affected_tab_ids(action);
+        if affected.is_empty() {
+            return;
+        }
+        for tab in &mut self.tabs {
+            if affected.contains(&tab.id)
+                && let Some(doc) = tab.as_document_mut()
+                && doc.needs_dirty_reconcile()
+            {
+                doc.reconcile_dirty_flag();
+            }
+        }
+    }
+
     pub(crate) fn dirty_tabs_for(&self, action: UnsavedConfirmAction) -> Vec<u64> {
         if matches!(action, UnsavedConfirmAction::QuitApp) {
             let mut ids = Vec::new();
@@ -2925,11 +2945,11 @@ impl State {
     }
 
     pub(crate) fn request_close_tab_by_id(&mut self, id: &str) {
-        self.reconcile_all_dirty_flags();
-        let Some(tab) = self.tabs.iter().find(|t| t.key_id() == id) else {
+        let Some(tab_id) = self.tabs.iter().find(|t| t.key_id() == id).map(|t| t.id) else {
             return;
         };
-        let action = UnsavedConfirmAction::CloseTab(tab.id);
+        let action = UnsavedConfirmAction::CloseTab(tab_id);
+        self.reconcile_dirty_flags_for(action);
         if self.dirty_tabs_for(action).is_empty() {
             self.close_tab_by_id(id);
         } else {
@@ -2938,11 +2958,11 @@ impl State {
     }
 
     pub(crate) fn request_close_other_tabs(&mut self, id: &str) {
-        self.reconcile_all_dirty_flags();
-        let Some(tab) = self.tabs.iter().find(|t| t.key_id() == id) else {
+        let Some(tab_id) = self.tabs.iter().find(|t| t.key_id() == id).map(|t| t.id) else {
             return;
         };
-        let action = UnsavedConfirmAction::CloseOtherTabs(tab.id);
+        let action = UnsavedConfirmAction::CloseOtherTabs(tab_id);
+        self.reconcile_dirty_flags_for(action);
         if self.dirty_tabs_for(action).is_empty() {
             self.close_other_tabs(id);
         } else {
@@ -2951,11 +2971,11 @@ impl State {
     }
 
     pub(crate) fn request_close_tabs_to_left(&mut self, id: &str) {
-        self.reconcile_all_dirty_flags();
-        let Some(tab) = self.tabs.iter().find(|t| t.key_id() == id) else {
+        let Some(tab_id) = self.tabs.iter().find(|t| t.key_id() == id).map(|t| t.id) else {
             return;
         };
-        let action = UnsavedConfirmAction::CloseTabsToLeft(tab.id);
+        let action = UnsavedConfirmAction::CloseTabsToLeft(tab_id);
+        self.reconcile_dirty_flags_for(action);
         if self.dirty_tabs_for(action).is_empty() {
             self.close_tabs_to_left(id);
         } else {
@@ -2964,11 +2984,11 @@ impl State {
     }
 
     pub(crate) fn request_close_tabs_to_right(&mut self, id: &str) {
-        self.reconcile_all_dirty_flags();
-        let Some(tab) = self.tabs.iter().find(|t| t.key_id() == id) else {
+        let Some(tab_id) = self.tabs.iter().find(|t| t.key_id() == id).map(|t| t.id) else {
             return;
         };
-        let action = UnsavedConfirmAction::CloseTabsToRight(tab.id);
+        let action = UnsavedConfirmAction::CloseTabsToRight(tab_id);
+        self.reconcile_dirty_flags_for(action);
         if self.dirty_tabs_for(action).is_empty() {
             self.close_tabs_to_right(id);
         } else {
@@ -3386,17 +3406,17 @@ pub(crate) fn reload_tab_from_disk_force(s: &mut State, tab_id: u64, tx: &mut Tx
 }
 
 pub(crate) fn request_reload_active_document(s: &mut State, tx: &mut Tx) -> bool {
-    if s.active_document().is_none() {
-        return false;
-    }
-    s.reconcile_all_dirty_flags();
-    let tab_id = s.active_tab().id;
     let Some(doc) = s.active_document() else {
         return false;
     };
     if doc.path().is_none() {
         return true;
     }
+    let tab_id = s.active_tab().id;
+    s.reconcile_dirty_flags_for(UnsavedConfirmAction::ReloadTab(tab_id));
+    let Some(doc) = s.active_document() else {
+        return false;
+    };
     if doc.is_dirty() {
         s.open_unsaved_confirm(UnsavedConfirmAction::ReloadTab(tab_id));
         return true;
@@ -3459,7 +3479,7 @@ pub(crate) fn continue_pending_save_and_close(
 }
 
 pub(crate) fn handle_close_request(s: &mut State, _tx: &mut Tx) -> CloseResponse {
-    s.reconcile_all_dirty_flags();
+    s.reconcile_dirty_flags_for(UnsavedConfirmAction::CloseWindow);
     if s.has_unsaved_documents() {
         s.open_unsaved_confirm(UnsavedConfirmAction::CloseWindow);
         CloseResponse::Defer
