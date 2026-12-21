@@ -1716,7 +1716,10 @@ pub(crate) fn markdown_document(
                                     let c_idx = code_idx.unwrap_or(0);
                                     if active_code_here {
                                         render_code_editor_card(
+                                            doc_tab_id,
+                                            doc.reload_gen,
                                             block_id,
+                                            doc.mermaid_preview_rev(block_id),
                                             language.as_deref(),
                                             edit,
                                             c_idx,
@@ -1731,7 +1734,10 @@ pub(crate) fn markdown_document(
                                             doc.find_replace.rich_or_code_ranges_for(block_id);
                                         render_code_card(
                                             CodeCardSpec {
+                                                tab_id: doc_tab_id,
+                                                reload_gen: doc.reload_gen,
                                                 block_id,
+                                                block_rev,
                                                 fence,
                                                 language: language.as_deref(),
                                                 body: &edit.text,
