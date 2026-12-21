@@ -416,6 +416,9 @@ enum InlineOpen {
     Image(usize, String),
 }
 
+// Note: `is_plain_inline_text` relies on `ENABLE_SMART_PUNCTUATION` and bare-URL
+// autolinks remaining disabled here. Update `is_plain_inline_text` if future
+// changes enable smart punctuation, GFM autolinks, or other inline extensions.
 pub(crate) fn markdown_options() -> Options {
     Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS
 }
@@ -533,10 +536,65 @@ pub(crate) fn parse_link_ref_defs(ref_defs: &str) -> LinkRefMap {
     LinkRefMap { entries }
 }
 
+fn is_plain_inline_text(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() {
+        return true;
+    }
+    if bytes[0].is_ascii_whitespace() || bytes[bytes.len() - 1].is_ascii_whitespace() {
+        return false;
+    }
+    if matches!(bytes[0], b'#' | b'>' | b'-' | b'+') {
+        return false;
+    }
+    if bytes[0].is_ascii_digit() {
+        let mut idx = 1;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx < bytes.len()
+            && matches!(bytes[idx], b'.' | b')')
+            && (idx + 1 == bytes.len() || bytes[idx + 1].is_ascii_whitespace())
+        {
+            return false;
+        }
+    }
+    for &b in bytes {
+        if matches!(
+            b,
+            b'*' | b'_'
+                | b'~'
+                | b'`'
+                | b'['
+                | b']'
+                | b'!'
+                | b'<'
+                | b'&'
+                | b'\\'
+                | b'\n'
+                | b'\r'
+                | b'\0'
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
 pub(crate) fn parse_inline_markdown_with_refs<'a>(
     raw: &'a str,
     ref_map: &'a LinkRefMap,
 ) -> TextEdit {
+    if raw.is_empty() {
+        return new_rich_edit(String::new(), Vec::new());
+    }
+    if is_plain_inline_text(raw) {
+        return new_rich_edit(raw, Vec::new());
+    }
+    parse_inline_markdown_with_refs_slow(raw, ref_map)
+}
+
+fn parse_inline_markdown_with_refs_slow<'a>(raw: &'a str, ref_map: &'a LinkRefMap) -> TextEdit {
     let mut text = String::new();
     let mut marks = Vec::new();
     let mut stack: Vec<InlineOpen> = Vec::new();
@@ -2535,5 +2593,209 @@ mod tests {
         let missing = parse_inline_markdown_with_refs("Keep [unknown] as text.", &ref_map);
         assert_eq!(missing.text, "Keep [unknown] as text.");
         assert!(missing.marks().is_empty());
+    }
+
+    #[test]
+    fn parse_inline_markdown_plain_text_fast_path_matches_pulldown_cmark() {
+        let ref_map = parse_link_ref_defs("[docs]: https://example.com/docs \"Docs\"\n");
+
+        let fast_path_cases = [
+            "Hello world",
+            "Plain sentence with commas, colons: and semicolons; plus quotes 'single' \"double\".",
+            "42",
+            "3.14",
+            "2026-12-21",
+            "1.a",
+            "100% done (mostly) at $5.00/hr",
+            "https://example.com/path?a=1",
+            "a | b | c",
+            "em -- dash --- and ellipsis...",
+            "mid\ttab separated",
+            "mid\x0bvertical and \x0cform feed",
+            "Unicode: 日本語, café, 🚀, and \u{00A0}nbsp\u{00A0}",
+            "9999999999",
+        ];
+
+        for case in fast_path_cases {
+            assert!(
+                is_plain_inline_text(case),
+                "expected fast path for {case:?}"
+            );
+            let fast = parse_inline_markdown_with_refs(case, &ref_map);
+            let slow = parse_inline_markdown_with_refs_slow(case, &ref_map);
+            assert_eq!(fast.text, slow.text, "text mismatch for {case:?}");
+            assert_eq!(fast.marks(), slow.marks(), "marks mismatch for {case:?}");
+            assert_eq!(fast.anchor, slow.anchor, "anchor mismatch for {case:?}");
+            assert_eq!(fast.focus, slow.focus, "focus mismatch for {case:?}");
+        }
+
+        let fallback_cases = [
+            // Whitespace
+            "  padded  ",
+            " leading",
+            "trailing ",
+            "\tleading tab",
+            "trailing tab\t",
+            "   ",
+            // Block-start syntax
+            "# title",
+            "## subtitle",
+            "> blockquote",
+            "- item",
+            "+ item",
+            "---",
+            "1. first",
+            "1) first",
+            "1.",
+            "1)",
+            "1.\tfirst",
+            "123. ordered",
+            // Inline and control syntax
+            "*italic*",
+            "**bold**",
+            "_italic_",
+            "__bold__",
+            "~~strike~~",
+            "`code`",
+            "[link](https://example.com)",
+            "[docs]",
+            "![alt](https://example.com/img.png)",
+            "Hello!",
+            "<https://example.com>",
+            "<br>",
+            "<b>html</b>",
+            "AT&amp;T",
+            "&#65;",
+            r"\*escaped\*",
+            "line1\nline2",
+            "line1\r\nline2",
+            "line1\rline2",
+            "has\0nul",
+            "\0",
+        ];
+
+        for case in fallback_cases {
+            assert!(
+                !is_plain_inline_text(case),
+                "expected fallback to full parser for {case:?}"
+            );
+            let actual = parse_inline_markdown_with_refs(case, &ref_map);
+            let slow = parse_inline_markdown_with_refs_slow(case, &ref_map);
+            assert_eq!(actual.text, slow.text, "text mismatch for {case:?}");
+            assert_eq!(actual.marks(), slow.marks(), "marks mismatch for {case:?}");
+            assert_eq!(actual.anchor, slow.anchor, "anchor mismatch for {case:?}");
+            assert_eq!(actual.focus, slow.focus, "focus mismatch for {case:?}");
+        }
+
+        // Empty string short-circuit
+        let empty_fast = parse_inline_markdown_with_refs("", &ref_map);
+        let empty_slow = parse_inline_markdown_with_refs_slow("", &ref_map);
+        assert_eq!(empty_fast.text, empty_slow.text);
+        assert_eq!(empty_fast.marks(), empty_slow.marks());
+        assert_eq!(empty_fast.anchor, empty_slow.anchor);
+        assert_eq!(empty_fast.focus, empty_slow.focus);
+    }
+
+    #[test]
+    #[ignore = "benchmark harness; run with cargo test -- --ignored --nocapture"]
+    fn bench_inline_markdown_plain_text_fast_path() {
+        let empty_refs = LinkRefMap::default();
+        let paragraphs: Vec<String> = (0..5_000)
+            .map(|i| {
+                format!(
+                    "Paragraph {i}: Plain text content with numbers 3.14 and date 2026-12-21 without markdown syntax."
+                )
+            })
+            .collect();
+
+        let ref_start = std::time::Instant::now();
+        let mut ref_len = 0usize;
+        for p in &paragraphs {
+            ref_len += parse_inline_markdown_with_refs_slow(p, &empty_refs)
+                .text
+                .len();
+        }
+        let ref_elapsed = ref_start.elapsed();
+
+        let fast_start = std::time::Instant::now();
+        let mut fast_len = 0usize;
+        for p in &paragraphs {
+            fast_len += parse_inline_markdown_with_refs(p, &empty_refs).text.len();
+        }
+        let fast_elapsed = fast_start.elapsed();
+
+        assert_eq!(fast_len, ref_len);
+        println!(
+            "BENCH inline plain-text 5000 paragraphs: reference={ref_elapsed:?} fast_path={fast_elapsed:?} speedup={:.1}x",
+            ref_elapsed.as_secs_f64() / fast_elapsed.as_secs_f64().max(1e-9)
+        );
+
+        // Large plain-text GFM table (200 rows x 10 cols = 2010 cells).
+        let cols = 10usize;
+        let rows = 200usize;
+        let mut table_md = String::with_capacity(rows * cols * 16);
+        table_md.push('|');
+        for c in 0..cols {
+            table_md.push_str(&format!(" Col {c} |"));
+        }
+        table_md.push('\n');
+        table_md.push('|');
+        for _ in 0..cols {
+            table_md.push_str(" --- |");
+        }
+        table_md.push('\n');
+        for r in 0..rows {
+            table_md.push('|');
+            for c in 0..cols {
+                if (r + c) % 5 == 0 {
+                    table_md.push_str("  |");
+                } else {
+                    table_md.push_str(&format!(" Row {r} Val {c}.5 |"));
+                }
+            }
+            table_md.push('\n');
+        }
+
+        let cell_inputs: Vec<String> = (0..rows)
+            .flat_map(|r| {
+                (0..cols).map(move |c| {
+                    if (r + c) % 5 == 0 {
+                        String::new()
+                    } else {
+                        format!("Row {r} Val {c}.5")
+                    }
+                })
+            })
+            .collect();
+
+        let slow_cells_start = std::time::Instant::now();
+        let mut slow_cell_len = 0usize;
+        for cell in &cell_inputs {
+            slow_cell_len += parse_inline_markdown_with_refs_slow(cell, &empty_refs)
+                .text
+                .len();
+        }
+        let slow_cells_elapsed = slow_cells_start.elapsed();
+
+        let fast_cells_start = std::time::Instant::now();
+        let mut fast_cell_len = 0usize;
+        for cell in &cell_inputs {
+            fast_cell_len += parse_inline_markdown_with_refs(cell, &empty_refs)
+                .text
+                .len();
+        }
+        let fast_cells_elapsed = fast_cells_start.elapsed();
+        assert_eq!(fast_cell_len, slow_cell_len);
+
+        let table_start = std::time::Instant::now();
+        let parsed = crate::table::parse_gfm_table(&table_md).expect("valid GFM table");
+        let table_elapsed = table_start.elapsed();
+        assert_eq!(parsed.headers.len(), cols);
+        assert_eq!(parsed.rows.len(), rows);
+
+        println!(
+            "BENCH GFM table 200x10 cells: slow_cells={slow_cells_elapsed:?} fast_cells={fast_cells_elapsed:?} speedup={:.1}x parse_gfm_table={table_elapsed:?}",
+            slow_cells_elapsed.as_secs_f64() / fast_cells_elapsed.as_secs_f64().max(1e-9)
+        );
     }
 }
