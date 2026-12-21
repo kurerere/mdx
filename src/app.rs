@@ -2,16 +2,20 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use crate::doc_store::{ContentFingerprint, FingerprintSnapshot};
 use crate::document::*;
 use crate::error::{AppError, ErrorQueue};
+use crate::export::{
+    ExportFormat, ExportJob, ExportNotice, ExportOutcome, ExportWorker, HtmlExportOptions,
+    default_export_file_name,
+};
 use crate::folder_tree::{
     FolderScanJob, FolderScanWorker, FolderTreeState, SidebarMode, create_new_markdown_file,
 };
-use crate::i18n::{Language, strings};
+use crate::i18n::{Language, export_pdf_fallback_message, export_succeeded_message, strings};
 use crate::session::{
     self, PersistedDocumentMode, PersistedFingerprint, PersistedTab, PersistedTabKind,
     PersistedWindow, RECOVERY_SNAPSHOT_DEBOUNCE_SECS, SESSION_MANIFEST_DEBOUNCE_SECS,
@@ -304,6 +308,7 @@ pub(crate) struct State {
     pub(crate) auto_save_interval_secs: u64,
     pub(crate) restore_session_on_startup: bool,
     pub(crate) last_system_text_scale: AtomicU32,
+    pub(crate) last_system_dark: AtomicBool,
     pub(crate) shortcuts: ShortcutConfig,
     pub(crate) settings: Option<SettingsDialogState>,
     pub(crate) default_editor_backend: Arc<dyn default_editor::DefaultEditorBackend>,
@@ -312,6 +317,7 @@ pub(crate) struct State {
     pub(crate) updater: updater::UpdaterState,
     pub(crate) drag_over: bool,
     pub(crate) errors: ErrorQueue,
+    pub(crate) export_notice: Option<ExportNotice>,
     pub(crate) loaded_window: String,
     pub(crate) other_windows: BTreeMap<String, WindowSlot>,
     pub(crate) window_meta: BTreeMap<String, WindowMeta>,
@@ -323,6 +329,7 @@ pub(crate) struct State {
     pub(crate) dirty_worker: DirtyReconcileWorker,
     pub(crate) doc_io_worker: DocumentIoWorker,
     pub(crate) doc_save_worker: DocumentSaveWorker,
+    pub(crate) export_worker: ExportWorker,
     pub(crate) image_save_worker: ImageSaveWorker,
     pub(crate) image_loader: crate::image_loader::ImageLoader,
     pub(crate) session_worker: SessionRecoveryWorker,
@@ -940,6 +947,7 @@ impl Default for State {
             auto_save_interval_secs: settings::AUTO_SAVE_INTERVAL_DEFAULT_SECS,
             restore_session_on_startup: true,
             last_system_text_scale: AtomicU32::new(1.0_f32.to_bits()),
+            last_system_dark: AtomicBool::new(false),
             shortcuts: ShortcutConfig::default(),
             settings: None,
             default_editor_backend: Arc::new(default_editor::NoopDefaultEditorBackend),
@@ -948,6 +956,7 @@ impl Default for State {
             updater: updater::UpdaterState::default(),
             drag_over: false,
             errors: ErrorQueue::default(),
+            export_notice: None,
             loaded_window: PRIMARY_WINDOW_KEY.to_owned(),
             other_windows: BTreeMap::new(),
             window_meta: initial_window_meta(),
@@ -959,6 +968,7 @@ impl Default for State {
             dirty_worker: DirtyReconcileWorker::new(),
             doc_io_worker: DocumentIoWorker::new(),
             doc_save_worker: DocumentSaveWorker::new(),
+            export_worker: ExportWorker::new(),
             image_save_worker: ImageSaveWorker::new(),
             image_loader: crate::image_loader::ImageLoader::new(),
             session_worker: SessionRecoveryWorker::new(),
@@ -989,6 +999,16 @@ impl State {
 
     pub(crate) fn system_text_scale(&self) -> f32 {
         f32::from_bits(self.last_system_text_scale.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn set_system_dark(&self, dark: bool) {
+        self.last_system_dark.store(dark, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_effective_dark(&self) -> bool {
+        self.appearance
+            .theme
+            .is_dark(self.last_system_dark.load(Ordering::Relaxed))
     }
 
     pub(crate) fn effective_text_scale(&self) -> f32 {
@@ -2004,6 +2024,7 @@ impl State {
             AppError::CreateFile { .. } => {
                 self.create_file_in_root();
             }
+            AppError::ExportDocument { .. } => {}
             AppError::AutoSaveConflict { tab_id, .. } => {
                 request_save_as_for_tab(self, tab_id, tx);
             }
@@ -2413,6 +2434,51 @@ impl State {
             }
         }
         changed
+    }
+
+    pub(crate) fn apply_completed_exports(&mut self, _tx: &mut Tx) -> bool {
+        let results = self.export_worker.drain_completed();
+        if results.is_empty() {
+            return false;
+        }
+        let lang = self.appearance.language;
+        for res in results {
+            let target_window = self
+                .find_window_for_tab(res.tab_id)
+                .unwrap_or_else(|| res.window_key.clone());
+            let apply_to = |s: &mut State| match &res.outcome {
+                ExportOutcome::Exported { path, .. } => {
+                    s.errors.clear_for_export(res.tab_id);
+                    s.export_notice = Some(ExportNotice {
+                        message: export_succeeded_message(lang, &file_name(path)),
+                        open_path: None,
+                    });
+                }
+                ExportOutcome::PdfFallbackReady { html_path } => {
+                    s.errors.clear_for_export(res.tab_id);
+                    s.export_notice = Some(ExportNotice {
+                        message: export_pdf_fallback_message(lang, &file_name(html_path)),
+                        open_path: Some(html_path.clone()),
+                    });
+                }
+                ExportOutcome::Failed(err) => {
+                    s.export_notice = None;
+                    s.push_error(AppError::export_document(
+                        res.path.clone(),
+                        err.clone(),
+                        res.tab_id,
+                    ));
+                }
+            };
+            if target_window == self.loaded_window
+                || self.other_windows.contains_key(&target_window)
+            {
+                self.with_window_slot(&target_window, apply_to);
+            } else {
+                apply_to(self);
+            }
+        }
+        true
     }
 
     pub(crate) fn apply_completed_document_saves(&mut self, tx: &mut Tx) -> bool {
@@ -4248,6 +4314,130 @@ pub(crate) fn request_save_as(s: &mut State, tx: &mut Tx) {
     request_save_as_for_tab(s, tab_id, tx);
 }
 
+pub(crate) fn enqueue_export_for_tab(
+    s: &mut State,
+    tab_id: u64,
+    format: ExportFormat,
+    path: PathBuf,
+    #[cfg(test)] browser_override: Option<Option<PathBuf>>,
+) -> bool {
+    let lang = s.appearance.language;
+    let dark = s.is_effective_dark();
+    let base_font = s.appearance.base_font.clone();
+    let code_font = s.appearance.code_font.clone();
+    let wake_handle = s.primary_handle.clone();
+    let window_key = s
+        .find_window_for_tab(tab_id)
+        .unwrap_or_else(|| s.loaded_window.clone());
+    let Some((title, snapshot)) = s
+        .find_tab_any_window_mut(tab_id)
+        .and_then(Tab::as_document_mut)
+        .map(|doc| {
+            let doc_title = doc.title(lang);
+            let stem = Path::new(&doc_title)
+                .file_stem()
+                .and_then(|st| st.to_str())
+                .filter(|st| !st.is_empty())
+                .unwrap_or(&doc_title)
+                .to_owned();
+            (stem, doc.fingerprint_snapshot())
+        })
+    else {
+        return false;
+    };
+    let options = HtmlExportOptions::new(
+        title,
+        dark,
+        lang,
+        base_font.as_deref(),
+        code_font.as_deref(),
+    );
+    s.export_worker.enqueue(ExportJob {
+        tab_id,
+        window_key,
+        format,
+        path,
+        snapshot,
+        options,
+        wake_handle,
+        #[cfg(test)]
+        browser_override,
+    });
+    true
+}
+
+pub(crate) fn export_dialog_result_for_tab(
+    s: &mut State,
+    tab_id: u64,
+    format: ExportFormat,
+    result: FileDialogResult,
+) {
+    match result {
+        Ok(Some(path)) => {
+            #[cfg(test)]
+            let _ = enqueue_export_for_tab(s, tab_id, format, path, None);
+            #[cfg(not(test))]
+            let _ = enqueue_export_for_tab(s, tab_id, format, path);
+        }
+        Ok(None) => {}
+        Err(e) => {
+            s.push_error(AppError::save_dialog(tab_id, &e));
+        }
+    }
+}
+
+pub(crate) fn request_export_for_tab(
+    s: &mut State,
+    tab_id: u64,
+    format: ExportFormat,
+    tx: &mut Tx,
+) {
+    s.errors.clear_for_export(tab_id);
+    s.export_notice = None;
+    let lang = s.appearance.language;
+    let t = strings(lang);
+    let Some(doc_ref) = s.find_tab_any_window(tab_id).and_then(Tab::as_document) else {
+        return;
+    };
+    let default_name = default_export_file_name(&doc_ref.title(lang), format);
+    let directory = doc_ref
+        .path()
+        .and_then(|p| p.parent())
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(Path::to_path_buf);
+    let (title, filters) = match format {
+        ExportFormat::Html => (
+            t.export_html_title.into(),
+            vec![
+                ("HTML".into(), vec!["html".into(), "htm".into()]),
+                (t.all_files_filter.into(), vec!["*".into()]),
+            ],
+        ),
+        ExportFormat::Pdf => (
+            t.export_pdf_title.into(),
+            vec![
+                ("PDF".into(), vec!["pdf".into()]),
+                (t.all_files_filter.into(), vec!["*".into()]),
+            ],
+        ),
+    };
+    let options = FileDialogOptions {
+        title,
+        directory,
+        file_name: Some(default_name),
+        filters,
+        ..Default::default()
+    };
+    tx.save_file(options, move |s: &mut State, result, _| {
+        export_dialog_result_for_tab(s, tab_id, format, result);
+    });
+}
+
+pub(crate) fn request_export_active_document(s: &mut State, format: ExportFormat, tx: &mut Tx) {
+    let tab_id = s.active_tab().id;
+    request_export_for_tab(s, tab_id, format, tx);
+}
+
 pub(crate) fn save_active_document(s: &mut State, tx: &mut Tx) {
     let tab_id = s.active_tab().id;
     let existing_path = s.active_document().and_then(|doc| match &doc.origin {
@@ -4498,6 +4688,10 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.primary_handle.is_none() && s.doc_save_worker.has_pending_or_in_flight() {
         tx.wake_after(Duration::from_millis(16));
     }
+    let export_changed = s.apply_completed_exports(tx);
+    if s.primary_handle.is_none() && s.export_worker.has_pending_or_in_flight() {
+        tx.wake_after(Duration::from_millis(16));
+    }
     let image_save_changed = s.apply_completed_image_saves();
     if s.primary_handle.is_none() && s.image_save_worker.has_pending_or_in_flight() {
         tx.wake_after(Duration::from_millis(16));
@@ -4519,6 +4713,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     config_write_changed
         || doc_io_changed
         || doc_save_changed
+        || export_changed
         || image_save_changed
         || image_load_changed
         || folder_scan_changed
