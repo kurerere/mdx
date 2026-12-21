@@ -8,46 +8,34 @@ use crate::settings::ShortcutRecordingError;
 use crate::shortcuts::{ShortcutAction, chord_from_event};
 use rune::{Key, KeyEvent, Tx};
 
-pub(crate) fn toggle_document_mode(s: &mut State) {
+pub(crate) fn toggle_document_mode(s: &mut State, tx: &mut Tx) {
     s.outline_drag = None;
     s.reset_outline_minimap_state();
-    let mut switched_to_source = false;
     if let Some(document) = s.active_document_mut() {
         match document.mode {
-            DocumentMode::Preview => {
-                document.switch_to_source();
-                switched_to_source = true;
-            }
-            DocumentMode::Source => document.switch_to_preview(),
+            DocumentMode::Preview => document.switch_to_source_with_tx(tx),
+            DocumentMode::Source => document.switch_to_preview_with_tx(tx),
         }
         s.mark_session_manifest_dirty();
     }
-    if switched_to_source && s.sidebar_mode == SidebarMode::Outline {
-        s.sidebar_open = false;
-    }
 }
 
-pub(crate) fn toggle_outline(s: &mut State, tx: &mut Tx) {
+pub(crate) fn toggle_outline(s: &mut State, _tx: &mut Tx) {
     s.outline_drag = None;
     s.reset_outline_minimap_state();
-    let Some(document) = s.active_document_mut() else {
+    if s.active_document().is_none() {
         return;
-    };
-    let switched_from_source = if document.mode == DocumentMode::Source {
-        document.switch_to_preview();
-        true
-    } else {
-        false
-    };
-    if switched_from_source {
-        s.sidebar_mode = SidebarMode::Outline;
-        s.sidebar_open = true;
-        tx.instant();
-    } else if s.sidebar_open && s.sidebar_mode == SidebarMode::Outline {
+    }
+    if s.sidebar_open && s.sidebar_mode == SidebarMode::Outline {
         s.sidebar_open = false;
     } else {
         s.sidebar_mode = SidebarMode::Outline;
         s.sidebar_open = true;
+        if let Some(document) = s.active_document_mut()
+            && document.mode == DocumentMode::Source
+        {
+            document.refresh_source_headings();
+        }
     }
 }
 
@@ -439,7 +427,7 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if s.shortcuts.matches(ShortcutAction::ToggleMode, ev, tx) {
         if s.active_document().is_some() {
-            toggle_document_mode(s);
+            toggle_document_mode(s, tx);
             return true;
         }
         return false;

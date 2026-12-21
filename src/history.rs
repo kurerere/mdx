@@ -3,6 +3,7 @@ use std::collections::VecDeque;
 use rune::{MarkRange, TextEdit};
 
 use crate::doc_store::BlockSlotSnapshot;
+use crate::document::DocumentMode;
 use crate::rich_md::EditorBlock;
 
 pub(crate) const MAX_HISTORY_ENTRIES: usize = 200;
@@ -70,6 +71,47 @@ pub(crate) enum HistoryOp {
         removed: String,
         inserted: String,
     },
+    ModeSwitch {
+        from_mode: DocumentMode,
+        to_mode: DocumentMode,
+        start: usize,
+        removed: String,
+        inserted: String,
+        preview_block_ids: Vec<u64>,
+    },
+}
+
+impl HistoryOp {
+    pub(crate) fn is_mode_switch(&self) -> bool {
+        matches!(self, Self::ModeSwitch { .. })
+    }
+
+    fn is_inverse_noop_mode_switch(&self, other: &Self) -> bool {
+        matches!(
+            (self, other),
+            (
+                Self::ModeSwitch {
+                    from_mode: f1,
+                    to_mode: t1,
+                    removed: r1,
+                    inserted: i1,
+                    ..
+                },
+                Self::ModeSwitch {
+                    from_mode: f2,
+                    to_mode: t2,
+                    removed: r2,
+                    inserted: i2,
+                    ..
+                },
+            ) if f1 == t2
+                && t1 == f2
+                && r1.is_empty()
+                && i1.is_empty()
+                && r2.is_empty()
+                && i2.is_empty()
+        )
+    }
 }
 
 /// Computes a contiguous UTF-8 byte-range patch `(start, removed, inserted)`
@@ -356,8 +398,112 @@ impl DocumentHistory {
 
         if self.undo_stack.len() >= MAX_HISTORY_ENTRIES {
             self.undo_stack.pop_front();
+            self.trim_leading_mode_switches();
         }
         self.undo_stack.push_back(entry);
+    }
+
+    fn trim_leading_mode_switches(&mut self) {
+        while self
+            .undo_stack
+            .front()
+            .is_some_and(|e| e.op.is_mode_switch())
+        {
+            self.undo_stack.pop_front();
+        }
+    }
+
+    /// Records a mode-switch boundary without clearing `redo_stack`.
+    /// Cancels consecutive inverse no-op boundaries so repeated round-trip
+    /// toggles do not bloat either stack.
+    pub(crate) fn record_mode_switch(
+        &mut self,
+        undo_entry: HistoryEntry,
+        redo_entry: HistoryEntry,
+    ) {
+        if !self.undo_stack.is_empty() {
+            let cancels_top = self
+                .undo_stack
+                .back()
+                .is_some_and(|top| top.op.is_inverse_noop_mode_switch(&undo_entry.op));
+            if cancels_top {
+                self.undo_stack.pop_back();
+            } else {
+                if self.undo_stack.len() >= MAX_HISTORY_ENTRIES {
+                    self.undo_stack.pop_front();
+                    self.trim_leading_mode_switches();
+                }
+                if !self.undo_stack.is_empty() {
+                    self.undo_stack.push_back(undo_entry);
+                }
+            }
+        }
+
+        if !self.redo_stack.is_empty() {
+            let cancels_top = self
+                .redo_stack
+                .last()
+                .is_some_and(|top| top.op.is_inverse_noop_mode_switch(&redo_entry.op));
+            if cancels_top {
+                self.redo_stack.pop();
+            } else {
+                self.redo_stack.push(redo_entry);
+            }
+        }
+    }
+
+    pub(crate) fn has_undo(&self) -> bool {
+        self.undo_stack.iter().any(|e| !e.op.is_mode_switch())
+    }
+
+    pub(crate) fn has_redo(&self) -> bool {
+        self.redo_stack.iter().any(|e| !e.op.is_mode_switch())
+    }
+
+    pub(crate) fn pop_undo_if_mode_switch(&mut self) -> Option<HistoryEntry> {
+        if !self
+            .undo_stack
+            .back()
+            .is_some_and(|e| e.op.is_mode_switch())
+        {
+            return None;
+        }
+        let entry = self.undo_stack.pop_back()?;
+        let cancels_redo = self
+            .redo_stack
+            .last()
+            .is_some_and(|top| top.op.is_inverse_noop_mode_switch(&entry.op));
+        if cancels_redo {
+            self.redo_stack.pop();
+        } else {
+            self.redo_stack.push(entry.clone());
+        }
+        Some(entry)
+    }
+
+    pub(crate) fn pop_redo_if_mode_switch(&mut self) -> Option<HistoryEntry> {
+        if !self
+            .redo_stack
+            .last()
+            .is_some_and(|e| e.op.is_mode_switch())
+        {
+            return None;
+        }
+        let entry = self.redo_stack.pop()?;
+        let cancels_undo = self
+            .undo_stack
+            .back()
+            .is_some_and(|top| top.op.is_inverse_noop_mode_switch(&entry.op));
+        if cancels_undo {
+            self.undo_stack.pop_back();
+        } else {
+            if self.undo_stack.len() >= MAX_HISTORY_ENTRIES {
+                self.undo_stack.pop_front();
+                self.trim_leading_mode_switches();
+            }
+            self.undo_stack.push_back(entry.clone());
+        }
+        Some(entry)
     }
 
     pub(crate) fn pop_undo(&mut self) -> Option<&HistoryEntry> {
@@ -370,6 +516,7 @@ impl DocumentHistory {
         let entry = self.redo_stack.pop()?;
         if self.undo_stack.len() >= MAX_HISTORY_ENTRIES {
             self.undo_stack.pop_front();
+            self.trim_leading_mode_switches();
         }
         self.undo_stack.push_back(entry);
         self.undo_stack.back()
@@ -477,6 +624,16 @@ impl DocumentHistory {
                         + marks.as_ref().map_or(0, |(b, a)| {
                             (b.len() + a.len()) * std::mem::size_of::<MarkRange>()
                         })
+                }
+                HistoryOp::ModeSwitch {
+                    removed,
+                    inserted,
+                    preview_block_ids,
+                    ..
+                } => {
+                    removed.len()
+                        + inserted.len()
+                        + preview_block_ids.len() * std::mem::size_of::<u64>()
                 }
             })
             .sum()
@@ -971,5 +1128,86 @@ mod tests {
             retained < 4 * 1024,
             "expected < 4 KB retained across {MAX_HISTORY_ENTRIES} code edits, got {retained} bytes"
         );
+    }
+
+    #[test]
+    fn mode_switch_preserves_undo_and_redo_and_cancels_round_trips() {
+        let mut h = DocumentHistory::default();
+        h.push(HistoryEntry {
+            before_rev: 0,
+            after_rev: 1,
+            op: HistoryOp::SourceText {
+                start: 0,
+                removed: String::new(),
+                inserted: "a".to_owned(),
+            },
+            before_focus: Some(FocusAnchor::Source {
+                anchor: 0,
+                caret: 0,
+            }),
+            after_focus: Some(FocusAnchor::Source {
+                anchor: 1,
+                caret: 1,
+            }),
+            coalesce_key: None,
+            timestamp_ms: 1000,
+        });
+        h.push(HistoryEntry {
+            before_rev: 1,
+            after_rev: 2,
+            op: HistoryOp::SourceText {
+                start: 1,
+                removed: String::new(),
+                inserted: "b".to_owned(),
+            },
+            before_focus: Some(FocusAnchor::Source {
+                anchor: 1,
+                caret: 1,
+            }),
+            after_focus: Some(FocusAnchor::Source {
+                anchor: 2,
+                caret: 2,
+            }),
+            coalesce_key: None,
+            timestamp_ms: 2000,
+        });
+        let _ = h.pop_undo().unwrap();
+        assert_eq!(h.undo_len(), 1);
+        assert_eq!(h.redo_len(), 1);
+
+        let mk_ms = |from_mode, to_mode| HistoryEntry {
+            before_rev: 1,
+            after_rev: 1,
+            op: HistoryOp::ModeSwitch {
+                from_mode,
+                to_mode,
+                start: 0,
+                removed: String::new(),
+                inserted: String::new(),
+                preview_block_ids: vec![1],
+            },
+            before_focus: None,
+            after_focus: None,
+            coalesce_key: None,
+            timestamp_ms: 3000,
+        };
+
+        // Switch Source -> Preview: neither stack is cleared.
+        h.record_mode_switch(
+            mk_ms(DocumentMode::Source, DocumentMode::Preview),
+            mk_ms(DocumentMode::Preview, DocumentMode::Source),
+        );
+        assert_eq!(h.undo_len(), 2);
+        assert_eq!(h.redo_len(), 2);
+        assert!(h.has_undo());
+        assert!(h.has_redo());
+
+        // Switch Preview -> Source: inverse no-op boundaries cancel out cleanly.
+        h.record_mode_switch(
+            mk_ms(DocumentMode::Preview, DocumentMode::Source),
+            mk_ms(DocumentMode::Source, DocumentMode::Preview),
+        );
+        assert_eq!(h.undo_len(), 1);
+        assert_eq!(h.redo_len(), 1);
     }
 }

@@ -2958,7 +2958,7 @@ pub(crate) fn source_content(
         field = field.animate_edit_layout();
     }
     let viewport = col()
-        .key("scroll")
+        .key("source-scroll")
         .w_full()
         .shrink()
         .min_h(min_inner)

@@ -4258,25 +4258,20 @@ impl State {
         self.sync_auto_folder_root();
     }
 
-    pub(crate) fn toggle_sidebar(&mut self, tx: &mut Tx) {
+    pub(crate) fn toggle_sidebar(&mut self, _tx: &mut Tx) {
         self.outline_drag = None;
         self.reset_outline_minimap_state();
         if self.sidebar_open {
             self.sidebar_open = false;
             return;
         }
-        if self.sidebar_mode == SidebarMode::Outline
-            && let Some(document) = self.active_document_mut()
-            && document.mode == DocumentMode::Source
-        {
-            document.switch_to_preview();
-            self.sidebar_open = true;
-            tx.instant();
-            return;
-        }
         self.sidebar_open = true;
         if self.sidebar_mode == SidebarMode::Files {
             self.sync_auto_folder_root();
+        } else if let Some(document) = self.active_document_mut()
+            && document.mode == DocumentMode::Source
+        {
+            document.refresh_source_headings();
         }
     }
 
@@ -4290,6 +4285,10 @@ impl State {
             if self.folder_tree.root.is_some() && self.folder_tree.entries.is_empty() {
                 self.refresh_folder_tree();
             }
+        } else if let Some(document) = self.active_document_mut()
+            && document.mode == DocumentMode::Source
+        {
+            document.refresh_source_headings();
         }
         self.persist_config();
     }
