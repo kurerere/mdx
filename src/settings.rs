@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use rune::text::{InstalledFamily, installed_families};
-use rune::{Color, El, Family, Icon, ScrollSpec, TextStyle, Tx, col, icon, rich, row, text};
+use rune::{Chord, Color, El, Family, Icon, ScrollSpec, TextStyle, Tx, col, icon, rich, row, text};
 use rune_kit::syntax::{Highlighter, SyntaxTheme};
 use rune_kit::{
     Button, ButtonVariant, Combobox, ComboboxOption, ComboboxState, ControlSize, Dialog,
@@ -16,8 +16,9 @@ use rune_kit::{
 
 use crate::default_editor::DefaultEditorStatus;
 use crate::i18n::{
-    Language, error_set_default_editor, shortcut_conflict_message, shortcut_invalid_key_message,
-    shortcut_recording_label, strings,
+    Language, error_set_default_editor, shortcut_clear_label, shortcut_conflict_message,
+    shortcut_conflict_replace_label, shortcut_conflict_swap_label, shortcut_instructions,
+    shortcut_invalid_key_message, shortcut_recording_label, strings,
 };
 use crate::shortcuts::{ShortcutAction, ShortcutConfig};
 use crate::{State, horizontal_rule, kit, vertical_rule};
@@ -672,8 +673,20 @@ pub fn apply_fonts(appearance: &AppearanceSettings, tx: &mut Tx) {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShortcutRecordingError {
-    Conflict(ShortcutAction, ShortcutAction),
+    Conflict {
+        action: ShortcutAction,
+        owner: ShortcutAction,
+        chord: Chord,
+    },
     InvalidKey(ShortcutAction),
+}
+
+impl ShortcutRecordingError {
+    pub const fn action(self) -> ShortcutAction {
+        match self {
+            Self::Conflict { action, .. } | Self::InvalidKey(action) => action,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1779,36 +1792,12 @@ pub fn settings_dialog(
                             .child(reset_all_btn),
                     )
                     .child(
-                        text(t.shortcut_instructions)
+                        text(shortcut_instructions(lang))
                             .key("shortcuts-instructions")
                             .font(k.ty.small)
                             .color(k.c.text_muted),
                     ),
             );
-
-            if let Some(err) = dialog.shortcut_error {
-                let (banner_key, err_msg) = match err {
-                    ShortcutRecordingError::Conflict(_, owner) => (
-                        "shortcut-conflict",
-                        shortcut_conflict_message(lang, owner.label(lang)),
-                    ),
-                    ShortcutRecordingError::InvalidKey(action) => (
-                        "shortcut-invalid",
-                        shortcut_invalid_key_message(lang, action.label(lang)),
-                    ),
-                };
-                page = page.child(crate::ui::alert_banner(
-                    row()
-                        .key(banner_key)
-                        .label(err_msg.clone())
-                        .w_full()
-                        .px(10.0)
-                        .py(6.0)
-                        .radius(6.0)
-                        .fill(k.c.danger.bg)
-                        .child(text(err_msg).font(k.ty.ui_compact).color(k.c.danger.fg)),
-                ));
-            }
 
             let hairline = crate::ui::control_border(k);
             let recording_bg = k.alpha(k.c.border_focus, if k.dark { 0.14 } else { 0.08 });
@@ -1827,6 +1816,7 @@ pub fn settings_dialog(
                     let is_recording = dialog.recording_shortcut == Some(action);
                     let is_default = s.shortcuts.is_default(action);
                     let caps = s.shortcuts.keycaps(action);
+                    let is_bound = !caps.is_empty();
 
                     let mut right = row().center_y().gap(6.0);
                     if !is_default {
@@ -1846,6 +1836,25 @@ pub fn settings_dialog(
                             .build(k)
                             .key(format!("shortcut-reset-{}", action.id()));
                         right = right.child(reset_btn);
+                    }
+                    if is_bound {
+                        let clear_btn = Button::new(t.shortcut_clear)
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut State| {
+                                s.shortcuts.set(action, None);
+                                if let Some(dialog) = &mut s.settings {
+                                    if dialog.recording_shortcut == Some(action) {
+                                        dialog.recording_shortcut = None;
+                                    }
+                                    dialog.shortcut_error = None;
+                                }
+                                s.persist_config();
+                            })
+                            .build(k)
+                            .key(format!("shortcut-clear-{}", action.id()))
+                            .label(shortcut_clear_label(lang, action.label(lang)));
+                        right = right.child(clear_btn);
                     }
 
                     let bind_content = if is_recording {
@@ -1925,6 +1934,101 @@ pub fn settings_dialog(
                             )
                             .child(right),
                     );
+
+                    if let Some(err) = dialog.shortcut_error
+                        && err.action() == action
+                    {
+                        let notice = match err {
+                            ShortcutRecordingError::Conflict { owner, chord, .. } => {
+                                let err_msg = shortcut_conflict_message(lang, owner.label(lang));
+                                let mut actions_row = row().center_y().gap(6.0);
+                                let replace_btn = Button::new(t.shortcut_conflict_replace)
+                                    .variant(ButtonVariant::Outline)
+                                    .control_size(ControlSize::Small)
+                                    .on_press(move |s: &mut State| {
+                                        s.shortcuts.set(owner, None);
+                                        s.shortcuts.set(action, Some(chord));
+                                        if let Some(dialog) = &mut s.settings {
+                                            dialog.recording_shortcut = None;
+                                            dialog.shortcut_error = None;
+                                        }
+                                        s.persist_config();
+                                    })
+                                    .build(k)
+                                    .key("shortcut-conflict-replace")
+                                    .label(shortcut_conflict_replace_label(
+                                        lang,
+                                        owner.label(lang),
+                                    ));
+                                actions_row = actions_row.child(replace_btn);
+                                if is_bound {
+                                    let swap_btn = Button::new(t.shortcut_conflict_swap)
+                                        .variant(ButtonVariant::Outline)
+                                        .control_size(ControlSize::Small)
+                                        .on_press(move |s: &mut State| {
+                                            if let Some(previous_chord) = s.shortcuts.chord(action)
+                                            {
+                                                s.shortcuts.set(owner, Some(previous_chord));
+                                                s.shortcuts.set(action, Some(chord));
+                                            }
+                                            if let Some(dialog) = &mut s.settings {
+                                                dialog.recording_shortcut = None;
+                                                dialog.shortcut_error = None;
+                                            }
+                                            s.persist_config();
+                                        })
+                                        .build(k)
+                                        .key("shortcut-conflict-swap")
+                                        .label(shortcut_conflict_swap_label(
+                                            lang,
+                                            owner.label(lang),
+                                        ));
+                                    actions_row = actions_row.child(swap_btn);
+                                }
+                                crate::ui::alert_banner(
+                                    row()
+                                        .key("shortcut-conflict")
+                                        .label(err_msg.clone())
+                                        .w_full()
+                                        .px(10.0)
+                                        .py(6.0)
+                                        .radius(6.0)
+                                        .fill(k.c.danger.bg)
+                                        .center_y()
+                                        .justify_between()
+                                        .gap(8.0)
+                                        .child(
+                                            text(err_msg)
+                                                .grow(1.0)
+                                                .min_w(0.0)
+                                                .font(k.ty.ui_compact)
+                                                .color(k.c.danger.fg),
+                                        )
+                                        .child(actions_row),
+                                )
+                            }
+                            ShortcutRecordingError::InvalidKey(_) => {
+                                let err_msg =
+                                    shortcut_invalid_key_message(lang, action.label(lang));
+                                crate::ui::alert_banner(
+                                    row()
+                                        .key("shortcut-invalid")
+                                        .label(err_msg.clone())
+                                        .w_full()
+                                        .px(10.0)
+                                        .py(6.0)
+                                        .radius(6.0)
+                                        .fill(k.c.danger.bg)
+                                        .child(
+                                            text(err_msg)
+                                                .font(k.ty.ui_compact)
+                                                .color(k.c.danger.fg),
+                                        ),
+                                )
+                            }
+                        };
+                        group_col = group_col.child(notice);
+                    }
                 }
                 page = page.child(group_col);
             }

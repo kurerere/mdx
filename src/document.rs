@@ -62,7 +62,7 @@ pub(crate) enum DocumentOrigin {
 pub(crate) struct Heading {
     pub(crate) level: usize,
     pub(crate) text: String,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) offset: usize,
     pub(crate) key: String,
     pub(crate) block_id: u64,
@@ -243,6 +243,7 @@ pub(crate) fn compute_block_metadata(blocks: &BlockStore, scale: f32) -> BlockMe
             headings.push(Heading {
                 level,
                 text: heading_text.to_owned(),
+                #[cfg(test)]
                 offset: 0,
                 key: key.clone(),
                 block_id: id,
@@ -955,6 +956,7 @@ impl OpenDocument {
                 new_headings.push(Heading {
                     level,
                     text: heading_text.to_owned(),
+                    #[cfg(test)]
                     offset: 0,
                     key: String::new(),
                     block_id: id,
