@@ -23335,6 +23335,426 @@ Tail paragraph
         }
     }
 
+    fn make_temp_test_dir(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mdx-{prefix}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn general_settings_auto_save_and_session_restore_controls_work() {
+        let dir = make_temp_test_dir("general-settings");
+        let cfg_path = dir.join("config.json");
+
+        let mut state = State::default();
+        state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+        assert!(!state.auto_save_enabled);
+        assert_eq!(
+            state.auto_save_interval_secs,
+            settings::AUTO_SAVE_INTERVAL_DEFAULT_SECS
+        );
+        assert!(state.restore_session_on_startup);
+
+        state.open_settings();
+        if let Some(dialog) = &mut state.settings {
+            dialog.section = settings::SettingsSection::General;
+        }
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(state, view, DEFAULT_WINDOW_SIZE, env);
+        rt.frame(0.0);
+
+        assert!(rt.find("setting-auto-save").is_some());
+        assert!(rt.find("setting-auto-save-interval").is_some());
+        assert!(rt.find("setting-restore-session").is_some());
+        assert!(rt.find("auto-save-toggle").is_some());
+        assert!(rt.find("auto-save-interval-300").is_some());
+        assert!(rt.find("restore-session-toggle").is_some());
+
+        rt.click("auto-save-toggle");
+        rt.frame(0.1);
+        assert!(rt.state.auto_save_enabled);
+
+        rt.click("auto-save-interval-60");
+        rt.frame(0.2);
+        assert_eq!(rt.state.auto_save_interval_secs, 60);
+
+        rt.click("restore-session-toggle");
+        rt.frame(0.3);
+        assert!(!rt.state.restore_session_on_startup);
+
+        rt.state.flush_config_sync();
+        let persisted = settings::load_config_from(&cfg_path);
+        let persisted = persisted.as_loaded().expect("persisted config");
+        assert!(persisted.auto_save_enabled);
+        assert_eq!(persisted.auto_save_interval_secs, 60);
+        assert!(!persisted.restore_session_on_startup);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timed_auto_save_writes_file_via_worker_and_clears_dirty_flag() {
+        let dir = make_temp_test_dir("auto-save");
+        let cfg_path = dir.join("config.json");
+        let doc_path = dir.join("notes.md");
+        std::fs::write(&doc_path, "# Initial\n").expect("write initial doc");
+
+        let mut state = State::default();
+        state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+        state.set_auto_save_enabled(true);
+        state.set_auto_save_interval_secs(30);
+        load_file(&mut state, &doc_path);
+
+        if let Some(doc) = state.active_document_mut() {
+            doc.switch_to_source();
+            doc.insert_source_text("\nAuto-saved paragraph.", true);
+            assert!(doc.is_dirty());
+        }
+
+        let main_thread = std::thread::current().id();
+        let mut tx = Tx::default();
+        // First poll schedules auto-save at now + 30s.
+        poll_app(&mut state, 10.0, &mut tx);
+        assert_eq!(state.doc_save_worker.jobs_completed(), 0);
+
+        // Advance past recovery debounce (2s) so recovery draft is written first.
+        poll_app(&mut state, 13.0, &mut tx);
+        state.session_worker.flush();
+        let draft_id = state.active_document().unwrap().recovery_id.clone();
+        let draft_path = crate::session::recovery_draft_path(&cfg_path, &draft_id);
+        assert!(
+            draft_path.exists(),
+            "recovery draft should exist before auto-save"
+        );
+
+        // Advance past auto-save interval (10 + 30 = 40s).
+        poll_app(&mut state, 40.5, &mut tx);
+        state.doc_save_worker.flush();
+        poll_app(&mut state, 41.0, &mut tx);
+        state.session_worker.flush();
+
+        assert_eq!(state.doc_save_worker.jobs_completed(), 1);
+        assert_ne!(
+            state.doc_save_worker.last_worker_thread_id(),
+            Some(main_thread),
+            "auto-save must run on background worker thread"
+        );
+        let on_disk = std::fs::read_to_string(&doc_path).expect("read auto-saved file");
+        assert!(on_disk.contains("Auto-saved paragraph."));
+        assert!(
+            !state.active_document().unwrap().is_dirty(),
+            "dirty flag must clear when edit_rev matches"
+        );
+        assert!(
+            !draft_path.exists(),
+            "recovery draft should be removed after successful auto-save"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_save_detects_external_disk_conflict_and_preserves_recovery_draft() {
+        let dir = make_temp_test_dir("auto-save-conflict");
+        let cfg_path = dir.join("config.json");
+        let doc_path = dir.join("conflict.md");
+        std::fs::write(&doc_path, "# Original\n").expect("write original");
+
+        let mut state = State::default();
+        state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+        state.set_auto_save_enabled(true);
+        state.set_auto_save_interval_secs(30);
+        load_file(&mut state, &doc_path);
+
+        if let Some(doc) = state.active_document_mut() {
+            doc.switch_to_source();
+            doc.insert_source_text("\nLocal unsaved edit.", true);
+        }
+
+        // External process modifies the file on disk before auto-save fires.
+        std::fs::write(&doc_path, "# External Update\n").expect("external write");
+
+        let mut tx = Tx::default();
+        poll_app(&mut state, 1.0, &mut tx);
+        poll_app(&mut state, 32.0, &mut tx);
+        state.doc_save_worker.flush();
+        poll_app(&mut state, 32.5, &mut tx);
+        state.session_worker.flush();
+
+        // Disk file must NOT be overwritten.
+        let on_disk = std::fs::read_to_string(&doc_path).expect("read disk file");
+        assert_eq!(on_disk, "# External Update\n");
+
+        // Document remains dirty, user is warned, and recovery draft preserves local edits.
+        let doc = state.active_document().unwrap();
+        assert!(doc.is_dirty());
+        assert!(
+            state
+                .errors
+                .items()
+                .iter()
+                .any(|item| matches!(item.error, crate::error::AppError::AutoSaveConflict { .. })),
+            "user must be warned on auto-save conflict"
+        );
+        let draft_path = crate::session::recovery_draft_path(&cfg_path, &doc.recovery_id);
+        let draft_text = std::fs::read_to_string(&draft_path).expect("read recovery draft");
+        assert!(draft_text.contains("Local unsaved edit."));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crash_recovery_restores_untitled_and_file_drafts_after_unclean_exit() {
+        let dir = make_temp_test_dir("crash-recovery");
+        let cfg_path = dir.join("config.json");
+        let doc_path = dir.join("chapter.md");
+        std::fs::write(&doc_path, "# Chapter 1\n").expect("write chapter");
+
+        let main_thread = std::thread::current().id();
+        {
+            let mut state = State::default();
+            state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            load_file(&mut state, &doc_path);
+            if let Some(doc) = state.active_document_mut() {
+                doc.switch_to_source();
+                doc.insert_source_text("\nUnsaved file edit.", true);
+            }
+            open_blank_document(&mut state);
+            if let Some(doc) = state.active_document_mut() {
+                doc.insert_source_text("# Crash Note\nDo not lose this.", true);
+            }
+
+            let mut tx = Tx::default();
+            poll_app(&mut state, 1.0, &mut tx);
+            poll_app(&mut state, 4.0, &mut tx);
+            poll_app(&mut state, 5.0, &mut tx);
+            state.session_worker.flush();
+            assert!(state.session_worker.jobs_completed() > 0);
+            assert_ne!(
+                state.session_worker.last_worker_thread_id(),
+                Some(main_thread),
+                "recovery writes must run on background worker thread"
+            );
+            // Drop state WITHOUT flush_clean_shutdown_session_sync to simulate crash.
+        }
+
+        // Relaunch into a fresh State.
+        let mut relaunched = State::default();
+        relaunched.apply_loaded_config(
+            cfg_path.clone(),
+            settings::ConfigLoadOutcome::Missing,
+            None,
+        );
+        let mut tx = Tx::default();
+        relaunched.restore_startup_session(&mut tx);
+
+        assert_eq!(relaunched.tabs.len(), 2);
+        let file_doc = relaunched.tabs[0].as_document().expect("restored file tab");
+        assert_eq!(file_doc.path(), Some(doc_path.as_path()));
+        assert!(file_doc.is_dirty());
+        assert!(file_doc.markdown_text().contains("Unsaved file edit."));
+
+        let untitled_doc = relaunched.tabs[1]
+            .as_document()
+            .expect("restored untitled tab");
+        assert_eq!(untitled_doc.origin, DocumentOrigin::Untitled);
+        assert!(untitled_doc.is_dirty());
+        assert!(untitled_doc.markdown_text().contains("Do not lose this."));
+
+        assert!(
+            relaunched.recovery_prompt.is_some(),
+            "recovery prompt should surface on unclean recovery"
+        );
+
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(relaunched, view, DEFAULT_WINDOW_SIZE, env);
+        rt.frame(0.0);
+        assert!(rt.find("recovery-prompt-accept").is_some());
+        assert!(rt.find("recovery-prompt-discard").is_some());
+
+        rt.click("recovery-prompt-accept");
+        rt.frame(0.1);
+        assert!(rt.state.recovery_prompt.is_none());
+        assert_eq!(rt.state.tabs.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crash_recovery_prompts_before_applying_edits_over_externally_changed_file() {
+        let dir = make_temp_test_dir("crash-conflict");
+        let cfg_path = dir.join("config.json");
+        let doc_path = dir.join("draft.md");
+        std::fs::write(&doc_path, "# V1\n").expect("write v1");
+
+        {
+            let mut state = State::default();
+            state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            load_file(&mut state, &doc_path);
+            if let Some(doc) = state.active_document_mut() {
+                doc.switch_to_source();
+                doc.insert_source_text("\nCrash draft edit.", true);
+            }
+            let mut tx = Tx::default();
+            poll_app(&mut state, 1.0, &mut tx);
+            poll_app(&mut state, 4.0, &mut tx);
+            poll_app(&mut state, 5.0, &mut tx);
+            state.session_worker.flush();
+        }
+
+        // Externally modify file while app was crashed.
+        std::fs::write(&doc_path, "# V2 External\n").expect("write v2");
+
+        // Case 1: User applies recovered edits.
+        let mut s1 = State::default();
+        s1.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+        let mut tx = Tx::default();
+        s1.restore_startup_session(&mut tx);
+
+        assert!(s1.recovery_prompt.is_some());
+        assert_eq!(s1.recovery_prompt.as_ref().unwrap().conflicts.len(), 1);
+        // Before accepting, editor holds the disk version cleanly.
+        assert_eq!(
+            s1.active_document().unwrap().markdown_text(),
+            "# V2 External\n"
+        );
+        assert!(!s1.active_document().unwrap().is_dirty());
+
+        s1.accept_recovery_prompt(&mut tx);
+        assert!(s1.recovery_prompt.is_none());
+        assert!(s1.active_document().unwrap().is_dirty());
+        assert!(
+            s1.active_document()
+                .unwrap()
+                .markdown_text()
+                .contains("Crash draft edit.")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clean_shutdown_removes_stale_drafts_and_restores_tabs_order_active_and_mode() {
+        let dir = make_temp_test_dir("clean-session");
+        let cfg_path = dir.join("config.json");
+        let a_path = dir.join("a.md");
+        let b_path = dir.join("b.md");
+        std::fs::write(&a_path, "# Doc A\n").expect("write a");
+        std::fs::write(&b_path, "# Doc B\n").expect("write b");
+
+        // Seed a stale recovery file to verify clean shutdown prunes it.
+        let recovery_dir = crate::session::recovery_dir_path(&cfg_path);
+        std::fs::create_dir_all(&recovery_dir).expect("create recovery dir");
+        let stale_draft = recovery_dir.join("stale-draft.md");
+        std::fs::write(&stale_draft, "stale").expect("write stale draft");
+
+        {
+            let mut state = State::default();
+            state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            load_file(&mut state, &a_path);
+            load_file(&mut state, &b_path);
+            // Switch b.md to Source mode and select tab 0 (a.md) in Preview mode.
+            if let Some(doc) = state.active_document_mut() {
+                doc.switch_to_source();
+            }
+            state.active = 0;
+
+            state.flush_document_saves_sync();
+            state.flush_clean_shutdown_session_sync();
+            state.flush_config_sync();
+        }
+
+        assert!(
+            !stale_draft.exists(),
+            "clean shutdown must prune stale recovery drafts"
+        );
+        let manifest = crate::session::load_session_manifest(
+            &crate::session::session_manifest_path(&cfg_path),
+        )
+        .expect("session manifest");
+        assert!(manifest.clean_shutdown);
+
+        // Relaunch with restore_session_on_startup = true.
+        let mut relaunched = State::default();
+        let cfg = settings::load_config_from(&cfg_path);
+        relaunched.apply_loaded_config(cfg_path.clone(), cfg, None);
+        let mut tx = Tx::default();
+        relaunched.restore_startup_session(&mut tx);
+
+        assert!(relaunched.recovery_prompt.is_none());
+        assert_eq!(relaunched.tabs.len(), 2);
+        assert_eq!(relaunched.active, 0);
+        assert_eq!(
+            relaunched.tabs[0].as_document().unwrap().path(),
+            Some(a_path.as_path())
+        );
+        assert_eq!(
+            relaunched.tabs[0].as_document().unwrap().mode,
+            DocumentMode::Preview
+        );
+        assert_eq!(
+            relaunched.tabs[1].as_document().unwrap().path(),
+            Some(b_path.as_path())
+        );
+        assert_eq!(
+            relaunched.tabs[1].as_document().unwrap().mode,
+            DocumentMode::Source
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_and_external_open_paths_merge_without_duplicating_restored_tabs() {
+        let dir = make_temp_test_dir("cli-dedup");
+        let cfg_path = dir.join("config.json");
+        let a_path = dir.join("a.md");
+        let b_path = dir.join("b.md");
+        std::fs::write(&a_path, "# A\n").expect("write a");
+        std::fs::write(&b_path, "# B\n").expect("write b");
+
+        {
+            let mut state = State::default();
+            state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            load_file(&mut state, &a_path);
+            state.flush_clean_shutdown_session_sync();
+            state.flush_config_sync();
+        }
+
+        let mut relaunched = State::default();
+        let cfg = settings::load_config_from(&cfg_path);
+        relaunched.apply_loaded_config(cfg_path.clone(), cfg, None);
+        let mut tx = Tx::default();
+        relaunched.restore_startup_session(&mut tx);
+        assert_eq!(relaunched.tabs.len(), 1);
+
+        // Open [a.md, b.md] via CLI initial_paths -> a.md must not duplicate, b.md opens.
+        open_initial_paths(&mut relaunched, &[a_path.clone(), b_path.clone()]);
+        assert_eq!(relaunched.tabs.len(), 2);
+
+        // Open a.md again via OS open-file event -> still 2 tabs, focuses a.md.
+        windows::open_external_paths(&mut relaunched, std::slice::from_ref(&a_path), &mut tx);
+        assert_eq!(relaunched.tabs.len(), 2);
+        assert_eq!(
+            relaunched.active_document().unwrap().path(),
+            Some(a_path.as_path())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn empty_runtime() -> Runtime<State> {
         settings::register_bundled_fonts();
         let env = Env {

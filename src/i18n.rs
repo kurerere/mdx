@@ -248,6 +248,11 @@ pub struct Strings {
     pub default_md_editor_active: &'static str,
     pub default_md_editor_unsupported: &'static str,
     pub default_md_editor_opened_settings: &'static str,
+    pub auto_save: &'static str,
+    pub auto_save_interval: &'static str,
+    pub restore_session: &'static str,
+    pub toggle_on: &'static str,
+    pub toggle_off: &'static str,
     pub language: &'static str,
     pub lang_zh: &'static str,
     pub lang_en: &'static str,
@@ -373,6 +378,12 @@ pub struct Strings {
     pub unsaved_discard: &'static str,
     pub unsaved_cancel: &'static str,
 
+    pub recovery_prompt_title: &'static str,
+    pub recovery_keep_recovered: &'static str,
+    pub recovery_apply_recovered: &'static str,
+    pub recovery_keep_disk: &'static str,
+    pub recovery_discard_drafts: &'static str,
+
     pub find_placeholder: &'static str,
     pub replace_placeholder: &'static str,
     pub toggle_replace: &'static str,
@@ -488,6 +499,11 @@ pub static ZH: Strings = Strings {
     default_md_editor_active: "已是默认",
     default_md_editor_unsupported: "当前系统不支持",
     default_md_editor_opened_settings: "已打开系统默认应用设置，请选择 mdx。",
+    auto_save: "定时自动保存",
+    auto_save_interval: "自动保存间隔",
+    restore_session: "启动时恢复上次标签页",
+    toggle_on: "已开启",
+    toggle_off: "已关闭",
     language: "语言",
     lang_zh: "简体中文",
     lang_en: "English",
@@ -613,6 +629,12 @@ pub static ZH: Strings = Strings {
     unsaved_discard: "不保存",
     unsaved_cancel: "取消",
 
+    recovery_prompt_title: "恢复未保存的草稿",
+    recovery_keep_recovered: "保留恢复的草稿",
+    recovery_apply_recovered: "应用恢复的修改",
+    recovery_keep_disk: "保留磁盘版本",
+    recovery_discard_drafts: "丢弃草稿",
+
     find_placeholder: "查找",
     replace_placeholder: "替换",
     toggle_replace: "展开/收起替换",
@@ -728,6 +750,11 @@ pub static EN: Strings = Strings {
     default_md_editor_active: "Default",
     default_md_editor_unsupported: "Unavailable",
     default_md_editor_opened_settings: "Opened system Default Apps settings. Select mdx there.",
+    auto_save: "Auto Save",
+    auto_save_interval: "Auto Save Interval",
+    restore_session: "Restore Session on Startup",
+    toggle_on: "On",
+    toggle_off: "Off",
     language: "Language",
     lang_zh: "简体中文",
     lang_en: "English",
@@ -852,6 +879,12 @@ pub static EN: Strings = Strings {
     unsaved_save: "Save",
     unsaved_discard: "Don't Save",
     unsaved_cancel: "Cancel",
+
+    recovery_prompt_title: "Recover Unsaved Drafts",
+    recovery_keep_recovered: "Keep Recovered",
+    recovery_apply_recovered: "Apply Recovered Edits",
+    recovery_keep_disk: "Keep Disk Version",
+    recovery_discard_drafts: "Discard Drafts",
 
     find_placeholder: "Find",
     replace_placeholder: "Replace",
@@ -1105,6 +1138,9 @@ pub fn app_error_message(lang: Language, error: &AppError) -> String {
                 "Could not create a new file in this folder. Please try again.".to_owned()
             }
         },
+        AppError::AutoSaveConflict { path, .. } => {
+            error_auto_save_conflict(lang, &display_file_name(path))
+        }
     }
 }
 
@@ -1592,6 +1628,74 @@ pub fn tab_words(lang: Language) -> TabWords {
         unread: t.tab_unread,
         failed: t.tab_failed,
         saved: t.tab_saved,
+    }
+}
+
+pub fn auto_save_interval_label(lang: Language, secs: u64) -> String {
+    if secs < 60 {
+        match lang {
+            Language::Zh => format!("{secs} 秒"),
+            Language::En => format!("{secs}s"),
+        }
+    } else if secs.is_multiple_of(60) {
+        let mins = secs / 60;
+        match lang {
+            Language::Zh => format!("{mins} 分钟"),
+            Language::En => format!("{mins} min"),
+        }
+    } else {
+        match lang {
+            Language::Zh => format!("{secs} 秒"),
+            Language::En => format!("{secs}s"),
+        }
+    }
+}
+
+pub fn error_auto_save_conflict(lang: Language, file: &str) -> String {
+    match lang {
+        Language::Zh => {
+            format!("自动保存已暂停：{file} 在磁盘上已被外部修改，您的草稿已保留在恢复日志中。")
+        }
+        Language::En => format!(
+            "Auto-save paused: {file} changed on disk externally. Your edits are preserved in crash recovery."
+        ),
+    }
+}
+
+pub fn recovery_prompt_description(
+    lang: Language,
+    untitled_count: usize,
+    clean_file_count: usize,
+    conflict_names: &[String],
+) -> String {
+    if !conflict_names.is_empty() {
+        let joined = conflict_names.join(match lang {
+            Language::Zh => "、",
+            Language::En => ", ",
+        });
+        return match lang {
+            Language::Zh => format!(
+                "检测到上次异常退出留下的未保存草稿。以下文件在磁盘上已被外部修改：{joined}。是否将恢复的修改应用到编辑器中？"
+            ),
+            Language::En => format!(
+                "Unsaved drafts were found after an unexpected exit. These files changed on disk externally: {joined}. Apply the recovered edits over the disk versions?"
+            ),
+        };
+    }
+    let total = untitled_count + clean_file_count;
+    match lang {
+        Language::Zh => format!(
+            "检测到上次异常退出，已恢复 {total} 份未保存草稿。您可以保留这些草稿继续编辑，或丢弃草稿。"
+        ),
+        Language::En => {
+            if total == 1 {
+                "Recovered 1 unsaved draft after an unexpected exit. Keep it to continue editing, or discard it.".to_owned()
+            } else {
+                format!(
+                    "Recovered {total} unsaved drafts after an unexpected exit. Keep them to continue editing, or discard them."
+                )
+            }
+        }
     }
 }
 
