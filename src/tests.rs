@@ -82,6 +82,7 @@ mod suite {
             scale: 2.0,
         };
         let mut state = State::default();
+        state.appearance.language = Language::Zh;
         state.open_document_in_tab(OpenDocument::file(
             TEST_SAMPLE.to_owned(),
             PathBuf::from("README.md"),
@@ -521,7 +522,9 @@ mod suite {
     fn new_document_from_empty_state_clears_errors() {
         let mut rt = runtime();
         close_active_tab_button(&mut rt);
-        rt.update(|s, _| s.error = Some("之前的错误".into()));
+        rt.update(|s, _| {
+            s.push_error(crate::error::AppError::open_dialog(&"previous error"));
+        });
         rt.frame(0.0);
         assert!(rt.find("error-bar").is_some());
 
@@ -530,7 +533,7 @@ mod suite {
         assert_eq!(open_document(&rt.state).edit.text, "");
         assert_eq!(open_document(&rt.state).path(), None);
         assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
-        assert_eq!(rt.state.error, None);
+        assert!(rt.state.errors.is_empty());
         assert!(rt.find("error-bar").is_none());
         assert!(rt.find("empty-state").is_none());
         assert!(rt.find("source-editor").is_some());
@@ -784,7 +787,7 @@ mod suite {
         let document = open_document(&s);
         assert_eq!(document.markdown_text(), "# Loaded\n");
         assert_eq!(document.path(), Some(path.as_path()));
-        assert_eq!(s.error, None);
+        assert!(s.errors.is_empty());
         assert_eq!(document.mode, DocumentMode::Preview);
     }
 
@@ -792,13 +795,16 @@ mod suite {
     fn load_file_errors_are_kept_without_losing_the_document() {
         let path = std::env::temp_dir().join(format!("mdx-missing-{}.md", std::process::id()));
         let mut s = State::default();
+        s.appearance.language = Language::Zh;
         open_blank_document(&mut s);
         let before = open_document(&s).markdown_text();
         load_file(&mut s, &path);
         let document = open_document(&s);
         assert_eq!(document.markdown_text(), before);
         assert_eq!(document.path(), None);
-        assert!(s.error.as_deref().is_some_and(|e| e.contains("无法读取")));
+        assert!(s.errors.items().iter().any(|item| {
+            crate::i18n::app_error_message(s.appearance.language, &item.error).contains("找不到")
+        }));
     }
 
     #[test]
@@ -965,7 +971,9 @@ mod suite {
 
     struct StubDefaultEditor {
         status: std::sync::Mutex<default_editor::DefaultEditorStatus>,
-        result: std::sync::Mutex<Result<default_editor::SetDefaultOutcome, String>>,
+        result: std::sync::Mutex<
+            Result<default_editor::SetDefaultOutcome, default_editor::DefaultEditorError>,
+        >,
     }
 
     struct StubDefaultEditorBackend(Arc<StubDefaultEditor>);
@@ -973,7 +981,7 @@ mod suite {
     impl StubDefaultEditor {
         fn new(
             status: default_editor::DefaultEditorStatus,
-            result: Result<default_editor::SetDefaultOutcome, String>,
+            result: Result<default_editor::SetDefaultOutcome, default_editor::DefaultEditorError>,
         ) -> Arc<Self> {
             Arc::new(Self {
                 status: std::sync::Mutex::new(status),
@@ -987,7 +995,9 @@ mod suite {
             *self.0.status.lock().unwrap()
         }
 
-        fn set_as_default(&self) -> Result<default_editor::SetDefaultOutcome, String> {
+        fn set_as_default(
+            &self,
+        ) -> Result<default_editor::SetDefaultOutcome, default_editor::DefaultEditorError> {
             let res = self.0.result.lock().unwrap().clone();
             if matches!(res, Ok(default_editor::SetDefaultOutcome::SetImmediately)) {
                 *self.0.status.lock().unwrap() = default_editor::DefaultEditorStatus::Default;
@@ -1015,7 +1025,9 @@ mod suite {
                 system_dark: false,
                 scale,
             };
-            let mut rt = Runtime::new(State::default(), view, vp, env);
+            let mut state = State::default();
+            state.appearance.language = Language::Zh;
+            let mut rt = Runtime::new(state, view, vp, env);
             rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
             let backend_stub = Arc::clone(&stub);
             *backend_stub.status.lock().unwrap() = default_editor::DefaultEditorStatus::NotDefault;
@@ -1099,9 +1111,12 @@ mod suite {
 
     #[test]
     fn settings_default_md_editor_handles_error_and_unsupported_states() {
+        let err = default_editor::DefaultEditorError::RegistryWrite {
+            detail: "access denied".to_owned(),
+        };
         let stub = StubDefaultEditor::new(
             default_editor::DefaultEditorStatus::NotDefault,
-            Err("access denied".to_owned()),
+            Err(err.clone()),
         );
         let mut rt = runtime();
         let backend_stub = Arc::clone(&stub);
@@ -1119,8 +1134,20 @@ mod suite {
         assert!(rt.find("set-default-md-editor").is_some());
         let feedback = element_info(&rt, "default-md-editor-feedback");
         assert_eq!(
-            feedback.text.as_deref(),
-            Some("无法设为默认编辑器：access denied")
+            feedback.label.as_deref(),
+            Some(crate::i18n::default_editor_error_message(
+                Language::Zh,
+                &err
+            ))
+            .as_deref()
+        );
+        assert!(
+            !feedback
+                .label
+                .as_deref()
+                .unwrap_or("")
+                .contains("access denied"),
+            "raw OS diagnostic must not appear in primary feedback headline"
         );
 
         *stub.status.lock().unwrap() = default_editor::DefaultEditorStatus::Unsupported;
@@ -1194,7 +1221,9 @@ mod suite {
         status_queue:
             std::sync::Mutex<std::collections::VecDeque<default_editor::DefaultEditorStatus>>,
         default_status: std::sync::Mutex<default_editor::DefaultEditorStatus>,
-        set_result: std::sync::Mutex<Result<default_editor::SetDefaultOutcome, String>>,
+        set_result: std::sync::Mutex<
+            Result<default_editor::SetDefaultOutcome, default_editor::DefaultEditorError>,
+        >,
         status_gate: Gate,
         set_gate: Gate,
         status_calls: std::sync::atomic::AtomicUsize,
@@ -1219,7 +1248,9 @@ mod suite {
             value
         }
 
-        fn set_as_default(&self) -> Result<default_editor::SetDefaultOutcome, String> {
+        fn set_as_default(
+            &self,
+        ) -> Result<default_editor::SetDefaultOutcome, default_editor::DefaultEditorError> {
             self.0
                 .set_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -5814,7 +5845,7 @@ mod suite {
             s.doc_save_worker.flush();
             assert!(s.apply_completed_document_saves(tx));
         });
-        assert!(rt.state.error.is_some());
+        assert!(!rt.state.errors.is_empty());
         assert!(rt.state.pending_after_save.is_none());
         assert!(matches!(
             rt.state.updater.phase,
@@ -7561,7 +7592,7 @@ mod suite {
         rt.state.flush_document_saves_sync();
         rt.update(|s, tx| {
             assert!(s.apply_completed_document_saves(tx));
-            assert!(s.error.is_some());
+            assert!(!s.errors.is_empty());
         });
         assert_eq!(std::fs::read_to_string(&path_b).unwrap(), "Content A\n");
 
@@ -9821,7 +9852,7 @@ let c = 3;
         assert!(!open_document(&rt.state).is_dirty());
         assert_eq!(open_document(&rt.state).edit.text, disk_v3);
 
-        // 4. Missing file on disk sets s.error without destroying current buffer.
+        // 4. Missing file on disk queues an error without destroying current buffer.
         let _ = std::fs::remove_file(&path);
         assert!(dispatch_key(
             &mut rt,
@@ -9830,11 +9861,11 @@ let c = 3;
                 mods: cmd_mods,
             },
         ));
-        assert!(rt.state.error.is_some());
+        assert!(!rt.state.errors.is_empty());
         assert_eq!(open_document(&rt.state).edit.text, disk_v3);
 
         // 5. Untitled document ignores reload gracefully without error.
-        rt.state.error = None;
+        rt.state.errors.clear();
         rt.update(|s, _| open_blank_document(s));
         rt.update(|s, _| {
             open_document_mut(s).edit.text = "draft".to_owned();
@@ -9846,7 +9877,7 @@ let c = 3;
                 mods: cmd_mods,
             },
         ));
-        assert!(rt.state.error.is_none());
+        assert!(rt.state.errors.is_empty());
         assert_eq!(open_document(&rt.state).edit.text, "draft");
     }
 
@@ -9906,7 +9937,7 @@ let c = 3;
         let reload_untitled = element_info(&rt, "action-reload");
         assert!(!reload_untitled.focusable);
         click(&mut rt, "action-reload");
-        assert!(rt.state.error.is_none());
+        assert!(rt.state.errors.is_empty());
     }
 
     #[test]
@@ -10905,9 +10936,9 @@ let c = 3;
         rt.update(|s, _| write_document_to_path(s, link_doc.clone()));
 
         assert!(
-            rt.state.error.is_none(),
+            rt.state.errors.is_empty(),
             "save should succeed: {:?}",
-            rt.state.error
+            rt.state.errors.items()
         );
         assert!(
             !canary.exists(),
@@ -13126,7 +13157,7 @@ let c = 3;
         load_file(&mut state, &path_a);
 
         assert_eq!(state.active, 0, "dirty tab should activate immediately");
-        assert!(state.error.is_none(), "no disk read error should occur");
+        assert!(state.errors.is_empty(), "no disk read error should occur");
         assert!(!state.doc_io_worker.has_worker(), "no worker job spawned");
         assert_eq!(state.doc_io_worker.jobs_completed(), jobs_before);
         assert_eq!(
@@ -13179,14 +13210,14 @@ let c = 3;
         let doc = state.active_document().expect("active doc");
         assert_eq!(doc.find_replace.matches.len(), 2);
         assert!(!doc.is_dirty());
-        assert!(state.error.is_none());
+        assert!(state.errors.is_empty());
 
-        // Read error on reload surfaces localized error_read_file without losing content.
+        // Read error on reload surfaces localized error without losing content.
         std::fs::remove_file(&path).expect("delete file");
         assert!(reload_tab_from_disk_force(&mut state, tab_id, &mut tx));
         state.doc_io_worker.flush();
         assert!(state.apply_completed_document_io(&mut tx));
-        assert!(state.error.is_some());
+        assert!(!state.errors.is_empty());
         assert_eq!(
             state
                 .active_document()
@@ -14052,7 +14083,7 @@ let c = 3;
             windows::canonicalize_count_on_current_thread(),
             before_missing
         );
-        assert!(state.error.is_some());
+        assert!(!state.errors.is_empty());
         assert!(state.pending_open_batches.is_empty());
     }
 
@@ -14442,12 +14473,16 @@ let c = 3;
     #[test]
     fn error_bar_exposes_alert_role_without_stealing_focus() {
         let mut rt = runtime();
-        rt.update(|s, _| s.error = Some("读取失败".into()));
+        let err = crate::error::AppError::open_dialog(&"dialog unavailable");
+        let expected = crate::i18n::app_error_message(Language::Zh, &err);
+        rt.update(|s, _| {
+            s.push_error(err);
+        });
         rt.frame(0.0);
 
         let bar = element_info(&rt, "error-bar");
         assert_eq!(bar.role, "alert");
-        assert_eq!(bar.label.as_deref(), Some("读取失败"));
+        assert_eq!(bar.label.as_deref(), Some(expected.as_str()));
         assert!(!bar.focusable);
         assert!(rt.find("error-bar-close").is_some());
     }
@@ -14694,7 +14729,9 @@ let c = 3;
         // Failed -> role("alert")
         let failed_stub = StubDefaultEditor::new(
             default_editor::DefaultEditorStatus::NotDefault,
-            Err("access denied".to_owned()),
+            Err(default_editor::DefaultEditorError::RegistryWrite {
+                detail: "access denied".to_owned(),
+            }),
         );
         let mut rt_err = runtime();
         let err_backend = Arc::clone(&failed_stub);
@@ -14773,10 +14810,13 @@ let c = 3;
         click(&mut rt, "update-restart-later");
 
         // Error dialog: alert banner.
+        let update_err = updater::UpdateError::Network {
+            detail: "network timeout".to_owned(),
+        };
         rt.update(|s, _| {
             s.updater.phase = updater::UpdatePhase::Failed {
                 release: release.clone(),
-                message: "network timeout".to_owned(),
+                error: update_err.clone(),
             };
             s.updater.dialog = Some(updater::UpdateDialogKind::Error);
         });
@@ -14784,7 +14824,14 @@ let c = 3;
 
         let err_box = element_info(&rt, "update-error-message");
         assert_eq!(err_box.role, "alert");
-        assert_eq!(err_box.label.as_deref(), Some("network timeout"));
+        assert_eq!(
+            err_box.label.as_deref(),
+            Some(crate::i18n::update_error_message(
+                rt.state.appearance.language,
+                &update_err
+            ))
+            .as_deref()
+        );
         assert!(!err_box.focusable);
     }
 
@@ -14976,7 +15023,13 @@ let c = 3;
                     OpenDocument::new(TEST_SAMPLE.to_owned(), DocumentOrigin::Untitled),
                 )];
                 s.active = 0;
-                s.error = Some("Sample error banner message at 200% text scale".to_owned());
+                let io_err =
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied");
+                s.push_error(crate::error::AppError::save_file(
+                    PathBuf::from("/tmp/sample-document.md"),
+                    &io_err,
+                    1,
+                ));
                 if let Some(doc) = s.active_document_mut() {
                     doc.open_find_replace(true, tx);
                 }
@@ -15575,7 +15628,12 @@ let c = 3;
         };
         let mut state = State::default();
         state.appearance.language = Language::En;
-        state.error = Some("Disk full".to_owned());
+        let disk_full_err = std::io::Error::new(std::io::ErrorKind::StorageFull, "Disk full");
+        state.push_error(crate::error::AppError::save_file(
+            PathBuf::from("/workspace/docs/guide.md"),
+            &disk_full_err,
+            1,
+        ));
         state.recent = vec![PathBuf::from("/workspace/docs/guide.md")];
         let mut rt = Runtime::new(state, view, DEFAULT_WINDOW_SIZE, env);
         rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
@@ -15649,7 +15707,7 @@ let c = 3;
 
         // 3. Document controls: task checkbox, outline toggle, code-lang trigger & picker, format, find/replace, block drag.
         rt.update(|s, _| {
-            s.error = None;
+            s.errors.clear();
             s.open_document_in_tab(OpenDocument::file(
                 "# Title\n\n- [ ] Buy milk\n\nAlpha beta gamma.\n\n```rust\nfn main() {}\n```\n"
                     .into(),
@@ -16506,7 +16564,10 @@ let c = 3;
         );
         s_err.doc_save_worker.flush();
         assert!(s_err.apply_completed_document_saves(&mut tx_err));
-        assert!(s_err.error.is_some(), "I/O error must surface error banner");
+        assert!(
+            !s_err.errors.is_empty(),
+            "I/O error must surface error banner"
+        );
         assert!(
             s_err.pending_after_save.is_none(),
             "pending close must be cancelled on I/O error"
@@ -17066,9 +17127,9 @@ let c = 3;
         });
         rt.frame(1.0 / 60.0);
         assert!(
-            rt.state.error.is_none(),
+            rt.state.errors.is_empty(),
             "unexpected error: {:?}",
-            rt.state.error
+            rt.state.errors.items()
         );
         let md = open_document(&rt.state).markdown_text();
         assert!(
@@ -17154,9 +17215,9 @@ let c = 3;
         });
         rt.frame(1.0 / 60.0);
         assert!(
-            rt.state.error.is_none(),
+            rt.state.errors.is_empty(),
             "unexpected error: {:?}",
-            rt.state.error
+            rt.state.errors.items()
         );
         let md = open_document(&rt.state).markdown_text();
         assert!(
@@ -17206,8 +17267,14 @@ let c = 3;
             "untitled document paste must not spawn background image-save worker"
         );
         assert_eq!(
-            rt.state.error.as_deref(),
-            Some(crate::i18n::strings(rt.state.appearance.language).paste_image_save_first)
+            rt.state.errors.items().first().map(|item| {
+                crate::i18n::app_error_message(rt.state.appearance.language, &item.error)
+            }),
+            Some(
+                crate::i18n::strings(rt.state.appearance.language)
+                    .paste_image_save_first
+                    .to_owned()
+            )
         );
         assert_eq!(open_document(&rt.state).markdown_text(), "Draft");
 
@@ -17238,7 +17305,7 @@ let c = 3;
         rt2.frame(1.0 / 60.0);
 
         assert!(
-            rt2.state.error.is_some(),
+            !rt2.state.errors.is_empty(),
             "expected localized error when assets directory cannot be created"
         );
         assert_eq!(
@@ -17284,7 +17351,7 @@ let c = 3;
                 poll_app(s, tx.clock(), tx);
             });
             rt.frame(1.0 / 60.0);
-            assert!(rt.state.error.is_none());
+            assert!(rt.state.errors.is_empty());
             assert_eq!(rt.state.tabs.len(), 1);
             assert_eq!(rt.state.tabs[0].id, 2);
         }
@@ -17325,7 +17392,7 @@ let c = 3;
                 poll_app(s, tx.clock(), tx);
             });
             rt.frame(1.0 / 60.0);
-            assert!(rt.state.error.is_none());
+            assert!(rt.state.errors.is_empty());
             assert_eq!(open_document(&rt.state).markdown_text(), "First\n");
         }
 
@@ -17372,7 +17439,7 @@ let c = 3;
                 poll_app(s, tx.clock(), tx);
             });
             rt.frame(1.0 / 60.0);
-            assert!(rt.state.error.is_none());
+            assert!(rt.state.errors.is_empty());
             assert_eq!(
                 open_document(&rt.state).markdown_text(),
                 "| A | B |\n|---|---|\n| r1a | r1b |\n"
@@ -21330,5 +21397,319 @@ Tail paragraph
                 "expected incremental splice p95 ({inc_p95:?}) to beat full rebuild p95 ({full_p95:?}) at scale={scale}"
             );
         }
+    }
+
+    #[test]
+    fn error_bar_shows_plain_language_headlines_details_and_recovery_actions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing_path = dir.path().join("missing-note.md");
+
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &missing_path));
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let bar = element_info(&rt, "error-bar");
+        assert_eq!(bar.role, "alert");
+        let headline = bar.label.as_deref().unwrap_or("");
+        assert!(
+            headline.contains("找不到") && headline.contains("missing-note.md"),
+            "expected plain-language Zh headline, got: {headline}"
+        );
+        assert!(
+            !headline.contains("os error") && !headline.contains("No such file"),
+            "raw OS diagnostic must not appear in primary headline: {headline}"
+        );
+
+        // Contextual recovery actions for ReadFile: Retry, Open Another File, Details, Dismiss.
+        assert!(rt.find("error-bar-retry").is_some());
+        assert!(rt.find("error-bar-open").is_some());
+        assert!(rt.find("error-bar-save-as").is_none());
+        assert!(rt.find("error-bar-details").is_some());
+        assert!(rt.find("error-bar-detail-text").is_none());
+        assert!(rt.find("error-bar-copy-details").is_none());
+
+        // Expanding Details reveals raw diagnostic text and Copy Details button.
+        click(&mut rt, "error-bar-details");
+        assert!(rt.state.errors.items()[0].details_expanded);
+        assert!(rt.find("error-bar-detail-text").is_some());
+        assert!(rt.find("error-bar-copy-details").is_some());
+
+        // Recreate the file and click Retry — succeeds and clears the error banner.
+        std::fs::write(&missing_path, "# Recovered\n").expect("write recovered file");
+        click(&mut rt, "error-bar-retry");
+        assert!(rt.state.errors.is_empty());
+        assert!(rt.find("error-bar").is_none());
+        assert_eq!(open_document(&rt.state).markdown_text(), "# Recovered\n");
+
+        // SaveFile error offers Retry and Save As; clicking Save As opens save dialog.
+        let tab_id = rt.state.active_tab().id;
+        rt.update(|s, _| {
+            let io_err = std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "permission denied (os error 13)",
+            );
+            s.push_error(crate::error::AppError::save_file(
+                missing_path.clone(),
+                &io_err,
+                tab_id,
+            ));
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let save_bar = element_info(&rt, "error-bar");
+        let save_headline = save_bar.label.as_deref().unwrap_or("");
+        assert!(
+            save_headline.contains("没有写入") && save_headline.contains("missing-note.md"),
+            "expected plain-language save error headline, got: {save_headline}"
+        );
+        assert!(
+            !save_headline.contains("os error 13"),
+            "raw OS error must not appear in save headline: {save_headline}"
+        );
+        assert!(rt.find("error-bar-retry").is_some());
+        assert!(rt.find("error-bar-save-as").is_some());
+        click(&mut rt, "error-bar-save-as");
+        assert!(
+            rt.file_dialog().is_some(),
+            "clicking Save As on save error banner must open save file dialog"
+        );
+        let alt_path = dir.path().join("saved-copy.md");
+        rt.resolve_file_dialog(Some(alt_path.clone())).unwrap();
+        rt.frame(0.0);
+        rt.state.flush_document_saves_sync();
+        rt.update(|s, tx| {
+            s.apply_completed_document_saves(tx);
+        });
+        rt.frame(0.0);
+        assert!(rt.state.errors.is_empty());
+        assert_eq!(std::fs::read_to_string(&alt_path).unwrap(), "# Recovered\n");
+    }
+
+    #[test]
+    fn error_queue_preserves_distinct_errors_deduplicates_and_caps_at_max() {
+        let mut rt = runtime();
+        let tab_id = rt.state.active_tab().id;
+        let io1 = std::io::Error::new(std::io::ErrorKind::NotFound, "not found a");
+        let io2 = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied b");
+        let err1 = crate::error::AppError::read_file(PathBuf::from("/tmp/a.md"), &io1, None, false);
+        let err2 = crate::error::AppError::save_file(PathBuf::from("/tmp/b.md"), &io2, tab_id);
+        let err3 = crate::error::AppError::open_dialog(&"dialog failed");
+        let err4 = crate::error::AppError::paste_image_requires_saved_doc(tab_id);
+
+        rt.update(|s, _| {
+            s.push_error(err1.clone());
+            s.push_error(err2.clone());
+            // Duplicate of err2 must not increase queue length.
+            s.push_error(err2.clone());
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.errors.items().len(), 2);
+        assert!(rt.find("error-bar").is_some());
+        assert!(rt.find("error-bar-1").is_some());
+
+        // Pushing 3rd and 4th distinct errors caps queue at MAX_ERROR_QUEUE (3).
+        rt.update(|s, _| {
+            s.push_error(err3);
+            s.push_error(err4);
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.errors.items().len(), crate::error::MAX_ERROR_QUEUE);
+
+        // Escape dismisses latest banner one at a time.
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        ));
+        assert_eq!(rt.state.errors.items().len(), 2);
+    }
+
+    #[test]
+    fn language_switch_dynamically_re_localizes_all_error_surfaces_and_plaintext_code_block() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc_path = dir.path().join("code.md");
+        let md = "```\nplain snippet\n```\n";
+
+        let err = default_editor::DefaultEditorError::RegistryWrite {
+            detail: "EACCES".to_owned(),
+        };
+        let stub = StubDefaultEditor::new(
+            default_editor::DefaultEditorStatus::NotDefault,
+            Err(err.clone()),
+        );
+        let update_err = updater::UpdateError::ChecksumMismatch {
+            detail: "sha256 mismatch".to_owned(),
+        };
+
+        let mut rt = runtime();
+        let backend_stub = Arc::clone(&stub);
+        let update_err_for_state = update_err.clone();
+        rt.update(move |s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.to_owned(), doc_path),
+            )];
+            s.active = 0;
+            s.default_editor_backend = Arc::new(StubDefaultEditorBackend(backend_stub));
+            let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "ENOENT");
+            s.push_error(crate::error::AppError::read_file(
+                PathBuf::from("/tmp/missing.md"),
+                &io_err,
+                None,
+                false,
+            ));
+            s.updater.phase = updater::UpdatePhase::Failed {
+                release: crate::scenes::scene_release_info(),
+                error: update_err_for_state,
+            };
+        });
+        rt.frame(0.0);
+
+        // 1. Unlabeled code block trigger shows localized Plaintext label in Zh, then En.
+        assert_eq!(
+            crate::code_lang::code_language_display(Some(""), Language::Zh),
+            "纯文本"
+        );
+        assert_eq!(
+            crate::code_lang::code_language_display(Some(""), Language::En),
+            "Plaintext"
+        );
+        let code_block_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        let trigger_key = format!("code-lang-{code_block_id}");
+        let zh_trigger = element_info(&rt, &trigger_key);
+        assert!(
+            zh_trigger.label.as_deref().unwrap_or("").contains("纯文本"),
+            "expected Zh plaintext code block trigger, got: {:?}",
+            zh_trigger.label
+        );
+
+        // 2. Error bar headline in Zh.
+        let zh_bar = element_info(&rt, "error-bar");
+        assert!(zh_bar.label.as_deref().unwrap_or("").contains("找不到"));
+
+        // Switch to English without recreating errors.
+        rt.update(|s, _| s.appearance.language = Language::En);
+        rt.frame(0.0);
+
+        let en_bar = element_info(&rt, "error-bar");
+        assert!(
+            en_bar
+                .label
+                .as_deref()
+                .unwrap_or("")
+                .contains("Could not find"),
+            "error bar must dynamically re-localize to En, got: {:?}",
+            en_bar.label
+        );
+        let en_trigger = element_info(&rt, &trigger_key);
+        assert!(
+            en_trigger
+                .label
+                .as_deref()
+                .unwrap_or("")
+                .contains("Plaintext"),
+            "unlabeled code block must dynamically re-localize to En, got: {:?}",
+            en_trigger.label
+        );
+
+        // 3. Default editor error in General settings dynamically re-localizes.
+        click(&mut rt, "settings-button");
+        click(&mut rt, "settings-nav-general");
+        settle_default_editor(&mut rt);
+        click(&mut rt, "set-default-md-editor");
+        settle_default_editor(&mut rt);
+        let en_feedback = element_info(&rt, "default-md-editor-feedback");
+        assert_eq!(
+            en_feedback.label.as_deref(),
+            Some(crate::i18n::default_editor_error_message(
+                Language::En,
+                &err
+            ))
+            .as_deref()
+        );
+        rt.update(|s, _| s.appearance.language = Language::Zh);
+        rt.frame(0.0);
+        let zh_feedback = element_info(&rt, "default-md-editor-feedback");
+        assert_eq!(
+            zh_feedback.label.as_deref(),
+            Some(crate::i18n::default_editor_error_message(
+                Language::Zh,
+                &err
+            ))
+            .as_deref()
+        );
+        click(&mut rt, "settings-close");
+
+        // 4. Updater error dialog dynamically re-localizes.
+        rt.update(|s, _| {
+            s.updater.dialog = Some(updater::UpdateDialogKind::Error);
+        });
+        rt.frame(0.0);
+        let zh_upd = element_info(&rt, "update-error-message");
+        assert_eq!(
+            zh_upd.label.as_deref(),
+            Some(crate::i18n::update_error_message(Language::Zh, &update_err)).as_deref()
+        );
+        rt.update(|s, _| s.appearance.language = Language::En);
+        rt.frame(0.0);
+        let en_upd = element_info(&rt, "update-error-message");
+        assert_eq!(
+            en_upd.label.as_deref(),
+            Some(crate::i18n::update_error_message(Language::En, &update_err)).as_deref()
+        );
+    }
+
+    #[test]
+    fn locale_detection_maps_zh_and_non_zh_and_persisted_config_overrides_default() {
+        assert_eq!(Language::from_locale("zh_CN.UTF-8"), Language::Zh);
+        assert_eq!(Language::from_locale("zh-Hans"), Language::Zh);
+        assert_eq!(Language::from_locale("ZH_TW"), Language::Zh);
+        assert_eq!(Language::from_locale("en_US.UTF-8"), Language::En);
+        assert_eq!(Language::from_locale("ja_JP.UTF-8"), Language::En);
+        assert_eq!(Language::from_locale("C.UTF-8"), Language::En);
+        assert_eq!(Language::from_locale("POSIX"), Language::En);
+        assert_eq!(Language::from_locale(""), Language::En);
+
+        // Precedence: LC_ALL > LC_MESSAGES > LANG > LANGUAGE.
+        assert_eq!(
+            Language::detect_from_env(|key| match key {
+                "LC_ALL" => Some("zh_CN.UTF-8".to_owned()),
+                "LANG" => Some("en_US.UTF-8".to_owned()),
+                _ => None,
+            }),
+            Some(Language::Zh)
+        );
+        assert_eq!(
+            Language::detect_from_env(|key| match key {
+                "LC_ALL" => Some("C.UTF-8".to_owned()),
+                "LANG" => Some("zh_TW.UTF-8".to_owned()),
+                _ => None,
+            }),
+            Some(Language::Zh)
+        );
+        assert_eq!(
+            Language::detect_from_env(|key| match key {
+                "LANG" => Some("en_US.UTF-8".to_owned()),
+                _ => None,
+            }),
+            Some(Language::En)
+        );
+        assert_eq!(Language::detect_from_env(|_| None), None);
+
+        // Persisted config.json with explicit language overrides system default.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        std::fs::write(&cfg_path, r#"{"language":"zh"}"#).expect("write zh config");
+        let loaded_zh = settings::load_config_from(&cfg_path).expect("loaded zh config");
+        assert_eq!(loaded_zh.language, Language::Zh);
+
+        std::fs::write(&cfg_path, r#"{"language":"en"}"#).expect("write en config");
+        let loaded_en = settings::load_config_from(&cfg_path).expect("loaded en config");
+        assert_eq!(loaded_en.language, Language::En);
     }
 }

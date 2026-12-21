@@ -297,5 +297,39 @@ pub(crate) fn app_scenes() -> &'static [SceneEntry] {
                 html_url: rel.html_url,
             });
         }),
+        ("error-banner", |s| {
+            load_scene_doc(s);
+            s.appearance.language = Language::Zh;
+            let tab_id = s.active_tab().id;
+            let io_err = std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Permission denied (os error 13)",
+            );
+            s.push_error(crate::error::AppError::save_file(
+                PathBuf::from("README.md"),
+                &io_err,
+                tab_id,
+            ));
+            if let Some(first_id) = s.errors.items().first().map(|item| item.id) {
+                s.errors.toggle_details(first_id);
+            }
+        }),
+        ("error-banner-en", |s| {
+            load_scene_doc(s);
+            s.appearance.language = Language::En;
+            let tab_id = s.active_tab().id;
+            let io_err = std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Permission denied (os error 13)",
+            );
+            s.push_error(crate::error::AppError::save_file(
+                PathBuf::from("README.md"),
+                &io_err,
+                tab_id,
+            ));
+            if let Some(first_id) = s.errors.items().first().map(|item| item.id) {
+                s.errors.toggle_details(first_id);
+            }
+        }),
     ]
 }
