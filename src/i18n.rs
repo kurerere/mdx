@@ -234,6 +234,12 @@ pub struct Strings {
     pub recent_files: &'static str,
     pub open_markdown_title: &'static str,
     pub save_markdown_title: &'static str,
+    pub export_html_title: &'static str,
+    pub export_pdf_title: &'static str,
+    pub export_html: &'static str,
+    pub export_pdf: &'static str,
+    pub open_in_browser: &'static str,
+    pub dismiss_notice: &'static str,
     pub all_files_filter: &'static str,
 
     pub appearance: &'static str,
@@ -298,6 +304,7 @@ pub struct Strings {
     pub inline_code: &'static str,
     pub link: &'static str,
     pub link_url: &'static str,
+    pub open_link: &'static str,
     pub apply: &'static str,
     pub remove: &'static str,
     pub paste_image_save_first: &'static str,
@@ -482,6 +489,12 @@ pub static ZH: Strings = Strings {
     recent_files: "最近打开",
     open_markdown_title: "打开 Markdown",
     save_markdown_title: "保存 Markdown",
+    export_html_title: "导出 HTML",
+    export_pdf_title: "导出 PDF",
+    export_html: "导出 HTML",
+    export_pdf: "导出 PDF",
+    open_in_browser: "在浏览器中打开",
+    dismiss_notice: "关闭提示",
     all_files_filter: "所有文件",
 
     appearance: "外观",
@@ -546,6 +559,7 @@ pub static ZH: Strings = Strings {
     inline_code: "行内代码",
     link: "链接",
     link_url: "链接地址",
+    open_link: "打开",
     apply: "应用",
     remove: "移除",
     paste_image_save_first: "请先保存文档后再粘贴剪贴板图片",
@@ -730,6 +744,12 @@ pub static EN: Strings = Strings {
     recent_files: "Recent Files",
     open_markdown_title: "Open Markdown",
     save_markdown_title: "Save Markdown",
+    export_html_title: "Export HTML",
+    export_pdf_title: "Export PDF",
+    export_html: "Export HTML",
+    export_pdf: "Export PDF",
+    open_in_browser: "Open in Browser",
+    dismiss_notice: "Dismiss notice",
     all_files_filter: "All Files",
 
     appearance: "Appearance",
@@ -794,6 +814,7 @@ pub static EN: Strings = Strings {
     inline_code: "Inline Code",
     link: "Link",
     link_url: "Link URL",
+    open_link: "Open",
     apply: "Apply",
     remove: "Remove",
     paste_image_save_first: "Save the document before pasting clipboard images",
@@ -1129,6 +1150,7 @@ pub fn app_error_message(lang: Language, error: &AppError) -> String {
                 "Could not create a new file in this folder. Please try again.".to_owned()
             }
         },
+        AppError::ExportDocument { path, error, .. } => error.localized_message(lang, path),
         AppError::AutoSaveConflict { path, .. } => {
             error_auto_save_conflict(lang, &display_file_name(path))
         }
@@ -1239,6 +1261,65 @@ pub fn default_editor_error_message(lang: Language, error: &DefaultEditorError) 
         (Language::En, DefaultEditorError::Other { .. }) => {
             "Could not set as default editor. Please try again.".to_owned()
         }
+    }
+}
+
+pub fn error_export_write_file(lang: Language, name: &str, err: &str) -> String {
+    match lang {
+        Language::Zh => format!("无法导出 {name}：{err}"),
+        Language::En => format!("Failed to export {name}: {err}"),
+    }
+}
+
+pub fn error_export_browser_launch(lang: Language, err: &str) -> String {
+    match lang {
+        Language::Zh => format!("无法启动浏览器以生成 PDF：{err}"),
+        Language::En => format!("Failed to launch browser for PDF export: {err}"),
+    }
+}
+
+pub fn error_export_browser_failed(lang: Language, code: Option<i32>, stderr: &str) -> String {
+    let detail = if stderr.is_empty() {
+        code.map(|c| format!("exit code {c}"))
+            .unwrap_or_else(|| "unknown error".to_owned())
+    } else {
+        stderr.chars().take(180).collect()
+    };
+    match lang {
+        Language::Zh => format!("PDF 导出失败（浏览器退出异常）：{detail}"),
+        Language::En => format!("PDF export failed (browser exited with error): {detail}"),
+    }
+}
+
+pub fn error_export_browser_timeout(lang: Language) -> String {
+    match lang {
+        Language::Zh => "PDF 导出超时：浏览器进程未在限定时间内完成".to_owned(),
+        Language::En => "PDF export timed out waiting for the browser process".to_owned(),
+    }
+}
+
+pub fn error_export_empty_output(lang: Language, name: &str) -> String {
+    match lang {
+        Language::Zh => format!("PDF 导出失败：未能生成有效的 {name}"),
+        Language::En => format!("PDF export failed: did not produce a valid {name}"),
+    }
+}
+
+pub fn export_succeeded_message(lang: Language, name: &str) -> String {
+    match lang {
+        Language::Zh => format!("已导出至 {name}"),
+        Language::En => format!("Exported to {name}"),
+    }
+}
+
+pub fn export_pdf_fallback_message(lang: Language, name: &str) -> String {
+    match lang {
+        Language::Zh => format!(
+            "未检测到 Chrome、Edge 或 Chromium，已生成可打印 HTML（{name}）。可在系统浏览器中打开并打印为 PDF。"
+        ),
+        Language::En => format!(
+            "No Chrome, Edge, or Chromium browser found. Generated print-ready HTML ({name}) — open it in your browser to save as PDF."
+        ),
     }
 }
 
@@ -1686,6 +1767,35 @@ pub fn recovery_prompt_description(
                     "Recovered {total} unsaved drafts after an unexpected exit. Keep them to continue editing, or discard them."
                 )
             }
+        }
+    }
+}
+
+pub fn word_count_pill_label(lang: Language, words: usize) -> String {
+    match lang {
+        Language::Zh => format!("{words} 字"),
+        Language::En => {
+            if words == 1 {
+                "1 word".to_owned()
+            } else {
+                format!("{words} words")
+            }
+        }
+    }
+}
+
+pub fn word_count_details(
+    lang: Language,
+    words: usize,
+    chars: usize,
+    reading_minutes: usize,
+) -> String {
+    match lang {
+        Language::Zh => format!("{words} 字 · {chars} 字符 · 预计阅读 {reading_minutes} 分钟"),
+        Language::En => {
+            let word_unit = if words == 1 { "word" } else { "words" };
+            let char_unit = if chars == 1 { "char" } else { "chars" };
+            format!("{words} {word_unit} · {chars} {char_unit} · {reading_minutes} min read")
         }
     }
 }
