@@ -12268,6 +12268,363 @@ let c = 3;
     }
 
     #[test]
+    fn open_external_paths_scaling_avoids_quadratic_ui_canonicalize() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+
+        let mut initial_files = Vec::new();
+        for i in 0..16 {
+            let p = dir.path().join(format!("existing-{i}.md"));
+            std::fs::write(&p, format!("# Existing {i}\n")).expect("write existing");
+            initial_files.push(p);
+        }
+        let mut new_files = Vec::new();
+        for i in 0..8 {
+            let p = dir.path().join(format!("new-{i}.md"));
+            std::fs::write(&p, format!("# New {i}\n")).expect("write new");
+            new_files.push(p);
+        }
+
+        let mut state = State {
+            force_async_doc_io: true,
+            ..Default::default()
+        };
+        state.load_config(cfg_path, None);
+        let mut tx = Tx::default();
+
+        // Opening the first batch when no tabs have cached canonical paths yet
+        // should perform zero UI-thread canonicalize calls.
+        let before_initial = windows::canonicalize_count_on_current_thread();
+        windows::open_external_paths(&mut state, &initial_files, &mut tx);
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_initial,
+            "initial open_external_paths with no open file tabs should not canonicalize on UI thread"
+        );
+        state.doc_io_worker.flush();
+        let before_apply_initial = windows::canonicalize_count_on_current_thread();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_apply_initial,
+            "apply_completed_document_io must not canonicalize on UI thread"
+        );
+        assert_eq!(state.tabs.len(), initial_files.len());
+        for tab in &state.tabs {
+            assert!(
+                tab.as_document()
+                    .and_then(OpenDocument::canonical_path)
+                    .is_some(),
+                "worker-opened documents should cache canonical_path"
+            );
+        }
+
+        // Opening N new files across T open tabs should canonicalize each
+        // incoming path at most once (O(N), not O(N * T)).
+        let before_new = windows::canonicalize_count_on_current_thread();
+        windows::open_external_paths(&mut state, &new_files, &mut tx);
+        let ui_canon_calls = windows::canonicalize_count_on_current_thread() - before_new;
+        assert!(
+            ui_canon_calls <= new_files.len(),
+            "expected at most {} UI-thread canonicalize calls, got {ui_canon_calls}",
+            new_files.len()
+        );
+        state.doc_io_worker.flush();
+        let before_apply_new = windows::canonicalize_count_on_current_thread();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_apply_new,
+            "open_document_in_tab via apply_completed_document_io must perform zero UI-thread canonicalize calls"
+        );
+        assert_eq!(state.tabs.len(), initial_files.len() + new_files.len());
+
+        // Re-opening already open files by exact raw path should perform zero UI-thread canonicalize calls.
+        let before_raw = windows::canonicalize_count_on_current_thread();
+        windows::open_external_paths(&mut state, &initial_files, &mut tx);
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_raw,
+            "raw-path deduplication must not canonicalize on UI thread"
+        );
+        assert_eq!(state.tabs.len(), initial_files.len() + new_files.len());
+
+        // Clean-tab load_file_with_persist_policy must check is_dirty before path matching
+        // and perform zero UI-thread canonicalize calls.
+        let extra = dir.path().join("extra.md");
+        std::fs::write(&extra, "# Extra\n").expect("write extra");
+        let before_clean_load = windows::canonicalize_count_on_current_thread();
+        assert!(load_file_with_persist_policy(
+            &mut state,
+            &extra,
+            OpenPersistPolicy::None
+        ));
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_clean_load,
+            "load_file_with_persist_policy with only clean tabs must not canonicalize on UI thread"
+        );
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(state.tabs.len(), initial_files.len() + new_files.len() + 1);
+    }
+
+    #[test]
+    fn canonical_path_deduplicates_aliases_and_symlinks_across_clean_and_dirty_tabs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).expect("create sub dir");
+
+        let real_doc = dir.path().join("note.md");
+        std::fs::write(&real_doc, "# Original\n").expect("write real doc");
+        let alias_doc = sub.join("..").join("note.md");
+
+        #[cfg(unix)]
+        let link_doc = {
+            let link = dir.path().join("note-link.md");
+            std::os::unix::fs::symlink(&real_doc, &link).expect("create symlink");
+            link
+        };
+
+        let mut state = State {
+            force_async_doc_io: true,
+            ..Default::default()
+        };
+        let mut tx = Tx::default();
+
+        // Open real_doc asynchronously so worker populates canonical_path.
+        assert!(load_file_with_persist_policy(
+            &mut state,
+            &real_doc,
+            OpenPersistPolicy::None
+        ));
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(
+            state.tabs[0]
+                .as_document()
+                .and_then(OpenDocument::canonical_path),
+            std::fs::canonicalize(&real_doc).ok().as_deref()
+        );
+
+        // open_external_paths with alias (and symlink on unix) deduplicates to the existing tab.
+        windows::open_external_paths(&mut state, std::slice::from_ref(&alias_doc), &mut tx);
+        assert_eq!(state.tabs.len(), 1);
+        #[cfg(unix)]
+        {
+            windows::open_external_paths(&mut state, std::slice::from_ref(&link_doc), &mut tx);
+            assert_eq!(state.tabs.len(), 1);
+        }
+
+        // Clean tab: load_file_with_persist_policy with alias reloads via worker with zero UI canonicalize.
+        std::fs::write(&real_doc, "# Disk Update\n").expect("update real doc");
+        let before_clean = windows::canonicalize_count_on_current_thread();
+        #[cfg(unix)]
+        let clean_target = &link_doc;
+        #[cfg(not(unix))]
+        let clean_target = &alias_doc;
+        assert!(load_file_with_persist_policy(
+            &mut state,
+            clean_target,
+            OpenPersistPolicy::None
+        ));
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_clean,
+            "clean-tab load_file_with_persist_policy must perform zero UI canonicalize calls"
+        );
+        state.doc_io_worker.flush();
+        let before_apply = windows::canonicalize_count_on_current_thread();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_apply,
+            "open_document_in_tab deduplication must perform zero UI canonicalize calls"
+        );
+        assert_eq!(state.tabs.len(), 1);
+        assert!(
+            state.tabs[0]
+                .as_document()
+                .unwrap()
+                .markdown_text()
+                .contains("Disk Update")
+        );
+
+        // Dirty tab: load_file_with_persist_policy with alias/symlink activates existing dirty tab
+        // immediately without enqueueing worker I/O and preserves unsaved edits.
+        {
+            let doc = state.tabs[0].as_document_mut().unwrap();
+            doc.mode = DocumentMode::Source;
+            doc.edit.text = "# Unsaved Edits\n".to_owned();
+            doc.edit_rev += 1;
+            doc.cached_dirty = true;
+        }
+        let other = dir.path().join("other.md");
+        std::fs::write(&other, "# Other\n").expect("write other");
+        assert!(load_file_with_persist_policy(
+            &mut state,
+            &other,
+            OpenPersistPolicy::None
+        ));
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(state.tabs.len(), 2);
+        assert_eq!(state.active, 1);
+
+        let jobs_before = state.doc_io_worker.jobs_completed();
+        let before_dirty = windows::canonicalize_count_on_current_thread();
+        assert!(load_file_with_persist_policy(
+            &mut state,
+            &alias_doc,
+            OpenPersistPolicy::None
+        ));
+        assert!(
+            windows::canonicalize_count_on_current_thread() - before_dirty <= 1,
+            "dirty-tab alias match should canonicalize incoming path at most once"
+        );
+        assert_eq!(state.active, 0, "should activate the dirty tab");
+        assert_eq!(state.tabs.len(), 2);
+        assert!(
+            !state.doc_io_worker.has_pending_or_in_flight(),
+            "dirty-tab activation must not enqueue disk I/O"
+        );
+        assert_eq!(state.doc_io_worker.jobs_completed(), jobs_before);
+        assert_eq!(
+            state.tabs[0].as_document().unwrap().markdown_text(),
+            "# Unsaved Edits\n"
+        );
+    }
+
+    #[test]
+    fn save_as_updates_cached_canonical_path_and_deduplicates_subsequent_opens() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).expect("create sub dir");
+
+        let saved_path = dir.path().join("saved.md");
+        let alias_path = sub.join("..").join("saved.md");
+
+        let mut state = State {
+            force_async_doc_io: true,
+            ..Default::default()
+        };
+        let mut tx = Tx::default();
+
+        // Start with an untitled document and save it to saved_path.
+        open_blank_document(&mut state);
+        {
+            let doc = state.tabs[0].as_document_mut().unwrap();
+            doc.edit.text = "# Saved Doc\n".to_owned();
+            doc.edit_rev += 1;
+            doc.cached_dirty = true;
+        }
+        let tab_id = state.tabs[0].id;
+        assert!(write_document_to_path_for_tab(
+            &mut state,
+            tab_id,
+            saved_path.clone()
+        ));
+        state.doc_save_worker.flush();
+        let before_apply = windows::canonicalize_count_on_current_thread();
+        assert!(state.apply_completed_document_saves(&mut tx));
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_apply,
+            "apply_completed_document_saves must not canonicalize on UI thread"
+        );
+        assert_eq!(
+            state.tabs[0]
+                .as_document()
+                .and_then(OpenDocument::canonical_path),
+            std::fs::canonicalize(&saved_path).ok().as_deref()
+        );
+
+        // Opening via alias deduplicates to the saved tab.
+        windows::open_external_paths(&mut state, std::slice::from_ref(&alias_path), &mut tx);
+        assert_eq!(state.tabs.len(), 1);
+
+        // Saving a second tab onto the alias path removes the duplicate tab with zero UI canonicalize.
+        open_blank_document(&mut state);
+        assert_eq!(state.tabs.len(), 2);
+        let second_tab_id = state.tabs[1].id;
+        {
+            let doc = state.tabs[1].as_document_mut().unwrap();
+            doc.edit.text = "# Overwritten\n".to_owned();
+            doc.edit_rev += 1;
+            doc.cached_dirty = true;
+        }
+        assert!(write_document_to_path_for_tab(
+            &mut state,
+            second_tab_id,
+            alias_path
+        ));
+        state.doc_save_worker.flush();
+        let before_dedup_save = windows::canonicalize_count_on_current_thread();
+        assert!(state.apply_completed_document_saves(&mut tx));
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_dedup_save,
+            "Save As duplicate-tab removal must not canonicalize on UI thread"
+        );
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(state.tabs[0].id, second_tab_id);
+        assert_eq!(
+            state.tabs[0]
+                .as_document()
+                .and_then(OpenDocument::canonical_path),
+            std::fs::canonicalize(&saved_path).ok().as_deref()
+        );
+    }
+
+    #[test]
+    fn reload_completion_uses_cached_canonical_path_with_zero_ui_canonicalize() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("reload.md");
+        std::fs::write(&file, "# V1\n").expect("write v1");
+
+        let mut state = State {
+            force_async_doc_io: true,
+            ..Default::default()
+        };
+        let mut tx = Tx::default();
+
+        assert!(load_file_with_persist_policy(
+            &mut state,
+            &file,
+            OpenPersistPolicy::None
+        ));
+        state.doc_io_worker.flush();
+        assert!(state.apply_completed_document_io(&mut tx));
+        let tab_id = state.tabs[0].id;
+
+        std::fs::write(&file, "# V2\n").expect("write v2");
+        assert!(reload_tab_from_disk_force(&mut state, tab_id, &mut tx));
+        state.doc_io_worker.flush();
+
+        let before_reload_apply = windows::canonicalize_count_on_current_thread();
+        assert!(state.apply_completed_document_io(&mut tx));
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_reload_apply,
+            "reload completion must not canonicalize on UI thread"
+        );
+        assert!(
+            state.tabs[0]
+                .as_document()
+                .unwrap()
+                .markdown_text()
+                .contains("V2")
+        );
+        assert_eq!(
+            state.tabs[0]
+                .as_document()
+                .and_then(OpenDocument::canonical_path),
+            std::fs::canonicalize(&file).ok().as_deref()
+        );
+    }
+
+    #[test]
     fn benchmark_preview_single_block_undo_redo_large_document() {
         let mut md = String::with_capacity(250_000);
         for i in 0..500 {

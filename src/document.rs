@@ -567,6 +567,7 @@ pub(crate) struct OpenDocument {
     pub(crate) saved_fingerprint: ContentFingerprint,
     pub(crate) line_ending: LineEnding,
     pub(crate) origin: DocumentOrigin,
+    pub(crate) canonical_path: Option<PathBuf>,
     pub(crate) mode: DocumentMode,
     pub(crate) outline_open: bool,
     pub(crate) expanded_code: Vec<u64>,
@@ -652,6 +653,7 @@ impl OpenDocument {
             saved_fingerprint,
             line_ending,
             origin,
+            canonical_path: None,
             mode,
             outline_open: false,
             expanded_code: Vec::new(),
@@ -4361,11 +4363,31 @@ impl OpenDocument {
         Self::new_with_text_scale(contents, DocumentOrigin::File(path), text_scale)
     }
 
+    pub(crate) fn file_with_canonical_path(
+        contents: String,
+        path: PathBuf,
+        canonical_path: Option<PathBuf>,
+        text_scale: f32,
+    ) -> Self {
+        let mut doc = Self::file_with_text_scale(contents, path, text_scale);
+        doc.canonical_path = canonical_path;
+        doc
+    }
+
+    pub(crate) fn set_file_path(&mut self, path: PathBuf, canonical_path: Option<PathBuf>) {
+        self.origin = DocumentOrigin::File(path);
+        self.canonical_path = canonical_path;
+    }
+
     pub(crate) fn path(&self) -> Option<&Path> {
         match &self.origin {
             DocumentOrigin::File(path) => Some(path.as_path()),
             DocumentOrigin::Untitled => None,
         }
+    }
+
+    pub(crate) fn canonical_path(&self) -> Option<&Path> {
+        self.canonical_path.as_deref()
     }
 
     pub(crate) fn title(&self, lang: Language) -> String {
