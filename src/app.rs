@@ -187,6 +187,7 @@ pub(crate) enum UnsavedConfirmAction {
     CloseTabsToRight(u64),
     CloseWindow,
     QuitApp,
+    RestartForUpdate,
     ReloadTab(u64),
 }
 
@@ -1420,6 +1421,17 @@ impl State {
             .any(|tab| tab.as_document().is_some_and(OpenDocument::is_dirty))
     }
 
+    pub(crate) fn has_unsaved_documents_any_window(&self) -> bool {
+        (self.is_window_open(&self.loaded_window) && self.has_unsaved_documents())
+            || self.other_windows.iter().any(|(key, slot)| {
+                self.is_window_open(key)
+                    && slot
+                        .tabs
+                        .iter()
+                        .any(|tab| tab.as_document().is_some_and(OpenDocument::is_dirty))
+            })
+    }
+
     fn snapshot_config(&self) -> settings::PersistedConfig {
         settings::PersistedConfig {
             theme: self.appearance.theme,
@@ -2059,6 +2071,12 @@ impl State {
     pub(crate) fn open_updater_indicator_dialog(&mut self, tx: &mut Tx) {
         self.settings = None;
         self.clear_overlay_focus(OverlayKind::Settings);
+        if matches!(
+            self.updater.phase,
+            updater::UpdatePhase::ReadyToRestart { .. }
+        ) {
+            self.reconcile_all_dirty_flags();
+        }
         self.push_overlay_focus(OverlayKind::UpdaterDialog, "update-indicator", true);
         self.updater.open_indicator_dialog(tx);
     }
@@ -2345,9 +2363,9 @@ impl State {
                     Vec::new()
                 }
             }
-            UnsavedConfirmAction::CloseWindow | UnsavedConfirmAction::QuitApp => {
-                self.tabs.iter().map(|t| t.id).collect()
-            }
+            UnsavedConfirmAction::CloseWindow
+            | UnsavedConfirmAction::QuitApp
+            | UnsavedConfirmAction::RestartForUpdate => self.tabs.iter().map(|t| t.id).collect(),
             UnsavedConfirmAction::ReloadTab(id) => self
                 .tabs
                 .iter()
@@ -2947,7 +2965,10 @@ impl State {
     }
 
     pub(crate) fn reconcile_dirty_flags_for(&mut self, action: UnsavedConfirmAction) {
-        if matches!(action, UnsavedConfirmAction::QuitApp) {
+        if matches!(
+            action,
+            UnsavedConfirmAction::QuitApp | UnsavedConfirmAction::RestartForUpdate
+        ) {
             self.reconcile_all_dirty_flags();
             return;
         }
@@ -2967,7 +2988,10 @@ impl State {
     }
 
     pub(crate) fn dirty_tabs_for(&self, action: UnsavedConfirmAction) -> Vec<u64> {
-        if matches!(action, UnsavedConfirmAction::QuitApp) {
+        if matches!(
+            action,
+            UnsavedConfirmAction::QuitApp | UnsavedConfirmAction::RestartForUpdate
+        ) {
             let mut ids = Vec::new();
             if self.is_window_open(&self.loaded_window) {
                 ids.extend(
@@ -3428,6 +3452,12 @@ pub(crate) fn execute_close_action_force(s: &mut State, action: UnsavedConfirmAc
             s.pending_after_save = None;
             s.persist_config();
             tx.quit();
+        }
+        UnsavedConfirmAction::RestartForUpdate => {
+            s.unsaved_confirm = None;
+            s.pending_after_save = None;
+            s.clear_overlay_focus(OverlayKind::UnsavedConfirm);
+            updater::confirm_restart(s, tx);
         }
         UnsavedConfirmAction::ReloadTab(id) => {
             reload_tab_from_disk_force(s, id, tx);
