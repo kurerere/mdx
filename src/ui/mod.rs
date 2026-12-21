@@ -179,14 +179,7 @@ pub(crate) fn markdown_style(k: &Kit, width: f32) -> MarkdownStyle {
         .code_margin(12.0, 22.0)
 }
 
-pub(crate) fn document_area(
-    s: &State,
-    document: &OpenDocument,
-    tab_id: u64,
-    lang: Language,
-    k: &Kit,
-    cx: &Cx<State>,
-) -> El {
+pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>) -> El {
     let [body_w, body_h] = cx.layout_size("document-body").unwrap_or([
         DEFAULT_WINDOW_WIDTH,
         DEFAULT_WINDOW_HEIGHT - scaled_titlebar_height(k.text_scale()) - 1.0,
@@ -198,7 +191,7 @@ pub(crate) fn document_area(
     } else {
         OUTLINE_DRAWER_SPRING
     };
-    let slot_w = if document.outline_open {
+    let slot_w = if s.sidebar_open {
         outline_w + OUTLINE_DIVIDER_WIDTH
     } else {
         0.0
@@ -212,7 +205,7 @@ pub(crate) fn document_area(
         .h_full()
         .clip_soft(0.0)
         .motion(drawer_spring);
-    if document.outline_open {
+    if s.sidebar_open {
         let drawer_transition = if dragging_outline || cx.is_reduced_motion() {
             Transition::none()
         } else {
@@ -231,26 +224,14 @@ pub(crate) fn document_area(
                 .h_full()
                 .motion(drawer_spring)
                 .transition(drawer_transition)
-                .child(outline_panel(
-                    &document.cached_headings,
-                    tab_id,
-                    document.structure_rev,
-                    outline_w,
-                    body_w,
-                    lang,
-                    k,
-                ))
+                .child(outline_panel(s, outline_w, body_w, lang, k))
                 .child(vertical_rule(k).key("outline-divider")),
         );
     }
 
-    let mut body = row()
-        .key("document-body")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .child(outline_slot)
-        .child(match document.mode {
+    let tab_id = s.active_tab().id;
+    let main_pane = if let Some(document) = s.active_document() {
+        match document.mode {
             DocumentMode::Preview => {
                 preview_content(document, tab_id, lang, k, pane_w, drawer_spring)
             }
@@ -262,8 +243,19 @@ pub(crate) fn document_area(
                 drawer_spring,
                 cx.is_reduced_motion(),
             ),
-        });
-    if document.outline_open {
+        }
+    } else {
+        empty_state(s, k)
+    };
+
+    let mut body = row()
+        .key("document-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(outline_slot)
+        .child(main_pane);
+    if s.sidebar_open {
         body = body.child(outline_resize_handle(
             outline_w,
             body_w,
@@ -273,7 +265,8 @@ pub(crate) fn document_area(
             lang,
             k,
         ));
-    } else if document.mode == DocumentMode::Preview
+    } else if let Some(document) = s.active_document()
+        && document.mode == DocumentMode::Preview
         && !document.cached_headings.is_empty()
         && pane_w >= 960.0
     {
@@ -289,13 +282,15 @@ pub(crate) fn document_area(
             k,
         ));
     }
-    body = body
-        .child(outline_toggle(s, document, lang, k))
-        .child(mode_toggle(s, document, lang, k))
-        .child(document_action_rail(s, document, lang, k))
-        .child(word_count_pill(document, lang, k));
-    if document.find_replace.open {
-        body = body.child(crate::find_replace::find_replace_bar(document, lang, k));
+    body = body.child(outline_toggle(s, lang, k));
+    if let Some(document) = s.active_document() {
+        body = body
+            .child(mode_toggle(s, document, lang, k))
+            .child(document_action_rail(s, document, lang, k))
+            .child(word_count_pill(document, lang, k));
+        if document.find_replace.open {
+            body = body.child(crate::find_replace::find_replace_bar(document, lang, k));
+        }
     }
     if dragging_outline {
         body = body.child(
@@ -479,18 +474,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(config_alert_bar(alert, s.appearance.language, &k))
             .child(horizontal_rule(&k));
     }
-    let content = if let Some(document) = s.active_document() {
-        document_area(
-            s,
-            document,
-            s.active_tab().id,
-            s.appearance.language,
-            &k,
-            cx,
-        )
-    } else {
-        empty_state(s, &k)
-    };
+    let content = workspace_body(s, s.appearance.language, &k, cx);
     let mut base = root.child(content).child(settings_button(s, &k));
     if s.active_document().is_none() {
         base = base.on_drop_hover(|s: &mut State, over, tx| {
@@ -566,7 +550,9 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 }
                 return;
             }
-            if let Some(path) = files.first() {
+            if let Some(dir) = files.iter().find(|p| p.is_dir()) {
+                s.open_folder(dir);
+            } else if let Some(path) = files.first() {
                 load_file(s, path);
             }
         })
