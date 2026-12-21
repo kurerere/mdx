@@ -110,82 +110,84 @@ fn rich_unfocused_field(
             }
         })
         .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
-            if d.phase != Phase::Down {
+            if !OpenDocument::is_primary_drag_down(d, false, tx) {
                 return;
             }
             let (sans, mono) = s.appearance.font_families();
-            if let Some(doc) = s.active_document_mut() {
-                let caret = doc
-                    .blocks
-                    .with_block_by_id(block_id, doc.focused_block, |b| {
-                        b.rich_edit().map(|edit| {
-                            hit_test_rich_edit(
-                                edit,
-                                font_style,
-                                rich_style,
-                                Align::Start,
-                                false,
-                                &sans,
-                                &mono,
-                                d.w,
-                                d.h,
-                                d.start_x,
-                                d.start_y,
-                            )
-                        })
+            let Some(doc) = s.active_document_mut() else {
+                tx.live_only();
+                return;
+            };
+            let caret = doc
+                .blocks
+                .with_block_by_id(block_id, doc.focused_block, |b| {
+                    b.rich_edit().map(|edit| {
+                        hit_test_rich_edit(
+                            edit,
+                            font_style,
+                            rich_style,
+                            Align::Start,
+                            false,
+                            &sans,
+                            &mono,
+                            d.w,
+                            d.h,
+                            d.start_x,
+                            d.start_y,
+                        )
                     })
-                    .flatten()
-                    .unwrap_or(usize::MAX);
-                if d.press_mods().shift
-                    && let Some(anchor) = doc.shift_anchor()
-                {
-                    if anchor.block_id != block_id {
-                        doc.selection = Some(selection::PreviewSelection::Blocks(
-                            selection::MultiBlockSelection {
-                                anchor,
-                                focus: selection::DocPoint {
-                                    block_id,
-                                    offset: caret,
-                                },
+                })
+                .flatten()
+                .unwrap_or(usize::MAX);
+            if d.press_mods().shift
+                && let Some(anchor) = doc.shift_anchor()
+            {
+                if anchor.block_id != block_id {
+                    doc.selection = Some(selection::PreviewSelection::Blocks(
+                        selection::MultiBlockSelection {
+                            anchor,
+                            focus: selection::DocPoint {
+                                block_id,
+                                offset: caret,
                             },
-                        ));
-                        doc.selection_drag = None;
-                        doc.clear_editor_focus();
-                        tx.blur();
-                        return;
-                    }
-                    doc.focus_rich_block(block_id, None);
-                    if let Some(EditorBlock::Rich { edit, .. }) =
-                        doc.blocks.materialize_by_id_mut(block_id)
-                    {
-                        let a = edit
-                            .text
-                            .floor_char_boundary(anchor.offset.min(edit.text.len()));
-                        let f = edit.text.floor_char_boundary(caret.min(edit.text.len()));
-                        edit.set_selection(a, f);
-                        edit.focused = true;
-                    }
-                    doc.bump_block_rev(block_id);
-                    tx.focus(format!("rich-block-{block_id}"), false);
+                        },
+                    ));
+                    doc.selection_drag = None;
+                    doc.clear_editor_focus();
+                    tx.blur();
                     return;
                 }
-                let start_window = doc
-                    .rich_field_window_rect(block_id)
-                    .map_or([d.start_x, d.start_y], |r| {
-                        [r[0] + d.start_x, r[1] + d.start_y]
-                    });
-                doc.focus_rich_block(block_id, Some(caret));
-                doc.selection_drag = Some(selection::SelectionDrag::Rich {
-                    anchor: selection::DocPoint {
-                        block_id,
-                        offset: caret,
-                    },
-                    start_window,
-                    active_multi: false,
-                });
+                doc.focus_rich_block(block_id, None);
+                if let Some(EditorBlock::Rich { edit, .. }) =
+                    doc.blocks.materialize_by_id_mut(block_id)
+                {
+                    let a = edit
+                        .text
+                        .floor_char_boundary(anchor.offset.min(edit.text.len()));
+                    let f = edit.text.floor_char_boundary(caret.min(edit.text.len()));
+                    edit.set_selection(a, f);
+                    edit.focused = true;
+                }
                 doc.bump_block_rev(block_id);
                 tx.focus(format!("rich-block-{block_id}"), false);
+                return;
             }
+            let start_window = doc
+                .rich_field_window_rect(block_id)
+                .map_or([d.start_x, d.start_y], |r| {
+                    [r[0] + d.start_x, r[1] + d.start_y]
+                });
+            doc.focus_rich_block(block_id, Some(caret));
+            doc.selection_drag = Some(selection::SelectionDrag::Rich {
+                anchor: selection::DocPoint {
+                    block_id,
+                    offset: caret,
+                },
+                start_window,
+                active_multi: false,
+            });
+            doc.bump_block_rev(block_id);
+            tx.focus(format!("rich-block-{block_id}"), false);
         });
     let valid_highlight = selection.and_then(|(sa, sb)| {
         let len = edit.text.len();
@@ -1734,6 +1736,8 @@ pub(crate) fn markdown_document(
                                     .on_drag(move |s: &mut State, d: &mut Drag, tx| {
                                         if let Some(doc) = s.active_document_mut() {
                                             doc.atomic_drag_start(block_id, d, tx);
+                                        } else {
+                                            tx.live_only();
                                         }
                                     })
                                     .child(horizontal_rule(&row_kit)),
@@ -1746,6 +1750,8 @@ pub(crate) fn markdown_document(
                                         .on_drag(move |s: &mut State, d: &mut Drag, tx| {
                                             if let Some(doc) = s.active_document_mut() {
                                                 doc.atomic_drag_start(block_id, d, tx);
+                                            } else {
+                                                tx.live_only();
                                             }
                                         })
                                         .child(
@@ -1969,17 +1975,16 @@ pub(crate) fn preview_content(
                                         start_window,
                                         active_multi,
                                     });
-                                    doc.selection = Some(selection::PreviewSelection::Blocks(
-                                        selection::MultiBlockSelection {
-                                            anchor,
-                                            focus: target,
-                                        },
-                                    ));
-                                    if doc.focused_block.is_some() {
-                                        doc.clear_editor_focus();
-                                        tx.blur();
-                                    }
-                                    tx.clear_text_selection();
+                                    doc.apply_drag_selection(
+                                        selection::PreviewSelection::Blocks(
+                                            selection::MultiBlockSelection {
+                                                anchor,
+                                                focus: target,
+                                            },
+                                        ),
+                                        true,
+                                        tx,
+                                    );
                                     return;
                                 }
                                 if let Some(EditorBlock::Rich { edit, .. }) =
@@ -2033,20 +2038,19 @@ pub(crate) fn preview_content(
                                             start_window,
                                             active_multi: true,
                                         });
-                                    doc.selection = Some(selection::PreviewSelection::Blocks(
-                                        selection::MultiBlockSelection {
-                                            anchor: selection::DocPoint {
-                                                block_id,
-                                                offset: 1,
+                                    doc.apply_drag_selection(
+                                        selection::PreviewSelection::Blocks(
+                                            selection::MultiBlockSelection {
+                                                anchor: selection::DocPoint {
+                                                    block_id,
+                                                    offset: 1,
+                                                },
+                                                focus: target,
                                             },
-                                            focus: target,
-                                        },
-                                    ));
-                                    if doc.focused_block.is_some() {
-                                        doc.clear_editor_focus();
-                                        tx.blur();
-                                    }
-                                    tx.clear_text_selection();
+                                        ),
+                                        true,
+                                        tx,
+                                    );
                                     return;
                                 }
                                 if let Some((tr, tc, cell_rect)) =
@@ -2062,18 +2066,17 @@ pub(crate) fn preview_content(
                                                 start_window,
                                                 crossed_cell,
                                             });
-                                        doc.selection =
-                                            Some(selection::PreviewSelection::TableCells(
+                                        doc.apply_drag_selection(
+                                            selection::PreviewSelection::TableCells(
                                                 selection::TableCellSelection {
                                                     block_id,
                                                     anchor: anchor_cell,
                                                     focus: (tr, tc),
                                                 },
-                                            ));
-                                        if doc.focused_block.is_some() {
-                                            doc.clear_editor_focus();
-                                            tx.blur();
-                                        }
+                                            ),
+                                            false,
+                                            tx,
+                                        );
                                         return;
                                     }
                                     let cur_off = doc.hit_test_table_cell_offset(
@@ -2139,20 +2142,19 @@ pub(crate) fn preview_content(
                                             start_window,
                                             active_multi,
                                         });
-                                    doc.selection = Some(selection::PreviewSelection::Blocks(
-                                        selection::MultiBlockSelection {
-                                            anchor: selection::DocPoint {
-                                                block_id,
-                                                offset: 1,
+                                    doc.apply_drag_selection(
+                                        selection::PreviewSelection::Blocks(
+                                            selection::MultiBlockSelection {
+                                                anchor: selection::DocPoint {
+                                                    block_id,
+                                                    offset: 1,
+                                                },
+                                                focus: target,
                                             },
-                                            focus: target,
-                                        },
-                                    ));
-                                    if doc.focused_block.is_some() {
-                                        doc.clear_editor_focus();
-                                        tx.blur();
-                                    }
-                                    tx.clear_text_selection();
+                                        ),
+                                        true,
+                                        tx,
+                                    );
                                     return;
                                 }
                                 tx.live_only();

@@ -16312,4 +16312,309 @@ let c = 3;
             "expected linear rebuild ({after_elapsed:?}) to beat reverse insert loop ({before_elapsed:?})"
         );
     }
+
+    #[test]
+    fn preview_multi_block_drag_rebuilds_scale_with_selection_changes() {
+        let md = "First paragraph for drag test.\n\nSecond paragraph with plenty of characters.\n\nThird paragraph at the bottom.\n";
+        let path = temp_markdown("drag-rebuilds-multi-block", md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let (id0, id1, id2) = {
+            let doc = open_document(&rt.state);
+            (
+                doc.blocks.id_at(0).unwrap(),
+                doc.blocks.id_at(1).unwrap(),
+                doc.blocks.id_at(2).unwrap(),
+            )
+        };
+        let r0 = element_rect(&mut rt, &format!("rich-block-{id0}"));
+        let r1 = element_rect(&mut rt, &format!("rich-block-{id1}"));
+        let r2 = element_rect(&mut rt, &format!("rich-block-{id2}"));
+
+        // Start drag on paragraph 0 and let initial focus frame settle.
+        rt.pointer_down(r0[0] + 20.0, r0[1] + r0[3] * 0.5);
+        rt.frame(1.0 / 60.0);
+
+        // Cross into paragraph 1 -> clears focus + updates selection.
+        reset_view_rebuild_count();
+        let p1_x = r1[0] + 40.0;
+        let p1_y = r1[1] + r1[3] * 0.5;
+        rt.pointer_move(p1_x, p1_y);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let b1_rebuilds = view_rebuild_count();
+        assert!(
+            (1..=3).contains(&b1_rebuilds),
+            "crossing into block 1 should trigger bounded view rebuilds (selection + blur), got {b1_rebuilds}"
+        );
+        let sel_after_b1 = open_document(&rt.state)
+            .selection
+            .expect("multi-block selection active");
+
+        // 24 sub-character pointer moves at the same target point -> 0 full view() rebuilds.
+        reset_view_rebuild_count();
+        for i in 0..24 {
+            let jitter = if i % 2 == 0 { 0.01 } else { -0.01 };
+            rt.pointer_move(p1_x + jitter, p1_y + jitter);
+            rt.frame(0.001);
+        }
+        assert_eq!(
+            open_document(&rt.state).selection,
+            Some(sel_after_b1),
+            "sub-character jitter should keep the same target DocPoint"
+        );
+        assert_eq!(
+            view_rebuild_count(),
+            0,
+            "unchanged multi-block pointer moves must schedule zero view rebuilds"
+        );
+
+        // Cross into paragraph 2 -> 1 selection change (already unfocused), 1 full view() rebuild.
+        reset_view_rebuild_count();
+        let p2_x = r2[0] + 40.0;
+        let p2_y = r2[1] + r2[3] * 0.5;
+        rt.pointer_move(p2_x, p2_y);
+        rt.frame(0.001);
+        assert_eq!(
+            view_rebuild_count(),
+            1,
+            "crossing into block 2 should trigger exactly one view rebuild"
+        );
+
+        // 24 more unchanged moves -> 0 full view() rebuilds.
+        reset_view_rebuild_count();
+        for i in 0..24 {
+            let jitter = if i % 2 == 0 { 0.01 } else { -0.01 };
+            rt.pointer_move(p2_x + jitter, p2_y + jitter);
+            rt.frame(0.001);
+        }
+        assert_eq!(
+            view_rebuild_count(),
+            0,
+            "unchanged moves in block 2 must schedule zero view rebuilds"
+        );
+
+        // pointer_up release -> 0 full view() rebuilds.
+        reset_view_rebuild_count();
+        rt.pointer_up(p2_x, p2_y);
+        rt.frame(0.001);
+        assert_eq!(
+            view_rebuild_count(),
+            0,
+            "release after multi-block drag must schedule zero view rebuilds"
+        );
+    }
+
+    #[test]
+    fn preview_multi_cell_table_drag_rebuilds_scale_with_cell_changes() {
+        let md = "| H1 | H2 |\n|:--|:--|\n| a1 | b1 |\n| a2 | b2 |\n";
+        let path = temp_markdown("drag-rebuilds-table-cells", md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let tid = open_document(&rt.state).blocks.id_at(0).unwrap();
+        let w00 = element_rect(&mut rt, &format!("table-{tid}-wrap-0-0"));
+        let w11 = element_rect(&mut rt, &format!("table-{tid}-wrap-1-1"));
+        let w21 = element_rect(&mut rt, &format!("table-{tid}-wrap-2-1"));
+
+        rt.pointer_down(w00[0] + w00[2] * 0.5, w00[1] + w00[3] * 0.5);
+        rt.frame(0.001);
+
+        // Cross into cell (1, 1) -> clears focus + updates selection.
+        reset_view_rebuild_count();
+        let c11_x = w11[0] + w11[2] * 0.5;
+        let c11_y = w11[1] + w11[3] * 0.5;
+        rt.pointer_move(c11_x, c11_y);
+        rt.frame(0.001);
+        rt.frame(0.001);
+        let c11_rebuilds = view_rebuild_count();
+        assert!(
+            (1..=3).contains(&c11_rebuilds),
+            "crossing into cell (1, 1) should trigger bounded view rebuilds (selection + blur), got {c11_rebuilds}"
+        );
+        assert_eq!(
+            open_document(&rt.state).selection,
+            Some(selection::PreviewSelection::TableCells(
+                selection::TableCellSelection {
+                    block_id: tid,
+                    anchor: (0, 0),
+                    focus: (1, 1),
+                }
+            ))
+        );
+
+        // 24 pointer moves inside cell (1, 1) -> 0 rebuilds.
+        reset_view_rebuild_count();
+        for i in 0..24 {
+            let dx = ((i % 5) as f32 - 2.0) * 1.5;
+            let dy = ((i % 3) as f32 - 1.0) * 1.0;
+            rt.pointer_move(c11_x + dx, c11_y + dy);
+            rt.frame(0.001);
+        }
+        assert_eq!(
+            view_rebuild_count(),
+            0,
+            "moving within the same selected table cell must schedule zero view rebuilds"
+        );
+
+        // Cross into cell (2, 1) -> 1 rebuild (already unfocused).
+        reset_view_rebuild_count();
+        let c21_x = w21[0] + w21[2] * 0.5;
+        let c21_y = w21[1] + w21[3] * 0.5;
+        rt.pointer_move(c21_x, c21_y);
+        rt.frame(0.001);
+        assert_eq!(
+            view_rebuild_count(),
+            1,
+            "crossing into cell (2, 1) should trigger one view rebuild"
+        );
+
+        // 24 pointer moves inside cell (2, 1) -> 0 rebuilds.
+        reset_view_rebuild_count();
+        for i in 0..24 {
+            let dx = ((i % 5) as f32 - 2.0) * 1.5;
+            rt.pointer_move(c21_x + dx, c21_y);
+            rt.frame(0.001);
+        }
+        assert_eq!(
+            view_rebuild_count(),
+            0,
+            "moving within cell (2, 1) must schedule zero view rebuilds"
+        );
+
+        // pointer_up -> 0 rebuilds.
+        reset_view_rebuild_count();
+        rt.pointer_up(c21_x, c21_y);
+        rt.frame(0.001);
+        assert_eq!(
+            view_rebuild_count(),
+            0,
+            "release after multi-cell drag must schedule zero view rebuilds"
+        );
+    }
+
+    #[test]
+    fn preview_atomic_block_drags_gate_unchanged_moves_and_release() {
+        let md = "```rust\nlet x = 1;\n```\n\n---\n\n<div>html block</div>\n\nTrailing paragraph for atomic drag.\n";
+        let path = temp_markdown("drag-rebuilds-atomic-blocks", md);
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            load_file(s, &path);
+            if let Some(doc) = s.active_document_mut()
+                && let Some(id_html) = doc.blocks.id_at(2)
+                && let Some(EditorBlock::Html { raw, .. }) =
+                    doc.blocks.materialize_by_id_mut(id_html)
+            {
+                *raw = "HTML block content".to_string();
+                doc.bump_block_rev(id_html);
+            }
+        });
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let (id_code, id_rule, id_html, id_para) = {
+            let doc = open_document(&rt.state);
+            (
+                doc.blocks.id_at(0).unwrap(),
+                doc.blocks.id_at(1).unwrap(),
+                doc.blocks.id_at(2).unwrap(),
+                doc.blocks.id_at(3).unwrap(),
+            )
+        };
+        let para_rect = element_rect(&mut rt, &format!("rich-block-{id_para}"));
+        let target_x = para_rect[0] + 40.0;
+        let target_y = para_rect[1] + para_rect[3] * 0.5;
+
+        let atomic_cases = [
+            ("code card", format!("code-block-{id_code}")),
+            ("horizontal rule", format!("rich-rule-{id_rule}")),
+            ("html block", format!("rich-html-{id_html}")),
+        ];
+
+        for (label, key) in atomic_cases {
+            let rect = element_rect(&mut rt, &key);
+            assert!(
+                rect[2] > 0.0 && rect[3] > 0.0,
+                "{label}: expected non-empty rect, got {rect:?}"
+            );
+            let start_x = rect[0] + rect[2] * 0.5;
+            let start_y = rect[1] + rect[3] * 0.5;
+
+            rt.pointer_down(start_x, start_y);
+            rt.frame(0.001);
+
+            // Sub-threshold moves inside the atomic block (Phase::Move on atomic_drag_start) -> 0 rebuilds.
+            reset_view_rebuild_count();
+            for i in 1..=10 {
+                rt.pointer_move(start_x + (i as f32) * 0.1, start_y);
+                rt.frame(0.001);
+            }
+            assert_eq!(
+                view_rebuild_count(),
+                0,
+                "{label}: non-down moves within atomic block must schedule zero view rebuilds"
+            );
+
+            // Drag into trailing paragraph -> 1 rebuild.
+            reset_view_rebuild_count();
+            rt.pointer_move(target_x, target_y);
+            rt.frame(0.001);
+            assert_eq!(
+                view_rebuild_count(),
+                1,
+                "{label}: crossing into trailing paragraph should trigger one view rebuild"
+            );
+            assert!(
+                matches!(
+                    open_document(&rt.state).selection,
+                    Some(selection::PreviewSelection::Blocks(_))
+                ),
+                "{label}: expected multi-block selection after dragging to paragraph"
+            );
+
+            // Repeated unchanged moves at the same target point -> 0 rebuilds.
+            reset_view_rebuild_count();
+            for i in 0..15 {
+                let jitter = if i % 2 == 0 { 0.01 } else { -0.01 };
+                rt.pointer_move(target_x + jitter, target_y + jitter);
+                rt.frame(0.001);
+            }
+            assert_eq!(
+                view_rebuild_count(),
+                0,
+                "{label}: unchanged moves at target point must schedule zero view rebuilds"
+            );
+
+            // pointer_up -> 0 rebuilds.
+            reset_view_rebuild_count();
+            rt.pointer_up(target_x, target_y);
+            rt.frame(0.001);
+            assert_eq!(
+                view_rebuild_count(),
+                0,
+                "{label}: release must schedule zero view rebuilds"
+            );
+
+            // Reset selection before next atomic block.
+            send_key(
+                &mut rt,
+                KeyEvent {
+                    key: Key::Escape,
+                    mods: Mods::default(),
+                },
+            );
+            rt.frame(0.001);
+        }
+    }
 }

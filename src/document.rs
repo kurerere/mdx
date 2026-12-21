@@ -1732,8 +1732,38 @@ impl OpenDocument {
             })
     }
 
+    pub(crate) fn is_primary_drag_down(d: &Drag, ignore_touch: bool, tx: &mut Tx) -> bool {
+        if d.phase != Phase::Down || (ignore_touch && d.touch()) {
+            tx.live_only();
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn apply_drag_selection(
+        &mut self,
+        next: selection::PreviewSelection,
+        clear_text_selection: bool,
+        tx: &mut Tx,
+    ) -> bool {
+        let focus_active = self.focused_block.is_some();
+        if self.selection == Some(next) && !focus_active {
+            tx.live_only();
+            return false;
+        }
+        self.selection = Some(next);
+        if focus_active {
+            self.clear_editor_focus();
+            tx.blur();
+        }
+        if clear_text_selection {
+            tx.clear_text_selection();
+        }
+        true
+    }
+
     pub(crate) fn atomic_drag_start(&mut self, block_id: u64, d: &Drag, tx: &mut Tx) {
-        if d.phase != Phase::Down || d.touch() {
+        if !Self::is_primary_drag_down(d, true, tx) {
             return;
         }
         if tx.mods().shift
@@ -4004,5 +4034,92 @@ mod hit_test_doc_point_tests {
             let actual = doc.hit_test_doc_point(60.0, wy, &sans, &mono, rich_style, &k);
             assert_eq!(actual, expected, "fallback mismatch at wy={wy}");
         }
+    }
+
+    #[test]
+    fn apply_drag_selection_gates_unchanged_multi_block_and_table_cell_updates() {
+        let source = "First paragraph.\n\n| A | B |\n|:--|:--|\n| 1 | 2 |\n\nSecond paragraph.\n";
+        let mut doc = OpenDocument::new(
+            source.to_string(),
+            DocumentOrigin::File(std::path::PathBuf::from("drag_gate.md")),
+        );
+        let id0 = doc.blocks.id_at(0).unwrap();
+        let id_tbl = doc.blocks.id_at(1).unwrap();
+        let id2 = doc.blocks.id_at(2).unwrap();
+
+        let sel_blocks_1 = selection::PreviewSelection::Blocks(selection::MultiBlockSelection {
+            anchor: selection::DocPoint {
+                block_id: id0,
+                offset: 2,
+            },
+            focus: selection::DocPoint {
+                block_id: id2,
+                offset: 5,
+            },
+        });
+        let sel_blocks_2 = selection::PreviewSelection::Blocks(selection::MultiBlockSelection {
+            anchor: selection::DocPoint {
+                block_id: id0,
+                offset: 2,
+            },
+            focus: selection::DocPoint {
+                block_id: id2,
+                offset: 9,
+            },
+        });
+
+        // Initial multi-block selection with an active focused block returns true and clears focus.
+        doc.focus_rich_block(id0, Some(2));
+        assert_eq!(doc.focused_block, Some(id0));
+        let mut tx = Tx::default();
+        assert!(doc.apply_drag_selection(sel_blocks_1, true, &mut tx));
+        assert_eq!(doc.selection, Some(sel_blocks_1));
+        assert_eq!(doc.focused_block, None);
+
+        // Repeating the identical multi-block selection while unfocused returns false (live-only).
+        let mut tx = Tx::default();
+        assert!(!doc.apply_drag_selection(sel_blocks_1, true, &mut tx));
+        assert_eq!(doc.selection, Some(sel_blocks_1));
+
+        // Same selection while a block is focused must still update and clear focus.
+        doc.focus_rich_block(id0, Some(2));
+        let mut tx = Tx::default();
+        assert!(doc.apply_drag_selection(sel_blocks_1, true, &mut tx));
+        assert_eq!(doc.focused_block, None);
+
+        // Moving focus to a new offset returns true and updates selection.
+        let mut tx = Tx::default();
+        assert!(doc.apply_drag_selection(sel_blocks_2, true, &mut tx));
+        assert_eq!(doc.selection, Some(sel_blocks_2));
+
+        // Repeating the new selection returns false.
+        let mut tx = Tx::default();
+        assert!(!doc.apply_drag_selection(sel_blocks_2, true, &mut tx));
+
+        // Multi-cell table selection: initial change returns true, identical cell returns false,
+        // crossing to a new cell returns true.
+        let sel_cells_1 = selection::PreviewSelection::TableCells(selection::TableCellSelection {
+            block_id: id_tbl,
+            anchor: (0, 0),
+            focus: (1, 0),
+        });
+        let sel_cells_2 = selection::PreviewSelection::TableCells(selection::TableCellSelection {
+            block_id: id_tbl,
+            anchor: (0, 0),
+            focus: (1, 1),
+        });
+        let mut tx = Tx::default();
+        assert!(doc.apply_drag_selection(sel_cells_1, false, &mut tx));
+        assert_eq!(doc.selection, Some(sel_cells_1));
+
+        let mut tx = Tx::default();
+        assert!(!doc.apply_drag_selection(sel_cells_1, false, &mut tx));
+
+        let mut tx = Tx::default();
+        assert!(doc.apply_drag_selection(sel_cells_2, false, &mut tx));
+        assert_eq!(doc.selection, Some(sel_cells_2));
+
+        let mut tx = Tx::default();
+        assert!(!doc.apply_drag_selection(sel_cells_2, false, &mut tx));
     }
 }

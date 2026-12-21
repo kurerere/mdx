@@ -3,8 +3,8 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use rune::{
-    Align, Color, Cursor, Drag, El, Key, Orientation, Phase, RichStyle, Side, TextEdit, TextStyle,
-    col, el, memo, rich, row, text, text_input,
+    Align, Color, Cursor, Drag, El, Key, Orientation, RichStyle, Side, TextEdit, TextStyle, col,
+    el, memo, rich, row, text, text_input,
 };
 use rune_kit::{Kit, ScrollBar, ScrollBarStyle};
 
@@ -1224,12 +1224,13 @@ fn table_cell_widget(
             }
         })
         .on_drag(move |s: &mut State, d: &mut Drag, tx| {
-            if d.phase != Phase::Down || d.touch() {
+            if !crate::document::OpenDocument::is_primary_drag_down(d, true, tx) {
                 return;
             }
             let (sans, mono) = s.appearance.font_families();
             let shift = tx.mods().shift;
             let Some(doc) = s.active_document_mut() else {
+                tx.live_only();
                 return;
             };
             let caret = doc
