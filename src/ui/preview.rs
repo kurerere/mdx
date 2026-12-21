@@ -98,7 +98,7 @@ fn rich_unfocused_field(
             record_rich_field_layout(s, doc_tab_id, block_id, rect, tx);
         })
         .on_press(move |s: &mut State, tx: &mut Tx| {
-            if tx.mods().shift {
+            if tx.mods().shift || tx.mods().cmd {
                 return;
             }
             if let Some(doc) = s.active_document_mut() {
@@ -140,6 +140,21 @@ fn rich_unfocused_field(
                 })
                 .flatten()
                 .unwrap_or(usize::MAX);
+            if d.press_mods().cmd {
+                let url = doc
+                    .blocks
+                    .with_block_by_id(block_id, doc.focused_block, |b| {
+                        b.rich_edit()
+                            .and_then(|edit| link_at_offset(edit, caret))
+                            .map(str::to_owned)
+                    })
+                    .flatten();
+                let opened = url.is_some_and(|url| open_link(s, &url, tx));
+                if !opened {
+                    tx.live_only();
+                }
+                return;
+            }
             if d.press_mods().shift
                 && let Some(anchor) = doc.shift_anchor()
             {
@@ -2841,6 +2856,7 @@ pub(crate) fn preview_content(
         .clamp(200.0, PROSE_MAX_WIDTH)
         .floor();
     let hit_kit = k.clone();
+    let press_hit_kit = k.clone();
     let hit_rich_style = rich_style_for_kit(k);
     col()
         .key("content-pane")
@@ -2859,15 +2875,45 @@ pub(crate) fn preview_content(
                     stick_bottom: false,
                 })
                 .scroll_drag_auto_scroll(DragAutoScroll::default().on_pointer_drag(true))
-                .on_any_press(|s: &mut State, btn, p, tx| {
+                .on_any_press(move |s: &mut State, btn, p, tx| {
+                    let mut opened = false;
                     if btn == PointerButton::Primary
                         && !p.touch()
-                        && let Some(doc) = s.active_document_mut()
-                        && doc.mode == DocumentMode::Preview
+                        && s.settings.is_none()
+                        && s.outline_drag.is_none()
                     {
-                        doc.selection_drag = None;
+                        let (sans, mono) = s.appearance.font_families();
+                        let cmd = tx.mods().cmd;
+                        let hit_url = s.active_document_mut().and_then(|doc| {
+                            if doc.mode != DocumentMode::Preview {
+                                return None;
+                            }
+                            doc.selection_drag = None;
+                            if !cmd
+                                || doc.block_drag.is_some()
+                                || doc.block_menu.is_some()
+                                || doc.code_lang_picker.is_some()
+                                || doc.link_popover.is_some()
+                                || doc.active_code_block.is_some()
+                            {
+                                return None;
+                            }
+                            doc.focused_link_at_window_point(
+                                p.window_x,
+                                p.window_y,
+                                &sans,
+                                &mono,
+                                hit_rich_style,
+                                &press_hit_kit,
+                            )
+                        });
+                        if let Some(url) = hit_url {
+                            opened = open_link(s, &url, tx);
+                        }
                     }
-                    tx.live_only();
+                    if !opened {
+                        tx.live_only();
+                    }
                 })
                 .on_pointer_move_local(move |s: &mut State, p, tx| {
                     if s.settings.is_some() || s.outline_drag.is_some() {
