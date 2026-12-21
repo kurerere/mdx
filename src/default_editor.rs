@@ -333,11 +333,14 @@ pub(crate) fn windows_default_icon_value(exe: &Path) -> String {
 }
 
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-fn escape_desktop_exec_arg(raw: &str) -> String {
+fn escape_desktop_exec_arg(raw: &str) -> Result<String, String> {
     let mut out = String::with_capacity(raw.len() + 2);
     out.push('"');
     for ch in raw.chars() {
         match ch {
+            ch if ch.is_control() => {
+                return Err("executable path contains control characters".to_owned());
+            }
             '\\' | '"' | '$' | '`' => {
                 out.push('\\');
                 out.push(ch);
@@ -347,13 +350,16 @@ fn escape_desktop_exec_arg(raw: &str) -> String {
         }
     }
     out.push('"');
-    out
+    Ok(out)
 }
 
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-pub(crate) fn linux_desktop_entry(exe: &Path) -> String {
-    let exec = escape_desktop_exec_arg(&exe.to_string_lossy());
-    format!(
+pub(crate) fn linux_desktop_entry(exe: &Path) -> Result<String, String> {
+    let raw = exe
+        .to_str()
+        .ok_or_else(|| "executable path is not valid UTF-8".to_owned())?;
+    let exec = escape_desktop_exec_arg(raw)?;
+    Ok(format!(
         "[Desktop Entry]\n\
          Type=Application\n\
          Name=mdx\n\
@@ -362,7 +368,7 @@ pub(crate) fn linux_desktop_entry(exe: &Path) -> String {
          NoDisplay=false\n\
          Terminal=false\n\
          Categories=Utility;TextEditor;\n"
-    )
+    ))
 }
 
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
@@ -698,13 +704,14 @@ mod linux_impl {
 
     pub fn set_as_default() -> Result<SetDefaultOutcome, String> {
         let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+        let desktop_entry = linux_desktop_entry(&exe)?;
         let Some(desktop_path) = desktop_file_path() else {
             return Err("unable to determine XDG applications directory".to_owned());
         };
         if let Some(apps_dir) = desktop_path.parent() {
             std::fs::create_dir_all(apps_dir)
                 .map_err(|e| format!("create desktop directory: {e}"))?;
-            std::fs::write(&desktop_path, linux_desktop_entry(&exe))
+            std::fs::write(&desktop_path, desktop_entry)
                 .map_err(|e| format!("write desktop entry: {e}"))?;
             let status = match Command::new("xdg-mime")
                 .args([
@@ -1044,7 +1051,7 @@ mod tests {
     #[test]
     fn linux_desktop_entry_escapes_exec_and_matches_executable() {
         let exe = Path::new(r#"/opt/my apps/bin/mdx"#);
-        let entry = linux_desktop_entry(exe);
+        let entry = linux_desktop_entry(exe).expect("valid path should build desktop entry");
         assert!(entry.contains("MimeType=text/markdown;text/x-markdown;"));
         assert!(entry.contains(r#"Exec="/opt/my apps/bin/mdx" %F"#));
         assert!(linux_desktop_exec_matches(&entry, exe));
@@ -1053,11 +1060,48 @@ mod tests {
             Path::new("/usr/local/bin/mdx")
         ));
 
+        let metachars = Path::new(r#"/opt/my "quoted" $app `v1` 100%\bin/mdx"#);
+        let meta_entry = linux_desktop_entry(metachars)
+            .expect("path with spaces and shell metacharacters should build desktop entry");
+        assert!(meta_entry.contains(r#"Exec="/opt/my \"quoted\" \$app \`v1\` 100%%\\bin/mdx" %F"#));
+        assert!(linux_desktop_exec_matches(&meta_entry, metachars));
+
         let unquoted = "[Desktop Entry]\nExec=/usr/bin/mdx %f\n";
         assert!(linux_desktop_exec_matches(
             unquoted,
             Path::new("/usr/bin/mdx")
         ));
+    }
+
+    #[test]
+    fn linux_desktop_entry_rejects_control_characters() {
+        for bad in [
+            "/opt/mdx\nExec=/bin/sh",
+            "/opt/mdx\rExec=/bin/sh",
+            "/opt/mdx\0/bin/mdx",
+            "/opt/mdx\t/bin/mdx",
+            "/opt/mdx\x7f/bin/mdx",
+            "/opt/mdx\u{0085}/bin/mdx",
+        ] {
+            let err = linux_desktop_entry(Path::new(bad))
+                .expect_err("control characters in executable path should be rejected");
+            assert!(
+                err.contains("control characters"),
+                "unexpected error for {bad:?}: {err}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_desktop_entry_rejects_non_utf8_path() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let non_utf8 = Path::new(OsStr::from_bytes(b"/opt/\xff/mdx"));
+        let err = linux_desktop_entry(non_utf8)
+            .expect_err("non-UTF-8 executable path should be rejected");
+        assert!(err.contains("UTF-8"), "unexpected error: {err}");
     }
 
     #[test]
