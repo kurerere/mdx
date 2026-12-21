@@ -7,9 +7,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use rune::text::{InstalledFamily, installed_families};
-use rune::{
-    Color, Cursor, El, Family, Icon, ScrollSpec, TextStyle, Tx, col, icon, rich, row, text,
-};
+use rune::{Color, El, Family, Icon, ScrollSpec, TextStyle, Tx, col, icon, rich, row, text};
 use rune_kit::syntax::{Highlighter, SyntaxTheme};
 use rune_kit::{
     Button, ButtonVariant, Combobox, ComboboxOption, ComboboxState, ControlSize, Dialog,
@@ -882,10 +880,6 @@ fn theme_card(
 
     let card = col()
         .key(key)
-        .role("button")
-        .label(title)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
         .grow(1.0)
         .min_w(0.0)
         .radius(10.0)
@@ -893,13 +887,12 @@ fn theme_card(
         .border(border_width, border_color)
         .hover(k.c.hover)
         .press(k.c.pressed)
-        .on_press(move |s: &mut State| {
-            s.appearance.theme = target;
-            s.persist_config();
-        })
         .child(card_header)
         .child(row().w_full().child(preview_surface.grow(1.0).min_w(0.0)));
-    k.focus_ring(card, 2.0, 2.0)
+    crate::ui::accessible_option_button(card, title, selected, true, k, move |s: &mut State| {
+        s.appearance.theme = target;
+        s.persist_config();
+    })
 }
 
 fn close_code_font_picker(s: &mut State) {
@@ -979,13 +972,9 @@ pub fn settings_dialog(
         .px(10.0)
         .py(12.0)
         .gap(4.0)
-        .child(crate::ui::focusable_button_ring(
+        .child(crate::ui::accessible_option_button(
             row()
                 .key("settings-nav-appearance")
-                .role("button")
-                .label(t.appearance)
-                .focusable(true)
-                .cursor(Cursor::Pointer)
                 .w_full()
                 .min_h(k.text_size(32.0).round())
                 .px(10.0)
@@ -1000,24 +989,32 @@ pub fn settings_dialog(
                 })
                 .hover(k.c.hover)
                 .press(k.c.pressed)
-                .on_press(|s: &mut State| {
-                    if let Some(dialog) = &mut s.settings {
-                        dialog.recording_shortcut = None;
-                        dialog.shortcut_error = None;
-                        dialog.section = SettingsSection::Appearance;
-                    }
-                })
-                .child(icon(&APPEARANCE_ICON, nav_icon_size).color(k.c.text_base))
-                .child(text(t.appearance).font(k.ty.ui_medium).color(k.c.text_base)),
+                .child(
+                    icon(&APPEARANCE_ICON, nav_icon_size)
+                        .color(k.c.text_base)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(t.appearance)
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .a11y_hidden(),
+                ),
+            t.appearance,
+            dialog.section == SettingsSection::Appearance,
+            true,
             k,
+            |s: &mut State| {
+                if let Some(dialog) = &mut s.settings {
+                    dialog.recording_shortcut = None;
+                    dialog.shortcut_error = None;
+                    dialog.section = SettingsSection::Appearance;
+                }
+            },
         ))
-        .child(crate::ui::focusable_button_ring(
+        .child(crate::ui::accessible_option_button(
             row()
                 .key("settings-nav-general")
-                .role("button")
-                .label(t.general)
-                .focusable(true)
-                .cursor(Cursor::Pointer)
                 .w_full()
                 .min_h(k.text_size(32.0).round())
                 .px(10.0)
@@ -1032,26 +1029,34 @@ pub fn settings_dialog(
                 })
                 .hover(k.c.hover)
                 .press(k.c.pressed)
-                .on_press(|s: &mut State| {
-                    if let Some(dialog) = &mut s.settings {
-                        dialog.code_font_picker.close();
-                        dialog.base_font_picker.close();
-                        dialog.recording_shortcut = None;
-                        dialog.shortcut_error = None;
-                        dialog.section = SettingsSection::General;
-                    }
-                })
-                .child(icon(&GENERAL_ICON, nav_icon_size).color(k.c.text_base))
-                .child(text(t.general).font(k.ty.ui_medium).color(k.c.text_base)),
+                .child(
+                    icon(&GENERAL_ICON, nav_icon_size)
+                        .color(k.c.text_base)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(t.general)
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .a11y_hidden(),
+                ),
+            t.general,
+            dialog.section == SettingsSection::General,
+            true,
             k,
+            |s: &mut State| {
+                if let Some(dialog) = &mut s.settings {
+                    dialog.code_font_picker.close();
+                    dialog.base_font_picker.close();
+                    dialog.recording_shortcut = None;
+                    dialog.shortcut_error = None;
+                    dialog.section = SettingsSection::General;
+                }
+            },
         ))
-        .child(crate::ui::focusable_button_ring(
+        .child(crate::ui::accessible_option_button(
             row()
                 .key("settings-nav-shortcuts")
-                .role("button")
-                .label(t.shortcuts)
-                .focusable(true)
-                .cursor(Cursor::Pointer)
                 .w_full()
                 .min_h(k.text_size(32.0).round())
                 .px(10.0)
@@ -1066,18 +1071,30 @@ pub fn settings_dialog(
                 })
                 .hover(k.c.hover)
                 .press(k.c.pressed)
-                .on_press(|s: &mut State| {
-                    if let Some(dialog) = &mut s.settings {
-                        dialog.code_font_picker.close();
-                        dialog.base_font_picker.close();
-                        dialog.recording_shortcut = None;
-                        dialog.shortcut_error = None;
-                        dialog.section = SettingsSection::Shortcuts;
-                    }
-                })
-                .child(icon(&glyphs::KEYBOARD, nav_icon_size).color(k.c.text_base))
-                .child(text(t.shortcuts).font(k.ty.ui_medium).color(k.c.text_base)),
+                .child(
+                    icon(&glyphs::KEYBOARD, nav_icon_size)
+                        .color(k.c.text_base)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(t.shortcuts)
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .a11y_hidden(),
+                ),
+            t.shortcuts,
+            dialog.section == SettingsSection::Shortcuts,
+            true,
             k,
+            |s: &mut State| {
+                if let Some(dialog) = &mut s.settings {
+                    dialog.code_font_picker.close();
+                    dialog.base_font_picker.close();
+                    dialog.recording_shortcut = None;
+                    dialog.shortcut_error = None;
+                    dialog.section = SettingsSection::Shortcuts;
+                }
+            },
         ));
 
     let section_body = match dialog.section {
@@ -1085,27 +1102,30 @@ pub fn settings_dialog(
             ensure_system_fonts_loading(s.primary_handle.as_ref());
             let is_system = s.appearance.theme == Theme::System;
 
-            let system_toggle = Button::new(t.follow_system)
-                .variant(if is_system {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut State| {
-                    s.appearance.theme = if s.appearance.theme == Theme::System {
-                        if system_dark {
-                            Theme::Dark
-                        } else {
-                            Theme::Light
-                        }
+            let system_toggle = crate::ui::with_pressed_state(
+                Button::new(t.follow_system)
+                    .variant(if is_system {
+                        ButtonVariant::Contrast
                     } else {
-                        Theme::System
-                    };
-                    s.persist_config();
-                })
-                .build(k)
-                .key("theme-system");
+                        ButtonVariant::Outline
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut State| {
+                        s.appearance.theme = if s.appearance.theme == Theme::System {
+                            if system_dark {
+                                Theme::Dark
+                            } else {
+                                Theme::Light
+                            }
+                        } else {
+                            Theme::System
+                        };
+                        s.persist_config();
+                    })
+                    .build(k)
+                    .key("theme-system"),
+                is_system,
+            );
 
             let theme_cards = row()
                 .w_full()
@@ -1127,33 +1147,39 @@ pub fn settings_dialog(
                     Theme::Dark,
                 ));
 
-            let lang_zh = Button::new(t.lang_zh)
-                .variant(if lang == Language::Zh {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut State| {
-                    s.appearance.language = Language::Zh;
-                    s.persist_config();
-                })
-                .build(k)
-                .key("lang-zh");
+            let lang_zh = crate::ui::with_selected_state(
+                Button::new(t.lang_zh)
+                    .variant(if lang == Language::Zh {
+                        ButtonVariant::Contrast
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut State| {
+                        s.appearance.language = Language::Zh;
+                        s.persist_config();
+                    })
+                    .build(k)
+                    .key("lang-zh"),
+                lang == Language::Zh,
+            );
 
-            let lang_en = Button::new(t.lang_en)
-                .variant(if lang == Language::En {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut State| {
-                    s.appearance.language = Language::En;
-                    s.persist_config();
-                })
-                .build(k)
-                .key("lang-en");
+            let lang_en = crate::ui::with_selected_state(
+                Button::new(t.lang_en)
+                    .variant(if lang == Language::En {
+                        ButtonVariant::Contrast
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut State| {
+                        s.appearance.language = Language::En;
+                        s.persist_config();
+                    })
+                    .build(k)
+                    .key("lang-en"),
+                lang == Language::En,
+            );
 
             let code_font_picker = Combobox::new(
                 "code-font-picker",
@@ -1526,38 +1552,41 @@ pub fn settings_dialog(
                         Keybind::new(&caps)
                             .variant(KeybindVariant::Neutral)
                             .build(k)
+                            .a11y_hidden()
                     };
 
                     let bind_label = if is_recording {
                         shortcut_recording_label(lang, action.label(lang))
                     } else {
-                        action.label(lang).to_owned()
+                        crate::i18n::shortcut_binding_label(lang, action.label(lang), &caps)
                     };
 
-                    let bind_btn = row()
-                        .key(format!("shortcut-bind-{}", action.id()))
-                        .role("button")
-                        .label(bind_label)
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .min_h(k.text_size(28.0).round())
-                        .min_w(k.text_size(104.0).round())
-                        .px(10.0)
-                        .py(3.0)
-                        .center()
-                        .radius(6.0)
-                        .fill(if is_recording { recording_bg } else { idle_bg })
-                        .border(
-                            if is_recording { 1.5 } else { 1.0 },
-                            if is_recording {
-                                k.c.border_focus
-                            } else {
-                                hairline
-                            },
-                        )
-                        .hover(k.c.hover)
-                        .press(k.c.pressed)
-                        .on_press(move |s: &mut State| {
+                    let bind_btn = crate::ui::accessible_toggle_button(
+                        row()
+                            .key(format!("shortcut-bind-{}", action.id()))
+                            .min_h(k.text_size(28.0).round())
+                            .min_w(k.text_size(104.0).round())
+                            .px(10.0)
+                            .py(3.0)
+                            .center()
+                            .radius(6.0)
+                            .fill(if is_recording { recording_bg } else { idle_bg })
+                            .border(
+                                if is_recording { 1.5 } else { 1.0 },
+                                if is_recording {
+                                    k.c.border_focus
+                                } else {
+                                    hairline
+                                },
+                            )
+                            .hover(k.c.hover)
+                            .press(k.c.pressed)
+                            .child(bind_content),
+                        bind_label,
+                        is_recording,
+                        true,
+                        k,
+                        move |s: &mut State| {
                             if let Some(dialog) = &mut s.settings {
                                 dialog.shortcut_error = None;
                                 if dialog.recording_shortcut == Some(action) {
@@ -1566,9 +1595,9 @@ pub fn settings_dialog(
                                     dialog.recording_shortcut = Some(action);
                                 }
                             }
-                        })
-                        .child(bind_content);
-                    right = right.child(k.focus_ring(bind_btn, 2.0, 2.0));
+                        },
+                    );
+                    right = right.child(bind_btn);
 
                     group_col = group_col.child(
                         row()

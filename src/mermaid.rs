@@ -3,6 +3,7 @@ use std::hash::Hash;
 use rune::{El, ScrollSpec, TextStyle, col, memo, row, text};
 use rune_kit::{Kit, MarkdownStyle, ScrollBar};
 
+use crate::i18n::{Language, mermaid_diagram_label, strings};
 use crate::table::subtle_scrollbar_style;
 
 pub(crate) const DEFAULT_MERMAID_TEMPLATE: &str = "flowchart LR\n    A[Start] --> B[End]";
@@ -11,6 +12,102 @@ pub(crate) fn is_mermaid_language(language: Option<&str>) -> bool {
     language.is_some_and(|lang| {
         lang.eq_ignore_ascii_case("mermaid") || lang.eq_ignore_ascii_case("mmd")
     })
+}
+
+pub(crate) fn mermaid_diagram_alt(lang: Language, body: &str) -> String {
+    let t = strings(lang);
+    let mut diagram_kind: Option<&'static str> = None;
+    let mut title: Option<String> = None;
+    let mut in_frontmatter = false;
+
+    for (idx, raw_line) in body.lines().enumerate() {
+        let line = raw_line.trim();
+        if idx == 0 && line == "---" {
+            in_frontmatter = true;
+            continue;
+        }
+        if in_frontmatter {
+            if line == "---" {
+                in_frontmatter = false;
+                continue;
+            }
+            if title.is_none()
+                && let Some(rest) = line.strip_prefix("title:")
+            {
+                let trimmed = rest.trim().trim_matches('"').trim_matches('\'');
+                if !trimmed.is_empty() {
+                    title = Some(trimmed.to_owned());
+                }
+            }
+            continue;
+        }
+        if line.is_empty() || line.starts_with("%%") {
+            continue;
+        }
+        if diagram_kind.is_none() {
+            let first_word = line
+                .split(|c: char| c.is_whitespace() || c == '{' || c == ':')
+                .next()
+                .unwrap_or("");
+            let lower = first_word.to_ascii_lowercase();
+            diagram_kind = Some(match lower.as_str() {
+                "flowchart" | "graph" => t.mermaid_flowchart,
+                "sequencediagram" => t.mermaid_sequence,
+                "classdiagram" | "classdiagram-v2" => t.mermaid_class,
+                "statediagram" | "statediagram-v2" => t.mermaid_state,
+                "erdiagram" => t.mermaid_er,
+                "gantt" => t.mermaid_gantt,
+                "pie" => {
+                    if title.is_none()
+                        && let Some(pos) = line.to_ascii_lowercase().find("title ")
+                    {
+                        let candidate = line[pos + 6..].trim().trim_matches('"');
+                        if !candidate.is_empty() {
+                            title = Some(candidate.to_owned());
+                        }
+                    }
+                    t.mermaid_pie
+                }
+                "journey" => t.mermaid_journey,
+                "gitgraph" => t.mermaid_git_graph,
+                "mindmap" => t.mermaid_mindmap,
+                "timeline" => t.mermaid_timeline,
+                "quadrantchart" => t.mermaid_quadrant,
+                "requirementdiagram" => t.mermaid_requirement,
+                "c4context" | "c4container" | "c4component" | "c4dynamic" | "c4deployment" => {
+                    t.mermaid_c4
+                }
+                _ => t.slash_mermaid,
+            });
+            continue;
+        }
+        if title.is_none() {
+            let lower_line = line.to_ascii_lowercase();
+            if let Some(rest) = lower_line
+                .strip_prefix("title ")
+                .map(|_| line[6..].trim())
+                .or_else(|| lower_line.strip_prefix("title:").map(|_| line[6..].trim()))
+                .or_else(|| {
+                    lower_line
+                        .strip_prefix("accTitle:")
+                        .or_else(|| lower_line.strip_prefix("acctitle:"))
+                        .map(|_| line[9..].trim())
+                })
+            {
+                let candidate = rest.trim_matches('"').trim_matches('\'');
+                if !candidate.is_empty() {
+                    title = Some(candidate.to_owned());
+                    break;
+                }
+            }
+        }
+    }
+
+    mermaid_diagram_label(
+        lang,
+        diagram_kind.unwrap_or(t.slash_mermaid),
+        title.as_deref(),
+    )
 }
 
 pub(crate) fn mermaid_style(k: &Kit, max_width: f32) -> MarkdownStyle {
@@ -49,6 +146,7 @@ pub(crate) fn render_mermaid_drawing(
     block_id: u64,
     body: &str,
     max_width: f32,
+    lang: Language,
     k: &Kit,
 ) -> Result<El, String> {
     let avail = max_width.max(240.0);
@@ -71,17 +169,23 @@ pub(crate) fn render_mermaid_drawing(
             } else {
                 col().w_full().center().child(content)
             };
-            Ok(body_el.key(format!("mermaid-diagram-{block_id}")))
+            let alt = mermaid_diagram_alt(lang, body);
+            Ok(crate::ui::accessible_image(
+                body_el.key(format!("mermaid-diagram-{block_id}")),
+                alt,
+            ))
         }
         Err(err) => Err(err.to_string()),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_mermaid_memo<V, F>(
     memo_key: String,
     block_id: u64,
     body: &str,
     max_width: f32,
+    lang: Language,
     k: &Kit,
     extra_version: V,
     error_footer: Option<F>,
@@ -92,8 +196,8 @@ where
 {
     memo(
         memo_key,
-        (body, max_width.to_bits(), k.dark, extra_version),
-        || match render_mermaid_drawing(block_id, body, max_width, k) {
+        (body, max_width.to_bits(), k.dark, lang, extra_version),
+        || match render_mermaid_drawing(block_id, body, max_width, lang, k) {
             Ok(diagram) => col().w_full().child(diagram),
             Err(err_msg) => {
                 let mut container = col()

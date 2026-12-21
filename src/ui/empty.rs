@@ -255,13 +255,11 @@ pub(crate) fn empty_state(s: &State, k: &Kit) -> El {
             for (index, path) in s.recent.iter().enumerate() {
                 let name = file_name(path);
                 let parent = parent_name(path);
+                let accessible_label =
+                    crate::i18n::recent_file_label(s.appearance.language, &name, parent.as_deref());
                 let target = path.clone();
                 let mut item_row = row()
                     .key(format!("recent-{index}"))
-                    .role("button")
-                    .label(name.clone())
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
                     .w_full()
                     .h(34.0)
                     .px(8.0)
@@ -271,7 +269,6 @@ pub(crate) fn empty_state(s: &State, k: &Kit) -> El {
                     .radius(6.0)
                     .hover(c.hover)
                     .press(c.pressed)
-                    .on_press(move |s: &mut State| load_file(s, &target))
                     .child(
                         row()
                             .grow(1.0)
@@ -297,7 +294,13 @@ pub(crate) fn empty_state(s: &State, k: &Kit) -> El {
                             .a11y_hidden(),
                     );
                 }
-                recent_list = recent_list.child(k.focus_ring(item_row, 2.0, 2.0));
+                recent_list = recent_list.child(crate::ui::accessible_button(
+                    item_row,
+                    accessible_label,
+                    true,
+                    k,
+                    move |s: &mut State| load_file(s, &target),
+                ));
             }
             bottom_slot = bottom_slot.child(recent_list);
         }
