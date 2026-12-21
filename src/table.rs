@@ -1931,10 +1931,13 @@ pub(crate) fn render_table_block(
                 return;
             }
             if let Some(doc) = s.active_document_mut() {
-                doc.table_cell_doc_rects.insert(
-                    (block_id, r, c_idx),
+                doc.record_table_cell_doc_rect(
+                    block_id,
+                    r,
+                    c_idx,
                     [rect[0], rect[1] - doc.canvas_y, rect[2], rect[3]],
                 );
+                doc.sync_table_layout_cols(block_id, cols);
             }
             tx.live_only();
         })
@@ -1955,7 +1958,19 @@ pub(crate) fn render_table_block(
     };
 
     let tbl_label = table_label(lang, total_rows, cols);
-    let mut grid = col().key(format!("table-grid-{block_id}")).w(grid_w);
+    let mut grid = col()
+        .key(format!("table-grid-{block_id}"))
+        .w(grid_w)
+        .on_layout_tx(move |s: &mut State, _rect, tx| {
+            if s.active_tab().id != doc_tab_id {
+                tx.live_only();
+                return;
+            }
+            if let Some(doc) = s.active_document_mut() {
+                doc.sync_table_layout_dims(block_id, total_rows, cols);
+            }
+            tx.live_only();
+        });
 
     let header_sel = row_sel_bounds(0);
     let header_matches: &[(usize, usize, usize, bool)] =

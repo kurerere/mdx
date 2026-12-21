@@ -319,6 +319,230 @@ impl PreparedReload {
     }
 }
 
+/// Per-axis `[start, len]` bounds for a table's rows or columns.
+///
+/// Tracks validity and strict monotonicity (`end[i] <= start[i + 1]` and
+/// `end[i] < end[i + 1]`) incrementally in `O(1)` per write so hit-testing can
+/// use zero-allocation `O(log N)` binary search whenever geometry is dense and
+/// ordered, while automatically falling back to a linear scan for sparse or
+/// unsorted synthetic geometry.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct AxisBounds {
+    entries: Vec<Option<[f32; 2]>>,
+    invalid_count: usize,
+    order_violations: usize,
+}
+
+impl AxisBounds {
+    #[inline]
+    fn is_valid_bound(entry: Option<[f32; 2]>) -> bool {
+        matches!(
+            entry,
+            Some([start, len])
+                if start.is_finite()
+                    && len.is_finite()
+                    && len >= 0.0
+                    && (start + len).is_finite()
+        )
+    }
+
+    #[inline]
+    fn is_ordered_pair(a: Option<[f32; 2]>, b: Option<[f32; 2]>) -> bool {
+        match (a, b) {
+            (Some([s0, l0]), Some([s1, l1])) => {
+                let e0 = s0 + l0;
+                let e1 = s1 + l1;
+                s0.is_finite()
+                    && l0.is_finite()
+                    && l0 >= 0.0
+                    && e0.is_finite()
+                    && s1.is_finite()
+                    && l1.is_finite()
+                    && l1 >= 0.0
+                    && e1.is_finite()
+                    && e0 <= s1
+                    && e0 < e1
+            }
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_binary_searchable(&self) -> bool {
+        self.invalid_count == 0 && self.order_violations == 0
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, idx: usize) -> Option<[f32; 2]> {
+        self.entries.get(idx).copied().flatten()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn set(&mut self, idx: usize, bounds: [f32; 2]) {
+        if let Some(Some(existing)) = self.entries.get(idx)
+            && existing[0].to_bits() == bounds[0].to_bits()
+            && existing[1].to_bits() == bounds[1].to_bits()
+        {
+            return;
+        }
+        if idx >= self.entries.len() {
+            while self.entries.len() < idx {
+                if !self.entries.is_empty() {
+                    self.order_violations += 1;
+                }
+                self.invalid_count += 1;
+                self.entries.push(None);
+            }
+            let entry = Some(bounds);
+            if !Self::is_valid_bound(entry) {
+                self.invalid_count += 1;
+            }
+            if let Some(&prev) = self.entries.last()
+                && !Self::is_ordered_pair(prev, entry)
+            {
+                self.order_violations += 1;
+            }
+            self.entries.push(entry);
+            return;
+        }
+
+        let old = self.entries[idx];
+        if !Self::is_valid_bound(old) {
+            self.invalid_count -= 1;
+        }
+        if idx > 0 && !Self::is_ordered_pair(self.entries[idx - 1], old) {
+            self.order_violations -= 1;
+        }
+        if idx + 1 < self.entries.len() && !Self::is_ordered_pair(old, self.entries[idx + 1]) {
+            self.order_violations -= 1;
+        }
+
+        let new_entry = Some(bounds);
+        self.entries[idx] = new_entry;
+        if !Self::is_valid_bound(new_entry) {
+            self.invalid_count += 1;
+        }
+        if idx > 0 && !Self::is_ordered_pair(self.entries[idx - 1], new_entry) {
+            self.order_violations += 1;
+        }
+        if idx + 1 < self.entries.len() && !Self::is_ordered_pair(new_entry, self.entries[idx + 1])
+        {
+            self.order_violations += 1;
+        }
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        while self.entries.len() > len {
+            let removed = self.entries.pop().unwrap();
+            if !Self::is_valid_bound(removed) {
+                self.invalid_count -= 1;
+            }
+            if let Some(&prev) = self.entries.last()
+                && !Self::is_ordered_pair(prev, removed)
+            {
+                self.order_violations -= 1;
+            }
+        }
+    }
+
+    pub(crate) fn hit_test(&self, q: f32) -> Option<(usize, [f32; 2])> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        if self.is_binary_searchable() && q.is_finite() {
+            let idx = self.entries.partition_point(|entry| {
+                let [start, len] = entry.unwrap();
+                start + len < q
+            });
+            if idx == self.entries.len() {
+                let last = self.entries.len() - 1;
+                return Some((last, self.entries[last].unwrap()));
+            }
+            let cur = self.entries[idx].unwrap();
+            if cur[0] <= q {
+                return Some((idx, cur));
+            }
+            if idx == 0 {
+                return Some((0, cur));
+            }
+            let prev = self.entries[idx - 1].unwrap();
+            let d_prev = q - (prev[0] + prev[1]);
+            let d_cur = cur[0] - q;
+            return if d_prev <= d_cur {
+                Some((idx - 1, prev))
+            } else {
+                Some((idx, cur))
+            };
+        }
+
+        // Fallback linear scan for sparse, unsorted, or non-finite bounds.
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if let Some([start, len]) = *entry
+                && q >= start
+                && q <= start + len
+            {
+                return Some((idx, [start, len]));
+            }
+        }
+        let mut best: Option<(f32, usize, [f32; 2])> = None;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if let Some([start, len]) = *entry {
+                let dist = (start - q).max(q - (start + len)).max(0.0);
+                if best.is_none_or(|(bd, ..)| dist < bd) {
+                    best = Some((dist, idx, [start, len]));
+                }
+            }
+        }
+        best.map(|(_, idx, bounds)| (idx, bounds))
+    }
+}
+
+/// Per-table cached row vertical bounds (`[y_doc, height]`) and column
+/// horizontal bounds (`[x, width]`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct TableLayoutRects {
+    pub(crate) rows: AxisBounds,
+    pub(crate) cols: AxisBounds,
+}
+
+impl TableLayoutRects {
+    #[inline]
+    pub(crate) fn record_cell(&mut self, r: usize, c: usize, rect: [f32; 4]) {
+        self.rows.set(r, [rect[1], rect[3]]);
+        self.cols.set(c, [rect[0], rect[2]]);
+    }
+
+    #[inline]
+    pub(crate) fn sync_dims(&mut self, row_count: usize, col_count: usize) {
+        self.rows.truncate(row_count);
+        self.cols.truncate(col_count);
+    }
+
+    #[inline]
+    pub(crate) fn sync_cols(&mut self, col_count: usize) {
+        self.cols.truncate(col_count);
+    }
+
+    #[inline]
+    pub(crate) fn cell_doc_rect(&self, r: usize, c: usize) -> Option<[f32; 4]> {
+        let [y_doc, h] = self.rows.get(r)?;
+        let [x, w] = self.cols.get(c)?;
+        Some([x, y_doc, w, h])
+    }
+
+    #[inline]
+    pub(crate) fn hit_test(&self, wx: f32, y_doc: f32) -> Option<(usize, usize, [f32; 4])> {
+        let (r, [ry_doc, rh]) = self.rows.hit_test(y_doc)?;
+        let (c, [cx, cw]) = self.cols.hit_test(wx)?;
+        Some((r, c, [cx, ry_doc, cw, rh]))
+    }
+}
+
 pub(crate) struct OpenDocument {
     pub(crate) edit: TextEdit,
     pub(crate) saved_fingerprint: ContentFingerprint,
@@ -342,7 +566,7 @@ pub(crate) struct OpenDocument {
     pub(crate) fallback_edit: TextEdit,
     pub(crate) block_rects: HashMap<u64, [f32; 4]>,
     pub(crate) rich_field_doc_rects: HashMap<u64, [f32; 4]>,
-    pub(crate) table_cell_doc_rects: HashMap<(u64, usize, usize), [f32; 4]>,
+    pub(crate) table_cell_doc_rects: HashMap<u64, TableLayoutRects>,
     pub(crate) canvas_y: f32,
     pub(crate) block_doc_y: HashMap<u64, f32>,
     pub(crate) active_heading: Option<String>,
@@ -554,7 +778,7 @@ impl OpenDocument {
             self.rich_field_doc_rects
                 .retain(|id, _| self.blocks.contains_id(*id));
             self.table_cell_doc_rects
-                .retain(|(id, _, _), _| self.blocks.contains_id(*id));
+                .retain(|id, _| self.blocks.contains_id(*id));
             self.block_doc_y
                 .retain(|id, _| self.blocks.contains_id(*id));
         }
@@ -2258,6 +2482,44 @@ impl OpenDocument {
             .map(|r| [r[0], r[1] + self.canvas_y, r[2], r[3]])
     }
 
+    pub(crate) fn record_table_cell_doc_rect(
+        &mut self,
+        block_id: u64,
+        r: usize,
+        c: usize,
+        rect: [f32; 4],
+    ) {
+        self.table_cell_doc_rects
+            .entry(block_id)
+            .or_default()
+            .record_cell(r, c, rect);
+    }
+
+    pub(crate) fn sync_table_layout_dims(
+        &mut self,
+        block_id: u64,
+        row_count: usize,
+        col_count: usize,
+    ) {
+        if row_count == 0 || col_count == 0 {
+            self.table_cell_doc_rects.remove(&block_id);
+            return;
+        }
+        if let Some(table_rects) = self.table_cell_doc_rects.get_mut(&block_id) {
+            table_rects.sync_dims(row_count, col_count);
+        }
+    }
+
+    pub(crate) fn sync_table_layout_cols(&mut self, block_id: u64, col_count: usize) {
+        if col_count == 0 {
+            self.table_cell_doc_rects.remove(&block_id);
+            return;
+        }
+        if let Some(table_rects) = self.table_cell_doc_rects.get_mut(&block_id) {
+            table_rects.sync_cols(col_count);
+        }
+    }
+
     pub(crate) fn table_cell_window_rect(
         &self,
         block_id: u64,
@@ -2265,7 +2527,8 @@ impl OpenDocument {
         c: usize,
     ) -> Option<[f32; 4]> {
         self.table_cell_doc_rects
-            .get(&(block_id, r, c))
+            .get(&block_id)?
+            .cell_doc_rect(r, c)
             .map(|rect| [rect[0], rect[1] + self.canvas_y, rect[2], rect[3]])
     }
 
@@ -2275,32 +2538,18 @@ impl OpenDocument {
         wx: f32,
         wy: f32,
     ) -> Option<(usize, usize, [f32; 4])> {
-        let mut candidates: Vec<(usize, usize, [f32; 4])> = self
-            .table_cell_doc_rects
-            .iter()
-            .filter(|((id, _, _), _)| *id == block_id)
-            .map(|((_, r, c), rect)| (*r, *c, [rect[0], rect[1] + self.canvas_y, rect[2], rect[3]]))
-            .collect();
-        if candidates.is_empty() {
-            return None;
-        }
-        candidates.sort_unstable_by_key(|(r, c, _)| (*r, *c));
-        for &(r, c, rect) in &candidates {
-            if wx >= rect[0] && wx <= rect[0] + rect[2] && wy >= rect[1] && wy <= rect[1] + rect[3]
-            {
-                return Some((r, c, rect));
-            }
-        }
-        let mut best: Option<(f32, usize, usize, [f32; 4])> = None;
-        for (r, c, rect) in candidates {
-            let dx = (rect[0] - wx).max(wx - (rect[0] + rect[2])).max(0.0);
-            let dy = (rect[1] - wy).max(wy - (rect[1] + rect[3])).max(0.0);
-            let dist = dy * 1000.0 + dx;
-            if best.is_none_or(|(bd, ..)| dist < bd) {
-                best = Some((dist, r, c, rect));
-            }
-        }
-        best.map(|(_, r, c, rect)| (r, c, rect))
+        let table_rects = self.table_cell_doc_rects.get(&block_id)?;
+        let (r, c, doc_rect) = table_rects.hit_test(wx, wy - self.canvas_y)?;
+        Some((
+            r,
+            c,
+            [
+                doc_rect[0],
+                doc_rect[1] + self.canvas_y,
+                doc_rect[2],
+                doc_rect[3],
+            ],
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2562,8 +2811,7 @@ impl OpenDocument {
     pub(crate) fn evict_block_layout_cache(&mut self, block_id: u64) {
         self.block_rects.remove(&block_id);
         self.rich_field_doc_rects.remove(&block_id);
-        self.table_cell_doc_rects
-            .retain(|&(id, _, _), _| id != block_id);
+        self.table_cell_doc_rects.remove(&block_id);
         self.block_doc_y.remove(&block_id);
     }
 
