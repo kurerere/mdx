@@ -15,11 +15,12 @@ pub(crate) fn toggle_document_mode(s: &mut State) {
             DocumentMode::Preview => document.switch_to_source(),
             DocumentMode::Source => document.switch_to_preview(),
         }
+        s.mark_session_manifest_dirty();
     }
 }
 
 pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.updater.has_open_dialog() || s.unsaved_confirm.is_some() {
+    if s.updater.has_open_dialog() || s.unsaved_confirm.is_some() || s.recovery_prompt.is_some() {
         return false;
     }
 

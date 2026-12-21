@@ -325,7 +325,7 @@ impl State {
         self.find_tab_any_window(id).map(|t| t.title(lang))
     }
 
-    fn open_window_keys_ordered(&self) -> Vec<String> {
+    pub(crate) fn open_window_keys_ordered(&self) -> Vec<String> {
         let mut ordered_keys = Vec::new();
         if self.is_window_open(&self.loaded_window) {
             ordered_keys.push(self.loaded_window.clone());
@@ -707,6 +707,9 @@ pub(crate) fn handle_window_focus(s: &mut State, focused: bool, tx: &mut Tx) {
 
 pub(crate) fn handle_window_close(s: &mut State, tx: &mut Tx) {
     let key = tx.window_key().unwrap_or(PRIMARY_WINDOW_KEY).to_owned();
+    if s.open_window_count() == 1 && s.is_window_open(&key) {
+        s.capture_last_closed_session();
+    }
     if s.tab_tear
         .as_ref()
         .is_some_and(|t| t.source_window == key || t.target_window.as_deref() == Some(&key))

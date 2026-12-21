@@ -624,6 +624,12 @@ pub(crate) struct OpenDocument {
     pub(crate) dirty_reconcile_in_flight: Option<(u64, u64)>,
     pub(crate) dirty_reconcile_gen: u64,
     pub(crate) reload_gen: u64,
+    pub(crate) recovery_id: String,
+    pub(crate) auto_save_at: Option<f64>,
+    pub(crate) auto_save_in_flight_rev: Option<u64>,
+    pub(crate) auto_save_conflict_rev: Option<u64>,
+    pub(crate) recovery_snapshot_at: Option<f64>,
+    pub(crate) recovery_written_rev: Option<u64>,
     pub(crate) history: history::DocumentHistory,
     pub(crate) pending_edit_snapshot: Option<PendingEditSnapshot>,
     pub(crate) pending_source_snapshot: Option<SourceSnapshot>,
@@ -712,6 +718,12 @@ impl OpenDocument {
             dirty_reconcile_in_flight: None,
             dirty_reconcile_gen: 0,
             reload_gen: 0,
+            recovery_id: crate::session::alloc_recovery_id(),
+            auto_save_at: None,
+            auto_save_in_flight_rev: None,
+            auto_save_conflict_rev: None,
+            recovery_snapshot_at: None,
+            recovery_written_rev: None,
             history: history::DocumentHistory::default(),
             pending_edit_snapshot: None,
             pending_source_snapshot: None,
@@ -4552,8 +4564,45 @@ impl OpenDocument {
         self.dirty_reconcile_pending = false;
         self.dirty_reconcile_at = None;
         self.dirty_reconcile_in_flight = None;
+        self.auto_save_at = None;
+        self.auto_save_in_flight_rev = None;
+        self.auto_save_conflict_rev = None;
+        self.recovery_snapshot_at = None;
+        self.recovery_written_rev = None;
         self.sync_find_matches();
         retired
+    }
+
+    pub(crate) fn apply_recovered_contents(
+        &mut self,
+        recovered: String,
+        disk_fingerprint: ContentFingerprint,
+    ) {
+        let text_scale = self.cached_text_scale;
+        let prepared =
+            PreparedReload::from_contents(recovered, self.mode, self.next_block_id, text_scale);
+        let _ = self.apply_prepared_reload(prepared);
+        self.saved_fingerprint = disk_fingerprint;
+        self.saved_rev = None;
+        self.cached_dirty = true;
+        self.dirty_reconcile_pending = false;
+        self.dirty_reconcile_at = None;
+        self.dirty_reconcile_in_flight = None;
+        self.auto_save_at = None;
+        self.auto_save_in_flight_rev = None;
+        self.auto_save_conflict_rev = None;
+        self.recovery_snapshot_at = None;
+        self.recovery_written_rev = Some(self.edit_rev);
+    }
+
+    pub(crate) fn set_mode_for_restore(&mut self, mode: DocumentMode) {
+        if self.mode == mode {
+            return;
+        }
+        match mode {
+            DocumentMode::Source => self.switch_to_source(),
+            DocumentMode::Preview => self.switch_to_preview(),
+        }
     }
 
     pub(crate) fn blank() -> Self {

@@ -193,6 +193,19 @@ impl Default for AppearanceSettings {
     }
 }
 
+pub const AUTO_SAVE_INTERVAL_MIN_SECS: u64 = 5;
+pub const AUTO_SAVE_INTERVAL_MAX_SECS: u64 = 3600;
+pub const AUTO_SAVE_INTERVAL_DEFAULT_SECS: u64 = 300;
+pub const AUTO_SAVE_INTERVAL_OPTIONS_SECS: &[u64] = &[30, 60, 120, 300, 600];
+
+pub fn sanitize_auto_save_interval_secs(secs: u64) -> u64 {
+    if secs == 0 {
+        AUTO_SAVE_INTERVAL_DEFAULT_SECS
+    } else {
+        secs.clamp(AUTO_SAVE_INTERVAL_MIN_SECS, AUTO_SAVE_INTERVAL_MAX_SECS)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PersistedConfig {
@@ -209,6 +222,9 @@ pub struct PersistedConfig {
     pub last_seen_version: Option<String>,
     pub pending_changelog: Option<crate::updater::PendingChangelog>,
     pub recent: Vec<PathBuf>,
+    pub auto_save_enabled: bool,
+    pub auto_save_interval_secs: u64,
+    pub restore_session_on_startup: bool,
 }
 
 impl Default for PersistedConfig {
@@ -227,6 +243,9 @@ impl Default for PersistedConfig {
             last_seen_version: None,
             pending_changelog: None,
             recent: Vec::new(),
+            auto_save_enabled: false,
+            auto_save_interval_secs: AUTO_SAVE_INTERVAL_DEFAULT_SECS,
+            restore_session_on_startup: true,
         }
     }
 }
@@ -1431,6 +1450,72 @@ pub fn settings_dialog(
                 };
                 default_group = default_group.child(feedback_el);
             }
+            let auto_save_enabled = s.auto_save_enabled;
+            let auto_save_toggle = crate::ui::with_pressed_state(
+                Button::new(if auto_save_enabled {
+                    t.toggle_on
+                } else {
+                    t.toggle_off
+                })
+                .variant(if auto_save_enabled {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| {
+                    s.set_auto_save_enabled(!s.auto_save_enabled);
+                })
+                .build(k)
+                .key("auto-save-toggle"),
+                auto_save_enabled,
+            );
+
+            let current_interval = sanitize_auto_save_interval_secs(s.auto_save_interval_secs);
+            let mut interval_buttons = row().center_y().gap(6.0);
+            for &secs in AUTO_SAVE_INTERVAL_OPTIONS_SECS {
+                let selected = current_interval == secs;
+                let label = crate::i18n::auto_save_interval_label(lang, secs);
+                let btn = crate::ui::with_selected_state(
+                    Button::new(label)
+                        .variant(if selected {
+                            ButtonVariant::Contrast
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Small)
+                        .disabled(!auto_save_enabled)
+                        .on_press(move |s: &mut State| {
+                            s.set_auto_save_interval_secs(secs);
+                        })
+                        .build(k)
+                        .key(format!("auto-save-interval-{secs}")),
+                    selected,
+                );
+                interval_buttons = interval_buttons.child(btn);
+            }
+
+            let restore_session = s.restore_session_on_startup;
+            let restore_session_toggle = crate::ui::with_pressed_state(
+                Button::new(if restore_session {
+                    t.toggle_on
+                } else {
+                    t.toggle_off
+                })
+                .variant(if restore_session {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| {
+                    s.set_restore_session_on_startup(!s.restore_session_on_startup);
+                })
+                .build(k)
+                .key("restore-session-toggle"),
+                restore_session,
+            );
+
             col()
                 .w_full()
                 .px(28.0)
@@ -1438,6 +1523,53 @@ pub fn settings_dialog(
                 .gap(20.0)
                 .child(text(t.general).font(heading_style).color(k.c.text_base))
                 .child(default_group)
+                .child(horizontal_rule(k))
+                .child(
+                    col()
+                        .w_full()
+                        .gap(12.0)
+                        .child(
+                            row()
+                                .key("setting-auto-save")
+                                .w_full()
+                                .center_y()
+                                .justify_between()
+                                .gap(16.0)
+                                .child(text(t.auto_save).font(k.ty.ui_medium).color(k.c.text_base))
+                                .child(auto_save_toggle),
+                        )
+                        .child(
+                            row()
+                                .key("setting-auto-save-interval")
+                                .w_full()
+                                .center_y()
+                                .justify_between()
+                                .gap(16.0)
+                                .child(text(t.auto_save_interval).font(k.ty.ui_medium).color(
+                                    if auto_save_enabled {
+                                        k.c.text_base
+                                    } else {
+                                        k.c.text_faint
+                                    },
+                                ))
+                                .child(interval_buttons),
+                        ),
+                )
+                .child(horizontal_rule(k))
+                .child(
+                    row()
+                        .key("setting-restore-session")
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .gap(16.0)
+                        .child(
+                            text(t.restore_session)
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base),
+                        )
+                        .child(restore_session_toggle),
+                )
         }
         SettingsSection::Shortcuts => {
             let is_all_default = s.shortcuts.is_all_default();
@@ -1961,6 +2093,9 @@ mod tests {
                 html_url: "https://github.com/kurerere/mdx/releases/tag/v0.1.2".to_owned(),
             }),
             recent: vec![PathBuf::from("README.md")],
+            auto_save_enabled: true,
+            auto_save_interval_secs: 120,
+            restore_session_on_startup: false,
         };
         save_config_to(&path, &cfg).expect("save config");
         let loaded = load_config_from(&path).expect("load config");
@@ -1986,6 +2121,12 @@ mod tests {
         assert_eq!(parsed.last_seen_version, None);
         assert_eq!(parsed.pending_changelog, None);
         assert_eq!(parsed.text_scale, TEXT_SCALE_DEFAULT);
+        assert!(!parsed.auto_save_enabled);
+        assert_eq!(
+            parsed.auto_save_interval_secs,
+            AUTO_SAVE_INTERVAL_DEFAULT_SECS
+        );
+        assert!(parsed.restore_session_on_startup);
         assert_eq!(
             parsed.shortcuts.spec(ShortcutAction::ZoomIn),
             ShortcutAction::ZoomIn.default_spec()
