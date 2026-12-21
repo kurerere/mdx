@@ -23869,6 +23869,423 @@ Tail paragraph
     }
 
     #[test]
+    fn code_card_lazy_copy_works_for_collapsed_and_expanded_standard_mermaid_and_diff() {
+        let mut rust_body = String::new();
+        for i in 1..=20 {
+            rust_body.push_str(&format!("let line_{i} = {i};\n"));
+        }
+        let rust_expected = rust_body.trim_end_matches('\n').to_owned();
+
+        let mermaid_body = "flowchart LR\n    A[Start] --> B[End]";
+
+        let mut diff_body = String::new();
+        for i in 1..=20 {
+            diff_body.push_str(&format!("+added line {i}\n"));
+        }
+        let diff_expected = diff_body.trim_end_matches('\n').to_owned();
+
+        let md = format!(
+            "# Copy test\n\n```rust\n{rust_body}```\n\n```mermaid\n{mermaid_body}\n```\n\n```diff\n{diff_body}```\n"
+        );
+
+        let mut rt = runtime();
+        rt.set_viewport((1200.0, 1400.0), 2.0);
+        let cb = rune::clipboard::memory();
+        rt.use_clipboard(&cb);
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.clone(), PathBuf::from("lazy-copy.md")),
+            )];
+            s.active = 0;
+        });
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let rust_id = block_id_at(&rt.state, 1);
+        let mermaid_id = block_id_at(&rt.state, 2);
+        let diff_id = block_id_at(&rt.state, 3);
+
+        let scroll_and_click = |rt: &mut Runtime<State>, key: &str| {
+            let owned = key.to_owned();
+            rt.update(move |_, tx| tx.scroll_key_to(owned.as_str(), 160.0));
+            rt.frame(1.0 / 60.0);
+            click(rt, key);
+        };
+
+        // 1. Collapsed standard code card copies full 20-line source (not just 14 preview lines).
+        scroll_and_click(&mut rt, "copy-code-0");
+        assert_eq!(open_document(&rt.state).copied_block, Some(rust_id));
+        assert_eq!(cb.text().as_deref(), Some(&rust_expected));
+
+        // 2. Expanded standard code card copies full source.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.copied_block = None;
+            doc.expanded_code.push(rust_id);
+        });
+        rt.frame(1.0 / 60.0);
+        scroll_and_click(&mut rt, "copy-code-0");
+        assert_eq!(open_document(&rt.state).copied_block, Some(rust_id));
+        assert_eq!(cb.text().as_deref(), Some(&rust_expected));
+
+        // Collapse rust again so mermaid and diff stay compact.
+        rt.update(|s, _| {
+            open_document_mut(s).expanded_code.clear();
+        });
+        rt.frame(1.0 / 60.0);
+
+        // 3. Mermaid code card copies full mermaid source.
+        scroll_and_click(&mut rt, "copy-code-1");
+        assert_eq!(open_document(&rt.state).copied_block, Some(mermaid_id));
+        assert_eq!(
+            cb.text().expect("copied mermaid text").as_str(),
+            mermaid_body
+        );
+
+        // 4. Diff code card renders on its Markdown path without full_source clones, and
+        //    copies the complete 20-line diff source lazily when wrapped in code_frame (e.g. during find).
+        assert!(rt.find(&format!("code-block-{diff_id}")).is_some());
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.copied_block = None;
+            doc.find_replace.open = true;
+            doc.find_replace.query = rune::TextEdit::new("added line 1");
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+        scroll_and_click(&mut rt, "copy-code-2");
+        assert_eq!(open_document(&rt.state).copied_block, Some(diff_id));
+        assert_eq!(cb.text().as_deref(), Some(&diff_expected));
+
+        // 5. Expanded diff code card copies full diff source.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.copied_block = None;
+            doc.expanded_code.push(diff_id);
+        });
+        rt.frame(1.0 / 60.0);
+        scroll_and_click(&mut rt, "copy-code-2");
+        assert_eq!(open_document(&rt.state).copied_block, Some(diff_id));
+        assert_eq!(cb.text().as_deref(), Some(&diff_expected));
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.find_replace.open = false;
+            doc.find_replace.query = rune::TextEdit::new("");
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+
+        // 6. Queued copy press after block deletion exits cleanly without panicking.
+        rt.update(|_, tx| tx.scroll_key_to("copy-code-0", 160.0));
+        rt.frame(1.0 / 60.0);
+        let (copy_x, copy_y) = rt.find("copy-code-0").expect("copy-code-0 button");
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.copied_block = None;
+            doc.delete_editor_block(1);
+        });
+        rt.pointer_down(copy_x, copy_y);
+        rt.pointer_up(copy_x, copy_y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).copied_block, None);
+    }
+
+    #[test]
+    fn code_card_inner_memo_skips_code_view_on_ui_flags_and_invalidates_on_content_or_style() {
+        use crate::ui::code_block::{
+            code_source_view_build_count, reset_code_source_view_build_counter,
+        };
+        use crate::ui::preview::{preview_built_block_ids, reset_preview_row_build_counter};
+
+        let mut rust_body = String::new();
+        for i in 1..=20 {
+            rust_body.push_str(&format!("let alpha_{i} = {i};\n"));
+        }
+        let md = format!("Before paragraph\n\n```rust\n{rust_body}```\n\nAfter paragraph\n");
+
+        let mut rt = runtime();
+        reset_code_source_view_build_counter();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.clone(), PathBuf::from("code-inner-memo.md")),
+            )];
+            s.active = 0;
+        });
+        rt.frame(0.0);
+
+        let before_id = block_id_at(&rt.state, 0);
+        let code_id = block_id_at(&rt.state, 1);
+        let after_id = block_id_at(&rt.state, 2);
+        assert_eq!(
+            code_source_view_build_count(),
+            1,
+            "initial render should build CodeView once"
+        );
+
+        // Helper: each UI flag toggle must rebuild the outer row without rebuilding CodeView.
+        let assert_ui_flag_hits_inner_memo = |label: &str| {
+            assert!(
+                preview_built_block_ids().contains(&code_id),
+                "{label}: expected outer doc-row memo to rebuild"
+            );
+            assert_eq!(
+                code_source_view_build_count(),
+                0,
+                "{label}: toggling UI flag must not invoke CodeView::build"
+            );
+        };
+
+        // 1. copied_here
+        reset_preview_row_build_counter();
+        reset_code_source_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).copied_block = Some(code_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("copied_here");
+
+        // 2. lang_picker_here
+        reset_preview_row_build_counter();
+        reset_code_source_view_build_counter();
+        click(&mut rt, &format!("code-lang-{code_id}"));
+        assert_ui_flag_hits_inner_memo("lang_picker_here open");
+        reset_preview_row_build_counter();
+        reset_code_source_view_build_counter();
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("lang_picker_here close");
+
+        // 3. menu_open_here
+        reset_preview_row_build_counter();
+        reset_code_source_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).block_menu = Some(1);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("menu_open_here");
+        rt.update(|s, _| {
+            open_document_mut(s).block_menu = None;
+        });
+        rt.frame(1.0 / 60.0);
+
+        // 4. gutter_focused_here
+        reset_preview_row_build_counter();
+        reset_code_source_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).focused_gutter_block = Some(code_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("gutter_focused_here");
+
+        // 5. focused_here
+        reset_preview_row_build_counter();
+        reset_code_source_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).focused_block = Some(code_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("focused_here");
+
+        // 6. block_selected
+        reset_preview_row_build_counter();
+        reset_code_source_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).selection = Some(selection::PreviewSelection::Blocks(
+                selection::MultiBlockSelection {
+                    anchor: selection::DocPoint {
+                        block_id: before_id,
+                        offset: 0,
+                    },
+                    focus: selection::DocPoint {
+                        block_id: after_id,
+                        offset: 5,
+                    },
+                },
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("block_selected");
+
+        // Now verify every content/presentation change invalidates the inner memo.
+
+        // A. Block text change
+        reset_code_source_view_build_counter();
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            if let Some(edit) = find_code_block_mut(&mut doc.blocks, code_id) {
+                edit.text.push_str("\nlet alpha_21 = 21;");
+            }
+            doc.bump_block_rev(code_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            code_source_view_build_count(),
+            1,
+            "block text change must rebuild CodeView"
+        );
+
+        // B. Language change
+        reset_code_source_view_build_counter();
+        rt.update(|s, _| {
+            assert!(open_document_mut(s).set_code_block_language(code_id, "python"));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            code_source_view_build_count(),
+            1,
+            "language change must rebuild CodeView"
+        );
+
+        // C. Expand state change
+        reset_code_source_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).expanded_code.push(code_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            code_source_view_build_count(),
+            1,
+            "expand state change must rebuild CodeView"
+        );
+
+        // D. Narrow pane width below PROSE_MAX_WIDTH
+        reset_code_source_view_build_counter();
+        rt.set_viewport((520.0, 800.0), 2.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            code_source_view_build_count(),
+            1,
+            "narrow pane width below PROSE_MAX_WIDTH must rebuild CodeView"
+        );
+
+        // E. Theme change (k.dark)
+        reset_code_source_view_build_counter();
+        rt.update(|s, _| {
+            s.appearance.theme = Theme::Dark;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            code_source_view_build_count(),
+            1,
+            "theme change must rebuild CodeView"
+        );
+
+        // F. Text scale change
+        reset_code_source_view_build_counter();
+        rt.update(|s, _| {
+            s.appearance.text_scale = 1.5;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            code_source_view_build_count(),
+            1,
+            "text scale change must rebuild CodeView"
+        );
+
+        // G. Find matches change
+        reset_code_source_view_build_counter();
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.find_replace.open = true;
+            doc.find_replace.query = rune::TextEdit::new("alpha_1");
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            code_source_view_build_count(),
+            1,
+            "find matches change must rebuild CodeView"
+        );
+    }
+
+    #[test]
+    fn code_card_ui_flag_toggle_benchmark_1k_lines_100_toggles() {
+        use crate::ui::code_block::{
+            code_card_build_duration, code_source_view_build_count, render_code_source_view,
+            reset_code_source_view_build_counter,
+        };
+        use crate::ui::preview::{preview_built_block_ids, reset_preview_row_build_counter};
+        use std::time::Instant;
+
+        let mut rust_body = String::with_capacity(1_000 * 48);
+        for i in 0..1_000usize {
+            rust_body.push_str(&format!(
+                "pub fn compute_{i}(x: usize) -> usize {{ x.wrapping_mul({i}) + 1 }}\n"
+            ));
+        }
+        let md = format!("```rust\n{rust_body}```\n");
+
+        // Measure the pre-optimization per-toggle cost on an expanded 1,000-line card:
+        // eager full_source clone + unmemoized CodeView::build across 100 rebuilds.
+        let k = kit(false);
+        let unmemoized_start = Instant::now();
+        for _ in 0..100usize {
+            let cloned_source = std::hint::black_box(rust_body.clone());
+            let built = render_code_source_view(&cloned_source, Some("rust"), 760.0, &[], &k);
+            std::hint::black_box(built);
+        }
+        let unmemoized_elapsed = unmemoized_start.elapsed();
+
+        for (label, expand) in [("collapsed_1k", false), ("expanded_1k", true)] {
+            let mut rt = runtime();
+            rt.update(|s, _| {
+                s.tabs = vec![Tab::document(
+                    1,
+                    OpenDocument::file(md.clone(), PathBuf::from(format!("bench-{label}.md"))),
+                )];
+                s.active = 0;
+            });
+            rt.frame(0.0);
+
+            let code_id = block_id_at(&rt.state, 0);
+            if expand {
+                rt.update(|s, _| {
+                    open_document_mut(s).expanded_code.push(code_id);
+                });
+                rt.frame(1.0 / 60.0);
+            }
+
+            reset_preview_row_build_counter();
+            reset_code_source_view_build_counter();
+            let start = Instant::now();
+            for i in 0..100usize {
+                rt.update(|s, _| {
+                    let doc = open_document_mut(s);
+                    doc.copied_block = if i % 2 == 0 { Some(code_id) } else { None };
+                });
+                rt.frame(1.0 / 60.0);
+            }
+            let elapsed = start.elapsed();
+            let card_rebuild_elapsed = code_card_build_duration();
+            let row_rebuilds = preview_built_block_ids()
+                .into_iter()
+                .filter(|&id| id == code_id)
+                .count();
+            let code_view_builds = code_source_view_build_count();
+            eprintln!(
+                "BENCH {label} (100 UI flag toggles): card_rebuild={card_rebuild_elapsed:?} (before_unmemoized={unmemoized_elapsed:?}), frame_total={elapsed:?}, row_rebuilds={row_rebuilds}, code_view_builds={code_view_builds}"
+            );
+            assert_eq!(row_rebuilds, 100);
+            assert_eq!(
+                code_view_builds, 0,
+                "{label}: UI flag toggles must not rebuild CodeView"
+            );
+            if expand {
+                assert!(
+                    card_rebuild_elapsed < unmemoized_elapsed,
+                    "memoized card rebuild ({card_rebuild_elapsed:?}) should beat unmemoized CodeView rebuild ({unmemoized_elapsed:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn drop_hover_over_open_document_triggers_zero_view_rebuilds() {
         let mut rt = runtime();
         for _ in 0..4 {
