@@ -9461,12 +9461,12 @@ let c = 3;
         );
         assert_eq!(open_document(&rt.state).find_replace.current, 1);
 
-        // Open replace row via Ctrl/Cmd+Shift+R.
+        // Open replace row via Ctrl/Cmd+H.
         assert!(dispatch_key(
             &mut rt,
             KeyEvent {
-                key: Key::Command('r'),
-                mods: cmd_shift,
+                key: Key::Command('h'),
+                mods: cmd_mods,
             },
         ));
         assert!(rt.find("replace-input").is_some());
@@ -9543,12 +9543,12 @@ let c = 3;
         ));
         assert!(!open_document(&rt.state).is_dirty());
 
-        // Re-open Replace via Ctrl/Cmd+Shift+R and test Replace All + atomic Undo / Redo.
+        // Re-open Replace via Ctrl/Cmd+H and test Replace All + atomic Undo / Redo.
         assert!(dispatch_key(
             &mut rt,
             KeyEvent {
-                key: Key::Command('r'),
-                mods: cmd_shift,
+                key: Key::Command('h'),
+                mods: cmd_mods,
             },
         ));
         assert!(open_document(&rt.state).find_replace.replace_open);
@@ -9719,6 +9719,260 @@ let c = 3;
             open_document(&rt.state).edit.text,
             "# Alpha\n\ngamma beta Alpha.\n"
         );
+    }
+
+    #[test]
+    fn regex_find_and_replace_capture_groups_across_source_and_preview_with_undo_redo() {
+        let md = concat!(
+            "# Title item-1\n\n",
+            "Prefix **item-2** and *item-300*.\n\n",
+            "```rust\nlet a = \"item-4\";\n```\n\n",
+            "<div>item-5</div>\n\n",
+            "| Col |\n",
+            "|:---|\n",
+            "| item-6 |\n",
+        );
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.open_document_in_tab(OpenDocument::file(md.to_owned(), PathBuf::from("regex.md")));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let cmd_mods = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        let cmd_shift = Mods {
+            cmd: true,
+            shift: true,
+            ..Mods::default()
+        };
+
+        // Open Replace bar via default Ctrl/Cmd+H shortcut.
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('h'),
+                mods: cmd_mods,
+            },
+        ));
+        assert!(open_document(&rt.state).find_replace_open());
+        assert!(open_document(&rt.state).find_replace.replace_open);
+        assert!(rt.find("find-regex-toggle").is_some());
+
+        // Toggle regex mode via UI click.
+        assert!(!open_document(&rt.state).find_replace.use_regex);
+        click(&mut rt, "find-regex-toggle");
+        assert!(open_document(&rt.state).find_replace.use_regex);
+
+        // Invalid regex sets regex_error and returns zero matches without losing focus or panicking.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.find_replace.query.focused = true;
+            doc.find_replace.query.text = "(unclosed".to_owned();
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).find_replace.regex_error.is_some());
+        assert!(open_document(&rt.state).find_replace.matches.is_empty());
+        assert!(open_document(&rt.state).find_replace.query.focused);
+
+        // Zero-length regex pattern returns zero matches safely.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.find_replace.query.text = "^".to_owned();
+            doc.refresh_find_matches();
+        });
+        assert!(open_document(&rt.state).find_replace.regex_error.is_none());
+        assert!(open_document(&rt.state).find_replace.matches.is_empty());
+
+        // Valid regex with capture groups in Preview mode across Rich, Code, Html, and TableCell.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.find_replace.query.text = r"item-(\d+)".to_owned();
+            doc.find_replace.replacement.text = "[$0:#$1]".to_owned();
+            doc.refresh_find_matches();
+        });
+        assert!(open_document(&rt.state).find_replace.regex_error.is_none());
+        assert_eq!(open_document(&rt.state).find_replace.matches.len(), 6);
+
+        // Replace single match (heading item-1 -> [item-1:#1]); since $0 still matches item-(\d+),
+        // match count remains 6 while current advances past the replacement to match index 1.
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            assert!(doc.replace_current_match(tx));
+        });
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("# Title [item-1:#1]")
+        );
+        assert_eq!(open_document(&rt.state).find_replace.matches.len(), 6);
+        assert_eq!(open_document(&rt.state).find_replace.current, 1);
+
+        // Undo single replace, then Replace All across all 6 matches (Rich, Code, Html, TableCell).
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('z'),
+                mods: cmd_mods,
+            },
+        );
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("# Title item-1")
+        );
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('h'),
+                mods: cmd_mods,
+            },
+        ));
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.refresh_find_matches();
+            assert_eq!(doc.find_replace.matches.len(), 6);
+            assert_eq!(doc.replace_all_matches(tx), 6);
+        });
+        let after_preview_all = open_document(&rt.state).markdown_text();
+        assert!(
+            after_preview_all.contains("# Title [item-1:#1]"),
+            "after_preview_all={after_preview_all:?}"
+        );
+        assert!(
+            after_preview_all.contains("**[item-2:#2]**"),
+            "after_preview_all={after_preview_all:?}"
+        );
+        assert!(
+            after_preview_all.contains("*[item-300:#300]*"),
+            "after_preview_all={after_preview_all:?}"
+        );
+        assert!(
+            after_preview_all.contains("let a = \"[item-4:#4]\";"),
+            "after_preview_all={after_preview_all:?}"
+        );
+        assert!(
+            after_preview_all.contains("<div>[item-5:#5]</div>"),
+            "after_preview_all={after_preview_all:?}"
+        );
+        assert!(
+            after_preview_all.contains("| [item-6:#6] |"),
+            "after_preview_all={after_preview_all:?}"
+        );
+
+        // Close find bar and verify undo/redo in Preview mode.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('z'),
+                mods: cmd_mods,
+            },
+        );
+        let after_undo_all = open_document(&rt.state).markdown_text();
+        assert!(after_undo_all.contains("# Title item-1"));
+        assert!(after_undo_all.contains("**item-2**"));
+        assert!(after_undo_all.contains("| item-6 |"));
+
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('z'),
+                mods: cmd_shift,
+            },
+        );
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("**[item-2:#2]**")
+        );
+
+        // Switch to Source mode and verify regex capture-group replace + undo/redo there as well.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("/".into()),
+                mods: cmd_mods,
+            },
+        );
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('h'),
+                mods: cmd_mods,
+            },
+        ));
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.find_replace.use_regex = true;
+            doc.find_replace.query.text = r"\[item-(\d+):#\d+\]".to_owned();
+            doc.find_replace.replacement.text = "v$1".to_owned();
+            doc.refresh_find_matches();
+            assert_eq!(doc.find_replace.matches.len(), 6);
+            assert_eq!(doc.replace_all_matches(tx), 6);
+        });
+        let source_after = open_document(&rt.state).edit.text.clone();
+        assert!(
+            source_after.contains("# Title v1"),
+            "source_after={source_after:?}"
+        );
+        assert!(
+            source_after.contains("**v2**"),
+            "source_after={source_after:?}"
+        );
+        assert!(
+            source_after.contains("*v300*"),
+            "source_after={source_after:?}"
+        );
+        assert!(
+            source_after.contains("| v6 |"),
+            "source_after={source_after:?}"
+        );
+
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('z'),
+                mods: cmd_mods,
+            },
+        );
+        assert!(
+            open_document(&rt.state)
+                .edit
+                .text
+                .contains("# Title [item-1:#1]")
+        );
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('z'),
+                mods: cmd_shift,
+            },
+        );
+        assert!(open_document(&rt.state).edit.text.contains("# Title v1"));
     }
 
     #[test]
@@ -11062,6 +11316,7 @@ let c = 3;
             "find-toggle-replace",
             "find-case-toggle",
             "find-word-toggle",
+            "find-regex-toggle",
             "find-close",
         ] {
             assert!(
@@ -12815,6 +13070,7 @@ let c = 3;
             task_key.as_str(),
             "find-case-toggle",
             "find-word-toggle",
+            "find-regex-toggle",
             add0_key.as_str(),
             drag0_key.as_str(),
             add2_key.as_str(),
