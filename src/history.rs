@@ -396,6 +396,11 @@ impl DocumentHistory {
     }
 
     #[cfg(test)]
+    pub(crate) fn top_undo_op(&self) -> Option<&HistoryOp> {
+        self.undo_stack.back().map(|e| &e.op)
+    }
+
+    #[cfg(test)]
     pub(crate) fn source_text_heap_bytes(&self) -> usize {
         self.undo_stack
             .iter()

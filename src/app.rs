@@ -3148,6 +3148,7 @@ impl State {
         self.tab_context_menu = None;
         self.outline_drag = None;
         self.outline_minimap_open = false;
+        self.drag_over = false;
         if let DocumentOrigin::File(ref path) = doc.origin
             && let Some(idx) = self.tabs.iter().position(|t| {
                 t.as_document().is_some_and(|d| {
