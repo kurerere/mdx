@@ -1512,6 +1512,7 @@ fn table_cell_widget(
                             table_cell: Some((r, c_idx)),
                             insert_offset,
                             doc_path,
+                            source_mode: false,
                             image,
                         },
                         tx,

@@ -12,6 +12,7 @@ mod format;
 mod history;
 mod hit_test;
 mod i18n;
+mod image_loader;
 mod input;
 mod mermaid;
 mod rich_md;

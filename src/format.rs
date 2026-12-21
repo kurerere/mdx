@@ -269,25 +269,43 @@ pub(crate) fn parse_local_image_text(raw: &str) -> Option<PathBuf> {
 }
 
 pub(crate) fn save_pasted_png(png: &[u8], doc_path: &Path) -> std::io::Result<PathBuf> {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
-    save_pasted_png_with_millis(png, doc_path, millis)
-}
-
-fn save_pasted_png_with_millis(
-    png: &[u8],
-    doc_path: &Path,
-    millis: u128,
-) -> std::io::Result<PathBuf> {
-    const MAX_PASTE_ATTEMPTS: usize = 10_000;
-
     let dir = doc_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
         .join("assets");
-    std::fs::create_dir_all(&dir)?;
+    save_pasted_png_in_dir(png, &dir)
+}
+
+pub(crate) fn save_pasted_png_in_dir(png: &[u8], dir: &Path) -> std::io::Result<PathBuf> {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    save_pasted_png_in_dir_with_millis(png, dir, millis)
+}
+
+#[cfg(test)]
+fn save_pasted_png_with_millis(
+    png: &[u8],
+    doc_path: &Path,
+    millis: u128,
+) -> std::io::Result<PathBuf> {
+    let dir = doc_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("assets");
+    save_pasted_png_in_dir_with_millis(png, &dir, millis)
+}
+
+fn save_pasted_png_in_dir_with_millis(
+    png: &[u8],
+    dir: &Path,
+    millis: u128,
+) -> std::io::Result<PathBuf> {
+    const MAX_PASTE_ATTEMPTS: usize = 10_000;
+
+    std::fs::create_dir_all(dir)?;
 
     for seq in 0..MAX_PASTE_ATTEMPTS {
         let name = if seq == 0 {
@@ -321,13 +339,137 @@ fn save_pasted_png_with_millis(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MigratedImage {
+    pub(crate) old_url: String,
+    pub(crate) new_url: String,
+    pub(crate) old_path: PathBuf,
+    pub(crate) new_path: PathBuf,
+}
+
+fn move_file_cross_device(src: &Path, dst: &Path) -> std::io::Result<()> {
+    match std::fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            std::fs::copy(src, dst)?;
+            let _ = std::fs::remove_file(src);
+            Ok(())
+        }
+    }
+}
+
+fn allocate_unique_asset_target(assets_dir: &Path, file_name: &str) -> std::io::Result<PathBuf> {
+    const MAX_ATTEMPTS: usize = 10_000;
+    let stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("image");
+    let ext = Path::new(file_name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("png");
+
+    for seq in 0..MAX_ATTEMPTS {
+        let candidate_name = if seq == 0 {
+            file_name.to_owned()
+        } else {
+            format!("{stem}-{seq}.{ext}")
+        };
+        let candidate = assets_dir.join(candidate_name);
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            return Ok(candidate);
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate unique migrated asset filename",
+    ))
+}
+
+pub(crate) fn migrate_staged_images_in_markdown(
+    md: &str,
+    staged_dirs: &[std::sync::Arc<tempfile::TempDir>],
+    target_doc_path: &Path,
+) -> std::io::Result<(String, Vec<MigratedImage>)> {
+    if staged_dirs.is_empty() {
+        return Ok((md.to_owned(), Vec::new()));
+    }
+    let assets_dir = target_doc_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("assets");
+
+    let mut rewritten = md.to_owned();
+    let mut migrated = Vec::new();
+    let mut assets_created = false;
+
+    for dir in staged_dirs {
+        let entries = match std::fs::read_dir(dir.path()) {
+            Ok(rd) => rd,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let src_path = entry.path();
+            if !src_path.is_file() {
+                continue;
+            }
+            let old_url = src_path.to_string_lossy().replace('\\', "/");
+            let wrapped_old = format!("<{old_url}>");
+            if !rewritten.contains(&old_url) && !rewritten.contains(&wrapped_old) {
+                continue;
+            }
+            if !assets_created {
+                std::fs::create_dir_all(&assets_dir)?;
+                assets_created = true;
+            }
+            let fname = src_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("paste.png");
+            let dst_path = allocate_unique_asset_target(&assets_dir, fname)?;
+            move_file_cross_device(&src_path, &dst_path)?;
+
+            let rel_name = dst_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(fname);
+            let new_url = format!("assets/{rel_name}");
+            let new_dest = if new_url.chars().any(char::is_whitespace)
+                || new_url.contains('(')
+                || new_url.contains(')')
+            {
+                format!("<{new_url}>")
+            } else {
+                new_url.clone()
+            };
+            if rewritten.contains(&wrapped_old) {
+                rewritten = rewritten.replace(&wrapped_old, &new_dest);
+            }
+            if rewritten.contains(&old_url) {
+                rewritten = rewritten.replace(&old_url, &new_dest);
+            }
+            migrated.push(MigratedImage {
+                old_url,
+                new_url,
+                old_path: src_path,
+                new_path: dst_path,
+            });
+        }
+    }
+
+    Ok((rewritten, migrated))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SmartPasteOutcome {
     NotHandled,
     Applied,
     DeferredImageSave {
         image: rune::clipboard::ClipboardImage,
-        doc_path: PathBuf,
+        doc_path: Option<PathBuf>,
     },
+    #[allow(dead_code)]
     Error(String),
 }
 
@@ -335,7 +477,7 @@ pub(crate) fn handle_smart_paste(
     edit: &mut TextEdit,
     content: &ClipboardContent,
     doc_path: Option<&Path>,
-    lang: Language,
+    _lang: Language,
 ) -> SmartPasteOutcome {
     if !content.files().is_empty() {
         let imgs: Vec<String> = content
@@ -353,12 +495,9 @@ pub(crate) fn handle_smart_paste(
     if let Some(image) = content.image()
         && content.text().trim().is_empty()
     {
-        let Some(doc_path) = doc_path else {
-            return SmartPasteOutcome::Error(strings(lang).paste_image_save_first.into());
-        };
         return SmartPasteOutcome::DeferredImageSave {
             image: image.clone(),
-            doc_path: doc_path.to_path_buf(),
+            doc_path: doc_path.map(Path::to_path_buf),
         };
     }
 
@@ -1084,13 +1223,19 @@ mod tests {
         .concat();
         let clip_img = rune::clipboard::ClipboardImage::from_png(png).unwrap();
         let mut edit = edit_with_selection("", 0..0);
-        let err = handle_smart_paste(
+        let outcome = handle_smart_paste(
             &mut edit,
-            &ClipboardContent::new("").with_image(clip_img),
+            &ClipboardContent::new("").with_image(clip_img.clone()),
             None,
             Language::Zh,
         );
-        assert!(matches!(err, SmartPasteOutcome::Error(_)));
+        assert_eq!(
+            outcome,
+            SmartPasteOutcome::DeferredImageSave {
+                image: clip_img,
+                doc_path: None,
+            }
+        );
 
         let doc_path = std::env::temp_dir().join("mdx_notes/readme.md");
         let file_img = std::env::temp_dir().join("mdx_notes/img/logo.svg");
@@ -1126,7 +1271,7 @@ mod tests {
             outcome,
             SmartPasteOutcome::DeferredImageSave {
                 image: clip_img,
-                doc_path: doc_path.clone(),
+                doc_path: Some(doc_path.clone()),
             }
         );
         assert_eq!(edit.text, "hello ");
