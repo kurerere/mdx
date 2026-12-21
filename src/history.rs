@@ -36,6 +36,7 @@ pub(crate) enum FocusAnchor {
         caret: usize,
     },
     Source {
+        anchor: usize,
         caret: usize,
     },
 }
