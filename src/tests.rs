@@ -401,15 +401,22 @@ mod suite {
     }
 
     #[test]
-    fn the_outline_shortcut_returns_from_source_to_preview() {
+    fn the_outline_toggle_opens_outline_in_source_mode_without_switching_modes() {
         let mut rt = runtime();
         click(&mut rt, "mode-toggle");
         assert!(rt.find("source-editor").is_some());
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            let len = doc.edit.text.len();
+            assert!(doc.replace_source_range(len..len, "\n## Added\n", false));
+        });
+        assert!(open_document(&rt.state).history.undo_len() > 0);
         click(&mut rt, "outline-toggle");
-        assert_eq!(open_document(&rt.state).mode, DocumentMode::Preview);
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
         assert!(rt.state.sidebar_open);
+        assert!(open_document(&rt.state).history.undo_len() > 0);
         assert!(rt.find("outline-panel").is_some());
-        assert!(rt.find("markdown-preview").is_some());
+        assert!(rt.find("source-editor").is_some());
     }
 
     #[test]
@@ -11398,8 +11405,8 @@ let c = 3;
         ));
         assert!(!rt.state.sidebar_open);
 
-        // From Source mode, pressing the outline shortcut switches to Preview and opens outline.
-        rt.update(|s, _| toggle_document_mode(s));
+        // From Source mode, pressing the outline shortcut opens outline in Source mode without switching modes.
+        rt.update(toggle_document_mode);
         rt.frame(1.0 / 60.0);
         assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
         assert!(dispatch_key(
@@ -11409,8 +11416,12 @@ let c = 3;
                 mods: outline_mods,
             },
         ));
-        assert_eq!(open_document(&rt.state).mode, DocumentMode::Preview);
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
         assert!(rt.state.sidebar_open);
+        assert_eq!(
+            rt.state.sidebar_mode,
+            crate::folder_tree::SidebarMode::Outline
+        );
 
         // Verify the row appears under the View group in Settings -> Shortcuts.
         click(&mut rt, "settings-button");
@@ -19144,7 +19155,28 @@ let c = 3;
                 poll_app(s, tx.clock(), tx);
             });
             rt.frame(1.0 / 60.0);
-            assert!(rt.state.errors.is_empty());
+            assert_eq!(
+                rt.state
+                    .errors
+                    .items()
+                    .last()
+                    .map(|item| crate::i18n::app_error_message(
+                        rt.state.appearance.language,
+                        &item.error
+                    )),
+                Some(
+                    crate::i18n::strings(rt.state.appearance.language)
+                        .paste_image_target_gone
+                        .to_owned()
+                )
+            );
+            assert!(
+                std::fs::read_dir(dir.path().join("assets"))
+                    .expect("assets dir")
+                    .next()
+                    .is_none(),
+                "orphaned PNG must be removed when tab closes before save completes"
+            );
             assert_eq!(rt.state.tabs.len(), 1);
             assert_eq!(rt.state.tabs[0].id, 2);
         }
@@ -19185,7 +19217,28 @@ let c = 3;
                 poll_app(s, tx.clock(), tx);
             });
             rt.frame(1.0 / 60.0);
-            assert!(rt.state.errors.is_empty());
+            assert_eq!(
+                rt.state
+                    .errors
+                    .items()
+                    .last()
+                    .map(|item| crate::i18n::app_error_message(
+                        rt.state.appearance.language,
+                        &item.error
+                    )),
+                Some(
+                    crate::i18n::strings(rt.state.appearance.language)
+                        .paste_image_target_gone
+                        .to_owned()
+                )
+            );
+            assert!(
+                std::fs::read_dir(dir.path().join("assets"))
+                    .expect("assets dir")
+                    .next()
+                    .is_none(),
+                "orphaned PNG must be removed when target block is deleted before save completes"
+            );
             assert_eq!(open_document(&rt.state).markdown_text(), "First\n");
         }
 
@@ -19232,7 +19285,28 @@ let c = 3;
                 poll_app(s, tx.clock(), tx);
             });
             rt.frame(1.0 / 60.0);
-            assert!(rt.state.errors.is_empty());
+            assert_eq!(
+                rt.state
+                    .errors
+                    .items()
+                    .last()
+                    .map(|item| crate::i18n::app_error_message(
+                        rt.state.appearance.language,
+                        &item.error
+                    )),
+                Some(
+                    crate::i18n::strings(rt.state.appearance.language)
+                        .paste_image_target_gone
+                        .to_owned()
+                )
+            );
+            assert!(
+                std::fs::read_dir(dir.path().join("assets"))
+                    .expect("assets dir")
+                    .next()
+                    .is_none(),
+                "orphaned PNG must be removed when target table row is removed before save completes"
+            );
             assert_eq!(
                 open_document(&rt.state).markdown_text(),
                 "| A | B |\n|---|---|\n| r1a | r1b |\n"
@@ -20073,8 +20147,8 @@ let c = 3;
         rt.frame(1.0 / 60.0);
         assert!(!rt.state.sidebar_open);
 
-        // In Source mode, mod+shift+o switches to Preview mode and opens the outline.
-        rt.update(|s, _| toggle_document_mode(s));
+        // In Source mode, mod+shift+o opens the outline while staying in Source mode.
+        rt.update(toggle_document_mode);
         rt.frame(1.0 / 60.0);
         assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
         assert!(!rt.state.sidebar_open);
@@ -20083,7 +20157,7 @@ let c = 3;
             assert!(handle_key(s, &mod_shift_o, tx));
         });
         rt.frame(1.0 / 60.0);
-        assert_eq!(open_document(&rt.state).mode, DocumentMode::Preview);
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
         assert!(rt.state.sidebar_open);
         assert_eq!(
             rt.state.sidebar_mode,
@@ -23456,6 +23530,97 @@ Tail paragraph
         }
     }
 
+    #[test]
+    fn dropping_multiple_markdown_files_opens_all_tabs_in_one_batch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        let files: Vec<PathBuf> = (0..3)
+            .map(|i| {
+                let p = dir.path().join(format!("note-{i}.md"));
+                std::fs::write(&p, format!("# Note {i}\n")).expect("write temp md");
+                p
+            })
+            .collect();
+
+        let mut rt = runtime();
+        close_active_tab_button(&mut rt);
+        rt.update(|s, _| {
+            s.load_config(cfg_path.clone(), None);
+        });
+        rt.frame(0.0);
+        let baseline_writes = rt.state.config_write_count();
+
+        rt.drop_files(files.clone(), Some((500.0, 360.0)));
+        rt.frame(0.0);
+        rt.update(|s, _| s.flush_config_sync());
+
+        assert_eq!(
+            rt.state.tabs.len(),
+            3,
+            "all three dropped files should open; errors={:?}",
+            rt.state.errors.items()
+        );
+        let expected_paths: Vec<PathBuf> = files
+            .iter()
+            .map(|p| windows::canonicalize_path(p).unwrap_or_else(|| p.clone()))
+            .collect();
+        let opened_paths: Vec<PathBuf> = rt
+            .state
+            .tabs
+            .iter()
+            .filter_map(|t| {
+                t.as_document().and_then(|d| {
+                    d.path()
+                        .map(|p| windows::canonicalize_path(p).unwrap_or_else(|| p.to_path_buf()))
+                })
+            })
+            .collect();
+        assert_eq!(opened_paths, expected_paths);
+        assert_eq!(
+            rt.state.config_write_count() - baseline_writes,
+            1,
+            "multi-file drop should persist session state once at batch completion"
+        );
+        assert!(rt.state.errors.is_empty());
+    }
+
+    #[test]
+    fn dropping_image_onto_empty_tab_shows_error_without_loading_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let img_path = dir.path().join("photo.png");
+        // Write invalid UTF-8 bytes to prove load_file is not invoked.
+        std::fs::write(&img_path, [0x89, 0x50, 0x4E, 0x47, 0xFF, 0xFE]).expect("write png");
+
+        let mut rt = runtime();
+        close_active_tab_button(&mut rt);
+        assert!(rt.find("empty-state").is_some());
+
+        rt.drop_files(vec![img_path], Some((500.0, 360.0)));
+        rt.frame(0.0);
+
+        assert!(
+            rt.state.active_document().is_none(),
+            "dropping an image onto an empty tab must not open a document"
+        );
+        assert!(rt.find("empty-state").is_some());
+        assert!(rt.find("error-bar").is_some());
+        assert_eq!(
+            rt.state
+                .errors
+                .items()
+                .last()
+                .map(|item| crate::i18n::app_error_message(
+                    rt.state.appearance.language,
+                    &item.error
+                )),
+            Some(
+                crate::i18n::strings(rt.state.appearance.language)
+                    .drop_image_open_doc_first
+                    .to_owned()
+            )
+        );
+    }
+
     fn make_temp_test_dir(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "mdx-{prefix}-{}-{}",
@@ -24223,6 +24388,122 @@ Tail paragraph
     }
 
     #[test]
+    fn dropping_mixed_files_handles_both_sets_without_silent_discard() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root =
+            windows::canonicalize_path(dir.path()).unwrap_or_else(|| dir.path().to_path_buf());
+        let doc_a = root.join("alpha.md");
+        let doc_b = root.join("beta.md");
+        let img = root.join("diagram.png");
+        std::fs::write(&doc_a, "# Alpha\n").expect("write alpha");
+        std::fs::write(&doc_b, "# Beta\n").expect("write beta");
+        std::fs::write(&img, [0x89, 0x50, 0x4E, 0x47]).expect("write png");
+        let expected_doc_a = windows::canonicalize_path(&doc_a).unwrap_or_else(|| doc_a.clone());
+        let expected_doc_b = windows::canonicalize_path(&doc_b).unwrap_or_else(|| doc_b.clone());
+
+        // 1. Mixed drop on an empty tab opens documents and reports that images were not inserted.
+        let mut rt = runtime();
+        close_active_tab_button(&mut rt);
+        rt.drop_files(vec![doc_a.clone(), img.clone()], Some((500.0, 360.0)));
+        rt.frame(0.0);
+
+        assert_eq!(
+            rt.state
+                .active_document()
+                .and_then(|d| d.path())
+                .map(|p| windows::canonicalize_path(p).unwrap_or_else(|| p.to_path_buf())),
+            Some(expected_doc_a)
+        );
+        assert!(rt.find("error-bar").is_some());
+        assert_eq!(
+            rt.state
+                .errors
+                .items()
+                .last()
+                .map(|item| crate::i18n::app_error_message(
+                    rt.state.appearance.language,
+                    &item.error
+                )),
+            Some(
+                crate::i18n::strings(rt.state.appearance.language)
+                    .drop_mixed_images_skipped
+                    .to_owned()
+            )
+        );
+
+        // 2. Mixed drop on an open document embeds the image in the current doc AND opens the new doc.
+        rt.drop_files(vec![doc_b.clone(), img], Some((500.0, 360.0)));
+        rt.frame(0.0);
+
+        assert_eq!(rt.state.tabs.len(), 2);
+        let alpha_md = rt.state.tabs[0]
+            .as_document()
+            .expect("alpha doc")
+            .markdown_text();
+        assert!(
+            alpha_md.contains("![diagram](diagram.png)"),
+            "expected image embedded in previously active document, got: {alpha_md}"
+        );
+        assert_eq!(
+            rt.state
+                .active_document()
+                .and_then(|d| d.path())
+                .map(|p| windows::canonicalize_path(p).unwrap_or_else(|| p.to_path_buf())),
+            Some(expected_doc_b)
+        );
+        assert!(rt.state.errors.is_empty());
+    }
+
+    #[test]
+    fn hovering_files_over_open_document_renders_root_drop_overlay_without_blocking_drop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc_path = dir.path().join("open.md");
+        let img_path = dir.path().join("shot.png");
+        std::fs::write(&doc_path, "Hello\n").expect("write md");
+        std::fs::write(&img_path, [0x89, 0x50, 0x4E, 0x47]).expect("write png");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file("Hello\n".to_owned(), doc_path.clone()),
+            )];
+            s.active = 0;
+        });
+        rt.frame(0.0);
+
+        let block_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        click(&mut rt, &format!("rich-block-{block_id}"));
+        rt.frame(0.0);
+        assert_eq!(open_document(&rt.state).focused_block, Some(block_id));
+        assert!(rt.find("drop-indicator").is_none());
+
+        // Simulate OS drag hover over the open document.
+        rt.update(|s, _| s.drag_over = true);
+        rt.frame(0.0);
+        assert!(
+            rt.find("drop-indicator").is_some(),
+            "hovering files over an open document must render the root drop-indicator overlay"
+        );
+        assert_eq!(
+            open_document(&rt.state).focused_block,
+            Some(block_id),
+            "root drop overlay must not steal focus from the editor"
+        );
+
+        // Dropping while the overlay is visible must still reach the window handler and clear drag_over.
+        rt.drop_files(vec![img_path], Some((500.0, 360.0)));
+        rt.frame(0.0);
+        assert!(!rt.state.drag_over);
+        assert!(rt.find("drop-indicator").is_none());
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("![shot](shot.png)")
+        );
+    }
+
+    #[test]
     fn open_folder_and_toggle_sidebar_shortcuts_dispatch_and_handle_missing_root() {
         let mut rt = empty_runtime();
         // OpenFolder shortcut (mod+alt+o) is handled by handle_key.
@@ -24583,6 +24864,90 @@ Tail paragraph
     }
 
     #[test]
+    fn dropping_image_on_code_rule_and_html_blocks_inserts_paragraph_after_with_undo() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc_path = dir.path().join("blocks.md");
+        let img_path = dir.path().join("pic.png");
+        std::fs::write(&img_path, [0x89, 0x50, 0x4E, 0x47]).expect("write png");
+
+        let cases = [
+            ("code", "```rust\nlet x = 1;\n```\n\nAfter\n"),
+            ("rule", "---\n\nAfter\n"),
+            ("html", "<div>hello</div>\n\nAfter\n"),
+        ];
+
+        for (label, initial_md) in cases {
+            let mut rt = runtime();
+            rt.update(|s, _| {
+                s.tabs = vec![Tab::document(
+                    1,
+                    OpenDocument::file(initial_md.to_owned(), doc_path.clone()),
+                )];
+                s.active = 0;
+            });
+            rt.frame(0.0);
+
+            let first_id = open_document(&rt.state).blocks.id_at(0).expect(label);
+            let before_len = open_document(&rt.state).blocks.len();
+            let before_md = open_document(&rt.state).markdown_text();
+
+            rt.update(|s, _| {
+                s.active_document_mut().unwrap().focused_block = Some(first_id);
+            });
+            rt.frame(0.0);
+
+            rt.drop_files(vec![img_path.clone()], Some((500.0, 360.0)));
+            rt.frame(0.0);
+
+            let doc = open_document(&rt.state);
+            assert_eq!(
+                doc.blocks.len(),
+                before_len + 1,
+                "{label}: dropping image should insert a new paragraph block"
+            );
+            let inserted_id = doc.blocks.id_at(1).expect("inserted block at index 1");
+            assert_eq!(
+                doc.focused_block,
+                Some(inserted_id),
+                "{label}: focus should move to the inserted image paragraph"
+            );
+            let inserted_md = doc.markdown_text();
+            assert!(
+                inserted_md.contains("![pic](pic.png)"),
+                "{label}: expected image markdown in document, got: {inserted_md}"
+            );
+            let pic_pos = inserted_md.find("![pic](pic.png)").unwrap();
+            let after_pos = inserted_md.find("After").unwrap();
+            assert!(
+                pic_pos < after_pos,
+                "{label}: image paragraph must be inserted immediately after focused block, before 'After'"
+            );
+
+            // Undo must cleanly remove the inserted paragraph.
+            dispatch_key(
+                &mut rt,
+                KeyEvent {
+                    key: Key::Text("z".into()),
+                    mods: Mods {
+                        cmd: true,
+                        ..Mods::default()
+                    },
+                },
+            );
+            assert_eq!(
+                open_document(&rt.state).blocks.len(),
+                before_len,
+                "{label}: undo should remove inserted image paragraph"
+            );
+            assert_eq!(
+                open_document(&rt.state).markdown_text(),
+                before_md,
+                "{label}: undo should restore original markdown"
+            );
+        }
+    }
+
+    #[test]
     fn slash_menu_escape_dismissal_stays_sticky_until_slash_deleted_or_focus_leaves() {
         let path = temp_markdown("slash-sticky-escape", "# Top\n\nBody.\n");
         let mut rt = runtime();
@@ -24712,6 +25077,211 @@ Tail paragraph
             assert!(
                 rt.find("slash-menu").is_none(),
                 "slash menu should not open on non-paragraph block {bid}"
+            );
+        }
+    }
+
+    #[test]
+    fn stale_clipboard_image_save_cleans_up_orphaned_png_and_notifies_user() {
+        // 1. Target tab closed while image_save_worker is saving the PNG.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let doc_path = dir.path().join("closed-tab.md");
+            let mut rt = runtime();
+            rt.update(|s, _| {
+                s.tabs = vec![Tab::document(
+                    1,
+                    OpenDocument::file("Hello\n".to_owned(), doc_path.clone()),
+                )];
+                s.active = 0;
+                s.image_save_worker
+                    .set_artificial_delay(Some(std::time::Duration::from_millis(60)));
+            });
+            rt.frame(1.0 / 60.0);
+
+            let block_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+            click(&mut rt, &format!("rich-block-{block_id}"));
+            rt.frame(1.0 / 60.0);
+
+            rt.paste_content(
+                rune::ClipboardContent::new("").with_image(synthetic_clipboard_png(512)),
+            );
+            rt.frame(1.0 / 60.0);
+
+            // Close the tab before the background save completes.
+            rt.update(|s, _| {
+                s.tabs = vec![Tab::empty(2)];
+                s.active = 0;
+            });
+
+            rt.state.image_save_worker.flush();
+            assert_eq!(rt.state.image_save_worker.jobs_completed(), 1);
+
+            rt.update(|s, tx| {
+                assert!(
+                    poll_app(s, tx.clock(), tx),
+                    "discarding an orphaned image save should mark state changed"
+                );
+            });
+            rt.frame(1.0 / 60.0);
+
+            assert_eq!(
+                rt.state
+                    .errors
+                    .items()
+                    .last()
+                    .map(|item| crate::i18n::app_error_message(
+                        rt.state.appearance.language,
+                        &item.error
+                    )),
+                Some(
+                    crate::i18n::strings(rt.state.appearance.language)
+                        .paste_image_target_gone
+                        .to_owned()
+                )
+            );
+            assert!(rt.find("error-bar").is_some());
+            let remaining_pngs: Vec<_> = std::fs::read_dir(dir.path().join("assets"))
+                .expect("assets dir created by worker")
+                .filter_map(Result::ok)
+                .collect();
+            assert!(
+                remaining_pngs.is_empty(),
+                "expected zero orphaned PNG files after closing tab, found: {remaining_pngs:?}"
+            );
+        }
+
+        // 2. Target rich block deleted while image_save_worker is saving the PNG.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let doc_path = dir.path().join("deleted-block.md");
+            let mut rt = runtime();
+            rt.update(|s, _| {
+                s.tabs = vec![Tab::document(
+                    1,
+                    OpenDocument::file("First\n\nSecond\n".to_owned(), doc_path.clone()),
+                )];
+                s.active = 0;
+                s.image_save_worker
+                    .set_artificial_delay(Some(std::time::Duration::from_millis(60)));
+            });
+            rt.frame(1.0 / 60.0);
+
+            let first_block_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+            click(&mut rt, &format!("rich-block-{first_block_id}"));
+            rt.frame(1.0 / 60.0);
+
+            rt.paste_content(
+                rune::ClipboardContent::new("").with_image(synthetic_clipboard_png(512)),
+            );
+            rt.frame(1.0 / 60.0);
+
+            // Delete the target block before the worker finishes.
+            rt.update(|s, _| {
+                assert!(s.active_document_mut().unwrap().delete_editor_block(0));
+            });
+
+            rt.state.image_save_worker.flush();
+            rt.update(|s, tx| {
+                assert!(poll_app(s, tx.clock(), tx));
+            });
+            rt.frame(1.0 / 60.0);
+
+            assert_eq!(
+                rt.state
+                    .errors
+                    .items()
+                    .last()
+                    .map(|item| crate::i18n::app_error_message(
+                        rt.state.appearance.language,
+                        &item.error
+                    )),
+                Some(
+                    crate::i18n::strings(rt.state.appearance.language)
+                        .paste_image_target_gone
+                        .to_owned()
+                )
+            );
+            let remaining_pngs: Vec<_> = std::fs::read_dir(dir.path().join("assets"))
+                .expect("assets dir created by worker")
+                .filter_map(Result::ok)
+                .collect();
+            assert!(
+                remaining_pngs.is_empty(),
+                "expected zero orphaned PNG files after deleting block, found: {remaining_pngs:?}"
+            );
+        }
+
+        // 3. Target table cell deleted while image_save_worker is saving the PNG.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let doc_path = dir.path().join("deleted-cell.md");
+            let mut rt = runtime();
+            rt.update(|s, _| {
+                s.tabs = vec![Tab::document(
+                    1,
+                    OpenDocument::file(
+                        "| A | B |\n|---|---|\n| one | two |\n\nTail\n".to_owned(),
+                        doc_path.clone(),
+                    ),
+                )];
+                s.active = 0;
+                s.image_save_worker
+                    .set_artificial_delay(Some(std::time::Duration::from_millis(60)));
+            });
+            rt.frame(1.0 / 60.0);
+
+            let table_id = open_document(&rt.state)
+                .blocks
+                .first_table_id()
+                .expect("table block");
+            click(&mut rt, &table::cell_key(table_id, 1, 1));
+            rt.frame(1.0 / 60.0);
+
+            rt.paste_content(
+                rune::ClipboardContent::new("").with_image(synthetic_clipboard_png(512)),
+            );
+            rt.frame(1.0 / 60.0);
+
+            // Delete the table block before the worker finishes.
+            rt.update(|s, _| {
+                let idx = s
+                    .active_document()
+                    .unwrap()
+                    .blocks
+                    .position_by_id(table_id)
+                    .unwrap();
+                assert!(s.active_document_mut().unwrap().delete_editor_block(idx));
+            });
+
+            rt.state.image_save_worker.flush();
+            rt.update(|s, tx| {
+                assert!(poll_app(s, tx.clock(), tx));
+            });
+            rt.frame(1.0 / 60.0);
+
+            assert_eq!(
+                rt.state
+                    .errors
+                    .items()
+                    .last()
+                    .map(|item| crate::i18n::app_error_message(
+                        rt.state.appearance.language,
+                        &item.error
+                    )),
+                Some(
+                    crate::i18n::strings(rt.state.appearance.language)
+                        .paste_image_target_gone
+                        .to_owned()
+                )
+            );
+            let remaining_pngs: Vec<_> = std::fs::read_dir(dir.path().join("assets"))
+                .expect("assets dir created by worker")
+                .filter_map(Result::ok)
+                .collect();
+            assert!(
+                remaining_pngs.is_empty(),
+                "expected zero orphaned PNG files after deleting table cell, found: {remaining_pngs:?}"
             );
         }
     }
@@ -25438,6 +26008,298 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                 .starts_with("---\ntitle: Untitled")
         );
         assert!(doc3.active_frontmatter_block.is_some());
+    }
+
+    #[test]
+    fn mode_switch_preserves_undo_and_redo_stacks_without_clearing() {
+        let mut doc = OpenDocument::blank();
+        let mut tx = rune::Tx::default();
+        assert_eq!(doc.mode, DocumentMode::Source);
+
+        assert!(doc.replace_source_range(0..0, "# Title\n\nFirst", false));
+        let len = doc.edit.text.len();
+        assert!(doc.replace_source_range(len..len, " edit", false));
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.edit.text, "# Title\n\nFirst");
+        assert!(doc.history.undo_len() > 0);
+        assert!(doc.history.redo_len() > 0);
+
+        // Switching Source -> Preview -> Source must not empty either stack.
+        doc.switch_to_preview_with_tx(&mut tx);
+        assert_eq!(doc.mode, DocumentMode::Preview);
+        assert!(doc.history.undo_len() > 0);
+        assert!(doc.history.redo_len() > 0);
+
+        doc.switch_to_source_with_tx(&mut tx);
+        assert_eq!(doc.mode, DocumentMode::Source);
+        assert!(doc.history.undo_len() > 0);
+        assert!(doc.history.redo_len() > 0);
+
+        // Redo and Undo still work after round-tripping modes.
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.edit.text, "# Title\n\nFirst edit");
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.edit.text, "# Title\n\nFirst");
+    }
+
+    #[test]
+    fn cross_mode_undo_and_redo_source_then_preview_restores_text_and_caret() {
+        let mut doc = OpenDocument::blank();
+        let mut tx = rune::Tx::default();
+        assert_eq!(doc.mode, DocumentMode::Source);
+
+        assert!(doc.replace_source_range(0..0, "# Heading\n\nHello", false));
+        let len = doc.edit.text.len();
+        assert!(doc.replace_source_range(len..len, " source", false));
+        assert_eq!(doc.edit.text, "# Heading\n\nHello source");
+
+        // Switch to Preview and make a rich edit to the paragraph block.
+        doc.switch_to_preview_with_tx(&mut tx);
+        assert_eq!(doc.mode, DocumentMode::Preview);
+        let para_id = doc.blocks.id_at(1).expect("paragraph block");
+        doc.focus_rich_block(para_id, Some(12));
+        doc.ensure_edit_snapshot(para_id, None);
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(para_id) {
+            edit.text.push_str(" preview");
+            edit.set_caret(edit.text.len());
+        }
+        doc.mark_block_modified(para_id);
+        doc.commit_edit_snapshot(para_id, None, false);
+        assert!(doc.markdown_text().contains("Hello source preview"));
+
+        // Undo #1: reverts Preview edit first, stays in Preview.
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.mode, DocumentMode::Preview);
+        assert!(doc.markdown_text().contains("Hello source"));
+        assert!(!doc.markdown_text().contains("preview"));
+
+        // Undo #2: crosses mode boundary back to Source and reverts Source edit + caret.
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.mode, DocumentMode::Source);
+        assert_eq!(doc.edit.text, "# Heading\n\nHello");
+        assert_eq!(doc.edit.focus, "# Heading\n\nHello".len());
+
+        // Redo #1: redoes Source edit in Source mode.
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.mode, DocumentMode::Source);
+        assert_eq!(doc.edit.text, "# Heading\n\nHello source");
+
+        // Redo #2: crosses mode boundary to Preview and redoes Preview edit.
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.mode, DocumentMode::Preview);
+        assert!(doc.markdown_text().contains("Hello source preview"));
+    }
+
+    #[test]
+    fn cross_mode_undo_and_redo_preview_then_source_restores_preview_block_ids() {
+        let mut doc = OpenDocument::file(
+            "# Title\n\nAlpha\n\nBeta\n".to_owned(),
+            PathBuf::from("cross_mode_preview.md"),
+        );
+        let mut tx = rune::Tx::default();
+        assert_eq!(doc.mode, DocumentMode::Preview);
+
+        let alpha_id = doc.blocks.id_at(1).unwrap();
+        doc.focus_rich_block(alpha_id, Some(5));
+        doc.ensure_edit_snapshot(alpha_id, None);
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(alpha_id) {
+            edit.text.push('!');
+            edit.set_caret(6);
+        }
+        doc.mark_block_modified(alpha_id);
+        doc.commit_edit_snapshot(alpha_id, None, false);
+
+        // Switch to Source and make a Source edit.
+        doc.switch_to_source_with_tx(&mut tx);
+        assert_eq!(doc.mode, DocumentMode::Source);
+        let end = doc.edit.text.len();
+        assert!(doc.replace_source_range(end..end, "\nGamma\n", false));
+
+        // Undo #1: reverts Source edit.
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.mode, DocumentMode::Source);
+        assert!(!doc.edit.text.contains("Gamma"));
+
+        // Undo #2: crosses back to Preview and reverts the Preview RichText edit.
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.mode, DocumentMode::Preview);
+        assert_eq!(doc.blocks.id_at(1), Some(alpha_id));
+        assert_eq!(doc.focused_block, Some(alpha_id));
+        assert!(!doc.markdown_text().contains("Alpha!"));
+        assert!(doc.markdown_text().contains("Alpha"));
+
+        // Redo #1 and #2: reapplies both edits across the boundary.
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.mode, DocumentMode::Preview);
+        assert!(doc.markdown_text().contains("Alpha!"));
+
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.mode, DocumentMode::Source);
+        assert!(doc.edit.text.contains("Gamma"));
+    }
+
+    #[test]
+    fn cross_mode_undo_with_find_open_resyncs_matches_for_target_mode() {
+        let mut doc = OpenDocument::new(
+            "# One\n\nBody line\n\n# Two\n".to_owned(),
+            DocumentOrigin::Untitled,
+        );
+        let mut tx = rune::Tx::default();
+        assert_eq!(doc.mode, DocumentMode::Source);
+
+        // Make a Source edit on a line that does NOT contain "# ".
+        let body_end = "# One\n\nBody line".len();
+        assert!(doc.replace_source_range(body_end..body_end, " edited", false));
+
+        // Switch to Preview and open Find for "# " (matches raw Markdown headings only in Source).
+        doc.switch_to_preview_with_tx(&mut tx);
+        assert_eq!(doc.mode, DocumentMode::Preview);
+        doc.find_replace.open = true;
+        doc.find_replace.query = rune::TextEdit::new("# ");
+        doc.refresh_find_matches();
+        assert_eq!(doc.find_replace.matches.len(), 0);
+        doc.reset_find_scan_counts();
+
+        // Undo crosses Preview -> Source and reverts the Source edit on "Body line".
+        // Must perform a full Source find rescan so both "# " headings are discovered.
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.mode, DocumentMode::Source);
+        assert_eq!(doc.full_find_scan_count(), 1);
+        assert_eq!(doc.incremental_source_find_scan_count(), 0);
+        assert_eq!(doc.find_replace.matches.len(), 2);
+
+        // Redo stays in Source mode and uses the incremental Source find rescan.
+        doc.reset_find_scan_counts();
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.mode, DocumentMode::Source);
+        assert_eq!(doc.full_find_scan_count(), 0);
+        assert_eq!(doc.incremental_source_find_scan_count(), 1);
+        assert_eq!(doc.find_replace.matches.len(), 2);
+    }
+
+    #[test]
+    fn mode_switch_maps_caret_between_preview_blocks_and_source_offsets() {
+        let md = "# Top Heading\n\nFirst paragraph.\n\n## Second Section\n\nTarget paragraph here.\n\n```rust\nlet value = 42;\n```\n";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("caret_map.md"));
+        let mut tx = rune::Tx::default();
+
+        // Focus "Target paragraph here." at offset 7 ("Target |paragraph here.")
+        let target_block_id = doc.blocks.id_at(3).expect("target paragraph block");
+        doc.focus_rich_block(target_block_id, Some(7));
+        doc.switch_to_source_with_tx(&mut tx);
+        assert_eq!(doc.mode, DocumentMode::Source);
+        let expected_offset = md.find("Target paragraph here.").unwrap() + 7;
+        assert_eq!(
+            doc.edit.focus, expected_offset,
+            "Preview -> Source should map caret to the matching Markdown byte offset"
+        );
+
+        // Move caret inside the fenced code block in Source mode and switch back to Preview.
+        let code_offset = doc.edit.text.find("value = 42").unwrap();
+        doc.edit.set_caret(code_offset);
+        doc.switch_to_preview_with_tx(&mut tx);
+        assert_eq!(doc.mode, DocumentMode::Preview);
+        let code_block_id = doc.blocks.id_at(4).expect("code block");
+        assert_eq!(
+            doc.focused_block,
+            Some(code_block_id),
+            "Source -> Preview should focus the block matching the Source caret offset"
+        );
+        assert_eq!(doc.active_code_block, Some(code_block_id));
+        let caret_in_code = doc
+            .blocks
+            .with_block_by_id(code_block_id, doc.focused_block, |b| match b {
+                EditorBlock::Code { edit, .. } => Some(edit.focus),
+                _ => None,
+            })
+            .flatten()
+            .unwrap();
+        assert_eq!(caret_in_code, "let ".len());
+    }
+
+    #[test]
+    fn outline_stays_open_across_mode_switches_and_navigates_in_source_mode() {
+        let mut md = String::from("# Intro\n\n");
+        for i in 0..40 {
+            md.push_str(&format!("Filler line {i} for scrolling.\n\n"));
+        }
+        md.push_str("## Deep Target Heading\n\nFinal body paragraph.\n");
+
+        settings::register_bundled_fonts();
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut state = State::default();
+        state.open_document_in_tab(OpenDocument::file(md, PathBuf::from("outline_source.md")));
+        let mut rt = Runtime::new(state, view, DEFAULT_WINDOW_SIZE, env);
+        rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
+        rt.frame(0.0);
+        // Open outline in Preview, toggle to Source, toggle back to Preview: outline stays open.
+        click(&mut rt, "outline-toggle");
+        assert!(rt.state.sidebar_open);
+        assert!(rt.find("outline-panel").is_some());
+
+        click(&mut rt, "mode-toggle");
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+        assert!(
+            rt.state.sidebar_open,
+            "sidebar_open must be preserved when switching to Source mode"
+        );
+        assert!(rt.find("outline-panel").is_some());
+
+        // Record a Source edit so undo history is non-empty.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            assert!(doc.replace_source_range(0..0, "<!-- note -->\n", false));
+        });
+        let undo_before = open_document(&rt.state).history.undo_len();
+        assert!(undo_before > 0);
+
+        // Click the second heading in the outline panel while in Source mode.
+        let deep_heading = open_document(&rt.state)
+            .cached_headings
+            .iter()
+            .find(|h| h.text == "Deep Target Heading")
+            .cloned()
+            .expect("Deep Target Heading in Source cached_headings");
+        assert!(
+            deep_heading.offset > 0,
+            "Source mode headings must carry non-zero byte offsets"
+        );
+        click(&mut rt, &format!("outline-row-{}", deep_heading.key));
+        rt.frame(1.0 / 60.0);
+
+        let doc = open_document(&rt.state);
+        assert_eq!(
+            doc.mode,
+            DocumentMode::Source,
+            "clicking outline heading in Source mode must stay in Source mode"
+        );
+        assert_eq!(
+            doc.history.undo_len(),
+            undo_before,
+            "clicking outline heading in Source mode must preserve undo history"
+        );
+        assert_eq!(
+            doc.edit.focus, deep_heading.offset,
+            "clicking outline heading in Source mode must jump caret to heading offset"
+        );
+        let scroll_y = rt
+            .scroll_offset_f64("source-scroll")
+            .map(|(_, y)| y)
+            .unwrap_or(0.0);
+        assert!(
+            scroll_y > 0.0,
+            "clicking deep outline heading in Source mode must scroll source editor (got {scroll_y})"
+        );
+
+        // Toggle back to Preview: outline remains open and focuses the matching heading block.
+        click(&mut rt, "mode-toggle");
+        assert!(rt.state.sidebar_open);
+        let doc = open_document(&rt.state);
+        assert_eq!(doc.mode, DocumentMode::Preview);
+        assert!(doc.focused_block.is_some());
     }
 
     #[test]

@@ -2362,6 +2362,147 @@ impl BlockStore {
         self.slots.get(idx).map(BlockSlot::id)
     }
 
+    pub(crate) fn all_ids(&self) -> Vec<u64> {
+        self.slots.iter().map(BlockSlot::id).collect()
+    }
+
+    pub(crate) fn restore_block_ids(&mut self, ids: &[u64]) -> bool {
+        if self.slots.len() != ids.len() {
+            return false;
+        }
+        self.id_to_index.clear();
+        self.focused_candidates.clear();
+        self.live_cache.borrow_mut().clear();
+        self.search_cache.borrow_mut().clear();
+        for (idx, (slot, &id)) in self.slots.iter_mut().zip(ids.iter()).enumerate() {
+            match slot {
+                BlockSlot::Raw(meta) => meta.id = id,
+                BlockSlot::Edited(block) => match block.as_mut() {
+                    EditorBlock::Rich { id: bid, .. }
+                    | EditorBlock::Code { id: bid, .. }
+                    | EditorBlock::Table { id: bid, .. }
+                    | EditorBlock::Rule { id: bid }
+                    | EditorBlock::Html { id: bid, .. }
+                    | EditorBlock::Frontmatter { id: bid, .. }
+                    | EditorBlock::MathBlock { id: bid, .. }
+                    | EditorBlock::FootnoteDef { id: bid, .. }
+                    | EditorBlock::Image { id: bid, .. } => *bid = id,
+                },
+            }
+            self.id_to_index.insert(id, idx);
+        }
+        self.pending_metadata_delta = PendingMetadataDelta::Full;
+        true
+    }
+
+    pub(crate) fn map_source_offset_to_block(
+        &self,
+        offset: usize,
+    ) -> Option<(usize, u64, Option<crate::history::FocusAnchor>)> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let raw_idx = self.slots.partition_point(|slot| match slot {
+            BlockSlot::Raw(meta) => meta.block_range.end < offset,
+            BlockSlot::Edited(_) => false,
+        });
+        let idx = if raw_idx < self.slots.len() {
+            match &self.slots[raw_idx] {
+                BlockSlot::Raw(meta) if offset < meta.block_range.start && raw_idx > 0 => {
+                    raw_idx - 1
+                }
+                _ => raw_idx,
+            }
+        } else {
+            self.slots.len() - 1
+        };
+        let slot = &self.slots[idx];
+        let block_id = slot.id();
+        let anchor = match slot {
+            BlockSlot::Raw(meta) => match &meta.summary {
+                RawBlockSummary::Rich { .. } => {
+                    let caret = offset.saturating_sub(meta.source_range.start);
+                    Some(crate::history::FocusAnchor::Rich { block_id, caret })
+                }
+                RawBlockSummary::Code { is_fenced, .. } => {
+                    let slice = self.raw_source.get(meta.block_range.clone()).unwrap_or("");
+                    let body_start = if *is_fenced {
+                        slice
+                            .find('\n')
+                            .map_or(meta.block_range.start, |nl| meta.block_range.start + nl + 1)
+                    } else {
+                        meta.block_range.start
+                    };
+                    let caret = offset.saturating_sub(body_start);
+                    Some(crate::history::FocusAnchor::Code { block_id, caret })
+                }
+                RawBlockSummary::Table => {
+                    let slice = self.raw_source.get(meta.block_range.clone()).unwrap_or("");
+                    let rel = offset
+                        .saturating_sub(meta.block_range.start)
+                        .min(slice.len());
+                    let (cell, caret) = map_table_slice_offset(slice, rel);
+                    Some(crate::history::FocusAnchor::Table {
+                        block_id,
+                        cell,
+                        caret,
+                    })
+                }
+                RawBlockSummary::Frontmatter { .. } => {
+                    let slice = self.raw_source.get(meta.block_range.clone()).unwrap_or("");
+                    let body_start = slice
+                        .find('\n')
+                        .map_or(meta.block_range.start, |nl| meta.block_range.start + nl + 1);
+                    let caret = offset.saturating_sub(body_start);
+                    Some(crate::history::FocusAnchor::Frontmatter { block_id, caret })
+                }
+                RawBlockSummary::MathBlock { .. } => {
+                    let slice = self.raw_source.get(meta.block_range.clone()).unwrap_or("");
+                    let body_start = slice
+                        .find('\n')
+                        .map_or(meta.block_range.start.saturating_add(2), |nl| {
+                            meta.block_range.start + nl + 1
+                        });
+                    let caret = offset.saturating_sub(body_start);
+                    Some(crate::history::FocusAnchor::MathBlock { block_id, caret })
+                }
+                RawBlockSummary::FootnoteDef { .. } => {
+                    let caret = offset.saturating_sub(meta.source_range.start);
+                    Some(crate::history::FocusAnchor::FootnoteDef { block_id, caret })
+                }
+                RawBlockSummary::Rule | RawBlockSummary::Html | RawBlockSummary::Image { .. } => {
+                    None
+                }
+            },
+            BlockSlot::Edited(block) => match block.as_ref() {
+                EditorBlock::Rich { .. } => {
+                    Some(crate::history::FocusAnchor::Rich { block_id, caret: 0 })
+                }
+                EditorBlock::Code { .. } => {
+                    Some(crate::history::FocusAnchor::Code { block_id, caret: 0 })
+                }
+                EditorBlock::Frontmatter { .. } => {
+                    Some(crate::history::FocusAnchor::Frontmatter { block_id, caret: 0 })
+                }
+                EditorBlock::MathBlock { .. } => {
+                    Some(crate::history::FocusAnchor::MathBlock { block_id, caret: 0 })
+                }
+                EditorBlock::FootnoteDef { .. } => {
+                    Some(crate::history::FocusAnchor::FootnoteDef { block_id, caret: 0 })
+                }
+                EditorBlock::Table { .. } => Some(crate::history::FocusAnchor::Table {
+                    block_id,
+                    cell: (0, 0),
+                    caret: 0,
+                }),
+                EditorBlock::Rule { .. } | EditorBlock::Html { .. } | EditorBlock::Image { .. } => {
+                    None
+                }
+            },
+        };
+        Some((idx, block_id, anchor))
+    }
+
     pub(crate) fn position_by_id(&self, block_id: u64) -> Option<usize> {
         self.id_to_index.get(&block_id).copied()
     }
@@ -3191,11 +3332,38 @@ impl BlockStore {
         self.touched = true;
     }
 
+    pub(crate) fn is_touched(&self) -> bool {
+        self.touched
+    }
+
     pub(crate) fn write_markdown<W: fmt::Write>(&self, out: &mut W) -> fmt::Result {
-        if !self.touched {
-            return out.write_str(&self.raw_source);
+        self.write_markdown_tracking(out, None, false).map(|_| ())
+    }
+
+    pub(crate) fn to_canonical_markdown(&self) -> String {
+        let mut out = String::new();
+        let _ = self.write_markdown_tracking(&mut out, None, true);
+        out
+    }
+
+    fn write_markdown_tracking<W: fmt::Write>(
+        &self,
+        out: &mut W,
+        track_idx: Option<usize>,
+        force_serialize: bool,
+    ) -> Result<Option<Range<usize>>, fmt::Error> {
+        if !self.touched && !force_serialize {
+            out.write_str(&self.raw_source)?;
+            let tracked = track_idx.and_then(|idx| self.untouched_raw_range_for_slot(idx));
+            return Ok(tracked);
         }
-        write_slots_markdown(out, &self.raw_source, &self.ref_defs, &self.slots)
+        write_slots_markdown_tracking(
+            out,
+            &self.raw_source,
+            &self.ref_defs,
+            &self.slots,
+            track_idx,
+        )
     }
 
     pub(crate) fn write_markdown_with_ending<W: fmt::Write>(
@@ -3235,6 +3403,79 @@ impl BlockStore {
         let mut out = String::new();
         let _ = self.write_markdown(&mut out);
         out
+    }
+
+    fn untouched_raw_range_for_slot(&self, idx: usize) -> Option<Range<usize>> {
+        match self.slots.get(idx)? {
+            BlockSlot::Raw(meta) => Some(meta.block_range.clone()),
+            BlockSlot::Edited(_) => {
+                let start_bound = if idx == 0 {
+                    0
+                } else {
+                    match self.slots.get(idx - 1)? {
+                        BlockSlot::Raw(prev) => prev.block_range.end,
+                        BlockSlot::Edited(_) => return None,
+                    }
+                };
+                let end_bound = if idx + 1 >= self.slots.len() {
+                    self.raw_source.len()
+                } else {
+                    match self.slots.get(idx + 1)? {
+                        BlockSlot::Raw(next) => next.block_range.start,
+                        BlockSlot::Edited(_) => return None,
+                    }
+                };
+                if start_bound > end_bound || end_bound > self.raw_source.len() {
+                    return None;
+                }
+                let bytes = self.raw_source.as_bytes();
+                let mut s = start_bound;
+                while s < end_bound && matches!(bytes[s], b'\r' | b'\n') {
+                    s += 1;
+                }
+                let mut e = end_bound;
+                while e > s && matches!(bytes[e - 1], b'\r' | b'\n') {
+                    e -= 1;
+                }
+                Some(s..e)
+            }
+        }
+    }
+
+    pub(crate) fn to_markdown_with_target_offset(
+        &self,
+        target_idx: Option<usize>,
+        anchor: Option<crate::history::FocusAnchor>,
+    ) -> (String, Option<usize>) {
+        let mut out = String::new();
+        let tracked = if !self.touched {
+            out.push_str(&self.raw_source);
+            let raw_range = target_idx.and_then(|idx| self.untouched_raw_range_for_slot(idx));
+            if raw_range.is_some() || target_idx.is_none() {
+                raw_range
+            } else {
+                let mut serialized = String::new();
+                self.write_markdown_tracking(&mut serialized, target_idx, true)
+                    .ok()
+                    .flatten()
+            }
+        } else {
+            self.write_markdown_tracking(&mut out, target_idx, false)
+                .ok()
+                .flatten()
+        };
+        let offset = tracked.map(|range| {
+            let source_range = if !self.touched {
+                target_idx.and_then(|idx| match self.slots.get(idx)? {
+                    BlockSlot::Raw(meta) => Some(meta.source_range.clone()),
+                    BlockSlot::Edited(_) => None,
+                })
+            } else {
+                None
+            };
+            map_block_anchor_to_markdown_offset(&out, range, source_range, anchor)
+        });
+        (out, offset)
     }
 
     pub(crate) fn content_fingerprint_with_ending(&self, ending: LineEnding) -> ContentFingerprint {
@@ -3577,16 +3818,27 @@ fn write_slots_markdown<W: fmt::Write, S: MarkdownSlotSource>(
     ref_defs: &str,
     slots: &[S],
 ) -> fmt::Result {
+    write_slots_markdown_tracking(out, raw_source, ref_defs, slots, None).map(|_| ())
+}
+
+fn write_slots_markdown_tracking<W: fmt::Write, S: MarkdownSlotSource>(
+    out: &mut W,
+    raw_source: &str,
+    ref_defs: &str,
+    slots: &[S],
+    track_idx: Option<usize>,
+) -> Result<Option<Range<usize>>, fmt::Error> {
     if slots.is_empty() && ref_defs.trim().is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     if slots.len() == 1 && ref_defs.trim().is_empty() && slots[0].is_empty_paragraph() {
-        return Ok(());
+        return Ok(track_idx.filter(|&i| i == 0).map(|_| 0..0));
     }
 
     let mut ordered_counters = [0usize; 4];
     let mut prev_list = false;
     let mut tail_tracker = TailNewlineWriter::new(out);
+    let mut tracked_range = None;
 
     for (idx, slot) in slots.iter().enumerate() {
         let cur_list = slot.is_list();
@@ -3598,7 +3850,11 @@ fn write_slots_markdown<W: fmt::Write, S: MarkdownSlotSource>(
             }
         }
 
+        let slot_start = tail_tracker.bytes_written;
         slot.write_markdown(&mut tail_tracker, raw_source, &mut ordered_counters)?;
+        if track_idx == Some(idx) {
+            tracked_range = Some(slot_start..tail_tracker.bytes_written);
+        }
         prev_list = cur_list;
     }
 
@@ -3611,7 +3867,7 @@ fn write_slots_markdown<W: fmt::Write, S: MarkdownSlotSource>(
     if tail_tracker.wrote_any && !tail_tracker.ends_with_newline {
         tail_tracker.write_char('\n')?;
     }
-    Ok(())
+    Ok(tracked_range)
 }
 
 struct CrLfFmtWriter<'a, W: fmt::Write> {
@@ -3657,6 +3913,7 @@ struct TailNewlineWriter<'a, W: fmt::Write> {
     inner: &'a mut W,
     wrote_any: bool,
     ends_with_newline: bool,
+    bytes_written: usize,
 }
 
 impl<'a, W: fmt::Write> TailNewlineWriter<'a, W> {
@@ -3665,6 +3922,7 @@ impl<'a, W: fmt::Write> TailNewlineWriter<'a, W> {
             inner,
             wrote_any: false,
             ends_with_newline: false,
+            bytes_written: 0,
         }
     }
 }
@@ -3674,9 +3932,204 @@ impl<W: fmt::Write> fmt::Write for TailNewlineWriter<'_, W> {
         if !s.is_empty() {
             self.wrote_any = true;
             self.ends_with_newline = s.ends_with('\n');
+            self.bytes_written += s.len();
         }
         self.inner.write_str(s)
     }
+}
+
+fn markdown_rich_prefix_len(slice: &str) -> usize {
+    let bytes = slice.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i] == b' ' {
+        i += 1;
+    }
+    // Blockquote prefix(es): `> `
+    while i < bytes.len() && bytes[i] == b'>' {
+        i += 1;
+        if i < bytes.len() && bytes[i] == b' ' {
+            i += 1;
+        }
+    }
+    // Heading prefix: `#+ `
+    if i < bytes.len() && bytes[i] == b'#' {
+        let start = i;
+        while i < bytes.len() && bytes[i] == b'#' {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b' ' {
+            return i + 1;
+        }
+        i = start;
+    }
+    // Unordered / task list marker: `- `, `* `, `+ `, optionally `[ ] ` / `[x] `
+    if i + 1 < bytes.len() && matches!(bytes[i], b'-' | b'*' | b'+') && bytes[i + 1] == b' ' {
+        i += 2;
+        if i + 4 <= bytes.len()
+            && bytes[i] == b'['
+            && matches!(bytes[i + 1], b' ' | b'x' | b'X')
+            && bytes[i + 2] == b']'
+            && bytes[i + 3] == b' '
+        {
+            i += 4;
+        }
+        return i;
+    }
+    // Ordered list marker: `123. `
+    let digit_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > digit_start && i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1] == b' ' {
+        return i + 2;
+    }
+    digit_start
+}
+
+fn map_table_slice_offset(slice: &str, rel: usize) -> ((usize, usize), usize) {
+    let clamped_rel = slice.floor_char_boundary(rel.min(slice.len()));
+    let mut line_idx = 0usize;
+    let mut line_start = 0usize;
+    for (idx, b) in slice.bytes().enumerate().take(clamped_rel) {
+        if b == b'\n' {
+            line_idx += 1;
+            line_start = idx + 1;
+        }
+    }
+    let line_end = slice[line_start..]
+        .find('\n')
+        .map_or(slice.len(), |n| line_start + n);
+    let line = &slice[line_start..line_end];
+    let in_line = clamped_rel.saturating_sub(line_start).min(line.len());
+    let has_leading_pipe = line.trim_start().starts_with('|');
+    let mut pipes_before = 0usize;
+    let mut last_pipe_end = 0usize;
+    for (idx, b) in line.bytes().enumerate().take(in_line) {
+        if b == b'|' {
+            pipes_before += 1;
+            last_pipe_end = idx + 1;
+        }
+    }
+    let col = if has_leading_pipe {
+        pipes_before.saturating_sub(1)
+    } else {
+        pipes_before
+    };
+    let cell_start = if last_pipe_end < line.len() && line.as_bytes()[last_pipe_end] == b' ' {
+        last_pipe_end + 1
+    } else {
+        last_pipe_end
+    };
+    let caret = in_line.saturating_sub(cell_start);
+    let row = line_idx.saturating_sub(1);
+    ((row, col), caret)
+}
+
+fn map_block_anchor_to_markdown_offset(
+    markdown: &str,
+    block_range: Range<usize>,
+    source_range: Option<Range<usize>>,
+    anchor: Option<crate::history::FocusAnchor>,
+) -> usize {
+    let start = block_range.start.min(markdown.len());
+    let end = block_range.end.min(markdown.len()).max(start);
+    let slice = &markdown[start..end];
+    let raw_offset = match anchor {
+        None => start,
+        Some(crate::history::FocusAnchor::Source { caret, .. }) => caret.min(markdown.len()),
+        Some(crate::history::FocusAnchor::Rich { caret, .. }) => {
+            let content_start = source_range
+                .map(|r| r.start.clamp(start, end))
+                .unwrap_or_else(|| start + markdown_rich_prefix_len(slice));
+            content_start.saturating_add(caret).min(end)
+        }
+        Some(crate::history::FocusAnchor::Code { caret, .. }) => {
+            let body_start = if slice.starts_with("```") || slice.starts_with("~~~") {
+                slice.find('\n').map_or(start, |nl| start + nl + 1)
+            } else {
+                start
+            };
+            body_start.saturating_add(caret).min(end)
+        }
+        Some(crate::history::FocusAnchor::Frontmatter { caret, .. }) => {
+            let body_start = if slice.starts_with("---") {
+                slice.find('\n').map_or(start, |nl| start + nl + 1)
+            } else {
+                start
+            };
+            body_start.saturating_add(caret).min(end)
+        }
+        Some(crate::history::FocusAnchor::MathBlock { caret, .. }) => {
+            let body_start = if slice.starts_with("$$") {
+                slice
+                    .find('\n')
+                    .map_or(start.saturating_add(2), |nl| start + nl + 1)
+            } else {
+                start
+            };
+            body_start.saturating_add(caret).min(end)
+        }
+        Some(crate::history::FocusAnchor::FootnoteDef { caret, .. }) => {
+            let content_start = source_range
+                .map(|r| r.start.clamp(start, end))
+                .unwrap_or_else(|| {
+                    slice.find("]:").map_or(start, |idx| {
+                        let after = idx + 2;
+                        let ws = usize::from(slice.as_bytes().get(after) == Some(&b' '));
+                        start + after + ws
+                    })
+                });
+            content_start.saturating_add(caret).min(end)
+        }
+        Some(crate::history::FocusAnchor::Table {
+            cell: (r, c),
+            caret,
+            ..
+        }) => {
+            let target_line = if r == 0 { 0 } else { r + 1 };
+            let mut cur_line = 0usize;
+            let mut line_start = 0usize;
+            for (idx, b) in slice.bytes().enumerate() {
+                if cur_line == target_line {
+                    break;
+                }
+                if b == b'\n' {
+                    cur_line += 1;
+                    line_start = idx + 1;
+                }
+            }
+            let line_end = slice[line_start..]
+                .find('\n')
+                .map_or(slice.len(), |n| line_start + n);
+            let line = &slice[line_start..line_end];
+            let needed_pipes = if line.trim_start().starts_with('|') {
+                c + 1
+            } else {
+                c
+            };
+            let mut pipes_seen = 0usize;
+            let mut cell_rel = 0usize;
+            if needed_pipes > 0 {
+                for (idx, b) in line.bytes().enumerate() {
+                    if b == b'|' {
+                        pipes_seen += 1;
+                        if pipes_seen == needed_pipes {
+                            cell_rel = idx + 1;
+                            if cell_rel < line.len() && line.as_bytes()[cell_rel] == b' ' {
+                                cell_rel += 1;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            (start + line_start + cell_rel)
+                .saturating_add(caret)
+                .min(start + line_end)
+                .min(end)
+        }
+    };
+    markdown.floor_char_boundary(raw_offset.min(markdown.len()))
 }
 
 fn is_focusable_block(block: &EditorBlock) -> bool {
