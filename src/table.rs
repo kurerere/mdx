@@ -14,7 +14,7 @@ use crate::format::{
     SmartPasteOutcome, apply_rich_format, format_shortcut_for_key, handle_smart_paste,
     selection_range,
 };
-use crate::i18n::{Language, strings, table_cell_label, table_column_header};
+use crate::i18n::{Language, strings, table_cell_label, table_column_header, table_label};
 use crate::rich_md::{EditorBlock, parse_inline_markdown, serialize_inline_markdown};
 use crate::{DocumentMode, State};
 
@@ -933,44 +933,42 @@ impl TableEditState {
         }
     }
 
-    pub(crate) fn move_next_cell(&mut self, block_id: u64) -> String {
+    pub(crate) fn move_next_cell(&mut self, block_id: u64) -> Option<String> {
         let cols = self.col_count();
         let (r, c) = self.active_cell;
         if c + 1 < cols {
-            self.focus_cell(block_id, r, c + 1)
+            Some(self.focus_cell(block_id, r, c + 1))
         } else if r + 1 < self.total_rows() {
-            self.focus_cell(block_id, r + 1, 0)
+            Some(self.focus_cell(block_id, r + 1, 0))
         } else {
-            let blank: Vec<TextEdit> = (0..cols).map(|_| new_cell_edit("", false)).collect();
-            self.rows.push(blank);
-            let new_r = self.total_rows() - 1;
-            self.sync_row_revs_len();
-            self.bump_row_revs_from(new_r);
-            let mut invalidate_cache = false;
-            if let Some(cached) = self.cached_metrics.borrow_mut().as_mut() {
-                if cached.cell_widths.len() + 1 == self.total_rows() && cached.natural.len() == cols
-                {
-                    cached.cell_widths.push(vec![(0.0, 0.0); cols]);
-                } else {
-                    invalidate_cache = true;
-                }
-            }
-            if invalidate_cache {
-                *self.cached_metrics.borrow_mut() = None;
-            }
-            self.focus_cell(block_id, r + 1, 0)
+            None
         }
     }
 
-    pub(crate) fn move_prev_cell(&mut self, block_id: u64) -> String {
+    pub(crate) fn move_prev_cell(&mut self, block_id: u64) -> Option<String> {
         let cols = self.col_count();
         let (r, c) = self.active_cell;
         if c > 0 {
-            self.focus_cell(block_id, r, c - 1)
+            Some(self.focus_cell(block_id, r, c - 1))
         } else if r > 0 {
-            self.focus_cell(block_id, r - 1, cols - 1)
+            Some(self.focus_cell(block_id, r - 1, cols - 1))
         } else {
-            self.focus_cell(block_id, 0, 0)
+            None
+        }
+    }
+
+    pub(crate) fn move_arrow_cell(&mut self, block_id: u64, key: Key) -> Option<String> {
+        let cols = self.col_count();
+        let total_rows = self.total_rows();
+        let (r, c) = self.active_cell;
+        match key {
+            Key::Left if c > 0 => Some(self.focus_cell_at(block_id, r, c - 1, usize::MAX)),
+            Key::Right if c + 1 < cols => Some(self.focus_cell_at(block_id, r, c + 1, 0)),
+            Key::Up if r > 0 => Some(self.focus_cell_at(block_id, r - 1, c, 0)),
+            Key::Down if r + 1 < total_rows => {
+                Some(self.focus_cell_at(block_id, r + 1, c, usize::MAX))
+            }
+            _ => None,
         }
     }
 
@@ -1013,6 +1011,7 @@ pub(crate) fn find_table_mut(
 }
 
 fn table_toolbar_button(
+    block_id: u64,
     key: &'static str,
     label: &'static str,
     enabled: bool,
@@ -1036,7 +1035,68 @@ fn table_toolbar_button(
                 .a11y_hidden(),
         );
     if enabled {
-        btn = btn.hover(c.hover).press(c.pressed);
+        btn = btn
+            .hover(c.hover)
+            .press(c.pressed)
+            .on_focus_change(move |s: &mut State, focused, _| {
+                if let Some(doc) = s.active_document_mut() {
+                    if focused {
+                        doc.focused_table_toolbar = Some(block_id);
+                    } else if doc.focused_table_toolbar == Some(block_id) {
+                        doc.focused_table_toolbar = None;
+                    }
+                }
+            })
+            .on_key(move |s: &mut State, ev, tx| {
+                if ev.key == Key::Escape
+                    && !ev.mods.shift
+                    && !ev.mods.ctrl
+                    && !ev.mods.cmd
+                    && !ev.mods.alt
+                {
+                    if let Some(doc) = s.active_document_mut() {
+                        if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
+                            table.clear_focus();
+                        }
+                        doc.focused_block = None;
+                        doc.focused_table_toolbar = None;
+                        doc.link_popover = None;
+                        doc.bump_block_rev(block_id);
+                    }
+                    tx.focus(format!("rich-table-{block_id}"), true);
+                    return true;
+                }
+                if ev.key == Key::Tab && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt {
+                    if ev.mods.shift && key == "table-add-row" {
+                        if let Some(doc) = s.active_document_mut() {
+                            doc.focused_table_toolbar = None;
+                            doc.focused_block = Some(block_id);
+                            if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
+                                let last_r = table.total_rows().saturating_sub(1);
+                                let last_c = table.col_count().saturating_sub(1);
+                                let cell = table.focus_cell(block_id, last_r, last_c);
+                                doc.bump_block_rev(block_id);
+                                tx.focus(cell, true);
+                                return true;
+                            }
+                        }
+                    } else if !ev.mods.shift && key == "table-copy" {
+                        if let Some(doc) = s.active_document_mut() {
+                            doc.focused_table_toolbar = None;
+                            if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
+                                table.clear_focus();
+                            }
+                            doc.focused_block = None;
+                            doc.bump_block_rev(block_id);
+                            if doc.focus_adjacent_block_from(block_id, true, tx) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                }
+                false
+            });
     }
     crate::ui::accessible_button(btn, label, enabled, k, on_press)
 }
@@ -1047,6 +1107,7 @@ fn table_cell_widget(
     r: usize,
     c_idx: usize,
     cell: &TextEdit,
+    column_header: Option<&str>,
     is_header: bool,
     is_active: bool,
     col_align: Align,
@@ -1058,6 +1119,8 @@ fn table_cell_widget(
     let c = &k.c;
     let style = cell_text_style(is_header, k);
     let hls = highlights_for_ranges(find_ranges, &cell.text, k);
+    let cell_label = table_cell_label(lang, r + 1, c_idx + 1, is_header, column_header);
+    let cell_role = if is_header { "columnheader" } else { "cell" };
     if !is_active {
         let mut display = if cell.is_plain() {
             text(cell.text.clone())
@@ -1093,7 +1156,10 @@ fn table_cell_widget(
         let cell_el = crate::ui::ensure_min_target(
             col()
                 .key(cell_key(block_id, r, c_idx))
-                .label(table_cell_label(lang, r + 1, c_idx + 1))
+                .role(cell_role)
+                .row_index(r + 1)
+                .column_index(c_idx + 1)
+                .label(cell_label)
                 .w_full(),
         )
         .justify_center()
@@ -1241,7 +1307,7 @@ fn table_cell_widget(
     }
     let mut field = text_input(cell, style)
         .key(cell_key(block_id, r, c_idx))
-        .label(table_cell_label(lang, r + 1, c_idx + 1))
+        .label(cell_label)
         .w_full()
         .wrap_anywhere()
         .align(col_align)
@@ -1274,6 +1340,7 @@ fn table_cell_widget(
             if let Some(doc) = s.active_document_mut() {
                 if focused {
                     doc.focused_block = Some(block_id);
+                    doc.focused_table_toolbar = None;
                     doc.active_code_block = None;
                     doc.block_menu = None;
                     if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
@@ -1282,6 +1349,22 @@ fn table_cell_widget(
                     doc.bump_block_rev(block_id);
                 } else if doc.link_popover.is_none() {
                     doc.format_block_picker = false;
+                    let still_on_this_cell = doc.focused_block == Some(block_id)
+                        && doc.focused_table_toolbar != Some(block_id)
+                        && doc
+                            .blocks
+                            .with_block_by_id(block_id, doc.focused_block, |b| match b {
+                                EditorBlock::Table { table, .. } => table.active_cell == (r, c_idx),
+                                _ => false,
+                            })
+                            .unwrap_or(false);
+                    if still_on_this_cell {
+                        if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
+                            table.clear_focus();
+                        }
+                        doc.focused_block = None;
+                        doc.bump_block_rev(block_id);
+                    }
                 }
             }
         })
@@ -1479,36 +1562,87 @@ fn table_cell_widget(
                 }
             }
 
-            if ev.key == Key::Tab && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt {
-                let snap = doc.snapshot_block_for_history(block_id);
-                let res = find_table_mut(&mut doc.blocks, block_id).map(|table| {
-                    let before_rows = table.rows.len();
-                    let key = if ev.mods.shift {
-                        table.move_prev_cell(block_id)
-                    } else {
-                        table.move_next_cell(block_id)
-                    };
-                    (key, table.rows.len() != before_rows)
-                });
-                if let Some((key, added_row)) = res {
+            if !ev.mods.shift
+                && !ev.mods.cmd
+                && !ev.mods.ctrl
+                && !ev.mods.alt
+                && matches!(ev.key, Key::Left | Key::Right | Key::Up | Key::Down)
+            {
+                let at_edge = doc
+                    .blocks
+                    .with_block(idx, doc.focused_block, |b| match b {
+                        EditorBlock::Table { table, .. } => table.cell(r, c_idx).map(|cell| {
+                            cell.anchor == cell.focus
+                                && match ev.key {
+                                    Key::Left | Key::Up => cell.anchor == 0,
+                                    Key::Right | Key::Down => cell.anchor == cell.text.len(),
+                                    _ => false,
+                                }
+                        }),
+                        _ => None,
+                    })
+                    .flatten()
+                    .unwrap_or(false);
+                if at_edge
+                    && let Some(key) = find_table_mut(&mut doc.blocks, block_id)
+                        .and_then(|table| table.move_arrow_cell(block_id, ev.key.clone()))
+                {
                     doc.bump_block_rev(block_id);
-                    if added_row {
-                        doc.refresh_block_metadata();
-                        doc.mark_blocks_modified();
-                        doc.record_block_history(snap, false);
-                    }
                     tx.focus(key, false);
                     return true;
                 }
+            }
+
+            if ev.key == Key::Tab && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt {
+                let toolbar_available = doc.mode == DocumentMode::Preview
+                    && doc.link_popover.is_none()
+                    && doc
+                        .blocks
+                        .with_block(idx, doc.focused_block, |b| match b {
+                            EditorBlock::Table { table, .. } => table
+                                .cell(r, c_idx)
+                                .is_none_or(|cell| selection_range(cell).is_none()),
+                            _ => false,
+                        })
+                        .unwrap_or(false);
+                let next_cell = find_table_mut(&mut doc.blocks, block_id).and_then(|table| {
+                    if ev.mods.shift {
+                        table.move_prev_cell(block_id)
+                    } else {
+                        table.move_next_cell(block_id)
+                    }
+                });
+                if let Some(key) = next_cell {
+                    doc.bump_block_rev(block_id);
+                    tx.focus(key, false);
+                    return true;
+                }
+                if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
+                    table.clear_focus();
+                }
+                doc.focused_block = None;
+                doc.bump_block_rev(block_id);
+                if ev.mods.shift {
+                    doc.focused_table_toolbar = None;
+                    return doc.focus_adjacent_block_from(block_id, false, tx);
+                }
+                if toolbar_available {
+                    doc.focused_table_toolbar = Some(block_id);
+                    tx.focus("table-add-row", true);
+                    return true;
+                }
+                doc.focused_table_toolbar = None;
+                return doc.focus_adjacent_block_from(block_id, true, tx);
             }
             if ev.key == Key::Escape {
                 if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
                     table.clear_focus();
                 }
                 doc.focused_block = None;
+                doc.focused_table_toolbar = None;
                 doc.link_popover = None;
                 doc.bump_block_rev(block_id);
-                tx.blur();
+                tx.focus(format!("rich-table-{block_id}"), true);
                 return true;
             }
             if let Some(fmt) = format_shortcut_for_key(ev) {
@@ -1656,6 +1790,7 @@ pub(crate) fn render_table_block(
         table.alignments.hash(&mut h);
         k.dark.hash(&mut h);
         lang.hash(&mut h);
+        table.row_rev(0).hash(&mut h);
         style_fp.hash_into(&mut h);
         full_remeasure_rev.hash(&mut h);
         h.finish()
@@ -1719,6 +1854,8 @@ pub(crate) fn render_table_block(
             rune::Color::TRANSPARENT
         };
         let cell_find_ranges = cell_ranges.get(&(r, c_idx)).map_or(&[][..], Vec::as_slice);
+        let column_header = table.headers.get(c_idx).map(|h| h.text.as_str());
+        let cell_role = if is_header { "columnheader" } else { "cell" };
         let mut wrap = col()
             .key(format!("table-{block_id}-wrap-{r}-{c_idx}"))
             .w(col_widths[c_idx])
@@ -1728,7 +1865,20 @@ pub(crate) fn render_table_block(
             .clip_soft(0.0)
             .fill(fill);
         if is_active {
-            wrap = wrap.border(1.5, c.border_focus);
+            wrap = wrap
+                .role(cell_role)
+                .row_index(r + 1)
+                .column_index(c_idx + 1)
+                .label(table_cell_label(
+                    lang,
+                    r + 1,
+                    c_idx + 1,
+                    is_header,
+                    column_header,
+                ))
+                .border(1.5, c.border_focus);
+        } else {
+            wrap = wrap.role("none");
         }
         wrap.on_layout_tx(move |s: &mut State, rect, tx| {
             if s.active_tab().id != doc_tab_id {
@@ -1748,6 +1898,7 @@ pub(crate) fn render_table_block(
             r,
             c_idx,
             cell,
+            column_header,
             is_header,
             is_active,
             col_align,
@@ -1758,7 +1909,14 @@ pub(crate) fn render_table_block(
         ))
     };
 
-    let mut grid = col().key(format!("table-grid-{block_id}")).w(grid_w);
+    let tbl_label = table_label(lang, total_rows, cols);
+    let mut grid = col()
+        .key(format!("table-grid-{block_id}"))
+        .role("table")
+        .label(tbl_label.clone())
+        .row_count(total_rows)
+        .column_count(cols)
+        .w(grid_w);
 
     let header_sel = row_sel_bounds(0);
     let header_matches: &[(usize, usize, usize, bool)] =
@@ -1776,7 +1934,12 @@ pub(crate) fn render_table_block(
         row_find_sig: row_find_sig(header_matches),
     };
     let header_row = memo(format!("table-{block_id}-row-0"), header_version, || {
-        let mut header_row = row().w(grid_w).items_stretch().fill(header_bg);
+        let mut header_row = row()
+            .role("row")
+            .row_index(1)
+            .w(grid_w)
+            .items_stretch()
+            .fill(header_bg);
         for (c_idx, cell) in table.headers.iter().enumerate() {
             header_row = header_row.child(render_cell_wrap(0, c_idx, cell, true, header_sel));
             if c_idx + 1 < cols {
@@ -1806,7 +1969,7 @@ pub(crate) fn render_table_block(
             row_find_sig: row_find_sig(row_matches),
         };
         let data_row = memo(format!("table-{block_id}-row-{r}"), row_version, || {
-            let mut data_row = row().w(grid_w).items_stretch();
+            let mut data_row = row().role("row").row_index(r + 1).w(grid_w).items_stretch();
             for (c_idx, cell) in row_cells.iter().enumerate() {
                 data_row = data_row.child(render_cell_wrap(r, c_idx, cell, false, sel_bounds));
                 if c_idx + 1 < cols {
@@ -1838,8 +2001,32 @@ pub(crate) fn render_table_block(
             .child(grid)
     };
 
-    col()
+    let container = col()
         .key(format!("rich-table-{block_id}"))
+        .label(tbl_label)
+        .focusable(true)
+        .on_key(move |s: &mut State, ev, tx| {
+            if ev.key == Key::Enter
+                && !ev.mods.shift
+                && !ev.mods.ctrl
+                && !ev.mods.cmd
+                && !ev.mods.alt
+                && let Some(doc) = s.active_document_mut()
+            {
+                doc.selection = None;
+                doc.selection_drag = None;
+                doc.clear_editor_focus();
+                doc.focused_block = Some(block_id);
+                if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
+                    let (ar, ac) = table.active_cell;
+                    let key = table.focus_cell(block_id, ar, ac);
+                    doc.bump_block_rev(block_id);
+                    tx.focus(key, false);
+                    return true;
+                }
+            }
+            false
+        })
         .w_full()
         .max_w(760.0)
         .self_center()
@@ -1847,7 +2034,8 @@ pub(crate) fn render_table_block(
         .fill(outer_fill)
         .border(TABLE_BORDER, outer_border)
         .clip_rounded(8.0)
-        .child(scroll_area)
+        .child(scroll_area);
+    k.focus_ring(container, 2.0, 2.0)
 }
 
 pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
@@ -1857,7 +2045,8 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
     if doc.mode != DocumentMode::Preview || doc.link_popover.is_some() {
         return;
     }
-    let Some(focused_id) = doc.focused_block else {
+    let toolbar_focused = doc.focused_table_toolbar;
+    let Some(focused_id) = toolbar_focused.or(doc.focused_block) else {
         return;
     };
     let lang = s.appearance.language;
@@ -1868,7 +2057,9 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
                 return None;
             };
             let (ar, ac) = table.active_cell;
-            if table.cell(ar, ac).and_then(selection_range).is_some() {
+            if toolbar_focused != Some(*id)
+                && table.cell(ar, ac).and_then(selection_range).is_some()
+            {
                 return None;
             }
             let can_del_row = table.active_cell.0 > 0;
@@ -1892,10 +2083,13 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
 
     let bar = row()
         .key("table-toolbar")
+        .role("toolbar")
+        .label(t.table_toolbar)
         .padding(4.0)
         .gap(4.0)
         .center_y()
         .child(table_toolbar_button(
+            block_id,
             "table-add-row",
             t.add_row,
             true,
@@ -1906,6 +2100,8 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
                     let next = find_table_mut(&mut doc.blocks, block_id)
                         .map(|t| t.insert_row_below(block_id));
                     if let Some(key) = next {
+                        doc.focused_block = Some(block_id);
+                        doc.focused_table_toolbar = None;
                         doc.bump_block_rev(block_id);
                         doc.refresh_block_metadata();
                         doc.mark_blocks_modified();
@@ -1916,6 +2112,7 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
             },
         ))
         .child(table_toolbar_button(
+            block_id,
             "table-add-col",
             t.add_col,
             true,
@@ -1927,6 +2124,8 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
                     let next = find_table_mut(&mut doc.blocks, block_id)
                         .map(|t| t.insert_col_right(block_id, lang));
                     if let Some(key) = next {
+                        doc.focused_block = Some(block_id);
+                        doc.focused_table_toolbar = None;
                         doc.bump_block_rev(block_id);
                         doc.refresh_block_metadata();
                         doc.mark_blocks_modified();
@@ -1937,6 +2136,7 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
             },
         ))
         .child(table_toolbar_button(
+            block_id,
             "table-del-row",
             t.del_row,
             can_del_row,
@@ -1947,6 +2147,8 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
                     let next = find_table_mut(&mut doc.blocks, block_id)
                         .and_then(|t| t.delete_active_row(block_id));
                     if let Some(key) = next {
+                        doc.focused_block = Some(block_id);
+                        doc.focused_table_toolbar = None;
                         doc.bump_block_rev(block_id);
                         doc.refresh_block_metadata();
                         doc.mark_blocks_modified();
@@ -1957,6 +2159,7 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
             },
         ))
         .child(table_toolbar_button(
+            block_id,
             "table-del-col",
             t.del_col,
             can_del_col,
@@ -1967,6 +2170,8 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
                     let next = find_table_mut(&mut doc.blocks, block_id)
                         .and_then(|t| t.delete_active_col(block_id));
                     if let Some(key) = next {
+                        doc.focused_block = Some(block_id);
+                        doc.focused_table_toolbar = None;
                         doc.bump_block_rev(block_id);
                         doc.refresh_block_metadata();
                         doc.mark_blocks_modified();
@@ -1977,6 +2182,7 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
             },
         ))
         .child(table_toolbar_button(
+            block_id,
             "table-align-col",
             align_label,
             true,
@@ -1989,6 +2195,8 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
                         t.focus_cell(block_id, t.active_cell.0, t.active_cell.1)
                     });
                     if let Some(key) = refocus {
+                        doc.focused_block = Some(block_id);
+                        doc.focused_table_toolbar = None;
                         doc.bump_block_rev(block_id);
                         doc.mark_blocks_modified();
                         doc.record_block_history(snap, false);
@@ -1998,6 +2206,7 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
             },
         ))
         .child(table_toolbar_button(
+            block_id,
             "table-copy",
             if copied { t.copied } else { t.copy },
             true,
@@ -2767,5 +2976,90 @@ mod tests {
                 "expanded width mismatch: {w_expanded:?} vs {expected:?}"
             );
         }
+    }
+
+    #[test]
+    fn boundary_tab_shift_tab_and_arrow_navigation_do_not_trap_or_append_rows() {
+        let mut table = parse_gfm_table("| Name | Role |\n|:--|:--|\n| Alice | Admin |\n")
+            .expect("valid GFM table");
+        assert_eq!(table.total_rows(), 2);
+        assert_eq!(table.col_count(), 2);
+
+        // Shift+Tab at (0, 0) returns None without looping.
+        table.focus_cell(9, 0, 0);
+        assert_eq!(table.move_prev_cell(9), None);
+        assert_eq!(table.total_rows(), 2);
+
+        // Tab steps through cells and returns None at the final cell without appending a row.
+        assert_eq!(table.move_next_cell(9).as_deref(), Some("table-9-cell-0-1"));
+        assert_eq!(table.move_next_cell(9).as_deref(), Some("table-9-cell-1-0"));
+        assert_eq!(table.move_next_cell(9).as_deref(), Some("table-9-cell-1-1"));
+        assert_eq!(table.move_next_cell(9), None);
+        assert_eq!(table.total_rows(), 2);
+
+        // Shift+Tab walks backward to (0, 0) and then returns None.
+        assert_eq!(table.move_prev_cell(9).as_deref(), Some("table-9-cell-1-0"));
+        assert_eq!(table.move_prev_cell(9).as_deref(), Some("table-9-cell-0-1"));
+        assert_eq!(table.move_prev_cell(9).as_deref(), Some("table-9-cell-0-0"));
+        assert_eq!(table.move_prev_cell(9), None);
+
+        // Arrow keys move between neighboring cells and stop at grid edges.
+        assert_eq!(table.move_arrow_cell(9, Key::Left), None);
+        assert_eq!(table.move_arrow_cell(9, Key::Up), None);
+        assert_eq!(
+            table.move_arrow_cell(9, Key::Right).as_deref(),
+            Some("table-9-cell-0-1")
+        );
+        assert_eq!(table.move_arrow_cell(9, Key::Right), None);
+        assert_eq!(
+            table.move_arrow_cell(9, Key::Down).as_deref(),
+            Some("table-9-cell-1-1")
+        );
+        assert_eq!(table.move_arrow_cell(9, Key::Down), None);
+        assert_eq!(
+            table.move_arrow_cell(9, Key::Left).as_deref(),
+            Some("table-9-cell-1-0")
+        );
+        assert_eq!(
+            table.move_arrow_cell(9, Key::Up).as_deref(),
+            Some("table-9-cell-0-0")
+        );
+    }
+
+    #[test]
+    fn table_cell_label_distinguishes_headers_and_includes_column_header_context() {
+        assert_eq!(
+            table_cell_label(Language::En, 1, 1, true, Some("Name")),
+            "Column header, column 1: Name"
+        );
+        assert_eq!(
+            table_cell_label(Language::En, 1, 2, true, Some("  ")),
+            "Column header, column 2"
+        );
+        assert_eq!(
+            table_cell_label(Language::En, 2, 1, false, Some("Name")),
+            "Row 2, Name, column 1"
+        );
+        assert_eq!(
+            table_cell_label(Language::En, 2, 2, false, None),
+            "Table row 2, column 2"
+        );
+
+        assert_eq!(
+            table_cell_label(Language::Zh, 1, 1, true, Some("名称")),
+            "列标题，第1列：名称"
+        );
+        assert_eq!(
+            table_cell_label(Language::Zh, 1, 2, true, None),
+            "列标题，第2列"
+        );
+        assert_eq!(
+            table_cell_label(Language::Zh, 2, 1, false, Some("名称")),
+            "第2行，名称（第1列）"
+        );
+        assert_eq!(
+            table_cell_label(Language::Zh, 2, 2, false, Some("")),
+            "表格第2行第2列"
+        );
     }
 }

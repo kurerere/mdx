@@ -448,6 +448,10 @@ impl BlockSlot {
         matches!(self.kind_tag(), BlockKindTag::Rule)
     }
 
+    fn is_table(&self) -> bool {
+        matches!(self.kind_tag(), BlockKindTag::Table)
+    }
+
     fn heading_info<'a>(&'a self, raw_source: &'a str) -> Option<(u64, usize, &'a str)> {
         let _ = raw_source;
         match self {
@@ -1513,6 +1517,10 @@ impl BlockStore {
 
     pub(crate) fn is_rich_at(&self, idx: usize) -> bool {
         self.slots.get(idx).is_some_and(BlockSlot::is_rich)
+    }
+
+    pub(crate) fn is_table_at(&self, idx: usize) -> bool {
+        self.slots.get(idx).is_some_and(BlockSlot::is_table)
     }
 
     pub(crate) fn list_level_at(&self, idx: usize) -> Option<u8> {
