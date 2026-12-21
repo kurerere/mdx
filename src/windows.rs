@@ -7,10 +7,10 @@ use rune::{
 use rune_kit::shell::{TabDragState, TabTearMove, TabTearOut};
 
 use crate::app::{
-    DEFAULT_WINDOW_SIZE, MIN_WINDOW_SIZE, OpenPersistPolicy, OutlineDragState, OverlayFocusEntry,
-    OverlayKind, PendingAfterSave, State, TITLEBAR_HEIGHT, Tab, TabContextMenuState,
-    UnsavedConfirmAction, handle_close_request, handle_window_placement,
-    load_file_with_persist_policy, logical_window_size, poll_app,
+    DEFAULT_WINDOW_SIZE, MIN_WINDOW_SIZE, OpenPersistPolicy, OpenScope, OutlineDragState,
+    OverlayFocusEntry, OverlayKind, PendingAfterSave, State, TITLEBAR_HEIGHT, Tab,
+    TabContextMenuState, UnsavedConfirmAction, handle_close_request, handle_window_placement,
+    load_file_with_persist_policy_and_scope, logical_window_size, poll_app,
 };
 use crate::document::OpenDocument;
 use crate::i18n::Language;
@@ -337,7 +337,7 @@ impl State {
         self.find_tab_any_window(id).map(|t| t.title(lang))
     }
 
-    pub(crate) fn find_open_file_across_windows(&self, path: &Path) -> Option<(String, usize)> {
+    fn open_window_keys_ordered(&self) -> Vec<String> {
         let mut ordered_keys = Vec::new();
         if self.is_window_open(&self.loaded_window) {
             ordered_keys.push(self.loaded_window.clone());
@@ -347,42 +347,70 @@ impl State {
                 ordered_keys.push(key.clone());
             }
         }
-        let mut any_cached_canonical = false;
-        for key in &ordered_keys {
-            let tabs = if key == &self.loaded_window {
-                &self.tabs
-            } else if let Some(slot) = self.other_windows.get(key) {
-                &slot.tabs
-            } else {
+        ordered_keys
+    }
+
+    fn window_tabs(&self, key: &str) -> Option<&[Tab]> {
+        if key == self.loaded_window {
+            Some(&self.tabs)
+        } else {
+            self.other_windows.get(key).map(|slot| slot.tabs.as_slice())
+        }
+    }
+
+    fn has_any_cached_canonical_across_windows(&self) -> bool {
+        self.open_window_keys_ordered().into_iter().any(|key| {
+            self.window_tabs(&key).is_some_and(|tabs| {
+                tabs.iter().any(|t| {
+                    t.as_document()
+                        .and_then(OpenDocument::canonical_path)
+                        .is_some()
+                })
+            })
+        })
+    }
+
+    pub(crate) fn find_open_file_raw_across_windows(&self, path: &Path) -> Option<(String, usize)> {
+        for key in self.open_window_keys_ordered() {
+            let Some(tabs) = self.window_tabs(&key) else {
                 continue;
             };
-            for (idx, tab) in tabs.iter().enumerate() {
-                if let Some(doc) = tab.as_document() {
-                    if doc.path() == Some(path) {
-                        return Some((key.clone(), idx));
-                    }
-                    if doc.canonical_path().is_some() {
-                        any_cached_canonical = true;
-                    }
-                }
+            if let Some(idx) = tabs
+                .iter()
+                .position(|t| t.as_document().and_then(OpenDocument::path) == Some(path))
+            {
+                return Some((key, idx));
             }
         }
-        if !any_cached_canonical {
-            return None;
-        }
-        let target_canonical = canonicalize_path(path)?;
+        None
+    }
+
+    pub(crate) fn find_open_file_cached_across_windows(
+        &self,
+        raw_path: &Path,
+        canonical_path: Option<&Path>,
+    ) -> Option<(String, usize)> {
+        let ordered_keys = self.open_window_keys_ordered();
         for key in &ordered_keys {
-            let tabs = if key == &self.loaded_window {
-                &self.tabs
-            } else if let Some(slot) = self.other_windows.get(key) {
-                &slot.tabs
-            } else {
+            let Some(tabs) = self.window_tabs(key) else {
+                continue;
+            };
+            if let Some(idx) = tabs
+                .iter()
+                .position(|t| t.as_document().and_then(OpenDocument::path) == Some(raw_path))
+            {
+                return Some((key.clone(), idx));
+            }
+        }
+        let target_canonical = canonical_path?;
+        for key in &ordered_keys {
+            let Some(tabs) = self.window_tabs(key) else {
                 continue;
             };
             if let Some(idx) = tabs.iter().position(|t| {
                 t.as_document()
                     .and_then(OpenDocument::canonical_path)
-                    .is_some_and(|cp| cp == target_canonical.as_path())
+                    .is_some_and(|cp| cp == target_canonical)
             }) {
                 return Some((key.clone(), idx));
             }
@@ -781,7 +809,14 @@ pub(crate) fn open_external_paths(s: &mut State, paths: &[PathBuf], tx: &mut Tx)
     let mut focus_target = default_target.clone();
     let batch_id = s.begin_open_batch();
     for path in paths {
-        if let Some((win_key, tab_idx)) = s.find_open_file_across_windows(path) {
+        let existing_match = s.find_open_file_raw_across_windows(path).or_else(|| {
+            if s.should_use_async_doc_io() || !s.has_any_cached_canonical_across_windows() {
+                return None;
+            }
+            let target_canonical = canonicalize_path(path)?;
+            s.find_open_file_cached_across_windows(path, Some(target_canonical.as_path()))
+        });
+        if let Some((win_key, tab_idx)) = existing_match {
             s.with_window_slot(&win_key, |s| {
                 s.tab_context_menu = None;
                 s.outline_drag = None;
@@ -796,7 +831,12 @@ pub(crate) fn open_external_paths(s: &mut State, paths: &[PathBuf], tx: &mut Tx)
                 s.reopen_primary_window(tx);
             }
             s.with_window_slot(&default_target, |s| {
-                load_file_with_persist_policy(s, path, OpenPersistPolicy::Batch(batch_id))
+                load_file_with_persist_policy_and_scope(
+                    s,
+                    path,
+                    OpenPersistPolicy::Batch(batch_id),
+                    OpenScope::AcrossWindows,
+                )
             });
             focus_target = default_target.clone();
         }
