@@ -1021,16 +1021,14 @@ fn table_toolbar_button(
     let c = &k.c;
     let fill = k.alpha(c.text_base, if k.dark { 0.07 } else { 0.045 });
     let ink = if enabled { c.text_base } else { c.text_faint };
-    let mut btn = row()
-        .key(key)
-        .h(24.0)
+    let mut btn = crate::ui::scaled_row_height(row().key(key), k, 24.0, 2.0)
         .px(8.0)
         .center()
         .radius(5.0)
         .fill(fill)
         .child(
             text(label)
-                .font(TextStyle::new(11.5, 500.0).lh(14.0))
+                .font(crate::ui::scaled_text_style(k, 11.5, 500.0, 14.0))
                 .color(ink)
                 .a11y_hidden(),
         );

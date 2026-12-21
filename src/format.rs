@@ -5,10 +5,10 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rune::{
-    Align, ClipboardContent, Cx, El, Icon, Key, KeyEvent, Mark, Side, TextEdit, TextStyle, Tx, col,
-    el, icon, row, text, text_input,
+    Align, ClipboardContent, Cx, El, Icon, Key, KeyEvent, Mark, ScrollSpec, Side, TextEdit, Tx,
+    col, el, icon, row, text, text_input,
 };
-use rune_kit::Kit;
+use rune_kit::{Kit, ScrollBar};
 
 use crate::app::OverlayKind;
 use crate::doc_store::BlockStore;
@@ -605,33 +605,35 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
     if let Some(kind) = rich_kind {
         let badge = kind.badge();
         let type_btn = crate::ui::accessible_expandable_button(
-            row()
-                .key("format-block-type")
-                .help(t.turn_into)
-                .h(26.0)
-                .px(7.0)
-                .gap(3.0)
-                .center_y()
-                .radius(6.0)
-                .fill(if doc.format_block_picker {
-                    c.layer_02
-                } else {
-                    rune::Color::TRANSPARENT
-                })
-                .hover(c.hover)
-                .press(c.pressed)
-                .child(
-                    text(badge)
-                        .font(TextStyle::new(12.0, 600.0).lh(14.0))
-                        .color(c.text_base)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text("▾")
-                        .font(TextStyle::new(10.0, 500.0).lh(12.0))
-                        .color(c.text_faint)
-                        .a11y_hidden(),
-                ),
+            crate::ui::scaled_row_height(
+                row().key("format-block-type").help(t.turn_into),
+                k,
+                26.0,
+                3.0,
+            )
+            .px(7.0)
+            .gap(3.0)
+            .center_y()
+            .radius(6.0)
+            .fill(if doc.format_block_picker {
+                c.layer_02
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .hover(c.hover)
+            .press(c.pressed)
+            .child(
+                text(badge)
+                    .font(crate::ui::scaled_text_style(k, 12.0, 600.0, 14.0))
+                    .color(c.text_base)
+                    .a11y_hidden(),
+            )
+            .child(
+                text("▾")
+                    .font(crate::ui::scaled_text_style(k, 10.0, 500.0, 12.0))
+                    .color(c.text_faint)
+                    .a11y_hidden(),
+            ),
             t.change_block_type,
             doc.format_block_picker,
             true,
@@ -772,45 +774,40 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
         .child(k.elevate(toolbar_card, &k.elevation.overlay));
 
     if doc.format_block_picker && rich_kind.is_some() {
-        let mut picker = col()
-            .key("format-block-menu")
-            .w(152.0)
-            .padding(4.0)
-            .gap(2.0)
-            .radius(9.0)
-            .fill(c.bg_base)
-            .border(1.0, hairline);
+        let mut picker_list = col().w_full().padding(4.0).gap(2.0);
         for &(id_suffix, badge, target_kind) in BLOCK_TYPE_CHOICES {
             let label = block_type_choice_label(id_suffix, lang);
             let is_cur = rich_kind.is_some_and(|k| k.same_family(target_kind));
-            picker = picker.child(crate::ui::accessible_option_button(
-                row()
-                    .key(format!("format-block-{id_suffix}"))
-                    .w_full()
-                    .h(28.0)
-                    .px(8.0)
-                    .gap(8.0)
-                    .center_y()
-                    .radius(6.0)
-                    .fill(if is_cur {
-                        c.layer_02
-                    } else {
-                        rune::Color::TRANSPARENT
-                    })
-                    .hover(c.hover)
-                    .press(c.pressed)
-                    .child(
-                        text(badge)
-                            .font(TextStyle::new(11.0, 600.0).lh(14.0))
-                            .color(c.text_muted)
-                            .a11y_hidden(),
-                    )
-                    .child(
-                        text(label)
-                            .font(k.ty.ui_compact)
-                            .color(c.text_base)
-                            .a11y_hidden(),
-                    ),
+            picker_list = picker_list.child(crate::ui::accessible_option_button(
+                crate::ui::scaled_row_height(
+                    row().key(format!("format-block-{id_suffix}")).w_full(),
+                    k,
+                    28.0,
+                    3.0,
+                )
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(6.0)
+                .fill(if is_cur {
+                    c.layer_02
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .hover(c.hover)
+                .press(c.pressed)
+                .child(
+                    text(badge)
+                        .font(crate::ui::scaled_text_style(k, 11.0, 600.0, 14.0))
+                        .color(c.text_muted)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(label)
+                        .font(k.ty.ui_compact)
+                        .color(c.text_base)
+                        .a11y_hidden(),
+                ),
                 label,
                 is_cur,
                 true,
@@ -835,60 +832,79 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                 },
             ));
         }
+        let picker_w = (152.0 * k.text_scale().clamp(1.0, 1.5)).round();
+        let picker_scroll = col()
+            .w_full()
+            .max_h(260.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(picker_list)
+            .scroll_bar(k);
+        let picker = col()
+            .key("format-block-menu")
+            .w(picker_w)
+            .radius(9.0)
+            .clip_rounded(9.0)
+            .fill(c.bg_base)
+            .border(1.0, hairline)
+            .child(picker_scroll);
         stack = stack.child(k.elevate(picker, &k.elevation.overlay));
     }
 
     if let Some(lp) = &doc.link_popover {
         let input_bg = k.alpha(c.text_base, if k.dark { 0.08 } else { 0.04 });
-        let url_field = text_input(&lp.url_edit, k.ty.ui_compact)
-            .single_line()
-            .key("link-url-input")
-            .label(t.link_url)
-            .w(210.0)
-            .h(26.0)
-            .px(8.0)
-            .radius(6.0)
-            .fill(input_bg)
-            .border(
-                1.0,
-                crate::ui::focus_border_color(lp.url_edit.focused, crate::ui::control_border(k), k),
-            )
-            .color(c.text_base)
-            .caret(c.text_base, k.selection())
-            .placeholder("https://", c.text_faint)
-            .on_edit(|s: &mut State| {
-                &mut s
-                    .active_document_mut()
-                    .expect("link popover requires active document")
-                    .link_popover
-                    .as_mut()
-                    .expect("link popover missing")
-                    .url_edit
-            })
-            .on_focus_change(|s: &mut State, focused, _| {
-                if let Some(doc) = s.active_document_mut()
-                    && let Some(lp) = &mut doc.link_popover
-                {
-                    lp.url_edit.focused = focused;
-                }
-            })
-            .on_input_key(|s: &mut State, ev, tx| {
-                if ev.key == Key::Escape {
-                    s.dismiss_link_popover(tx);
-                    return true;
-                }
-                false
-            })
-            .on_submit(|s: &mut State, tx| {
-                if let Some(doc) = s.active_document_mut() {
-                    doc.apply_link_popover(tx);
-                }
-            });
+        let url_field = crate::ui::scaled_row_height(
+            text_input(&lp.url_edit, k.ty.ui_compact)
+                .single_line()
+                .key("link-url-input")
+                .label(t.link_url)
+                .w(210.0),
+            k,
+            26.0,
+            3.0,
+        )
+        .px(8.0)
+        .radius(6.0)
+        .fill(input_bg)
+        .border(
+            1.0,
+            crate::ui::focus_border_color(lp.url_edit.focused, crate::ui::control_border(k), k),
+        )
+        .color(c.text_base)
+        .caret(c.text_base, k.selection())
+        .placeholder("https://", c.text_faint)
+        .on_edit(|s: &mut State| {
+            &mut s
+                .active_document_mut()
+                .expect("link popover requires active document")
+                .link_popover
+                .as_mut()
+                .expect("link popover missing")
+                .url_edit
+        })
+        .on_focus_change(|s: &mut State, focused, _| {
+            if let Some(doc) = s.active_document_mut()
+                && let Some(lp) = &mut doc.link_popover
+            {
+                lp.url_edit.focused = focused;
+            }
+        })
+        .on_input_key(|s: &mut State, ev, tx| {
+            if ev.key == Key::Escape {
+                s.dismiss_link_popover(tx);
+                return true;
+            }
+            false
+        })
+        .on_submit(|s: &mut State, tx| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.apply_link_popover(tx);
+            }
+        });
 
         let apply_btn = crate::ui::accessible_button(
-            row()
-                .key("link-apply")
-                .h(26.0)
+            crate::ui::scaled_row_height(row().key("link-apply"), k, 26.0, 3.0)
                 .px(9.0)
                 .center()
                 .radius(6.0)
@@ -897,7 +913,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                 .press(c.pressed)
                 .child(
                     text(t.apply)
-                        .font(TextStyle::new(12.0, 600.0).lh(14.0))
+                        .font(crate::ui::scaled_text_style(k, 12.0, 600.0, 14.0))
                         .color(c.text_base)
                         .a11y_hidden(),
                 ),
@@ -912,9 +928,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
         );
 
         let remove_btn = crate::ui::accessible_button(
-            row()
-                .key("link-remove")
-                .h(26.0)
+            crate::ui::scaled_row_height(row().key("link-remove"), k, 26.0, 3.0)
                 .px(8.0)
                 .center()
                 .radius(6.0)
@@ -957,18 +971,23 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
         let [win_w, win_h] = cx
             .layout_size("app")
             .unwrap_or([crate::DEFAULT_WINDOW_WIDTH, crate::DEFAULT_WINDOW_HEIGHT]);
-        let bar_w: f32 = if rich_kind.is_some() { 230.0 } else { 180.0 };
+        let bar_h = crate::ui::scaled_height(k, 26.0) + 12.0;
+        let bar_w: f32 = if rich_kind.is_some() {
+            (230.0 * k.text_scale().clamp(1.0, 1.4)).round()
+        } else {
+            180.0
+        };
         let est_w = if doc.link_popover.is_some() {
-            bar_w.max(336.0)
+            bar_w.max((336.0 * k.text_scale().clamp(1.0, 1.35)).round())
         } else {
             bar_w
         };
         let est_h = if doc.format_block_picker && rich_kind.is_some() {
-            290.0
+            bar_h + 6.0 + 264.0
         } else if doc.link_popover.is_some() {
-            82.0
+            bar_h + 6.0 + crate::ui::scaled_height(k, 26.0) + 14.0
         } else {
-            38.0
+            bar_h
         };
         let left = (caret[0] - bar_w * 0.4).clamp(16.0, (win_w - est_w - 20.0).max(16.0));
         let above_y = caret[1] - 42.0;
