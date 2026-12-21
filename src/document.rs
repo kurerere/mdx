@@ -96,6 +96,7 @@ pub(crate) struct SourceSnapshot {
     pub(crate) before_len: usize,
     pub(crate) prefix_guard_len: usize,
     pub(crate) suffix_guard_len: usize,
+    pub(crate) anchor: usize,
     pub(crate) caret: usize,
     pub(crate) rev: u64,
 }
@@ -103,6 +104,7 @@ pub(crate) struct SourceSnapshot {
 impl SourceSnapshot {
     fn capture(text: &str, anchor: usize, focus: usize, rev: u64) -> Self {
         let before_len = text.len();
+        let anchor_clamped = anchor.min(before_len);
         let caret = focus.min(before_len);
         if before_len <= SOURCE_WINDOW_SMALL_DOC_BYTES {
             return Self {
@@ -111,6 +113,7 @@ impl SourceSnapshot {
                 before_len,
                 prefix_guard_len: 0,
                 suffix_guard_len: 0,
+                anchor: anchor_clamped,
                 caret,
                 rev,
             };
@@ -170,6 +173,7 @@ impl SourceSnapshot {
             before_len,
             prefix_guard_len,
             suffix_guard_len,
+            anchor: anchor_clamped,
             caret,
             rev,
         }
@@ -1369,6 +1373,7 @@ impl OpenDocument {
     pub(crate) fn current_focus_anchor(&self) -> Option<history::FocusAnchor> {
         if self.mode == DocumentMode::Source {
             return Some(history::FocusAnchor::Source {
+                anchor: self.edit.anchor.min(self.edit.text.len()),
                 caret: self.edit.focus.min(self.edit.text.len()),
             });
         }
@@ -1800,6 +1805,7 @@ impl OpenDocument {
 
     pub(crate) fn ensure_source_snapshot(&mut self) {
         let len = self.edit.text.len();
+        let anchor = self.edit.anchor.min(len);
         let caret = self.edit.focus.min(len);
         let sel_start = self
             .edit
@@ -1815,6 +1821,7 @@ impl OpenDocument {
                     && prev.before_len == len
                     && prev.contains_selection_with_margin(sel_start, sel_end) =>
             {
+                prev.anchor = anchor;
                 prev.caret = caret;
             }
             slot => {
@@ -1836,6 +1843,7 @@ impl OpenDocument {
         let before_rev = self.edit_rev;
         let prev = self.pending_source_snapshot.take();
         self.mark_source_modified_without_find_sync();
+        let after_anchor = self.edit.anchor.min(self.edit.text.len());
         let after_caret = self.edit.focus.min(self.edit.text.len());
         let Some(prev) = prev else {
             self.sync_find_matches();
@@ -1893,8 +1901,14 @@ impl OpenDocument {
                     removed,
                     inserted,
                 },
-                before_focus: Some(history::FocusAnchor::Source { caret: prev.caret }),
-                after_focus: Some(history::FocusAnchor::Source { caret: after_caret }),
+                before_focus: Some(history::FocusAnchor::Source {
+                    anchor: prev.anchor,
+                    caret: prev.caret,
+                }),
+                after_focus: Some(history::FocusAnchor::Source {
+                    anchor: after_anchor,
+                    caret: after_caret,
+                }),
                 coalesce_key: coalesce.then_some(u64::MAX),
                 timestamp_ms: now_ms(),
             });
@@ -1926,9 +1940,13 @@ impl OpenDocument {
                     inserted,
                 },
                 before_focus: Some(history::FocusAnchor::Source {
+                    anchor: before_caret,
                     caret: before_caret,
                 }),
-                after_focus: Some(history::FocusAnchor::Source { caret: after_caret }),
+                after_focus: Some(history::FocusAnchor::Source {
+                    anchor: after_caret,
+                    caret: after_caret,
+                }),
                 coalesce_key: coalesce.then_some(u64::MAX),
                 timestamp_ms: now_ms(),
             });
@@ -2032,12 +2050,16 @@ impl OpenDocument {
                     tx.blur();
                 }
             }
-            Some(history::FocusAnchor::Source { caret }) => {
-                let clamped = self
+            Some(history::FocusAnchor::Source { anchor, caret }) => {
+                let clamped_anchor = self
+                    .edit
+                    .text
+                    .floor_char_boundary(anchor.min(self.edit.text.len()));
+                let clamped_caret = self
                     .edit
                     .text
                     .floor_char_boundary(caret.min(self.edit.text.len()));
-                self.edit.set_caret(clamped);
+                self.edit.set_selection(clamped_anchor, clamped_caret);
                 self.edit.focused = true;
                 tx.focus("source-editor", false);
             }
