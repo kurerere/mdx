@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -7,8 +8,9 @@ use crate::app::{State, TITLEBAR_HEIGHT, file_name, scaled_titlebar_height};
 use crate::blocks::{self, FenceKind};
 use crate::code_lang::CodeLangPickerState;
 use crate::doc_store::{
-    BlockSlotSnapshot, BlockStore, ContentFingerprint, FingerprintSnapshot, LineEnding,
-    MetadataSpliceDelta, PendingMetadataDelta, SearchableBlock, fingerprint_str_with_ending,
+    BlockSlotSnapshot, BlockStore, ContentFingerprint, DocumentTextStats, FingerprintSnapshot,
+    LineEnding, MetadataSpliceDelta, PendingMetadataDelta, SearchableBlock, count_text_stats,
+    fingerprint_str_with_ending,
 };
 use crate::find_replace::{FindReplaceState, MatchLocation, PreparedQuery};
 use crate::format::{LinkPopoverState, rich_target_edit_mut, selection_range};
@@ -320,6 +322,8 @@ pub(crate) struct BlockMetadata {
     pub(crate) code_indices: Vec<Option<usize>>,
     pub(crate) row_heights: Vec<f32>,
     pub(crate) row_offsets: Vec<f32>,
+    pub(crate) block_text_stats: Vec<DocumentTextStats>,
+    pub(crate) total_text_stats: DocumentTextStats,
 }
 
 pub(crate) fn compute_block_metadata(blocks: &BlockStore, scale: f32) -> BlockMetadata {
@@ -370,6 +374,7 @@ pub(crate) fn compute_block_metadata(blocks: &BlockStore, scale: f32) -> BlockMe
         acc += h;
         row_offsets.push(acc);
     }
+    let (block_text_stats, total_text_stats) = blocks.all_block_text_stats();
 
     BlockMetadata {
         headings,
@@ -379,6 +384,8 @@ pub(crate) fn compute_block_metadata(blocks: &BlockStore, scale: f32) -> BlockMe
         code_indices,
         row_heights,
         row_offsets,
+        block_text_stats,
+        total_text_stats,
     }
 }
 
@@ -391,6 +398,7 @@ pub(crate) struct RetiredReloadData {
     _code_indices: Vec<Option<usize>>,
     _row_heights: Vec<f32>,
     _row_offsets: Vec<f32>,
+    _block_text_stats: Vec<DocumentTextStats>,
 }
 
 pub(crate) enum PreparedReloadBody {
@@ -725,6 +733,9 @@ pub(crate) struct OpenDocument {
     pub(crate) cached_code_indices: Vec<Option<usize>>,
     pub(crate) cached_row_heights: Vec<f32>,
     pub(crate) cached_row_offsets: Vec<f32>,
+    pub(crate) cached_block_text_stats: Vec<DocumentTextStats>,
+    pub(crate) cached_text_stats: Cell<DocumentTextStats>,
+    pub(crate) cached_source_stats_dirty: Cell<bool>,
     pub(crate) cached_text_scale: f32,
     pub(crate) cached_dirty: bool,
     pub(crate) cached_source_snapshot: Option<(u64, Arc<str>)>,
@@ -827,6 +838,9 @@ impl OpenDocument {
             cached_code_indices: Vec::new(),
             cached_row_heights: Vec::new(),
             cached_row_offsets: Vec::new(),
+            cached_block_text_stats: Vec::new(),
+            cached_text_stats: Cell::new(DocumentTextStats::default()),
+            cached_source_stats_dirty: Cell::new(false),
             cached_text_scale,
             cached_dirty: false,
             cached_source_snapshot: None,
@@ -854,8 +868,21 @@ impl OpenDocument {
         };
         if doc.mode == DocumentMode::Preview {
             doc.refresh_block_metadata();
+        } else if doc.edit.text.len() <= INLINE_FINGERPRINT_MAX_BYTES {
+            doc.cached_text_stats.set(count_text_stats(&doc.edit.text));
+        } else {
+            doc.cached_source_stats_dirty.set(true);
         }
         doc
+    }
+
+    pub(crate) fn text_stats(&self) -> DocumentTextStats {
+        if self.mode == DocumentMode::Source && self.cached_source_stats_dirty.get() {
+            self.cached_text_stats
+                .set(count_text_stats(&self.edit.text));
+            self.cached_source_stats_dirty.set(false);
+        }
+        self.cached_text_stats.get()
     }
 
     pub(crate) fn alloc_block_id(&mut self) -> u64 {
@@ -939,9 +966,20 @@ impl OpenDocument {
         if self.cached_row_heights.len() != self.blocks.len()
             || self.cached_row_offsets.len() != self.blocks.len() + 1
             || self.cached_row_keys.len() != self.blocks.len()
+            || self.cached_block_text_stats.len() != self.blocks.len()
         {
             self.refresh_block_metadata();
             return;
+        }
+
+        let new_stats = self.blocks.slot_text_stats(idx);
+        let old_stats = self.cached_block_text_stats[idx];
+        if new_stats != old_stats {
+            let mut total = self.cached_text_stats.get();
+            total.sub_assign(old_stats);
+            total.add_assign(new_stats);
+            self.cached_text_stats.set(total);
+            self.cached_block_text_stats[idx] = new_stats;
         }
 
         let new_h = self
@@ -1016,7 +1054,8 @@ impl OpenDocument {
         let caches_consistent = self.cached_ordered_nums.len() == old_len
             && self.cached_code_indices.len() == old_len
             && self.cached_row_heights.len() == old_len
-            && self.cached_row_offsets.len() == old_len + 1;
+            && self.cached_row_offsets.len() == old_len + 1
+            && self.cached_block_text_stats.len() == old_len;
 
         match delta {
             PendingMetadataDelta::None if caches_consistent && old_len == new_len => {}
@@ -1237,6 +1276,30 @@ impl OpenDocument {
             }
         }
 
+        // 4b. Update cached_block_text_stats and cached_text_stats for start..old_end -> start..new_end.
+        let mut total_stats = self.cached_text_stats.get();
+        for &old_stats in &self.cached_block_text_stats[start..old_end] {
+            total_stats.sub_assign(old_stats);
+        }
+        if same_len {
+            for idx in start..new_end {
+                let new_stats = self.blocks.slot_text_stats(idx);
+                self.cached_block_text_stats[idx] = new_stats;
+                total_stats.add_assign(new_stats);
+            }
+        } else {
+            let mut new_stats_slice = Vec::with_capacity(new_end - start);
+            for idx in start..new_end {
+                let new_stats = self.blocks.slot_text_stats(idx);
+                total_stats.add_assign(new_stats);
+                new_stats_slice.push(new_stats);
+            }
+            self.cached_block_text_stats
+                .splice(start..old_end, new_stats_slice);
+        }
+        self.cached_text_stats.set(total_stats);
+        self.cached_source_stats_dirty.set(false);
+
         // 5. Update structure_rev and prune only removed block IDs.
         if keys_changed {
             self.structure_rev = self.structure_rev.wrapping_add(1);
@@ -1263,6 +1326,9 @@ impl OpenDocument {
         self.cached_code_indices = metadata.code_indices;
         self.cached_row_heights = metadata.row_heights;
         self.cached_row_offsets = metadata.row_offsets;
+        self.cached_block_text_stats = metadata.block_text_stats;
+        self.cached_text_stats.set(metadata.total_text_stats);
+        self.cached_source_stats_dirty.set(false);
         if keys_changed {
             self.structure_rev = self.structure_rev.wrapping_add(1);
             self.block_revs.retain(|id, _| self.blocks.contains_id(*id));
@@ -2825,6 +2891,13 @@ impl OpenDocument {
         self.clear_history();
         self.cached_source_snapshot = None;
         let text = self.blocks.to_markdown();
+        if text.len() <= INLINE_FINGERPRINT_MAX_BYTES {
+            self.cached_text_stats.set(count_text_stats(&text));
+            self.cached_source_stats_dirty.set(false);
+        } else {
+            self.cached_source_stats_dirty.set(true);
+        }
+        self.cached_block_text_stats.clear();
         self.edit = TextEdit::new(text);
         self.blocks.clear();
         self.mode = DocumentMode::Source;
@@ -2868,6 +2941,13 @@ impl OpenDocument {
 
     fn mark_source_modified_without_find_sync(&mut self) {
         self.copied_block = None;
+        if self.edit.text.len() <= INLINE_FINGERPRINT_MAX_BYTES {
+            self.cached_text_stats
+                .set(count_text_stats(&self.edit.text));
+            self.cached_source_stats_dirty.set(false);
+        } else {
+            self.cached_source_stats_dirty.set(true);
+        }
         self.edit_rev = self.edit_rev.wrapping_add(1);
         self.refresh_dirty_after_edit();
     }
@@ -5503,6 +5583,12 @@ impl OpenDocument {
 
         let retired = match prepared.body {
             PreparedReloadBody::Source { edit } => {
+                if edit.text.len() <= INLINE_FINGERPRINT_MAX_BYTES {
+                    self.cached_text_stats.set(count_text_stats(&edit.text));
+                    self.cached_source_stats_dirty.set(false);
+                } else {
+                    self.cached_source_stats_dirty.set(true);
+                }
                 self.edit = edit;
                 let old_blocks = std::mem::replace(&mut self.blocks, BlockStore::empty());
                 self.cached_text_scale = target_scale;
@@ -5515,6 +5601,7 @@ impl OpenDocument {
                     _code_indices: std::mem::take(&mut self.cached_code_indices),
                     _row_heights: std::mem::take(&mut self.cached_row_heights),
                     _row_offsets: std::mem::take(&mut self.cached_row_offsets),
+                    _block_text_stats: std::mem::take(&mut self.cached_block_text_stats),
                 })
             }
             PreparedReloadBody::Preview {
@@ -5527,6 +5614,8 @@ impl OpenDocument {
                 let old_blocks = std::mem::replace(&mut self.blocks, blocks);
                 self.blocks.clear_pending_metadata_delta();
                 self.next_block_id = self.next_block_id.max(next_block_id);
+                self.cached_text_stats.set(metadata.total_text_stats);
+                self.cached_source_stats_dirty.set(false);
                 let retired = RetiredReloadData {
                     _blocks: old_blocks,
                     _headings: std::mem::replace(&mut self.cached_headings, metadata.headings),
@@ -5550,6 +5639,10 @@ impl OpenDocument {
                     _row_offsets: std::mem::replace(
                         &mut self.cached_row_offsets,
                         metadata.row_offsets,
+                    ),
+                    _block_text_stats: std::mem::replace(
+                        &mut self.cached_block_text_stats,
+                        metadata.block_text_stats,
                     ),
                 };
                 if (target_scale - text_scale).abs() >= 1e-4 {
@@ -6715,5 +6808,97 @@ mod hit_test_doc_point_tests {
             pruned_doc.block_rects.len(),
             pruned_elapsed,
         );
+    }
+
+    #[test]
+    fn cached_text_stats_handles_empty_documents_in_both_modes() {
+        let untitled = OpenDocument::blank();
+        assert_eq!(untitled.mode, DocumentMode::Source);
+        assert_eq!(
+            untitled.text_stats(),
+            DocumentTextStats { words: 0, chars: 0 }
+        );
+        assert_eq!(untitled.text_stats().estimated_reading_minutes(), 0);
+
+        let empty_file = OpenDocument::file(String::new(), PathBuf::from("empty.md"));
+        assert_eq!(empty_file.mode, DocumentMode::Preview);
+        assert_eq!(
+            empty_file.text_stats(),
+            DocumentTextStats { words: 0, chars: 0 }
+        );
+        assert_eq!(empty_file.text_stats().estimated_reading_minutes(), 0);
+    }
+
+    #[test]
+    fn cached_text_stats_updates_incrementally_across_edits_splices_and_mode_switches() {
+        let md = "# 标题\n\nHello world\n\n```rust\nlet x = 1;\n```\n";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("notes.md"));
+        assert_eq!(
+            doc.blocks.raw_materialization_count(),
+            0,
+            "initial metadata computation must not materialize raw blocks"
+        );
+        // "标题" (2) + "Hello world" (2) + "let x = 1;" (3) = 7 words
+        assert_eq!(doc.text_stats().words, 7);
+        assert_eq!(doc.text_stats().estimated_reading_minutes(), 1);
+
+        // 1. Single-block edit updates cached stats incrementally without materializing other blocks.
+        let para_id = doc.blocks.id_at(1).expect("paragraph block id");
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(para_id) {
+            edit.text = "你好世界 Rust".to_owned();
+        }
+        doc.refresh_single_block_metadata(para_id);
+        // "标题" (2) + "你好世界 Rust" (5) + "let x = 1;" (3) = 10 words
+        assert_eq!(doc.text_stats().words, 10);
+        assert_eq!(
+            doc.blocks.materialized_count(),
+            1,
+            "only the edited paragraph should be materialized"
+        );
+        assert_eq!(
+            doc.blocks.raw_materialization_count(),
+            0,
+            "stats update must not materialize unedited raw blocks"
+        );
+        let full = compute_block_metadata(&doc.blocks, doc.cached_text_scale);
+        assert_eq!(doc.cached_block_text_stats, full.block_text_stats);
+        assert_eq!(doc.text_stats(), full.total_text_stats);
+
+        // 2. Block splice (insert + remove) keeps cached stats in sync.
+        let inserted_id = doc.alloc_block_id();
+        doc.blocks.insert_block(
+            2,
+            EditorBlock::Rich {
+                id: inserted_id,
+                kind: RichBlockKind::Paragraph,
+                edit: new_rich_edit("新增段落 two words", Vec::new()),
+            },
+        );
+        doc.refresh_block_metadata();
+        // +6 words ("新增段落" = 4, "two words" = 2) -> 16 words
+        assert_eq!(doc.text_stats().words, 16);
+        let full_after_insert = compute_block_metadata(&doc.blocks, doc.cached_text_scale);
+        assert_eq!(doc.text_stats(), full_after_insert.total_text_stats);
+
+        doc.blocks.remove_block(2);
+        doc.refresh_block_metadata();
+        assert_eq!(doc.text_stats().words, 10);
+        let full_after_remove = compute_block_metadata(&doc.blocks, doc.cached_text_scale);
+        assert_eq!(doc.text_stats(), full_after_remove.total_text_stats);
+
+        // 3. Switch to Source mode, edit source text, and switch back to Preview mode.
+        doc.switch_to_source();
+        assert_eq!(doc.mode, DocumentMode::Source);
+        assert_eq!(doc.text_stats(), count_text_stats(&doc.edit.text));
+
+        doc.edit.text = "纯中文测试 and two English words".to_owned();
+        doc.mark_source_modified();
+        // "纯中文测试" (5) + "and two English words" (4) = 9 words
+        assert_eq!(doc.text_stats().words, 9);
+
+        doc.switch_to_preview();
+        assert_eq!(doc.mode, DocumentMode::Preview);
+        assert_eq!(doc.text_stats().words, 9);
+        assert_eq!(doc.blocks.raw_materialization_count(), 0);
     }
 }

@@ -8,6 +8,7 @@ mod default_editor;
 mod doc_store;
 mod document;
 mod error;
+mod export;
 mod find_replace;
 mod folder_tree;
 mod format;

@@ -14,6 +14,7 @@ use crate::app::{
 };
 use crate::document::OpenDocument;
 use crate::error::ErrorQueue;
+use crate::export::ExportNotice;
 use crate::folder_tree::FolderTreeState;
 use crate::i18n::Language;
 use crate::settings::SettingsDialogState;
@@ -38,6 +39,7 @@ pub(crate) struct WindowSlot {
     pub(crate) settings: Option<SettingsDialogState>,
     pub(crate) drag_over: bool,
     pub(crate) errors: ErrorQueue,
+    pub(crate) export_notice: Option<ExportNotice>,
 }
 
 impl WindowSlot {
@@ -68,6 +70,7 @@ impl WindowSlot {
             settings: None,
             drag_over: false,
             errors: ErrorQueue::default(),
+            export_notice: None,
         }
     }
 }
@@ -151,6 +154,7 @@ impl State {
             settings: self.settings.take(),
             drag_over: self.drag_over,
             errors: std::mem::take(&mut self.errors),
+            export_notice: self.export_notice.take(),
         };
         self.other_windows.insert(outgoing_key, outgoing);
 
@@ -175,6 +179,7 @@ impl State {
         self.settings = incoming.settings;
         self.drag_over = incoming.drag_over;
         self.errors = incoming.errors;
+        self.export_notice = incoming.export_notice;
         self.ensure_loaded_tabs_non_empty();
         self.sync_active_document_text_scale();
     }
