@@ -2321,11 +2321,14 @@ pub(crate) fn preview_content(
                                 tx.live_only();
                                 return;
                             }
+                            let viewport_h =
+                                s.window_size.map_or(DEFAULT_WINDOW_SIZE.1, |(_, h)| h);
                             let changed = s.active_document_mut().is_some_and(|doc| {
                                 let scale_changed = doc.sync_text_scale(preview_text_scale);
                                 let y_changed = (doc.canvas_y - rect[1]).abs() > 0.5;
                                 if y_changed {
                                     doc.canvas_y = rect[1];
+                                    doc.prune_offscreen_layout_caches(viewport_h);
                                 }
                                 if scale_changed || y_changed {
                                     doc.update_active_heading_from_scroll() || scale_changed
