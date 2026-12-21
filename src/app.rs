@@ -1855,6 +1855,40 @@ impl State {
         }
     }
 
+    pub(crate) fn open_tab_context_menu_for_anchor(
+        &mut self,
+        tab_id: u64,
+        anchor_key: String,
+        trigger_key: String,
+        keyboard: bool,
+        tx: &mut Tx,
+    ) {
+        if !self.tabs.iter().any(|t| t.id == tab_id) {
+            return;
+        }
+        let (fallback_x, fallback_y) = self
+            .window_meta
+            .get(&self.loaded_window)
+            .and_then(|m| m.tab_bar_rect)
+            .map(|[bx, by, _, bh]| (bx + 12.0, by + bh))
+            .unwrap_or((12.0, TITLEBAR_HEIGHT));
+        self.push_overlay_focus(OverlayKind::TabContextMenu, trigger_key, keyboard);
+        self.tab_context_menu = Some(TabContextMenuState {
+            tab_id,
+            x: fallback_x,
+            y: fallback_y,
+        });
+        tx.read_layout(anchor_key, move |s: &mut State, rect, _| {
+            if let Some([x, y, _, h]) = rect
+                && let Some(menu) = &mut s.tab_context_menu
+                && menu.tab_id == tab_id
+            {
+                menu.x = x;
+                menu.y = y + h;
+            }
+        });
+    }
+
     pub(crate) fn dismiss_tab_context_menu(&mut self, tx: &mut Tx) -> bool {
         let Some(menu) = self.tab_context_menu.take() else {
             return false;

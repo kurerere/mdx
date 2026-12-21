@@ -8,9 +8,9 @@ use rune_kit::shell::{TabDragState, TabTearMove, TabTearOut};
 
 use crate::app::{
     DEFAULT_WINDOW_SIZE, MIN_WINDOW_SIZE, OpenPersistPolicy, OutlineDragState, OverlayFocusEntry,
-    PendingAfterSave, State, TITLEBAR_HEIGHT, Tab, TabContextMenuState, UnsavedConfirmAction,
-    handle_close_request, handle_window_placement, load_file_with_persist_policy,
-    logical_window_size, poll_app,
+    OverlayKind, PendingAfterSave, State, TITLEBAR_HEIGHT, Tab, TabContextMenuState,
+    UnsavedConfirmAction, handle_close_request, handle_window_placement,
+    load_file_with_persist_policy, logical_window_size, poll_app,
 };
 use crate::document::OpenDocument;
 use crate::i18n::Language;
@@ -435,83 +435,78 @@ pub(crate) fn handle_tab_tear_move(s: &mut State, mv: TabTearMove, _tx: &mut Tx)
     }
 }
 
-pub(crate) fn handle_tab_tear_out(s: &mut State, tear: TabTearOut, tx: &mut Tx) {
+pub(crate) fn move_tab_to_window(
+    s: &mut State,
+    tab_idx: usize,
+    target_key: String,
+    insert_at: Option<usize>,
+    tx: &mut Tx,
+) -> bool {
     s.tab_context_menu = None;
+    s.clear_overlay_focus(OverlayKind::TabContextMenu);
     let source_key = s.loaded_window.clone();
-    let session = s.tab_tear.take();
-
-    let target_key = if let Some(screen_pt) = tear.screen_point {
-        s.find_tab_bar_drop_target(&source_key, screen_pt)
-            .map(|(k, _)| k)
-    } else {
-        session
-            .as_ref()
-            .and_then(|t| t.target_window.clone())
-            .filter(|k| k != &source_key && s.is_window_open(k))
-    };
-
-    let Some(tab_idx) = s
-        .tabs
-        .iter()
-        .position(|t| t.key_id() == tear.id)
-        .or_else(|| (tear.index < s.tabs.len()).then_some(tear.index))
-    else {
-        s.clear_all_incoming_tab_drags();
-        return;
-    };
-
-    if let Some(target_key) = target_key {
-        let insert_at = s
-            .other_windows
-            .get(&target_key)
-            .and_then(|slot| slot.tab_drag.incoming_slot());
-        s.clear_all_incoming_tab_drags();
-        if !s.other_windows.contains_key(&target_key) {
-            return;
-        }
-        s.commit_active_document_block();
-        let tab = s.tabs.remove(tab_idx);
-        let target_slot = s
-            .other_windows
-            .get_mut(&target_key)
-            .expect("target window slot verified");
-        let idx = insert_at
-            .unwrap_or(target_slot.tabs.len())
-            .min(target_slot.tabs.len());
-        target_slot.tabs.insert(idx, tab);
-        target_slot.active = idx;
-        target_slot.error = None;
-        target_slot.tab_context_menu = None;
-        s.note_window_focus(&target_key);
-        tx.focus_window(target_key);
-
-        if s.tabs.is_empty() {
-            let empty_id = s.alloc_tab_id();
-            s.tabs.push(Tab::empty(empty_id));
-            s.active = 0;
-            s.tab_drag = TabDragState::default();
-            s.outline_drag = None;
-            s.outline_minimap_open = false;
-            s.unsaved_confirm = None;
-            s.pending_after_save = None;
-            s.error = None;
-            if let Some(meta) = s.window_meta.get_mut(&source_key) {
-                meta.open = false;
-            }
-            tx.close_window();
-        } else if tab_idx < s.active {
-            s.active -= 1;
-        } else if s.active >= s.tabs.len() {
-            s.active = s.tabs.len() - 1;
-        }
-        return;
-    }
-
     s.clear_all_incoming_tab_drags();
-    if s.tabs.len() <= 1 {
-        return;
+    if tab_idx >= s.tabs.len()
+        || target_key == source_key
+        || !s.is_window_open(&target_key)
+        || !s.other_windows.contains_key(&target_key)
+    {
+        return false;
     }
 
+    s.commit_active_document_block();
+    let tab = s.tabs.remove(tab_idx);
+    let target_slot = s
+        .other_windows
+        .get_mut(&target_key)
+        .expect("target window slot verified");
+    let idx = insert_at
+        .unwrap_or(target_slot.tabs.len())
+        .min(target_slot.tabs.len());
+    target_slot.tabs.insert(idx, tab);
+    target_slot.active = idx;
+    target_slot.error = None;
+    target_slot.tab_context_menu = None;
+    s.note_window_focus(&target_key);
+    tx.focus_window(target_key);
+
+    if s.tabs.is_empty() {
+        let empty_id = s.alloc_tab_id();
+        s.tabs.push(Tab::empty(empty_id));
+        s.active = 0;
+        s.tab_drag = TabDragState::default();
+        s.outline_drag = None;
+        s.outline_minimap_open = false;
+        s.unsaved_confirm = None;
+        s.pending_after_save = None;
+        s.error = None;
+        if let Some(meta) = s.window_meta.get_mut(&source_key) {
+            meta.open = false;
+        }
+        tx.close_window();
+    } else if tab_idx < s.active {
+        s.active -= 1;
+    } else if s.active >= s.tabs.len() {
+        s.active = s.tabs.len() - 1;
+    }
+    true
+}
+
+pub(crate) fn detach_tab_to_new_window(
+    s: &mut State,
+    tab_idx: usize,
+    screen_point: Option<(i32, i32)>,
+    grab: Option<[f32; 2]>,
+    tx: &mut Tx,
+) -> Option<String> {
+    s.tab_context_menu = None;
+    s.clear_overlay_focus(OverlayKind::TabContextMenu);
+    s.clear_all_incoming_tab_drags();
+    if s.tabs.len() <= 1 || tab_idx >= s.tabs.len() {
+        return None;
+    }
+
+    let source_key = s.loaded_window.clone();
     s.commit_active_document_block();
     let tab = s.tabs.remove(tab_idx);
     if tab_idx < s.active {
@@ -533,12 +528,12 @@ pub(crate) fn handle_tab_tear_out(s: &mut State, tear: TabTearOut, tx: &mut Tx) 
         .window_size
         .or_else(|| src_pl.and_then(|p| logical_window_size(p.content_size, p.scale)))
         .unwrap_or(DEFAULT_WINDOW_SIZE);
-    let position = tear.screen_point.map(|(sx, sy)| {
+    let position = screen_point.map(|(sx, sy)| {
         let scale = src_pl
             .map(|p| p.scale)
             .filter(|sc| sc.is_finite() && *sc > 0.0)
             .unwrap_or(1.0);
-        let grab = session.map(|t| t.grab).unwrap_or([40.0, 14.0]);
+        let grab = grab.unwrap_or([40.0, 14.0]);
         let mut px = sx - (f64::from(grab[0]) * scale).round() as i32;
         let mut py = sy - (f64::from(grab[1]) * scale).round() as i32;
         if let Some(((wx, wy), (ww, wh))) =
@@ -570,7 +565,45 @@ pub(crate) fn handle_tab_tear_out(s: &mut State, tear: TabTearOut, tx: &mut Tx) 
             focus_seq,
         },
     );
-    tx.focus_window(new_key);
+    tx.focus_window(new_key.clone());
+    Some(new_key)
+}
+
+pub(crate) fn handle_tab_tear_out(s: &mut State, tear: TabTearOut, tx: &mut Tx) {
+    s.tab_context_menu = None;
+    let source_key = s.loaded_window.clone();
+    let session = s.tab_tear.take();
+
+    let target_key = if let Some(screen_pt) = tear.screen_point {
+        s.find_tab_bar_drop_target(&source_key, screen_pt)
+            .map(|(k, _)| k)
+    } else {
+        session
+            .as_ref()
+            .and_then(|t| t.target_window.clone())
+            .filter(|k| k != &source_key && s.is_window_open(k))
+    };
+
+    let Some(tab_idx) = s
+        .tabs
+        .iter()
+        .position(|t| t.key_id() == tear.id)
+        .or_else(|| (tear.index < s.tabs.len()).then_some(tear.index))
+    else {
+        s.clear_all_incoming_tab_drags();
+        return;
+    };
+
+    if let Some(target_key) = target_key {
+        let insert_at = s
+            .other_windows
+            .get(&target_key)
+            .and_then(|slot| slot.tab_drag.incoming_slot());
+        let _ = move_tab_to_window(s, tab_idx, target_key, insert_at, tx);
+        return;
+    }
+
+    let _ = detach_tab_to_new_window(s, tab_idx, tear.screen_point, session.map(|t| t.grab), tx);
 }
 
 pub(crate) fn build_secondary_window_spec(
