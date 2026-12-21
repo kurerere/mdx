@@ -19,8 +19,8 @@ use crate::ui::preview::*;
 use crate::ui::titlebar::*;
 use crate::updater;
 use rune::{
-    Color, Cursor, Cx, Edge, El, Icon, IntoPressHandler, Spring, SpringPair, Transition, col, el,
-    row, text,
+    Color, Cursor, Cx, Edge, El, Icon, IntoPressHandler, Spring, SpringPair, TextStyle, Transition,
+    col, el, row, text,
 };
 use rune_kit::{
     ControlSize, DialogMetrics, IconButton, IconButtonVariant, Kit, MarkdownStyle, TextAreaMetrics,
@@ -61,6 +61,18 @@ pub(crate) fn ensure_min_target(el: El) -> El {
 
 pub(crate) fn hit_target(child: El) -> El {
     ensure_min_target(row().center().child(child))
+}
+
+pub(crate) fn scaled_height(k: &Kit, base_h: f32) -> f32 {
+    k.text_size(base_h).round().max(MIN_TARGET_SIZE)
+}
+
+pub(crate) fn scaled_row_height(el: El, k: &Kit, base_h: f32, pad_y: f32) -> El {
+    el.min_h(scaled_height(k, base_h)).py(pad_y)
+}
+
+pub(crate) fn scaled_text_style(k: &Kit, size: f32, weight: f32, line_height: f32) -> TextStyle {
+    k.text(TextStyle::new(size, weight).lh(line_height))
 }
 
 pub(crate) fn control_border(k: &Kit) -> Color {

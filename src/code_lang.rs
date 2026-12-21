@@ -1,6 +1,5 @@
 use rune::{
-    Align, Cursor, El, Key, ScrollSpec, Side, TextEdit, TextStyle, Tx, col, icon, row, text,
-    text_input,
+    Align, Cursor, El, Key, ScrollSpec, Side, TextEdit, Tx, col, icon, row, text, text_input,
 };
 use rune_kit::{Kit, ScrollBar};
 
@@ -689,7 +688,7 @@ pub(crate) fn code_lang_trigger(
         )
         .child(
             text("▾")
-                .font(TextStyle::new(10.0, 500.0).lh(12.0))
+                .font(crate::ui::scaled_text_style(k, 10.0, 500.0, 12.0))
                 .color(c.text_faint)
                 .a11y_hidden(),
         );
@@ -734,102 +733,106 @@ pub(crate) fn code_lang_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
     let active_bg = k.alpha(c.text_base, if k.dark { 0.11 } else { 0.06 });
     let search_bg = k.alpha(c.text_base, if k.dark { 0.08 } else { 0.04 });
 
-    let search = text_input(&picker.query, k.ty.ui_compact)
-        .single_line()
-        .key("code-lang-search")
-        .label(t.search_language)
-        .w_full()
-        .h(28.0)
-        .px(8.0)
-        .radius(6.0)
-        .fill(search_bg)
-        .border(
-            1.0,
-            crate::ui::focus_border_color(picker.query.focused, hairline, k),
-        )
-        .color(c.text_base)
-        .caret(c.text_base, k.selection())
-        .placeholder(t.search_language_placeholder, c.text_faint)
-        .on_edit(|s: &mut State| {
-            &mut s
-                .active_document_mut()
-                .expect("code language picker requires open document")
-                .code_lang_picker
-                .as_mut()
-                .expect("code language picker missing")
-                .query
-        })
-        .on_focus_change(|s: &mut State, focused, _| {
-            if let Some(doc) = s.active_document_mut()
-                && let Some(picker) = &mut doc.code_lang_picker
-            {
-                picker.query.focused = focused;
-            }
-        })
-        .on_input_change(|s: &mut State, _| {
-            if let Some(doc) = s.active_document_mut()
-                && let Some(picker) = &mut doc.code_lang_picker
-            {
-                picker.selected = 0;
-            }
-        })
-        .on_input_key(move |s: &mut State, ev, tx| {
-            let choices = s
-                .active_document()
-                .and_then(|d| d.code_lang_picker.as_ref())
-                .map(|p| filter_code_languages(&p.query.text))
-                .unwrap_or_default();
-            let count = choices.len();
-            match ev.key {
-                Key::Down => {
-                    if count > 0
-                        && let Some(doc) = s.active_document_mut()
-                        && let Some(picker) = &mut doc.code_lang_picker
-                    {
-                        picker.selected = (picker.selected + 1) % count;
-                        let key = option_key(&choices[picker.selected]);
-                        tx.scroll_into_view_in("code-lang-list", key);
-                    }
-                    true
+    let search = crate::ui::scaled_row_height(
+        text_input(&picker.query, k.ty.ui_compact)
+            .single_line()
+            .key("code-lang-search")
+            .label(t.search_language)
+            .w_full(),
+        k,
+        28.0,
+        3.0,
+    )
+    .px(8.0)
+    .radius(6.0)
+    .fill(search_bg)
+    .border(
+        1.0,
+        crate::ui::focus_border_color(picker.query.focused, hairline, k),
+    )
+    .color(c.text_base)
+    .caret(c.text_base, k.selection())
+    .placeholder(t.search_language_placeholder, c.text_faint)
+    .on_edit(|s: &mut State| {
+        &mut s
+            .active_document_mut()
+            .expect("code language picker requires open document")
+            .code_lang_picker
+            .as_mut()
+            .expect("code language picker missing")
+            .query
+    })
+    .on_focus_change(|s: &mut State, focused, _| {
+        if let Some(doc) = s.active_document_mut()
+            && let Some(picker) = &mut doc.code_lang_picker
+        {
+            picker.query.focused = focused;
+        }
+    })
+    .on_input_change(|s: &mut State, _| {
+        if let Some(doc) = s.active_document_mut()
+            && let Some(picker) = &mut doc.code_lang_picker
+        {
+            picker.selected = 0;
+        }
+    })
+    .on_input_key(move |s: &mut State, ev, tx| {
+        let choices = s
+            .active_document()
+            .and_then(|d| d.code_lang_picker.as_ref())
+            .map(|p| filter_code_languages(&p.query.text))
+            .unwrap_or_default();
+        let count = choices.len();
+        match ev.key {
+            Key::Down => {
+                if count > 0
+                    && let Some(doc) = s.active_document_mut()
+                    && let Some(picker) = &mut doc.code_lang_picker
+                {
+                    picker.selected = (picker.selected + 1) % count;
+                    let key = option_key(&choices[picker.selected]);
+                    tx.scroll_into_view_in("code-lang-list", key);
                 }
-                Key::Up => {
-                    if count > 0
-                        && let Some(doc) = s.active_document_mut()
-                        && let Some(picker) = &mut doc.code_lang_picker
-                    {
-                        picker.selected = if picker.selected == 0 {
-                            count - 1
-                        } else {
-                            picker.selected - 1
-                        };
-                        let key = option_key(&choices[picker.selected]);
-                        tx.scroll_into_view_in("code-lang-list", key);
-                    }
-                    true
-                }
-                Key::Escape => {
-                    s.dismiss_code_lang_picker(tx);
-                    true
-                }
-                _ => false,
+                true
             }
-        })
-        .on_submit(move |s: &mut State, tx| {
-            let picked = s
-                .active_document()
-                .and_then(|d| d.code_lang_picker.as_ref())
-                .and_then(|p| {
-                    let list = filter_code_languages(&p.query.text);
-                    if list.is_empty() {
-                        None
+            Key::Up => {
+                if count > 0
+                    && let Some(doc) = s.active_document_mut()
+                    && let Some(picker) = &mut doc.code_lang_picker
+                {
+                    picker.selected = if picker.selected == 0 {
+                        count - 1
                     } else {
-                        Some(list[p.selected.min(list.len() - 1)].id.clone())
-                    }
-                });
-            if let Some(lang_id) = picked {
-                apply_code_language(s, block_id, &lang_id, tx);
+                        picker.selected - 1
+                    };
+                    let key = option_key(&choices[picker.selected]);
+                    tx.scroll_into_view_in("code-lang-list", key);
+                }
+                true
             }
-        });
+            Key::Escape => {
+                s.dismiss_code_lang_picker(tx);
+                true
+            }
+            _ => false,
+        }
+    })
+    .on_submit(move |s: &mut State, tx| {
+        let picked = s
+            .active_document()
+            .and_then(|d| d.code_lang_picker.as_ref())
+            .and_then(|p| {
+                let list = filter_code_languages(&p.query.text);
+                if list.is_empty() {
+                    None
+                } else {
+                    Some(list[p.selected.min(list.len() - 1)].id.clone())
+                }
+            });
+        if let Some(lang_id) = picked {
+            apply_code_language(s, block_id, &lang_id, tx);
+        }
+    });
 
     let mut list = col().w_full().gap(2.0);
     for (idx, choice) in choices.iter().enumerate() {
@@ -837,10 +840,7 @@ pub(crate) fn code_lang_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
         let is_current = !choice.custom && choice.id == current_id;
         let lang_id = choice.id.clone();
         let row_key = option_key(choice);
-        let mut item = row()
-            .key(row_key)
-            .w_full()
-            .h(28.0)
+        let mut item = crate::ui::scaled_row_height(row().key(row_key).w_full(), k, 28.0, 3.0)
             .px(8.0)
             .center_y()
             .justify_between()

@@ -1,4 +1,4 @@
-use rune::{Align, Cursor, El, Icon, ScrollSpec, Side, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Align, Cursor, El, Icon, ScrollSpec, Side, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, ScrollBar};
 
 use crate::State;
@@ -216,36 +216,41 @@ pub(crate) fn slash_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                 rune::Color::TRANSPARENT
             };
             let badge_bg = k.alpha(c.text_base, if k.dark { 0.08 } else { 0.05 });
-            let mut item = row()
-                .key(format!("slash-item-{}", cmd.id()))
-                .w_full()
-                .h(34.0)
-                .px(8.0)
-                .center_y()
-                .justify_between()
-                .radius(6.0)
-                .fill(row_bg)
-                .hover(c.hover)
-                .press(c.pressed)
-                .child(
-                    row()
-                        .center_y()
-                        .gap(8.0)
-                        .a11y_hidden()
-                        .child(
-                            row()
-                                .size(24.0, 22.0)
-                                .center()
-                                .radius(5.0)
-                                .fill(badge_bg)
-                                .child(
-                                    text(cmd.badge())
-                                        .font(TextStyle::new(11.0, 600.0).lh(14.0))
-                                        .color(c.text_muted),
-                                ),
-                        )
-                        .child(text(cmd_label).font(k.ty.ui_compact).color(c.text_base)),
-                );
+            let mut item = crate::ui::scaled_row_height(
+                row().key(format!("slash-item-{}", cmd.id())).w_full(),
+                k,
+                34.0,
+                4.0,
+            )
+            .px(8.0)
+            .center_y()
+            .justify_between()
+            .radius(6.0)
+            .fill(row_bg)
+            .hover(c.hover)
+            .press(c.pressed)
+            .child(
+                row()
+                    .center_y()
+                    .gap(8.0)
+                    .a11y_hidden()
+                    .child(
+                        row()
+                            .min_w(k.text_size(24.0).round())
+                            .min_h(k.text_size(22.0).round())
+                            .px(4.0)
+                            .py(2.0)
+                            .center()
+                            .radius(5.0)
+                            .fill(badge_bg)
+                            .child(
+                                text(cmd.badge())
+                                    .font(crate::ui::scaled_text_style(k, 11.0, 600.0, 14.0))
+                                    .color(c.text_muted),
+                            ),
+                    )
+                    .child(text(cmd_label).font(k.ty.ui_compact).color(c.text_base)),
+            );
             if !cmd.hint().is_empty() {
                 item = item.child(
                     text(cmd.hint())
@@ -406,23 +411,27 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
         let fg = if danger { c.danger.fg } else { c.text_base };
         let ic = if danger { c.danger.fg } else { c.icon_muted };
         crate::ui::focusable_button_ring(
-            row()
-                .key(key)
-                .role("button")
-                .label(label)
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .w_full()
-                .h(28.0)
-                .px(8.0)
-                .gap(8.0)
-                .center_y()
-                .radius(6.0)
-                .hover(c.hover)
-                .press(c.pressed)
-                .on_press(move |s: &mut State, tx: &mut Tx| on_press(s, tx))
-                .child(icon(glyph, 14.0).color(ic).a11y_hidden())
-                .child(text(label).font(k.ty.ui_compact).color(fg).a11y_hidden()),
+            crate::ui::scaled_row_height(
+                row()
+                    .key(key)
+                    .role("button")
+                    .label(label)
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w_full(),
+                k,
+                28.0,
+                3.0,
+            )
+            .px(8.0)
+            .gap(8.0)
+            .center_y()
+            .radius(6.0)
+            .hover(c.hover)
+            .press(c.pressed)
+            .on_press(move |s: &mut State, tx: &mut Tx| on_press(s, tx))
+            .child(icon(glyph, 14.0).color(ic).a11y_hidden())
+            .child(text(label).font(k.ty.ui_compact).color(fg).a11y_hidden()),
             k,
         )
     };
@@ -446,50 +455,55 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                 let label = convert_choice_label(id_suffix, lang);
                 let active = cur_kind.same_family(target_kind);
                 crate::ui::focusable_button_ring(
-                    row()
-                        .key(format!("block-convert-{id_suffix}"))
-                        .role("button")
-                        .label(label)
-                        .help(label)
-                        .focusable(true)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .h(26.0)
-                        .center()
-                        .radius(5.0)
-                        .fill(if active {
-                            c.layer_02
-                        } else {
-                            rune::Color::TRANSPARENT
-                        })
-                        .hover(c.hover)
-                        .press(c.pressed)
-                        .cursor(Cursor::Pointer)
-                        .on_press(move |s: &mut State, tx: &mut Tx| {
-                            if let Some(doc) = s.active_document_mut() {
-                                let snap = doc.snapshot_block_for_history(block_id);
-                                if let Some(EditorBlock::Rich { kind, edit, .. }) =
-                                    doc.blocks.materialize_mut(idx)
-                                {
-                                    *kind = kind.convert_preserving(target_kind);
-                                    edit.focused = true;
-                                    doc.focused_block = Some(block_id);
-                                }
-                                doc.block_menu = None;
-                                doc.bump_block_rev(block_id);
-                                doc.refresh_block_metadata();
-                                doc.mark_blocks_modified();
-                                doc.record_block_history(snap, false);
-                                s.clear_overlay_focus(OverlayKind::BlockMenu);
-                                tx.focus(format!("rich-block-{block_id}"), false);
+                    crate::ui::scaled_row_height(
+                        row()
+                            .key(format!("block-convert-{id_suffix}"))
+                            .role("button")
+                            .label(label)
+                            .help(label)
+                            .focusable(true)
+                            .grow(1.0)
+                            .min_w(0.0),
+                        k,
+                        26.0,
+                        3.0,
+                    )
+                    .px(4.0)
+                    .center()
+                    .radius(5.0)
+                    .fill(if active {
+                        c.layer_02
+                    } else {
+                        rune::Color::TRANSPARENT
+                    })
+                    .hover(c.hover)
+                    .press(c.pressed)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        if let Some(doc) = s.active_document_mut() {
+                            let snap = doc.snapshot_block_for_history(block_id);
+                            if let Some(EditorBlock::Rich { kind, edit, .. }) =
+                                doc.blocks.materialize_mut(idx)
+                            {
+                                *kind = kind.convert_preserving(target_kind);
+                                edit.focused = true;
+                                doc.focused_block = Some(block_id);
                             }
-                        })
-                        .child(
-                            text(badge)
-                                .font(TextStyle::new(11.0, 600.0).lh(14.0))
-                                .color(if active { c.text_base } else { c.text_muted })
-                                .a11y_hidden(),
-                        ),
+                            doc.block_menu = None;
+                            doc.bump_block_rev(block_id);
+                            doc.refresh_block_metadata();
+                            doc.mark_blocks_modified();
+                            doc.record_block_history(snap, false);
+                            s.clear_overlay_focus(OverlayKind::BlockMenu);
+                            tx.focus(format!("rich-block-{block_id}"), false);
+                        }
+                    })
+                    .child(
+                        text(badge)
+                            .font(crate::ui::scaled_text_style(k, 11.0, 600.0, 14.0))
+                            .color(if active { c.text_base } else { c.text_muted })
+                            .a11y_hidden(),
+                    ),
                     k,
                 )
             };

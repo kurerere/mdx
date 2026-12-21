@@ -2786,19 +2786,40 @@ pub fn update_indicator(s: &State, k: &Kit) -> Option<El> {
     Some(k.focus_ring(button, 2.0, 2.0))
 }
 
-fn changelog_markdown_style(k: &Kit, width: f32) -> MarkdownStyle {
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ChangelogMarkdownFonts {
+    pub(crate) body: TextStyle,
+    pub(crate) headings: [TextStyle; 4],
+    pub(crate) code_block: TextStyle,
+}
+
+pub(crate) fn changelog_markdown_fonts(k: &Kit) -> ChangelogMarkdownFonts {
+    ChangelogMarkdownFonts {
+        body: crate::ui::scaled_text_style(k, 13.0, 400.0, 20.0),
+        headings: [
+            crate::ui::scaled_text_style(k, 15.5, 600.0, 22.0),
+            crate::ui::scaled_text_style(k, 14.5, 600.0, 20.0),
+            crate::ui::scaled_text_style(k, 13.5, 600.0, 19.0),
+            crate::ui::scaled_text_style(k, 13.0, 600.0, 19.0),
+        ],
+        code_block: crate::ui::scaled_text_style(k, 12.0, 400.0, 18.0).family(Family::Mono),
+    }
+}
+
+pub(crate) fn changelog_markdown_style(k: &Kit, width: f32) -> MarkdownStyle {
     let hairline = k.alpha(k.c.text_base, if k.dark { 0.18 } else { 0.09 });
     let soft_fill = k.alpha(k.c.text_base, if k.dark { 0.075 } else { 0.04 });
     let code_fill = k.alpha(k.c.text_base, if k.dark { 0.09 } else { 0.032 });
+    let fonts = changelog_markdown_fonts(k);
     MarkdownStyle::from_kit(k)
         .text_width(width)
         .prose_width(width)
         .prose_center(false)
-        .body_font(TextStyle::new(13.0, 400.0).lh(20.0))
-        .heading_font(1, TextStyle::new(15.5, 600.0).lh(22.0))
-        .heading_font(2, TextStyle::new(14.5, 600.0).lh(20.0))
-        .heading_font(3, TextStyle::new(13.5, 600.0).lh(19.0))
-        .heading_font(4, TextStyle::new(13.0, 600.0).lh(19.0))
+        .body_font(fonts.body)
+        .heading_font(1, fonts.headings[0])
+        .heading_font(2, fonts.headings[1])
+        .heading_font(3, fonts.headings[2])
+        .heading_font(4, fonts.headings[3])
         .paragraph_margin(0.0, 8.0)
         .heading_margin(1, 4.0, 6.0)
         .heading_margin(2, 10.0, 6.0)
@@ -2808,7 +2829,7 @@ fn changelog_markdown_style(k: &Kit, width: f32) -> MarkdownStyle {
         .inline_code_bg(k.alpha(k.c.text_base, if k.dark { 0.12 } else { 0.06 }))
         .code_block(code_fill, hairline)
         .code_block_padding(10.0, 8.0)
-        .code_block_font(TextStyle::new(12.0, 400.0).family(Family::Mono).lh(18.0))
+        .code_block_font(fonts.code_block)
         .table_outline(Some(hairline))
         .table_rules(hairline)
         .table_header_rule(hairline)

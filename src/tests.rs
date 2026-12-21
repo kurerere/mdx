@@ -12422,6 +12422,389 @@ let c = 3;
     }
 
     #[test]
+    fn text_scaling_helpers_and_changelog_markdown_style_scale_proportionally() {
+        let k1 = crate::ui::kit_with_scale(false, 1.0);
+        let k2 = crate::ui::kit_with_scale(false, 2.0);
+        let k_small = crate::ui::kit_with_scale(false, 0.75);
+
+        assert_eq!(crate::ui::scaled_height(&k1, 28.0), 28.0);
+        assert_eq!(crate::ui::scaled_height(&k2, 28.0), 56.0);
+        assert!(
+            crate::ui::scaled_height(&k_small, 24.0) >= crate::ui::MIN_TARGET_SIZE,
+            "scaled_height must never shrink below MIN_TARGET_SIZE"
+        );
+
+        let st1 = crate::ui::scaled_text_style(&k1, 11.5, 500.0, 14.0);
+        let st2 = crate::ui::scaled_text_style(&k2, 11.5, 500.0, 14.0);
+        assert!((st2.size - st1.size * 2.0).abs() < 0.01);
+        assert!((st2.line_height - st1.line_height * 2.0).abs() < 0.01);
+
+        let f1 = crate::updater::changelog_markdown_fonts(&k1);
+        let f2 = crate::updater::changelog_markdown_fonts(&k2);
+        assert!((f2.body.size - f1.body.size * 2.0).abs() < 0.01);
+        assert!((f2.body.line_height - f1.body.line_height * 2.0).abs() < 0.01);
+        for level in 0..4 {
+            assert!(
+                (f2.headings[level].size - f1.headings[level].size * 2.0).abs() < 0.01,
+                "heading {} size should double at 2.0x",
+                level + 1
+            );
+            assert!(
+                (f2.headings[level].line_height - f1.headings[level].line_height * 2.0).abs()
+                    < 0.01,
+                "heading {} line_height should double at 2.0x",
+                level + 1
+            );
+        }
+        assert!((f2.code_block.size - f1.code_block.size * 2.0).abs() < 0.01);
+        assert!((f2.code_block.line_height - f1.code_block.line_height * 2.0).abs() < 0.01);
+
+        // Smoke-check that changelog_markdown_style builds cleanly at 2.0x.
+        let _ = crate::updater::changelog_markdown_style(&k2, 400.0);
+    }
+
+    #[test]
+    fn text_scaling_200_percent_secondary_surfaces_fit_without_clipping() {
+        let k2 = crate::ui::kit_with_scale(false, 2.0);
+        let ui_compact_lh = k2.ty.ui_compact.line_height;
+        let ui_medium_lh = k2.ty.ui_medium.line_height;
+        let badge_lh = crate::ui::scaled_text_style(&k2, 11.0, 600.0, 14.0).line_height;
+        let btn_12_lh = crate::ui::scaled_text_style(&k2, 12.0, 600.0, 14.0).line_height;
+        let table_btn_lh = crate::ui::scaled_text_style(&k2, 11.5, 500.0, 14.0).line_height;
+
+        let sample_doc = "# First Heading\n\n## Second Heading\n\nSample paragraph with selectable words.\n\n```rust\nfn main() {}\n```\n\n| Col A | Col B |\n| --- | --- |\n| one | two |\n";
+
+        for vp in [DEFAULT_WINDOW_SIZE, MIN_WINDOW_SIZE] {
+            let mut rt = Runtime::new(
+                State::default(),
+                view,
+                vp,
+                Env {
+                    system_dark: false,
+                    scale: 2.0,
+                },
+            );
+            rt.set_system_text_scale(2.0);
+
+            // 1. Empty state recent-file rows (`recent-*`).
+            rt.update(|s, _| {
+                s.tabs = vec![Tab::empty(1)];
+                s.active = 0;
+                s.recent = vec![
+                    PathBuf::from("/tmp/docs/alpha.md"),
+                    PathBuf::from("/tmp/docs/beta.md"),
+                ];
+            });
+            rt.frame(1.0 / 60.0);
+            let r0 = element_info(&rt, "recent-0");
+            let r1 = element_info(&rt, "recent-1");
+            assert_eq!(r0.role, "button");
+            assert!(r0.focusable);
+            assert!(
+                r0.rect[3] > ui_compact_lh,
+                "recent-0 height ({}) must exceed 200% line height ({ui_compact_lh}) at {vp:?}",
+                r0.rect[3]
+            );
+            assert!(
+                r0.rect[1] + r0.rect[3] <= r1.rect[1] + 0.5,
+                "recent-0 and recent-1 must not overlap vertically at {vp:?}"
+            );
+            if vp.1 < 600.0 {
+                rt.update(|_, tx| tx.scroll_into_view_in("empty-state", "recent-0"));
+                rt.frame(1.0 / 60.0);
+                rt.frame(1.0 / 60.0);
+                let r0_scrolled = element_info(&rt, "recent-0");
+                assert_in_viewport(&r0_scrolled, vp);
+            } else {
+                assert_in_viewport(&r0, vp);
+                assert_in_viewport(&r1, vp);
+            }
+
+            // Load a document containing headings, paragraph, code block, and table.
+            rt.update(|s, _| {
+                s.tabs = vec![Tab::document(
+                    2,
+                    OpenDocument::file(sample_doc.to_owned(), PathBuf::from("secondary-scale.md")),
+                )];
+                s.active = 0;
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+
+            let (para_idx, para_id, code_id, table_id) = {
+                let doc = open_document(&rt.state);
+                let mut para = None;
+                let mut code = None;
+                let mut table = None;
+                for i in 0..doc.blocks.len() {
+                    let Some(id) = doc.blocks.id_at(i) else {
+                        continue;
+                    };
+                    doc.blocks.with_block(i, doc.focused_block, |b| match b {
+                        EditorBlock::Rich {
+                            kind: RichBlockKind::Paragraph,
+                            ..
+                        } if para.is_none() => {
+                            para = Some((i, id));
+                        }
+                        EditorBlock::Code { .. } if code.is_none() => {
+                            code = Some(id);
+                        }
+                        EditorBlock::Table { .. } if table.is_none() => {
+                            table = Some(id);
+                        }
+                        _ => {}
+                    });
+                }
+                let (pi, pid) = para.expect("paragraph block");
+                (
+                    pi,
+                    pid,
+                    code.expect("code block"),
+                    table.expect("table block"),
+                )
+            };
+
+            // 2. Slash menu (`slash-item-*`).
+            rt.update(|s, _| {
+                let doc = s.active_document_mut().unwrap();
+                doc.focus_rich_block(para_id, None);
+                if let Some(EditorBlock::Rich { edit, .. }) =
+                    doc.blocks.materialize_by_id_mut(para_id)
+                {
+                    edit.text = "/".to_owned();
+                    edit.set_caret(1);
+                    edit.focused = true;
+                }
+                doc.slash_dismissed_block = None;
+            });
+            rt.frame(1.0 / 60.0);
+            let slash_menu = element_info(&rt, "slash-menu");
+            assert_in_viewport(&slash_menu, vp);
+            let s1 = element_info(&rt, "slash-item-h1");
+            let s2 = element_info(&rt, "slash-item-h2");
+            assert_eq!(s1.role, "button");
+            assert!(s1.focusable);
+            assert!(
+                s1.rect[3] > ui_compact_lh,
+                "slash-item-h1 height ({}) must exceed 200% line height ({ui_compact_lh})",
+                s1.rect[3]
+            );
+            assert!(
+                s1.rect[1] + s1.rect[3] <= s2.rect[1] + 0.5,
+                "slash items must not overlap vertically"
+            );
+
+            // Restore paragraph text and close slash menu.
+            rt.update(|s, _| {
+                let doc = s.active_document_mut().unwrap();
+                if let Some(EditorBlock::Rich { edit, .. }) =
+                    doc.blocks.materialize_by_id_mut(para_id)
+                {
+                    edit.text = "Sample paragraph with selectable words.".to_owned();
+                    edit.set_caret(0);
+                }
+                doc.clear_editor_focus();
+            });
+            rt.frame(1.0 / 60.0);
+
+            // 3. Block menu (`block-convert-*`, `block-menu-*`).
+            rt.update(|s, _| {
+                let doc = s.active_document_mut().unwrap();
+                doc.block_menu = Some(para_idx);
+            });
+            rt.frame(1.0 / 60.0);
+            let block_menu = element_info(&rt, "block-menu");
+            assert_in_viewport(&block_menu, vp);
+            let chip_para = element_info(&rt, "block-convert-para");
+            let chip_bullet = element_info(&rt, "block-convert-bullet");
+            let menu_copy = element_info(&rt, "block-menu-copy");
+            let menu_dup = element_info(&rt, "block-menu-duplicate");
+            assert_eq!(chip_para.role, "button");
+            assert!(chip_para.focusable);
+            assert_eq!(menu_copy.role, "button");
+            assert!(menu_copy.focusable);
+            assert!(
+                chip_para.rect[3] > badge_lh,
+                "block-convert-para height ({}) must exceed 200% badge line height ({badge_lh})",
+                chip_para.rect[3]
+            );
+            assert!(
+                chip_para.rect[1] + chip_para.rect[3] <= chip_bullet.rect[1] + 0.5,
+                "block-convert chip rows must not overlap vertically"
+            );
+            assert!(
+                menu_copy.rect[3] > ui_compact_lh,
+                "block-menu-copy height ({}) must exceed 200% line height ({ui_compact_lh})",
+                menu_copy.rect[3]
+            );
+            assert!(
+                menu_copy.rect[1] + menu_copy.rect[3] <= menu_dup.rect[1] + 0.5,
+                "block-menu action rows must not overlap vertically"
+            );
+
+            // 4. Format toolbar (`format-block-type`, `format-block-*`, `link-url-input`, `link-apply`, `link-remove`).
+            rt.update(|s, _| {
+                let doc = s.active_document_mut().unwrap();
+                doc.block_menu = None;
+                doc.focus_rich_block(para_id, None);
+                if let Some(EditorBlock::Rich { edit, .. }) =
+                    doc.blocks.materialize_by_id_mut(para_id)
+                {
+                    edit.set_selection(0, 6);
+                    edit.focused = true;
+                }
+                doc.format_block_picker = true;
+            });
+            rt.frame(1.0 / 60.0);
+            let fmt_type = element_info(&rt, "format-block-type");
+            let fmt_menu = element_info(&rt, "format-block-menu");
+            let fmt_para = element_info(&rt, "format-block-para");
+            let fmt_h1 = element_info(&rt, "format-block-h1");
+            assert_eq!(fmt_type.role, "button");
+            assert!(fmt_type.focusable);
+            assert!(
+                fmt_type.rect[3] > btn_12_lh,
+                "format-block-type height ({}) must exceed 200% line height ({btn_12_lh})",
+                fmt_type.rect[3]
+            );
+            assert_in_viewport(&fmt_type, vp);
+            assert_in_viewport(&fmt_menu, vp);
+            assert!(
+                fmt_para.rect[3] > ui_compact_lh,
+                "format-block-para height ({}) must exceed 200% line height ({ui_compact_lh})",
+                fmt_para.rect[3]
+            );
+            assert!(
+                fmt_para.rect[1] + fmt_para.rect[3] <= fmt_h1.rect[1] + 0.5,
+                "format-block-* rows must not overlap vertically"
+            );
+
+            // Open link popover from format toolbar.
+            rt.update(|s, tx| {
+                let doc = s.active_document_mut().unwrap();
+                doc.format_block_picker = false;
+                doc.open_link_popover(para_id, None, tx);
+            });
+            rt.frame(1.0 / 60.0);
+            let link_input = element_info(&rt, "link-url-input");
+            let link_apply = element_info(&rt, "link-apply");
+            let link_remove = element_info(&rt, "link-remove");
+            assert_eq!(link_apply.role, "button");
+            assert_eq!(link_remove.role, "button");
+            assert!(
+                link_input.rect[3] > ui_compact_lh,
+                "link-url-input height ({}) must exceed 200% line height ({ui_compact_lh})",
+                link_input.rect[3]
+            );
+            assert!(
+                link_apply.rect[3] > btn_12_lh,
+                "link-apply height ({}) must exceed 200% line height ({btn_12_lh})",
+                link_apply.rect[3]
+            );
+            assert!(
+                link_remove.rect[3] > ui_compact_lh,
+                "link-remove height ({}) must exceed 200% line height ({ui_compact_lh})",
+                link_remove.rect[3]
+            );
+            assert_in_viewport(&link_input, vp);
+            assert_in_viewport(&link_apply, vp);
+            assert_in_viewport(&link_remove, vp);
+
+            // 5. Code language picker (`code-lang-search` and language rows).
+            rt.update(|s, _| {
+                let doc = s.active_document_mut().unwrap();
+                doc.link_popover = None;
+                doc.clear_editor_focus();
+                doc.open_code_lang_picker(code_id);
+            });
+            rt.frame(1.0 / 60.0);
+            let code_picker = element_info(&rt, "code-lang-picker");
+            let code_search = element_info(&rt, "code-lang-search");
+            let opt_plain = element_info(&rt, "code-lang-opt-plain");
+            let opt_rust = element_info(&rt, "code-lang-opt-rust");
+            assert_in_viewport(&code_picker, vp);
+            assert!(
+                code_search.rect[3] > ui_compact_lh,
+                "code-lang-search height ({}) must exceed 200% line height ({ui_compact_lh})",
+                code_search.rect[3]
+            );
+            assert_eq!(opt_plain.role, "button");
+            assert!(opt_plain.focusable);
+            assert!(
+                opt_plain.rect[3] > ui_compact_lh,
+                "code-lang option height ({}) must exceed 200% line height ({ui_compact_lh})",
+                opt_plain.rect[3]
+            );
+            assert!(
+                opt_plain.rect[1] + opt_plain.rect[3] <= opt_rust.rect[1] + 0.5,
+                "code-lang options must not overlap vertically"
+            );
+
+            // 6. Table toolbar buttons (`table-add-row`, `table-add-col`).
+            rt.update(|s, _| {
+                let doc = s.active_document_mut().unwrap();
+                doc.code_lang_picker = None;
+                doc.focused_block = Some(table_id);
+                if let Some(EditorBlock::Table { table, .. }) =
+                    doc.blocks.materialize_by_id_mut(table_id)
+                {
+                    table.focus_cell(table_id, 0, 0);
+                }
+            });
+            rt.frame(1.0 / 60.0);
+            let add_row = element_info(&rt, "table-add-row");
+            let add_col = element_info(&rt, "table-add-col");
+            assert_eq!(add_row.role, "button");
+            assert!(add_row.focusable);
+            assert!(
+                add_row.rect[3] > table_btn_lh,
+                "table-add-row height ({}) must exceed 200% line height ({table_btn_lh})",
+                add_row.rect[3]
+            );
+            assert!(
+                add_col.rect[3] > table_btn_lh,
+                "table-add-col height ({}) must exceed 200% line height ({table_btn_lh})",
+                add_col.rect[3]
+            );
+            assert_in_viewport(&add_row, vp);
+            assert_in_viewport(&add_col, vp);
+
+            // 7. Outline minimap rows (`minimap-row-*`) when viewport shows minimap (pane_w >= 960).
+            if vp.0 >= 960.0 {
+                let heading_keys: Vec<String> = open_document(&rt.state)
+                    .cached_headings
+                    .iter()
+                    .map(|h| h.key.clone())
+                    .collect();
+                assert!(heading_keys.len() >= 2);
+                rt.update(|s, _| {
+                    if let Some(doc) = s.active_document_mut() {
+                        doc.clear_editor_focus();
+                    }
+                    s.outline_minimap_open = true;
+                });
+                rt.frame(1.0 / 60.0);
+                let m0 = element_info(&rt, &format!("minimap-row-{}", heading_keys[0]));
+                let m1 = element_info(&rt, &format!("minimap-row-{}", heading_keys[1]));
+                assert_eq!(m0.role, "button");
+                assert!(m0.focusable);
+                assert!(
+                    m0.rect[3] > ui_medium_lh,
+                    "minimap-row height ({}) must exceed 200% line height ({ui_medium_lh})",
+                    m0.rect[3]
+                );
+                assert!(
+                    m0.rect[1] + m0.rect[3] <= m1.rect[1] + 0.5,
+                    "minimap rows must not overlap vertically"
+                );
+                assert_in_viewport(&m0, vp);
+                assert_in_viewport(&m1, vp);
+            }
+        }
+    }
+
+    #[test]
     fn text_scaling_200_percent_hit_test_places_cursor_accurately() {
         let mut rt = runtime();
         rt.set_system_text_scale(2.0);
