@@ -23343,6 +23343,426 @@ Tail paragraph
         }
     }
 
+    fn make_temp_test_dir(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mdx-{prefix}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn general_settings_auto_save_and_session_restore_controls_work() {
+        let dir = make_temp_test_dir("general-settings");
+        let cfg_path = dir.join("config.json");
+
+        let mut state = State::default();
+        state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+        assert!(!state.auto_save_enabled);
+        assert_eq!(
+            state.auto_save_interval_secs,
+            settings::AUTO_SAVE_INTERVAL_DEFAULT_SECS
+        );
+        assert!(state.restore_session_on_startup);
+
+        state.open_settings();
+        if let Some(dialog) = &mut state.settings {
+            dialog.section = settings::SettingsSection::General;
+        }
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(state, view, DEFAULT_WINDOW_SIZE, env);
+        rt.frame(0.0);
+
+        assert!(rt.find("setting-auto-save").is_some());
+        assert!(rt.find("setting-auto-save-interval").is_some());
+        assert!(rt.find("setting-restore-session").is_some());
+        assert!(rt.find("auto-save-toggle").is_some());
+        assert!(rt.find("auto-save-interval-300").is_some());
+        assert!(rt.find("restore-session-toggle").is_some());
+
+        rt.click("auto-save-toggle");
+        rt.frame(0.1);
+        assert!(rt.state.auto_save_enabled);
+
+        rt.click("auto-save-interval-60");
+        rt.frame(0.2);
+        assert_eq!(rt.state.auto_save_interval_secs, 60);
+
+        rt.click("restore-session-toggle");
+        rt.frame(0.3);
+        assert!(!rt.state.restore_session_on_startup);
+
+        rt.state.flush_config_sync();
+        let persisted = settings::load_config_from(&cfg_path);
+        let persisted = persisted.as_loaded().expect("persisted config");
+        assert!(persisted.auto_save_enabled);
+        assert_eq!(persisted.auto_save_interval_secs, 60);
+        assert!(!persisted.restore_session_on_startup);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timed_auto_save_writes_file_via_worker_and_clears_dirty_flag() {
+        let dir = make_temp_test_dir("auto-save");
+        let cfg_path = dir.join("config.json");
+        let doc_path = dir.join("notes.md");
+        std::fs::write(&doc_path, "# Initial\n").expect("write initial doc");
+
+        let mut state = State::default();
+        state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+        state.set_auto_save_enabled(true);
+        state.set_auto_save_interval_secs(30);
+        load_file(&mut state, &doc_path);
+
+        if let Some(doc) = state.active_document_mut() {
+            doc.switch_to_source();
+            doc.insert_source_text("\nAuto-saved paragraph.", true);
+            assert!(doc.is_dirty());
+        }
+
+        let main_thread = std::thread::current().id();
+        let mut tx = Tx::default();
+        // First poll schedules auto-save at now + 30s.
+        poll_app(&mut state, 10.0, &mut tx);
+        assert_eq!(state.doc_save_worker.jobs_completed(), 0);
+
+        // Advance past recovery debounce (2s) so recovery draft is written first.
+        poll_app(&mut state, 13.0, &mut tx);
+        state.session_worker.flush();
+        let draft_id = state.active_document().unwrap().recovery_id.clone();
+        let draft_path = crate::session::recovery_draft_path(&cfg_path, &draft_id);
+        assert!(
+            draft_path.exists(),
+            "recovery draft should exist before auto-save"
+        );
+
+        // Advance past auto-save interval (10 + 30 = 40s).
+        poll_app(&mut state, 40.5, &mut tx);
+        state.doc_save_worker.flush();
+        poll_app(&mut state, 41.0, &mut tx);
+        state.session_worker.flush();
+
+        assert_eq!(state.doc_save_worker.jobs_completed(), 1);
+        assert_ne!(
+            state.doc_save_worker.last_worker_thread_id(),
+            Some(main_thread),
+            "auto-save must run on background worker thread"
+        );
+        let on_disk = std::fs::read_to_string(&doc_path).expect("read auto-saved file");
+        assert!(on_disk.contains("Auto-saved paragraph."));
+        assert!(
+            !state.active_document().unwrap().is_dirty(),
+            "dirty flag must clear when edit_rev matches"
+        );
+        assert!(
+            !draft_path.exists(),
+            "recovery draft should be removed after successful auto-save"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_save_detects_external_disk_conflict_and_preserves_recovery_draft() {
+        let dir = make_temp_test_dir("auto-save-conflict");
+        let cfg_path = dir.join("config.json");
+        let doc_path = dir.join("conflict.md");
+        std::fs::write(&doc_path, "# Original\n").expect("write original");
+
+        let mut state = State::default();
+        state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+        state.set_auto_save_enabled(true);
+        state.set_auto_save_interval_secs(30);
+        load_file(&mut state, &doc_path);
+
+        if let Some(doc) = state.active_document_mut() {
+            doc.switch_to_source();
+            doc.insert_source_text("\nLocal unsaved edit.", true);
+        }
+
+        // External process modifies the file on disk before auto-save fires.
+        std::fs::write(&doc_path, "# External Update\n").expect("external write");
+
+        let mut tx = Tx::default();
+        poll_app(&mut state, 1.0, &mut tx);
+        poll_app(&mut state, 32.0, &mut tx);
+        state.doc_save_worker.flush();
+        poll_app(&mut state, 32.5, &mut tx);
+        state.session_worker.flush();
+
+        // Disk file must NOT be overwritten.
+        let on_disk = std::fs::read_to_string(&doc_path).expect("read disk file");
+        assert_eq!(on_disk, "# External Update\n");
+
+        // Document remains dirty, user is warned, and recovery draft preserves local edits.
+        let doc = state.active_document().unwrap();
+        assert!(doc.is_dirty());
+        assert!(
+            state
+                .errors
+                .items()
+                .iter()
+                .any(|item| matches!(item.error, crate::error::AppError::AutoSaveConflict { .. })),
+            "user must be warned on auto-save conflict"
+        );
+        let draft_path = crate::session::recovery_draft_path(&cfg_path, &doc.recovery_id);
+        let draft_text = std::fs::read_to_string(&draft_path).expect("read recovery draft");
+        assert!(draft_text.contains("Local unsaved edit."));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crash_recovery_restores_untitled_and_file_drafts_after_unclean_exit() {
+        let dir = make_temp_test_dir("crash-recovery");
+        let cfg_path = dir.join("config.json");
+        let doc_path = dir.join("chapter.md");
+        std::fs::write(&doc_path, "# Chapter 1\n").expect("write chapter");
+
+        let main_thread = std::thread::current().id();
+        {
+            let mut state = State::default();
+            state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            load_file(&mut state, &doc_path);
+            if let Some(doc) = state.active_document_mut() {
+                doc.switch_to_source();
+                doc.insert_source_text("\nUnsaved file edit.", true);
+            }
+            open_blank_document(&mut state);
+            if let Some(doc) = state.active_document_mut() {
+                doc.insert_source_text("# Crash Note\nDo not lose this.", true);
+            }
+
+            let mut tx = Tx::default();
+            poll_app(&mut state, 1.0, &mut tx);
+            poll_app(&mut state, 4.0, &mut tx);
+            poll_app(&mut state, 5.0, &mut tx);
+            state.session_worker.flush();
+            assert!(state.session_worker.jobs_completed() > 0);
+            assert_ne!(
+                state.session_worker.last_worker_thread_id(),
+                Some(main_thread),
+                "recovery writes must run on background worker thread"
+            );
+            // Drop state WITHOUT flush_clean_shutdown_session_sync to simulate crash.
+        }
+
+        // Relaunch into a fresh State.
+        let mut relaunched = State::default();
+        relaunched.apply_loaded_config(
+            cfg_path.clone(),
+            settings::ConfigLoadOutcome::Missing,
+            None,
+        );
+        let mut tx = Tx::default();
+        relaunched.restore_startup_session(&mut tx);
+
+        assert_eq!(relaunched.tabs.len(), 2);
+        let file_doc = relaunched.tabs[0].as_document().expect("restored file tab");
+        assert_eq!(file_doc.path(), Some(doc_path.as_path()));
+        assert!(file_doc.is_dirty());
+        assert!(file_doc.markdown_text().contains("Unsaved file edit."));
+
+        let untitled_doc = relaunched.tabs[1]
+            .as_document()
+            .expect("restored untitled tab");
+        assert_eq!(untitled_doc.origin, DocumentOrigin::Untitled);
+        assert!(untitled_doc.is_dirty());
+        assert!(untitled_doc.markdown_text().contains("Do not lose this."));
+
+        assert!(
+            relaunched.recovery_prompt.is_some(),
+            "recovery prompt should surface on unclean recovery"
+        );
+
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(relaunched, view, DEFAULT_WINDOW_SIZE, env);
+        rt.frame(0.0);
+        assert!(rt.find("recovery-prompt-accept").is_some());
+        assert!(rt.find("recovery-prompt-discard").is_some());
+
+        rt.click("recovery-prompt-accept");
+        rt.frame(0.1);
+        assert!(rt.state.recovery_prompt.is_none());
+        assert_eq!(rt.state.tabs.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crash_recovery_prompts_before_applying_edits_over_externally_changed_file() {
+        let dir = make_temp_test_dir("crash-conflict");
+        let cfg_path = dir.join("config.json");
+        let doc_path = dir.join("draft.md");
+        std::fs::write(&doc_path, "# V1\n").expect("write v1");
+
+        {
+            let mut state = State::default();
+            state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            load_file(&mut state, &doc_path);
+            if let Some(doc) = state.active_document_mut() {
+                doc.switch_to_source();
+                doc.insert_source_text("\nCrash draft edit.", true);
+            }
+            let mut tx = Tx::default();
+            poll_app(&mut state, 1.0, &mut tx);
+            poll_app(&mut state, 4.0, &mut tx);
+            poll_app(&mut state, 5.0, &mut tx);
+            state.session_worker.flush();
+        }
+
+        // Externally modify file while app was crashed.
+        std::fs::write(&doc_path, "# V2 External\n").expect("write v2");
+
+        // Case 1: User applies recovered edits.
+        let mut s1 = State::default();
+        s1.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+        let mut tx = Tx::default();
+        s1.restore_startup_session(&mut tx);
+
+        assert!(s1.recovery_prompt.is_some());
+        assert_eq!(s1.recovery_prompt.as_ref().unwrap().conflicts.len(), 1);
+        // Before accepting, editor holds the disk version cleanly.
+        assert_eq!(
+            s1.active_document().unwrap().markdown_text(),
+            "# V2 External\n"
+        );
+        assert!(!s1.active_document().unwrap().is_dirty());
+
+        s1.accept_recovery_prompt(&mut tx);
+        assert!(s1.recovery_prompt.is_none());
+        assert!(s1.active_document().unwrap().is_dirty());
+        assert!(
+            s1.active_document()
+                .unwrap()
+                .markdown_text()
+                .contains("Crash draft edit.")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clean_shutdown_removes_stale_drafts_and_restores_tabs_order_active_and_mode() {
+        let dir = make_temp_test_dir("clean-session");
+        let cfg_path = dir.join("config.json");
+        let a_path = dir.join("a.md");
+        let b_path = dir.join("b.md");
+        std::fs::write(&a_path, "# Doc A\n").expect("write a");
+        std::fs::write(&b_path, "# Doc B\n").expect("write b");
+
+        // Seed a stale recovery file to verify clean shutdown prunes it.
+        let recovery_dir = crate::session::recovery_dir_path(&cfg_path);
+        std::fs::create_dir_all(&recovery_dir).expect("create recovery dir");
+        let stale_draft = recovery_dir.join("stale-draft.md");
+        std::fs::write(&stale_draft, "stale").expect("write stale draft");
+
+        {
+            let mut state = State::default();
+            state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            load_file(&mut state, &a_path);
+            load_file(&mut state, &b_path);
+            // Switch b.md to Source mode and select tab 0 (a.md) in Preview mode.
+            if let Some(doc) = state.active_document_mut() {
+                doc.switch_to_source();
+            }
+            state.active = 0;
+
+            state.flush_document_saves_sync();
+            state.flush_clean_shutdown_session_sync();
+            state.flush_config_sync();
+        }
+
+        assert!(
+            !stale_draft.exists(),
+            "clean shutdown must prune stale recovery drafts"
+        );
+        let manifest = crate::session::load_session_manifest(
+            &crate::session::session_manifest_path(&cfg_path),
+        )
+        .expect("session manifest");
+        assert!(manifest.clean_shutdown);
+
+        // Relaunch with restore_session_on_startup = true.
+        let mut relaunched = State::default();
+        let cfg = settings::load_config_from(&cfg_path);
+        relaunched.apply_loaded_config(cfg_path.clone(), cfg, None);
+        let mut tx = Tx::default();
+        relaunched.restore_startup_session(&mut tx);
+
+        assert!(relaunched.recovery_prompt.is_none());
+        assert_eq!(relaunched.tabs.len(), 2);
+        assert_eq!(relaunched.active, 0);
+        assert_eq!(
+            relaunched.tabs[0].as_document().unwrap().path(),
+            Some(a_path.as_path())
+        );
+        assert_eq!(
+            relaunched.tabs[0].as_document().unwrap().mode,
+            DocumentMode::Preview
+        );
+        assert_eq!(
+            relaunched.tabs[1].as_document().unwrap().path(),
+            Some(b_path.as_path())
+        );
+        assert_eq!(
+            relaunched.tabs[1].as_document().unwrap().mode,
+            DocumentMode::Source
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_and_external_open_paths_merge_without_duplicating_restored_tabs() {
+        let dir = make_temp_test_dir("cli-dedup");
+        let cfg_path = dir.join("config.json");
+        let a_path = dir.join("a.md");
+        let b_path = dir.join("b.md");
+        std::fs::write(&a_path, "# A\n").expect("write a");
+        std::fs::write(&b_path, "# B\n").expect("write b");
+
+        {
+            let mut state = State::default();
+            state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            load_file(&mut state, &a_path);
+            state.flush_clean_shutdown_session_sync();
+            state.flush_config_sync();
+        }
+
+        let mut relaunched = State::default();
+        let cfg = settings::load_config_from(&cfg_path);
+        relaunched.apply_loaded_config(cfg_path.clone(), cfg, None);
+        let mut tx = Tx::default();
+        relaunched.restore_startup_session(&mut tx);
+        assert_eq!(relaunched.tabs.len(), 1);
+
+        // Open [a.md, b.md] via CLI initial_paths -> a.md must not duplicate, b.md opens.
+        open_initial_paths(&mut relaunched, &[a_path.clone(), b_path.clone()]);
+        assert_eq!(relaunched.tabs.len(), 2);
+
+        // Open a.md again via OS open-file event -> still 2 tabs, focuses a.md.
+        windows::open_external_paths(&mut relaunched, std::slice::from_ref(&a_path), &mut tx);
+        assert_eq!(relaunched.tabs.len(), 2);
+        assert_eq!(
+            relaunched.active_document().unwrap().path(),
+            Some(a_path.as_path())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn empty_runtime() -> Runtime<State> {
         settings::register_bundled_fonts();
         let env = Env {
@@ -24777,6 +25197,441 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                 "source mode untitled paste should insert staged markdown image link, got {md:?}"
             );
         }
+    }
+
+    #[test]
+    fn incremental_source_find_matches_full_refresh_across_query_modes_and_edits() {
+        fn assert_incremental_matches_full(doc: &mut OpenDocument, label: &str) {
+            assert_eq!(
+                doc.full_find_scan_count(),
+                0,
+                "{label}: expected incremental update without full scan"
+            );
+            assert!(
+                doc.incremental_source_find_scan_count() > 0,
+                "{label}: expected incremental source scan to run"
+            );
+            assert_eq!(
+                doc.find_replace.prepared_query_build_count(),
+                0,
+                "{label}: expected cached PreparedQuery reuse"
+            );
+            let inc_matches = doc.find_replace.matches.clone();
+            let inc_current = doc.find_replace.current;
+            doc.refresh_find_matches();
+            assert_eq!(
+                inc_matches, doc.find_replace.matches,
+                "{label}: incremental matches diverged from full refresh"
+            );
+            assert_eq!(
+                inc_current, doc.find_replace.current,
+                "{label}: incremental active index diverged from full refresh"
+            );
+            doc.reset_find_scan_counts();
+        }
+
+        fn apply_snapshot_edit(
+            doc: &mut OpenDocument,
+            range: std::ops::Range<usize>,
+            replacement: &str,
+        ) {
+            doc.edit.set_selection(range.start, range.end);
+            doc.ensure_source_snapshot();
+            doc.edit.insert(replacement);
+            doc.commit_source_snapshot();
+        }
+
+        // 1. Exact (case-sensitive), ASCII case-insensitive, and 'k'/Kelvin path.
+        for (case_sensitive, query) in [(true, "Alpha"), (false, "alpha"), (false, "mark")] {
+            let initial = "Alpha one\nalpha two Alpha\nmark MARK ma\u{212a}k\nlast Alpha line\n";
+            let mut doc = OpenDocument::new(initial.to_owned(), DocumentOrigin::Untitled);
+            doc.find_replace.open = true;
+            doc.find_replace.case_sensitive = case_sensitive;
+            doc.find_replace.whole_word = false;
+            doc.find_replace.query = rune::TextEdit::new(query);
+            doc.refresh_find_matches();
+            doc.find_replace.current = doc.find_replace.matches.len().saturating_sub(1);
+            doc.reset_find_scan_counts();
+
+            // Insert text on line 2 that adds matches and shifts trailing matches.
+            let line2_pos = doc.edit.text.find("two").unwrap();
+            apply_snapshot_edit(&mut doc, line2_pos..line2_pos + 3, "Alpha alpha mark");
+            assert_incremental_matches_full(
+                &mut doc,
+                &format!("insert ({query}, cs={case_sensitive})"),
+            );
+
+            // Delete text on line 1 (beginning of document).
+            apply_snapshot_edit(&mut doc, 0..5, "Beta");
+            assert_incremental_matches_full(
+                &mut doc,
+                &format!("delete start ({query}, cs={case_sensitive})"),
+            );
+
+            // Insert a newline inside a line.
+            let mid = doc.edit.text.find("alpha").unwrap_or(0);
+            apply_snapshot_edit(&mut doc, mid..mid, "alpha\nAlpha ");
+            assert_incremental_matches_full(
+                &mut doc,
+                &format!("insert newline ({query}, cs={case_sensitive})"),
+            );
+
+            // Delete a newline to merge two lines.
+            let nl = doc.edit.text.find('\n').unwrap();
+            apply_snapshot_edit(&mut doc, nl..nl + 1, " ");
+            assert_incremental_matches_full(
+                &mut doc,
+                &format!("delete newline ({query}, cs={case_sensitive})"),
+            );
+        }
+
+        // 2. Unicode case-insensitive matching (Ä/ä, İ, Kelvin sign, CJK).
+        let unicode_doc = "Über Äpfel\nİstanbul i\u{307}stanbul\n中文测试 Äpfel\n";
+        let mut doc = OpenDocument::new(unicode_doc.to_owned(), DocumentOrigin::Untitled);
+        doc.find_replace.open = true;
+        doc.find_replace.case_sensitive = false;
+        doc.find_replace.query = rune::TextEdit::new("äpfel");
+        doc.refresh_find_matches();
+        doc.reset_find_scan_counts();
+
+        let pos = doc.edit.text.find("İstanbul").unwrap();
+        apply_snapshot_edit(&mut doc, pos..pos, "Äpfel und äpfel ");
+        assert_incremental_matches_full(&mut doc, "unicode case-insensitive insert");
+
+        // 3. Whole-word boundary edits (forming/breaking words and merging lines).
+        let word_doc = "foo bar foo\nfoo\nbar foo_bar\n";
+        let mut doc = OpenDocument::new(word_doc.to_owned(), DocumentOrigin::Untitled);
+        doc.find_replace.open = true;
+        doc.find_replace.case_sensitive = true;
+        doc.find_replace.whole_word = true;
+        doc.find_replace.query = rune::TextEdit::new("foo");
+        doc.refresh_find_matches();
+        doc.reset_find_scan_counts();
+
+        // Break first "foo" into "foox".
+        apply_snapshot_edit(&mut doc, 3..3, "x");
+        assert_incremental_matches_full(&mut doc, "whole_word break word");
+
+        // Merge "foo\nbar" into "foobar" by deleting newline.
+        let nl_after_line2 = doc.edit.text.find("foo\nbar").unwrap() + 3;
+        apply_snapshot_edit(&mut doc, nl_after_line2..nl_after_line2 + 1, "");
+        assert_incremental_matches_full(&mut doc, "whole_word merge lines");
+
+        // Split "foo_bar" into "foo bar" by replacing '_' with ' '.
+        let under = doc.edit.text.find('_').unwrap();
+        apply_snapshot_edit(&mut doc, under..under + 1, " ");
+        assert_incremental_matches_full(&mut doc, "whole_word split word");
+
+        // 4. Overlapping pattern ("aa" in "aaaa").
+        let overlap_doc = "prefix\naaaa\nsuffix aa\n";
+        let mut doc = OpenDocument::new(overlap_doc.to_owned(), DocumentOrigin::Untitled);
+        doc.find_replace.open = true;
+        doc.find_replace.case_sensitive = false;
+        doc.find_replace.whole_word = false;
+        doc.find_replace.query = rune::TextEdit::new("aa");
+        doc.refresh_find_matches();
+        doc.reset_find_scan_counts();
+
+        let aaaa_pos = doc.edit.text.find("aaaa").unwrap();
+        apply_snapshot_edit(&mut doc, aaaa_pos..aaaa_pos, "a");
+        assert_incremental_matches_full(&mut doc, "overlapping insert leading a");
+
+        apply_snapshot_edit(&mut doc, aaaa_pos + 2..aaaa_pos + 3, "");
+        assert_incremental_matches_full(&mut doc, "overlapping delete middle a");
+    }
+
+    #[test]
+    fn incremental_source_find_replace_current_and_undo_redo_sync() {
+        let md = "line 1 alpha alpha\nline 2 ALPHA\nline 3 alpha\nline 4 tail alpha\n";
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.open_document_in_tab(OpenDocument::new(md.to_owned(), DocumentOrigin::Untitled));
+            let doc = open_document_mut(s);
+            doc.find_replace.open = true;
+            doc.find_replace.replace_open = true;
+            doc.find_replace.case_sensitive = false;
+            doc.find_replace.query = rune::TextEdit::new("alpha");
+            doc.find_replace.replacement = rune::TextEdit::new("beta");
+            doc.refresh_find_matches();
+            assert_eq!(doc.find_replace.matches.len(), 5);
+            doc.reset_find_scan_counts();
+        });
+
+        let assert_synced = |doc: &mut OpenDocument, label: &str| {
+            assert_eq!(
+                doc.full_find_scan_count(),
+                0,
+                "{label}: unexpected full scan"
+            );
+            assert!(
+                doc.incremental_source_find_scan_count() > 0,
+                "{label}: expected incremental source scan"
+            );
+            assert_eq!(
+                doc.find_replace.prepared_query_build_count(),
+                0,
+                "{label}: expected cached PreparedQuery reuse"
+            );
+            let inc_matches = doc.find_replace.matches.clone();
+            let inc_current = doc.find_replace.current;
+            doc.refresh_find_matches();
+            assert_eq!(
+                inc_matches, doc.find_replace.matches,
+                "{label}: matches mismatch"
+            );
+            assert_eq!(
+                inc_current, doc.find_replace.current,
+                "{label}: current mismatch"
+            );
+            doc.reset_find_scan_counts();
+        };
+
+        // Replace match 0 with shorter text ("beta").
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            assert!(doc.replace_current_match(tx));
+            assert_eq!(doc.find_replace.current, 0);
+            assert_synced(doc, "replace 0");
+        });
+
+        // Jump to last match and replace with longer text containing a newline; verify wrap to 0.
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.find_replace.current = doc.find_replace.matches.len() - 1;
+            doc.find_replace.replacement = rune::TextEdit::new("gamma\ndelta");
+            assert!(doc.replace_current_match(tx));
+            assert_eq!(doc.find_replace.current, 0);
+            assert_synced(doc, "replace last wrap");
+        });
+
+        // Replace current with text containing the query itself ("alpha_alpha").
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.find_replace.replacement = rune::TextEdit::new("alpha_alpha");
+            assert!(doc.replace_current_match(tx));
+            assert_synced(doc, "replace self-containing");
+        });
+
+        // Undo all 3 replacements incrementally.
+        for step in 0..3 {
+            rt.update(|s, tx| {
+                let doc = open_document_mut(s);
+                assert!(doc.apply_undo(tx));
+                assert_synced(doc, &format!("undo step {step}"));
+            });
+        }
+        assert_eq!(open_document(&rt.state).edit.text, md);
+
+        // Redo all 3 replacements incrementally.
+        for step in 0..3 {
+            rt.update(|s, tx| {
+                let doc = open_document_mut(s);
+                assert!(doc.apply_redo(tx));
+                assert_synced(doc, &format!("redo step {step}"));
+            });
+        }
+    }
+
+    #[test]
+    fn incremental_source_find_fallbacks_multiline_snapshot_miss_and_window_cap() {
+        // 1. Multiline query falls back to full scan.
+        let mut doc = OpenDocument::new(
+            "alpha\nbeta\ngamma\nalpha\nbeta\n".to_owned(),
+            DocumentOrigin::Untitled,
+        );
+        doc.find_replace.open = true;
+        doc.find_replace.query = rune::TextEdit::new("alpha\nbeta");
+        doc.refresh_find_matches();
+        assert_eq!(doc.find_replace.matches.len(), 2);
+        doc.reset_find_scan_counts();
+
+        doc.edit.set_selection(0, 5);
+        doc.ensure_source_snapshot();
+        doc.edit.insert("omega");
+        doc.commit_source_snapshot();
+        assert_eq!(doc.full_find_scan_count(), 1);
+        assert_eq!(doc.incremental_source_find_scan_count(), 0);
+        assert_eq!(doc.find_replace.matches.len(), 1);
+
+        // 2. Snapshot guard miss (commit without ensure_source_snapshot) falls back to full scan.
+        let mut doc = OpenDocument::new(
+            "alpha one\nalpha two\n".to_owned(),
+            DocumentOrigin::Untitled,
+        );
+        doc.find_replace.open = true;
+        doc.find_replace.query = rune::TextEdit::new("alpha");
+        doc.refresh_find_matches();
+        doc.reset_find_scan_counts();
+
+        doc.edit.text.push_str("alpha three\n");
+        doc.commit_source_snapshot();
+        assert_eq!(doc.full_find_scan_count(), 1);
+        assert_eq!(doc.incremental_source_find_scan_count(), 0);
+        assert_eq!(doc.find_replace.matches.len(), 3);
+
+        // 3. Edited line exceeding MAX_INCREMENTAL_SOURCE_WINDOW_BYTES falls back to full scan.
+        let mut long_line = "x".repeat(crate::document::MAX_INCREMENTAL_SOURCE_WINDOW_BYTES + 128);
+        long_line.push_str(" alpha\nsecond alpha\n");
+        let mut doc = OpenDocument::new(long_line, DocumentOrigin::Untitled);
+        doc.find_replace.open = true;
+        doc.find_replace.query = rune::TextEdit::new("alpha");
+        doc.refresh_find_matches();
+        assert_eq!(doc.find_replace.matches.len(), 2);
+        doc.reset_find_scan_counts();
+
+        assert!(doc.replace_source_range(0..1, "y", false));
+        assert_eq!(doc.full_find_scan_count(), 1);
+        assert_eq!(doc.incremental_source_find_scan_count(), 0);
+        assert_eq!(doc.find_replace.matches.len(), 2);
+
+        // 4. replace_all_matches falls back to full scan.
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.open_document_in_tab(OpenDocument::new(
+                "alpha 1\nalpha 2\nalpha 3\n".to_owned(),
+                DocumentOrigin::Untitled,
+            ));
+            let doc = open_document_mut(s);
+            doc.find_replace.open = true;
+            doc.find_replace.query = rune::TextEdit::new("alpha");
+            doc.find_replace.replacement = rune::TextEdit::new("beta");
+            doc.refresh_find_matches();
+            doc.reset_find_scan_counts();
+
+            assert_eq!(doc.replace_all_matches(tx), 3);
+            assert_eq!(doc.full_find_scan_count(), 1);
+            assert_eq!(doc.incremental_source_find_scan_count(), 0);
+            assert_eq!(doc.find_replace.matches.len(), 0);
+        });
+
+        // 5. Regex queries fall back to full scan so anchors and cross-line patterns stay exact.
+        let mut doc = OpenDocument::new(
+            "alpha one\nalpha two\n".to_owned(),
+            DocumentOrigin::Untitled,
+        );
+        doc.find_replace.open = true;
+        doc.find_replace.use_regex = true;
+        doc.find_replace.query = rune::TextEdit::new(r"^alpha");
+        doc.refresh_find_matches();
+        assert_eq!(doc.find_replace.matches.len(), 1);
+        doc.reset_find_scan_counts();
+
+        assert!(doc.replace_source_range(10..15, "alpha", false));
+        assert_eq!(doc.full_find_scan_count(), 1);
+        assert_eq!(doc.incremental_source_find_scan_count(), 0);
+        assert_eq!(doc.find_replace.matches.len(), 1);
+    }
+
+    #[test]
+    fn benchmark_incremental_source_find_on_large_document() {
+        const LINES: usize = 20_000;
+        let mut md = String::with_capacity(LINES * 110);
+        for i in 0..LINES {
+            if i % 10 == 0 {
+                md.push_str(&format!(
+                    "Line {i:05}: Editing large markdown source files with Find open stays fast and responsive.\n"
+                ));
+            } else {
+                md.push_str(&format!(
+                    "Line {i:05}: Ordinary prose line without the target keyword to simulate realistic density.\n"
+                ));
+            }
+        }
+        assert!(md.len() > 1_500_000, "expected >1.5 MiB test document");
+
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.open_document_in_tab(OpenDocument::new(md, DocumentOrigin::Untitled));
+            let doc = open_document_mut(s);
+            doc.find_replace.open = true;
+            doc.find_replace.replace_open = true;
+            doc.find_replace.case_sensitive = false;
+            doc.find_replace.query = rune::TextEdit::new("markdown");
+            doc.find_replace.replacement = rune::TextEdit::new("mdx-doc");
+            doc.refresh_find_matches();
+            assert_eq!(doc.find_replace.matches.len(), LINES / 10);
+
+            // Baseline: measure full refresh_find_matches latency.
+            let mut full_samples = Vec::with_capacity(15);
+            for _ in 0..15 {
+                let t0 = std::time::Instant::now();
+                doc.refresh_find_matches();
+                full_samples.push(t0.elapsed());
+            }
+            full_samples.sort_unstable();
+            let full_median = full_samples[full_samples.len() / 2];
+
+            // Incremental keystrokes via commit_source_snapshot.
+            doc.reset_find_scan_counts();
+            let edit_pos = doc.edit.text.len() / 2;
+            let edit_pos = doc.edit.text.floor_char_boundary(edit_pos);
+            doc.edit.set_caret(edit_pos);
+            let mut typing_samples = Vec::with_capacity(40);
+            for _ in 0..40 {
+                doc.ensure_source_snapshot();
+                doc.edit.insert("x");
+                let t0 = std::time::Instant::now();
+                doc.commit_source_snapshot();
+                typing_samples.push(t0.elapsed());
+            }
+            typing_samples.sort_unstable();
+            let typing_median = typing_samples[typing_samples.len() / 2];
+            assert_eq!(doc.full_find_scan_count(), 0);
+            assert_eq!(doc.incremental_source_find_scan_count(), 40);
+            assert_eq!(doc.find_replace.prepared_query_build_count(), 0);
+
+            // Incremental replace_current_match.
+            doc.reset_find_scan_counts();
+            let mut replace_samples = Vec::with_capacity(20);
+            for _ in 0..20 {
+                let t0 = std::time::Instant::now();
+                assert!(doc.replace_current_match(tx));
+                replace_samples.push(t0.elapsed());
+            }
+            replace_samples.sort_unstable();
+            let replace_median = replace_samples[replace_samples.len() / 2];
+            assert_eq!(doc.full_find_scan_count(), 0);
+            assert_eq!(doc.incremental_source_find_scan_count(), 20);
+            assert_eq!(doc.find_replace.prepared_query_build_count(), 0);
+
+            // Incremental apply_undo.
+            doc.reset_find_scan_counts();
+            let mut undo_samples = Vec::with_capacity(20);
+            for _ in 0..20 {
+                let t0 = std::time::Instant::now();
+                assert!(doc.apply_undo(tx));
+                undo_samples.push(t0.elapsed());
+            }
+            undo_samples.sort_unstable();
+            let undo_median = undo_samples[undo_samples.len() / 2];
+            assert_eq!(doc.full_find_scan_count(), 0);
+            assert_eq!(doc.incremental_source_find_scan_count(), 20);
+            assert_eq!(doc.find_replace.prepared_query_build_count(), 0);
+
+            // Verify final incremental state matches full refresh exactly.
+            let inc_matches = doc.find_replace.matches.clone();
+            doc.refresh_find_matches();
+            assert_eq!(inc_matches, doc.find_replace.matches);
+
+            eprintln!(
+                "Source Find 20k-line ({:.2} MiB) benchmark: full median={full_median:?} | \
+                 typing median={typing_median:?} | replace median={replace_median:?} | \
+                 undo median={undo_median:?}",
+                doc.edit.text.len() as f64 / (1024.0 * 1024.0),
+            );
+            assert!(
+                typing_median < full_median,
+                "expected incremental typing ({typing_median:?}) to beat full scan ({full_median:?})"
+            );
+            assert!(
+                replace_median < full_median,
+                "expected incremental replace ({replace_median:?}) to beat full scan ({full_median:?})"
+            );
+            assert!(
+                undo_median < full_median,
+                "expected incremental undo ({undo_median:?}) to beat full scan ({full_median:?})"
+            );
+        });
     }
 
     #[test]
