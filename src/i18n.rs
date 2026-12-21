@@ -3,6 +3,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use rune::KeyPlatform;
 use rune_kit::shell::TabWords;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -45,6 +46,17 @@ pub struct Strings {
     pub preview: &'static str,
     pub source: &'static str,
     pub outline: &'static str,
+    pub files: &'static str,
+    pub open_folder: &'static str,
+    pub open_folder_title: &'static str,
+    pub new_file_in_folder: &'static str,
+    pub refresh_folder: &'static str,
+    pub show_all_files: &'static str,
+    pub show_markdown_only: &'static str,
+    pub no_folder_open: &'static str,
+    pub empty_folder: &'static str,
+    pub loading_folder: &'static str,
+    pub symlink_loop_skipped: &'static str,
     pub outline_minimap: &'static str,
     pub no_headings: &'static str,
     pub resize_outline: &'static str,
@@ -171,16 +183,8 @@ pub struct Strings {
     pub config_retry: &'static str,
     pub dismiss_config_alert: &'static str,
 
-    #[allow(dead_code)]
-    pub state_pressed: &'static str,
-    #[allow(dead_code)]
-    pub state_selected: &'static str,
     pub state_expanded: &'static str,
     pub state_collapsed: &'static str,
-    #[allow(dead_code)]
-    pub state_checked: &'static str,
-    #[allow(dead_code)]
-    pub state_unchecked: &'static str,
 
     pub mermaid_flowchart: &'static str,
     pub mermaid_sequence: &'static str,
@@ -225,6 +229,7 @@ pub struct Strings {
     pub toggle_replace: &'static str,
     pub match_case: &'static str,
     pub whole_word: &'static str,
+    pub use_regex: &'static str,
     pub previous_match: &'static str,
     pub next_match: &'static str,
     pub close_find: &'static str,
@@ -246,14 +251,18 @@ pub struct Strings {
     pub shortcut_save: &'static str,
     pub shortcut_save_as: &'static str,
     pub shortcut_toggle_mode: &'static str,
+    pub shortcut_toggle_sidebar: &'static str,
+    pub shortcut_toggle_outline: &'static str,
     pub shortcut_zoom_in: &'static str,
     pub shortcut_zoom_out: &'static str,
     pub shortcut_zoom_reset: &'static str,
     pub shortcut_press_keys: &'static str,
-    pub shortcut_instructions: &'static str,
     pub shortcut_unset: &'static str,
+    pub shortcut_clear: &'static str,
     pub shortcut_reset: &'static str,
     pub shortcut_reset_all: &'static str,
+    pub shortcut_conflict_replace: &'static str,
+    pub shortcut_conflict_swap: &'static str,
 }
 
 pub static ZH: Strings = Strings {
@@ -279,6 +288,17 @@ pub static ZH: Strings = Strings {
     preview: "预览",
     source: "源码",
     outline: "大纲",
+    files: "文件",
+    open_folder: "打开文件夹",
+    open_folder_title: "打开文件夹",
+    new_file_in_folder: "新建 Markdown 文件",
+    refresh_folder: "刷新文件夹",
+    show_all_files: "显示全部与隐藏文件",
+    show_markdown_only: "仅显示 Markdown 文件",
+    no_folder_open: "未打开文件夹",
+    empty_folder: "文件夹为空",
+    loading_folder: "正在读取…",
+    symlink_loop_skipped: "已跳过循环符号链接",
     outline_minimap: "文档大纲",
     no_headings: "暂无标题",
     resize_outline: "调整大纲宽度",
@@ -405,12 +425,8 @@ pub static ZH: Strings = Strings {
     config_retry: "重试",
     dismiss_config_alert: "关闭设置提示",
 
-    state_pressed: "已按下",
-    state_selected: "已选中",
     state_expanded: "已展开",
     state_collapsed: "已收起",
-    state_checked: "已勾选",
-    state_unchecked: "未勾选",
 
     mermaid_flowchart: "Mermaid 流程图",
     mermaid_sequence: "Mermaid 时序图",
@@ -455,6 +471,7 @@ pub static ZH: Strings = Strings {
     toggle_replace: "展开/收起替换",
     match_case: "区分大小写",
     whole_word: "全字匹配",
+    use_regex: "使用正则表达式",
     previous_match: "上一个",
     next_match: "下一个",
     close_find: "关闭查找",
@@ -476,14 +493,18 @@ pub static ZH: Strings = Strings {
     shortcut_save: "保存",
     shortcut_save_as: "另存为",
     shortcut_toggle_mode: "切换预览 / 源码",
+    shortcut_toggle_sidebar: "切换侧边栏",
+    shortcut_toggle_outline: "切换大纲",
     shortcut_zoom_in: "放大",
     shortcut_zoom_out: "缩小",
     shortcut_zoom_reset: "重置缩放",
     shortcut_press_keys: "按下快捷键…",
-    shortcut_instructions: "快捷键需包含 Ctrl、Cmd 或 Alt 修饰键，或使用 F1–F24；录制时按 Esc 或 Tab 可取消。",
     shortcut_unset: "未设置",
+    shortcut_clear: "清除",
     shortcut_reset: "重置",
     shortcut_reset_all: "恢复默认",
+    shortcut_conflict_replace: "替换",
+    shortcut_conflict_swap: "交换",
 };
 
 pub static EN: Strings = Strings {
@@ -509,6 +530,17 @@ pub static EN: Strings = Strings {
     preview: "Preview",
     source: "Source",
     outline: "Outline",
+    files: "Files",
+    open_folder: "Open Folder",
+    open_folder_title: "Open Folder",
+    new_file_in_folder: "New Markdown File",
+    refresh_folder: "Refresh Folder",
+    show_all_files: "Show All & Hidden Files",
+    show_markdown_only: "Show Markdown Files Only",
+    no_folder_open: "No folder open",
+    empty_folder: "Folder is empty",
+    loading_folder: "Loading…",
+    symlink_loop_skipped: "Symlink loop skipped",
     outline_minimap: "Document outline",
     no_headings: "No headings",
     resize_outline: "Resize outline",
@@ -635,12 +667,8 @@ pub static EN: Strings = Strings {
     config_retry: "Retry",
     dismiss_config_alert: "Dismiss settings alert",
 
-    state_pressed: "pressed",
-    state_selected: "selected",
     state_expanded: "expanded",
     state_collapsed: "collapsed",
-    state_checked: "checked",
-    state_unchecked: "unchecked",
 
     mermaid_flowchart: "Mermaid flowchart",
     mermaid_sequence: "Mermaid sequence diagram",
@@ -685,6 +713,7 @@ pub static EN: Strings = Strings {
     toggle_replace: "Toggle Replace",
     match_case: "Match Case",
     whole_word: "Whole Word",
+    use_regex: "Use Regular Expression",
     previous_match: "Previous Match",
     next_match: "Next Match",
     close_find: "Close Find",
@@ -706,14 +735,18 @@ pub static EN: Strings = Strings {
     shortcut_save: "Save",
     shortcut_save_as: "Save As",
     shortcut_toggle_mode: "Toggle Preview / Source",
+    shortcut_toggle_sidebar: "Toggle Sidebar",
+    shortcut_toggle_outline: "Toggle Outline",
     shortcut_zoom_in: "Zoom In",
     shortcut_zoom_out: "Zoom Out",
     shortcut_zoom_reset: "Reset Zoom",
     shortcut_press_keys: "Press keys…",
-    shortcut_instructions: "Shortcuts require Ctrl, Cmd, or Alt with a key, or F1–F24. Press Escape or Tab to cancel recording.",
     shortcut_unset: "Not set",
+    shortcut_clear: "Clear",
     shortcut_reset: "Reset",
     shortcut_reset_all: "Reset All",
+    shortcut_conflict_replace: "Replace",
+    shortcut_conflict_swap: "Swap",
 };
 
 pub const fn strings(lang: Language) -> &'static Strings {
@@ -779,6 +812,40 @@ pub fn error_read_file(lang: Language, name: &str, err: &dyn Display) -> String 
     match lang {
         Language::Zh => format!("无法读取 {name}：{err}"),
         Language::En => format!("Failed to read {name}: {err}"),
+    }
+}
+
+pub fn error_create_file(lang: Language, err: &dyn Display) -> String {
+    match lang {
+        Language::Zh => format!("无法新建文件：{err}"),
+        Language::En => format!("Failed to create file: {err}"),
+    }
+}
+
+pub fn error_read_folder(lang: Language, err: &str) -> String {
+    match lang {
+        Language::Zh => format!("无法读取文件夹：{err}"),
+        Language::En => format!("Unable to read folder: {err}"),
+    }
+}
+
+pub fn folder_row_label(lang: Language, name: &str, expanded: bool) -> String {
+    let t = strings(lang);
+    let state = if expanded {
+        t.state_expanded
+    } else {
+        t.state_collapsed
+    };
+    match lang {
+        Language::Zh => format!("文件夹 {name}（{state}）"),
+        Language::En => format!("Folder {name} ({state})"),
+    }
+}
+
+pub fn file_row_label(lang: Language, name: &str) -> String {
+    match lang {
+        Language::Zh => format!("打开文件 {name}"),
+        Language::En => format!("Open file {name}"),
     }
 }
 
@@ -935,6 +1002,27 @@ pub fn reload_confirm_description(lang: Language, name: &str) -> String {
     }
 }
 
+pub fn shortcut_instructions(lang: Language) -> &'static str {
+    shortcut_instructions_on(lang, KeyPlatform::current())
+}
+
+pub fn shortcut_instructions_on(lang: Language, platform: KeyPlatform) -> &'static str {
+    match (lang, platform == KeyPlatform::Mac) {
+        (Language::Zh, true) => {
+            "快捷键需包含 Cmd、Ctrl 或 Option 修饰键，或使用 F1–F24；录制时按 Backspace / Delete 清除，按 Esc 或 Tab 取消。"
+        }
+        (Language::Zh, false) => {
+            "快捷键需包含 Ctrl 或 Alt 修饰键，或使用 F1–F24；录制时按 Backspace / Delete 清除，按 Esc 或 Tab 取消。"
+        }
+        (Language::En, true) => {
+            "Shortcuts require Cmd, Ctrl, or Option with a key, or F1–F24. Press Backspace or Delete to clear, or Escape or Tab to cancel."
+        }
+        (Language::En, false) => {
+            "Shortcuts require Ctrl or Alt with a key, or F1–F24. Press Backspace or Delete to clear, or Escape or Tab to cancel."
+        }
+    }
+}
+
 pub fn shortcut_conflict_message(lang: Language, other_label: &str) -> String {
     match lang {
         Language::Zh => format!("该快捷键已被「{other_label}」占用"),
@@ -943,17 +1031,52 @@ pub fn shortcut_conflict_message(lang: Language, other_label: &str) -> String {
 }
 
 pub fn shortcut_invalid_key_message(lang: Language, action_label: &str) -> String {
+    shortcut_invalid_key_message_on(lang, action_label, KeyPlatform::current())
+}
+
+pub fn shortcut_invalid_key_message_on(
+    lang: Language,
+    action_label: &str,
+    platform: KeyPlatform,
+) -> String {
+    match (lang, platform == KeyPlatform::Mac) {
+        (Language::Zh, true) => {
+            format!(
+                "「{action_label}」的快捷键无效：请配合 Cmd、Ctrl 或 Option 按下按键，或使用 F1–F24"
+            )
+        }
+        (Language::Zh, false) => {
+            format!("「{action_label}」的快捷键无效：请配合 Ctrl 或 Alt 按下按键，或使用 F1–F24")
+        }
+        (Language::En, true) => {
+            format!(
+                "Invalid shortcut for {action_label}: use Cmd, Ctrl, or Option with a key, or F1–F24"
+            )
+        }
+        (Language::En, false) => {
+            format!("Invalid shortcut for {action_label}: use Ctrl or Alt with a key, or F1–F24")
+        }
+    }
+}
+
+pub fn shortcut_clear_label(lang: Language, action_label: &str) -> String {
     match lang {
-        Language::Zh => {
-            format!(
-                "「{action_label}」的快捷键无效：请配合 Ctrl、Cmd 或 Alt 按下按键，或使用 F1–F24"
-            )
-        }
-        Language::En => {
-            format!(
-                "Invalid shortcut for {action_label}: use Ctrl, Cmd, or Alt with a key, or F1–F24"
-            )
-        }
+        Language::Zh => format!("清除「{action_label}」快捷键"),
+        Language::En => format!("Clear shortcut for {action_label}"),
+    }
+}
+
+pub fn shortcut_conflict_replace_label(lang: Language, owner_label: &str) -> String {
+    match lang {
+        Language::Zh => format!("替换「{owner_label}」的快捷键"),
+        Language::En => format!("Replace shortcut assigned to {owner_label}"),
+    }
+}
+
+pub fn shortcut_conflict_swap_label(lang: Language, owner_label: &str) -> String {
+    match lang {
+        Language::Zh => format!("与「{owner_label}」交换快捷键"),
+        Language::En => format!("Swap shortcut with {owner_label}"),
     }
 }
 
@@ -993,14 +1116,6 @@ pub fn nested_block_heading(lang: Language, container: &str, heading: &str) -> S
     match lang {
         Language::Zh => format!("{container}，{heading}"),
         Language::En => format!("{container}, {heading}"),
-    }
-}
-
-#[allow(dead_code)]
-pub fn label_with_state(lang: Language, label: &str, state: &str) -> String {
-    match lang {
-        Language::Zh => format!("{label}（{state}）"),
-        Language::En => format!("{label} ({state})"),
     }
 }
 
@@ -1079,5 +1194,52 @@ pub fn tab_words(lang: Language) -> TabWords {
         unread: t.tab_unread,
         failed: t.tab_failed,
         saved: t.tab_saved,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcut_instructions_and_invalid_messages_are_tailored_to_platform() {
+        let mac_en = shortcut_instructions_on(Language::En, KeyPlatform::Mac);
+        assert!(mac_en.contains("Cmd"));
+        assert!(mac_en.contains("Option"));
+        assert!(mac_en.contains("Backspace"));
+
+        let win_en = shortcut_instructions_on(Language::En, KeyPlatform::Windows);
+        assert!(win_en.contains("Ctrl or Alt"));
+        assert!(!win_en.contains("Cmd"));
+        assert!(!win_en.contains("Option"));
+
+        let linux_en = shortcut_instructions_on(Language::En, KeyPlatform::Linux);
+        assert_eq!(linux_en, win_en);
+
+        let mac_zh = shortcut_instructions_on(Language::Zh, KeyPlatform::Mac);
+        assert!(mac_zh.contains("Cmd"));
+        assert!(mac_zh.contains("Option"));
+        assert!(mac_zh.contains("Backspace"));
+
+        let win_zh = shortcut_instructions_on(Language::Zh, KeyPlatform::Windows);
+        assert!(win_zh.contains("Ctrl 或 Alt"));
+        assert!(!win_zh.contains("Cmd"));
+        assert!(!win_zh.contains("Option"));
+
+        let inv_mac_en = shortcut_invalid_key_message_on(Language::En, "Find", KeyPlatform::Mac);
+        assert!(inv_mac_en.contains("Cmd, Ctrl, or Option"));
+
+        let inv_win_en =
+            shortcut_invalid_key_message_on(Language::En, "Find", KeyPlatform::Windows);
+        assert!(inv_win_en.contains("Ctrl or Alt"));
+        assert!(!inv_win_en.contains("Cmd"));
+
+        let inv_mac_zh = shortcut_invalid_key_message_on(Language::Zh, "查找", KeyPlatform::Mac);
+        assert!(inv_mac_zh.contains("Cmd、Ctrl 或 Option"));
+
+        let inv_linux_zh =
+            shortcut_invalid_key_message_on(Language::Zh, "查找", KeyPlatform::Linux);
+        assert!(inv_linux_zh.contains("Ctrl 或 Alt"));
+        assert!(!inv_linux_zh.contains("Cmd"));
     }
 }

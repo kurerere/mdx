@@ -77,7 +77,7 @@ xattr -d com.apple.quarantine /Applications/mdx.app
 | `Ctrl/Cmd + Shift + S` | 另存为 |
 | `Ctrl/Cmd + /` | 切换预览 / 源码模式 |
 | `Ctrl/Cmd + F` | 查找文本 |
-| `Ctrl/Cmd + Shift + R` | 查找并替换 |
+| `Ctrl/Cmd + H` | 查找并替换 |
 | `Ctrl/Cmd + G` / `Ctrl/Cmd + Shift + G`（或 `F3` / `Shift + F3`） | 跳转到下一个 / 上一个匹配项 |
 | `Ctrl/Cmd + R` | 从磁盘刷新重新加载文档 |
 | `Ctrl/Cmd + ,` | 打开 / 关闭设置（可在 **设置 -> 快捷键** 中自定义以上快捷键） |
