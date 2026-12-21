@@ -454,6 +454,24 @@ fn is_caseless_unique_char(ch: char) -> bool {
     (ch.is_ascii() && !ch.is_ascii_alphabetic()) || ('\u{3000}'..='\u{9FFF}').contains(&ch)
 }
 
+#[inline]
+fn contains_html_entity(raw: &str) -> bool {
+    raw.find('&').is_some_and(|i| raw[i + 1..].contains(';'))
+}
+
+#[inline]
+fn contains_html_br_tag(raw: &str) -> bool {
+    raw.as_bytes().windows(3).any(|w| {
+        w[0] == b'<' && w[1].eq_ignore_ascii_case(&b'b') && w[2].eq_ignore_ascii_case(&b'r')
+    })
+}
+
+#[inline]
+fn contains_inline_formatting_byte(raw: &str) -> bool {
+    raw.bytes()
+        .any(|b| matches!(b, b'*' | b'_' | b'`' | b'[' | b'~' | b'\\'))
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct PreparedQuery<'a> {
     query: &'a str,
@@ -463,6 +481,8 @@ pub(crate) struct PreparedQuery<'a> {
     query_is_ascii: bool,
     caseless_exact_fast_path: bool,
     ascii_byte_fast_path: bool,
+    is_single_char: bool,
+    has_newline: bool,
     case_sensitive: bool,
     whole_word: bool,
 }
@@ -470,6 +490,7 @@ pub(crate) struct PreparedQuery<'a> {
 impl<'a> PreparedQuery<'a> {
     pub(crate) fn new(query: &'a str, case_sensitive: bool, whole_word: bool) -> Self {
         let query_is_ascii = query.is_ascii();
+        let has_newline = query.contains('\n');
         let caseless_exact_fast_path =
             !case_sensitive && !query.is_empty() && query.chars().all(is_caseless_unique_char);
         let (query_lower, query_chars, lps, ascii_byte_fast_path) =
@@ -499,6 +520,17 @@ impl<'a> PreparedQuery<'a> {
                 let lps = build_kmp_lps(&chars);
                 (lower, chars, lps, false)
             };
+        let is_single_char = if case_sensitive || caseless_exact_fast_path {
+            if query_is_ascii {
+                query.len() == 1
+            } else {
+                query.chars().count() == 1
+            }
+        } else if ascii_byte_fast_path {
+            query_lower.len() == 1
+        } else {
+            query_chars.len() == 1
+        };
         Self {
             query,
             query_lower,
@@ -507,6 +539,8 @@ impl<'a> PreparedQuery<'a> {
             query_is_ascii,
             caseless_exact_fast_path,
             ascii_byte_fast_path,
+            is_single_char,
+            has_newline,
             case_sensitive,
             whole_word,
         }
@@ -732,18 +766,108 @@ impl<'a> PreparedQuery<'a> {
         self.scan_unicode_case_insensitive(haystack, |_, _| true)
     }
 
+    fn contains_ordered_subsequence(&self, haystack: &str) -> bool {
+        if self.is_empty() || haystack.is_empty() {
+            return false;
+        }
+
+        if self.case_sensitive || self.caseless_exact_fast_path {
+            if self.query_is_ascii {
+                let q_bytes = self.query.as_bytes();
+                let mut matched = 0usize;
+                for &b in haystack.as_bytes() {
+                    if b == q_bytes[matched] {
+                        matched += 1;
+                        if matched == q_bytes.len() {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+            let mut q_chars = self.query.chars();
+            let Some(mut target) = q_chars.next() else {
+                return false;
+            };
+            for ch in haystack.chars() {
+                if ch == target {
+                    match q_chars.next() {
+                        Some(next) => target = next,
+                        None => return true,
+                    }
+                }
+            }
+            return false;
+        }
+
+        if self.ascii_byte_fast_path || (self.query_is_ascii && haystack.is_ascii()) {
+            let q_bytes = self.query_lower.as_bytes();
+            let mut matched = 0usize;
+            for &b in haystack.as_bytes() {
+                if b.to_ascii_lowercase() == q_bytes[matched] {
+                    matched += 1;
+                    if matched == q_bytes.len() {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        let pattern = &self.query_chars;
+        let mut matched = 0usize;
+        for ch in haystack.chars() {
+            if ch.is_ascii() {
+                if ch.to_ascii_lowercase() == pattern[matched] {
+                    matched += 1;
+                    if matched == pattern.len() {
+                        return true;
+                    }
+                }
+            } else if ('\u{3000}'..='\u{9FFF}').contains(&ch) {
+                if ch == pattern[matched] {
+                    matched += 1;
+                    if matched == pattern.len() {
+                        return true;
+                    }
+                }
+            } else {
+                for lc in ch.to_lowercase() {
+                    if lc == pattern[matched] {
+                        matched += 1;
+                        if matched == pattern.len() {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub(crate) fn raw_slice_might_match(&self, raw: &str, allow_inline_fallback: bool) -> bool {
         if self.is_empty() {
             return false;
         }
-        if allow_inline_fallback
-            && raw
-                .bytes()
-                .any(|b| matches!(b, b'*' | b'_' | b'`' | b'[' | b'~' | b'\\' | b'&' | b'<'))
+        if self.contains_match(raw) {
+            return true;
+        }
+        if !allow_inline_fallback {
+            return false;
+        }
+        if contains_html_entity(raw)
+            || raw.contains("![")
+            || (self.has_newline && contains_html_br_tag(raw))
         {
             return true;
         }
-        self.contains_match(raw)
+        if self.is_single_char {
+            return false;
+        }
+        if contains_inline_formatting_byte(raw) {
+            return self.contains_ordered_subsequence(raw);
+        }
+        false
     }
 }
 
@@ -1273,6 +1397,95 @@ mod tests {
         assert!(!raw_slice_might_match("plain text", "foobar", false, true));
         assert!(raw_slice_might_match("Plain Text", "text", false, false));
         assert!(!raw_slice_might_match("Plain Text", "text", true, false));
+    }
+
+    #[test]
+    fn raw_slice_prefilter_is_query_aware_and_handles_synthesizing_constructs() {
+        // Split inline formatting matches
+        assert!(raw_slice_might_match("**foo**bar", "foobar", false, true));
+        assert!(raw_slice_might_match("**foo**bar", "foobar", true, true));
+        assert!(raw_slice_might_match("**Foo**bar", "foobar", false, true));
+        assert!(!raw_slice_might_match("**Foo**bar", "foobar", true, true));
+        assert!(raw_slice_might_match("`foo`bar", "foobar", false, true));
+        assert!(raw_slice_might_match("_foo_bar", "foobar", false, true));
+        assert!(raw_slice_might_match("~~foo~~bar", "foobar", false, true));
+        assert!(raw_slice_might_match(
+            "[foo](https://example.com)bar",
+            "foobar",
+            false,
+            true
+        ));
+
+        // Backslash escapes
+        assert!(raw_slice_might_match(r"foo\*bar", "foo*bar", false, true));
+        assert!(raw_slice_might_match(r"foo\*bar", "foo*bar", true, true));
+        assert!(!raw_slice_might_match(r"foo\*bar", "xyz", false, true));
+
+        // HTML entities
+        assert!(raw_slice_might_match("&copy; 2026", "©", false, true));
+        assert!(raw_slice_might_match("&#65;BC", "ABC", true, true));
+        assert!(!raw_slice_might_match("foo & bar", "zzz", false, true));
+
+        // Reference images (synthesized URL from link reference definitions)
+        assert!(raw_slice_might_match(
+            "![alt][img]",
+            "https://example.com/logo.png",
+            false,
+            true
+        ));
+
+        // <br> tags only synthesize newlines
+        assert!(raw_slice_might_match(
+            "line1<br>line2",
+            "line1\nline2",
+            false,
+            true
+        ));
+        assert!(raw_slice_might_match(
+            "line1<BR />line2",
+            "line1\nline2",
+            false,
+            true
+        ));
+        assert!(!raw_slice_might_match("line1<br>line2", "zzz", false, true));
+
+        // Single-character queries without text-synthesizing constructs
+        assert!(!raw_slice_might_match("**foo**bar", "z", false, true));
+        assert!(raw_slice_might_match("**foo**bar", "f", false, true));
+        assert!(raw_slice_might_match("**foo**bar", "F", false, true));
+        assert!(!raw_slice_might_match("**foo**bar", "F", true, true));
+
+        // Unicode case folding and CJK split across delimiters
+        assert!(raw_slice_might_match("**K**elvin", "kelvin", false, true));
+        assert!(raw_slice_might_match("**k**elvin", "Kelvin", false, true));
+        assert!(raw_slice_might_match(
+            "**搜索**测试",
+            "搜索测试",
+            false,
+            true
+        ));
+        assert!(!raw_slice_might_match(
+            "**搜索**测试",
+            "不存在",
+            false,
+            true
+        ));
+        assert!(raw_slice_might_match("**i**\u{0307}", "İ", false, true));
+
+        // Non-matching queries on formatted paragraphs and tables return false
+        let formatted_para = "Paragraph with **bold**, *italic*, `code`, ~~strike~~, and [link](https://example.com).";
+        assert!(!raw_slice_might_match(
+            formatted_para,
+            "nonexistent",
+            false,
+            true
+        ));
+        assert!(!raw_slice_might_match("**bar**foo", "foobar", false, true));
+
+        let formatted_table =
+            "| **Col1** | `Col2` |\n| --- | --- |\n| *val1* | [val2](https://example.com) |";
+        assert!(!raw_slice_might_match(formatted_table, "zzz", false, true));
+        assert!(raw_slice_might_match(formatted_table, "Col1", false, true));
     }
 
     #[test]

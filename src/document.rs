@@ -3766,6 +3766,7 @@ impl OpenDocument {
         self.find_replace.query.focused = false;
         self.find_replace.replacement.focused = false;
         self.find_replace.clear_matches();
+        self.blocks.clear_search_cache();
         self.find_replace.bump_rev();
         if self.mode == DocumentMode::Source {
             tx.focus("source-editor", false);
