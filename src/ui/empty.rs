@@ -137,220 +137,204 @@ pub(crate) fn empty_state(s: &State, k: &Kit, reduced_motion: bool) -> El {
     let t = strings(s.appearance.language);
     let c = &k.c;
 
-    let foreground = if s.drag_over {
-        col().w_full().grow(1.0).min_h(0.0).center().px(24.0).child(
-            col()
-                .key("drop-indicator")
-                .w(320.0)
-                .h(156.0)
-                .center()
-                .gap(10.0)
-                .radius(12.0)
-                .fill(k.alpha(c.border_focus, if k.dark { 0.12 } else { 0.06 }))
-                .border(1.5, c.border_focus)
-                .child(icon(&glyphs::FILE_TEXT, 22.0).color(c.icon_accent))
-                .child(text(t.drop_to_open).font(k.ty.ui_medium).color(c.text_base)),
-        )
-    } else {
-        let primary = empty_primary_tokens(k);
-        let open_shortcut = s.shortcuts.label(ShortcutAction::OpenFile);
-        let mut open_btn = row()
-            .key("open-button")
-            .role("button")
-            .label(t.open_file)
-            .focusable(true)
-            .cursor(Cursor::Pointer)
-            .w_full()
-            .min_h(k.text_size(40.0).round())
-            .px(14.0)
-            .py(6.0)
-            .center_y()
-            .justify_between()
-            .gap(8.0)
-            .radius(8.0)
-            .fill(primary.fill)
-            .hover(primary.hover)
-            .press(primary.pressed)
-            .on_press(request_open_file)
-            .child(
-                row()
-                    .center_y()
-                    .gap(8.0)
-                    .min_w(0.0)
-                    .a11y_hidden()
-                    .child(icon(&glyphs::FOLDER_OPEN, 15.0).color(primary.icon))
-                    .child(
-                        text(t.open_file)
-                            .font(k.ty.ui_medium)
-                            .color(primary.ink)
-                            .truncate(),
-                    ),
-            );
-        if !open_shortcut.is_empty() {
-            open_btn = open_btn
-                .shortcut_hint(open_shortcut.clone())
-                .child(empty_shortcut_badge(
-                    open_shortcut,
-                    primary.kbd_fill,
-                    primary.kbd_border,
-                    primary.kbd_ink,
-                    k,
-                ));
-        }
-        let open_btn = k.focus_ring(open_btn, 2.0, 2.0);
-
-        let open_folder_shortcut = s.shortcuts.label(ShortcutAction::OpenFolder);
-        let open_folder_btn = empty_secondary_button(
-            k,
-            "open-folder-button",
-            &glyphs::FOLDER,
-            t.open_folder,
-            (!open_folder_shortcut.is_empty()).then_some(open_folder_shortcut),
-            request_open_folder,
-        );
-
-        let new_shortcut = s.shortcuts.label(ShortcutAction::NewDocument);
-        let new_btn = empty_secondary_button(
-            k,
-            "new-document",
-            &glyphs::PLUS,
-            t.new_document,
-            (!new_shortcut.is_empty()).then_some(new_shortcut),
-            open_blank_document,
-        );
-
-        let action_group = col()
-            .key("empty-actions")
-            .w(260.0)
-            .gap(8.0)
-            .child(open_btn)
-            .child(open_folder_btn)
-            .child(new_btn);
-
-        let hero_logo = row()
-            .key("empty-logo")
-            .w(96.0)
-            .h(96.0)
-            .center()
-            .a11y_hidden()
-            .child(icon(&MARKDOWN_MARK, 96.0).color(c.text_base));
-
-        let mut hero_group = col()
-            .key("empty-hero")
-            .items_center()
-            .gap(28.0)
-            .child(hero_logo)
-            .child(action_group);
-        if s.is_current_window_opening() {
-            hero_group = hero_group.child(
-                row()
-                    .key("empty-loading-indicator")
-                    .role("status")
-                    .label(t.opening_file)
-                    .center_y()
-                    .gap(8.0)
-                    .px(12.0)
-                    .py(6.0)
-                    .radius(999.0)
-                    .fill(k.alpha(c.text_base, if k.dark { 0.08 } else { 0.045 }))
-                    .child(
-                        Loader::new()
-                            .size(14.0)
-                            .color(c.icon_muted)
-                            .paused(reduced_motion)
-                            .build(k)
-                            .a11y_hidden(),
-                    )
-                    .child(
-                        text(t.opening_file)
-                            .font(k.ty.small_medium)
-                            .color(c.text_muted)
-                            .a11y_hidden(),
-                    ),
-            );
-        }
-
-        let top_spacer = el().w_full().h(0.0).grow(1.0).min_h(24.0);
-        let mut bottom_slot = col()
-            .w_full()
-            .grow(1.18)
-            .min_h(24.0)
-            .items_center()
-            .px(24.0);
-
-        if !s.recent.is_empty() {
-            let mut recent_list = col()
-                .key("recent-files")
-                .w(320.0)
-                .pt(24.0)
-                .pb(24.0)
-                .gap(6.0)
-                .child(horizontal_rule(k))
+    let primary = empty_primary_tokens(k);
+    let open_shortcut = s.shortcuts.label(ShortcutAction::OpenFile);
+    let mut open_btn = row()
+        .key("open-button")
+        .role("button")
+        .label(t.open_file)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .min_h(k.text_size(40.0).round())
+        .px(14.0)
+        .py(6.0)
+        .center_y()
+        .justify_between()
+        .gap(8.0)
+        .radius(8.0)
+        .fill(primary.fill)
+        .hover(primary.hover)
+        .press(primary.pressed)
+        .on_press(request_open_file)
+        .child(
+            row()
+                .center_y()
+                .gap(8.0)
+                .min_w(0.0)
+                .a11y_hidden()
+                .child(icon(&glyphs::FOLDER_OPEN, 15.0).color(primary.icon))
                 .child(
-                    row().w_full().pt(6.0).px(8.0).child(
-                        text(t.recent_files)
-                            .font(k.ty.small_medium)
-                            .color(c.text_faint),
-                    ),
-                );
-            for (index, path) in s.recent.iter().enumerate() {
-                let name = file_name(path);
-                let parent = parent_name(path);
-                let accessible_label =
-                    crate::i18n::recent_file_label(s.appearance.language, &name, parent.as_deref());
-                let target = path.clone();
-                let mut item_row =
-                    scaled_row_height(row().key(format!("recent-{index}")).w_full(), k, 34.0, 4.0)
-                        .px(8.0)
-                        .center_y()
-                        .justify_between()
-                        .gap(12.0)
-                        .radius(6.0)
-                        .hover(c.hover)
-                        .press(c.pressed)
-                        .child(
-                            row()
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .center_y()
-                                .gap(8.0)
-                                .a11y_hidden()
-                                .child(icon(&glyphs::FILE_TEXT, 14.0).color(c.icon_muted))
-                                .child(
-                                    text(name)
-                                        .font(k.ty.ui_compact)
-                                        .color(c.text_base)
-                                        .truncate(),
-                                ),
-                        );
-                if let Some(dir) = parent {
-                    item_row = item_row.child(
-                        text(dir)
-                            .font(k.ty.small)
-                            .color(c.text_faint)
-                            .max_w(140.0)
-                            .truncate()
-                            .a11y_hidden(),
-                    );
-                }
-                recent_list = recent_list.child(crate::ui::accessible_button(
-                    item_row,
-                    accessible_label,
-                    true,
-                    k,
-                    move |s: &mut State| load_file(s, &target),
-                ));
-            }
-            bottom_slot = bottom_slot.child(recent_list);
-        }
+                    text(t.open_file)
+                        .font(k.ty.ui_medium)
+                        .color(primary.ink)
+                        .truncate(),
+                ),
+        );
+    if !open_shortcut.is_empty() {
+        open_btn = open_btn
+            .shortcut_hint(open_shortcut.clone())
+            .child(empty_shortcut_badge(
+                open_shortcut,
+                primary.kbd_fill,
+                primary.kbd_border,
+                primary.kbd_ink,
+                k,
+            ));
+    }
+    let open_btn = k.focus_ring(open_btn, 2.0, 2.0);
 
-        col()
-            .w_full()
-            .items_center()
-            .child(top_spacer)
-            .child(hero_group)
-            .child(bottom_slot)
-    };
+    let open_folder_shortcut = s.shortcuts.label(ShortcutAction::OpenFolder);
+    let open_folder_btn = empty_secondary_button(
+        k,
+        "open-folder-button",
+        &glyphs::FOLDER,
+        t.open_folder,
+        (!open_folder_shortcut.is_empty()).then_some(open_folder_shortcut),
+        request_open_folder,
+    );
+
+    let new_shortcut = s.shortcuts.label(ShortcutAction::NewDocument);
+    let new_btn = empty_secondary_button(
+        k,
+        "new-document",
+        &glyphs::PLUS,
+        t.new_document,
+        (!new_shortcut.is_empty()).then_some(new_shortcut),
+        open_blank_document,
+    );
+
+    let action_group = col()
+        .key("empty-actions")
+        .w(260.0)
+        .gap(8.0)
+        .child(open_btn)
+        .child(open_folder_btn)
+        .child(new_btn);
+
+    let hero_logo = row()
+        .key("empty-logo")
+        .w(96.0)
+        .h(96.0)
+        .center()
+        .a11y_hidden()
+        .child(icon(&MARKDOWN_MARK, 96.0).color(c.text_base));
+
+    let mut hero_group = col()
+        .key("empty-hero")
+        .items_center()
+        .gap(28.0)
+        .child(hero_logo)
+        .child(action_group);
+    if s.is_current_window_opening() {
+        hero_group = hero_group.child(
+            row()
+                .key("empty-loading-indicator")
+                .role("status")
+                .label(t.opening_file)
+                .center_y()
+                .gap(8.0)
+                .px(12.0)
+                .py(6.0)
+                .radius(999.0)
+                .fill(k.alpha(c.text_base, if k.dark { 0.08 } else { 0.045 }))
+                .child(
+                    Loader::new()
+                        .size(14.0)
+                        .color(c.icon_muted)
+                        .paused(reduced_motion)
+                        .build(k)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(t.opening_file)
+                        .font(k.ty.small_medium)
+                        .color(c.text_muted)
+                        .a11y_hidden(),
+                ),
+        );
+    }
+
+    let top_spacer = el().w_full().h(0.0).grow(1.0).min_h(24.0);
+    let mut bottom_slot = col()
+        .w_full()
+        .grow(1.18)
+        .min_h(24.0)
+        .items_center()
+        .px(24.0);
+
+    if !s.recent.is_empty() {
+        let mut recent_list = col()
+            .key("recent-files")
+            .w(320.0)
+            .pt(24.0)
+            .pb(24.0)
+            .gap(6.0)
+            .child(horizontal_rule(k))
+            .child(
+                row().w_full().pt(6.0).px(8.0).child(
+                    text(t.recent_files)
+                        .font(k.ty.small_medium)
+                        .color(c.text_faint),
+                ),
+            );
+        for (index, path) in s.recent.iter().enumerate() {
+            let name = file_name(path);
+            let parent = parent_name(path);
+            let accessible_label =
+                crate::i18n::recent_file_label(s.appearance.language, &name, parent.as_deref());
+            let target = path.clone();
+            let mut item_row =
+                scaled_row_height(row().key(format!("recent-{index}")).w_full(), k, 34.0, 4.0)
+                    .px(8.0)
+                    .center_y()
+                    .justify_between()
+                    .gap(12.0)
+                    .radius(6.0)
+                    .hover(c.hover)
+                    .press(c.pressed)
+                    .child(
+                        row()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .center_y()
+                            .gap(8.0)
+                            .a11y_hidden()
+                            .child(icon(&glyphs::FILE_TEXT, 14.0).color(c.icon_muted))
+                            .child(
+                                text(name)
+                                    .font(k.ty.ui_compact)
+                                    .color(c.text_base)
+                                    .truncate(),
+                            ),
+                    );
+            if let Some(dir) = parent {
+                item_row = item_row.child(
+                    text(dir)
+                        .font(k.ty.small)
+                        .color(c.text_faint)
+                        .max_w(140.0)
+                        .truncate()
+                        .a11y_hidden(),
+                );
+            }
+            recent_list = recent_list.child(crate::ui::accessible_button(
+                item_row,
+                accessible_label,
+                true,
+                k,
+                move |s: &mut State| load_file(s, &target),
+            ));
+        }
+        bottom_slot = bottom_slot.child(recent_list);
+    }
+
+    let foreground = col()
+        .w_full()
+        .items_center()
+        .child(top_spacer)
+        .child(hero_group)
+        .child(bottom_slot);
 
     col()
         .key("empty-state")

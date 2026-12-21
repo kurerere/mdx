@@ -41,6 +41,11 @@ pub enum AppError {
         kind: ErrorKind,
         detail: String,
     },
+    DropImageRequiresOpenDoc,
+    DropMixedImagesSkipped,
+    PasteImageTargetGone {
+        tab_id: u64,
+    },
     ExportDocument {
         path: PathBuf,
         error: ExportError,
@@ -79,6 +84,11 @@ enum ErrorDedupKey {
     CreateFile {
         dir: PathBuf,
         kind: ErrorKind,
+    },
+    DropImageRequiresOpenDoc,
+    DropMixedImagesSkipped,
+    PasteImageTargetGone {
+        tab_id: u64,
     },
     ExportDocument {
         path: PathBuf,
@@ -181,7 +191,11 @@ impl AppError {
                 }
                 ExportError::BrowserTimeout | ExportError::EmptyOutput => None,
             },
-            Self::PasteImageRequiresSavedDoc { .. } | Self::AutoSaveConflict { .. } => None,
+            Self::PasteImageRequiresSavedDoc { .. }
+            | Self::DropImageRequiresOpenDoc
+            | Self::DropMixedImagesSkipped
+            | Self::PasteImageTargetGone { .. }
+            | Self::AutoSaveConflict { .. } => None,
         }
     }
 
@@ -206,6 +220,9 @@ impl AppError {
             | Self::OpenDialog { .. }
             | Self::SaveDialog { .. }
             | Self::CreateFile { .. }
+            | Self::DropImageRequiresOpenDoc
+            | Self::DropMixedImagesSkipped
+            | Self::PasteImageTargetGone { .. }
             | Self::ExportDocument { .. } => None,
         }
     }
@@ -252,6 +269,11 @@ impl AppError {
                 dir: dir.clone(),
                 kind: *kind,
             },
+            Self::DropImageRequiresOpenDoc => ErrorDedupKey::DropImageRequiresOpenDoc,
+            Self::DropMixedImagesSkipped => ErrorDedupKey::DropMixedImagesSkipped,
+            Self::PasteImageTargetGone { tab_id } => {
+                ErrorDedupKey::PasteImageTargetGone { tab_id: *tab_id }
+            }
             Self::ExportDocument { path, tab_id, .. } => ErrorDedupKey::ExportDocument {
                 path: path.clone(),
                 tab_id: *tab_id,
@@ -355,8 +377,18 @@ impl ErrorQueue {
     pub fn clear_for_clipboard_image(&mut self, tab_id: u64) {
         self.items.retain(|item| match &item.error {
             AppError::PasteImageRequiresSavedDoc { tab_id: id }
-            | AppError::SaveClipboardImage { tab_id: id, .. } => *id != tab_id,
+            | AppError::SaveClipboardImage { tab_id: id, .. }
+            | AppError::PasteImageTargetGone { tab_id: id } => *id != tab_id,
             _ => true,
+        });
+    }
+
+    pub fn clear_drop_image_errors(&mut self) {
+        self.items.retain(|item| {
+            !matches!(
+                item.error,
+                AppError::DropImageRequiresOpenDoc | AppError::DropMixedImagesSkipped
+            )
         });
     }
 
