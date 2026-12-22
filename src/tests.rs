@@ -8824,10 +8824,10 @@ mod suite {
                 tab_id: 999,
                 edit_rev: i + 1,
                 generation: i + 1,
-                snapshot: FingerprintSnapshot::Source {
+                snapshot: std::sync::Arc::new(FingerprintSnapshot::Source {
                     text: std::sync::Arc::from(format!("snapshot {i}")),
                     line_ending: LineEnding::Lf,
-                },
+                }),
                 wake_handle: None,
             });
         }
@@ -18198,7 +18198,10 @@ let c = 3;
         let raw_md = "# Raw Title\r\n\r\nBody paragraph.\r\n";
         let mut untouched = OpenDocument::file(raw_md.to_owned(), PathBuf::from("raw.md"));
         let snap = untouched.fingerprint_snapshot();
-        assert!(matches!(snap, FingerprintSnapshot::UntouchedRaw { .. }));
+        assert!(matches!(
+            snap.as_ref(),
+            FingerprintSnapshot::UntouchedRaw { .. }
+        ));
         let (out, fp) = snap.write_io(Vec::new()).expect("write_io untouched");
         assert_eq!(out, raw_md.as_bytes());
         assert_eq!(fp, snap.compute());
@@ -18213,7 +18216,7 @@ let c = 3;
             }
             doc.mark_blocks_modified();
             let snap = doc.fingerprint_snapshot();
-            assert!(matches!(snap, FingerprintSnapshot::Blocks { .. }));
+            assert!(matches!(snap.as_ref(), FingerprintSnapshot::Blocks { .. }));
             let (out, fp) = snap.write_io(Vec::new()).expect("write_io blocks");
             let expected = doc
                 .blocks
@@ -18295,11 +18298,11 @@ let c = 3;
         // 1. Repeated snapshots at the same edit_rev share the exact same Arc<str> allocation.
         let (_, _, snap1) = doc.prepare_async_dirty_reconcile();
         let snap2 = doc.fingerprint_snapshot();
-        let (arc1, arc2) = match (snap1, snap2) {
+        let (arc1, arc2) = match (snap1.as_ref(), snap2.as_ref()) {
             (
                 FingerprintSnapshot::Source { text: a, .. },
                 FingerprintSnapshot::Source { text: b, .. },
-            ) => (a, b),
+            ) => (Arc::clone(a), Arc::clone(b)),
             _ => panic!("expected Source snapshots"),
         };
         assert!(Arc::ptr_eq(&arc1, &arc2));
@@ -18312,8 +18315,8 @@ let c = 3;
         doc.edit.insert("FIRST");
         doc.commit_source_snapshot_with_coalesce(false);
         let rev_first = doc.edit_rev;
-        let first_snap = match doc.fingerprint_snapshot() {
-            FingerprintSnapshot::Source { text, .. } => text,
+        let first_snap = match doc.fingerprint_snapshot().as_ref() {
+            FingerprintSnapshot::Source { text, .. } => Arc::clone(text),
             _ => panic!("expected Source snapshot"),
         };
         assert!(first_snap.ends_with("FIRST"));
@@ -18328,8 +18331,8 @@ let c = 3;
         doc.edit.insert("SECOND");
         doc.commit_source_snapshot_with_coalesce(false);
         assert_eq!(doc.edit_rev, rev_first);
-        let second_snap = match doc.fingerprint_snapshot() {
-            FingerprintSnapshot::Source { text, .. } => text,
+        let second_snap = match doc.fingerprint_snapshot().as_ref() {
+            FingerprintSnapshot::Source { text, .. } => Arc::clone(text),
             _ => panic!("expected Source snapshot"),
         };
         assert!(!Arc::ptr_eq(&first_snap, &second_snap));
@@ -18352,6 +18355,127 @@ let c = 3;
         );
         let _ = doc.apply_prepared_reload(prepared);
         assert!(doc.cached_source_snapshot.is_none());
+    }
+
+    #[test]
+    fn preview_fingerprint_snapshot_reuses_arc_at_same_rev_and_invalidates_on_edits_url_rewrite_mode_reload_and_line_ending()
+     {
+        use crate::doc_store::FingerprintSnapshot;
+        use std::sync::Arc;
+
+        let base = "# Preview Cached Snapshot\n\nBody paragraph.\n\n| Col A | Col B |\n| --- | --- |\n| 1 | 2 |\n\n![alt](assets/old.png)\n";
+        let mut doc = OpenDocument::file(base.to_owned(), PathBuf::from("preview-cache.md"));
+        assert_eq!(doc.mode, DocumentMode::Preview);
+
+        // Edit both a paragraph and a table so FingerprintSlot::Edited covers TableEditState too.
+        let para_idx = 1;
+        let para_id = doc.blocks.id_at(para_idx).expect("paragraph block id");
+        let table_idx = 2;
+        if let Some(EditorBlock::Table { table, .. }) = doc.blocks.materialize_mut(table_idx) {
+            table.rows[0][0].text = "updated-cell".to_owned();
+        }
+        doc.mark_blocks_modified();
+
+        // 1. Repeated snapshots at the same edit_rev + line_ending share the exact same Arc.
+        let (_, _, snap1) = doc.prepare_async_dirty_reconcile();
+        let snap2 = doc.fingerprint_snapshot();
+        assert!(matches!(snap1.as_ref(), FingerprintSnapshot::Blocks { .. }));
+        assert!(Arc::ptr_eq(&snap1, &snap2));
+
+        // Verify edited table serialization matches BlockStore output and Arc<FingerprintSnapshot>
+        // can be sent across worker threads.
+        let expected_md = doc
+            .blocks
+            .write_markdown_io_with_ending(Vec::new(), doc.line_ending)
+            .expect("expected markdown");
+        let snap_for_thread = Arc::clone(&snap1);
+        let (out_bytes, fp) = std::thread::spawn(move || {
+            snap_for_thread
+                .write_io(Vec::new())
+                .expect("write_io on worker thread")
+        })
+        .join()
+        .expect("worker thread join");
+        assert_eq!(out_bytes, expected_md);
+        assert_eq!(fp, snap1.compute());
+        assert!(String::from_utf8_lossy(&out_bytes).contains("updated-cell"));
+
+        // 2. Undo followed by a new edit that reuses the same edit_rev never returns a stale snapshot.
+        doc.ensure_edit_snapshot(para_id, None);
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(para_idx) {
+            edit.text.push_str(" FIRST");
+        }
+        doc.mark_block_modified(para_id);
+        doc.commit_edit_snapshot(para_id, None, false);
+        let rev_first = doc.edit_rev;
+        let first_snap = doc.fingerprint_snapshot();
+        let (first_bytes, _) = first_snap.write_io(Vec::new()).expect("first write_io");
+        assert!(String::from_utf8_lossy(&first_bytes).contains("FIRST"));
+
+        let mut tx = Tx::default();
+        assert!(doc.apply_undo(&mut tx));
+        assert!(doc.cached_preview_snapshot.is_none());
+
+        doc.ensure_edit_snapshot(para_id, None);
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(para_idx) {
+            edit.text.push_str(" SECOND");
+        }
+        doc.mark_block_modified(para_id);
+        doc.commit_edit_snapshot(para_id, None, false);
+        assert_eq!(doc.edit_rev, rev_first);
+        let second_snap = doc.fingerprint_snapshot();
+        assert!(!Arc::ptr_eq(&first_snap, &second_snap));
+        let (second_bytes, _) = second_snap.write_io(Vec::new()).expect("second write_io");
+        let second_str = String::from_utf8_lossy(&second_bytes);
+        assert!(second_str.contains("SECOND"));
+        assert!(!second_str.contains("FIRST"));
+
+        // 3. rewrite_staged_image_urls in Preview mode mutates blocks without bumping edit_rev,
+        // so it must invalidate cached_preview_snapshot.
+        let before_rewrite = doc.fingerprint_snapshot();
+        let rev_before_rewrite = doc.edit_rev;
+        assert!(doc.rewrite_staged_image_urls(&[(
+            "assets/old.png".to_owned(),
+            "assets/new.png".to_owned(),
+        )]));
+        assert_eq!(doc.edit_rev, rev_before_rewrite);
+        assert!(doc.cached_preview_snapshot.is_none());
+        let after_rewrite = doc.fingerprint_snapshot();
+        assert!(!Arc::ptr_eq(&before_rewrite, &after_rewrite));
+        let (rewritten_bytes, _) = after_rewrite
+            .write_io(Vec::new())
+            .expect("rewritten write_io");
+        let rewritten_str = String::from_utf8_lossy(&rewritten_bytes);
+        assert!(rewritten_str.contains("assets/new.png"));
+        assert!(!rewritten_str.contains("assets/old.png"));
+
+        // 4. Changing line_ending misses the cache and produces a fresh snapshot with the new ending.
+        let lf_snap = doc.fingerprint_snapshot();
+        assert!(Arc::ptr_eq(&after_rewrite, &lf_snap));
+        doc.line_ending = LineEnding::CrLf;
+        let crlf_snap = doc.fingerprint_snapshot();
+        assert!(!Arc::ptr_eq(&lf_snap, &crlf_snap));
+        let (crlf_bytes, _) = crlf_snap.write_io(Vec::new()).expect("crlf write_io");
+        assert!(String::from_utf8_lossy(&crlf_bytes).contains("\r\n"));
+
+        // 5. Mode switches clear cached_preview_snapshot.
+        assert!(doc.cached_preview_snapshot.is_some());
+        doc.switch_to_source();
+        assert!(doc.cached_preview_snapshot.is_none());
+        doc.switch_to_preview();
+        assert!(doc.cached_preview_snapshot.is_none());
+
+        // 6. Reload clears cached_preview_snapshot.
+        let _ = doc.fingerprint_snapshot();
+        assert!(doc.cached_preview_snapshot.is_some());
+        let prepared = crate::document::PreparedReload::from_contents(
+            "# Reloaded Preview\n".to_owned(),
+            DocumentMode::Preview,
+            doc.next_block_id,
+            1.0,
+        );
+        let _ = doc.apply_prepared_reload(prepared);
+        assert!(doc.cached_preview_snapshot.is_none());
     }
 
     #[test]
@@ -18436,12 +18560,12 @@ let c = 3;
             let d2 = s1.elapsed();
             first_total += d1;
             second_total += d2;
-            match (snap1, snap2) {
+            match (snap1.as_ref(), snap2.as_ref()) {
                 (
                     FingerprintSnapshot::Source { text: a, .. },
                     FingerprintSnapshot::Source { text: b, .. },
                 ) => {
-                    assert!(Arc::ptr_eq(&a, &b));
+                    assert!(Arc::ptr_eq(a, b));
                     black_box((a, b));
                 }
                 _ => panic!("expected Source snapshots"),
@@ -18459,6 +18583,78 @@ let c = 3;
             after_dirty_plus_save,
             first_total,
             second_total,
+        );
+    }
+
+    #[test]
+    #[ignore = "repeatable large touched Preview snapshot cache benchmark; run with --ignored --nocapture"]
+    fn bench_preview_touched_snapshot_before_vs_after() {
+        use std::hint::black_box;
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        let section = "# Section Heading\n\nSome markdown paragraph content for Preview snapshot benchmark.\n\n| Col A | Col B | Col C |\n| --- | --- | --- |\n| alpha | beta | gamma |\n\n";
+        let mut base = String::with_capacity(512 * 1024 + 256);
+        while base.len() < 512 * 1024 {
+            base.push_str(section);
+        }
+
+        let mut doc = OpenDocument::file(base, PathBuf::from("bench-preview-snapshot.md"));
+        assert_eq!(doc.mode, DocumentMode::Preview);
+
+        // Materialize and touch several blocks (including tables) so BlockStore::fingerprint_snapshot
+        // walks all slots and snapshots edited blocks.
+        for idx in (0..doc.blocks.len().min(300)).step_by(3) {
+            match doc.blocks.materialize_mut(idx) {
+                Some(EditorBlock::Rich { edit, .. }) => edit.text.push('!'),
+                Some(EditorBlock::Table { table, .. }) => {
+                    if let Some(cell) = table.rows.first_mut().and_then(|r| r.first_mut()) {
+                        cell.text.push('!');
+                    }
+                }
+                _ => {}
+            }
+        }
+        doc.mark_blocks_modified();
+
+        // Simulate 4 UI-thread snapshot calls at the same edit_rev (dirty reconcile, auto-save,
+        // recovery draft, manual save) across 100 iterations.
+        let t_before = Instant::now();
+        for _ in 0..100 {
+            let s1 = doc.blocks.fingerprint_snapshot(doc.line_ending);
+            let s2 = doc.blocks.fingerprint_snapshot(doc.line_ending);
+            let s3 = doc.blocks.fingerprint_snapshot(doc.line_ending);
+            let s4 = doc.blocks.fingerprint_snapshot(doc.line_ending);
+            black_box((s1, s2, s3, s4));
+        }
+        let before_total = t_before.elapsed();
+
+        let mut first_total = std::time::Duration::ZERO;
+        let mut hit_total = std::time::Duration::ZERO;
+        for _ in 0..100 {
+            doc.cached_preview_snapshot = None;
+            let t0 = Instant::now();
+            let (_, _, s1) = doc.prepare_async_dirty_reconcile();
+            first_total += t0.elapsed();
+
+            let t1 = Instant::now();
+            let s2 = doc.fingerprint_snapshot();
+            let s3 = doc.fingerprint_snapshot();
+            let s4 = doc.fingerprint_snapshot();
+            hit_total += t1.elapsed();
+
+            assert!(Arc::ptr_eq(&s1, &s2));
+            assert!(Arc::ptr_eq(&s1, &s3));
+            assert!(Arc::ptr_eq(&s1, &s4));
+            black_box((s1, s2, s3, s4));
+        }
+        let after_total = first_total + hit_total;
+
+        eprintln!(
+            "512 KiB touched Preview snapshot benchmark (100 iters x 4 calls/rev):\n  \
+             before (uncached): {:?}\n  \
+             after  (cached):   {:?} (1st_build={:?}, 3x_arc_clone={:?})",
+            before_total, after_total, first_total, hit_total,
         );
     }
 

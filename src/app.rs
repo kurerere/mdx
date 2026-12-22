@@ -415,7 +415,7 @@ pub(crate) struct DirtyReconcileJob {
     pub(crate) tab_id: u64,
     pub(crate) edit_rev: u64,
     pub(crate) generation: u64,
-    pub(crate) snapshot: FingerprintSnapshot,
+    pub(crate) snapshot: Arc<FingerprintSnapshot>,
     pub(crate) wake_handle: Option<rune::AppHandle<State>>,
 }
 
@@ -1294,7 +1294,7 @@ pub(crate) struct DocumentSaveJob {
     pub(crate) tab_id: u64,
     pub(crate) edit_rev: u64,
     pub(crate) path: PathBuf,
-    pub(crate) snapshot: FingerprintSnapshot,
+    pub(crate) snapshot: Arc<FingerprintSnapshot>,
     pub(crate) staged_dirs: Vec<Arc<tempfile::TempDir>>,
     pub(crate) expected_disk_fingerprint: Option<ContentFingerprint>,
     pub(crate) force_overwrite: bool,
@@ -3787,7 +3787,7 @@ impl State {
                 }
                 let is_auto_save = res.is_auto_save;
                 let mut draft_to_delete: Option<String> = None;
-                let mut conflict_snapshot: Option<(String, FingerprintSnapshot)> = None;
+                let mut conflict_snapshot: Option<(String, Arc<FingerprintSnapshot>)> = None;
                 let saved_clean = self.with_window_slot(&win_key, |s| match &res.outcome {
                     DocumentSaveOutcome::Saved {
                         fingerprint,
@@ -4456,7 +4456,7 @@ impl State {
             .enqueue(SessionRecoveryJob::DeleteDraft { path });
     }
 
-    fn write_recovery_draft_now(&mut self, draft_id: &str, snapshot: FingerprintSnapshot) {
+    fn write_recovery_draft_now(&mut self, draft_id: &str, snapshot: Arc<FingerprintSnapshot>) {
         let Some(cfg_path) = self.config_path.as_deref() else {
             return;
         };
@@ -4596,7 +4596,7 @@ impl State {
         let wake_handle = self.primary_handle.clone();
 
         let mut auto_save_jobs: Vec<DocumentSaveJob> = Vec::new();
-        let mut drafts_to_write: Vec<(String, FingerprintSnapshot)> = Vec::new();
+        let mut drafts_to_write: Vec<(String, Arc<FingerprintSnapshot>)> = Vec::new();
         let mut drafts_to_delete: Vec<String> = Vec::new();
         let mut manifest_changed = false;
 
