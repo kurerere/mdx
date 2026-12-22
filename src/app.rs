@@ -3719,16 +3719,18 @@ impl State {
         if updated.is_empty() {
             return false;
         }
+        let completed: std::collections::HashSet<crate::image_loader::ImageSourceKey> =
+            updated.into_iter().collect();
         let prose_w = 760.0f32;
         for tab in &mut self.tabs {
             if let Some(doc) = tab.as_document_mut() {
-                doc.update_image_block_heights(&self.image_loader, prose_w);
+                doc.update_image_block_heights(&self.image_loader, &completed, prose_w);
             }
         }
         for slot in self.other_windows.values_mut() {
             for tab in &mut slot.tabs {
                 if let Some(doc) = tab.as_document_mut() {
-                    doc.update_image_block_heights(&self.image_loader, prose_w);
+                    doc.update_image_block_heights(&self.image_loader, &completed, prose_w);
                 }
             }
         }

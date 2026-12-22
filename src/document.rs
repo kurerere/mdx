@@ -3732,9 +3732,10 @@ impl OpenDocument {
     pub(crate) fn update_image_block_heights(
         &mut self,
         loader: &crate::image_loader::ImageLoader,
+        completed: &std::collections::HashSet<crate::image_loader::ImageSourceKey>,
         prose_w: f32,
     ) -> bool {
-        if self.mode != DocumentMode::Preview {
+        if self.mode != DocumentMode::Preview || completed.is_empty() {
             return false;
         }
         let doc_path = self.path().map(Path::to_path_buf);
@@ -3742,30 +3743,39 @@ impl OpenDocument {
         if self.cached_row_heights.len() != len {
             return false;
         }
+        let policy = loader.policy();
         let editing_id = self.image_editor.as_ref().map(|e| e.block_id);
         let mut any_changed = false;
-        let mut prev_tag = None;
         for idx in 0..len {
-            let cur_tag = self.blocks.kind_tag_at(idx);
-            if let Some((block_id, alt, url)) = self.blocks.image_info_at(idx) {
-                let top_gap = cur_tag
-                    .map(|cur| crate::rich_md::collapsed_gap_for_tags(prev_tag, cur))
-                    .unwrap_or(0.0);
-                let state = loader.peek(url, doc_path.as_deref());
-                let content_h = crate::image_loader::estimate_image_block_height(
-                    state.as_ref(),
-                    !alt.is_empty(),
-                    editing_id == Some(block_id),
-                    prose_w,
-                );
-                let new_row_h = top_gap + content_h;
-                if (self.cached_row_heights[idx] - new_row_h).abs() > 0.5 {
-                    self.cached_row_heights[idx] = new_row_h;
-                    any_changed = true;
-                }
-                self.bump_block_rev(block_id);
+            let Some((block_id, alt, url)) = self.blocks.image_info_at(idx) else {
+                continue;
+            };
+            let Ok(key) =
+                crate::image_loader::resolve_image_source(url, doc_path.as_deref(), &policy)
+            else {
+                continue;
+            };
+            if !completed.contains(&key) {
+                continue;
             }
-            prev_tag = cur_tag;
+            let prev_tag = idx.checked_sub(1).and_then(|i| self.blocks.kind_tag_at(i));
+            let cur_tag = self.blocks.kind_tag_at(idx);
+            let top_gap = cur_tag
+                .map(|cur| crate::rich_md::collapsed_gap_for_tags(prev_tag, cur))
+                .unwrap_or(0.0);
+            let state = loader.peek_key(&key);
+            let content_h = crate::image_loader::estimate_image_block_height(
+                state.as_ref(),
+                !alt.is_empty(),
+                editing_id == Some(block_id),
+                prose_w,
+            );
+            let new_row_h = top_gap + content_h;
+            if (self.cached_row_heights[idx] - new_row_h).abs() > 0.5 {
+                self.cached_row_heights[idx] = new_row_h;
+                any_changed = true;
+            }
+            self.bump_block_rev(block_id);
         }
         if any_changed {
             self.cached_row_offsets.clear();
