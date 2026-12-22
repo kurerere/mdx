@@ -1509,15 +1509,6 @@ fn get_with_validated_redirects(
     })
 }
 
-fn format_sha256_hex(digest: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    hex
-}
-
 pub(crate) fn verify_sha256_manifest_with(
     checksum_url: Option<&str>,
     asset_name: &str,
@@ -1849,7 +1840,12 @@ fn download_and_stage_update_with_config(
 
         on_installing();
 
-        let actual = format_sha256_hex(&hasher.finalize());
+        let digest = hasher.finalize();
+        let mut actual = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut actual, "{byte:02x}");
+        }
         verify_sha256_manifest_with(
             release.checksum_url.as_deref(),
             &release.asset_name,
@@ -4153,16 +4149,6 @@ mod tests {
             |_| Ok(sums),
         )
         .expect("matching sha256 over trusted github https succeeds");
-    }
-
-    #[test]
-    fn format_sha256_hex_encodes_sha256_digest_as_lowercase_hex() {
-        assert_eq!(format_sha256_hex(&[0x00, 0x0a, 0xff]), "000aff");
-        let digest = Sha256::digest(b"hello world");
-        assert_eq!(
-            format_sha256_hex(&digest),
-            "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
-        );
     }
 
     #[test]
