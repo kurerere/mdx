@@ -1533,16 +1533,6 @@ pub(crate) fn verify_sha256_manifest_with(
     Ok(())
 }
 
-fn encode_hex_lower(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
-}
-
 fn fallback_random_suffix() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -1850,7 +1840,12 @@ fn download_and_stage_update_with_config(
 
         on_installing();
 
-        let actual = encode_hex_lower(&hasher.finalize());
+        let digest = hasher.finalize();
+        let mut actual = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut actual, "{byte:02x}");
+        }
         verify_sha256_manifest_with(
             release.checksum_url.as_deref(),
             &release.asset_name,
@@ -4145,16 +4140,6 @@ mod tests {
             |_| Ok(sums),
         )
         .expect("matching sha256 over trusted github https succeeds");
-    }
-
-    #[test]
-    fn encode_hex_lower_formats_sha256_digest() {
-        let mut hasher = Sha256::new();
-        hasher.update(b"abc");
-        assert_eq!(
-            encode_hex_lower(&hasher.finalize()),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
     }
 
     #[test]
