@@ -270,10 +270,13 @@ fn tokenize_tex(input: &str) -> Vec<Token> {
     tokens
 }
 
+const MAX_MATH_NESTING_DEPTH: usize = 128;
+
 struct TexParser<'a> {
     input: &'a str,
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> TexParser<'a> {
@@ -283,7 +286,24 @@ impl<'a> TexParser<'a> {
             input,
             tokens,
             pos: 0,
+            depth: 0,
         }
+    }
+
+    fn with_depth<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, MathError>,
+    ) -> Result<T, MathError> {
+        if self.depth >= MAX_MATH_NESTING_DEPTH {
+            return Err(MathError {
+                message: "LaTeX expression exceeds maximum nesting depth".to_owned(),
+                offset: self.current_offset(),
+            });
+        }
+        self.depth += 1;
+        let res = f(self);
+        self.depth -= 1;
+        res
     }
 
     fn peek(&self) -> Option<&Token> {
@@ -305,42 +325,44 @@ impl<'a> TexParser<'a> {
     }
 
     fn parse_sequence(&mut self, stop_at_rbrace: bool) -> Result<Vec<MathNode>, MathError> {
-        let mut nodes = Vec::new();
-        while let Some(tok) = self.peek() {
-            match &tok.kind {
-                TokenKind::RBrace => {
-                    if stop_at_rbrace {
-                        self.next();
-                        return Ok(nodes);
-                    }
-                    return Err(MathError {
-                        message: "Unexpected '}'".to_owned(),
-                        offset: tok.offset,
-                    });
-                }
-                TokenKind::Command(cmd) if cmd == "right" || cmd == "end" => {
-                    if stop_at_rbrace {
+        self.with_depth(|this| {
+            let mut nodes = Vec::new();
+            while let Some(tok) = this.peek() {
+                match &tok.kind {
+                    TokenKind::RBrace => {
+                        if stop_at_rbrace {
+                            this.next();
+                            return Ok(nodes);
+                        }
                         return Err(MathError {
-                            message: format!("Unclosed '{{' before \\{cmd}"),
+                            message: "Unexpected '}'".to_owned(),
                             offset: tok.offset,
                         });
                     }
-                    break;
-                }
-                TokenKind::Ampersand => break,
-                _ => {
-                    let atom = self.parse_atom_with_scripts()?;
-                    nodes.push(atom);
+                    TokenKind::Command(cmd) if cmd == "right" || cmd == "end" => {
+                        if stop_at_rbrace {
+                            return Err(MathError {
+                                message: format!("Unclosed '{{' before \\{cmd}"),
+                                offset: tok.offset,
+                            });
+                        }
+                        break;
+                    }
+                    TokenKind::Ampersand => break,
+                    _ => {
+                        let atom = this.parse_atom_with_scripts()?;
+                        nodes.push(atom);
+                    }
                 }
             }
-        }
-        if stop_at_rbrace {
-            return Err(MathError {
-                message: "Missing closing '}'".to_owned(),
-                offset: self.current_offset(),
-            });
-        }
-        Ok(nodes)
+            if stop_at_rbrace {
+                return Err(MathError {
+                    message: "Missing closing '}'".to_owned(),
+                    offset: this.current_offset(),
+                });
+            }
+            Ok(nodes)
+        })
     }
 
     fn parse_atom_with_scripts(&mut self) -> Result<MathNode, MathError> {
@@ -403,19 +425,21 @@ impl<'a> TexParser<'a> {
     }
 
     fn parse_required_arg(&mut self) -> Result<Vec<MathNode>, MathError> {
-        let Some(tok) = self.peek() else {
-            return Err(MathError {
-                message: "Expected argument".to_owned(),
-                offset: self.current_offset(),
-            });
-        };
-        if matches!(tok.kind, TokenKind::LBrace) {
-            self.next();
-            self.parse_sequence(true)
-        } else {
-            let node = self.parse_primary()?;
-            Ok(vec![node])
-        }
+        self.with_depth(|this| {
+            let Some(tok) = this.peek() else {
+                return Err(MathError {
+                    message: "Expected argument".to_owned(),
+                    offset: this.current_offset(),
+                });
+            };
+            if matches!(tok.kind, TokenKind::LBrace) {
+                this.next();
+                this.parse_sequence(true)
+            } else {
+                let node = this.parse_primary()?;
+                Ok(vec![node])
+            }
+        })
     }
 
     fn parse_braced_raw_text(&mut self) -> Result<String, MathError> {
@@ -460,18 +484,20 @@ impl<'a> TexParser<'a> {
         if !matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LBracket)) {
             return Ok(None);
         }
-        self.next();
-        let mut nodes = Vec::new();
-        while let Some(tok) = self.peek() {
-            if matches!(tok.kind, TokenKind::RBracket) {
-                self.next();
-                return Ok(Some(nodes));
+        self.with_depth(|this| {
+            this.next();
+            let mut nodes = Vec::new();
+            while let Some(tok) = this.peek() {
+                if matches!(tok.kind, TokenKind::RBracket) {
+                    this.next();
+                    return Ok(Some(nodes));
+                }
+                nodes.push(this.parse_atom_with_scripts()?);
             }
-            nodes.push(self.parse_atom_with_scripts()?);
-        }
-        Err(MathError {
-            message: "Unclosed '[' in optional argument".to_owned(),
-            offset: self.current_offset(),
+            Err(MathError {
+                message: "Unclosed '[' in optional argument".to_owned(),
+                offset: this.current_offset(),
+            })
         })
     }
 
@@ -512,67 +538,69 @@ impl<'a> TexParser<'a> {
     }
 
     fn parse_primary(&mut self) -> Result<MathNode, MathError> {
-        let Some(tok) = self.next() else {
-            return Err(MathError {
-                message: "Unexpected end of expression".to_owned(),
-                offset: self.current_offset(),
-            });
-        };
-        match tok.kind {
-            TokenKind::LBrace => {
-                let inner = self.parse_sequence(true)?;
-                Ok(MathNode::Group(inner))
+        self.with_depth(|this| {
+            let Some(tok) = this.next() else {
+                return Err(MathError {
+                    message: "Unexpected end of expression".to_owned(),
+                    offset: this.current_offset(),
+                });
+            };
+            match tok.kind {
+                TokenKind::LBrace => {
+                    let inner = this.parse_sequence(true)?;
+                    Ok(MathNode::Group(inner))
+                }
+                TokenKind::RBrace => Err(MathError {
+                    message: "Unexpected '}'".to_owned(),
+                    offset: tok.offset,
+                }),
+                TokenKind::LBracket => Ok(MathNode::Operator("[".to_owned())),
+                TokenKind::RBracket => Ok(MathNode::Operator("]".to_owned())),
+                TokenKind::Ident(c) => Ok(MathNode::Ident(c.to_string())),
+                TokenKind::Number(n) => Ok(MathNode::Number(n)),
+                TokenKind::Newline => Ok(MathNode::Newline),
+                TokenKind::Punct(c) => {
+                    let rendered = match c {
+                        '-' => "−".to_owned(),
+                        '\'' => "′".to_owned(),
+                        other => other.to_string(),
+                    };
+                    Ok(MathNode::Operator(rendered))
+                }
+                TokenKind::Caret | TokenKind::Underscore => Err(MathError {
+                    message: "Unexpected script without base".to_owned(),
+                    offset: tok.offset,
+                }),
+                TokenKind::Ampersand => Err(MathError {
+                    message: "Unexpected '&' outside alignment environment".to_owned(),
+                    offset: tok.offset,
+                }),
+                TokenKind::Command(cmd) => this.parse_command(&cmd, tok.offset),
             }
-            TokenKind::RBrace => Err(MathError {
-                message: "Unexpected '}'".to_owned(),
-                offset: tok.offset,
-            }),
-            TokenKind::LBracket => Ok(MathNode::Operator("[".to_owned())),
-            TokenKind::RBracket => Ok(MathNode::Operator("]".to_owned())),
-            TokenKind::Ident(c) => Ok(MathNode::Ident(c.to_string())),
-            TokenKind::Number(n) => Ok(MathNode::Number(n)),
-            TokenKind::Newline => Ok(MathNode::Newline),
-            TokenKind::Punct(c) => {
-                let rendered = match c {
-                    '-' => "−".to_owned(),
-                    '\'' => "′".to_owned(),
-                    other => other.to_string(),
-                };
-                Ok(MathNode::Operator(rendered))
-            }
-            TokenKind::Caret | TokenKind::Underscore => Err(MathError {
-                message: "Unexpected script without base".to_owned(),
-                offset: tok.offset,
-            }),
-            TokenKind::Ampersand => Err(MathError {
-                message: "Unexpected '&' outside alignment environment".to_owned(),
-                offset: tok.offset,
-            }),
-            TokenKind::Command(cmd) => self.parse_command(&cmd, tok.offset),
-        }
+        })
     }
 
     fn parse_command(&mut self, cmd: &str, offset: usize) -> Result<MathNode, MathError> {
-        match cmd {
+        self.with_depth(|this| match cmd {
             "frac" | "dfrac" | "tfrac" | "cfrac" => {
-                let num = self.parse_required_arg()?;
-                let den = self.parse_required_arg()?;
+                let num = this.parse_required_arg()?;
+                let den = this.parse_required_arg()?;
                 Ok(MathNode::Frac { num, den })
             }
             "sqrt" => {
-                let index = self.parse_optional_bracket_arg()?;
-                let radicand = self.parse_required_arg()?;
+                let index = this.parse_optional_bracket_arg()?;
+                let radicand = this.parse_required_arg()?;
                 Ok(MathNode::Sqrt { index, radicand })
             }
             "left" => {
-                let left = self.parse_delimiter()?;
-                let body = self.parse_sequence(false)?;
-                match self.next() {
+                let left = this.parse_delimiter()?;
+                let body = this.parse_sequence(false)?;
+                match this.next() {
                     Some(Token {
                         kind: TokenKind::Command(ref c),
                         ..
                     }) if c == "right" => {
-                        let right = self.parse_delimiter()?;
+                        let right = this.parse_delimiter()?;
                         Ok(MathNode::Delimited { left, right, body })
                     }
                     _ => Err(MathError {
@@ -581,30 +609,30 @@ impl<'a> TexParser<'a> {
                     }),
                 }
             }
-            "begin" => self.parse_environment(offset),
+            "begin" => this.parse_environment(offset),
             "text" | "textrm" | "mbox" | "operatorname" => {
-                let content = self.parse_braced_raw_text()?;
+                let content = this.parse_braced_raw_text()?;
                 Ok(MathNode::Text {
                     font: MathFont::Roman,
                     content,
                 })
             }
             "textbf" => {
-                let content = self.parse_braced_raw_text()?;
+                let content = this.parse_braced_raw_text()?;
                 Ok(MathNode::Text {
                     font: MathFont::Bold,
                     content,
                 })
             }
             "textit" => {
-                let content = self.parse_braced_raw_text()?;
+                let content = this.parse_braced_raw_text()?;
                 Ok(MathNode::Text {
                     font: MathFont::Italic,
                     content,
                 })
             }
             "texttt" | "mathtt" => {
-                let content = self.parse_braced_raw_text()?;
+                let content = this.parse_braced_raw_text()?;
                 Ok(MathNode::Text {
                     font: MathFont::Mono,
                     content,
@@ -612,55 +640,55 @@ impl<'a> TexParser<'a> {
             }
             "mathrm" | "rm" => Ok(MathNode::Styled {
                 font: MathFont::Roman,
-                body: self.parse_required_arg()?,
+                body: this.parse_required_arg()?,
             }),
             "mathbf" | "boldsymbol" | "bm" | "bf" => Ok(MathNode::Styled {
                 font: MathFont::Bold,
-                body: self.parse_required_arg()?,
+                body: this.parse_required_arg()?,
             }),
             "mathit" | "it" => Ok(MathNode::Styled {
                 font: MathFont::Italic,
-                body: self.parse_required_arg()?,
+                body: this.parse_required_arg()?,
             }),
             "mathbb" => Ok(MathNode::Styled {
                 font: MathFont::Blackboard,
-                body: self.parse_required_arg()?,
+                body: this.parse_required_arg()?,
             }),
             "mathcal" | "mathscr" => Ok(MathNode::Styled {
                 font: MathFont::Calligraphic,
-                body: self.parse_required_arg()?,
+                body: this.parse_required_arg()?,
             }),
             "hat" | "widehat" => Ok(MathNode::Accent {
                 kind: AccentKind::Hat,
-                body: self.parse_required_arg()?,
+                body: this.parse_required_arg()?,
             }),
             "bar" => Ok(MathNode::Accent {
                 kind: AccentKind::Bar,
-                body: self.parse_required_arg()?,
+                body: this.parse_required_arg()?,
             }),
             "overline" => Ok(MathNode::Accent {
                 kind: AccentKind::Overline,
-                body: self.parse_required_arg()?,
+                body: this.parse_required_arg()?,
             }),
             "underline" => Ok(MathNode::Accent {
                 kind: AccentKind::Underline,
-                body: self.parse_required_arg()?,
+                body: this.parse_required_arg()?,
             }),
             "vec" | "overrightarrow" => Ok(MathNode::Accent {
                 kind: AccentKind::Vec,
-                body: self.parse_required_arg()?,
+                body: this.parse_required_arg()?,
             }),
             "tilde" | "widetilde" => Ok(MathNode::Accent {
                 kind: AccentKind::Tilde,
-                body: self.parse_required_arg()?,
+                body: this.parse_required_arg()?,
             }),
             "dot" => Ok(MathNode::Accent {
                 kind: AccentKind::Dot,
-                body: self.parse_required_arg()?,
+                body: this.parse_required_arg()?,
             }),
             "ddot" => Ok(MathNode::Accent {
                 kind: AccentKind::Ddot,
-                body: self.parse_required_arg()?,
+                body: this.parse_required_arg()?,
             }),
             // Spacing commands
             "," | "thinspace" => Ok(MathNode::Space(3.0)),
@@ -759,84 +787,86 @@ impl<'a> TexParser<'a> {
                     })
                 }
             }
-        }
+        })
     }
 
     fn parse_environment(&mut self, offset: usize) -> Result<MathNode, MathError> {
-        let env_name = self.parse_braced_raw_text()?;
-        let kind = match env_name.as_str() {
-            "matrix" => MatrixKind::Plain,
-            "pmatrix" => MatrixKind::Paren,
-            "bmatrix" => MatrixKind::Bracket,
-            "Bmatrix" => MatrixKind::Brace,
-            "vmatrix" => MatrixKind::Pipe,
-            "Vmatrix" => MatrixKind::DoublePipe,
-            "cases" => MatrixKind::Cases,
-            "aligned" | "align" | "align*" | "gathered" | "gather" | "gather*" | "split" => {
-                MatrixKind::Aligned
-            }
-            _ => {
-                return Err(MathError {
-                    message: format!("Unsupported environment: \\begin{{{env_name}}}"),
-                    offset,
-                });
-            }
-        };
-
-        let mut rows: Vec<Vec<Vec<MathNode>>> = Vec::new();
-        let mut cur_row: Vec<Vec<MathNode>> = Vec::new();
-        let mut cur_cell: Vec<MathNode> = Vec::new();
-
-        loop {
-            match self.peek() {
-                None => {
+        self.with_depth(|this| {
+            let env_name = this.parse_braced_raw_text()?;
+            let kind = match env_name.as_str() {
+                "matrix" => MatrixKind::Plain,
+                "pmatrix" => MatrixKind::Paren,
+                "bmatrix" => MatrixKind::Bracket,
+                "Bmatrix" => MatrixKind::Brace,
+                "vmatrix" => MatrixKind::Pipe,
+                "Vmatrix" => MatrixKind::DoublePipe,
+                "cases" => MatrixKind::Cases,
+                "aligned" | "align" | "align*" | "gathered" | "gather" | "gather*" | "split" => {
+                    MatrixKind::Aligned
+                }
+                _ => {
                     return Err(MathError {
-                        message: format!("Missing \\end{{{env_name}}}"),
+                        message: format!("Unsupported environment: \\begin{{{env_name}}}"),
                         offset,
                     });
                 }
-                Some(Token {
-                    kind: TokenKind::Command(c),
-                    ..
-                }) if c == "end" => {
-                    self.next();
-                    let end_name = self.parse_braced_raw_text()?;
-                    if end_name != env_name {
+            };
+
+            let mut rows: Vec<Vec<Vec<MathNode>>> = Vec::new();
+            let mut cur_row: Vec<Vec<MathNode>> = Vec::new();
+            let mut cur_cell: Vec<MathNode> = Vec::new();
+
+            loop {
+                match this.peek() {
+                    None => {
                         return Err(MathError {
-                            message: format!(
-                                "Mismatched environment: \\begin{{{env_name}}} ended with \\end{{{end_name}}}"
-                            ),
+                            message: format!("Missing \\end{{{env_name}}}"),
                             offset,
                         });
                     }
-                    if !cur_cell.is_empty() || !cur_row.is_empty() {
-                        cur_row.push(cur_cell);
-                        rows.push(cur_row);
+                    Some(Token {
+                        kind: TokenKind::Command(c),
+                        ..
+                    }) if c == "end" => {
+                        this.next();
+                        let end_name = this.parse_braced_raw_text()?;
+                        if end_name != env_name {
+                            return Err(MathError {
+                                message: format!(
+                                    "Mismatched environment: \\begin{{{env_name}}} ended with \\end{{{end_name}}}"
+                                ),
+                                offset,
+                            });
+                        }
+                        if !cur_cell.is_empty() || !cur_row.is_empty() {
+                            cur_row.push(cur_cell);
+                            rows.push(cur_row);
+                        }
+                        break;
                     }
-                    break;
-                }
-                Some(Token {
-                    kind: TokenKind::Ampersand,
-                    ..
-                }) => {
-                    self.next();
-                    cur_row.push(std::mem::take(&mut cur_cell));
-                }
-                Some(Token {
-                    kind: TokenKind::Newline,
-                    ..
-                }) => {
-                    self.next();
-                    cur_row.push(std::mem::take(&mut cur_cell));
-                    rows.push(std::mem::take(&mut cur_row));
-                }
-                _ => {
-                    cur_cell.push(self.parse_atom_with_scripts()?);
+                    Some(Token {
+                        kind: TokenKind::Ampersand,
+                        ..
+                    }) => {
+                        this.next();
+                        cur_row.push(std::mem::take(&mut cur_cell));
+                    }
+                    Some(Token {
+                        kind: TokenKind::Newline,
+                        ..
+                    }) => {
+                        this.next();
+                        cur_row.push(std::mem::take(&mut cur_cell));
+                        rows.push(std::mem::take(&mut cur_row));
+                    }
+                    _ => {
+                        cur_cell.push(this.parse_atom_with_scripts()?);
+                    }
                 }
             }
-        }
 
-        Ok(MathNode::Matrix { kind, rows })
+            Ok(MathNode::Matrix { kind, rows })
+        })
     }
 }
 
@@ -2294,5 +2324,91 @@ mod tests {
             inline_tex_parse_cache_len_on_current_thread() <= INLINE_TEX_PARSE_CACHE_CAP,
             "inline TeX parse cache exceeded capacity bound"
         );
+    }
+
+    #[test]
+    fn deeply_nested_latex_returns_err_without_stack_overflow() {
+        let depth = 50_000;
+        let nested_braces = format!("{}{}{}", "{".repeat(depth), "x", "}".repeat(depth));
+        let err = parse_tex(&nested_braces).expect_err("deeply nested braces must error");
+        assert!(err.message.contains("maximum nesting depth"));
+
+        let unclosed_braces = "{".repeat(depth);
+        let err = parse_tex(&unclosed_braces).expect_err("unbalanced opening braces must error");
+        assert!(err.message.contains("maximum nesting depth"));
+
+        let nested_frac = format!(
+            "{}{}{}",
+            r"\frac{1}{".repeat(15_000),
+            "x",
+            "}".repeat(15_000)
+        );
+        let err = parse_tex(&nested_frac).expect_err("deeply nested frac must error");
+        assert!(err.message.contains("maximum nesting depth"));
+
+        let nested_sqrt_opt = format!(
+            "{}{}{}",
+            r"\sqrt[".repeat(1_000),
+            "x",
+            r"]{y}".repeat(1_000)
+        );
+        let err = parse_tex(&nested_sqrt_opt).expect_err("deeply nested sqrt index must error");
+        assert!(err.message.contains("maximum nesting depth"));
+
+        let nested_left_right = format!(
+            "{}{}{}",
+            r"\left(".repeat(1_000),
+            "x",
+            r"\right)".repeat(1_000)
+        );
+        let err = parse_tex(&nested_left_right).expect_err("deeply nested left/right must error");
+        assert!(err.message.contains("maximum nesting depth"));
+
+        let nested_sup = format!("{}{}{}", "x^{".repeat(1_000), "x", "}".repeat(1_000));
+        let err = parse_tex(&nested_sup).expect_err("deeply nested superscript must error");
+        assert!(err.message.contains("maximum nesting depth"));
+
+        let nested_sub = format!("{}{}{}", "x_{".repeat(1_000), "x", "}".repeat(1_000));
+        let err = parse_tex(&nested_sub).expect_err("deeply nested subscript must error");
+        assert!(err.message.contains("maximum nesting depth"));
+
+        let nested_matrix = format!(
+            "{}{}{}",
+            r"\begin{matrix}".repeat(1_000),
+            "x",
+            r"\end{matrix}".repeat(1_000)
+        );
+        let err = parse_tex(&nested_matrix).expect_err("deeply nested matrix must error");
+        assert!(err.message.contains("maximum nesting depth"));
+
+        let chained_hat = format!("{}x", r"\hat ".repeat(1_000));
+        let err = parse_tex(&chained_hat).expect_err("chained non-braced \\hat must error");
+        assert!(err.message.contains("maximum nesting depth"));
+
+        let chained_sqrt = format!("{}x", r"\sqrt ".repeat(1_000));
+        let err = parse_tex(&chained_sqrt).expect_err("chained non-braced \\sqrt must error");
+        assert!(err.message.contains("maximum nesting depth"));
+
+        clear_inline_tex_parse_cache_on_current_thread();
+        let cached = parse_tex_cached(&nested_braces);
+        assert!(cached.is_err());
+    }
+
+    #[test]
+    fn valid_multi_level_latex_still_parses_within_depth_limit() {
+        let valid_cases = [
+            r"\frac{1}{1 + \frac{1}{1 + \frac{1}{1 + \frac{1}{x}}}}",
+            r"\sqrt[\sqrt[3]{x + 1}]{\frac{a^{b^{c}}}{d_{e_{f}}}}",
+            r"\left(\left(\left(\left(x + 1\right)\right)\right)\right)",
+            r"\begin{pmatrix}\begin{bmatrix}a & b \\ c & d\end{bmatrix} & \frac{1}{2}\end{pmatrix}",
+            r"\hat{\vec{\overline{\mathbf{x}}}}",
+        ];
+        for tex in valid_cases {
+            let parsed = parse_tex(tex);
+            assert!(
+                parsed.is_ok(),
+                "expected valid multi-level LaTeX `{tex}` to parse, got: {parsed:?}"
+            );
+        }
     }
 }
