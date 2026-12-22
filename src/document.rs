@@ -36,6 +36,7 @@ pub(crate) const DIRTY_RECONCILE_DEBOUNCE_SECS: f64 = 0.35;
 pub(crate) const DEFAULT_FRONTMATTER_TEMPLATE: &str = "title: Untitled\ndate: 2026-01-01";
 pub(crate) const MAX_INCREMENTAL_SOURCE_WINDOW_BYTES: usize = 64 * 1024;
 pub(crate) const MERMAID_PREVIEW_DEBOUNCE_SECS: f64 = 0.200;
+pub(crate) const SOURCE_METADATA_DEBOUNCE_SECS: f64 = 0.200;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MermaidPreviewDebounce {
@@ -813,6 +814,8 @@ pub(crate) struct OpenDocument {
     pub(crate) cached_block_text_stats: Vec<DocumentTextStats>,
     pub(crate) cached_text_stats: Cell<DocumentTextStats>,
     pub(crate) cached_source_stats_dirty: Cell<bool>,
+    pub(crate) cached_source_headings_dirty: bool,
+    pub(crate) source_metadata_debounce_at: Option<f64>,
     pub(crate) cached_text_scale: f32,
     pub(crate) cached_dirty: bool,
     pub(crate) cached_source_snapshot: Option<(u64, Arc<str>)>,
@@ -839,6 +842,10 @@ pub(crate) struct OpenDocument {
     full_find_scan_count: usize,
     #[cfg(test)]
     incremental_source_find_scan_count: usize,
+    #[cfg(test)]
+    pub(crate) source_heading_parse_count: usize,
+    #[cfg(test)]
+    pub(crate) source_stats_scan_count: Cell<usize>,
 }
 
 impl OpenDocument {
@@ -925,6 +932,8 @@ impl OpenDocument {
             cached_block_text_stats: Vec::new(),
             cached_text_stats: Cell::new(DocumentTextStats::default()),
             cached_source_stats_dirty: Cell::new(false),
+            cached_source_headings_dirty: false,
+            source_metadata_debounce_at: None,
             cached_text_scale,
             cached_dirty: false,
             cached_source_snapshot: None,
@@ -951,6 +960,10 @@ impl OpenDocument {
             full_find_scan_count: 0,
             #[cfg(test)]
             incremental_source_find_scan_count: 0,
+            #[cfg(test)]
+            source_heading_parse_count: 0,
+            #[cfg(test)]
+            source_stats_scan_count: Cell::new(0),
         };
         match doc.mode {
             DocumentMode::Preview => doc.refresh_block_metadata(),
@@ -966,13 +979,35 @@ impl OpenDocument {
         doc
     }
 
+    fn recompute_source_text_stats(&self) {
+        #[cfg(test)]
+        self.source_stats_scan_count
+            .set(self.source_stats_scan_count.get() + 1);
+        self.cached_text_stats
+            .set(count_text_stats(&self.edit.text));
+        self.cached_source_stats_dirty.set(false);
+    }
+
     pub(crate) fn refresh_source_headings(&mut self) {
+        #[cfg(test)]
+        {
+            self.source_heading_parse_count += 1;
+        }
         let parsed = headings(&self.edit.text);
+        self.cached_source_headings_dirty = false;
         if self.cached_headings != parsed {
             self.cached_heading_keys = parsed.iter().map(|h| h.key.clone()).collect();
             self.cached_headings = parsed;
             self.structure_rev = self.structure_rev.wrapping_add(1);
         }
+    }
+
+    pub(crate) fn refresh_source_headings_if_dirty(&mut self) -> bool {
+        if self.mode != DocumentMode::Source || !self.cached_source_headings_dirty {
+            return false;
+        }
+        self.refresh_source_headings();
+        true
     }
 
     pub(crate) fn source_scroll_y_for_offset(&self, offset: usize) -> f32 {
@@ -1023,12 +1058,72 @@ impl OpenDocument {
     }
 
     pub(crate) fn text_stats(&self) -> DocumentTextStats {
-        if self.mode == DocumentMode::Source && self.cached_source_stats_dirty.get() {
-            self.cached_text_stats
-                .set(count_text_stats(&self.edit.text));
-            self.cached_source_stats_dirty.set(false);
+        if self.mode == DocumentMode::Source
+            && self.cached_source_stats_dirty.get()
+            && self.source_metadata_debounce_at.is_none()
+        {
+            self.recompute_source_text_stats();
         }
         self.cached_text_stats.get()
+    }
+
+    pub(crate) fn schedule_source_metadata_debounce(&mut self, tx: &mut Tx) {
+        if self.mode != DocumentMode::Source
+            || self.edit.text.len() <= INLINE_FINGERPRINT_MAX_BYTES
+            || (!self.cached_source_stats_dirty.get() && !self.cached_source_headings_dirty)
+        {
+            self.source_metadata_debounce_at = None;
+            return;
+        }
+        let due = tx.clock() + SOURCE_METADATA_DEBOUNCE_SECS;
+        self.source_metadata_debounce_at = Some(due);
+        tx.wake_at(due);
+    }
+
+    pub(crate) fn poll_source_metadata_debounce(
+        &mut self,
+        now: f64,
+        outline_visible: bool,
+    ) -> bool {
+        if self.mode != DocumentMode::Source {
+            self.source_metadata_debounce_at = None;
+            return false;
+        }
+        let Some(due) = self.source_metadata_debounce_at else {
+            return false;
+        };
+        if now < due {
+            return false;
+        }
+        self.source_metadata_debounce_at = None;
+        let mut changed = false;
+        if self.cached_source_stats_dirty.get() {
+            self.recompute_source_text_stats();
+            changed = true;
+        }
+        if outline_visible && self.cached_source_headings_dirty {
+            self.refresh_source_headings();
+            changed = true;
+        }
+        changed
+    }
+
+    pub(crate) fn flush_source_metadata(&mut self, include_headings: bool) -> bool {
+        self.source_metadata_debounce_at = None;
+        if self.mode != DocumentMode::Source {
+            self.cached_source_headings_dirty = false;
+            return false;
+        }
+        let mut changed = false;
+        if self.cached_source_stats_dirty.get() {
+            self.recompute_source_text_stats();
+            changed = true;
+        }
+        if include_headings && self.cached_source_headings_dirty {
+            self.refresh_source_headings();
+            changed = true;
+        }
+        changed
     }
 
     pub(crate) fn alloc_block_id(&mut self) -> u64 {
@@ -1474,6 +1569,8 @@ impl OpenDocument {
         self.cached_block_text_stats = metadata.block_text_stats;
         self.cached_text_stats.set(metadata.total_text_stats);
         self.cached_source_stats_dirty.set(false);
+        self.cached_source_headings_dirty = false;
+        self.source_metadata_debounce_at = None;
         if keys_changed {
             self.structure_rev = self.structure_rev.wrapping_add(1);
             self.block_revs.retain(|id, _| self.blocks.contains_id(*id));
@@ -2402,8 +2499,22 @@ impl OpenDocument {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn commit_source_snapshot(&mut self) {
         self.commit_source_snapshot_with_coalesce(true);
+    }
+
+    pub(crate) fn commit_source_snapshot_with_tx(&mut self, tx: &mut Tx) {
+        self.commit_source_snapshot_with_coalesce_and_tx(true, tx);
+    }
+
+    pub(crate) fn commit_source_snapshot_with_coalesce_and_tx(
+        &mut self,
+        coalesce: bool,
+        tx: &mut Tx,
+    ) {
+        self.commit_source_snapshot_with_coalesce(coalesce);
+        self.schedule_source_metadata_debounce(tx);
     }
 
     pub(crate) fn commit_source_snapshot_with_coalesce(&mut self, coalesce: bool) {
@@ -2820,6 +2931,7 @@ impl OpenDocument {
         self.cached_preview_snapshot = None;
         match target_mode {
             DocumentMode::Source => {
+                self.source_metadata_debounce_at = None;
                 if markdown.len() <= INLINE_FINGERPRINT_MAX_BYTES {
                     self.cached_text_stats.set(count_text_stats(&markdown));
                     self.cached_source_stats_dirty.set(false);
@@ -3151,6 +3263,12 @@ impl OpenDocument {
                 self.refresh_block_metadata();
             }
         } else {
+            self.source_metadata_debounce_at = None;
+            if self.edit.text.len() <= INLINE_FINGERPRINT_MAX_BYTES {
+                self.recompute_source_text_stats();
+            } else {
+                self.cached_source_stats_dirty.set(true);
+            }
             self.refresh_source_headings();
         }
         self.restore_focus_anchor(target_focus, tx);
@@ -3208,6 +3326,7 @@ impl OpenDocument {
         self.pending_edit_snapshot = None;
         self.pending_source_snapshot = None;
         self.cached_source_snapshot = None;
+        self.source_metadata_debounce_at = None;
         self.cached_preview_snapshot = None;
         if text.len() <= INLINE_FINGERPRINT_MAX_BYTES {
             self.cached_text_stats.set(count_text_stats(&text));
@@ -3313,6 +3432,8 @@ impl OpenDocument {
         self.pending_edit_snapshot = None;
         self.pending_source_snapshot = None;
         self.cached_source_snapshot = None;
+        self.source_metadata_debounce_at = None;
+        self.cached_source_headings_dirty = false;
         self.cached_preview_snapshot = None;
         let text = std::mem::take(&mut self.edit.text);
         self.edit = TextEdit::new("");
@@ -3406,14 +3527,16 @@ impl OpenDocument {
     fn mark_source_modified_without_find_sync(&mut self) {
         self.copied_block = None;
         if self.edit.text.len() <= INLINE_FINGERPRINT_MAX_BYTES {
-            self.cached_text_stats
-                .set(count_text_stats(&self.edit.text));
-            self.cached_source_stats_dirty.set(false);
+            self.recompute_source_text_stats();
+            self.cached_source_headings_dirty = false;
+            self.source_metadata_debounce_at = None;
+            self.edit_rev = self.edit_rev.wrapping_add(1);
+            self.refresh_source_headings();
         } else {
             self.cached_source_stats_dirty.set(true);
+            self.cached_source_headings_dirty = true;
+            self.edit_rev = self.edit_rev.wrapping_add(1);
         }
-        self.edit_rev = self.edit_rev.wrapping_add(1);
-        self.refresh_source_headings();
         self.refresh_dirty_after_edit();
     }
 
@@ -6081,6 +6204,7 @@ impl OpenDocument {
                     self.edit = TextEdit::new(out);
                     self.pending_source_snapshot = None;
                     self.mark_source_modified();
+                    self.schedule_source_metadata_debounce(tx);
                     self.history.push(history::HistoryEntry {
                         before_rev,
                         after_rev: self.edit_rev,
@@ -6295,6 +6419,7 @@ impl OpenDocument {
         self.clear_layout_caches();
         self.block_revs.clear();
         self.mermaid_preview_debounce.clear();
+        self.source_metadata_debounce_at = None;
         self.active_heading = None;
 
         let retired = match prepared.body {
@@ -6305,6 +6430,7 @@ impl OpenDocument {
                 } else {
                     self.cached_source_stats_dirty.set(true);
                 }
+                self.cached_source_headings_dirty = true;
                 self.edit = edit;
                 let old_blocks = std::mem::replace(&mut self.blocks, BlockStore::empty());
                 self.cached_text_scale = target_scale;
@@ -6332,6 +6458,7 @@ impl OpenDocument {
                 self.next_block_id = self.next_block_id.max(next_block_id);
                 self.cached_text_stats.set(metadata.total_text_stats);
                 self.cached_source_stats_dirty.set(false);
+                self.cached_source_headings_dirty = false;
                 let retired = RetiredReloadData {
                     _blocks: old_blocks,
                     _headings: std::mem::replace(&mut self.cached_headings, metadata.headings),
