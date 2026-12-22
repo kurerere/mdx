@@ -649,6 +649,23 @@ pub(crate) fn outline_panel(s: &State, width: f32, body_w: f32, lang: Language, 
                                                         }
                                                         return;
                                                     }
+                                                    if doc.mode == DocumentMode::Split {
+                                                        let now = tx.clock();
+                                                        doc.lock_split_scroll(
+                                                            ScrollOrigin::Source,
+                                                            now,
+                                                        );
+                                                        if let Some(offset) = doc
+                                                            .cached_headings
+                                                            .iter()
+                                                            .find(|h| h.key == key_for_state)
+                                                            .map(|h| h.offset)
+                                                        {
+                                                            doc.source_scroll_y = doc
+                                                                .source_scroll_y_for_offset(offset);
+                                                            doc.jump_to_source_offset(offset, tx);
+                                                        }
+                                                    }
                                                 }
                                                 tx.scroll_key_to(key.clone(), 24.0);
                                             },

@@ -212,6 +212,18 @@ pub fn sanitize_auto_save_interval_secs(secs: u64) -> u64 {
     }
 }
 
+pub const SPLIT_RATIO_DEFAULT: f32 = 0.5;
+pub const SPLIT_RATIO_MIN: f32 = 0.15;
+pub const SPLIT_RATIO_MAX: f32 = 0.85;
+
+pub fn sanitize_split_ratio(ratio: f32) -> f32 {
+    if !ratio.is_finite() {
+        SPLIT_RATIO_DEFAULT
+    } else {
+        ratio.clamp(SPLIT_RATIO_MIN, SPLIT_RATIO_MAX)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PersistedConfig {
@@ -222,6 +234,7 @@ pub struct PersistedConfig {
     pub text_scale: f32,
     pub shortcuts: ShortcutConfig,
     pub outline_width: f32,
+    pub split_ratio: f32,
     pub sidebar_mode: SidebarMode,
     pub window_width: Option<f32>,
     pub window_height: Option<f32>,
@@ -244,6 +257,7 @@ impl Default for PersistedConfig {
             text_scale: TEXT_SCALE_DEFAULT,
             shortcuts: ShortcutConfig::default(),
             outline_width: 236.0,
+            split_ratio: SPLIT_RATIO_DEFAULT,
             sidebar_mode: SidebarMode::default(),
             window_width: None,
             window_height: None,
@@ -2314,6 +2328,7 @@ mod tests {
                 ..ShortcutConfig::default()
             },
             outline_width: 312.0,
+            split_ratio: 0.42,
             sidebar_mode: SidebarMode::Files,
             window_width: Some(1440.0),
             window_height: Some(900.0),

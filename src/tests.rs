@@ -15311,7 +15311,9 @@ let c = 3;
                 PreparedReloadBody::Preview { text_scale, .. } => {
                     assert!((text_scale - 1.0).abs() < 1e-6);
                 }
-                PreparedReloadBody::Source { .. } => panic!("expected preview reload"),
+                PreparedReloadBody::Source { .. } | PreparedReloadBody::Split { .. } => {
+                    panic!("expected preview reload")
+                }
             }
         }
 
@@ -35699,5 +35701,540 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             vec![id_b, id_c],
             "completing K distinct images should trigger O(K) visible image memo rebuilds"
         );
+    }
+
+    #[test]
+    fn split_mode_toggle_button_and_shortcut_round_trip() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(
+                    "# Title\n\nHello **split** world.\n".to_owned(),
+                    PathBuf::from("split-test.md"),
+                ),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.active_document().unwrap().mode,
+            DocumentMode::Preview
+        );
+
+        // Click split-toggle to enter Split mode.
+        click(&mut rt, "split-toggle");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.active_document().unwrap().mode,
+            DocumentMode::Split
+        );
+
+        let split_pane = element_info(&rt, "split-pane");
+        let source_pane = element_info(&rt, "split-source-pane");
+        let divider = element_info(&rt, "split-divider");
+        let preview_pane = element_info(&rt, "split-preview-pane");
+        assert!(rt.find("split-preview-readonly-shield").is_some());
+        assert!(split_pane.rect[2] > 0.0);
+        assert!(source_pane.rect[2] >= crate::ui::SPLIT_MIN_PANE_WIDTH - 1.0);
+        assert!(preview_pane.rect[2] >= crate::ui::SPLIT_MIN_PANE_WIDTH - 1.0);
+        assert!(source_pane.rect[0] + source_pane.rect[2] <= divider.rect[0] + 1.0);
+        assert!(divider.rect[0] + divider.rect[2] <= preview_pane.rect[0] + 1.0);
+
+        let tree = rt.accessibility_json();
+        let split_btn_node = find_a11y_node(&tree, "split-toggle").expect("split-toggle a11y node");
+        assert!(a11y_states(split_btn_node).contains(&"checked"));
+
+        // Press ToggleSplit shortcut (mod+\) to exit back to Preview.
+        let mod_mods = Mods {
+            cmd: cfg!(target_os = "macos"),
+            ctrl: !cfg!(target_os = "macos"),
+            ..Mods::default()
+        };
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("\\".into()),
+                mods: mod_mods,
+            },
+        ));
+        assert_eq!(
+            rt.state.active_document().unwrap().mode,
+            DocumentMode::Preview
+        );
+
+        // Switch to Source, then press ToggleSplit to enter Split from Source.
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("/".into()),
+                mods: mod_mods,
+            },
+        ));
+        assert_eq!(
+            rt.state.active_document().unwrap().mode,
+            DocumentMode::Source
+        );
+
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("\\".into()),
+                mods: mod_mods,
+            },
+        ));
+        assert_eq!(
+            rt.state.active_document().unwrap().mode,
+            DocumentMode::Split
+        );
+        assert!(rt.state.active_document().unwrap().blocks.len() >= 2);
+
+        // Clicking mode-toggle from Split exits to Preview.
+        click(&mut rt, "mode-toggle");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.active_document().unwrap().mode,
+            DocumentMode::Preview
+        );
+    }
+
+    #[test]
+    fn split_mode_live_preview_inline_and_debounced_updates_keep_source_focus() {
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new(
+                    "# Hello\n\nBody text.\n".to_owned(),
+                    DocumentOrigin::Untitled,
+                ),
+            )];
+            s.active = 0;
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split_with_tx(tx);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("input"));
+
+        // Small document: edits update preview inline immediately without losing source focus.
+        let initial_len = rt.state.active_document().unwrap().edit.text.len();
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.edit.set_caret(initial_len);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        for ch in "\n## Second".chars() {
+            let key = if ch == '\n' {
+                Key::Enter
+            } else {
+                Key::Text(ch.to_string())
+            };
+            rt.key(KeyEvent {
+                key,
+                mods: Mods::default(),
+            });
+        }
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(focused_key(&rt).as_deref(), Some("input"));
+        {
+            let doc = rt.state.active_document().unwrap();
+            assert!(doc.edit.text.contains("## Second"));
+            assert!(!doc.split_preview_dirty);
+            assert!(doc.blocks.to_markdown().contains("## Second"));
+            assert!(doc.is_dirty());
+        }
+
+        // Undo updates both source buffer and preview blocks.
+        let mod_mods = Mods {
+            cmd: cfg!(target_os = "macos"),
+            ctrl: !cfg!(target_os = "macos"),
+            ..Mods::default()
+        };
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("z".into()),
+                mods: mod_mods,
+            },
+        );
+        rt.frame(1.0 / 60.0);
+        {
+            let doc = rt.state.active_document().unwrap();
+            assert!(!doc.edit.text.contains("## Second"));
+            assert!(!doc.blocks.to_markdown().contains("## Second"));
+        }
+
+        // Large document (> INLINE_FINGERPRINT_MAX_BYTES): uses 200ms debounce.
+        let mut large_md = String::from("# Large Doc\n\n");
+        while large_md.len() <= crate::document::INLINE_FINGERPRINT_MAX_BYTES + 1024 {
+            large_md.push_str("Paragraph line for large document split debounce test.\n\n");
+        }
+        rt.update(|s, tx| {
+            s.tabs = vec![Tab::document(
+                2,
+                OpenDocument::new(large_md, DocumentOrigin::Untitled),
+            )];
+            s.active = 0;
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split_with_tx(tx);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            doc.edit.text.push_str("\n## Debounced Heading\n");
+            doc.schedule_split_preview_sync(Some(tx));
+        });
+        {
+            let doc = rt.state.active_document().unwrap();
+            assert!(doc.split_preview_dirty);
+            assert!(doc.split_preview_debounce_at.is_some());
+            assert!(!doc.blocks.to_markdown().contains("Debounced Heading"));
+        }
+
+        // Advance less than 200ms: still pending.
+        rt.frame(0.05);
+        rt.update(|s, tx| {
+            let _ = s.poll_split_preview_debounces(tx.clock());
+        });
+        assert!(rt.state.active_document().unwrap().split_preview_dirty);
+
+        // Advance past 200ms debounce: preview syncs cleanly.
+        rt.frame(0.25);
+        rt.update(|s, tx| {
+            let _ = s.poll_split_preview_debounces(tx.clock());
+        });
+        {
+            let doc = rt.state.active_document().unwrap();
+            assert!(!doc.split_preview_dirty);
+            assert!(doc.split_preview_debounce_at.is_none());
+            assert!(doc.blocks.to_markdown().contains("Debounced Heading"));
+        }
+    }
+
+    #[test]
+    fn split_mode_divider_resize_keyboard_double_click_narrow_fallback_and_persistence() {
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new(
+                    "# Split Resize\n\nContent.\n".to_owned(),
+                    DocumentOrigin::Untitled,
+                ),
+            )];
+            s.active = 0;
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split_with_tx(tx);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        assert!((rt.state.split_ratio - crate::settings::SPLIT_RATIO_DEFAULT).abs() < 1e-4);
+
+        // Separator a11y role (Rune maps interactive "separator" to AccessKit "splitter") and keyboard resizing.
+        let tree = rt.accessibility_json();
+        let sep =
+            find_a11y_node(&tree, "split-resize-handle").expect("split-resize-handle a11y node");
+        assert_eq!(sep["role"], "splitter");
+
+        rt.update(|_, tx| tx.focus("split-resize-handle", true));
+        rt.frame(1.0 / 60.0);
+
+        rt.key(KeyEvent {
+            key: Key::Right,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        let ratio_after_right = rt.state.split_ratio;
+        assert!(ratio_after_right > 0.5);
+
+        rt.key(KeyEvent {
+            key: Key::Left,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!((rt.state.split_ratio - 0.5).abs() < 0.02);
+
+        rt.key(KeyEvent {
+            key: Key::Home,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        let source_min = element_info(&rt, "split-source-pane");
+        let preview_max = element_info(&rt, "split-preview-pane");
+        assert!(source_min.rect[2] >= crate::ui::SPLIT_MIN_PANE_WIDTH - 1.0);
+        assert!(preview_max.rect[2] >= crate::ui::SPLIT_MIN_PANE_WIDTH - 1.0);
+
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        let source_max = element_info(&rt, "split-source-pane");
+        let preview_min = element_info(&rt, "split-preview-pane");
+        assert!(source_max.rect[2] >= crate::ui::SPLIT_MIN_PANE_WIDTH - 1.0);
+        assert!(preview_min.rect[2] >= crate::ui::SPLIT_MIN_PANE_WIDTH - 1.0);
+
+        // Enter resets split ratio to 0.5.
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!((rt.state.split_ratio - 0.5).abs() < 1e-4);
+
+        // Pointer drag and double-click reset.
+        let div = element_info(&rt, "split-resize-handle");
+        let cx = div.rect[0] + div.rect[2] * 0.5;
+        let cy = div.rect[1] + div.rect[3] * 0.5;
+        rt.pointer_down(cx, cy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(cx + 120.0, cy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(cx + 120.0, cy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.split_ratio > 0.55);
+
+        let div_moved = element_info(&rt, "split-resize-handle");
+        let mx = div_moved.rect[0] + div_moved.rect[2] * 0.5;
+        let my = div_moved.rect[1] + div_moved.rect[3] * 0.5;
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        rt.frame(1.0 / 60.0);
+        assert!((rt.state.split_ratio - 0.5).abs() < 1e-4);
+
+        // Narrow viewport (< 560px) falls back to Source-only while preserving DocumentMode::Split.
+        let mut narrow_state = State::default();
+        narrow_state.appearance.language = Language::En;
+        narrow_state.open_document_in_tab(OpenDocument::new(
+            TEST_SAMPLE.to_owned(),
+            DocumentOrigin::Untitled,
+        ));
+        let mut narrow_rt = Runtime::new(
+            narrow_state,
+            view,
+            (520.0, 600.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        narrow_rt.update(|s, tx| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split_with_tx(tx);
+            }
+        });
+        narrow_rt.frame(1.0 / 60.0);
+        assert_eq!(
+            narrow_rt.state.active_document().unwrap().mode,
+            DocumentMode::Split
+        );
+        assert!(narrow_rt.find("split-divider").is_none());
+        assert!(narrow_rt.find("split-preview-pane").is_none());
+        assert!(narrow_rt.find("input").is_some());
+
+        // Sanitization & PersistedConfig default.
+        assert_eq!(
+            crate::settings::sanitize_split_ratio(f32::NAN),
+            crate::settings::SPLIT_RATIO_DEFAULT
+        );
+        assert_eq!(
+            crate::settings::sanitize_split_ratio(0.01),
+            crate::settings::SPLIT_RATIO_MIN
+        );
+        assert_eq!(
+            crate::settings::sanitize_split_ratio(0.99),
+            crate::settings::SPLIT_RATIO_MAX
+        );
+    }
+
+    #[test]
+    fn split_mode_preview_is_read_only_and_does_not_steal_source_focus() {
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new(
+                    "# Read Only\n\nParagraph text.\n".to_owned(),
+                    DocumentOrigin::Untitled,
+                ),
+            )];
+            s.active = 0;
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split_with_tx(tx);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.find("append-block-area").is_none());
+        assert!(rt.find("split-preview-readonly-shield").is_some());
+        assert_eq!(focused_key(&rt).as_deref(), Some("input"));
+
+        let before_text = rt.state.active_document().unwrap().edit.text.clone();
+        let shield = element_info(&rt, "split-preview-readonly-shield");
+        rt.pointer_down(shield.rect[0] + shield.rect[2] * 0.5, shield.rect[1] + 40.0);
+        rt.pointer_up(shield.rect[0] + shield.rect[2] * 0.5, shield.rect[1] + 40.0);
+        rt.frame(1.0 / 60.0);
+
+        let doc = rt.state.active_document().unwrap();
+        assert_eq!(doc.focused_block, None);
+        assert_eq!(doc.edit.text, before_text);
+        assert!(!doc.is_dirty());
+    }
+
+    #[test]
+    fn split_mode_bidirectional_scroll_sync_and_origin_lock_prevent_oscillation() {
+        let mut md = String::new();
+        for i in 1..=40 {
+            md.push_str(&format!(
+                "# Section {i}\n\nParagraph content for section {i} with enough lines.\n\n"
+            ));
+        }
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new(md, DocumentOrigin::Untitled),
+            )];
+            s.active = 0;
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split_with_tx(tx);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Source -> Preview sync maps a deep source scroll to preview and sets Source lock.
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            assert!(doc.sync_preview_scroll_from_source(400.0, 10.0, tx));
+            assert!(doc.is_split_scroll_locked_by(ScrollOrigin::Source, 10.05));
+            // While locked by Source (within 150ms), Preview -> Source must NOT fire.
+            assert!(!doc.sync_source_scroll_from_preview(10.05, tx));
+
+            // After lock expires (> 150ms), Preview -> Source maps back and locks Preview.
+            doc.canvas_y = -500.0;
+            assert!(doc.sync_source_scroll_from_preview(10.30, tx));
+            assert!(doc.source_scroll_y > 0.0);
+            assert!(doc.is_split_scroll_locked_by(ScrollOrigin::Preview, 10.35));
+
+            // While locked by Preview, Source -> Preview must NOT fire.
+            assert!(!doc.sync_preview_scroll_from_source(100.0, 10.35, tx));
+        });
+    }
+
+    #[test]
+    fn split_mode_outline_jump_find_replace_reload_and_session_restore() {
+        let mut md = String::from("# Intro\n\nAlpha beta alpha.\n\n");
+        for i in 1..=25 {
+            md.push_str(&format!("Paragraph {i} filler text.\n\n"));
+        }
+        md.push_str("## Target Heading\n\nTail alpha text.\n\n");
+        for i in 1..=25 {
+            md.push_str(&format!("Trailing paragraph {i} filler text.\n\n"));
+        }
+
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.appearance.language = Language::En;
+            s.sidebar_open = true;
+            s.sidebar_mode = crate::folder_tree::SidebarMode::Outline;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new(md.clone(), DocumentOrigin::Untitled),
+            )];
+            s.active = 0;
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split_with_tx(tx);
+            }
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        // 1. Outline heading jump moves source caret to target heading offset and updates active_heading.
+        let target_heading = rt
+            .state
+            .active_document()
+            .unwrap()
+            .cached_headings
+            .iter()
+            .find(|h| h.text == "Target Heading")
+            .cloned()
+            .expect("Target Heading in outline");
+        assert!(target_heading.offset > 0);
+        click(&mut rt, &format!("outline-row-{}", target_heading.key));
+        rt.frame(1.0 / 60.0);
+        {
+            let doc = rt.state.active_document().unwrap();
+            assert_eq!(
+                doc.active_heading.as_deref(),
+                Some(target_heading.key.as_str())
+            );
+            assert_eq!(doc.edit.focus, target_heading.offset);
+        }
+
+        // 2. Find & Replace updates both source buffer and preview blocks.
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            doc.open_find_replace(true, tx);
+            doc.find_replace.query.text = "alpha".to_owned();
+            doc.find_replace.replacement.text = "omega".to_owned();
+            doc.refresh_find_matches();
+            doc.replace_all_matches(tx);
+        });
+        rt.frame(1.0 / 60.0);
+        {
+            let doc = rt.state.active_document().unwrap();
+            assert!(doc.edit.text.contains("omega"));
+            assert!(!doc.edit.text.contains("alpha"));
+            assert!(doc.blocks.to_markdown().contains("omega"));
+            assert!(!doc.blocks.to_markdown().contains("alpha"));
+        }
+
+        // 3. Reload in Split mode updates both edit.text and blocks.
+        let prepared = PreparedReload::from_contents(
+            "# Reloaded\n\nFresh content.\n".to_owned(),
+            DocumentMode::Split,
+            1,
+            1.0,
+        );
+        assert!(matches!(prepared.body, PreparedReloadBody::Split { .. }));
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.apply_prepared_reload_for_scale(prepared, 1.0);
+        });
+        {
+            let doc = rt.state.active_document().unwrap();
+            assert_eq!(doc.mode, DocumentMode::Split);
+            assert!(doc.edit.text.contains("# Reloaded"));
+            assert!(doc.blocks.to_markdown().contains("# Reloaded"));
+            assert!(!doc.is_dirty());
+        }
+
+        // 4. Session persistence & restore preserves DocumentMode::Split.
+        let persisted: crate::session::PersistedDocumentMode = DocumentMode::Split.into();
+        assert_eq!(persisted, crate::session::PersistedDocumentMode::Split);
+        let restored_mode: DocumentMode = persisted.into();
+        assert_eq!(restored_mode, DocumentMode::Split);
+
+        let mut restored_doc = OpenDocument::new(
+            "# Restored\n\nSplit tab.\n".to_owned(),
+            DocumentOrigin::Untitled,
+        );
+        restored_doc.set_mode_for_restore(restored_mode);
+        assert_eq!(restored_doc.mode, DocumentMode::Split);
+        assert!(restored_doc.edit.text.contains("# Restored"));
+        assert!(restored_doc.blocks.to_markdown().contains("# Restored"));
     }
 }

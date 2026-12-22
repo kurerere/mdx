@@ -4,7 +4,7 @@ use crate::app::*;
 use crate::document::*;
 use crate::i18n;
 use crate::i18n::{Language, strings, tab_words};
-use crate::input::toggle_document_mode;
+use crate::input::{toggle_document_mode, toggle_split_mode};
 use crate::settings::SETTINGS_ICON;
 use crate::shortcuts::ShortcutAction;
 use crate::ui::*;
@@ -683,6 +683,45 @@ pub(crate) fn mode_toggle(s: &State, document: &OpenDocument, lang: Language, k:
     accessible_toggle_button(button, label, source_mode, true, k, toggle_document_mode)
 }
 
+pub(crate) fn split_toggle(s: &State, document: &OpenDocument, lang: Language, k: &Kit) -> El {
+    let t = strings(lang);
+    let c = &k.c;
+    let split_mode = document.mode == DocumentMode::Split;
+    let label = t.split;
+    let fill = if split_mode {
+        c.layer_02
+    } else {
+        k.alpha(c.bg_base, 0.92)
+    };
+    let border = control_border(k);
+    let mut button = row()
+        .key("split-toggle")
+        .help(label)
+        .help_side(Side::Left)
+        .w(32.0)
+        .h(32.0)
+        .center()
+        .radius(8.0)
+        .fill(fill)
+        .border(1.0, border)
+        .hover(c.hover)
+        .press(c.pressed)
+        .child(
+            icon(&SPLIT_VIEW_ICON, 16.0)
+                .color(if split_mode {
+                    c.text_base
+                } else {
+                    c.icon_muted
+                })
+                .a11y_hidden(),
+        );
+    let help_keys = s.shortcuts.help_keys(ShortcutAction::ToggleSplit);
+    if !help_keys.is_empty() {
+        button = button.help_keys(help_keys);
+    }
+    accessible_toggle_button(button, label, split_mode, true, k, toggle_split_mode)
+}
+
 pub(crate) fn word_count_pill(document: &OpenDocument, lang: Language, k: &Kit) -> El {
     let c = &k.c;
     let stats = document.text_stats();
@@ -939,6 +978,7 @@ pub(crate) fn document_action_rail(
         .key("document-action-rail")
         .pin(None, Some(48.0), Some(14.0), None)
         .gap(6.0)
+        .child(split_toggle(s, document, lang, k))
         .child(find_btn)
         .child(save_btn)
         .child(reload_btn)

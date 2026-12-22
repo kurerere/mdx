@@ -37,6 +37,20 @@ pub(crate) const DEFAULT_FRONTMATTER_TEMPLATE: &str = "title: Untitled\ndate: 20
 pub(crate) const MAX_INCREMENTAL_SOURCE_WINDOW_BYTES: usize = 64 * 1024;
 pub(crate) const MERMAID_PREVIEW_DEBOUNCE_SECS: f64 = 0.200;
 pub(crate) const SOURCE_METADATA_DEBOUNCE_SECS: f64 = 0.200;
+pub(crate) const SPLIT_PREVIEW_DEBOUNCE_SECS: f64 = 0.200;
+pub(crate) const SPLIT_SCROLL_LOCK_SECS: f64 = 0.150;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScrollOrigin {
+    Source,
+    Preview,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SplitScrollLock {
+    pub(crate) origin: ScrollOrigin,
+    pub(crate) expires_at: f64,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MermaidPreviewDebounce {
@@ -127,6 +141,19 @@ pub(crate) fn open_link(s: &mut State, raw_url: &str, tx: &mut Tx) -> bool {
 pub(crate) enum DocumentMode {
     Preview,
     Source,
+    Split,
+}
+
+impl DocumentMode {
+    #[inline]
+    pub(crate) const fn uses_source_buffer(self) -> bool {
+        matches!(self, Self::Source | Self::Split)
+    }
+
+    #[inline]
+    pub(crate) const fn shows_preview(self) -> bool {
+        matches!(self, Self::Preview | Self::Split)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -423,6 +450,13 @@ pub(crate) enum PreparedReloadBody {
         metadata: BlockMetadata,
         text_scale: f32,
     },
+    Split {
+        edit: Box<TextEdit>,
+        blocks: BlockStore,
+        next_block_id: u64,
+        metadata: BlockMetadata,
+        text_scale: f32,
+    },
 }
 
 pub(crate) const DISK_METADATA_RECENCY_GUARD: std::time::Duration =
@@ -591,6 +625,18 @@ impl PreparedReload {
                 let blocks = BlockStore::from_markdown(contents, &mut next_block_id);
                 let metadata = compute_block_metadata(&blocks, text_scale);
                 PreparedReloadBody::Preview {
+                    blocks,
+                    next_block_id,
+                    metadata,
+                    text_scale,
+                }
+            }
+            DocumentMode::Split => {
+                let mut next_block_id = start_block_id;
+                let blocks = BlockStore::from_markdown(contents.clone(), &mut next_block_id);
+                let metadata = compute_block_metadata(&blocks, text_scale);
+                PreparedReloadBody::Split {
+                    edit: Box::new(TextEdit::new(contents)),
                     blocks,
                     next_block_id,
                     metadata,
@@ -891,6 +937,11 @@ pub(crate) struct OpenDocument {
     pub(crate) cached_source_stats_dirty: Cell<bool>,
     pub(crate) cached_source_headings_dirty: bool,
     pub(crate) source_metadata_debounce_at: Option<f64>,
+    pub(crate) split_preview_dirty: bool,
+    pub(crate) split_preview_debounce_at: Option<f64>,
+    pub(crate) source_scroll_y: f32,
+    pub(crate) source_scroll_origin_y: Option<f32>,
+    pub(crate) split_scroll_lock: Option<SplitScrollLock>,
     pub(crate) cached_text_scale: f32,
     pub(crate) cached_dirty: bool,
     pub(crate) cached_source_snapshot: Option<(u64, Arc<str>)>,
@@ -953,6 +1004,10 @@ impl OpenDocument {
                 TextEdit::new(""),
                 BlockStore::from_markdown(contents, &mut next_block_id),
             ),
+            DocumentMode::Split => (
+                TextEdit::new(contents.clone()),
+                BlockStore::from_markdown(contents, &mut next_block_id),
+            ),
         };
         let mut doc = Self {
             edit,
@@ -1009,6 +1064,11 @@ impl OpenDocument {
             cached_source_stats_dirty: Cell::new(false),
             cached_source_headings_dirty: false,
             source_metadata_debounce_at: None,
+            split_preview_dirty: false,
+            split_preview_debounce_at: None,
+            source_scroll_y: 0.0,
+            source_scroll_origin_y: None,
+            split_scroll_lock: None,
             cached_text_scale,
             cached_dirty: false,
             cached_source_snapshot: None,
@@ -1042,6 +1102,10 @@ impl OpenDocument {
         };
         match doc.mode {
             DocumentMode::Preview => doc.refresh_block_metadata(),
+            DocumentMode::Split => {
+                doc.refresh_block_metadata();
+                doc.refresh_split_heading_offsets();
+            }
             DocumentMode::Source => {
                 doc.refresh_source_headings();
                 if doc.edit.text.len() <= INLINE_FINGERPRINT_MAX_BYTES {
@@ -1077,7 +1141,170 @@ impl OpenDocument {
         }
     }
 
+    pub(crate) fn refresh_split_heading_offsets(&mut self) {
+        if self.mode != DocumentMode::Split || self.cached_headings.is_empty() {
+            return;
+        }
+        let parsed = parse_headings(&self.edit.text);
+        for (heading, src) in self.cached_headings.iter_mut().zip(parsed.iter()) {
+            heading.offset = src.offset;
+        }
+    }
+
+    pub(crate) fn sync_split_preview_now(&mut self) {
+        if self.mode != DocumentMode::Split {
+            self.split_preview_dirty = false;
+            self.split_preview_debounce_at = None;
+            return;
+        }
+        self.blocks = BlockStore::from_markdown(self.edit.text.clone(), &mut self.next_block_id);
+        self.clear_layout_caches();
+        self.refresh_block_metadata();
+        self.refresh_split_heading_offsets();
+        self.split_preview_dirty = false;
+        self.split_preview_debounce_at = None;
+        self.cached_preview_snapshot = None;
+    }
+
+    pub(crate) fn schedule_split_preview_sync(&mut self, tx: Option<&mut Tx>) {
+        if self.mode != DocumentMode::Split {
+            self.split_preview_dirty = false;
+            self.split_preview_debounce_at = None;
+            return;
+        }
+        if self.edit.text.len() <= INLINE_FINGERPRINT_MAX_BYTES {
+            self.sync_split_preview_now();
+            return;
+        }
+        self.split_preview_dirty = true;
+        if let Some(tx) = tx {
+            let due = tx.clock() + SPLIT_PREVIEW_DEBOUNCE_SECS;
+            self.split_preview_debounce_at = Some(due);
+            tx.wake_at(due);
+        }
+    }
+
+    pub(crate) fn poll_split_preview_debounce(&mut self, now: f64) -> bool {
+        if self.mode != DocumentMode::Split {
+            self.split_preview_dirty = false;
+            self.split_preview_debounce_at = None;
+            return false;
+        }
+        let Some(due) = self.split_preview_debounce_at else {
+            return false;
+        };
+        if now < due {
+            return false;
+        }
+        self.split_preview_debounce_at = None;
+        if self.split_preview_dirty {
+            self.sync_split_preview_now();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn source_offset_for_scroll_y(&self, scroll_y: f32) -> usize {
+        if self.edit.text.is_empty() || scroll_y <= 0.0 {
+            return 0;
+        }
+        let line_px = crate::ui::kit_with_scale(false, self.cached_text_scale)
+            .ty
+            .mono
+            .line_px()
+            .max(1.0);
+        let target_line = ((scroll_y + 24.0) / line_px).floor().max(0.0) as usize;
+        if target_line == 0 {
+            return 0;
+        }
+        let mut line = 0usize;
+        for (idx, b) in self.edit.text.bytes().enumerate() {
+            if b == b'\n' {
+                line += 1;
+                if line == target_line {
+                    return (idx + 1).min(self.edit.text.len());
+                }
+            }
+        }
+        self.edit.text.len()
+    }
+
+    pub(crate) fn preview_scroll_y_for_block(&self, block_idx: usize) -> f32 {
+        let clamped = block_idx.min(self.cached_row_offsets.len().saturating_sub(1));
+        self.cached_row_offsets
+            .get(clamped)
+            .copied()
+            .unwrap_or(0.0)
+            .max(0.0)
+    }
+
+    pub(crate) fn lock_split_scroll(&mut self, origin: ScrollOrigin, now: f64) {
+        self.split_scroll_lock = Some(SplitScrollLock {
+            origin,
+            expires_at: now + SPLIT_SCROLL_LOCK_SECS,
+        });
+    }
+
+    pub(crate) fn is_split_scroll_locked_by(&self, other: ScrollOrigin, now: f64) -> bool {
+        self.split_scroll_lock
+            .is_some_and(|lock| lock.origin == other && now < lock.expires_at)
+    }
+
+    pub(crate) fn sync_preview_scroll_from_source(
+        &mut self,
+        scroll_y: f32,
+        now: f64,
+        tx: &mut Tx,
+    ) -> bool {
+        if self.mode != DocumentMode::Split || self.blocks.is_empty() {
+            return false;
+        }
+        if (self.source_scroll_y - scroll_y).abs() <= 1.0 {
+            return false;
+        }
+        self.source_scroll_y = scroll_y;
+        if self.is_split_scroll_locked_by(ScrollOrigin::Preview, now) {
+            return false;
+        }
+        let offset = self.source_offset_for_scroll_y(scroll_y);
+        let block_idx = self
+            .blocks
+            .map_source_offset_to_block(offset)
+            .map_or(0, |(idx, _, _)| idx);
+        let target_y = self.preview_scroll_y_for_block(block_idx);
+        self.lock_split_scroll(ScrollOrigin::Source, now);
+        tx.scroll_to_y("document-scroll", target_y);
+        true
+    }
+
+    pub(crate) fn sync_source_scroll_from_preview(&mut self, now: f64, tx: &mut Tx) -> bool {
+        if self.mode != DocumentMode::Split || self.blocks.is_empty() {
+            return false;
+        }
+        if self.is_split_scroll_locked_by(ScrollOrigin::Source, now) {
+            return false;
+        }
+        let block_idx = self.preview_top_visible_block_index().unwrap_or(0);
+        let (_, mapped_offset) = self
+            .blocks
+            .to_markdown_with_target_offset(Some(block_idx), None);
+        let offset = mapped_offset.unwrap_or(0);
+        let target_y = self.source_scroll_y_for_offset(offset);
+        self.source_scroll_y = target_y;
+        self.lock_split_scroll(ScrollOrigin::Preview, now);
+        tx.scroll_to_y("source-scroll", target_y);
+        true
+    }
+
     pub(crate) fn refresh_source_headings_if_dirty(&mut self) -> bool {
+        if self.mode == DocumentMode::Split {
+            if self.split_preview_dirty {
+                self.sync_split_preview_now();
+                return true;
+            }
+            return false;
+        }
         if self.mode != DocumentMode::Source || !self.cached_source_headings_dirty {
             return false;
         }
@@ -1133,7 +1360,7 @@ impl OpenDocument {
     }
 
     pub(crate) fn text_stats(&self) -> DocumentTextStats {
-        if self.mode == DocumentMode::Source
+        if self.mode.uses_source_buffer()
             && self.cached_source_stats_dirty.get()
             && self.source_metadata_debounce_at.is_none()
         {
@@ -1143,7 +1370,7 @@ impl OpenDocument {
     }
 
     pub(crate) fn schedule_source_metadata_debounce(&mut self, tx: &mut Tx) {
-        if self.mode != DocumentMode::Source
+        if !self.mode.uses_source_buffer()
             || self.edit.text.len() <= INLINE_FINGERPRINT_MAX_BYTES
             || (!self.cached_source_stats_dirty.get() && !self.cached_source_headings_dirty)
         {
@@ -1160,7 +1387,7 @@ impl OpenDocument {
         now: f64,
         outline_visible: bool,
     ) -> bool {
-        if self.mode != DocumentMode::Source {
+        if !self.mode.uses_source_buffer() {
             self.source_metadata_debounce_at = None;
             return false;
         }
@@ -1177,7 +1404,12 @@ impl OpenDocument {
             changed = true;
         }
         if outline_visible && self.cached_source_headings_dirty {
-            self.refresh_source_headings();
+            if self.mode == DocumentMode::Split {
+                self.refresh_split_heading_offsets();
+                self.cached_source_headings_dirty = false;
+            } else {
+                self.refresh_source_headings();
+            }
             changed = true;
         }
         changed
@@ -1185,7 +1417,7 @@ impl OpenDocument {
 
     pub(crate) fn flush_source_metadata(&mut self, include_headings: bool) -> bool {
         self.source_metadata_debounce_at = None;
-        if self.mode != DocumentMode::Source {
+        if !self.mode.uses_source_buffer() {
             self.cached_source_headings_dirty = false;
             return false;
         }
@@ -1195,7 +1427,12 @@ impl OpenDocument {
             changed = true;
         }
         if include_headings && self.cached_source_headings_dirty {
-            self.refresh_source_headings();
+            if self.mode == DocumentMode::Split {
+                self.refresh_split_heading_offsets();
+                self.cached_source_headings_dirty = false;
+            } else {
+                self.refresh_source_headings();
+            }
             changed = true;
         }
         changed
@@ -1673,7 +1910,7 @@ impl OpenDocument {
         self.table_cell_doc_rects.clear();
         self.block_doc_y.clear();
         self.last_prune_canvas_y = None;
-        if self.mode == DocumentMode::Preview {
+        if self.mode.shows_preview() {
             let row_heights = self.blocks.all_row_heights(scale);
             let mut row_offsets = Vec::with_capacity(row_heights.len() + 1);
             row_offsets.push(0.0);
@@ -1733,7 +1970,9 @@ impl OpenDocument {
 
     pub(crate) fn is_small_document_for_inline_fingerprint(&self) -> bool {
         match self.mode {
-            DocumentMode::Source => self.edit.text.len() <= INLINE_FINGERPRINT_MAX_BYTES,
+            DocumentMode::Source | DocumentMode::Split => {
+                self.edit.text.len() <= INLINE_FINGERPRINT_MAX_BYTES
+            }
             DocumentMode::Preview => self.blocks.len() <= INLINE_FINGERPRINT_MAX_BLOCKS,
         }
     }
@@ -1744,7 +1983,7 @@ impl OpenDocument {
 
     pub(crate) fn fingerprint_snapshot(&mut self) -> Arc<FingerprintSnapshot> {
         match self.mode {
-            DocumentMode::Source => {
+            DocumentMode::Source | DocumentMode::Split => {
                 let text = match &self.cached_source_snapshot {
                     Some((rev, text)) if *rev == self.edit_rev => Arc::clone(text),
                     _ => {
@@ -1812,7 +2051,9 @@ impl OpenDocument {
 
     pub(crate) fn reconcile_dirty_flag(&mut self) {
         let cur_fp = match self.mode {
-            DocumentMode::Source => fingerprint_str_with_ending(&self.edit.text, self.line_ending),
+            DocumentMode::Source | DocumentMode::Split => {
+                fingerprint_str_with_ending(&self.edit.text, self.line_ending)
+            }
             DocumentMode::Preview => self
                 .blocks
                 .content_fingerprint_with_ending(self.line_ending),
@@ -1841,7 +2082,7 @@ impl OpenDocument {
         }
         if self.is_small_document_for_inline_fingerprint() {
             self.reconcile_dirty_flag();
-        } else if self.mode == DocumentMode::Source
+        } else if self.mode.uses_source_buffer()
             && self.line_ending == LineEnding::Lf
             && self.edit.text.len() != self.saved_fingerprint.byte_len()
         {
@@ -1866,7 +2107,7 @@ impl OpenDocument {
     #[cfg(test)]
     pub(crate) fn markdown_text(&self) -> String {
         match self.mode {
-            DocumentMode::Source => self.edit.text.clone(),
+            DocumentMode::Source | DocumentMode::Split => self.edit.text.clone(),
             DocumentMode::Preview => self.blocks.to_markdown(),
         }
     }
@@ -1878,7 +2119,7 @@ impl OpenDocument {
     }
 
     pub(crate) fn current_focus_anchor(&self) -> Option<history::FocusAnchor> {
-        if self.mode == DocumentMode::Source {
+        if self.mode.uses_source_buffer() {
             return Some(history::FocusAnchor::Source {
                 anchor: self.edit.anchor.min(self.edit.text.len()),
                 caret: self.edit.focus.min(self.edit.text.len()),
@@ -2590,6 +2831,7 @@ impl OpenDocument {
     ) {
         self.commit_source_snapshot_with_coalesce(coalesce);
         self.schedule_source_metadata_debounce(tx);
+        self.schedule_split_preview_sync(Some(tx));
     }
 
     pub(crate) fn commit_source_snapshot_with_coalesce(&mut self, coalesce: bool) {
@@ -2976,12 +3218,14 @@ impl OpenDocument {
         }
         let preview_was_touched = self.mode == DocumentMode::Preview && self.blocks.is_touched();
         let mut markdown = match self.mode {
-            DocumentMode::Source => std::mem::take(&mut self.edit.text),
+            DocumentMode::Source | DocumentMode::Split => std::mem::take(&mut self.edit.text),
             DocumentMode::Preview => self.blocks.to_markdown(),
         };
         let should_apply_diff = match (self.mode, target_mode) {
-            (DocumentMode::Preview, DocumentMode::Source) => preview_was_touched,
-            (DocumentMode::Source, DocumentMode::Preview) => false,
+            (DocumentMode::Preview, DocumentMode::Source | DocumentMode::Split) => {
+                preview_was_touched
+            }
+            (DocumentMode::Source | DocumentMode::Split, DocumentMode::Preview) => false,
             _ => false,
         };
         let (remove_len, insert) = match dir {
@@ -3004,6 +3248,9 @@ impl OpenDocument {
         self.pending_source_snapshot = None;
         self.cached_source_snapshot = None;
         self.cached_preview_snapshot = None;
+        self.split_preview_dirty = false;
+        self.split_preview_debounce_at = None;
+        self.split_scroll_lock = None;
         match target_mode {
             DocumentMode::Source => {
                 self.source_metadata_debounce_at = None;
@@ -3029,6 +3276,19 @@ impl OpenDocument {
                 self.mode = DocumentMode::Preview;
                 self.clear_layout_caches();
                 self.refresh_block_metadata();
+            }
+            DocumentMode::Split => {
+                self.source_metadata_debounce_at = None;
+                self.blocks = BlockStore::from_markdown(markdown.clone(), &mut self.next_block_id);
+                if self.blocks.restore_block_ids(preview_block_ids) {
+                    let max_id = preview_block_ids.iter().copied().max().unwrap_or(0);
+                    self.next_block_id = self.next_block_id.max(max_id.saturating_add(1));
+                }
+                self.edit = TextEdit::new(markdown);
+                self.mode = DocumentMode::Split;
+                self.clear_layout_caches();
+                self.refresh_block_metadata();
+                self.refresh_split_heading_offsets();
             }
         }
     }
@@ -3287,7 +3547,7 @@ impl OpenDocument {
                 fast_path_block = Some((bid, height_changed));
             }
             (
-                DocumentMode::Source,
+                DocumentMode::Source | DocumentMode::Split,
                 history::HistoryOp::SourceText {
                     start,
                     removed,
@@ -3337,6 +3597,9 @@ impl OpenDocument {
                 self.clear_layout_caches();
                 self.refresh_block_metadata();
             }
+        } else if self.mode == DocumentMode::Split {
+            self.source_metadata_debounce_at = None;
+            self.schedule_split_preview_sync(Some(tx));
         } else {
             self.source_metadata_debounce_at = None;
             if self.edit.text.len() <= INLINE_FINGERPRINT_MAX_BYTES {
@@ -3375,58 +3638,87 @@ impl OpenDocument {
         if self.mode == DocumentMode::Source {
             return;
         }
+        let from_mode = self.mode;
         self.commit_image_editor();
         let before_focus = self.current_focus_anchor();
         let preview_block_ids = self.blocks.all_ids();
-        let target_idx = match before_focus {
-            Some(
-                history::FocusAnchor::Rich { block_id, .. }
-                | history::FocusAnchor::Code { block_id, .. }
-                | history::FocusAnchor::Frontmatter { block_id, .. }
-                | history::FocusAnchor::MathBlock { block_id, .. }
-                | history::FocusAnchor::FootnoteDef { block_id, .. }
-                | history::FocusAnchor::Table { block_id, .. },
-            ) => self.blocks.position_by_id(block_id),
-            Some(history::FocusAnchor::Source { .. }) | None => {
-                self.preview_top_visible_block_index()
+        let mapped_offset = if from_mode == DocumentMode::Split {
+            let caret = self.edit.focus.min(self.edit.text.len());
+            self.split_preview_dirty = false;
+            self.split_preview_debounce_at = None;
+            self.split_scroll_lock = None;
+            self.source_metadata_debounce_at = None;
+            self.cached_preview_snapshot = None;
+            self.cached_block_text_stats.clear();
+            if self.edit.text.len() <= INLINE_FINGERPRINT_MAX_BYTES {
+                self.cached_text_stats
+                    .set(count_text_stats(&self.edit.text));
+                self.cached_source_stats_dirty.set(false);
+            } else {
+                self.cached_source_stats_dirty.set(true);
             }
-        };
-        let (text, mapped_offset) = self
-            .blocks
-            .to_markdown_with_target_offset(target_idx, before_focus);
+            self.blocks.clear();
+            self.mode = DocumentMode::Source;
+            self.refresh_source_headings();
+            if tx.is_some() {
+                self.edit.focused = true;
+            }
+            Some(caret)
+        } else {
+            let target_idx = match before_focus {
+                Some(
+                    history::FocusAnchor::Rich { block_id, .. }
+                    | history::FocusAnchor::Code { block_id, .. }
+                    | history::FocusAnchor::Frontmatter { block_id, .. }
+                    | history::FocusAnchor::MathBlock { block_id, .. }
+                    | history::FocusAnchor::FootnoteDef { block_id, .. }
+                    | history::FocusAnchor::Table { block_id, .. },
+                ) => self.blocks.position_by_id(block_id),
+                Some(history::FocusAnchor::Source { .. }) | None => {
+                    self.preview_top_visible_block_index()
+                }
+            };
+            let (text, mapped_offset) = self
+                .blocks
+                .to_markdown_with_target_offset(target_idx, before_focus);
 
-        self.selection = None;
-        self.selection_drag = None;
-        self.clear_editor_focus();
-        self.pending_edit_snapshot = None;
-        self.pending_source_snapshot = None;
-        self.cached_source_snapshot = None;
-        self.source_metadata_debounce_at = None;
-        self.cached_preview_snapshot = None;
-        if text.len() <= INLINE_FINGERPRINT_MAX_BYTES {
-            self.cached_text_stats.set(count_text_stats(&text));
-            self.cached_source_stats_dirty.set(false);
-        } else {
-            self.cached_source_stats_dirty.set(true);
-        }
-        self.cached_block_text_stats.clear();
-        self.edit = TextEdit::new(text);
-        if let Some(offset) = mapped_offset {
-            let clamped = self
-                .edit
-                .text
-                .floor_char_boundary(offset.min(self.edit.text.len()));
-            self.edit.set_caret(clamped);
-            self.source_unfocused_top_rev = None;
-        } else {
-            self.source_unfocused_top_rev = before_focus.is_none().then_some(self.edit_rev);
-        }
-        if before_focus.is_some() || tx.is_some() {
-            self.edit.focused = true;
-        }
-        self.blocks.clear();
-        self.mode = DocumentMode::Source;
-        self.refresh_source_headings();
+            self.selection = None;
+            self.selection_drag = None;
+            self.clear_editor_focus();
+            self.pending_edit_snapshot = None;
+            self.pending_source_snapshot = None;
+            self.cached_source_snapshot = None;
+            self.source_metadata_debounce_at = None;
+            self.cached_preview_snapshot = None;
+            self.split_preview_dirty = false;
+            self.split_preview_debounce_at = None;
+            self.split_scroll_lock = None;
+            if text.len() <= INLINE_FINGERPRINT_MAX_BYTES {
+                self.cached_text_stats.set(count_text_stats(&text));
+                self.cached_source_stats_dirty.set(false);
+            } else {
+                self.cached_source_stats_dirty.set(true);
+            }
+            self.cached_block_text_stats.clear();
+            self.edit = TextEdit::new(text);
+            if let Some(offset) = mapped_offset {
+                let clamped = self
+                    .edit
+                    .text
+                    .floor_char_boundary(offset.min(self.edit.text.len()));
+                self.edit.set_caret(clamped);
+                self.source_unfocused_top_rev = None;
+            } else {
+                self.source_unfocused_top_rev = before_focus.is_none().then_some(self.edit_rev);
+            }
+            if before_focus.is_some() || tx.is_some() {
+                self.edit.focused = true;
+            }
+            self.blocks.clear();
+            self.mode = DocumentMode::Source;
+            self.refresh_source_headings();
+            mapped_offset
+        };
 
         let after_focus = Some(history::FocusAnchor::Source {
             anchor: self.edit.anchor.min(self.edit.text.len()),
@@ -3439,7 +3731,7 @@ impl OpenDocument {
                 before_rev: rev,
                 after_rev: rev,
                 op: history::HistoryOp::ModeSwitch {
-                    from_mode: DocumentMode::Preview,
+                    from_mode,
                     to_mode: DocumentMode::Source,
                     start: 0,
                     removed: String::new(),
@@ -3456,7 +3748,7 @@ impl OpenDocument {
                 after_rev: rev,
                 op: history::HistoryOp::ModeSwitch {
                     from_mode: DocumentMode::Source,
-                    to_mode: DocumentMode::Preview,
+                    to_mode: from_mode,
                     start: 0,
                     removed: String::new(),
                     inserted: String::new(),
@@ -3479,6 +3771,166 @@ impl OpenDocument {
         }
     }
 
+    pub(crate) fn switch_to_split(&mut self) {
+        self.switch_to_split_impl(None);
+    }
+
+    pub(crate) fn switch_to_split_with_tx(&mut self, tx: &mut Tx) {
+        self.switch_to_split_impl(Some(tx));
+    }
+
+    fn switch_to_split_impl(&mut self, tx: Option<&mut Tx>) {
+        if self.mode == DocumentMode::Split {
+            return;
+        }
+        let from_mode = self.mode;
+        self.commit_image_editor();
+        let before_focus = self.current_focus_anchor();
+        let mut preview_block_ids = self.blocks.all_ids();
+
+        let (mapped_offset, mapped_block_idx) = match from_mode {
+            DocumentMode::Preview => {
+                let target_idx = match before_focus {
+                    Some(
+                        history::FocusAnchor::Rich { block_id, .. }
+                        | history::FocusAnchor::Code { block_id, .. }
+                        | history::FocusAnchor::Frontmatter { block_id, .. }
+                        | history::FocusAnchor::MathBlock { block_id, .. }
+                        | history::FocusAnchor::FootnoteDef { block_id, .. }
+                        | history::FocusAnchor::Table { block_id, .. },
+                    ) => self.blocks.position_by_id(block_id),
+                    Some(history::FocusAnchor::Source { .. }) | None => {
+                        self.preview_top_visible_block_index()
+                    }
+                };
+                let (text, offset) = self
+                    .blocks
+                    .to_markdown_with_target_offset(target_idx, before_focus);
+                self.selection = None;
+                self.selection_drag = None;
+                self.clear_editor_focus();
+                self.pending_edit_snapshot = None;
+                self.pending_source_snapshot = None;
+                self.cached_source_snapshot = None;
+                self.source_metadata_debounce_at = None;
+                self.cached_preview_snapshot = None;
+                self.split_preview_dirty = false;
+                self.split_preview_debounce_at = None;
+                self.split_scroll_lock = None;
+                self.source_scroll_origin_y = None;
+                self.edit = TextEdit::new(text);
+                if let Some(off) = offset {
+                    let clamped = self
+                        .edit
+                        .text
+                        .floor_char_boundary(off.min(self.edit.text.len()));
+                    self.edit.set_caret(clamped);
+                    self.source_unfocused_top_rev = None;
+                } else {
+                    self.source_unfocused_top_rev = before_focus.is_none().then_some(self.edit_rev);
+                }
+                if before_focus.is_some() || tx.is_some() {
+                    self.edit.focused = true;
+                }
+                self.mode = DocumentMode::Split;
+                self.refresh_block_metadata();
+                self.refresh_split_heading_offsets();
+                (offset, target_idx)
+            }
+            DocumentMode::Source => {
+                let caret = self.edit.focus.min(self.edit.text.len());
+                self.selection = None;
+                self.selection_drag = None;
+                self.clear_editor_focus();
+                self.pending_edit_snapshot = None;
+                self.pending_source_snapshot = None;
+                self.cached_source_snapshot = None;
+                self.source_metadata_debounce_at = None;
+                self.cached_preview_snapshot = None;
+                self.split_preview_dirty = false;
+                self.split_preview_debounce_at = None;
+                self.split_scroll_lock = None;
+                self.source_scroll_origin_y = None;
+                self.blocks =
+                    BlockStore::from_markdown(self.edit.text.clone(), &mut self.next_block_id);
+                preview_block_ids = self.blocks.all_ids();
+                self.mode = DocumentMode::Split;
+                self.clear_layout_caches();
+                self.refresh_block_metadata();
+                self.refresh_split_heading_offsets();
+                let block_idx = self
+                    .blocks
+                    .map_source_offset_to_block(caret)
+                    .map(|(idx, _, _)| idx);
+                if tx.is_some() {
+                    self.edit.focused = true;
+                }
+                (Some(caret), block_idx)
+            }
+            DocumentMode::Split => unreachable!(),
+        };
+
+        let after_focus = Some(history::FocusAnchor::Source {
+            anchor: self.edit.anchor.min(self.edit.text.len()),
+            caret: self.edit.focus.min(self.edit.text.len()),
+        });
+        let rev = self.edit_rev;
+        let ts = now_ms();
+        self.history.record_mode_switch(
+            history::HistoryEntry {
+                before_rev: rev,
+                after_rev: rev,
+                op: history::HistoryOp::ModeSwitch {
+                    from_mode,
+                    to_mode: DocumentMode::Split,
+                    start: 0,
+                    removed: String::new(),
+                    inserted: String::new(),
+                    preview_block_ids: preview_block_ids.clone(),
+                },
+                before_focus,
+                after_focus,
+                coalesce_key: None,
+                timestamp_ms: ts,
+            },
+            history::HistoryEntry {
+                before_rev: rev,
+                after_rev: rev,
+                op: history::HistoryOp::ModeSwitch {
+                    from_mode: DocumentMode::Split,
+                    to_mode: from_mode,
+                    start: 0,
+                    removed: String::new(),
+                    inserted: String::new(),
+                    preview_block_ids,
+                },
+                before_focus: after_focus,
+                after_focus: before_focus,
+                coalesce_key: None,
+                timestamp_ms: ts,
+            },
+        );
+
+        self.update_dirty_flag();
+        self.sync_find_matches();
+        if let Some(tx) = tx {
+            tx.focus("source-editor", false);
+            let now = tx.clock();
+            if let Some(offset) = mapped_offset {
+                self.source_scroll_y = self.source_scroll_y_for_offset(offset);
+                self.lock_split_scroll(ScrollOrigin::Source, now);
+                self.scroll_source_to_offset(offset, tx);
+            }
+            if let Some(block_idx) = mapped_block_idx
+                && block_idx > 0
+            {
+                let target_y = self.preview_scroll_y_for_block(block_idx);
+                self.lock_split_scroll(ScrollOrigin::Source, now);
+                tx.scroll_to_y("document-scroll", target_y);
+            }
+        }
+    }
+
     pub(crate) fn switch_to_preview(&mut self) {
         self.switch_to_preview_impl(None);
     }
@@ -3491,6 +3943,7 @@ impl OpenDocument {
         if self.mode == DocumentMode::Preview {
             return;
         }
+        let from_mode = self.mode;
         let source_anchor = self.edit.anchor.min(self.edit.text.len());
         let source_caret = self.edit.focus.min(self.edit.text.len());
         let preserve_top = self.source_unfocused_top_rev == Some(self.edit_rev)
@@ -3508,6 +3961,9 @@ impl OpenDocument {
         self.pending_source_snapshot = None;
         self.cached_source_snapshot = None;
         self.source_metadata_debounce_at = None;
+        self.split_preview_dirty = false;
+        self.split_preview_debounce_at = None;
+        self.split_scroll_lock = None;
         self.cached_source_headings_dirty = false;
         self.cached_preview_snapshot = None;
         let text = std::mem::take(&mut self.edit.text);
@@ -3536,7 +3992,7 @@ impl OpenDocument {
                 before_rev: rev,
                 after_rev: rev,
                 op: history::HistoryOp::ModeSwitch {
-                    from_mode: DocumentMode::Source,
+                    from_mode,
                     to_mode: DocumentMode::Preview,
                     start: diff_start,
                     removed: diff_removed.clone(),
@@ -3553,7 +4009,7 @@ impl OpenDocument {
                 after_rev: rev,
                 op: history::HistoryOp::ModeSwitch {
                     from_mode: DocumentMode::Preview,
-                    to_mode: DocumentMode::Source,
+                    to_mode: from_mode,
                     start: diff_start,
                     removed: diff_inserted,
                     inserted: diff_removed,
@@ -3606,11 +4062,18 @@ impl OpenDocument {
             self.cached_source_headings_dirty = false;
             self.source_metadata_debounce_at = None;
             self.edit_rev = self.edit_rev.wrapping_add(1);
-            self.refresh_source_headings();
+            if self.mode == DocumentMode::Split {
+                self.sync_split_preview_now();
+            } else {
+                self.refresh_source_headings();
+            }
         } else {
             self.cached_source_stats_dirty.set(true);
             self.cached_source_headings_dirty = true;
             self.edit_rev = self.edit_rev.wrapping_add(1);
+            if self.mode == DocumentMode::Split {
+                self.split_preview_dirty = true;
+            }
         }
         self.refresh_dirty_after_edit();
     }
@@ -3904,7 +4367,7 @@ impl OpenDocument {
             return false;
         }
         match self.mode {
-            DocumentMode::Source => {
+            DocumentMode::Source | DocumentMode::Split => {
                 let mut touched = false;
                 for (old, new) in replacements {
                     let wrapped_old = format!("<{old}>");
@@ -3922,6 +4385,9 @@ impl OpenDocument {
                     self.edit.anchor = self.edit.anchor.min(len);
                     self.edit.focus = self.edit.focus.min(len);
                     self.cached_source_snapshot = None;
+                    if self.mode == DocumentMode::Split {
+                        self.sync_split_preview_now();
+                    }
                 }
                 touched
             }
@@ -3954,7 +4420,7 @@ impl OpenDocument {
         completed: &std::collections::HashSet<crate::image_loader::ImageSourceKey>,
         prose_w: f32,
     ) -> bool {
-        if self.mode != DocumentMode::Preview || completed.is_empty() {
+        if !self.mode.shows_preview() || completed.is_empty() {
             return false;
         }
         let doc_path = self.path().map(Path::to_path_buf);
@@ -5652,7 +6118,7 @@ impl OpenDocument {
 
     pub(crate) fn selected_single_line_text(&self) -> Option<String> {
         let candidate: Option<String> = match self.mode {
-            DocumentMode::Source => {
+            DocumentMode::Source | DocumentMode::Split => {
                 let s = self.edit.selected();
                 (!s.is_empty()).then(|| s.to_owned())
             }
@@ -5747,7 +6213,7 @@ impl OpenDocument {
         self.find_replace.clear_matches();
         self.blocks.clear_search_cache();
         self.find_replace.bump_rev();
-        if self.mode == DocumentMode::Source {
+        if self.mode.uses_source_buffer() {
             tx.focus("source-editor", false);
         }
     }
@@ -5801,7 +6267,7 @@ impl OpenDocument {
         let mut matches = Vec::new();
         if !prepared.is_empty() {
             match self.mode {
-                DocumentMode::Source => {
+                DocumentMode::Source | DocumentMode::Split => {
                     for range in prepared.find_matches(&self.edit.text) {
                         matches.push(MatchLocation::Source { range });
                     }
@@ -5828,7 +6294,7 @@ impl OpenDocument {
         old_len: usize,
         new_len: usize,
     ) {
-        if self.mode != DocumentMode::Source {
+        if !self.mode.uses_source_buffer() {
             self.refresh_find_matches();
             return;
         }
@@ -6032,7 +6498,7 @@ impl OpenDocument {
 
         match loc {
             MatchLocation::Source { range } => {
-                if self.mode != DocumentMode::Source
+                if !self.mode.uses_source_buffer()
                     || range.end > self.edit.text.len()
                     || !self.edit.text.is_char_boundary(range.start)
                     || !self.edit.text.is_char_boundary(range.end)
@@ -6052,6 +6518,7 @@ impl OpenDocument {
                 if !self.replace_source_range(range.start..range.end, &replacement, false) {
                     return false;
                 }
+                self.schedule_split_preview_sync(Some(tx));
                 let min_next = range.start + rep_len;
                 let next_idx = self.find_replace.matches.partition_point(|m| match m {
                     MatchLocation::Source { range: r } => r.start < min_next,
@@ -6253,7 +6720,7 @@ impl OpenDocument {
         let count = self.find_replace.matches.len();
 
         match self.mode {
-            DocumentMode::Source => {
+            DocumentMode::Source | DocumentMode::Split => {
                 let before_rev = self.edit_rev;
                 let before_focus = self.current_focus_anchor();
                 let mut out = String::with_capacity(self.edit.text.len());
@@ -6290,6 +6757,7 @@ impl OpenDocument {
                     self.pending_source_snapshot = None;
                     self.mark_source_modified();
                     self.schedule_source_metadata_debounce(tx);
+                    self.schedule_split_preview_sync(Some(tx));
                     self.history.push(history::HistoryEntry {
                         before_rev,
                         after_rev: self.edit_rev,
@@ -6507,31 +6975,56 @@ impl OpenDocument {
         self.block_revs.clear();
         self.mermaid_preview_debounce.clear();
         self.source_metadata_debounce_at = None;
+        self.split_preview_dirty = false;
+        self.split_preview_debounce_at = None;
+        self.split_scroll_lock = None;
         self.active_heading = None;
 
         let retired = match prepared.body {
             PreparedReloadBody::Source { edit } => {
-                if edit.text.len() <= INLINE_FINGERPRINT_MAX_BYTES {
-                    self.cached_text_stats.set(count_text_stats(&edit.text));
-                    self.cached_source_stats_dirty.set(false);
+                if self.mode == DocumentMode::Split {
+                    let blocks =
+                        BlockStore::from_markdown(edit.text.clone(), &mut self.next_block_id);
+                    let old_blocks = std::mem::replace(&mut self.blocks, blocks);
+                    self.edit = edit;
+                    self.cached_text_scale = target_scale;
+                    let retired = RetiredReloadData {
+                        _blocks: old_blocks,
+                        _headings: std::mem::take(&mut self.cached_headings),
+                        _heading_keys: std::mem::take(&mut self.cached_heading_keys),
+                        _row_keys: std::mem::take(&mut self.cached_row_keys),
+                        _ordered_nums: std::mem::take(&mut self.cached_ordered_nums),
+                        _code_indices: std::mem::take(&mut self.cached_code_indices),
+                        _row_heights: std::mem::take(&mut self.cached_row_heights),
+                        _row_offsets: std::mem::take(&mut self.cached_row_offsets),
+                        _block_text_stats: std::mem::take(&mut self.cached_block_text_stats),
+                    };
+                    self.refresh_block_metadata();
+                    self.refresh_split_heading_offsets();
+                    Some(retired)
                 } else {
-                    self.cached_source_stats_dirty.set(true);
+                    if edit.text.len() <= INLINE_FINGERPRINT_MAX_BYTES {
+                        self.cached_text_stats.set(count_text_stats(&edit.text));
+                        self.cached_source_stats_dirty.set(false);
+                    } else {
+                        self.cached_source_stats_dirty.set(true);
+                    }
+                    self.cached_source_headings_dirty = true;
+                    self.edit = edit;
+                    let old_blocks = std::mem::replace(&mut self.blocks, BlockStore::empty());
+                    self.cached_text_scale = target_scale;
+                    Some(RetiredReloadData {
+                        _blocks: old_blocks,
+                        _headings: std::mem::take(&mut self.cached_headings),
+                        _heading_keys: std::mem::take(&mut self.cached_heading_keys),
+                        _row_keys: std::mem::take(&mut self.cached_row_keys),
+                        _ordered_nums: std::mem::take(&mut self.cached_ordered_nums),
+                        _code_indices: std::mem::take(&mut self.cached_code_indices),
+                        _row_heights: std::mem::take(&mut self.cached_row_heights),
+                        _row_offsets: std::mem::take(&mut self.cached_row_offsets),
+                        _block_text_stats: std::mem::take(&mut self.cached_block_text_stats),
+                    })
                 }
-                self.cached_source_headings_dirty = true;
-                self.edit = edit;
-                let old_blocks = std::mem::replace(&mut self.blocks, BlockStore::empty());
-                self.cached_text_scale = target_scale;
-                Some(RetiredReloadData {
-                    _blocks: old_blocks,
-                    _headings: std::mem::take(&mut self.cached_headings),
-                    _heading_keys: std::mem::take(&mut self.cached_heading_keys),
-                    _row_keys: std::mem::take(&mut self.cached_row_keys),
-                    _ordered_nums: std::mem::take(&mut self.cached_ordered_nums),
-                    _code_indices: std::mem::take(&mut self.cached_code_indices),
-                    _row_heights: std::mem::take(&mut self.cached_row_heights),
-                    _row_offsets: std::mem::take(&mut self.cached_row_offsets),
-                    _block_text_stats: std::mem::take(&mut self.cached_block_text_stats),
-                })
             }
             PreparedReloadBody::Preview {
                 blocks,
@@ -6539,7 +7032,11 @@ impl OpenDocument {
                 metadata,
                 text_scale,
             } => {
-                self.edit = TextEdit::new("");
+                self.edit = if self.mode == DocumentMode::Split {
+                    TextEdit::new(blocks.to_markdown())
+                } else {
+                    TextEdit::new("")
+                };
                 let old_blocks = std::mem::replace(&mut self.blocks, blocks);
                 self.blocks.clear_pending_metadata_delta();
                 self.next_block_id = self.next_block_id.max(next_block_id);
@@ -6590,6 +7087,71 @@ impl OpenDocument {
                 } else {
                     self.cached_text_scale = text_scale;
                 }
+                if self.mode == DocumentMode::Split {
+                    self.refresh_split_heading_offsets();
+                }
+                self.structure_rev = self.structure_rev.wrapping_add(1);
+                Some(retired)
+            }
+            PreparedReloadBody::Split {
+                edit,
+                blocks,
+                next_block_id,
+                metadata,
+                text_scale,
+            } => {
+                self.edit = *edit;
+                let old_blocks = std::mem::replace(&mut self.blocks, blocks);
+                self.blocks.clear_pending_metadata_delta();
+                self.next_block_id = self.next_block_id.max(next_block_id);
+                self.cached_text_stats.set(metadata.total_text_stats);
+                self.cached_source_stats_dirty.set(false);
+                self.cached_source_headings_dirty = false;
+                let retired = RetiredReloadData {
+                    _blocks: old_blocks,
+                    _headings: std::mem::replace(&mut self.cached_headings, metadata.headings),
+                    _heading_keys: std::mem::replace(
+                        &mut self.cached_heading_keys,
+                        metadata.heading_keys,
+                    ),
+                    _row_keys: std::mem::replace(&mut self.cached_row_keys, metadata.row_keys),
+                    _ordered_nums: std::mem::replace(
+                        &mut self.cached_ordered_nums,
+                        metadata.ordered_nums,
+                    ),
+                    _code_indices: std::mem::replace(
+                        &mut self.cached_code_indices,
+                        metadata.code_indices,
+                    ),
+                    _row_heights: std::mem::replace(
+                        &mut self.cached_row_heights,
+                        metadata.row_heights,
+                    ),
+                    _row_offsets: std::mem::replace(
+                        &mut self.cached_row_offsets,
+                        metadata.row_offsets,
+                    ),
+                    _block_text_stats: std::mem::replace(
+                        &mut self.cached_block_text_stats,
+                        metadata.block_text_stats,
+                    ),
+                };
+                if (target_scale - text_scale).abs() >= 1e-4 {
+                    let row_heights = self.blocks.all_row_heights(target_scale);
+                    let mut row_offsets = Vec::with_capacity(row_heights.len() + 1);
+                    row_offsets.push(0.0);
+                    let mut acc = 0.0f32;
+                    for &h in &row_heights {
+                        acc += h;
+                        row_offsets.push(acc);
+                    }
+                    self.cached_row_heights = row_heights;
+                    self.cached_row_offsets = row_offsets;
+                    self.cached_text_scale = target_scale;
+                } else {
+                    self.cached_text_scale = text_scale;
+                }
+                self.refresh_split_heading_offsets();
                 self.structure_rev = self.structure_rev.wrapping_add(1);
                 Some(retired)
             }
@@ -6641,6 +7203,7 @@ impl OpenDocument {
         match mode {
             DocumentMode::Source => self.switch_to_source(),
             DocumentMode::Preview => self.switch_to_preview(),
+            DocumentMode::Split => self.switch_to_split(),
         }
     }
 
