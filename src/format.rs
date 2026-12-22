@@ -1128,8 +1128,8 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             row()
                 .key(key)
                 .help(format_shortcut_hint(fmt, lang))
-                .w(28.0)
-                .h(26.0)
+                .w(crate::ui::scaled_width(k, 28.0))
+                .h(crate::ui::scaled_height(k, 26.0))
                 .center()
                 .radius(6.0)
                 .fill(bg)
@@ -1241,7 +1241,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                 },
             ));
         }
-        let picker_w = (152.0 * k.text_scale().clamp(1.0, 1.5)).round();
+        let picker_w = crate::ui::scaled_width(k, 152.0);
         let picker_scroll = col()
             .w_full()
             .max_h(260.0)
@@ -1261,6 +1261,14 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
         stack = stack.child(k.elevate(picker, &k.elevation.overlay));
     }
 
+    let [win_w, win_h] = cx
+        .layout_size("app")
+        .unwrap_or([crate::DEFAULT_WINDOW_WIDTH, crate::DEFAULT_WINDOW_HEIGHT]);
+    let link_input_w = {
+        let reserved_w = crate::ui::scaled_width(k, 210.0) + 48.0;
+        crate::ui::scaled_width(k, 210.0).min((win_w - reserved_w).max(160.0))
+    };
+
     if let Some(lp) = &doc.link_popover {
         let input_bg = k.alpha(c.text_base, if k.dark { 0.08 } else { 0.04 });
         let url_field = crate::ui::scaled_row_height(
@@ -1268,7 +1276,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                 .single_line()
                 .key("link-url-input")
                 .label(t.link_url)
-                .w(210.0),
+                .w(link_input_w),
             k,
             26.0,
             3.0,
@@ -1408,17 +1416,13 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
         && caret[2] >= 0.0
         && caret[3] > 0.0
     {
-        let [win_w, win_h] = cx
-            .layout_size("app")
-            .unwrap_or([crate::DEFAULT_WINDOW_WIDTH, crate::DEFAULT_WINDOW_HEIGHT]);
         let bar_h = crate::ui::scaled_height(k, 26.0) + 12.0;
-        let bar_w: f32 = if rich_kind.is_some() {
-            (230.0 * k.text_scale().clamp(1.0, 1.4)).round()
-        } else {
-            180.0
-        };
+        let max_overlay_w = (win_w - 32.0).max(180.0);
+        let bar_w: f32 =
+            crate::ui::scaled_width(k, if rich_kind.is_some() { 230.0 } else { 180.0 })
+                .min(max_overlay_w);
         let est_w = if doc.link_popover.is_some() {
-            bar_w.max((404.0 * k.text_scale().clamp(1.0, 1.35)).round())
+            bar_w.max((link_input_w + crate::ui::scaled_width(k, 194.0)).min(max_overlay_w))
         } else {
             bar_w
         };

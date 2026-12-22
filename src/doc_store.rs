@@ -469,7 +469,11 @@ fn estimate_code_content_height(
     let full_lines = full_lines.max(1);
     let collapsible = full_lines > COLLAPSE_LINE_COUNT;
     if collapsible && !expanded_code {
-        header_h + COLLAPSED_CODE_HEIGHT + 1.0
+        header_h
+            + (COLLAPSED_CODE_HEIGHT * scale)
+                .round()
+                .max(crate::ui::MIN_TARGET_SIZE)
+            + 1.0
     } else {
         header_h + (wrapped_lines.max(1) as f32 * (20.0 * scale) + 24.0) + 1.0
     }

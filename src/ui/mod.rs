@@ -49,6 +49,10 @@ pub(crate) fn scaled_height(k: &Kit, base_h: f32) -> f32 {
     k.text_size(base_h).round().max(MIN_TARGET_SIZE)
 }
 
+pub(crate) fn scaled_width(k: &Kit, base_w: f32) -> f32 {
+    k.text_size(base_w).round().max(MIN_TARGET_SIZE)
+}
+
 pub(crate) fn scaled_row_height(el: El, k: &Kit, base_h: f32, pad_y: f32) -> El {
     el.min_h(scaled_height(k, base_h)).py(pad_y)
 }
@@ -687,6 +691,7 @@ pub(crate) fn document_notice_bar(
                 text(message)
                     .font(k.ty.small)
                     .color(k.c.warning.fg)
+                    .wrap()
                     .grow(1.0)
                     .min_w(0.0),
             )
@@ -716,6 +721,7 @@ pub(crate) fn export_notice_bar(
             text(notice.message.clone())
                 .font(k.ty.small)
                 .color(k.c.text_base)
+                .wrap()
                 .grow(1.0)
                 .min_w(0.0),
         );
@@ -806,6 +812,7 @@ pub(crate) fn config_alert_bar(alert: &ConfigAlert, lang: Language, k: &Kit) -> 
                 text(message)
                     .font(k.ty.small)
                     .color(fg)
+                    .wrap()
                     .grow(1.0)
                     .min_w(0.0),
             )
@@ -1120,11 +1127,11 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         .layout_size("app")
         .unwrap_or([DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT]);
     if s.save_conflict.is_some() {
-        save_conflict_dialog(s, &k, &mut overlays);
+        save_conflict_dialog(s, &k, viewport, &mut overlays);
     } else if s.unsaved_confirm.is_some() {
-        unsaved_confirm_dialog(s, &k, &mut overlays);
+        unsaved_confirm_dialog(s, &k, viewport, &mut overlays);
     } else if s.recovery_prompt.is_some() {
-        recovery_prompt_dialog(s, &k, &mut overlays);
+        recovery_prompt_dialog(s, &k, viewport, &mut overlays);
     } else if s.settings.is_some() {
         settings_dialog(s, &k, cx.system_dark(), viewport, &mut overlays);
     } else {

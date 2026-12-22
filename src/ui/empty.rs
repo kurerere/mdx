@@ -206,7 +206,7 @@ pub(crate) fn empty_state(s: &State, k: &Kit, reduced_motion: bool) -> El {
 
     let action_group = col()
         .key("empty-actions")
-        .w(260.0)
+        .w(scaled_width(k, 260.0))
         .gap(8.0)
         .child(open_btn)
         .child(open_folder_btn)
@@ -266,7 +266,8 @@ pub(crate) fn empty_state(s: &State, k: &Kit, reduced_motion: bool) -> El {
     if !s.recent.is_empty() {
         let mut recent_list = col()
             .key("recent-files")
-            .w(320.0)
+            .w_full()
+            .max_w(scaled_width(k, 320.0))
             .pt(24.0)
             .pb(24.0)
             .gap(6.0)
@@ -313,7 +314,7 @@ pub(crate) fn empty_state(s: &State, k: &Kit, reduced_motion: bool) -> El {
                     text(dir)
                         .font(k.ty.small)
                         .color(c.text_faint)
-                        .max_w(140.0)
+                        .max_w(scaled_width(k, 140.0))
                         .truncate()
                         .a11y_hidden(),
                 );

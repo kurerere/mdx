@@ -2560,7 +2560,7 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
         .child(
             text(t.table_exit_hint)
                 .key("table-exit-hint")
-                .font(TextStyle::new(11.0, 400.0).lh(14.0))
+                .font(crate::ui::scaled_text_style(k, 11.0, 400.0, 14.0))
                 .color(c.text_muted)
                 .px(4.0),
         );
