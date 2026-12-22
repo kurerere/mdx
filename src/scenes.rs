@@ -120,6 +120,54 @@ pub(crate) fn app_scenes() -> &'static [SceneEntry] {
                 );
             }
         }),
+        ("files-sidebar-context-menu", |s| {
+            load_scene_doc(s);
+            if let Ok(cwd) = std::env::current_dir() {
+                s.open_folder(&cwd);
+                let _ = s.folder_tree.apply_scan_result(
+                    cwd.clone(),
+                    std::fs::canonicalize(&cwd).ok(),
+                    s.folder_tree.scan_gen,
+                    crate::folder_tree::scan_directory(&cwd, &[]).map_err(|e| e.to_string()),
+                );
+                if let Some(first_dir) = s
+                    .folder_tree
+                    .flat_rows
+                    .iter()
+                    .find(|r| matches!(r.kind, crate::folder_tree::FlatRowKind::Dir { .. }))
+                {
+                    s.file_tree_context_menu = Some(crate::folder_tree::FileTreeContextMenuState {
+                        path: first_dir.path.clone(),
+                        is_dir: true,
+                        symlink_cycle: false,
+                        row_key: first_dir.key.clone(),
+                        x: 112.0,
+                        y: 126.0,
+                    });
+                }
+            }
+        }),
+        ("files-sidebar-delete-confirm", |s| {
+            load_scene_doc(s);
+            if let Ok(cwd) = std::env::current_dir() {
+                s.open_folder(&cwd);
+                let _ = s.folder_tree.apply_scan_result(
+                    cwd.clone(),
+                    std::fs::canonicalize(&cwd).ok(),
+                    s.folder_tree.scan_gen,
+                    crate::folder_tree::scan_directory(&cwd, &[]).map_err(|e| e.to_string()),
+                );
+                let target = cwd.join("README.md");
+                s.file_delete_confirm = Some(crate::folder_tree::FileDeleteConfirmState {
+                    path: target.clone(),
+                    is_dir: false,
+                    trigger_key: format!("tree-file-{}", target.display()),
+                    dirty_tab_names: vec!["README.md".to_owned()],
+                    permanent_fallback: false,
+                    fallback_reason: None,
+                });
+            }
+        }),
         ("source", |s| {
             load_scene_doc(s);
             if let Some(document) = s.active_document_mut() {

@@ -3,16 +3,20 @@ use std::time::Duration;
 
 use crate::app::*;
 use crate::document::*;
-use crate::folder_tree::{FlatRowKind, SidebarMode};
+use crate::folder_tree::{
+    FileTreeInlineEditKind, FileTreeInlineEditState, FlatRowKind, SidebarMode,
+};
 use crate::i18n::{
-    Language, error_read_folder, file_row_label, folder_row_label, jump_to_heading, strings,
+    Language, error_read_folder, file_delete_confirm_description, file_name_validation_message,
+    file_row_label, folder_row_label, jump_to_heading, strings,
 };
 use rune::{
     Color, Current, Cursor, Curve, Easing, El, GrowthSpec, Key, Orientation, Phase, ScrollSpec,
-    Spring, SpringPair, Transition, Tx, Vec2, col, el, icon, memo, row, text,
+    Spring, SpringPair, Transition, Tx, Vec2, col, el, icon, memo, row, text, text_input,
 };
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar, glyphs,
+    Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
+    ScrollBar, glyphs,
 };
 
 pub(crate) const OUTLINE_PANEL_WIDTH: f32 = 236.0;
@@ -159,6 +163,19 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                         .key("files-new-file"),
                 )
                 .child(
+                    IconButton::new(&crate::ui::FOLDER_PLUS_ICON)
+                        .variant(IconButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Regular)
+                        .label(t.new_subfolder_in_folder)
+                        .help(t.new_subfolder_in_folder)
+                        .disabled(!has_root)
+                        .on_press(|s: &mut State, tx: &mut Tx| {
+                            s.start_inline_create_folder_in_root(tx);
+                        })
+                        .build(k)
+                        .key("files-new-folder"),
+                )
+                .child(
                     IconButton::new(filter_glyph)
                         .variant(if tree.show_all_files {
                             IconButtonVariant::Ghost
@@ -257,6 +274,16 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
         let row_height = k.text_size(28.0).round();
         let tree_rev = tree.tree_rev;
         let show_all = tree.show_all_files;
+        let inline_edit_ver = s.file_tree_inline_edit.as_ref().map(|st| {
+            (
+                st.kind.clone(),
+                st.rev,
+                st.error,
+                st.edit.focused,
+                st.edit.text.clone(),
+            )
+        });
+        let ctx_menu_path = s.file_tree_context_menu.as_ref().map(|m| m.path.clone());
         col()
             .key("files-tree-list")
             .role("tree")
@@ -271,6 +298,8 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                 show_all,
                 active_file_path,
                 active_file_canon,
+                inline_edit_ver,
+                ctx_menu_path,
                 lang,
                 dark,
                 text_scale_bits,
@@ -292,7 +321,45 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                     let c = &panel_kit.c;
                     let t = strings(lang);
                     let indent = 8.0 + (item.depth as f32) * 14.0;
+                    let is_ctx_target = s
+                        .file_tree_context_menu
+                        .as_ref()
+                        .is_some_and(|m| m.path == item.path);
+                    let ctx_fill = if is_ctx_target {
+                        panel_kit.alpha(c.text_base, if dark { 0.12 } else { 0.08 })
+                    } else {
+                        Color::TRANSPARENT
+                    };
                     match &item.kind {
+                        FlatRowKind::InlineCreate { is_dir, .. } => {
+                            let is_dir = *is_dir;
+                            let glyph = if is_dir {
+                                &glyphs::FOLDER
+                            } else {
+                                &glyphs::FILE_TEXT
+                            };
+                            let label = if is_dir {
+                                t.inline_new_folder_label
+                            } else {
+                                t.inline_new_file_label
+                            };
+                            let input_el = s
+                                .file_tree_inline_edit
+                                .as_ref()
+                                .map(|st| files_inline_edit_input(st, label, &panel_kit))
+                                .unwrap_or_else(el);
+                            row()
+                                .key(item.key.clone())
+                                .w_full()
+                                .min_h(row_height)
+                                .pl(indent + 18.0)
+                                .pr(6.0)
+                                .py(1.0)
+                                .gap(6.0)
+                                .center_y()
+                                .child(icon(glyph, 13.0).color(c.icon_muted).a11y_hidden())
+                                .child(input_el)
+                        }
                         FlatRowKind::Status { message } => crate::ui::status_region(
                             row()
                                 .key(item.key.clone())
@@ -318,6 +385,7 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                             let loading = *loading;
                             let symlink_cycle = *symlink_cycle;
                             let dir_path = item.path.clone();
+                            let row_key = item.key.clone();
                             let chevron = if expanded {
                                 &glyphs::CHEVRON_DOWN
                             } else {
@@ -328,13 +396,40 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                             } else {
                                 &glyphs::FOLDER
                             };
+                            let is_renaming = s.file_tree_inline_edit.as_ref().is_some_and(|st| {
+                                matches!(
+                                    &st.kind,
+                                    FileTreeInlineEditKind::Rename { path, .. }
+                                        if path == &item.path
+                                )
+                            });
+                            if is_renaming && let Some(inline) = s.file_tree_inline_edit.as_ref() {
+                                return row()
+                                    .key(row_key)
+                                    .w_full()
+                                    .min_h(row_height)
+                                    .pl(indent)
+                                    .pr(6.0)
+                                    .py(1.0)
+                                    .gap(6.0)
+                                    .center_y()
+                                    .child(icon(chevron, 12.0).color(c.icon_muted).a11y_hidden())
+                                    .child(
+                                        icon(folder_glyph, 14.0).color(c.icon_muted).a11y_hidden(),
+                                    )
+                                    .child(files_inline_edit_input(
+                                        inline,
+                                        t.inline_rename_label,
+                                        &panel_kit,
+                                    ));
+                            }
                             let label = if symlink_cycle {
                                 format!("{} ({})", item.name, t.symlink_loop_skipped)
                             } else {
                                 folder_row_label(lang, &item.name, expanded)
                             };
                             let mut row_el = row()
-                                .key(item.key.clone())
+                                .key(row_key.clone())
                                 .w_full()
                                 .min_h(row_height)
                                 .pl(indent)
@@ -343,6 +438,7 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                                 .gap(6.0)
                                 .center_y()
                                 .radius(5.0)
+                                .fill(ctx_fill)
                                 .hover(c.hover)
                                 .press(c.pressed)
                                 .child(
@@ -384,6 +480,11 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                                         .a11y_hidden(),
                                 );
                             }
+                            let dir_path_press = dir_path.clone();
+                            let dir_path_sec = dir_path.clone();
+                            let row_key_sec = row_key.clone();
+                            let dir_path_key = dir_path;
+                            let row_key_key = row_key;
                             crate::ui::accessible_tree_row(
                                 row_el,
                                 label,
@@ -395,12 +496,88 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                                     enabled: !symlink_cycle,
                                 },
                                 &panel_kit,
-                                move |s: &mut State| s.toggle_folder_expand(&dir_path),
+                                move |s: &mut State| s.toggle_folder_expand(&dir_path_press),
                             )
+                            .on_secondary_press(move |s: &mut State, press, _| {
+                                s.open_file_tree_context_menu_at(
+                                    dir_path_sec.clone(),
+                                    true,
+                                    symlink_cycle,
+                                    row_key_sec.clone(),
+                                    press.x,
+                                    press.y,
+                                );
+                            })
+                            .on_key(move |s: &mut State, ev, tx| {
+                                let no_cmd_mods =
+                                    !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo;
+                                if ev.key == Key::Function(10) && ev.mods.shift && no_cmd_mods {
+                                    s.open_file_tree_context_menu_for_anchor(
+                                        dir_path_key.clone(),
+                                        true,
+                                        symlink_cycle,
+                                        row_key_key.clone(),
+                                        true,
+                                        tx,
+                                    );
+                                    return true;
+                                }
+                                if !symlink_cycle && no_cmd_mods && !ev.mods.shift {
+                                    if ev.key == Key::Function(2) {
+                                        s.start_inline_rename(
+                                            dir_path_key.clone(),
+                                            true,
+                                            row_key_key.clone(),
+                                            tx,
+                                        );
+                                        return true;
+                                    }
+                                    if matches!(ev.key, Key::Delete | Key::Backspace) {
+                                        s.request_delete_entry(
+                                            dir_path_key.clone(),
+                                            true,
+                                            row_key_key.clone(),
+                                            true,
+                                        );
+                                        return true;
+                                    }
+                                }
+                                false
+                            })
                         }
                         FlatRowKind::File { is_markdown } => {
                             let is_markdown = *is_markdown;
                             let file_path = item.path.clone();
+                            let row_key = item.key.clone();
+                            let is_renaming = s.file_tree_inline_edit.as_ref().is_some_and(|st| {
+                                matches!(
+                                    &st.kind,
+                                    FileTreeInlineEditKind::Rename { path, .. }
+                                        if path == &item.path
+                                )
+                            });
+                            let file_glyph = if is_markdown {
+                                &glyphs::FILE_TEXT
+                            } else {
+                                &glyphs::FILE
+                            };
+                            if is_renaming && let Some(inline) = s.file_tree_inline_edit.as_ref() {
+                                return row()
+                                    .key(row_key)
+                                    .w_full()
+                                    .min_h(row_height)
+                                    .pl(indent + 18.0)
+                                    .pr(6.0)
+                                    .py(1.0)
+                                    .gap(6.0)
+                                    .center_y()
+                                    .child(icon(file_glyph, 13.0).color(c.icon_muted).a11y_hidden())
+                                    .child(files_inline_edit_input(
+                                        inline,
+                                        t.inline_rename_label,
+                                        &panel_kit,
+                                    ));
+                            }
                             let is_active = s.active_document().is_some_and(|doc| {
                                 doc.path().is_some_and(|p| {
                                     crate::windows::cached_paths_match(
@@ -411,20 +588,22 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                                     )
                                 })
                             });
-                            let active_fill = if is_active {
+                            let active_fill = if is_ctx_target {
+                                ctx_fill
+                            } else if is_active {
                                 panel_kit.alpha(c.text_base, if dark { 0.10 } else { 0.06 })
                             } else {
                                 Color::TRANSPARENT
                             };
-                            let file_glyph = if is_markdown {
-                                &glyphs::FILE_TEXT
-                            } else {
-                                &glyphs::FILE
-                            };
                             let label = file_row_label(lang, &item.name);
+                            let file_path_press = file_path.clone();
+                            let file_path_sec = file_path.clone();
+                            let row_key_sec = row_key.clone();
+                            let file_path_key = file_path;
+                            let row_key_key = row_key;
                             crate::ui::accessible_tree_row(
                                 row()
-                                    .key(item.key.clone())
+                                    .key(row_key_sec.clone())
                                     .w_full()
                                     .min_h(row_height)
                                     .pl(indent + 18.0)
@@ -473,32 +652,336 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                                     enabled: true,
                                 },
                                 &panel_kit,
-                                move |s: &mut State| load_file(s, &file_path),
+                                move |s: &mut State| load_file(s, &file_path_press),
                             )
+                            .on_secondary_press(move |s: &mut State, press, _| {
+                                s.open_file_tree_context_menu_at(
+                                    file_path_sec.clone(),
+                                    false,
+                                    false,
+                                    row_key_sec.clone(),
+                                    press.x,
+                                    press.y,
+                                );
+                            })
+                            .on_key(move |s: &mut State, ev, tx| {
+                                let no_cmd_mods =
+                                    !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo;
+                                if ev.key == Key::Function(10) && ev.mods.shift && no_cmd_mods {
+                                    s.open_file_tree_context_menu_for_anchor(
+                                        file_path_key.clone(),
+                                        false,
+                                        false,
+                                        row_key_key.clone(),
+                                        true,
+                                        tx,
+                                    );
+                                    return true;
+                                }
+                                if no_cmd_mods && !ev.mods.shift {
+                                    if ev.key == Key::Function(2) {
+                                        s.start_inline_rename(
+                                            file_path_key.clone(),
+                                            false,
+                                            row_key_key.clone(),
+                                            tx,
+                                        );
+                                        return true;
+                                    }
+                                    if matches!(ev.key, Key::Delete | Key::Backspace) {
+                                        s.request_delete_entry(
+                                            file_path_key.clone(),
+                                            false,
+                                            row_key_key.clone(),
+                                            true,
+                                        );
+                                        return true;
+                                    }
+                                }
+                                false
+                            })
                         }
                     }
                 },
             )
     };
 
-    col()
+    let inline_error_banner = s
+        .file_tree_inline_edit
+        .as_ref()
+        .and_then(|st| st.error)
+        .map(|err| {
+            crate::ui::alert_banner(
+                row()
+                    .key("files-inline-error")
+                    .w_full()
+                    .px(10.0)
+                    .py(6.0)
+                    .fill(k.c.danger.bg)
+                    .child(
+                        text(file_name_validation_message(lang, err))
+                            .font(k.ty.small)
+                            .color(k.c.danger.fg)
+                            .wrap()
+                            .w_full(),
+                    ),
+            )
+        });
+
+    let mut panel = col()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .child(toolbar)
-        .child(crate::ui::horizontal_rule(k))
-        .child(
-            col()
-                .key("files-scroll")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(list)
-                .scroll_bar(k),
+        .child(crate::ui::horizontal_rule(k));
+    if let Some(err_bar) = inline_error_banner {
+        panel = panel.child(err_bar).child(crate::ui::horizontal_rule(k));
+    }
+    panel.child(
+        col()
+            .key("files-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(list)
+            .scroll_bar(k),
+    )
+}
+
+fn files_inline_edit_input(inline: &FileTreeInlineEditState, label: &'static str, k: &Kit) -> El {
+    let c = &k.c;
+    let hairline = crate::ui::control_border(k);
+    let border_color = if inline.error.is_some() {
+        c.danger.fg
+    } else {
+        crate::ui::focus_border_color(inline.edit.focused, hairline, k)
+    };
+    let bg = k.alpha(c.text_base, if k.dark { 0.08 } else { 0.05 });
+    text_input(&inline.edit, k.ty.ui_compact)
+        .single_line()
+        .key("files-inline-edit")
+        .label(label)
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(k.text_size(24.0).round())
+        .px(6.0)
+        .py(2.0)
+        .radius(4.0)
+        .fill(bg)
+        .border(1.0, border_color)
+        .color(c.text_base)
+        .caret(c.text_base, k.selection())
+        .on_edit(|s: &mut State| {
+            &mut s
+                .file_tree_inline_edit
+                .as_mut()
+                .expect("files inline edit active")
+                .edit
+        })
+        .on_focus_change(|s: &mut State, focused, tx| {
+            let should_commit = if let Some(st) = &mut s.file_tree_inline_edit {
+                st.edit.focused = focused;
+                st.rev = st.rev.wrapping_add(1);
+                if focused {
+                    st.has_focused = true;
+                    false
+                } else {
+                    st.has_focused
+                }
+            } else {
+                false
+            };
+            if should_commit {
+                s.commit_file_tree_inline_edit(tx);
+            }
+        })
+        .on_input_change(|s: &mut State, _| {
+            if let Some(st) = &mut s.file_tree_inline_edit {
+                st.error = None;
+                st.rev = st.rev.wrapping_add(1);
+            }
+        })
+        .on_input_key(|s: &mut State, ev, tx| {
+            let no_mods =
+                !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift && !ev.mods.logo;
+            if ev.key == Key::Enter && no_mods {
+                s.commit_file_tree_inline_edit(tx);
+                return true;
+            }
+            if ev.key == Key::Escape && no_mods {
+                s.cancel_file_tree_inline_edit(tx);
+                return true;
+            }
+            false
+        })
+}
+
+pub(crate) fn file_tree_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
+    let Some(menu) = &s.file_tree_context_menu else {
+        return;
+    };
+    let t = strings(s.appearance.language);
+    let path = menu.path.clone();
+    let is_dir = menu.is_dir;
+    let symlink_cycle = menu.symlink_cycle;
+    let row_key = menu.row_key.clone();
+
+    let mut builder = Menu::new("file-tree-context")
+        .label(t.file_tree_context_menu)
+        .at(menu.x, menu.y)
+        .min_width(204.0)
+        .open(true)
+        .modal_secondary_repost(true)
+        .on_close_tx(|s: &mut State, tx: &mut Tx| {
+            s.dismiss_file_tree_context_menu(tx);
+        });
+
+    if is_dir {
+        let p_file = path.clone();
+        let rk_file = row_key.clone();
+        let p_dir = path.clone();
+        let rk_dir = row_key.clone();
+        builder = builder
+            .item(
+                MenuItem::new(t.ctx_new_file)
+                    .key("file-ctx-new-file")
+                    .disabled(symlink_cycle)
+                    .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                        s.start_inline_create_file(p_file.clone(), rk_file.clone(), tx);
+                    }),
+            )
+            .item(
+                MenuItem::new(t.ctx_new_subfolder)
+                    .key("file-ctx-new-folder")
+                    .disabled(symlink_cycle)
+                    .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                        s.start_inline_create_folder(p_dir.clone(), rk_dir.clone(), tx);
+                    }),
+            )
+            .separator();
+    }
+
+    let p_rename = path.clone();
+    let rk_rename = row_key.clone();
+    let p_dup = path.clone();
+    let p_copy = path.clone();
+    let rk_copy = row_key.clone();
+    let p_reveal = path.clone();
+    let p_delete = path;
+    let rk_delete = row_key;
+
+    let _ = builder
+        .item(
+            MenuItem::new(t.ctx_rename)
+                .key("file-ctx-rename")
+                .disabled(symlink_cycle)
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.start_inline_rename(p_rename.clone(), is_dir, rk_rename.clone(), tx);
+                }),
         )
+        .item(
+            MenuItem::new(t.ctx_duplicate)
+                .key("file-ctx-duplicate")
+                .disabled(symlink_cycle)
+                .on_select(move |s: &mut State| {
+                    s.request_duplicate_entry(p_dup.clone());
+                }),
+        )
+        .separator()
+        .item(
+            MenuItem::new(t.ctx_copy_path)
+                .key("file-ctx-copy-path")
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.copy_entry_path(&p_copy, &rk_copy, tx);
+                }),
+        )
+        .item(
+            MenuItem::new(t.ctx_reveal_in_file_manager)
+                .key("file-ctx-reveal")
+                .on_select(move |s: &mut State| {
+                    s.request_reveal_entry(p_reveal.clone());
+                }),
+        )
+        .separator()
+        .item(
+            MenuItem::new(t.ctx_move_to_trash)
+                .key("file-ctx-delete")
+                .disabled(symlink_cycle)
+                .on_select(move |s: &mut State| {
+                    s.request_delete_entry(p_delete.clone(), is_dir, rk_delete.clone(), false);
+                }),
+        )
+        .build(k, overlays);
+}
+
+pub(crate) fn file_delete_confirm_dialog(
+    s: &State,
+    k: &Kit,
+    viewport: [f32; 2],
+    overlays: &mut Vec<El>,
+) {
+    let Some(confirm) = &s.file_delete_confirm else {
+        return;
+    };
+    let lang = s.appearance.language;
+    let t = strings(lang);
+    let name = file_name(&confirm.path);
+    let title = if confirm.permanent_fallback {
+        t.file_delete_permanent_title
+    } else {
+        t.file_delete_confirm_title
+    };
+    let accept_label = if confirm.permanent_fallback {
+        t.file_delete_permanently
+    } else {
+        t.file_delete_move_to_trash
+    };
+    let desc = file_delete_confirm_description(
+        lang,
+        &name,
+        confirm.is_dir,
+        confirm.permanent_fallback,
+        &confirm.dirty_tab_names,
+        confirm.fallback_reason.as_deref(),
+    );
+    let footer = row()
+        .gap(8.0)
+        .center_y()
+        .child(
+            Button::new(t.unsaved_cancel)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.dismiss_file_delete_confirm(tx);
+                })
+                .build(k)
+                .key("file-delete-confirm-cancel"),
+        )
+        .child(
+            Button::new(accept_label)
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.confirm_delete_entry(tx);
+                })
+                .build(k)
+                .key("file-delete-confirm-accept"),
+        );
+
+    Dialog::new("file-delete-confirm", title)
+        .open(true)
+        .width(crate::ui::scaled_dialog_width(k, 420.0, viewport))
+        .fit()
+        .description(desc)
+        .close_label(t.unsaved_cancel)
+        .on_close_tx(|s: &mut State, tx: &mut Tx| {
+            s.dismiss_file_delete_confirm(tx);
+        })
+        .footer(footer)
+        .build(k, overlays);
 }
 
 pub(crate) fn outline_panel(s: &State, width: f32, body_w: f32, lang: Language, k: &Kit) -> El {

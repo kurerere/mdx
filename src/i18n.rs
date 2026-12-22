@@ -201,6 +201,22 @@ pub struct Strings {
     pub open_folder: &'static str,
     pub open_folder_title: &'static str,
     pub new_file_in_folder: &'static str,
+    pub new_subfolder_in_folder: &'static str,
+    pub file_tree_context_menu: &'static str,
+    pub ctx_new_file: &'static str,
+    pub ctx_new_subfolder: &'static str,
+    pub ctx_rename: &'static str,
+    pub ctx_duplicate: &'static str,
+    pub ctx_copy_path: &'static str,
+    pub ctx_reveal_in_file_manager: &'static str,
+    pub ctx_move_to_trash: &'static str,
+    pub file_delete_confirm_title: &'static str,
+    pub file_delete_permanent_title: &'static str,
+    pub file_delete_move_to_trash: &'static str,
+    pub file_delete_permanently: &'static str,
+    pub inline_new_file_label: &'static str,
+    pub inline_new_folder_label: &'static str,
+    pub inline_rename_label: &'static str,
     pub refresh_folder: &'static str,
     pub show_all_files: &'static str,
     pub no_folder_open: &'static str,
@@ -491,6 +507,40 @@ pub static ZH: Strings = Strings {
     open_folder: "打开文件夹",
     open_folder_title: "打开文件夹",
     new_file_in_folder: "新建 Markdown 文件",
+    new_subfolder_in_folder: "新建子文件夹",
+    file_tree_context_menu: "文件操作菜单",
+    ctx_new_file: "新建文件",
+    ctx_new_subfolder: "新建子文件夹",
+    ctx_rename: "重命名",
+    ctx_duplicate: "创建副本",
+    ctx_copy_path: "复制路径",
+    ctx_reveal_in_file_manager: if cfg!(target_os = "macos") {
+        "在访达中显示"
+    } else if cfg!(target_os = "windows") {
+        "在文件资源管理器中显示"
+    } else {
+        "在文件管理器中显示"
+    },
+    ctx_move_to_trash: if cfg!(target_os = "macos") {
+        "移到废纸篓"
+    } else {
+        "移至回收站"
+    },
+    file_delete_confirm_title: if cfg!(target_os = "macos") {
+        "移到废纸篓？"
+    } else {
+        "移至回收站？"
+    },
+    file_delete_permanent_title: "永久删除？",
+    file_delete_move_to_trash: if cfg!(target_os = "macos") {
+        "移到废纸篓"
+    } else {
+        "移至回收站"
+    },
+    file_delete_permanently: "永久删除",
+    inline_new_file_label: "新文件名",
+    inline_new_folder_label: "新文件夹名",
+    inline_rename_label: "重命名项目",
     refresh_folder: "刷新文件夹",
     show_all_files: "显示全部与隐藏文件",
     no_folder_open: "未打开文件夹",
@@ -781,6 +831,42 @@ pub static EN: Strings = Strings {
     open_folder: "Open Folder",
     open_folder_title: "Open Folder",
     new_file_in_folder: "New Markdown File",
+    new_subfolder_in_folder: "New Subfolder",
+    file_tree_context_menu: "File actions menu",
+    ctx_new_file: "New File",
+    ctx_new_subfolder: "New Subfolder",
+    ctx_rename: "Rename",
+    ctx_duplicate: "Duplicate",
+    ctx_copy_path: "Copy Path",
+    ctx_reveal_in_file_manager: if cfg!(target_os = "macos") {
+        "Reveal in Finder"
+    } else if cfg!(target_os = "windows") {
+        "Reveal in File Explorer"
+    } else {
+        "Reveal in File Manager"
+    },
+    ctx_move_to_trash: if cfg!(target_os = "macos") {
+        "Move to Trash"
+    } else if cfg!(target_os = "windows") {
+        "Move to Recycle Bin"
+    } else {
+        "Move to Trash"
+    },
+    file_delete_confirm_title: if cfg!(target_os = "windows") {
+        "Move to Recycle Bin?"
+    } else {
+        "Move to Trash?"
+    },
+    file_delete_permanent_title: "Delete permanently?",
+    file_delete_move_to_trash: if cfg!(target_os = "windows") {
+        "Move to Recycle Bin"
+    } else {
+        "Move to Trash"
+    },
+    file_delete_permanently: "Delete Permanently",
+    inline_new_file_label: "New file name",
+    inline_new_folder_label: "New folder name",
+    inline_rename_label: "Rename item",
     refresh_folder: "Refresh Folder",
     show_all_files: "Show All & Hidden Files",
     no_folder_open: "No folder open",
@@ -1267,7 +1353,172 @@ pub fn app_error_message(lang: Language, error: &AppError) -> String {
         AppError::AutoSaveConflict { path, .. } => {
             error_auto_save_conflict(lang, &display_file_name(path))
         }
+        AppError::FileTreeOp { op, path, kind, .. } => {
+            let name = display_file_name(path);
+            use crate::folder_tree::FileTreeOpKind;
+            match (lang, op, kind) {
+                (Language::Zh, FileTreeOpKind::CreateFile, ErrorKind::AlreadyExists) => {
+                    format!("无法创建「{name}」，同名文件或文件夹已存在。")
+                }
+                (Language::En, FileTreeOpKind::CreateFile, ErrorKind::AlreadyExists) => {
+                    format!("Could not create \"{name}\": an item with that name already exists.")
+                }
+                (Language::Zh, FileTreeOpKind::CreateFile, _) => {
+                    format!("无法创建文件「{name}」。")
+                }
+                (Language::En, FileTreeOpKind::CreateFile, _) => {
+                    format!("Could not create file \"{name}\".")
+                }
+                (Language::Zh, FileTreeOpKind::CreateFolder, ErrorKind::AlreadyExists) => {
+                    format!("无法创建文件夹「{name}」，同名项目已存在。")
+                }
+                (Language::En, FileTreeOpKind::CreateFolder, ErrorKind::AlreadyExists) => {
+                    format!(
+                        "Could not create folder \"{name}\": an item with that name already exists."
+                    )
+                }
+                (Language::Zh, FileTreeOpKind::CreateFolder, _) => {
+                    format!("无法创建文件夹「{name}」。")
+                }
+                (Language::En, FileTreeOpKind::CreateFolder, _) => {
+                    format!("Could not create folder \"{name}\".")
+                }
+                (Language::Zh, FileTreeOpKind::Rename, ErrorKind::AlreadyExists) => {
+                    format!("无法重命名「{name}」，目标名称已存在。")
+                }
+                (Language::En, FileTreeOpKind::Rename, ErrorKind::AlreadyExists) => {
+                    format!("Could not rename \"{name}\": target name already exists.")
+                }
+                (Language::Zh, FileTreeOpKind::Rename, _) => {
+                    format!("无法重命名「{name}」。")
+                }
+                (Language::En, FileTreeOpKind::Rename, _) => {
+                    format!("Could not rename \"{name}\".")
+                }
+                (Language::Zh, FileTreeOpKind::Duplicate, _) => {
+                    format!("无法创建「{name}」的副本。")
+                }
+                (Language::En, FileTreeOpKind::Duplicate, _) => {
+                    format!("Could not duplicate \"{name}\".")
+                }
+                (Language::Zh, FileTreeOpKind::Trash, _) => {
+                    format!("无法将「{name}」移至回收站。")
+                }
+                (Language::En, FileTreeOpKind::Trash, _) => {
+                    format!("Could not move \"{name}\" to Trash.")
+                }
+                (Language::Zh, FileTreeOpKind::PermanentDelete, _) => {
+                    format!("无法永久删除「{name}」。")
+                }
+                (Language::En, FileTreeOpKind::PermanentDelete, _) => {
+                    format!("Could not permanently delete \"{name}\".")
+                }
+                (Language::Zh, FileTreeOpKind::Reveal, _) => {
+                    format!("无法在系统文件管理器中显示「{name}」。")
+                }
+                (Language::En, FileTreeOpKind::Reveal, _) => {
+                    format!("Could not reveal \"{name}\" in the file manager.")
+                }
+            }
+        }
     }
+}
+
+pub(crate) fn file_name_validation_message(
+    lang: Language,
+    err: crate::folder_tree::FileNameValidationError,
+) -> &'static str {
+    use crate::folder_tree::FileNameValidationError;
+    match (lang, err) {
+        (Language::Zh, FileNameValidationError::Empty) => "名称不能为空。",
+        (Language::En, FileNameValidationError::Empty) => "Name cannot be empty.",
+        (Language::Zh, FileNameValidationError::PathSeparator) => {
+            "名称不能包含路径分隔符（/ 或 \\）。"
+        }
+        (Language::En, FileNameValidationError::PathSeparator) => {
+            "Name cannot contain path separators (/ or \\)."
+        }
+        (Language::Zh, FileNameValidationError::DotSegment) => "名称不能为 . 或 ..。",
+        (Language::En, FileNameValidationError::DotSegment) => "Name cannot be . or ..",
+        (Language::Zh, FileNameValidationError::IllegalChar) => {
+            "名称包含不受支持的字符（< > : \" | ? * 或控制字符）。"
+        }
+        (Language::En, FileNameValidationError::IllegalChar) => {
+            "Name contains unsupported characters (< > : \" | ? * or control characters)."
+        }
+        (Language::Zh, FileNameValidationError::ReservedName) => "该名称为系统保留名称。",
+        (Language::En, FileNameValidationError::ReservedName) => {
+            "This name is reserved by the operating system."
+        }
+        (Language::Zh, FileNameValidationError::TrailingDotOrSpace) => "名称不能以句点或空格结尾。",
+        (Language::En, FileNameValidationError::TrailingDotOrSpace) => {
+            "Name cannot end with a dot or space."
+        }
+        (Language::Zh, FileNameValidationError::AlreadyExists) => "当前目录已存在同名项目。",
+        (Language::En, FileNameValidationError::AlreadyExists) => {
+            "An item with that name already exists in this folder."
+        }
+        (Language::Zh, FileNameValidationError::OutsideRoot) => "操作超出当前打开的文件夹范围。",
+        (Language::En, FileNameValidationError::OutsideRoot) => {
+            "Operation cannot escape the opened folder root."
+        }
+    }
+}
+
+pub(crate) fn file_delete_confirm_description(
+    lang: Language,
+    name: &str,
+    is_dir: bool,
+    permanent_fallback: bool,
+    dirty_tab_names: &[String],
+    fallback_reason: Option<&str>,
+) -> String {
+    let mut base = match (lang, is_dir, permanent_fallback) {
+        (Language::Zh, true, false) => {
+            format!("确定要将文件夹「{name}」及其所有内容移至回收站吗？")
+        }
+        (Language::En, true, false) => {
+            format!("Move folder \"{name}\" and all of its contents to Trash?")
+        }
+        (Language::Zh, false, false) => format!("确定要将文件「{name}」移至回收站吗？"),
+        (Language::En, false, false) => format!("Move file \"{name}\" to Trash?"),
+        (Language::Zh, true, true) => {
+            format!(
+                "系统回收站不可用。确定要永久删除文件夹「{name}」及其所有内容吗？此操作无法撤销。"
+            )
+        }
+        (Language::En, true, true) => {
+            format!(
+                "System Trash is unavailable. Permanently delete folder \"{name}\" and all of its contents? This cannot be undone."
+            )
+        }
+        (Language::Zh, false, true) => {
+            format!("系统回收站不可用。确定要永久删除文件「{name}」吗？此操作无法撤销。")
+        }
+        (Language::En, false, true) => {
+            format!(
+                "System Trash is unavailable. Permanently delete file \"{name}\"? This cannot be undone."
+            )
+        }
+    };
+    if let Some(reason) = fallback_reason.filter(|r| !r.trim().is_empty()) {
+        match lang {
+            Language::Zh => base.push_str(&format!("\n原因：{reason}")),
+            Language::En => base.push_str(&format!("\nReason: {reason}")),
+        }
+    }
+    if !dirty_tab_names.is_empty() {
+        let joined = dirty_tab_names.join(", ");
+        match lang {
+            Language::Zh => base.push_str(&format!(
+                "\n注意：以下已打开标签页包含未保存更改，删除后将保留为未命名副本：{joined}"
+            )),
+            Language::En => base.push_str(&format!(
+                "\nWarning: Unsaved open tabs will be kept as untitled copies after deletion: {joined}"
+            )),
+        }
+    }
+    base
 }
 
 pub fn error_read_folder(lang: Language, err: &str) -> String {

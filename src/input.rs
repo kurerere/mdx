@@ -42,6 +42,7 @@ pub(crate) fn toggle_outline(s: &mut State, _tx: &mut Tx) {
 pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.updater.has_open_dialog()
         || s.unsaved_confirm.is_some()
+        || s.file_delete_confirm.is_some()
         || s.save_conflict.is_some()
         || s.recovery_prompt.is_some()
     {
@@ -112,6 +113,7 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
     if s.shortcuts.matches(ShortcutAction::OpenSettings, ev, tx) {
         s.tab_context_menu = None;
+        s.file_tree_context_menu = None;
         if s.settings.is_some() {
             s.close_settings(tx);
         } else {
@@ -124,6 +126,9 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.key == Key::Escape && s.dismiss_top_overlay_on_escape(tx) {
         return true;
+    }
+    if s.file_tree_inline_edit.is_some() {
+        return false;
     }
     if ev.key == Key::Escape
         && s.active_document()
@@ -348,14 +353,16 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         && !ev.mods.alt
         && !ev.mods.logo
     {
-        if s.tab_context_menu.is_some() {
+        if s.tab_context_menu.is_some() || s.file_tree_context_menu.is_some() {
             return false;
         }
         if let Some(focused) = tx.focused()
-            && let Some(tab_id) = focused
-                .strip_prefix("t-")
-                .and_then(|rest| rest.parse::<u64>().ok())
-            && s.tabs.iter().any(|t| t.id == tab_id)
+            && (focused.starts_with("tree-dir-")
+                || focused.starts_with("tree-file-")
+                || focused
+                    .strip_prefix("t-")
+                    .and_then(|rest| rest.parse::<u64>().ok())
+                    .is_some_and(|tab_id| s.tabs.iter().any(|t| t.id == tab_id)))
         {
             return false;
         }

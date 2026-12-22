@@ -35700,4 +35700,481 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             "completing K distinct images should trigger O(K) visible image memo rebuilds"
         );
     }
+
+    #[test]
+    fn files_sidebar_context_menu_secondary_click_shift_f10_escape_and_copy_path() {
+        let dir = make_temp_test_dir("sidebar-ctx-menu");
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        let guide_path = dir.join("docs/guide.md");
+        let notes_path = dir.join("notes.md");
+        std::fs::write(&guide_path, "# Guide\n").unwrap();
+        std::fs::write(&notes_path, "# Notes\n").unwrap();
+
+        let mut rt = runtime();
+        let cb = rune::clipboard::memory();
+        rt.use_clipboard(&cb);
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_folder(&dir);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let docs_key = format!("tree-dir-{}", dir.join("docs").display());
+        let notes_key = format!("tree-file-{}", notes_path.display());
+
+        // Secondary-click on directory row opens directory context menu.
+        let (dx, dy) = rt.find(&docs_key).expect("docs row mounted");
+        rt.secondary_down(dx, dy);
+        rt.secondary_up(dx, dy);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.file_tree_context_menu.is_some());
+        assert!(rt.find("file-ctx-new-file").is_some());
+        assert!(rt.find("file-ctx-new-folder").is_some());
+        assert!(rt.find("file-ctx-rename").is_some());
+        assert!(rt.find("file-ctx-duplicate").is_some());
+        assert!(rt.find("file-ctx-copy-path").is_some());
+        assert!(rt.find("file-ctx-reveal").is_some());
+        assert!(rt.find("file-ctx-delete").is_some());
+
+        // Escape dismisses context menu and restores focus to trigger row.
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        ));
+        assert!(rt.state.file_tree_context_menu.is_none());
+        assert_eq!(focused_key(&rt).as_deref(), Some(docs_key.as_str()));
+
+        // Focus file row and press Shift+F10 -> opens file context menu (without New File/Subfolder).
+        rt.update(|_, tx| tx.focus(&notes_key, true));
+        rt.frame(1.0 / 60.0);
+        assert!(!dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Function(10),
+                mods: Mods {
+                    shift: true,
+                    ..Mods::default()
+                },
+            },
+        ));
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.file_tree_context_menu.is_some());
+        assert!(rt.find("file-ctx-new-file").is_none());
+        assert!(rt.find("file-ctx-new-folder").is_none());
+        assert!(rt.find("file-ctx-copy-path").is_some());
+
+        // Copy Path writes full path to clipboard and closes menu.
+        click(&mut rt, "file-ctx-copy-path");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.file_tree_context_menu.is_none());
+        let expected_path = notes_path.to_string_lossy().into_owned();
+        assert_eq!(
+            cb.text().as_deref().map(String::as_str),
+            Some(expected_path.as_str())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn files_sidebar_inline_create_folder_nested_file_validation_and_cancel() {
+        let dir = make_temp_test_dir("sidebar-inline-create");
+        std::fs::write(dir.join("hello.md"), "# Hello\n").unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_folder(&dir);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        // Toolbar New Subfolder button opens inline editor in root.
+        click(&mut rt, "files-new-folder");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.file_tree_inline_edit.is_some());
+        assert!(rt.find("files-inline-edit").is_some());
+
+        // Submitting an invalid folder name shows inline validation error and keeps editor open.
+        rt.update(|s, tx| {
+            if let Some(edit) = &mut s.file_tree_inline_edit {
+                edit.edit = rune::TextEdit::new("bad/name");
+            }
+            s.commit_file_tree_inline_edit(tx);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.file_tree_inline_edit.is_some());
+        assert!(rt.find("files-inline-error").is_some());
+
+        // Submitting a valid folder name creates the folder on disk and refreshes the tree.
+        rt.update(|s, tx| {
+            if let Some(edit) = &mut s.file_tree_inline_edit {
+                edit.edit = rune::TextEdit::new("guides");
+            }
+            s.commit_file_tree_inline_edit(tx);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.file_tree_inline_edit.is_none());
+        let guides_dir = dir.join("guides");
+        assert!(guides_dir.is_dir());
+
+        // Open context menu on guides folder and click New File -> stem preselected.
+        let guides_key = format!("tree-dir-{}", guides_dir.display());
+        rt.update(|s, tx| {
+            s.open_file_tree_context_menu_for_anchor(
+                guides_dir.clone(),
+                true,
+                false,
+                guides_key.clone(),
+                true,
+                tx,
+            );
+        });
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        click(&mut rt, "file-ctx-new-file");
+        rt.frame(1.0 / 60.0);
+        {
+            let edit = rt
+                .state
+                .file_tree_inline_edit
+                .as_ref()
+                .expect("inline new file edit should be active");
+            assert_eq!(edit.edit.anchor, 0);
+            assert_eq!(
+                edit.edit.focus,
+                crate::folder_tree::filename_stem_byte_len(&edit.edit.text, false)
+            );
+        }
+
+        // Escape cancels inline creation without creating a file.
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        ));
+        assert!(rt.state.file_tree_inline_edit.is_none());
+        assert!(!guides_dir.join("untitled.md").exists());
+
+        // Start New File again, enter intro.md, commit -> creates file and opens tab.
+        rt.update(|s, tx| {
+            s.start_inline_create_file(guides_dir.clone(), guides_key.clone(), tx);
+        });
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, tx| {
+            if let Some(edit) = &mut s.file_tree_inline_edit {
+                edit.edit = rune::TextEdit::new("intro.md");
+            }
+            s.commit_file_tree_inline_edit(tx);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        rt.frame(1.0 / 60.0);
+        let intro_path = guides_dir.join("intro.md");
+        assert!(intro_path.is_file());
+        assert_eq!(open_document(&rt.state).path(), Some(intro_path.as_path()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn files_sidebar_f2_rename_syncs_tabs_across_windows_and_preserves_dirty_edits() {
+        let dir = make_temp_test_dir("sidebar-rename-mw");
+        let docs_dir = dir.join("docs");
+        std::fs::create_dir_all(&docs_dir).unwrap();
+        let alpha_path = docs_dir.join("alpha.md");
+        let beta_path = docs_dir.join("beta.md");
+        std::fs::write(&alpha_path, "# Alpha\n").unwrap();
+        std::fs::write(&beta_path, "# Beta\n").unwrap();
+
+        let mut rt = multi_window_runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_folder(&dir);
+            load_file(s, &alpha_path);
+            load_file(s, &beta_path);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+            s.folder_tree.ensure_expanded(&docs_dir);
+            s.refresh_directory_and_tree(&docs_dir);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Tear beta.md out to secondary window win-2 and make unsaved edits in both windows.
+        let beta_tab_key = active_tab_key(&rt.state);
+        tear_tab_to_desktop(&mut rt, &beta_tab_key, 120.0);
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.switch_to_source();
+            doc.edit.insert("\nUnsaved alpha edit");
+            doc.update_dirty_flag();
+        });
+        rt.with_window("win-2", |w| {
+            w.update(|s, _| {
+                let doc = open_document_mut(s);
+                doc.switch_to_source();
+                doc.edit.insert("\nUnsaved beta edit");
+                doc.update_dirty_flag();
+            });
+        })
+        .expect("win-2 edit");
+        rt.frame(1.0 / 60.0);
+
+        // Focus alpha.md row and press F2 -> stem preselected ("alpha"), rename to alpha-renamed.md.
+        let alpha_key = format!("tree-file-{}", alpha_path.display());
+        rt.update(|_, tx| tx.focus(&alpha_key, true));
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Function(2),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        {
+            let edit = rt
+                .state
+                .file_tree_inline_edit
+                .as_ref()
+                .expect("F2 should start inline rename");
+            assert_eq!(edit.edit.text, "alpha.md");
+            assert_eq!(edit.edit.anchor, 0);
+            assert_eq!(edit.edit.focus, "alpha".len());
+        }
+        rt.update(|s, tx| {
+            if let Some(edit) = &mut s.file_tree_inline_edit {
+                edit.edit = rune::TextEdit::new("alpha-renamed.md");
+            }
+            s.commit_file_tree_inline_edit(tx);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        let alpha_renamed = docs_dir.join("alpha-renamed.md");
+        assert!(alpha_renamed.is_file());
+        assert!(!alpha_path.exists());
+        assert_eq!(
+            open_document(&rt.state).path(),
+            Some(alpha_renamed.as_path())
+        );
+        assert!(open_document(&rt.state).cached_dirty);
+        assert!(
+            open_document(&rt.state)
+                .edit
+                .text
+                .contains("Unsaved alpha edit")
+        );
+
+        // Rename ancestor folder docs -> handbook via F2; verify both primary and win-2 sync.
+        let docs_key = format!("tree-dir-{}", docs_dir.display());
+        rt.update(|_, tx| tx.focus(&docs_key, true));
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Function(2),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, tx| {
+            if let Some(edit) = &mut s.file_tree_inline_edit {
+                edit.edit = rune::TextEdit::new("handbook");
+            }
+            s.commit_file_tree_inline_edit(tx);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        let handbook_dir = dir.join("handbook");
+        assert!(handbook_dir.is_dir());
+        assert!(rt.state.folder_tree.expanded.contains(&handbook_dir));
+        assert!(!rt.state.folder_tree.expanded.contains(&docs_dir));
+        assert_eq!(
+            open_document(&rt.state).path(),
+            Some(handbook_dir.join("alpha-renamed.md").as_path())
+        );
+        assert!(open_document(&rt.state).cached_dirty);
+
+        let mut win2_info = None;
+        rt.with_window("win-2", |w| {
+            w.update(|s, _| {
+                let doc = open_document(s);
+                win2_info = Some((
+                    doc.path().map(std::path::Path::to_path_buf),
+                    doc.cached_dirty,
+                    doc.edit.text.clone(),
+                ));
+            });
+        })
+        .expect("win-2 state");
+        let (win2_path, win2_dirty, win2_text) = win2_info.expect("win-2 info");
+        assert_eq!(win2_path, Some(handbook_dir.join("beta.md")));
+        assert!(win2_dirty);
+        assert!(win2_text.contains("Unsaved beta edit"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn files_sidebar_delete_confirmation_keyboard_gating_dirty_detach_and_duplicate() {
+        let dir = make_temp_test_dir("sidebar-delete-dup");
+        let clean_path = dir.join("clean.md");
+        let dirty_path = dir.join("dirty.md");
+        let sub_dir = dir.join("sub");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(&clean_path, "# Clean\n").unwrap();
+        std::fs::write(&dirty_path, "# Dirty\n").unwrap();
+        std::fs::write(sub_dir.join("item.md"), "# Item\n").unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_folder(&dir);
+            load_file(s, &clean_path);
+            load_file(s, &dirty_path);
+            let doc = open_document_mut(s);
+            doc.switch_to_source();
+            doc.edit.insert("\nKeep my unsaved text");
+            doc.update_dirty_flag();
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Pressing Delete while editor is focused must NOT open file delete confirmation.
+        rt.update(|_, tx| tx.focus("source-editor", true));
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Delete,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.file_delete_confirm.is_none());
+
+        // Focus dirty.md row and press Delete -> opens confirmation dialog warning about dirty tab.
+        let dirty_key = format!("tree-file-{}", dirty_path.display());
+        rt.update(|_, tx| tx.focus(&dirty_key, true));
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Delete,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        {
+            let confirm = rt
+                .state
+                .file_delete_confirm
+                .as_ref()
+                .expect("Delete on focused tree row should open confirmation dialog");
+            assert_eq!(confirm.path, dirty_path);
+            assert!(!confirm.dirty_tab_names.is_empty());
+            assert!(!confirm.permanent_fallback);
+        }
+
+        // Cancel keeps file intact and restores focus.
+        click(&mut rt, "file-delete-confirm-cancel");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.file_delete_confirm.is_none());
+        assert!(dirty_path.exists());
+
+        // Confirm permanent deletion of dirty.md -> file removed, dirty tab detached as untitled.
+        rt.update(|s, _| {
+            s.request_delete_entry(dirty_path.clone(), false, dirty_key.clone(), true);
+            if let Some(c) = &mut s.file_delete_confirm {
+                c.permanent_fallback = true;
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "file-delete-confirm-accept");
+        rt.state.file_tree_op_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_file_tree_ops();
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        assert!(!dirty_path.exists());
+        let detached_doc = rt
+            .state
+            .tabs
+            .iter()
+            .filter_map(Tab::as_document)
+            .find(|d| d.edit.text.contains("Keep my unsaved text"))
+            .expect("dirty tab must be preserved as detached untitled duplicate");
+        assert!(detached_doc.path().is_none());
+        assert!(detached_doc.cached_dirty);
+
+        // Confirm permanent deletion of clean.md -> clean tab is closed cleanly.
+        let clean_key = format!("tree-file-{}", clean_path.display());
+        rt.update(|s, _| {
+            s.request_delete_entry(clean_path.clone(), false, clean_key.clone(), true);
+            if let Some(c) = &mut s.file_delete_confirm {
+                c.permanent_fallback = true;
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "file-delete-confirm-accept");
+        rt.state.file_tree_op_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_file_tree_ops();
+        });
+        assert!(!clean_path.exists());
+        assert!(
+            !rt.state
+                .tabs
+                .iter()
+                .filter_map(Tab::as_document)
+                .any(|d| d.path() == Some(clean_path.as_path()))
+        );
+
+        // Duplicate sub directory -> creates sub-copy/item.md via worker.
+        rt.update(|s, _| {
+            s.request_duplicate_entry(sub_dir.clone());
+        });
+        rt.state.file_tree_op_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_file_tree_ops();
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        assert!(dir.join("sub-copy/item.md").is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

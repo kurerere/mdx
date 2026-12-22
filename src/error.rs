@@ -2,6 +2,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::export::ExportError;
+use crate::folder_tree::FileTreeOpKind;
 
 pub(crate) const MAX_ERROR_QUEUE: usize = 3;
 
@@ -55,6 +56,12 @@ pub enum AppError {
         path: PathBuf,
         tab_id: u64,
     },
+    FileTreeOp {
+        op: FileTreeOpKind,
+        path: PathBuf,
+        kind: ErrorKind,
+        detail: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,6 +104,11 @@ enum ErrorDedupKey {
     AutoSaveConflict {
         path: PathBuf,
         tab_id: u64,
+    },
+    FileTreeOp {
+        op: FileTreeOpKind,
+        path: PathBuf,
+        kind: ErrorKind,
     },
 }
 
@@ -171,6 +183,20 @@ impl AppError {
         Self::AutoSaveConflict { path, tab_id }
     }
 
+    pub fn file_tree_op(
+        op: FileTreeOpKind,
+        path: PathBuf,
+        kind: ErrorKind,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self::FileTreeOp {
+            op,
+            path,
+            kind,
+            detail: detail.into(),
+        }
+    }
+
     pub fn detail(&self) -> Option<&str> {
         match self {
             Self::ReadFile { detail, .. }
@@ -178,7 +204,8 @@ impl AppError {
             | Self::OpenDialog { detail }
             | Self::SaveDialog { detail, .. }
             | Self::SaveClipboardImage { detail, .. }
-            | Self::CreateFile { detail, .. } => {
+            | Self::CreateFile { detail, .. }
+            | Self::FileTreeOp { detail, .. } => {
                 let trimmed = detail.trim();
                 (!trimmed.is_empty()).then_some(trimmed)
             }
@@ -223,7 +250,8 @@ impl AppError {
             | Self::DropImageRequiresOpenDoc
             | Self::DropMixedImagesSkipped
             | Self::PasteImageTargetGone { .. }
-            | Self::ExportDocument { .. } => None,
+            | Self::ExportDocument { .. }
+            | Self::FileTreeOp { .. } => None,
         }
     }
 
@@ -281,6 +309,11 @@ impl AppError {
             Self::AutoSaveConflict { path, tab_id } => ErrorDedupKey::AutoSaveConflict {
                 path: path.clone(),
                 tab_id: *tab_id,
+            },
+            Self::FileTreeOp { op, path, kind, .. } => ErrorDedupKey::FileTreeOp {
+                op: *op,
+                path: path.clone(),
+                kind: *kind,
             },
         }
     }
