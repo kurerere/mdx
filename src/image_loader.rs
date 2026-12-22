@@ -18,6 +18,7 @@ pub(crate) const IMAGE_EDITOR_BAR_HEIGHT: f32 = 88.0;
 pub(crate) const DEFAULT_REMOTE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const DEFAULT_MAX_REDIRECTS: u32 = 5;
 pub(crate) const DEFAULT_MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+const DEFAULT_REMOTE_WORKERS: usize = 4;
 
 #[derive(Clone, Debug)]
 pub(crate) struct RemoteImagePolicy {
@@ -176,9 +177,16 @@ pub(crate) fn estimate_image_block_height(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerLane {
+    Local,
+    Remote,
+}
+
 struct ImageLoadJob {
     key: ImageSourceKey,
     policy: RemoteImagePolicy,
+    agent: Option<ureq::Agent>,
     wake_handle: Option<rune::AppHandle<State>>,
 }
 
@@ -189,19 +197,32 @@ struct ImageLoadResult {
 
 struct ImageLoaderInner {
     policy: RemoteImagePolicy,
+    remote_agent: Option<ureq::Agent>,
     entries: HashMap<ImageSourceKey, ImageLoadState>,
-    pending: VecDeque<ImageLoadJob>,
+    local_pending: VecDeque<ImageLoadJob>,
+    remote_pending: VecDeque<ImageLoadJob>,
     completed: VecDeque<ImageLoadResult>,
-    in_flight: bool,
+    local_in_flight: usize,
+    remote_in_flight: usize,
     shutdown: bool,
     revision: u64,
-    worker: Option<std::thread::JoinHandle<()>>,
+    local_worker: Option<std::thread::JoinHandle<()>>,
+    remote_workers: Vec<std::thread::JoinHandle<()>>,
     #[cfg(test)]
     jobs_completed: usize,
     #[cfg(test)]
     last_worker_thread_id: Option<std::thread::ThreadId>,
     #[cfg(test)]
     artificial_delay: Option<Duration>,
+}
+
+impl ImageLoaderInner {
+    fn has_pending_or_in_flight(&self) -> bool {
+        self.local_in_flight > 0
+            || self.remote_in_flight > 0
+            || !self.local_pending.is_empty()
+            || !self.remote_pending.is_empty()
+    }
 }
 
 pub(crate) struct ImageLoader {
@@ -221,13 +242,17 @@ impl ImageLoader {
             shared: Arc::new((
                 Mutex::new(ImageLoaderInner {
                     policy: RemoteImagePolicy::default(),
+                    remote_agent: None,
                     entries: HashMap::new(),
-                    pending: VecDeque::new(),
+                    local_pending: VecDeque::new(),
+                    remote_pending: VecDeque::new(),
                     completed: VecDeque::new(),
-                    in_flight: false,
+                    local_in_flight: 0,
+                    remote_in_flight: 0,
                     shutdown: false,
                     revision: 0,
-                    worker: None,
+                    local_worker: None,
+                    remote_workers: Vec::new(),
                     #[cfg(test)]
                     jobs_completed: 0,
                     #[cfg(test)]
@@ -274,24 +299,63 @@ impl ImageLoader {
                 return existing.clone();
             }
             inner.entries.insert(key.clone(), ImageLoadState::Loading);
+            let policy = inner.policy.clone();
+            let is_remote = matches!(key, ImageSourceKey::Remote(_));
+            let agent = if is_remote {
+                Some(
+                    inner
+                        .remote_agent
+                        .get_or_insert_with(|| build_remote_agent(&policy))
+                        .clone(),
+                )
+            } else {
+                None
+            };
             let job = ImageLoadJob {
                 key,
-                policy: inner.policy.clone(),
+                policy,
+                agent,
                 wake_handle,
             };
-            inner.pending.push_back(job);
-            if inner.worker.is_none() {
-                let shared = Arc::clone(&self.shared);
-                let rune_cache = Arc::clone(&self.rune_cache);
-                match std::thread::Builder::new()
-                    .name("mdx-image-loader".to_owned())
-                    .spawn(move || image_loader_worker_loop(shared, rune_cache))
+            if is_remote {
+                inner.remote_pending.push_back(job);
+                let needed = inner.remote_in_flight + inner.remote_pending.len();
+                if inner.remote_workers.len() < DEFAULT_REMOTE_WORKERS
+                    && (inner.remote_workers.is_empty() || needed > inner.remote_workers.len())
                 {
-                    Ok(handle) => {
-                        inner.worker = Some(handle);
+                    let worker_idx = inner.remote_workers.len();
+                    let shared = Arc::clone(&self.shared);
+                    let rune_cache = Arc::clone(&self.rune_cache);
+                    match std::thread::Builder::new()
+                        .name(format!("mdx-image-remote-{worker_idx}"))
+                        .spawn(move || {
+                            image_loader_worker_loop(WorkerLane::Remote, shared, rune_cache)
+                        }) {
+                        Ok(handle) => {
+                            inner.remote_workers.push(handle);
+                        }
+                        Err(_) if inner.remote_workers.is_empty() => {
+                            fallback_job = inner.remote_pending.pop_back();
+                        }
+                        Err(_) => {}
                     }
-                    Err(_) => {
-                        fallback_job = inner.pending.pop_front();
+                }
+            } else {
+                inner.local_pending.push_back(job);
+                if inner.local_worker.is_none() {
+                    let shared = Arc::clone(&self.shared);
+                    let rune_cache = Arc::clone(&self.rune_cache);
+                    match std::thread::Builder::new()
+                        .name("mdx-image-local".to_owned())
+                        .spawn(move || {
+                            image_loader_worker_loop(WorkerLane::Local, shared, rune_cache)
+                        }) {
+                        Ok(handle) => {
+                            inner.local_worker = Some(handle);
+                        }
+                        Err(_) => {
+                            fallback_job = inner.local_pending.pop_back();
+                        }
                     }
                 }
             }
@@ -300,7 +364,8 @@ impl ImageLoader {
         };
 
         if let Some(job) = fallback_job {
-            let loaded = execute_image_load(&job.key, &job.policy, &self.rune_cache);
+            let loaded =
+                execute_image_load(&job.key, &job.policy, job.agent.as_ref(), &self.rune_cache);
             let wake_handle = job.wake_handle;
             {
                 let (lock, cvar) = &*self.shared;
@@ -342,7 +407,7 @@ impl ImageLoader {
     pub(crate) fn has_pending_or_in_flight(&self) -> bool {
         let (lock, _) = &*self.shared;
         let inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        inner.in_flight || !inner.pending.is_empty()
+        inner.has_pending_or_in_flight()
     }
 
     pub(crate) fn rekey_local_entry(&self, old_path: &Path, new_path: &Path) {
@@ -361,10 +426,7 @@ impl ImageLoader {
     pub(crate) fn flush(&self) {
         let (lock, cvar) = &*self.shared;
         let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.worker.is_none() {
-            return;
-        }
-        while inner.in_flight || !inner.pending.is_empty() {
+        while inner.has_pending_or_in_flight() {
             inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
         }
     }
@@ -396,27 +458,55 @@ impl ImageLoader {
     #[cfg(test)]
     pub(crate) fn set_policy(&self, policy: RemoteImagePolicy) {
         let (lock, _) = &*self.shared;
-        lock.lock().unwrap_or_else(|e| e.into_inner()).policy = policy;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        inner.policy = policy;
+        inner.remote_agent = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_worker_spawned(&self) -> bool {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .local_worker
+            .is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remote_worker_count(&self) -> usize {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remote_workers
+            .len()
     }
 }
 
 impl Drop for ImageLoader {
     fn drop(&mut self) {
-        let handle = {
+        let (local_handle, remote_handles) = {
             let (lock, cvar) = &*self.shared;
             let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
             inner.shutdown = true;
-            inner.pending.clear();
+            inner.local_pending.clear();
+            inner.remote_pending.clear();
             cvar.notify_all();
-            inner.worker.take()
+            (
+                inner.local_worker.take(),
+                std::mem::take(&mut inner.remote_workers),
+            )
         };
-        if let Some(handle) = handle {
+        if let Some(handle) = local_handle {
+            let _ = handle.join();
+        }
+        for handle in remote_handles {
             let _ = handle.join();
         }
     }
 }
 
 fn image_loader_worker_loop(
+    lane: WorkerLane,
     shared: Arc<(Mutex<ImageLoaderInner>, Condvar)>,
     rune_cache: Arc<ImageCache>,
 ) {
@@ -425,16 +515,23 @@ fn image_loader_worker_loop(
         let job_with_delay = {
             let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                if let Some(job) = inner.pending.pop_front() {
-                    inner.in_flight = true;
+                if inner.shutdown {
+                    break None;
+                }
+                let next_job = match lane {
+                    WorkerLane::Local => inner.local_pending.pop_front(),
+                    WorkerLane::Remote => inner.remote_pending.pop_front(),
+                };
+                if let Some(job) = next_job {
+                    match lane {
+                        WorkerLane::Local => inner.local_in_flight += 1,
+                        WorkerLane::Remote => inner.remote_in_flight += 1,
+                    }
                     #[cfg(test)]
                     let delay = inner.artificial_delay;
                     #[cfg(not(test))]
                     let delay: Option<Duration> = None;
                     break Some((job, delay));
-                }
-                if inner.shutdown {
-                    break None;
                 }
                 inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
             }
@@ -445,7 +542,7 @@ fn image_loader_worker_loop(
         if let Some(delay) = delay {
             std::thread::sleep(delay);
         }
-        let state = execute_image_load(&job.key, &job.policy, &rune_cache);
+        let state = execute_image_load(&job.key, &job.policy, job.agent.as_ref(), &rune_cache);
         let wake_handle = job.wake_handle;
         {
             let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -453,13 +550,20 @@ fn image_loader_worker_loop(
                 key: job.key,
                 state,
             });
-            inner.in_flight = false;
+            match lane {
+                WorkerLane::Local => {
+                    inner.local_in_flight = inner.local_in_flight.saturating_sub(1)
+                }
+                WorkerLane::Remote => {
+                    inner.remote_in_flight = inner.remote_in_flight.saturating_sub(1)
+                }
+            }
             #[cfg(test)]
             {
                 inner.jobs_completed += 1;
                 inner.last_worker_thread_id = Some(std::thread::current().id());
             }
-            if inner.pending.is_empty() {
+            if !inner.has_pending_or_in_flight() {
                 cvar.notify_all();
             }
         }
@@ -494,13 +598,20 @@ fn read_local_image_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, Stri
     Ok(bytes)
 }
 
-fn fetch_remote_image_bytes(url: &str, policy: &RemoteImagePolicy) -> Result<Vec<u8>, String> {
+fn build_remote_agent(policy: &RemoteImagePolicy) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(policy.timeout))
         .https_only(!policy.allow_http)
         .max_redirects(policy.max_redirects)
         .build();
-    let agent: ureq::Agent = config.into();
+    config.into()
+}
+
+fn fetch_remote_image_bytes(
+    url: &str,
+    policy: &RemoteImagePolicy,
+    agent: &ureq::Agent,
+) -> Result<Vec<u8>, String> {
     let response = agent
         .get(url)
         .call()
@@ -524,11 +635,18 @@ fn fetch_remote_image_bytes(url: &str, policy: &RemoteImagePolicy) -> Result<Vec
 fn execute_image_load(
     key: &ImageSourceKey,
     policy: &RemoteImagePolicy,
+    agent: Option<&ureq::Agent>,
     rune_cache: &ImageCache,
 ) -> ImageLoadState {
     let bytes = match key {
         ImageSourceKey::Local(path) => read_local_image_bytes(path, policy.max_bytes),
-        ImageSourceKey::Remote(url) => fetch_remote_image_bytes(url, policy),
+        ImageSourceKey::Remote(url) => match agent {
+            Some(shared_agent) => fetch_remote_image_bytes(url, policy, shared_agent),
+            None => {
+                let fallback_agent = build_remote_agent(policy);
+                fetch_remote_image_bytes(url, policy, &fallback_agent)
+            }
+        },
     };
     let bytes = match bytes {
         Ok(b) => b,
@@ -732,5 +850,466 @@ mod tests {
             loader.peek("assets/moved.png", Some(&doc_path)),
             Some(ImageLoadState::Ready { intrinsic_size, .. }) if intrinsic_size == [64.0, 48.0]
         ));
+    }
+
+    fn read_http_request_headers(stream: &mut std::net::TcpStream) -> Option<String> {
+        let mut req_buf = Vec::new();
+        let mut chunk = [0u8; 512];
+        while req_buf.len() < 8192 {
+            match stream.read(&mut chunk) {
+                Ok(0) => {
+                    if req_buf.is_empty() {
+                        return None;
+                    }
+                    break;
+                }
+                Ok(n) => {
+                    req_buf.extend_from_slice(&chunk[..n]);
+                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+        if req_buf.is_empty() {
+            None
+        } else {
+            Some(String::from_utf8_lossy(&req_buf).into_owned())
+        }
+    }
+
+    #[test]
+    fn image_loader_spawns_workers_lazily_and_bounds_remote_pool() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc_path = dir.path().join("doc.md");
+        std::fs::write(dir.path().join("local.png"), decode_b64(PNG_64X48_B64))
+            .expect("write local png");
+
+        let loader = ImageLoader::new();
+        assert!(!loader.local_worker_spawned());
+        assert_eq!(loader.remote_worker_count(), 0);
+
+        let _ = loader.get_or_request("local.png", Some(&doc_path), None);
+        assert!(loader.local_worker_spawned());
+        assert_eq!(loader.remote_worker_count(), 0);
+        loader.flush();
+        assert!(!loader.apply_completed().is_empty());
+
+        let png_bytes = decode_b64(PNG_64X48_B64);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = std::thread::spawn(move || {
+            let mut handles = Vec::new();
+            for _ in 0..6 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let body = png_bytes.clone();
+                handles.push(std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    if read_http_request_headers(&mut stream).is_some() {
+                        std::thread::sleep(Duration::from_millis(60));
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&body);
+                        let _ = stream.flush();
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
+                    }
+                }));
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+
+        loader.set_policy(RemoteImagePolicy {
+            allow_http: true,
+            ..RemoteImagePolicy::default()
+        });
+        for i in 0..6 {
+            let url = format!("http://{addr}/img-{i}.png");
+            let state = loader.get_or_request(&url, None, None);
+            assert!(matches!(state, ImageLoadState::Loading));
+        }
+        assert!(
+            loader.remote_worker_count() > 0
+                && loader.remote_worker_count() <= DEFAULT_REMOTE_WORKERS,
+            "remote worker pool must be lazily spawned and bounded by DEFAULT_REMOTE_WORKERS, got {}",
+            loader.remote_worker_count()
+        );
+        loader.flush();
+        assert!(!loader.apply_completed().is_empty());
+        server.join().expect("join server");
+        assert_eq!(loader.remote_worker_count(), DEFAULT_REMOTE_WORKERS);
+    }
+
+    #[test]
+    fn image_loader_local_image_completes_while_remote_request_is_stalled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc_path = dir.path().join("doc.md");
+        std::fs::write(dir.path().join("fast-local.png"), decode_b64(PNG_64X48_B64))
+            .expect("write local png");
+
+        let png_bytes = decode_b64(PNG_64X48_B64);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let accepted = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let accepted_server = Arc::clone(&accepted);
+        let release_server = Arc::clone(&release);
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = read_http_request_headers(&mut stream);
+                {
+                    let (lock, cvar) = &*accepted_server;
+                    *lock.lock().unwrap() = true;
+                    cvar.notify_all();
+                }
+                {
+                    let (lock, cvar) = &*release_server;
+                    let mut guard = lock.lock().unwrap();
+                    while !*guard {
+                        guard = cvar.wait(guard).unwrap();
+                    }
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    png_bytes.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&png_bytes);
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        });
+
+        let loader = ImageLoader::new();
+        loader.set_policy(RemoteImagePolicy {
+            allow_http: true,
+            timeout: Duration::from_secs(5),
+            ..RemoteImagePolicy::default()
+        });
+
+        let remote_url = format!("http://{addr}/stalled.png");
+        assert!(matches!(
+            loader.get_or_request(&remote_url, None, None),
+            ImageLoadState::Loading
+        ));
+
+        // Wait until the stalled remote request is actively blocked in flight.
+        {
+            let (lock, cvar) = &*accepted;
+            let mut guard = lock.lock().unwrap();
+            let (g, wait_res) = cvar
+                .wait_timeout_while(guard, Duration::from_secs(2), |started| !*started)
+                .unwrap();
+            guard = g;
+            assert!(
+                *guard && !wait_res.timed_out(),
+                "remote request should reach loopback server"
+            );
+        }
+
+        // Queue a local image after the stalled remote request; it must complete immediately.
+        assert!(matches!(
+            loader.get_or_request("fast-local.png", Some(&doc_path), None),
+            ImageLoadState::Loading
+        ));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut local_ready = false;
+        while std::time::Instant::now() < deadline {
+            loader.apply_completed();
+            if matches!(
+                loader.peek("fast-local.png", Some(&doc_path)),
+                Some(ImageLoadState::Ready { intrinsic_size, .. }) if intrinsic_size == [64.0, 48.0]
+            ) {
+                local_ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            local_ready,
+            "local image must complete without waiting for stalled remote request"
+        );
+        assert!(
+            matches!(
+                loader.peek(&remote_url, None),
+                Some(ImageLoadState::Loading)
+            ),
+            "remote image should still be loading while server is stalled"
+        );
+        assert!(
+            loader.has_pending_or_in_flight(),
+            "loader must still report in-flight work while remote request is stalled"
+        );
+
+        // Release the stalled remote server and verify clean completion.
+        {
+            let (lock, cvar) = &*release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        loader.flush();
+        assert!(!loader.apply_completed().is_empty());
+        assert!(!loader.has_pending_or_in_flight());
+        assert!(matches!(
+            loader.peek(&remote_url, None),
+            Some(ImageLoadState::Ready { intrinsic_size, .. }) if intrinsic_size == [64.0, 48.0]
+        ));
+        server.join().expect("join server");
+    }
+
+    #[test]
+    fn image_loader_fetches_remote_images_concurrently() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const REMOTE_COUNT: usize = 4;
+        const REQUEST_DELAY: Duration = Duration::from_millis(160);
+
+        let png_bytes = decode_b64(PNG_64X48_B64);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let active_server = Arc::clone(&active);
+        let max_server = Arc::clone(&max_concurrent);
+
+        let server = std::thread::spawn(move || {
+            let mut handles = Vec::new();
+            for _ in 0..REMOTE_COUNT {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let body = png_bytes.clone();
+                let active_h = Arc::clone(&active_server);
+                let max_h = Arc::clone(&max_server);
+                handles.push(std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    if read_http_request_headers(&mut stream).is_some() {
+                        let cur = active_h.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_h.fetch_max(cur, Ordering::SeqCst);
+                        std::thread::sleep(REQUEST_DELAY);
+                        active_h.fetch_sub(1, Ordering::SeqCst);
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&body);
+                        let _ = stream.flush();
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
+                    }
+                }));
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+
+        let loader = ImageLoader::new();
+        loader.set_policy(RemoteImagePolicy {
+            allow_http: true,
+            ..RemoteImagePolicy::default()
+        });
+
+        let urls: Vec<String> = (0..REMOTE_COUNT)
+            .map(|i| format!("http://{addr}/concurrent-{i}.png"))
+            .collect();
+        let start = std::time::Instant::now();
+        for url in &urls {
+            assert!(matches!(
+                loader.get_or_request(url, None, None),
+                ImageLoadState::Loading
+            ));
+        }
+        loader.flush();
+        let elapsed = start.elapsed();
+        assert!(!loader.apply_completed().is_empty());
+        server.join().expect("join server");
+
+        for url in &urls {
+            assert!(matches!(
+                loader.peek(url, None),
+                Some(ImageLoadState::Ready { intrinsic_size, .. }) if intrinsic_size == [64.0, 48.0]
+            ));
+        }
+        assert_eq!(
+            max_concurrent.load(Ordering::SeqCst),
+            REMOTE_COUNT,
+            "all four remote requests should overlap concurrently"
+        );
+        let serial_floor = REQUEST_DELAY * (REMOTE_COUNT as u32 - 1);
+        assert!(
+            elapsed < serial_floor,
+            "concurrent remote fetches ({elapsed:?}) should finish faster than serial execution ({serial_floor:?})"
+        );
+    }
+
+    #[test]
+    fn image_loader_reuses_keep_alive_connection_across_remote_requests() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let png_bytes = decode_b64(PNG_64X48_B64);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let accepted_connections = Arc::new(AtomicUsize::new(0));
+        let requests_served = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let accepted_server = Arc::clone(&accepted_connections);
+        let served_server = Arc::clone(&requests_served);
+        let stop_server = Arc::clone(&stop);
+
+        let server = std::thread::spawn(move || {
+            let mut conn_handles = Vec::new();
+            while let Ok((mut stream, _)) = listener.accept() {
+                if stop_server.load(Ordering::SeqCst) {
+                    break;
+                }
+                accepted_server.fetch_add(1, Ordering::SeqCst);
+                let body = png_bytes.clone();
+                let served = Arc::clone(&served_server);
+                conn_handles.push(std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    while read_http_request_headers(&mut stream).is_some() {
+                        served.fetch_add(1, Ordering::SeqCst);
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                            body.len()
+                        );
+                        if stream.write_all(header.as_bytes()).is_err()
+                            || stream.write_all(&body).is_err()
+                            || stream.flush().is_err()
+                        {
+                            break;
+                        }
+                    }
+                }));
+            }
+            for h in conn_handles {
+                let _ = h.join();
+            }
+        });
+
+        let loader = ImageLoader::new();
+        loader.set_policy(RemoteImagePolicy {
+            allow_http: true,
+            ..RemoteImagePolicy::default()
+        });
+
+        for i in 0..3 {
+            let url = format!("http://{addr}/keepalive-{i}.png");
+            assert!(matches!(
+                loader.get_or_request(&url, None, None),
+                ImageLoadState::Loading
+            ));
+            loader.flush();
+            assert!(!loader.apply_completed().is_empty());
+            assert!(matches!(
+                loader.peek(&url, None),
+                Some(ImageLoadState::Ready { intrinsic_size, .. }) if intrinsic_size == [64.0, 48.0]
+            ));
+        }
+
+        // Drop the loader to close idle pooled sockets so the keep-alive handler exits cleanly.
+        drop(loader);
+        stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(addr);
+        server.join().expect("join server");
+
+        assert_eq!(requests_served.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            accepted_connections.load(Ordering::SeqCst),
+            1,
+            "sequential requests to the same host should reuse a single pooled TCP connection"
+        );
+    }
+
+    #[test]
+    fn image_loader_set_policy_rebuilds_shared_remote_client() {
+        let png_bytes = decode_b64(PNG_64X48_B64);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = std::thread::spawn(move || {
+            // Serve 3 requests:
+            // 1. /redirect-blocked.png -> 302 to /final.png (rejected when max_redirects == 0)
+            // 2. /redirect-allowed.png -> 302 to /final.png (followed when max_redirects == 2)
+            // 3. /final.png -> 200 OK with PNG bytes
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let Some(req) = read_http_request_headers(&mut stream) else {
+                    continue;
+                };
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.contains("/final.png") {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        png_bytes.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&png_bytes);
+                } else {
+                    let header = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{addr}/final.png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                }
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        });
+
+        let loader = ImageLoader::new();
+        loader.set_policy(RemoteImagePolicy {
+            allow_http: true,
+            max_redirects: 0,
+            ..RemoteImagePolicy::default()
+        });
+        let blocked_url = format!("http://{addr}/redirect-blocked.png");
+        assert!(matches!(
+            loader.get_or_request(&blocked_url, None, None),
+            ImageLoadState::Loading
+        ));
+        loader.flush();
+        assert!(!loader.apply_completed().is_empty());
+        assert!(
+            matches!(
+                loader.peek(&blocked_url, None),
+                Some(ImageLoadState::Failed(_))
+            ),
+            "redirect should fail when shared client is built with max_redirects = 0"
+        );
+
+        loader.set_policy(RemoteImagePolicy {
+            allow_http: true,
+            max_redirects: 2,
+            ..RemoteImagePolicy::default()
+        });
+        let allowed_url = format!("http://{addr}/redirect-allowed.png");
+        assert!(matches!(
+            loader.get_or_request(&allowed_url, None, None),
+            ImageLoadState::Loading
+        ));
+        loader.flush();
+        assert!(!loader.apply_completed().is_empty());
+        assert!(
+            matches!(
+                loader.peek(&allowed_url, None),
+                Some(ImageLoadState::Ready { intrinsic_size, .. }) if intrinsic_size == [64.0, 48.0]
+            ),
+            "redirect should succeed after set_policy rebuilds the shared client with max_redirects = 2"
+        );
+
+        server.join().expect("join server");
     }
 }
