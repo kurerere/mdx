@@ -346,6 +346,8 @@ pub struct Strings {
     pub table_exit_hint: &'static str,
     pub table_a11y_description: &'static str,
     pub table_toolbar: &'static str,
+    pub source_editor_exit_hint: &'static str,
+    pub source_editor_a11y_description: &'static str,
 
     pub change_code_language: &'static str,
     pub search_language: &'static str,
@@ -635,6 +637,8 @@ pub static ZH: Strings = Strings {
     table_exit_hint: "Esc 退出",
     table_a11y_description: "按 Esc 退出表格，按 Alt+F10 聚焦表格工具栏",
     table_toolbar: "表格操作",
+    source_editor_exit_hint: "Esc 退出",
+    source_editor_a11y_description: "按 Esc 退出源码编辑器",
 
     change_code_language: "切换代码语言",
     search_language: "搜索语言",
@@ -924,6 +928,8 @@ pub static EN: Strings = Strings {
     table_exit_hint: "Esc to exit",
     table_a11y_description: "Press Escape to exit table, Alt+F10 for table toolbar",
     table_toolbar: "Table actions",
+    source_editor_exit_hint: "Esc to exit",
+    source_editor_a11y_description: "Press Escape to exit source editor",
 
     change_code_language: "Change code language",
     search_language: "Search languages",
@@ -1060,6 +1066,11 @@ pub fn jump_to_heading(lang: Language, heading: &str) -> String {
         Language::Zh => format!("跳转到 {heading}"),
         Language::En => format!("Jump to {heading}"),
     }
+}
+
+pub fn footnote_backref_label(lang: Language, label: &str) -> String {
+    let base = strings(lang).footnote_backref;
+    format!("{base} {label}")
 }
 
 pub fn table_label(lang: Language, rows: usize, cols: usize) -> String {

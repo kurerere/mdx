@@ -1509,16 +1509,6 @@ fn get_with_validated_redirects(
     })
 }
 
-fn format_sha256_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-
-    let mut hex = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
-}
-
 pub(crate) fn verify_sha256_manifest_with(
     checksum_url: Option<&str>,
     asset_name: &str,
@@ -1850,7 +1840,12 @@ fn download_and_stage_update_with_config(
 
         on_installing();
 
-        let actual = format_sha256_hex(hasher.finalize().as_ref());
+        let digest = hasher.finalize();
+        let mut actual = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut actual, "{byte:02x}");
+        }
         verify_sha256_manifest_with(
             release.checksum_url.as_deref(),
             &release.asset_name,
@@ -4118,17 +4113,6 @@ mod tests {
             |_| Ok(sums),
         )
         .expect("matching sha256 over trusted github https succeeds");
-    }
-
-    #[test]
-    fn format_sha256_hex_matches_known_digest() {
-        let mut hasher = Sha256::new();
-        hasher.update(b"abc");
-        let actual = format_sha256_hex(hasher.finalize().as_ref());
-        assert_eq!(
-            actual,
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
     }
 
     #[test]
