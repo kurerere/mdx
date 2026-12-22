@@ -199,13 +199,13 @@ struct ImageLoaderInner {
     policy: RemoteImagePolicy,
     remote_agent: Option<ureq::Agent>,
     entries: HashMap<ImageSourceKey, ImageLoadState>,
+    revisions: HashMap<ImageSourceKey, u64>,
     local_pending: VecDeque<ImageLoadJob>,
     remote_pending: VecDeque<ImageLoadJob>,
     completed: VecDeque<ImageLoadResult>,
     local_in_flight: usize,
     remote_in_flight: usize,
     shutdown: bool,
-    revision: u64,
     local_worker: Option<std::thread::JoinHandle<()>>,
     remote_workers: Vec<std::thread::JoinHandle<()>>,
     #[cfg(test)]
@@ -244,13 +244,13 @@ impl ImageLoader {
                     policy: RemoteImagePolicy::default(),
                     remote_agent: None,
                     entries: HashMap::new(),
+                    revisions: HashMap::new(),
                     local_pending: VecDeque::new(),
                     remote_pending: VecDeque::new(),
                     completed: VecDeque::new(),
                     local_in_flight: 0,
                     remote_in_flight: 0,
                     shutdown: false,
-                    revision: 0,
                     local_worker: None,
                     remote_workers: Vec::new(),
                     #[cfg(test)]
@@ -266,11 +266,30 @@ impl ImageLoader {
         }
     }
 
-    pub(crate) fn revision(&self) -> u64 {
+    pub(crate) fn revision_for(&self, raw_url: &str, doc_path: Option<&Path>) -> u64 {
         let (lock, _) = &*self.shared;
-        lock.lock().unwrap_or_else(|e| e.into_inner()).revision
+        let inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(key) = resolve_image_source(raw_url, doc_path, &inner.policy) else {
+            return 0;
+        };
+        inner.revisions.get(&key).copied().unwrap_or(0)
     }
 
+    pub(crate) fn policy(&self) -> RemoteImagePolicy {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .policy
+            .clone()
+    }
+
+    pub(crate) fn peek_key(&self, key: &ImageSourceKey) -> Option<ImageLoadState> {
+        let (lock, _) = &*self.shared;
+        let inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        inner.entries.get(key).cloned()
+    }
+
+    #[cfg(test)]
     pub(crate) fn peek(&self, raw_url: &str, doc_path: Option<&Path>) -> Option<ImageLoadState> {
         let (lock, _) = &*self.shared;
         let inner = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -398,9 +417,10 @@ impl ImageLoader {
         let mut updated = Vec::with_capacity(inner.completed.len());
         while let Some(res) = inner.completed.pop_front() {
             inner.entries.insert(res.key.clone(), res.state);
+            let rev = inner.revisions.entry(res.key.clone()).or_insert(0);
+            *rev = rev.wrapping_add(1);
             updated.push(res.key);
         }
-        inner.revision = inner.revision.wrapping_add(1);
         updated
     }
 
@@ -415,10 +435,14 @@ impl ImageLoader {
         let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
         let old_key = ImageSourceKey::Local(old_path.to_path_buf());
         if let Some(state) = inner.entries.remove(&old_key) {
-            inner
-                .entries
-                .insert(ImageSourceKey::Local(new_path.to_path_buf()), state);
-            inner.revision = inner.revision.wrapping_add(1);
+            let new_key = ImageSourceKey::Local(new_path.to_path_buf());
+            inner.entries.insert(new_key.clone(), state);
+            if new_key != old_key {
+                let old_rev = inner.revisions.entry(old_key).or_insert(0);
+                *old_rev = old_rev.wrapping_add(1);
+            }
+            let new_rev = inner.revisions.entry(new_key).or_insert(0);
+            *new_rev = new_rev.wrapping_add(1);
         }
     }
 
@@ -479,6 +503,20 @@ impl ImageLoader {
             .unwrap_or_else(|e| e.into_inner())
             .remote_workers
             .len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_completed_for_test(
+        &self,
+        raw_url: &str,
+        doc_path: Option<&Path>,
+        state: ImageLoadState,
+    ) {
+        let (lock, _) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let key = resolve_image_source(raw_url, doc_path, &inner.policy)
+            .expect("valid image source key for test");
+        inner.completed.push_back(ImageLoadResult { key, state });
     }
 }
 
@@ -1311,5 +1349,65 @@ mod tests {
         );
 
         server.join().expect("join server");
+    }
+
+    #[test]
+    fn image_loader_tracks_revisions_independently_per_key_on_completion_and_rekey() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc_path = dir.path().join("doc.md");
+        let path_a = dir.path().join("a.png");
+        let path_b = dir.path().join("b.png");
+        let moved_a = dir.path().join("assets").join("a_moved.png");
+        std::fs::create_dir_all(moved_a.parent().unwrap()).expect("mkdir assets");
+        std::fs::write(&path_a, decode_b64(PNG_64X48_B64)).expect("write a.png");
+        std::fs::write(&path_b, decode_b64(PNG_64X48_B64)).expect("write b.png");
+
+        let loader = ImageLoader::new();
+        assert_eq!(loader.revision_for("a.png", Some(&doc_path)), 0);
+        assert_eq!(loader.revision_for("b.png", Some(&doc_path)), 0);
+
+        // Request and complete only a.png.
+        assert!(matches!(
+            loader.get_or_request("a.png", Some(&doc_path), None),
+            ImageLoadState::Loading
+        ));
+        loader.flush();
+        let updated = loader.apply_completed();
+        assert_eq!(updated, vec![ImageSourceKey::Local(path_a.clone())]);
+        assert_eq!(loader.revision_for("a.png", Some(&doc_path)), 1);
+        assert_eq!(
+            loader.revision_for("b.png", Some(&doc_path)),
+            0,
+            "completing a.png must not increment revision for b.png"
+        );
+
+        // Request and complete b.png; a.png revision must stay 1.
+        assert!(matches!(
+            loader.get_or_request("b.png", Some(&doc_path), None),
+            ImageLoadState::Loading
+        ));
+        loader.flush();
+        let updated_b = loader.apply_completed();
+        assert_eq!(updated_b, vec![ImageSourceKey::Local(path_b.clone())]);
+        assert_eq!(loader.revision_for("a.png", Some(&doc_path)), 1);
+        assert_eq!(loader.revision_for("b.png", Some(&doc_path)), 1);
+
+        // Rekey a.png -> assets/a_moved.png; b.png revision must remain unchanged.
+        let moved_rev_before = loader.revision_for("assets/a_moved.png", Some(&doc_path));
+        loader.rekey_local_entry(&path_a, &moved_a);
+        assert_eq!(
+            loader.revision_for("assets/a_moved.png", Some(&doc_path)),
+            moved_rev_before + 1
+        );
+        assert_eq!(
+            loader.revision_for("a.png", Some(&doc_path)),
+            2,
+            "old key revision should also advance on rekey"
+        );
+        assert_eq!(
+            loader.revision_for("b.png", Some(&doc_path)),
+            1,
+            "rekeying a.png must not affect unrelated b.png revision"
+        );
     }
 }
