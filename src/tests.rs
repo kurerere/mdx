@@ -34261,6 +34261,458 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn check_freshness_uses_metadata_fast_path_when_unchanged_outside_recency_guard() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("unchanged.md");
+        let contents = "# Heading\n\nUnchanged body.\n";
+        std::fs::write(&path, contents).expect("write file");
+        let old_mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open for set_modified")
+            .set_modified(old_mtime)
+            .expect("set_modified");
+
+        let meta = DiskMetadata::read_path(&path).expect("metadata");
+        let expected_fp = crate::doc_store::ContentFingerprint::of_str(contents);
+
+        let reads_before = disk_fingerprint_read_count_on_current_thread();
+        let res = execute_document_io_job(DocumentIoJob::CheckFreshness {
+            tab_id: 7,
+            path: path.clone(),
+            expected_fingerprint: expected_fp,
+            expected_disk_metadata: Some(meta),
+            reload_gen: 3,
+            wake_handle: None,
+        });
+        assert_eq!(
+            disk_fingerprint_read_count_on_current_thread(),
+            reads_before,
+            "unchanged metadata outside recency guard must not read or hash file bytes"
+        );
+        match res {
+            Some((
+                DocumentIoResult::Freshness {
+                    tab_id: 7,
+                    reload_gen: 3,
+                    status: FreshnessStatus::Unchanged { disk_metadata },
+                    ..
+                },
+                None,
+            )) => assert_eq!(disk_metadata, meta),
+            _ => panic!("expected FreshnessStatus::Unchanged from metadata fast path"),
+        }
+
+        // Absent cached metadata or missing mtime must fall back to full hashing.
+        let _ = execute_document_io_job(DocumentIoJob::CheckFreshness {
+            tab_id: 7,
+            path: path.clone(),
+            expected_fingerprint: expected_fp,
+            expected_disk_metadata: None,
+            reload_gen: 3,
+            wake_handle: None,
+        });
+        assert_eq!(
+            disk_fingerprint_read_count_on_current_thread(),
+            reads_before + 1,
+            "missing cached metadata must fall back to full-file hashing"
+        );
+
+        let _ = execute_document_io_job(DocumentIoJob::CheckFreshness {
+            tab_id: 7,
+            path,
+            expected_fingerprint: expected_fp,
+            expected_disk_metadata: Some(DiskMetadata {
+                len: meta.len,
+                modified: None,
+            }),
+            reload_gen: 3,
+            wake_handle: None,
+        });
+        assert_eq!(
+            disk_fingerprint_read_count_on_current_thread(),
+            reads_before + 2,
+            "cached metadata with modified=None must fall back to full-file hashing"
+        );
+    }
+
+    #[test]
+    fn check_freshness_and_save_detect_same_size_external_edits_within_recency_guard_and_on_mtime_change()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Same-size edit with identical mtime inside the coarse-mtime recency window.
+        let recent_path = dir.path().join("recent.md");
+        std::fs::write(&recent_path, "alpha\n").expect("write initial");
+        let recent_meta = DiskMetadata::read_path(&recent_path).expect("metadata");
+        let initial_fp = crate::doc_store::ContentFingerprint::of_str("alpha\n");
+
+        std::fs::write(&recent_path, "bravo\n").expect("external same-size edit");
+        if let Some(mtime) = recent_meta.modified {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&recent_path)
+                .expect("open")
+                .set_modified(mtime)
+                .expect("restore identical recent mtime");
+        }
+        let external_fp = crate::doc_store::ContentFingerprint::of_str("bravo\n");
+
+        let reads_before = disk_fingerprint_read_count_on_current_thread();
+        let freshness = execute_document_io_job(DocumentIoJob::CheckFreshness {
+            tab_id: 1,
+            path: recent_path.clone(),
+            expected_fingerprint: initial_fp,
+            expected_disk_metadata: Some(recent_meta),
+            reload_gen: 1,
+            wake_handle: None,
+        });
+        assert_eq!(
+            disk_fingerprint_read_count_on_current_thread(),
+            reads_before + 1,
+            "recent mtime must fall back to hashing"
+        );
+        assert!(matches!(
+            freshness,
+            Some((
+                DocumentIoResult::Freshness {
+                    status: FreshnessStatus::Changed {
+                        disk_fingerprint,
+                        ..
+                    },
+                    ..
+                },
+                None
+            )) if disk_fingerprint == external_fp
+        ));
+
+        let mut local_doc = OpenDocument::file("local\n".to_owned(), recent_path.clone());
+        let (save_res, _) = execute_document_save_job(
+            DocumentSaveJob {
+                job_id: 1,
+                tab_id: 1,
+                edit_rev: 2,
+                path: recent_path.clone(),
+                snapshot: local_doc.fingerprint_snapshot(),
+                staged_dirs: Vec::new(),
+                expected_disk_fingerprint: Some(initial_fp),
+                expected_disk_metadata: Some(recent_meta),
+                force_overwrite: false,
+                is_auto_save: false,
+                wake_handle: None,
+            },
+            None,
+        );
+        assert_eq!(
+            disk_fingerprint_read_count_on_current_thread(),
+            reads_before + 2,
+            "save within recency guard must fall back to hashing"
+        );
+        assert!(matches!(
+            save_res.outcome,
+            DocumentSaveOutcome::Conflict {
+                disk_fingerprint: Some(fp),
+                ..
+            } if fp == external_fp
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&recent_path).expect("read"),
+            "bravo\n"
+        );
+
+        // 2. Same-size edit outside the recency window where mtime changed.
+        let aged_path = dir.path().join("aged.md");
+        std::fs::write(&aged_path, "alpha\n").expect("write aged");
+        let older = std::time::SystemTime::now() - std::time::Duration::from_secs(20);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&aged_path)
+            .expect("open")
+            .set_modified(older)
+            .expect("set older mtime");
+        let aged_meta = DiskMetadata::read_path(&aged_path).expect("aged metadata");
+
+        std::fs::write(&aged_path, "delta\n").expect("external same-size edit");
+        let newer_but_old = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&aged_path)
+            .expect("open")
+            .set_modified(newer_but_old)
+            .expect("set newer mtime");
+        let delta_fp = crate::doc_store::ContentFingerprint::of_str("delta\n");
+
+        let reads_aged = disk_fingerprint_read_count_on_current_thread();
+        let freshness_aged = execute_document_io_job(DocumentIoJob::CheckFreshness {
+            tab_id: 2,
+            path: aged_path.clone(),
+            expected_fingerprint: initial_fp,
+            expected_disk_metadata: Some(aged_meta),
+            reload_gen: 1,
+            wake_handle: None,
+        });
+        assert_eq!(
+            disk_fingerprint_read_count_on_current_thread(),
+            reads_aged + 1
+        );
+        assert!(matches!(
+            freshness_aged,
+            Some((
+                DocumentIoResult::Freshness {
+                    status: FreshnessStatus::Changed {
+                        disk_fingerprint,
+                        ..
+                    },
+                    ..
+                },
+                None
+            )) if disk_fingerprint == delta_fp
+        ));
+
+        let mut local_doc2 = OpenDocument::file("local\n".to_owned(), aged_path.clone());
+        let (save_res2, _) = execute_document_save_job(
+            DocumentSaveJob {
+                job_id: 2,
+                tab_id: 2,
+                edit_rev: 2,
+                path: aged_path.clone(),
+                snapshot: local_doc2.fingerprint_snapshot(),
+                staged_dirs: Vec::new(),
+                expected_disk_fingerprint: Some(initial_fp),
+                expected_disk_metadata: Some(aged_meta),
+                force_overwrite: false,
+                is_auto_save: false,
+                wake_handle: None,
+            },
+            None,
+        );
+        assert_eq!(
+            disk_fingerprint_read_count_on_current_thread(),
+            reads_aged + 2
+        );
+        assert!(matches!(
+            save_res2.outcome,
+            DocumentSaveOutcome::Conflict {
+                disk_fingerprint: Some(fp),
+                ..
+            } if fp == delta_fp
+        ));
+    }
+
+    #[test]
+    fn document_save_skips_full_file_hashing_for_single_and_chained_saves() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("chained.md");
+        std::fs::write(&path, "v0\n").expect("write v0");
+        let old_mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open")
+            .set_modified(old_mtime)
+            .expect("set_modified");
+
+        let meta0 = DiskMetadata::read_path(&path).expect("meta0");
+        let fp0 = crate::doc_store::ContentFingerprint::of_str("v0\n");
+        let mut chain = SelfSaveChain::new();
+
+        // 1. Single save skips full-file hashing when metadata matches outside recency guard.
+        let mut doc1 = OpenDocument::file("v1-saved\n".to_owned(), path.clone());
+        let reads_before = disk_fingerprint_read_count_on_current_thread();
+        let (res1, _) = execute_document_save_job(
+            DocumentSaveJob {
+                job_id: 1,
+                tab_id: 42,
+                edit_rev: 1,
+                path: path.clone(),
+                snapshot: doc1.fingerprint_snapshot(),
+                staged_dirs: Vec::new(),
+                expected_disk_fingerprint: Some(fp0),
+                expected_disk_metadata: Some(meta0),
+                force_overwrite: false,
+                is_auto_save: false,
+                wake_handle: None,
+            },
+            Some(&mut chain),
+        );
+        assert_eq!(
+            disk_fingerprint_read_count_on_current_thread(),
+            reads_before,
+            "single save on unchanged file must skip full-file hashing"
+        );
+        assert!(matches!(res1.outcome, DocumentSaveOutcome::Saved { .. }));
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read v1"),
+            "v1-saved\n"
+        );
+
+        // 2. Chained save before UI drain (still passing fp0/meta0) uses SelfSaveChain's latest_metadata.
+        let mut doc2 = OpenDocument::file("v2-chained\n".to_owned(), path.clone());
+        let future_now = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        let (res2, _) = execute_document_save_job_at(
+            DocumentSaveJob {
+                job_id: 2,
+                tab_id: 42,
+                edit_rev: 2,
+                path: path.clone(),
+                snapshot: doc2.fingerprint_snapshot(),
+                staged_dirs: Vec::new(),
+                expected_disk_fingerprint: Some(fp0),
+                expected_disk_metadata: Some(meta0),
+                force_overwrite: false,
+                is_auto_save: true,
+                wake_handle: None,
+            },
+            Some(&mut chain),
+            future_now,
+        );
+        assert_eq!(
+            disk_fingerprint_read_count_on_current_thread(),
+            reads_before,
+            "chained save on unchanged file must skip full-file hashing via SelfSaveChain"
+        );
+        assert!(matches!(res2.outcome, DocumentSaveOutcome::Saved { .. }));
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read v2"),
+            "v2-chained\n"
+        );
+
+        // 3. External edit after chained save still triggers conflict detection.
+        std::fs::write(&path, "external-change-after-chain\n").expect("external write");
+        let mut doc3 = OpenDocument::file("v3-local\n".to_owned(), path.clone());
+        let (res3, _) = execute_document_save_job_at(
+            DocumentSaveJob {
+                job_id: 3,
+                tab_id: 42,
+                edit_rev: 3,
+                path: path.clone(),
+                snapshot: doc3.fingerprint_snapshot(),
+                staged_dirs: Vec::new(),
+                expected_disk_fingerprint: Some(fp0),
+                expected_disk_metadata: Some(meta0),
+                force_overwrite: false,
+                is_auto_save: false,
+                wake_handle: None,
+            },
+            Some(&mut chain),
+            future_now + std::time::Duration::from_secs(5),
+        );
+        assert_eq!(
+            disk_fingerprint_read_count_on_current_thread(),
+            reads_before + 1,
+            "external change after chained save must fall back to hashing"
+        );
+        assert!(matches!(res3.outcome, DocumentSaveOutcome::Conflict { .. }));
+    }
+
+    #[test]
+    fn document_io_policy_prioritizes_open_and_reload_over_freshness_with_dedup() {
+        use crate::worker::{WorkerPolicy, WorkerQueue};
+
+        let mut queue = DocumentIoQueue::default();
+        let fp = crate::doc_store::ContentFingerprint::of_str("x");
+
+        DocumentIoPolicy::enqueue(
+            &mut queue,
+            DocumentIoJob::CheckFreshness {
+                tab_id: 1,
+                path: PathBuf::from("tab1.md"),
+                expected_fingerprint: fp,
+                expected_disk_metadata: None,
+                reload_gen: 1,
+                wake_handle: None,
+            },
+        );
+        DocumentIoPolicy::enqueue(
+            &mut queue,
+            DocumentIoJob::CheckFreshness {
+                tab_id: 2,
+                path: PathBuf::from("tab2.md"),
+                expected_fingerprint: fp,
+                expected_disk_metadata: None,
+                reload_gen: 1,
+                wake_handle: None,
+            },
+        );
+        // Duplicate CheckFreshness for tab 1 should replace the earlier one.
+        DocumentIoPolicy::enqueue(
+            &mut queue,
+            DocumentIoJob::CheckFreshness {
+                tab_id: 1,
+                path: PathBuf::from("tab1.md"),
+                expected_fingerprint: fp,
+                expected_disk_metadata: None,
+                reload_gen: 2,
+                wake_handle: None,
+            },
+        );
+        DocumentIoPolicy::enqueue(
+            &mut queue,
+            DocumentIoJob::Open {
+                path: PathBuf::from("open-a.md"),
+                window_key: "main".to_owned(),
+                scope: OpenScope::Window,
+                persist: OpenPersistPolicy::Immediate,
+                text_scale: 1.0,
+                wake_handle: None,
+            },
+        );
+        DocumentIoPolicy::enqueue(
+            &mut queue,
+            DocumentIoJob::Reload {
+                tab_id: 3,
+                path: PathBuf::from("reload-b.md"),
+                expected_mode: DocumentMode::Preview,
+                expected_edit_rev: 0,
+                start_block_id: 1,
+                text_scale: 1.0,
+                generation: 1,
+                manual: true,
+                wake_handle: None,
+            },
+        );
+        DocumentIoPolicy::enqueue(
+            &mut queue,
+            DocumentIoJob::Open {
+                path: PathBuf::from("open-c.md"),
+                window_key: "main".to_owned(),
+                scope: OpenScope::Window,
+                persist: OpenPersistPolicy::Immediate,
+                text_scale: 1.0,
+                wake_handle: None,
+            },
+        );
+
+        let mut order = Vec::new();
+        while let Some(job) = queue.pop_next() {
+            let label = match job {
+                DocumentIoJob::Open { path, .. } => format!("open:{}", path.display()),
+                DocumentIoJob::Reload { tab_id, path, .. } => {
+                    format!("reload:{tab_id}:{}", path.display())
+                }
+                DocumentIoJob::CheckFreshness {
+                    tab_id, reload_gen, ..
+                } => format!("freshness:{tab_id}:gen{reload_gen}"),
+                DocumentIoJob::DropRetired(_) => "drop-retired".to_owned(),
+            };
+            order.push(label);
+        }
+
+        assert!(queue.is_empty());
+        assert_eq!(
+            order,
+            vec![
+                "open:open-a.md",
+                "reload:3:reload-b.md",
+                "open:open-c.md",
+                "freshness:2:gen1",
+                "freshness:1:gen2",
+            ]
+        );
+    }
+
+    #[test]
     #[ignore = "repeatable performance benchmark; run with --ignored --nocapture"]
     fn benchmark_image_completions_across_multi_tab_workspace() {
         use crate::ui::preview::{preview_row_build_count, reset_preview_row_build_counter};
@@ -34347,6 +34799,150 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             apply_elapsed.as_secs_f64() * 1000.0,
             frame_elapsed.as_secs_f64() * 1000.0,
             (apply_elapsed + frame_elapsed).as_secs_f64() * 1000.0,
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_document_io_metadata_fast_path_multi_mb() {
+        use std::time::{Duration, Instant, SystemTime};
+
+        fn median_ms(samples: &mut [Duration]) -> f64 {
+            samples.sort();
+            samples[samples.len() / 2].as_secs_f64() * 1000.0
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tab_count = 10usize;
+        let payload =
+            "# Benchmark Section\n\nLorem ipsum dolor sit amet, consectetur adipiscing elit.\n"
+                .repeat(52_000); // ~4 MiB per tab
+        let fp = crate::doc_store::ContentFingerprint::of_str(&payload);
+        let old_mtime = SystemTime::now() - Duration::from_secs(30);
+
+        let mut files = Vec::with_capacity(tab_count);
+        for i in 0..tab_count {
+            let path = dir.path().join(format!("tab-{i}.md"));
+            std::fs::write(&path, &payload).expect("write tab file");
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .expect("open")
+                .set_modified(old_mtime)
+                .expect("set_modified");
+            let meta = DiskMetadata::read_path(&path).expect("metadata");
+            files.push((path, meta));
+        }
+
+        let runs = 7;
+        let mut focus_before_samples = Vec::with_capacity(runs);
+        let mut focus_after_samples = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            let start = Instant::now();
+            for (i, (path, _)) in files.iter().enumerate() {
+                let res = execute_document_io_job(DocumentIoJob::CheckFreshness {
+                    tab_id: i as u64,
+                    path: path.clone(),
+                    expected_fingerprint: fp,
+                    expected_disk_metadata: None,
+                    reload_gen: 1,
+                    wake_handle: None,
+                });
+                assert!(res.is_some());
+            }
+            focus_before_samples.push(start.elapsed());
+
+            let start = Instant::now();
+            for (i, (path, meta)) in files.iter().enumerate() {
+                let res = execute_document_io_job(DocumentIoJob::CheckFreshness {
+                    tab_id: i as u64,
+                    path: path.clone(),
+                    expected_fingerprint: fp,
+                    expected_disk_metadata: Some(*meta),
+                    reload_gen: 1,
+                    wake_handle: None,
+                });
+                assert!(res.is_some());
+            }
+            focus_after_samples.push(start.elapsed());
+        }
+
+        let focus_before_ms = median_ms(&mut focus_before_samples);
+        let focus_after_ms = median_ms(&mut focus_after_samples);
+
+        // Save pre-check + write benchmark on a single 4 MiB unchanged file.
+        let save_path = dir.path().join("save-bench.md");
+        let mut doc = OpenDocument::file(payload.clone(), save_path.clone());
+        let mut save_before_samples = Vec::with_capacity(runs);
+        let mut save_after_samples = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            std::fs::write(&save_path, &payload).expect("seed save file");
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&save_path)
+                .expect("open")
+                .set_modified(old_mtime)
+                .expect("set_modified");
+            let start = Instant::now();
+            let (res, _) = execute_document_save_job(
+                DocumentSaveJob {
+                    job_id: 1,
+                    tab_id: 1,
+                    edit_rev: 1,
+                    path: save_path.clone(),
+                    snapshot: doc.fingerprint_snapshot(),
+                    staged_dirs: Vec::new(),
+                    expected_disk_fingerprint: Some(fp),
+                    expected_disk_metadata: None,
+                    force_overwrite: false,
+                    is_auto_save: false,
+                    wake_handle: None,
+                },
+                None,
+            );
+            assert!(matches!(res.outcome, DocumentSaveOutcome::Saved { .. }));
+            save_before_samples.push(start.elapsed());
+
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&save_path)
+                .expect("open")
+                .set_modified(old_mtime)
+                .expect("set_modified");
+            let meta = DiskMetadata::read_path(&save_path).expect("metadata");
+            let start = Instant::now();
+            let (res, _) = execute_document_save_job(
+                DocumentSaveJob {
+                    job_id: 2,
+                    tab_id: 1,
+                    edit_rev: 2,
+                    path: save_path.clone(),
+                    snapshot: doc.fingerprint_snapshot(),
+                    staged_dirs: Vec::new(),
+                    expected_disk_fingerprint: Some(fp),
+                    expected_disk_metadata: Some(meta),
+                    force_overwrite: false,
+                    is_auto_save: false,
+                    wake_handle: None,
+                },
+                None,
+            );
+            assert!(matches!(res.outcome, DocumentSaveOutcome::Saved { .. }));
+            save_after_samples.push(start.elapsed());
+        }
+
+        let save_before_ms = median_ms(&mut save_before_samples);
+        let save_after_ms = median_ms(&mut save_after_samples);
+
+        println!(
+            "Focus check ({tab_count} x {:.2} MiB unchanged): before={focus_before_ms:.3} ms, after={focus_after_ms:.3} ms ({:.1}x faster)",
+            payload.len() as f64 / (1024.0 * 1024.0),
+            focus_before_ms / focus_after_ms.max(0.0001),
+        );
+        println!(
+            "Non-forced save (1 x {:.2} MiB unchanged): before={save_before_ms:.3} ms, after={save_after_ms:.3} ms ({:.2}x faster)",
+            payload.len() as f64 / (1024.0 * 1024.0),
+            save_before_ms / save_after_ms.max(0.0001),
         );
     }
 

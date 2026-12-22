@@ -510,6 +510,7 @@ pub(crate) enum DocumentIoJob {
         tab_id: u64,
         path: PathBuf,
         expected_fingerprint: ContentFingerprint,
+        expected_disk_metadata: Option<DiskMetadata>,
         reload_gen: u64,
         wake_handle: Option<rune::AppHandle<State>>,
     },
@@ -553,10 +554,33 @@ pub(crate) enum DocumentIoResult {
     },
 }
 
+#[derive(Default)]
+pub(crate) struct DocumentIoQueue {
+    high_priority: VecDeque<DocumentIoJob>,
+    low_priority: VecDeque<DocumentIoJob>,
+}
+
+impl WorkerQueue<DocumentIoJob> for DocumentIoQueue {
+    fn pop_next(&mut self) -> Option<DocumentIoJob> {
+        self.high_priority
+            .pop_front()
+            .or_else(|| self.low_priority.pop_front())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.high_priority.is_empty() && self.low_priority.is_empty()
+    }
+
+    fn clear_pending(&mut self) {
+        self.high_priority.clear();
+        self.low_priority.clear();
+    }
+}
+
 pub(crate) struct DocumentIoPolicy;
 
 impl WorkerPolicy for DocumentIoPolicy {
-    type Queue = VecDeque<DocumentIoJob>;
+    type Queue = DocumentIoQueue;
     type Job = DocumentIoJob;
     type EnqueueOutput = ();
     type Result = DocumentIoResult;
@@ -566,16 +590,24 @@ impl WorkerPolicy for DocumentIoPolicy {
     const CLEAR_PENDING_ON_DROP: bool = true;
 
     fn enqueue(queue: &mut Self::Queue, job: Self::Job) {
-        if let DocumentIoJob::CheckFreshness { tab_id, .. } = &job {
-            let target_tab_id = *tab_id;
-            queue.retain(|existing| {
-                !matches!(
-                    existing,
-                    DocumentIoJob::CheckFreshness { tab_id, .. } if *tab_id == target_tab_id
-                )
-            });
+        match &job {
+            DocumentIoJob::Open { .. } | DocumentIoJob::Reload { .. } => {
+                queue.high_priority.push_back(job);
+            }
+            DocumentIoJob::CheckFreshness { tab_id, .. } => {
+                let target_tab_id = *tab_id;
+                queue.low_priority.retain(|existing| {
+                    !matches!(
+                        existing,
+                        DocumentIoJob::CheckFreshness { tab_id, .. } if *tab_id == target_tab_id
+                    )
+                });
+                queue.low_priority.push_back(job);
+            }
+            DocumentIoJob::DropRetired(_) => {
+                queue.low_priority.push_back(job);
+            }
         }
-        queue.push_back(job);
     }
     fn execute(job: Self::Job) -> Option<(Self::Result, Self::Wake)> {
         execute_document_io_job(job)
@@ -589,7 +621,7 @@ impl WorkerPolicy for DocumentIoPolicy {
 
 pub(crate) type DocumentIoWorker = SingleThreadWorker<DocumentIoPolicy>;
 
-fn execute_document_io_job(
+pub(crate) fn execute_document_io_job(
     job: DocumentIoJob,
 ) -> Option<(DocumentIoResult, Option<rune::AppHandle<State>>)> {
     match job {
@@ -667,6 +699,7 @@ fn execute_document_io_job(
             tab_id,
             path,
             expected_fingerprint,
+            expected_disk_metadata,
             reload_gen,
             wake_handle,
         } => {
@@ -676,8 +709,20 @@ fn execute_document_io_job(
                 } else {
                     path.clone()
                 };
-            match read_disk_fingerprint_and_metadata(&target_path) {
-                Ok(Some((disk_fingerprint, disk_metadata))) => {
+            match check_disk_fingerprint_or_metadata(&target_path, expected_disk_metadata) {
+                Ok(DiskFingerprintCheck::UnchangedMetadata(disk_metadata)) => Some((
+                    DocumentIoResult::Freshness {
+                        tab_id,
+                        path,
+                        reload_gen,
+                        status: FreshnessStatus::Unchanged { disk_metadata },
+                    },
+                    wake_handle,
+                )),
+                Ok(DiskFingerprintCheck::Hashed {
+                    fingerprint: disk_fingerprint,
+                    metadata: disk_metadata,
+                }) => {
                     let status = if disk_fingerprint == expected_fingerprint {
                         FreshnessStatus::Unchanged { disk_metadata }
                     } else {
@@ -696,7 +741,7 @@ fn execute_document_io_job(
                         wake_handle,
                     ))
                 }
-                Ok(None) | Err(_) => None,
+                Ok(DiskFingerprintCheck::Missing) | Err(_) => None,
             }
         }
         DocumentIoJob::DropRetired(retired) => {
@@ -1297,6 +1342,7 @@ pub(crate) struct DocumentSaveJob {
     pub(crate) snapshot: Arc<FingerprintSnapshot>,
     pub(crate) staged_dirs: Vec<Arc<tempfile::TempDir>>,
     pub(crate) expected_disk_fingerprint: Option<ContentFingerprint>,
+    pub(crate) expected_disk_metadata: Option<DiskMetadata>,
     pub(crate) force_overwrite: bool,
     pub(crate) is_auto_save: bool,
     pub(crate) wake_handle: Option<rune::AppHandle<State>>,
@@ -1387,6 +1433,7 @@ impl WorkerPolicy for DocumentSavePolicy {
                 job.is_auto_save = false;
                 if prev.expected_disk_fingerprint.is_none() {
                     job.expected_disk_fingerprint = None;
+                    job.expected_disk_metadata = None;
                 }
             }
         }
@@ -1406,7 +1453,14 @@ impl WorkerPolicy for DocumentSavePolicy {
     }
 }
 
-type SelfSaveChain = HashMap<(u64, PathBuf), (ContentFingerprint, ContentFingerprint)>;
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SelfSaveChainEntry {
+    pub(crate) base: ContentFingerprint,
+    pub(crate) latest: ContentFingerprint,
+    pub(crate) latest_metadata: Option<DiskMetadata>,
+}
+
+pub(crate) type SelfSaveChain = HashMap<(u64, PathBuf), SelfSaveChainEntry>;
 
 thread_local! {
     static DOCUMENT_SAVE_SELF_CHAIN: std::cell::RefCell<SelfSaveChain> =
@@ -1416,9 +1470,17 @@ thread_local! {
 pub(crate) type DocumentSaveFlushHandle = WorkerFlushHandle<DocumentSavePolicy>;
 pub(crate) type DocumentSaveWorker = SingleThreadWorker<DocumentSavePolicy>;
 
-fn execute_document_save_job(
+pub(crate) fn execute_document_save_job(
     job: DocumentSaveJob,
     self_chain: Option<&mut SelfSaveChain>,
+) -> (DocumentSaveResult, Option<rune::AppHandle<State>>) {
+    execute_document_save_job_at(job, self_chain, std::time::SystemTime::now())
+}
+
+pub(crate) fn execute_document_save_job_at(
+    job: DocumentSaveJob,
+    self_chain: Option<&mut SelfSaveChain>,
+    now: std::time::SystemTime,
 ) -> (DocumentSaveResult, Option<rune::AppHandle<State>>) {
     let DocumentSaveJob {
         job_id,
@@ -1428,6 +1490,7 @@ fn execute_document_save_job(
         snapshot,
         staged_dirs,
         expected_disk_fingerprint,
+        expected_disk_metadata,
         force_overwrite,
         is_auto_save,
         wake_handle,
@@ -1442,13 +1505,22 @@ fn execute_document_save_job(
 
     let chain_key = (tab_id, target_path.clone());
     if !force_overwrite && let Some(expected_fp) = expected_disk_fingerprint {
-        let effective_expected = self_chain
+        let chained = self_chain
             .as_deref()
             .and_then(|chain| chain.get(&chain_key))
-            .filter(|&&(base, latest)| expected_fp == base || expected_fp == latest)
-            .map_or(expected_fp, |&(_, latest)| latest);
-        match read_disk_fingerprint_and_metadata(&target_path) {
-            Ok(Some((disk_fingerprint, disk_meta))) if disk_fingerprint != effective_expected => {
+            .filter(|entry| expected_fp == entry.base || expected_fp == entry.latest)
+            .copied();
+        let (effective_expected, effective_expected_metadata) = match chained {
+            Some(entry) => (entry.latest, entry.latest_metadata),
+            None => (expected_fp, expected_disk_metadata),
+        };
+        match check_disk_fingerprint_or_metadata_at(&target_path, effective_expected_metadata, now)
+        {
+            Ok(DiskFingerprintCheck::UnchangedMetadata(_)) => {}
+            Ok(DiskFingerprintCheck::Hashed {
+                fingerprint: disk_fingerprint,
+                metadata: disk_meta,
+            }) if disk_fingerprint != effective_expected => {
                 return (
                     DocumentSaveResult {
                         job_id,
@@ -1466,7 +1538,8 @@ fn execute_document_save_job(
                     wake_handle,
                 );
             }
-            Ok(None) if is_auto_save => {
+            Ok(DiskFingerprintCheck::Hashed { .. }) => {}
+            Ok(DiskFingerprintCheck::Missing) if is_auto_save => {
                 return (
                     DocumentSaveResult {
                         job_id,
@@ -1484,7 +1557,7 @@ fn execute_document_save_job(
                     wake_handle,
                 );
             }
-            Ok(_) => {}
+            Ok(DiskFingerprintCheck::Missing) => {}
             Err(err) => {
                 return (
                     DocumentSaveResult {
@@ -1557,11 +1630,25 @@ fn execute_document_save_job(
                 if let Some(expected_fp) = expected_disk_fingerprint {
                     let base = chain
                         .get(&chain_key)
-                        .filter(|&&(base, latest)| expected_fp == base || expected_fp == latest)
-                        .map_or(expected_fp, |&(base, _)| base);
-                    chain.insert(chain_key, (base, fingerprint));
+                        .filter(|entry| expected_fp == entry.base || expected_fp == entry.latest)
+                        .map_or(expected_fp, |entry| entry.base);
+                    chain.insert(
+                        chain_key,
+                        SelfSaveChainEntry {
+                            base,
+                            latest: fingerprint,
+                            latest_metadata: disk_metadata,
+                        },
+                    );
                 } else {
-                    chain.insert(chain_key, (fingerprint, fingerprint));
+                    chain.insert(
+                        chain_key,
+                        SelfSaveChainEntry {
+                            base: fingerprint,
+                            latest: fingerprint,
+                            latest_metadata: disk_metadata,
+                        },
+                    );
                 }
             }
             (
@@ -2862,6 +2949,7 @@ impl State {
                         tab_id: tab.id,
                         path,
                         expected_fingerprint: doc.saved_fingerprint,
+                        expected_disk_metadata: doc.disk_metadata,
                         reload_gen: doc.reload_gen,
                         wake_handle: wake_handle.clone(),
                     })
@@ -4678,6 +4766,7 @@ impl State {
                             snapshot: doc.fingerprint_snapshot(),
                             staged_dirs: doc.staged_assets_dirs.clone(),
                             expected_disk_fingerprint: Some(doc.saved_fingerprint),
+                            expected_disk_metadata: doc.disk_metadata,
                             force_overwrite: false,
                             is_auto_save: true,
                             wake_handle: wake_handle.clone(),
@@ -6031,7 +6120,7 @@ pub(crate) fn enqueue_document_save_for_tab_with_options(
     force_overwrite: bool,
 ) -> Option<u64> {
     let wake_handle = s.primary_handle.clone();
-    let (edit_rev, snapshot, staged_dirs, expected_disk_fingerprint) = {
+    let (edit_rev, snapshot, staged_dirs, expected_disk_fingerprint, expected_disk_metadata) = {
         let doc = s
             .find_tab_any_window_mut(tab_id)
             .and_then(Tab::as_document_mut)?;
@@ -6042,11 +6131,13 @@ pub(crate) fn enqueue_document_save_for_tab_with_options(
             p == path.as_path() || doc.canonical_path().is_some_and(|cp| cp == path.as_path())
         });
         let expected_disk_fingerprint = saving_same_file.then_some(doc.saved_fingerprint);
+        let expected_disk_metadata = saving_same_file.then_some(doc.disk_metadata).flatten();
         (
             doc.edit_rev,
             doc.fingerprint_snapshot(),
             doc.staged_assets_dirs.clone(),
             expected_disk_fingerprint,
+            expected_disk_metadata,
         )
     };
     let (job_id, coalesced) = s.doc_save_worker.enqueue(DocumentSaveJob {
@@ -6057,6 +6148,7 @@ pub(crate) fn enqueue_document_save_for_tab_with_options(
         snapshot,
         staged_dirs,
         expected_disk_fingerprint,
+        expected_disk_metadata,
         force_overwrite,
         is_auto_save: false,
         wake_handle,
