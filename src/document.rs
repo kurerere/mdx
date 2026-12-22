@@ -5446,12 +5446,7 @@ impl OpenDocument {
         url_edit.set_selection(0, url_edit.text.len());
         url_edit.focused = true;
         self.format_block_picker = false;
-        self.link_popover = Some(LinkPopoverState {
-            block_id,
-            table_cell,
-            range,
-            url_edit,
-        });
+        self.link_popover = Some(LinkPopoverState::new(block_id, table_cell, range, url_edit));
         tx.focus("link-url-input", true);
     }
 
