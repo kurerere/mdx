@@ -24790,6 +24790,681 @@ Tail paragraph
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn async_startup_restore_prioritizes_active_tab_and_offloads_io_and_parsing() {
+        let dir = make_temp_test_dir("async-restore-priority");
+        let cfg_path = dir.join("config.json");
+        let a_path = dir.join("a.md");
+        let b_path = dir.join("b.md");
+        let c_path = dir.join("c.md");
+        let d_path = dir.join("d.md");
+        let e_path = dir.join("e.md");
+        std::fs::write(&a_path, "# Doc A\n\nAlpha.\n").expect("write a");
+        std::fs::write(&b_path, "# Doc B\n\nBravo active.\n").expect("write b");
+        std::fs::write(&c_path, "# Doc C\n\nCharlie.\n").expect("write c");
+        std::fs::write(&d_path, "# Doc D\n\nDelta.\n").expect("write d");
+        std::fs::write(&e_path, "# Doc E\n\nEcho active.\n").expect("write e");
+
+        let manifest = crate::session::SessionManifest {
+            version: crate::session::SESSION_MANIFEST_VERSION,
+            clean_shutdown: true,
+            windows: vec![
+                crate::session::PersistedWindow {
+                    key: windows::PRIMARY_WINDOW_KEY.to_owned(),
+                    active: 1,
+                    tabs: vec![
+                        crate::session::PersistedTab {
+                            kind: crate::session::PersistedTabKind::File {
+                                path: a_path.clone(),
+                            },
+                            mode: crate::session::PersistedDocumentMode::Preview,
+                            recovery_id: None,
+                            base_fingerprint: None,
+                        },
+                        crate::session::PersistedTab {
+                            kind: crate::session::PersistedTabKind::File {
+                                path: b_path.clone(),
+                            },
+                            mode: crate::session::PersistedDocumentMode::Source,
+                            recovery_id: None,
+                            base_fingerprint: None,
+                        },
+                        crate::session::PersistedTab {
+                            kind: crate::session::PersistedTabKind::File {
+                                path: c_path.clone(),
+                            },
+                            mode: crate::session::PersistedDocumentMode::Preview,
+                            recovery_id: None,
+                            base_fingerprint: None,
+                        },
+                    ],
+                },
+                crate::session::PersistedWindow {
+                    key: "win-2".to_owned(),
+                    active: 1,
+                    tabs: vec![
+                        crate::session::PersistedTab {
+                            kind: crate::session::PersistedTabKind::File {
+                                path: d_path.clone(),
+                            },
+                            mode: crate::session::PersistedDocumentMode::Preview,
+                            recovery_id: None,
+                            base_fingerprint: None,
+                        },
+                        crate::session::PersistedTab {
+                            kind: crate::session::PersistedTabKind::File {
+                                path: e_path.clone(),
+                            },
+                            mode: crate::session::PersistedDocumentMode::Source,
+                            recovery_id: None,
+                            base_fingerprint: None,
+                        },
+                    ],
+                },
+            ],
+        };
+        crate::session::save_session_manifest(
+            &crate::session::session_manifest_path(&cfg_path),
+            &manifest,
+        )
+        .expect("save manifest");
+
+        let ui_thread = std::thread::current().id();
+        let mut state = State {
+            force_async_doc_io: true,
+            ..Default::default()
+        };
+        state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+        state
+            .startup_restore_worker
+            .set_pause_after_active_tab(true);
+
+        let parses_before = crate::doc_store::block_store_parse_count_on_current_thread();
+        let canon_before = windows::canonicalize_count_on_current_thread();
+        let mut tx = Tx::default();
+        state.restore_startup_session(&mut tx);
+
+        assert_eq!(
+            crate::doc_store::block_store_parse_count_on_current_thread(),
+            parses_before,
+            "restore_startup_session must not parse Markdown on the UI thread"
+        );
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            canon_before,
+            "restore_startup_session must not canonicalize paths on the UI thread"
+        );
+        assert!(state.startup_restore_worker.has_worker());
+
+        // Stage 1: primary active tab arrives before remaining tabs and secondary windows.
+        state.startup_restore_worker.wait_for_completed_results(1);
+        assert!(state.apply_completed_startup_restore(&mut tx));
+        assert!(state.startup_restore.is_some());
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(state.active, 0);
+        let active_doc = state.tabs[0]
+            .as_document()
+            .expect("active tab delivered first");
+        assert_eq!(active_doc.path(), Some(b_path.as_path()));
+        assert_eq!(active_doc.mode, DocumentMode::Source);
+        assert!(
+            state.other_windows.is_empty(),
+            "secondary windows must not be opened before stage 2 finishes"
+        );
+        assert_eq!(
+            crate::doc_store::block_store_parse_count_on_current_thread(),
+            parses_before
+        );
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            canon_before
+        );
+
+        // Stage 2: release barrier and finish remaining tabs + secondary window.
+        state
+            .startup_restore_worker
+            .set_pause_after_active_tab(false);
+        state.startup_restore_worker.flush();
+        assert!(state.apply_completed_startup_restore(&mut tx));
+        assert!(state.startup_restore.is_none());
+        assert_ne!(
+            state.startup_restore_worker.last_worker_thread_id(),
+            Some(ui_thread),
+            "startup restore must execute on background worker thread"
+        );
+        assert_eq!(
+            crate::doc_store::block_store_parse_count_on_current_thread(),
+            parses_before
+        );
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            canon_before
+        );
+
+        // Primary window tabs preserve manifest order and active selection.
+        assert_eq!(state.tabs.len(), 3);
+        assert_eq!(state.active, 1);
+        assert_eq!(
+            state.tabs[0].as_document().unwrap().path(),
+            Some(a_path.as_path())
+        );
+        assert_eq!(
+            state.tabs[1].as_document().unwrap().path(),
+            Some(b_path.as_path())
+        );
+        assert_eq!(
+            state.tabs[1].as_document().unwrap().mode,
+            DocumentMode::Source
+        );
+        assert_eq!(
+            state.tabs[2].as_document().unwrap().path(),
+            Some(c_path.as_path())
+        );
+
+        // Secondary window opened with manifest order and active selection.
+        assert_eq!(state.other_windows.len(), 1);
+        let sec = state.other_windows.values().next().unwrap();
+        assert_eq!(sec.tabs.len(), 2);
+        assert_eq!(sec.active, 1);
+        assert_eq!(
+            sec.tabs[0].as_document().unwrap().path(),
+            Some(d_path.as_path())
+        );
+        assert_eq!(
+            sec.tabs[1].as_document().unwrap().path(),
+            Some(e_path.as_path())
+        );
+        assert_eq!(
+            sec.tabs[1].as_document().unwrap().mode,
+            DocumentMode::Source
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_startup_restore_preserves_session_manifest_and_recovery_drafts_until_complete() {
+        let dir = make_temp_test_dir("async-restore-guard");
+        let cfg_path = dir.join("config.json");
+        let a_path = dir.join("a.md");
+        let b_path = dir.join("b.md");
+        std::fs::write(&a_path, "# A\n").expect("write a");
+        std::fs::write(&b_path, "# B\n").expect("write b");
+
+        // Create an unclean session with a valid draft on a.md and a stale draft file.
+        let recovery_dir = crate::session::recovery_dir_path(&cfg_path);
+        std::fs::create_dir_all(&recovery_dir).expect("create recovery dir");
+        let kept_draft_id = "draft-keep-1";
+        let kept_draft_path = crate::session::recovery_draft_path(&cfg_path, kept_draft_id);
+        std::fs::write(&kept_draft_path, "# A\nRecovered edit.\n").expect("write kept draft");
+        let stale_draft_path = recovery_dir.join("stale-draft.md");
+        std::fs::write(&stale_draft_path, "stale").expect("write stale draft");
+
+        let manifest_path = crate::session::session_manifest_path(&cfg_path);
+        let original_manifest = crate::session::SessionManifest {
+            version: crate::session::SESSION_MANIFEST_VERSION,
+            clean_shutdown: false,
+            windows: vec![crate::session::PersistedWindow {
+                key: windows::PRIMARY_WINDOW_KEY.to_owned(),
+                active: 0,
+                tabs: vec![
+                    crate::session::PersistedTab {
+                        kind: crate::session::PersistedTabKind::File {
+                            path: a_path.clone(),
+                        },
+                        mode: crate::session::PersistedDocumentMode::Preview,
+                        recovery_id: Some(kept_draft_id.to_owned()),
+                        base_fingerprint: Some(crate::session::PersistedFingerprint::from(
+                            crate::doc_store::ContentFingerprint::of_str("# A\n"),
+                        )),
+                    },
+                    crate::session::PersistedTab {
+                        kind: crate::session::PersistedTabKind::File {
+                            path: b_path.clone(),
+                        },
+                        mode: crate::session::PersistedDocumentMode::Preview,
+                        recovery_id: None,
+                        base_fingerprint: None,
+                    },
+                ],
+            }],
+        };
+        crate::session::save_session_manifest(&manifest_path, &original_manifest)
+            .expect("save manifest");
+        let manifest_bytes_before = std::fs::read(&manifest_path).expect("read manifest bytes");
+
+        let mut state = State {
+            force_async_doc_io: true,
+            ..Default::default()
+        };
+        state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+        state
+            .startup_restore_worker
+            .set_pause_after_active_tab(true);
+
+        let mut tx = Tx::default();
+        state.restore_startup_session(&mut tx);
+        state.startup_restore_worker.wait_for_completed_results(1);
+        assert!(state.apply_completed_startup_restore(&mut tx));
+
+        // While startup restore is still in progress:
+        // - recovery prompt must not appear yet
+        // - session.json must not be overwritten by poll/persist/flush
+        // - recovery drafts must not be pruned
+        assert!(state.startup_restore.is_some());
+        assert!(state.recovery_prompt.is_none());
+        state.mark_session_manifest_dirty();
+        poll_app(&mut state, 1.0, &mut tx);
+        poll_app(&mut state, 5.0, &mut tx);
+        state.persist_session_manifest(false);
+        state.flush_clean_shutdown_session_sync();
+        state.session_worker.flush();
+
+        assert_eq!(
+            std::fs::read(&manifest_path).expect("read manifest during restore"),
+            manifest_bytes_before,
+            "session.json must not be overwritten while startup restore is in progress"
+        );
+        assert!(
+            stale_draft_path.exists(),
+            "stale recovery drafts must not be pruned while startup restore is in progress"
+        );
+        assert!(kept_draft_path.exists());
+
+        // Complete startup restore.
+        state
+            .startup_restore_worker
+            .set_pause_after_active_tab(false);
+        state.startup_restore_worker.flush();
+        assert!(state.apply_completed_startup_restore(&mut tx));
+        state.session_worker.flush();
+
+        assert!(state.startup_restore.is_none());
+        assert!(state.recovery_prompt.is_some());
+        assert!(
+            !stale_draft_path.exists(),
+            "stale recovery draft must be pruned after startup restore finishes"
+        );
+        assert!(
+            kept_draft_path.exists(),
+            "active recovery draft must be preserved after startup restore finishes"
+        );
+        let updated_manifest =
+            crate::session::load_session_manifest(&manifest_path).expect("updated manifest");
+        assert!(!updated_manifest.clean_shutdown);
+        assert_eq!(updated_manifest.windows[0].tabs.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_startup_restore_with_cli_initial_paths_preserves_focus_and_deduplicates() {
+        let dir = make_temp_test_dir("async-restore-cli");
+        let cfg_path = dir.join("config.json");
+        let a_path = dir.join("a.md");
+        let b_path = dir.join("b.md");
+        let c_path = dir.join("c.md");
+        let cli_path = dir.join("cli.md");
+        std::fs::write(&a_path, "# A\n").expect("write a");
+        std::fs::write(&b_path, "# B\n").expect("write b");
+        std::fs::write(&c_path, "# C\n").expect("write c");
+        std::fs::write(&cli_path, "# CLI\n").expect("write cli");
+
+        {
+            let mut seed = State::default();
+            seed.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            load_file(&mut seed, &a_path);
+            load_file(&mut seed, &b_path);
+            load_file(&mut seed, &c_path);
+            seed.active = 1; // b.md active
+            seed.flush_clean_shutdown_session_sync();
+            seed.flush_config_sync();
+        }
+
+        let manifest_path = crate::session::session_manifest_path(&cfg_path);
+        let seeded_manifest =
+            crate::session::load_session_manifest(&manifest_path).expect("seeded manifest");
+
+        // Timing 1: CLI files finish loading BEFORE startup restore finishes.
+        {
+            let mut state = State {
+                force_async_doc_io: true,
+                ..Default::default()
+            };
+            let cfg = settings::load_config_from(&cfg_path);
+            state.apply_loaded_config(cfg_path.clone(), cfg, None);
+            state.startup_restore_worker.set_pause_before_start(true);
+
+            let mut tx = Tx::default();
+            state.restore_startup_session(&mut tx);
+            open_initial_paths(&mut state, &[a_path.clone(), cli_path.clone()]);
+
+            state.doc_io_worker.flush();
+            assert!(state.apply_completed_document_io(&mut tx));
+            assert_eq!(
+                state.active_document().unwrap().path(),
+                Some(cli_path.as_path())
+            );
+
+            state.startup_restore_worker.set_pause_before_start(false);
+            state.startup_restore_worker.flush();
+            assert!(state.apply_completed_startup_restore(&mut tx));
+            state.session_worker.flush();
+
+            assert_eq!(state.tabs.len(), 4, "duplicate a.md must be deduplicated");
+            assert_eq!(
+                state.active_document().unwrap().path(),
+                Some(cli_path.as_path()),
+                "CLI file must keep focus when restored tabs arrive later"
+            );
+        }
+
+        // Restore the original 3-tab clean manifest before Timing 2.
+        crate::session::save_session_manifest(&manifest_path, &seeded_manifest)
+            .expect("restore seeded manifest");
+
+        // Timing 2: Startup restore finishes BEFORE CLI files finish loading.
+        {
+            let mut state = State {
+                force_async_doc_io: true,
+                ..Default::default()
+            };
+            let cfg = settings::load_config_from(&cfg_path);
+            state.apply_loaded_config(cfg_path.clone(), cfg, None);
+
+            let mut tx = Tx::default();
+            state.restore_startup_session(&mut tx);
+            state.startup_restore_worker.flush();
+            assert!(state.apply_completed_startup_restore(&mut tx));
+            assert_eq!(state.tabs.len(), 3);
+            assert_eq!(state.active, 1);
+
+            open_initial_paths(&mut state, &[a_path.clone(), cli_path.clone()]);
+            state.doc_io_worker.flush();
+            assert!(state.apply_completed_document_io(&mut tx));
+
+            assert_eq!(state.tabs.len(), 4, "duplicate a.md must be deduplicated");
+            assert_eq!(
+                state.active_document().unwrap().path(),
+                Some(cli_path.as_path()),
+                "CLI file must receive focus when opened after restore completes"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_startup_restore_crash_recovery_and_conflicts_match_sync_behavior() {
+        let dir = make_temp_test_dir("async-restore-crash");
+        let cfg_path = dir.join("config.json");
+        let clean_recover_path = dir.join("match.md");
+        let conflict_path = dir.join("conflict.md");
+        let missing_path = dir.join("deleted.md");
+        std::fs::write(&clean_recover_path, "# Match V1\n").expect("write match");
+        std::fs::write(&conflict_path, "# Conflict V2 External\n").expect("write conflict");
+
+        let recovery_dir = crate::session::recovery_dir_path(&cfg_path);
+        std::fs::create_dir_all(&recovery_dir).expect("create recovery dir");
+        std::fs::write(
+            crate::session::recovery_draft_path(&cfg_path, "draft-match"),
+            "# Match V1\nRecovered edit.\n",
+        )
+        .expect("write match draft");
+        std::fs::write(
+            crate::session::recovery_draft_path(&cfg_path, "draft-conflict"),
+            "# Conflict V1\nCrash draft.\n",
+        )
+        .expect("write conflict draft");
+        std::fs::write(
+            crate::session::recovery_draft_path(&cfg_path, "draft-missing"),
+            "# Deleted File Draft\n",
+        )
+        .expect("write missing draft");
+
+        let manifest = crate::session::SessionManifest {
+            version: crate::session::SESSION_MANIFEST_VERSION,
+            clean_shutdown: false,
+            windows: vec![crate::session::PersistedWindow {
+                key: windows::PRIMARY_WINDOW_KEY.to_owned(),
+                active: 1,
+                tabs: vec![
+                    crate::session::PersistedTab {
+                        kind: crate::session::PersistedTabKind::File {
+                            path: clean_recover_path.clone(),
+                        },
+                        mode: crate::session::PersistedDocumentMode::Preview,
+                        recovery_id: Some("draft-match".to_owned()),
+                        base_fingerprint: Some(crate::session::PersistedFingerprint::from(
+                            crate::doc_store::ContentFingerprint::of_str("# Match V1\n"),
+                        )),
+                    },
+                    crate::session::PersistedTab {
+                        kind: crate::session::PersistedTabKind::File {
+                            path: conflict_path.clone(),
+                        },
+                        mode: crate::session::PersistedDocumentMode::Source,
+                        recovery_id: Some("draft-conflict".to_owned()),
+                        base_fingerprint: Some(crate::session::PersistedFingerprint::from(
+                            crate::doc_store::ContentFingerprint::of_str("# Conflict V1\n"),
+                        )),
+                    },
+                    crate::session::PersistedTab {
+                        kind: crate::session::PersistedTabKind::File { path: missing_path },
+                        mode: crate::session::PersistedDocumentMode::Preview,
+                        recovery_id: Some("draft-missing".to_owned()),
+                        base_fingerprint: None,
+                    },
+                ],
+            }],
+        };
+        crate::session::save_session_manifest(
+            &crate::session::session_manifest_path(&cfg_path),
+            &manifest,
+        )
+        .expect("save manifest");
+
+        let mut state = State {
+            force_async_doc_io: true,
+            ..Default::default()
+        };
+        state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+        let mut tx = Tx::default();
+        state.restore_startup_session(&mut tx);
+        state.startup_restore_worker.flush();
+        assert!(state.apply_completed_startup_restore(&mut tx));
+
+        assert_eq!(state.tabs.len(), 3);
+        assert_eq!(state.active, 1);
+
+        // Tab 0: matching draft applied automatically.
+        let doc0 = state.tabs[0].as_document().unwrap();
+        assert!(doc0.is_dirty());
+        assert!(doc0.markdown_text().contains("Recovered edit."));
+
+        // Tab 1: conflict tab holds disk contents cleanly until accepted.
+        let doc1 = state.tabs[1].as_document().unwrap();
+        assert!(!doc1.is_dirty());
+        assert_eq!(doc1.markdown_text(), "# Conflict V2 External\n");
+
+        // Tab 2: missing file with draft fell back to untitled dirty document.
+        let doc2 = state.tabs[2].as_document().unwrap();
+        assert_eq!(doc2.origin, DocumentOrigin::Untitled);
+        assert!(doc2.is_dirty());
+        assert!(doc2.markdown_text().contains("Deleted File Draft"));
+
+        // RecoveryPromptState matches expected recovered_tabs and conflicts.
+        let prompt = state
+            .recovery_prompt
+            .as_ref()
+            .expect("recovery prompt should be shown");
+        assert_eq!(prompt.recovered_tabs.len(), 2);
+        assert!(!prompt.recovered_tabs[0].is_untitled);
+        assert!(prompt.recovered_tabs[1].is_untitled);
+        assert_eq!(prompt.conflicts.len(), 1);
+        assert_eq!(prompt.conflicts[0].path, conflict_path);
+        assert_eq!(prompt.conflicts[0].draft_id, "draft-conflict");
+        assert_eq!(
+            prompt.conflicts[0].disk_fingerprint,
+            crate::doc_store::ContentFingerprint::of_str("# Conflict V2 External\n")
+        );
+
+        state.accept_recovery_prompt(&mut tx);
+        assert!(state.recovery_prompt.is_none());
+        let doc1_after = state.tabs[1].as_document().unwrap();
+        assert!(doc1_after.is_dirty());
+        assert!(doc1_after.markdown_text().contains("Crash draft."));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_startup_restore_clean_shutdown_disabled_prunes_stale_drafts_and_marks_unclean() {
+        let dir = make_temp_test_dir("async-restore-disabled");
+        let cfg_path = dir.join("config.json");
+        let a_path = dir.join("a.md");
+        std::fs::write(&a_path, "# A\n").expect("write a");
+
+        let recovery_dir = crate::session::recovery_dir_path(&cfg_path);
+        std::fs::create_dir_all(&recovery_dir).expect("create recovery dir");
+        let stale_draft = recovery_dir.join("stale.md");
+        std::fs::write(&stale_draft, "stale").expect("write stale");
+
+        let manifest_path = crate::session::session_manifest_path(&cfg_path);
+        let manifest = crate::session::SessionManifest {
+            version: crate::session::SESSION_MANIFEST_VERSION,
+            clean_shutdown: true,
+            windows: vec![crate::session::PersistedWindow {
+                key: windows::PRIMARY_WINDOW_KEY.to_owned(),
+                active: 0,
+                tabs: vec![crate::session::PersistedTab {
+                    kind: crate::session::PersistedTabKind::File { path: a_path },
+                    mode: crate::session::PersistedDocumentMode::Preview,
+                    recovery_id: None,
+                    base_fingerprint: None,
+                }],
+            }],
+        };
+        crate::session::save_session_manifest(&manifest_path, &manifest).expect("save manifest");
+
+        let mut state = State {
+            force_async_doc_io: true,
+            ..Default::default()
+        };
+        state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+        state.restore_session_on_startup = false;
+
+        let mut tx = Tx::default();
+        state.restore_startup_session(&mut tx);
+        state.startup_restore_worker.flush();
+        assert!(state.apply_completed_startup_restore(&mut tx));
+        state.session_worker.flush();
+
+        assert_eq!(state.tabs.len(), 1);
+        assert!(state.tabs[0].is_empty());
+        assert!(!stale_draft.exists(), "stale recovery draft must be pruned");
+        let updated = crate::session::load_session_manifest(&manifest_path).expect("manifest");
+        assert!(!updated.clean_shutdown);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_startup_restore_20_files_2_windows_returns_before_disk_reads() {
+        let dir = make_temp_test_dir("async-restore-20-files");
+        let cfg_path = dir.join("config.json");
+        let mut win1_tabs = Vec::new();
+        let mut win2_tabs = Vec::new();
+        let body = "# Heading\n\nParagraph with **bold** and `code`.\n\n".repeat(120);
+        for i in 0..20 {
+            let path = dir.join(format!("doc-{i:02}.md"));
+            std::fs::write(&path, format!("# Document {i}\n\n{body}")).expect("write doc");
+            let ptab = crate::session::PersistedTab {
+                kind: crate::session::PersistedTabKind::File { path },
+                mode: crate::session::PersistedDocumentMode::Preview,
+                recovery_id: None,
+                base_fingerprint: None,
+            };
+            if i < 10 {
+                win1_tabs.push(ptab);
+            } else {
+                win2_tabs.push(ptab);
+            }
+        }
+        let manifest = crate::session::SessionManifest {
+            version: crate::session::SESSION_MANIFEST_VERSION,
+            clean_shutdown: true,
+            windows: vec![
+                crate::session::PersistedWindow {
+                    key: windows::PRIMARY_WINDOW_KEY.to_owned(),
+                    active: 4,
+                    tabs: win1_tabs,
+                },
+                crate::session::PersistedWindow {
+                    key: "win-2".to_owned(),
+                    active: 3,
+                    tabs: win2_tabs,
+                },
+            ],
+        };
+        crate::session::save_session_manifest(
+            &crate::session::session_manifest_path(&cfg_path),
+            &manifest,
+        )
+        .expect("save manifest");
+
+        let mut state = State {
+            force_async_doc_io: true,
+            ..Default::default()
+        };
+        state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+        state.startup_restore_worker.set_pause_before_start(true);
+
+        let parses_before = crate::doc_store::block_store_parse_count_on_current_thread();
+        let mut tx = Tx::default();
+        let t0 = std::time::Instant::now();
+        state.restore_startup_session(&mut tx);
+        let ui_dispatch = t0.elapsed();
+
+        assert!(
+            state.startup_restore_worker.has_pending_or_in_flight(),
+            "restore_startup_session must return while disk reads are still pending"
+        );
+        assert_eq!(state.tabs.len(), 1);
+        assert!(state.tabs[0].is_empty());
+        assert_eq!(
+            crate::doc_store::block_store_parse_count_on_current_thread(),
+            parses_before
+        );
+
+        state.startup_restore_worker.set_pause_before_start(false);
+        state.startup_restore_worker.flush();
+        let t_commit = std::time::Instant::now();
+        assert!(state.apply_completed_startup_restore(&mut tx));
+        let ui_commit = t_commit.elapsed();
+        let total = t0.elapsed();
+
+        assert_eq!(
+            crate::doc_store::block_store_parse_count_on_current_thread(),
+            parses_before,
+            "zero Markdown parses must occur on UI thread"
+        );
+        assert_eq!(state.tabs.len(), 10);
+        assert_eq!(state.active, 4);
+        assert_eq!(state.other_windows.len(), 1);
+        let sec = state.other_windows.values().next().unwrap();
+        assert_eq!(sec.tabs.len(), 10);
+        assert_eq!(sec.active, 3);
+        eprintln!(
+            "BENCH (20-file 2-window startup restore): ui_dispatch={:.3}ms ui_commit={:.3}ms total={:.2}ms",
+            ui_dispatch.as_secs_f64() * 1000.0,
+            ui_commit.as_secs_f64() * 1000.0,
+            total.as_secs_f64() * 1000.0,
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn empty_runtime() -> Runtime<State> {
         settings::register_bundled_fonts();
         let env = Env {
