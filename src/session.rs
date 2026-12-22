@@ -224,7 +224,7 @@ pub(crate) fn prune_stale_recovery_files(recovery_dir: &Path, keep_file_names: &
 pub(crate) enum SessionRecoveryJob {
     WriteDraft {
         path: PathBuf,
-        snapshot: FingerprintSnapshot,
+        snapshot: Arc<FingerprintSnapshot>,
     },
     DeleteDraft {
         path: PathBuf,
