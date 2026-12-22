@@ -15,10 +15,11 @@ use crate::blocks::{code_block_body, detect_fence_with_kind, extract_link_ref_de
 use crate::math::estimate_math_block_height;
 use crate::mermaid::{estimate_mermaid_height_lines, is_mermaid_language};
 use crate::rich_md::{
-    BlockKindTag, EditorBlock, LinkRefMap, RichBlockKind, collapsed_gap_for_tags,
-    extract_display_math_body, extract_footnote_def_body, extract_frontmatter_body, line_start_at,
-    markdown_options, new_rich_edit, parse_inline_markdown_with_refs, parse_link_ref_defs,
-    trim_trailing_line_breaks, write_editor_block_markdown,
+    BlockKindTag, EditedBlockSnapshot, EditorBlock, LinkRefMap, RichBlockKind,
+    collapsed_gap_for_tags, extract_display_math_body, extract_footnote_def_body,
+    extract_frontmatter_body, line_start_at, markdown_options, new_rich_edit,
+    parse_inline_markdown_with_refs, parse_link_ref_defs, trim_trailing_line_breaks,
+    write_editor_block_markdown,
 };
 use crate::table::{TableEditState, parse_gfm_table, scan_gfm_table_metrics};
 use crate::{COLLAPSE_LINE_COUNT, COLLAPSED_CODE_HEIGHT};
@@ -3557,7 +3558,9 @@ impl BlockStore {
                     slots.push(FingerprintSlot::Raw { kind, range });
                 }
                 BlockSlot::Edited(block) => {
-                    slots.push(FingerprintSlot::Edited(block.clone()));
+                    slots.push(FingerprintSlot::Edited(Box::new(
+                        EditedBlockSnapshot::from_editor_block(block),
+                    )));
                 }
             }
         }
@@ -3593,7 +3596,7 @@ pub(crate) enum FingerprintSlot {
         kind: RawFingerprintKind,
         range: Range<usize>,
     },
-    Edited(Box<EditorBlock>),
+    Edited(Box<EditedBlockSnapshot>),
 }
 
 pub(crate) enum FingerprintSnapshot {
@@ -3611,6 +3614,11 @@ pub(crate) enum FingerprintSnapshot {
         line_ending: LineEnding,
     },
 }
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<FingerprintSnapshot>();
+};
 
 impl FingerprintSnapshot {
     pub(crate) fn compute(&self) -> ContentFingerprint {
@@ -3766,20 +3774,13 @@ impl MarkdownSlotSource for FingerprintSlot {
                     | RawFingerprintKind::Task { .. }
                     | RawFingerprintKind::Numbered { .. }
             ),
-            Self::Edited(block) => matches!(block.kind_tag(), BlockKindTag::Rich(k) if k.is_list()),
+            Self::Edited(block) => block.is_list(),
         }
     }
 
     fn is_empty_paragraph(&self) -> bool {
         match self {
-            Self::Edited(block) => matches!(
-                block.as_ref(),
-                EditorBlock::Rich {
-                    kind: RichBlockKind::Paragraph,
-                    edit,
-                    ..
-                } if edit.text.is_empty()
-            ),
+            Self::Edited(block) => block.is_empty_paragraph(),
             Self::Raw {
                 kind:
                     RawFingerprintKind::Other {
@@ -3798,7 +3799,7 @@ impl MarkdownSlotSource for FingerprintSlot {
         ordered_counters: &mut [usize; 4],
     ) -> fmt::Result {
         match self {
-            Self::Edited(block) => write_editor_block_markdown(out, block, ordered_counters),
+            Self::Edited(block) => block.write_markdown(out, ordered_counters),
             Self::Raw { kind, range } => match *kind {
                 RawFingerprintKind::Bullet { level } | RawFingerprintKind::Task { level } => {
                     let s = (level as usize).min(3);
