@@ -16728,6 +16728,491 @@ let c = 3;
 
         // Smoke-check that changelog_markdown_style builds cleanly at 2.0x.
         let _ = crate::updater::changelog_markdown_style(&k2, 400.0);
+
+        assert_eq!(crate::ui::scaled_width(&k1, 244.0), 244.0);
+        assert_eq!(crate::ui::scaled_width(&k2, 244.0), 488.0);
+        assert!(
+            crate::ui::scaled_width(&k_small, 24.0) >= crate::ui::MIN_TARGET_SIZE,
+            "scaled_width must never shrink below MIN_TARGET_SIZE"
+        );
+    }
+
+    #[test]
+    fn text_scaling_200_percent_images_mermaid_table_updater_and_collapsed_code() {
+        let long_code: String = (1..=20)
+            .map(|i| format!("let line_{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let md = format!(
+            "![Architecture diagram](missing-diagram.png)\n\n```mermaid\ninvalid %%% syntax\n```\n\n```rust\n{long_code}\n```\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n"
+        );
+
+        let setup_rt = |scale: f32| {
+            let mut rt = Runtime::new(
+                State::default(),
+                view,
+                DEFAULT_WINDOW_SIZE,
+                Env {
+                    system_dark: false,
+                    scale: 2.0,
+                },
+            );
+            rt.set_system_text_scale(scale);
+            rt.update(|s, _| {
+                s.appearance.language = Language::En;
+                let mut doc = OpenDocument::new(md.clone(), DocumentOrigin::Untitled);
+                doc.switch_to_preview();
+                s.tabs = vec![Tab::document(1, doc)];
+                s.active = 0;
+                s.updater.phase = crate::updater::UpdatePhase::Downloading {
+                    release: crate::updater::ReleaseInfo {
+                        version: "9.9.9".to_owned(),
+                        tag: "v9.9.9".to_owned(),
+                        notes: String::new(),
+                        html_url: "https://example.com/releases/v9.9.9".to_owned(),
+                        asset_name: "mdx.zip".to_owned(),
+                        download_url: "https://example.com/mdx.zip".to_owned(),
+                        asset_size: Some(100),
+                        checksum_url: None,
+                    },
+                    downloaded: 42,
+                    total: Some(100),
+                };
+                s.updater.display_progress = 0.42;
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            rt
+        };
+
+        let mut rt1 = setup_rt(1.0);
+        let mut rt2 = setup_rt(2.0);
+
+        let (img_id, mermaid_id, table_id) = {
+            let doc = open_document(&rt1.state);
+            let mut img = None;
+            let mut mer = None;
+            let mut tbl = None;
+            for i in 0..doc.blocks.len() {
+                let Some(id) = doc.blocks.id_at(i) else {
+                    continue;
+                };
+                doc.blocks.with_block(i, doc.focused_block, |b| match b {
+                    EditorBlock::Image { .. } if img.is_none() => img = Some(id),
+                    EditorBlock::Code { language, .. }
+                        if mer.is_none() && language.as_deref() == Some("mermaid") =>
+                    {
+                        mer = Some(id);
+                    }
+                    EditorBlock::Table { .. } if tbl.is_none() => tbl = Some(id),
+                    _ => {}
+                });
+            }
+            (img.unwrap(), mer.unwrap(), tbl.unwrap())
+        };
+
+        // 1. Updater badge scales from 26x26 at 1.0x to 52x52 at 2.0x.
+        let upd1 = element_info(&rt1, "update-indicator");
+        let upd2 = element_info(&rt2, "update-indicator");
+        assert!((upd1.rect[2] - 26.0).abs() < 0.5 && (upd1.rect[3] - 26.0).abs() < 0.5);
+        assert!((upd2.rect[2] - 52.0).abs() < 0.5 && (upd2.rect[3] - 52.0).abs() < 0.5);
+
+        // 2. Image loading placeholder and error card scale proportionally, and inline editor scales.
+        let img_load1 = element_info(&rt1, &format!("image-loading-{img_id}"));
+        let img_load2 = element_info(&rt2, &format!("image-loading-{img_id}"));
+        assert!(
+            img_load2.rect[3] >= crate::image_loader::DEFAULT_IMAGE_BLOCK_HEIGHT * 2.0 - 0.5,
+            "image loading placeholder should scale to at least 440px at 2.0x: {}",
+            img_load2.rect[3]
+        );
+        assert!(
+            img_load2.rect[3] > img_load1.rect[3] * 1.8,
+            "image loading placeholder should double at 2.0x: 1x={}, 2x={}",
+            img_load1.rect[3],
+            img_load2.rect[3]
+        );
+
+        for rt in [&mut rt1, &mut rt2] {
+            rt.state.image_loader.flush();
+            rt.update(|s, tx| {
+                poll_app(s, tx.clock(), tx);
+            });
+            rt.frame(1.0 / 60.0);
+        }
+
+        let img_err1 = element_info(&rt1, &format!("image-error-{img_id}"));
+        let img_err2 = element_info(&rt2, &format!("image-error-{img_id}"));
+        assert!(
+            img_err2.rect[3] >= crate::image_loader::IMAGE_ERROR_CARD_HEIGHT * 2.0 - 0.5,
+            "image error card min height should scale at 2.0x: {}",
+            img_err2.rect[3]
+        );
+        assert!(
+            img_err2.rect[3] > img_err1.rect[3] * 1.5,
+            "image error card should grow at 2.0x: 1x={}, 2x={}",
+            img_err1.rect[3],
+            img_err2.rect[3]
+        );
+
+        for rt in [&mut rt1, &mut rt2] {
+            rt.update(|s, _| {
+                s.active_document_mut()
+                    .unwrap()
+                    .open_image_editor(img_id, ImageEditorField::Alt);
+            });
+            rt.frame(1.0 / 60.0);
+        }
+        let alt1 = element_info(&rt1, &format!("image-alt-input-{img_id}"));
+        let alt2 = element_info(&rt2, &format!("image-alt-input-{img_id}"));
+        let done2 = element_info(&rt2, &format!("image-edit-done-{img_id}"));
+        assert!(
+            alt2.rect[3] > alt1.rect[3] * 1.4,
+            "image alt input height should grow at 2.0x: 1x={}, 2x={}",
+            alt1.rect[3],
+            alt2.rect[3]
+        );
+        assert_in_viewport(&alt2, DEFAULT_WINDOW_SIZE);
+        assert_in_viewport(&done2, DEFAULT_WINDOW_SIZE);
+        assert!(
+            alt2.rect[0] > alt1.rect[0] + 40.0,
+            "image editor label column should scale from 68px to 136px at 2.0x: 1x x={}, 2x x={}",
+            alt1.rect[0],
+            alt2.rect[0]
+        );
+
+        // 3. Mermaid error banner text scales at 2.0x.
+        let mer1 = element_info(&rt1, &format!("mermaid-error-{mermaid_id}"));
+        let mer2 = element_info(&rt2, &format!("mermaid-error-{mermaid_id}"));
+        assert!(
+            mer2.rect[3] > mer1.rect[3] * 1.4,
+            "mermaid error banner should grow at 2.0x: 1x={}, 2x={}",
+            mer1.rect[3],
+            mer2.rect[3]
+        );
+
+        // 4. Collapsed code block scales max_h at 2.0x.
+        let code1 = element_info(&rt1, "code-frame-1");
+        let code2 = element_info(&rt2, "code-frame-1");
+        assert!(
+            code2.rect[3] > code1.rect[3] + 150.0,
+            "collapsed code block should grow at 2.0x: 1x={}, 2x={}",
+            code1.rect[3],
+            code2.rect[3]
+        );
+
+        // 5. Table exit hint scales at 2.0x.
+        for rt in [&mut rt1, &mut rt2] {
+            rt.update(|s, _| {
+                let doc = s.active_document_mut().unwrap();
+                doc.commit_image_editor();
+                doc.focused_block = Some(table_id);
+                if let Some(EditorBlock::Table { table, .. }) =
+                    doc.blocks.materialize_by_id_mut(table_id)
+                {
+                    table.focus_cell(table_id, 0, 0);
+                }
+            });
+            rt.frame(1.0 / 60.0);
+        }
+        let hint1 = element_info(&rt1, "table-exit-hint");
+        let hint2 = element_info(&rt2, "table-exit-hint");
+        assert!(
+            hint2.rect[3] > hint1.rect[3] * 1.6,
+            "table-exit-hint height should double at 2.0x: 1x={}, 2x={}",
+            hint1.rect[3],
+            hint2.rect[3]
+        );
+    }
+
+    #[test]
+    fn text_scaling_200_percent_titlebar_dialogs_popovers_empty_and_wrapping_banners() {
+        let k2 = crate::ui::kit_with_scale(false, 2.0);
+        let mut rt = Runtime::new(
+            State::default(),
+            view,
+            DEFAULT_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 2.0,
+            },
+        );
+        rt.set_system_text_scale(2.0);
+
+        // 1. Empty state scaled widths at 2.0x.
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::empty(1)];
+            s.active = 0;
+            s.recent = vec![PathBuf::from("/tmp/very-long-workspace-folder/notes.md")];
+        });
+        rt.frame(1.0 / 60.0);
+        let empty_actions = element_info(&rt, "empty-actions");
+        let recent_files = element_info(&rt, "recent-files");
+        assert!((empty_actions.rect[2] - 520.0).abs() < 1.0);
+        assert!((recent_files.rect[2] - 640.0).abs() < 1.0);
+
+        // 2. TabStrip trailing actions with many tabs stay unclipped and non-overlapping.
+        rt.update(|s, _| {
+            s.tabs = (1..=8)
+                .map(|id| {
+                    Tab::document(
+                        id,
+                        OpenDocument::file(
+                            "# Heading\n\nParagraph text for formatting.\n\n```rust\nfn main() {}\n```\n"
+                                .to_owned(),
+                            PathBuf::from(format!("document-tab-{id}.md")),
+                        ),
+                    )
+                })
+                .collect();
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let new_tab = element_info(&rt, "new-tab-button");
+        let tab_actions = element_info(&rt, "tab-actions-button");
+        assert_in_viewport(&new_tab, DEFAULT_WINDOW_SIZE);
+        assert_in_viewport(&tab_actions, DEFAULT_WINDOW_SIZE);
+        assert!(
+            new_tab.rect[0] + new_tab.rect[2] <= tab_actions.rect[0] + 0.5,
+            "trailing tab actions must not overlap: new_tab={:?}, tab_actions={:?}",
+            new_tab.rect,
+            tab_actions.rect
+        );
+
+        // 3. Popovers and format toolbar scale widths proportionally at 2.0x.
+        let (para_idx, para_id, code_id) = {
+            let doc = open_document(&rt.state);
+            let mut para = None;
+            let mut code = None;
+            for i in 0..doc.blocks.len() {
+                let Some(id) = doc.blocks.id_at(i) else {
+                    continue;
+                };
+                doc.blocks.with_block(i, doc.focused_block, |b| match b {
+                    EditorBlock::Rich {
+                        kind: RichBlockKind::Paragraph,
+                        ..
+                    } if para.is_none() => para = Some((i, id)),
+                    EditorBlock::Code { .. } if code.is_none() => code = Some(id),
+                    _ => {}
+                });
+            }
+            let (pi, pid) = para.unwrap();
+            (pi, pid, code.unwrap())
+        };
+
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.focus_rich_block(para_id, None);
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(para_id)
+            {
+                edit.text = "/".to_owned();
+                edit.set_caret(1);
+                edit.focused = true;
+            }
+            doc.slash_dismissed_block = None;
+        });
+        rt.frame(1.0 / 60.0);
+        let slash_menu = element_info(&rt, "slash-menu");
+        assert!((slash_menu.rect[2] - 488.0).abs() < 1.0);
+        assert_in_viewport(&slash_menu, DEFAULT_WINDOW_SIZE);
+
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(para_id)
+            {
+                edit.text = "Paragraph text for formatting.".to_owned();
+                edit.set_selection(0, 9);
+                edit.focused = true;
+            }
+            doc.format_block_picker = true;
+        });
+        rt.frame(1.0 / 60.0);
+        let fmt_bold = element_info(&rt, "format-bold");
+        let fmt_menu = element_info(&rt, "format-block-menu");
+        assert!((fmt_bold.rect[2] - 56.0).abs() < 1.0 && (fmt_bold.rect[3] - 52.0).abs() < 1.0);
+        assert!((fmt_menu.rect[2] - 304.0).abs() < 1.0);
+
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            doc.format_block_picker = false;
+            doc.open_link_popover(para_id, None, tx);
+        });
+        rt.frame(1.0 / 60.0);
+        let link_input = element_info(&rt, "link-url-input");
+        assert!((link_input.rect[2] - 420.0).abs() < 1.0);
+
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.link_popover = None;
+            doc.clear_editor_focus();
+            doc.block_menu = Some(para_idx);
+        });
+        rt.frame(1.0 / 60.0);
+        let block_menu = element_info(&rt, "block-menu");
+        assert!((block_menu.rect[2] - 312.0).abs() < 1.0);
+
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.block_menu = None;
+            doc.open_code_lang_picker(code_id);
+        });
+        rt.frame(1.0 / 60.0);
+        let lang_picker = element_info(&rt, "code-lang-picker");
+        assert!((lang_picker.rect[2] - 440.0).abs() < 1.0);
+
+        // 4. Confirm, save-conflict, and recovery dialogs fit scaled footer buttons cleanly.
+        rt.update(|s, _| {
+            s.active_document_mut().unwrap().code_lang_picker = None;
+            let tab_id = s.active_tab().id;
+            s.unsaved_confirm = Some(UnsavedConfirmAction::CloseTab(tab_id));
+        });
+        rt.frame(1.0 / 60.0);
+        let u_cancel = element_info(&rt, "unsaved-confirm-cancel");
+        let u_discard = element_info(&rt, "unsaved-confirm-discard");
+        let u_save = element_info(&rt, "unsaved-confirm-save");
+        for b in [&u_cancel, &u_discard, &u_save] {
+            assert_in_viewport(b, DEFAULT_WINDOW_SIZE);
+        }
+        assert!(u_cancel.rect[0] + u_cancel.rect[2] <= u_discard.rect[0] + 0.5);
+        assert!(u_discard.rect[0] + u_discard.rect[2] <= u_save.rect[0] + 0.5);
+
+        rt.update(|s, _| {
+            s.unsaved_confirm = None;
+            let tab_id = s.active_tab().id;
+            s.open_save_conflict(SaveConflictDialogState {
+                tab_id,
+                path: PathBuf::from("document-tab-1.md"),
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        let c_cancel = element_info(&rt, "save-conflict-cancel");
+        let c_save_as = element_info(&rt, "save-conflict-save-as");
+        let c_reload = element_info(&rt, "save-conflict-reload");
+        let c_overwrite = element_info(&rt, "save-conflict-overwrite");
+        for b in [&c_cancel, &c_save_as, &c_reload, &c_overwrite] {
+            assert_in_viewport(b, DEFAULT_WINDOW_SIZE);
+        }
+        assert!(c_cancel.rect[0] + c_cancel.rect[2] <= c_save_as.rect[0] + 0.5);
+        assert!(c_save_as.rect[0] + c_save_as.rect[2] <= c_reload.rect[0] + 0.5);
+        assert!(c_reload.rect[0] + c_reload.rect[2] <= c_overwrite.rect[0] + 0.5);
+
+        rt.update(|s, _| {
+            s.save_conflict = None;
+            s.recovery_prompt = Some(RecoveryPromptState {
+                recovered_tabs: vec![],
+                conflicts: vec![RecoveryConflict {
+                    window_key: crate::windows::PRIMARY_WINDOW_KEY.to_owned(),
+                    tab_id: 1,
+                    path: PathBuf::from("conflict.md"),
+                    draft_id: "draft-1".to_owned(),
+                    recovered_contents: "# Recovered\n".to_owned(),
+                    disk_fingerprint: crate::doc_store::ContentFingerprint::of_str("# Disk\n"),
+                }],
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        let r_discard = element_info(&rt, "recovery-prompt-discard");
+        let r_accept = element_info(&rt, "recovery-prompt-accept");
+        assert_in_viewport(&r_discard, DEFAULT_WINDOW_SIZE);
+        assert_in_viewport(&r_accept, DEFAULT_WINDOW_SIZE);
+        assert!(r_discard.rect[0] + r_discard.rect[2] <= r_accept.rect[0] + 0.5);
+
+        // 5. All five notice/error banners wrap onto multiple lines at 2.0x in a 640px window.
+        let mut narrow = Runtime::new(
+            State::default(),
+            view,
+            MIN_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 2.0,
+            },
+        );
+        narrow.set_system_text_scale(2.0);
+        narrow.update(|s, _| {
+            s.appearance.language = Language::En;
+            let mut doc = OpenDocument::file("# Hi\n".to_owned(), PathBuf::from("banner.md"));
+            doc.notice = Some(DocumentNotice::ExternalChange {
+                disk_fingerprint: crate::doc_store::ContentFingerprint::of_str("# Changed\n"),
+                disk_metadata: None,
+            });
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+            s.export_notice = Some(crate::export::ExportNotice {
+                message: "Exported HTML document to /Users/example/Documents/projects/quarterly-accessibility-report.html successfully.".to_owned(),
+                open_path: None,
+            });
+            s.config_alert = Some(ConfigAlert::SaveFailed {
+                error: "Permission denied while persisting configuration file to disk path".to_owned(),
+            });
+        });
+        narrow.frame(1.0 / 60.0);
+        let single_small_h = k2.ty.small.line_height + 12.0;
+        let doc_bar = element_info(&narrow, "document-notice-bar");
+        let exp_bar = element_info(&narrow, "export-notice-bar");
+        let cfg_bar = element_info(&narrow, "config-alert-bar");
+        assert!(
+            doc_bar.rect[3] > single_small_h * 1.4,
+            "document-notice-bar should wrap onto multiple lines at 2.0x: h={}, single={single_small_h}",
+            doc_bar.rect[3]
+        );
+        assert!(
+            exp_bar.rect[3] > single_small_h * 1.4,
+            "export-notice-bar should wrap onto multiple lines at 2.0x: h={}, single={single_small_h}",
+            exp_bar.rect[3]
+        );
+        assert!(
+            cfg_bar.rect[3] > single_small_h * 1.4,
+            "config-alert-bar should wrap onto multiple lines at 2.0x: h={}, single={single_small_h}",
+            cfg_bar.rect[3]
+        );
+        assert_in_viewport(&element_info(&narrow, "notice-dismiss"), MIN_WINDOW_SIZE);
+        assert_in_viewport(
+            &element_info(&narrow, "export-notice-close"),
+            MIN_WINDOW_SIZE,
+        );
+        assert_in_viewport(
+            &element_info(&narrow, "config-alert-dismiss"),
+            MIN_WINDOW_SIZE,
+        );
+
+        // Shortcut conflict and invalid banners wrap inside Settings -> Shortcuts at 2.0x.
+        narrow.update(|s, _| {
+            s.settings = Some(settings::SettingsDialogState {
+                section: settings::SettingsSection::Shortcuts,
+                recording_shortcut: Some(crate::shortcuts::ShortcutAction::Reload),
+                shortcut_error: Some(settings::ShortcutRecordingError::Conflict {
+                    action: crate::shortcuts::ShortcutAction::Reload,
+                    owner: crate::shortcuts::ShortcutAction::Find,
+                    chord: rune::Chord::parse("mod+f").expect("valid chord"),
+                }),
+                ..settings::SettingsDialogState::default()
+            });
+        });
+        narrow.frame(1.0 / 60.0);
+        let single_compact_h = k2.ty.ui_compact.line_height + 12.0;
+        let conflict_bar = element_info(&narrow, "shortcut-conflict");
+        assert!(
+            conflict_bar.rect[3] > single_compact_h * 1.4,
+            "shortcut-conflict should wrap onto multiple lines at 2.0x: h={}, single={single_compact_h}",
+            conflict_bar.rect[3]
+        );
+
+        narrow.update(|s, _| {
+            if let Some(st) = s.settings.as_mut() {
+                st.shortcut_error = Some(settings::ShortcutRecordingError::InvalidKey(
+                    crate::shortcuts::ShortcutAction::Reload,
+                ));
+            }
+        });
+        narrow.frame(1.0 / 60.0);
+        let invalid_bar = element_info(&narrow, "shortcut-invalid");
+        assert!(
+            invalid_bar.rect[3] > single_compact_h * 1.4,
+            "shortcut-invalid should wrap onto multiple lines at 2.0x: h={}, single={single_compact_h}",
+            invalid_bar.rect[3]
+        );
     }
 
     #[test]

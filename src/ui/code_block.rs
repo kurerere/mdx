@@ -162,7 +162,8 @@ pub(crate) fn wrap_code_frame(
         .child(code_lang_trigger(block_id, language, picker_open, lang, k))
         .child(controls);
     let body = if collapsible && !expanded {
-        card.max_h(COLLAPSED_CODE_HEIGHT).clip_soft(18.0)
+        card.max_h(crate::ui::scaled_height(k, COLLAPSED_CODE_HEIGHT))
+            .clip_soft(18.0)
     } else {
         card
     };

@@ -315,7 +315,7 @@ pub(crate) fn slash_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
 
     let menu = col()
         .key("slash-menu")
-        .w(244.0)
+        .w(crate::ui::scaled_width(k, 244.0))
         .radius(10.0)
         .fill(c.bg_base)
         .border(1.0, hairline)
@@ -691,7 +691,7 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
             }),
         ));
 
-    let menu_w = if rich_kind.is_some() { 156.0 } else { 140.0 };
+    let menu_w = crate::ui::scaled_width(k, if rich_kind.is_some() { 156.0 } else { 140.0 });
     let menu = col()
         .key("block-menu")
         .w(menu_w)

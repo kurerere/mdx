@@ -2819,6 +2819,10 @@ pub fn update_indicator(s: &State, k: &Kit, reduced_motion: bool) -> Option<El> 
         s.updater.indeterminate_phase
     };
 
+    let badge_size = crate::ui::scaled_height(k, 26.0);
+    let icon_size = k.text_size(14.0).round();
+    let progress_style = crate::ui::scaled_text_style(k, 9.5, 650.0, 10.0);
+
     let inner = match &s.updater.phase {
         UpdatePhase::Idle => return None,
         UpdatePhase::Available(_) | UpdatePhase::Failed { .. } => row()
@@ -2837,11 +2841,12 @@ pub fn update_indicator(s: &State, k: &Kit, reduced_motion: bool) -> Option<El> 
                         exit: Spring::new(0.14, 0.0),
                     })
             })
-            .child(icon(&UPDATE_ARROW_ICON, 14.0).color(fg).a11y_hidden()),
+            .child(icon(&UPDATE_ARROW_ICON, icon_size).color(fg).a11y_hidden()),
         UpdatePhase::Downloading { total, .. } => {
             let ring_progress = total.map(|_| s.updater.display_progress);
             let track = k.alpha(fg, if k.dark { 0.24 } else { 0.18 });
-            let shape = progress_ring_shape(ring_progress, indeterminate_phase, 26.0, track, fg);
+            let shape =
+                progress_ring_shape(ring_progress, indeterminate_phase, badge_size, track, fg);
             let mut ring_el = row()
                 .key("update-glyph-progress")
                 .absolute(0.0, 0.0)
@@ -2860,11 +2865,7 @@ pub fn update_indicator(s: &State, k: &Kit, reduced_motion: bool) -> Option<El> 
                         })
                 });
             if ring_progress.is_some() {
-                ring_el = ring_el.child(
-                    text(format!("{pct}"))
-                        .font(TextStyle::new(9.5, 650.0).lh(10.0))
-                        .color(fg),
-                );
+                ring_el = ring_el.child(text(format!("{pct}")).font(progress_style).color(fg));
             }
             ring_el
         }
@@ -2873,7 +2874,7 @@ pub fn update_indicator(s: &State, k: &Kit, reduced_motion: bool) -> Option<El> 
             let shape = progress_ring_shape(
                 Some(s.updater.display_progress.max(0.95)),
                 indeterminate_phase,
-                26.0,
+                badge_size,
                 track,
                 fg,
             );
@@ -2894,11 +2895,7 @@ pub fn update_indicator(s: &State, k: &Kit, reduced_motion: bool) -> Option<El> 
                             exit: Spring::new(0.14, 0.0),
                         })
                 })
-                .child(
-                    text("99")
-                        .font(TextStyle::new(9.5, 650.0).lh(10.0))
-                        .color(fg),
-                )
+                .child(text("99").font(progress_style).color(fg))
         }
         UpdatePhase::ReadyToRestart { .. } => {
             let mut ready = row()
@@ -2921,11 +2918,11 @@ pub fn update_indicator(s: &State, k: &Kit, reduced_motion: bool) -> Option<El> 
                             exit: Spring::new(0.14, 0.0),
                         })
                 })
-                .child(icon(&UPDATE_CHECK_ICON, 14.0).color(fg).a11y_hidden())
+                .child(icon(&UPDATE_CHECK_ICON, icon_size).color(fg).a11y_hidden())
         }
         UpdatePhase::Restarting { .. } => {
             let track = k.alpha(fg, if k.dark { 0.24 } else { 0.18 });
-            let shape = progress_ring_shape(None, indeterminate_phase, 26.0, track, fg);
+            let shape = progress_ring_shape(None, indeterminate_phase, badge_size, track, fg);
             row()
                 .key("update-glyph-restarting")
                 .absolute(0.0, 0.0)
@@ -2954,9 +2951,9 @@ pub fn update_indicator(s: &State, k: &Kit, reduced_motion: bool) -> Option<El> 
         .focusable(true)
         .cursor(Cursor::Pointer)
         .no_window_drag()
-        .size(26.0, 26.0)
+        .size(badge_size, badge_size)
         .center()
-        .radius(13.0)
+        .radius(badge_size * 0.5)
         .fill(fill)
         .hover(hover)
         .press(press);

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use rune::{El, ScrollSpec, TextStyle, col, memo, row, text};
+use rune::{El, ScrollSpec, col, memo, row, text};
 use rune_kit::{Kit, MarkdownStyle, ScrollBar};
 
 use crate::i18n::{Language, mermaid_diagram_label, strings};
@@ -269,11 +269,7 @@ pub(crate) fn render_mermaid_error_banner(block_id: u64, message: &str, k: &Kit)
         .border_sides([0.0, 0.0, 0.5, 0.0], border)
         .child(
             text(message.to_owned())
-                .font(TextStyle {
-                    size: 12.0,
-                    line_height: 17.0,
-                    ..k.ty.ui_compact
-                })
+                .font(crate::ui::scaled_text_style(k, 12.0, 400.0, 17.0))
                 .color(c.danger.fg)
                 .wrap()
                 .wrap_anywhere()
