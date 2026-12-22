@@ -1509,15 +1509,6 @@ fn get_with_validated_redirects(
     })
 }
 
-fn format_sha256_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
-}
-
 pub(crate) fn verify_sha256_manifest_with(
     checksum_url: Option<&str>,
     asset_name: &str,
@@ -1849,7 +1840,12 @@ fn download_and_stage_update_with_config(
 
         on_installing();
 
-        let actual = format_sha256_hex(&hasher.finalize());
+        let digest = hasher.finalize();
+        let mut actual = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut actual, "{byte:02x}");
+        }
         verify_sha256_manifest_with(
             release.checksum_url.as_deref(),
             &release.asset_name,
@@ -3636,16 +3632,6 @@ mod tests {
             Some(digest.as_str())
         );
         assert!(parse_sha256sums(&text, "missing.zip").is_none());
-    }
-
-    #[test]
-    fn format_sha256_hex_formats_digest_as_lowercase_hex() {
-        let mut hasher = Sha256::new();
-        hasher.update(b"hello");
-        assert_eq!(
-            format_sha256_hex(&hasher.finalize()),
-            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
-        );
     }
 
     #[test]
