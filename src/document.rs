@@ -5832,7 +5832,7 @@ impl OpenDocument {
             self.refresh_find_matches();
             return;
         }
-        if self.find_replace.use_regex || !self.find_replace.has_matching_cached_query() {
+        if !self.find_replace.has_matching_cached_query() {
             self.refresh_find_matches();
             return;
         }
@@ -5865,7 +5865,7 @@ impl OpenDocument {
             self.find_replace.bump_rev();
             return;
         }
-        if prepared.has_newline() {
+        if !prepared.supports_incremental_source_scan() {
             self.refresh_find_matches();
             return;
         }
@@ -6023,17 +6023,12 @@ impl OpenDocument {
         let Some(loc) = self.find_replace.current_match().cloned() else {
             return false;
         };
-        let query_text = self.find_replace.query.text.clone();
-        let prepared = PreparedQuery::new(
-            &query_text,
-            self.find_replace.case_sensitive,
-            self.find_replace.whole_word,
-            self.find_replace.use_regex,
-        );
-        if prepared.is_empty() {
+        if self.find_replace.ensure_prepared_query().is_empty() {
             return false;
         }
         let replacement_template = self.find_replace.replacement.text.clone();
+        let needs_regex_expansion =
+            self.find_replace.use_regex && replacement_template.contains('$');
 
         match loc {
             MatchLocation::Source { range } => {
@@ -6044,11 +6039,15 @@ impl OpenDocument {
                 {
                     return false;
                 }
-                let replacement = prepared.expand_replacement(
-                    &self.edit.text,
-                    range.clone(),
-                    &replacement_template,
-                );
+                let replacement = if needs_regex_expansion {
+                    self.find_replace
+                        .cached_query()
+                        .expect("cached_query must be populated")
+                        .expand_replacement(&self.edit.text, range.clone(), &replacement_template)
+                        .into_owned()
+                } else {
+                    replacement_template
+                };
                 let rep_len = replacement.len();
                 if !self.replace_source_range(range.start..range.end, &replacement, false) {
                     return false;
@@ -6101,6 +6100,10 @@ impl OpenDocument {
                     return false;
                 }
                 let snap = self.snapshot_block_for_history(block_id);
+                let prepared = self
+                    .find_replace
+                    .cached_query()
+                    .expect("cached_query must be populated");
                 let Some(block) = self.blocks.materialize_by_id_mut(block_id) else {
                     return false;
                 };
@@ -6114,11 +6117,15 @@ impl OpenDocument {
                             && edit.text.is_char_boundary(range.start)
                             && edit.text.is_char_boundary(range.end)
                         {
-                            let replacement = prepared.expand_replacement(
-                                &edit.text,
-                                range.clone(),
-                                &replacement_template,
-                            );
+                            let replacement = if needs_regex_expansion {
+                                prepared.expand_replacement(
+                                    &edit.text,
+                                    range.clone(),
+                                    &replacement_template,
+                                )
+                            } else {
+                                std::borrow::Cow::Borrowed(replacement_template.as_str())
+                            };
                             let len = replacement.len();
                             edit.set_selection(range.start, range.end);
                             edit.insert(&replacement);
@@ -6132,8 +6139,11 @@ impl OpenDocument {
                             && raw.is_char_boundary(range.start)
                             && raw.is_char_boundary(range.end) =>
                     {
-                        let replacement =
-                            prepared.expand_replacement(raw, range.clone(), &replacement_template);
+                        let replacement = if needs_regex_expansion {
+                            prepared.expand_replacement(raw, range.clone(), &replacement_template)
+                        } else {
+                            std::borrow::Cow::Borrowed(replacement_template.as_str())
+                        };
                         let len = replacement.len();
                         raw.replace_range(range.start..range.end, &replacement);
                         Some(len)
@@ -6173,6 +6183,10 @@ impl OpenDocument {
                     return false;
                 }
                 let snap = self.snapshot_block_for_history(block_id);
+                let prepared = self
+                    .find_replace
+                    .cached_query()
+                    .expect("cached_query must be populated");
                 let Some(EditorBlock::Table { table, .. }) =
                     self.blocks.materialize_by_id_mut(block_id)
                 else {
@@ -6187,8 +6201,11 @@ impl OpenDocument {
                 {
                     return false;
                 }
-                let replacement =
-                    prepared.expand_replacement(&cell.text, range.clone(), &replacement_template);
+                let replacement = if needs_regex_expansion {
+                    prepared.expand_replacement(&cell.text, range.clone(), &replacement_template)
+                } else {
+                    std::borrow::Cow::Borrowed(replacement_template.as_str())
+                };
                 let rep_len = replacement.len();
                 cell.set_selection(range.start, range.end);
                 cell.insert(&replacement);
@@ -6227,18 +6244,12 @@ impl OpenDocument {
         if !self.find_replace.open || self.find_replace.matches.is_empty() {
             return 0;
         }
-        let query_text = self.find_replace.query.text.clone();
-        let prepared = PreparedQuery::new(
-            &query_text,
-            self.find_replace.case_sensitive,
-            self.find_replace.whole_word,
-            self.find_replace.use_regex,
-        );
-        if prepared.is_empty() {
+        if self.find_replace.ensure_prepared_query().is_empty() {
             return 0;
         }
         let replacement_template = self.find_replace.replacement.text.clone();
-        let use_regex = self.find_replace.use_regex;
+        let needs_regex_expansion =
+            self.find_replace.use_regex && replacement_template.contains('$');
         let count = self.find_replace.matches.len();
 
         match self.mode {
@@ -6247,6 +6258,10 @@ impl OpenDocument {
                 let before_focus = self.current_focus_anchor();
                 let mut out = String::with_capacity(self.edit.text.len());
                 let mut cursor = 0usize;
+                let prepared = self
+                    .find_replace
+                    .cached_query()
+                    .expect("cached_query must be populated");
                 for loc in &self.find_replace.matches {
                     if let MatchLocation::Source { range } = loc
                         && range.start >= cursor
@@ -6255,7 +6270,7 @@ impl OpenDocument {
                         && self.edit.text.is_char_boundary(range.end)
                     {
                         out.push_str(&self.edit.text[cursor..range.start]);
-                        if use_regex {
+                        if needs_regex_expansion {
                             let expanded = prepared.expand_replacement(
                                 &self.edit.text,
                                 range.clone(),
@@ -6353,6 +6368,10 @@ impl OpenDocument {
                     let Some(block_mut) = self.blocks.materialize_mut(block_index) else {
                         continue;
                     };
+                    let prepared = self
+                        .find_replace
+                        .cached_query()
+                        .expect("cached_query must be populated");
                     let mut changed = false;
                     match (block_mut, batch) {
                         (EditorBlock::Rich { edit, .. }, BlockBatch::Linear(ranges))
@@ -6364,12 +6383,12 @@ impl OpenDocument {
                                 edit,
                                 &ranges,
                                 |text, range| {
-                                    if use_regex {
-                                        std::borrow::Cow::Owned(prepared.expand_replacement(
+                                    if needs_regex_expansion {
+                                        prepared.expand_replacement(
                                             text,
                                             range.clone(),
                                             &replacement_template,
-                                        ))
+                                        )
                                     } else {
                                         std::borrow::Cow::Borrowed(replacement_template.as_str())
                                     }
@@ -6379,12 +6398,12 @@ impl OpenDocument {
                         (EditorBlock::Html { raw, .. }, BlockBatch::Linear(ranges)) => {
                             if let Some((rebuilt, _)) =
                                 replace_ranges_linear_with(raw, &ranges, |text, range| {
-                                    if use_regex {
-                                        std::borrow::Cow::Owned(prepared.expand_replacement(
+                                    if needs_regex_expansion {
+                                        prepared.expand_replacement(
                                             text,
                                             range.clone(),
                                             &replacement_template,
-                                        ))
+                                        )
                                     } else {
                                         std::borrow::Cow::Borrowed(replacement_template.as_str())
                                     }
@@ -6401,13 +6420,11 @@ impl OpenDocument {
                                         cell,
                                         &ranges,
                                         |text, range| {
-                                            if use_regex {
-                                                std::borrow::Cow::Owned(
-                                                    prepared.expand_replacement(
-                                                        text,
-                                                        range.clone(),
-                                                        &replacement_template,
-                                                    ),
+                                            if needs_regex_expansion {
+                                                prepared.expand_replacement(
+                                                    text,
+                                                    range.clone(),
+                                                    &replacement_template,
                                                 )
                                             } else {
                                                 std::borrow::Cow::Borrowed(

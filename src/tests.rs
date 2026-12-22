@@ -35001,6 +35001,294 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn preview_regex_find_on_large_doc_prefilters_raw_blocks() {
+        const BLOCKS: usize = 13_500;
+        const MATCH_EVERY: usize = 1_000;
+        let filler = "Ordinary markdown prose paragraph without the target token, repeated so the raw document exceeds the two megabyte SearchTextCache budget comfortably.";
+        let mut md = String::with_capacity(BLOCKS * 200);
+        let mut expected_matches = 0usize;
+        for i in 0..BLOCKS {
+            if i % MATCH_EVERY == 0 {
+                md.push_str(&format!(
+                    "Paragraph {i:05}: **TO**DO_{i:04} needs attention alongside {filler}\n\n"
+                ));
+                expected_matches += 1;
+            } else {
+                md.push_str(&format!("Paragraph {i:05}: {filler}\n\n"));
+            }
+        }
+        assert!(
+            md.len() > 2 * 1024 * 1024,
+            "expected >2 MiB document, got {} bytes",
+            md.len()
+        );
+
+        let mut doc = OpenDocument::file(md, std::path::PathBuf::from("large-preview.md"));
+        assert_eq!(doc.mode, DocumentMode::Preview);
+        doc.find_replace.open = true;
+        doc.find_replace.use_regex = true;
+        doc.find_replace.case_sensitive = true;
+        doc.find_replace.query = rune::TextEdit::new(r"TODO_[0-9]+");
+        doc.blocks.reset_raw_materialization_count();
+
+        doc.refresh_find_matches();
+        let mats = doc.blocks.raw_materialization_count();
+        assert_eq!(doc.find_replace.matches.len(), expected_matches);
+        assert!(
+            mats <= expected_matches * 2,
+            "expected raw_materializations ({mats}) to stay proportional to matching blocks ({expected_matches}) instead of total blocks ({BLOCKS})"
+        );
+    }
+
+    #[test]
+    fn source_regex_incremental_scan_for_single_line_and_full_fallback_for_multiline_or_anchored() {
+        // 1. Single-line unanchored regex uses incremental source scan on single-line edit.
+        let mut doc = OpenDocument::new(
+            "line 0: TODO_10\nline 1: plain text\nline 2: TODO_20\n".to_owned(),
+            DocumentOrigin::Untitled,
+        );
+        doc.find_replace.open = true;
+        doc.find_replace.use_regex = true;
+        doc.find_replace.query = rune::TextEdit::new(r"TODO_[0-9]+");
+        doc.refresh_find_matches();
+        assert_eq!(doc.find_replace.matches.len(), 2);
+        doc.reset_find_scan_counts();
+
+        let line1_start = "line 0: TODO_10\n".len();
+        assert!(doc.replace_source_range(
+            line1_start..line1_start + "line 1: plain text".len(),
+            "line 1: TODO_15 added",
+            false,
+        ));
+        assert_eq!(doc.incremental_source_find_scan_count(), 1);
+        assert_eq!(doc.full_find_scan_count(), 0);
+        let incremental_matches = doc.find_replace.matches.clone();
+        doc.refresh_find_matches();
+        assert_eq!(
+            incremental_matches, doc.find_replace.matches,
+            "incremental regex scan must match full scan exactly"
+        );
+        assert_eq!(doc.find_replace.matches.len(), 3);
+
+        // 2. Multiline regex and `\A` / `\z` anchored regexes still fall back to full scan.
+        for pattern in [
+            r"TODO_\d+\nline",
+            r"(?s)TODO_.*line",
+            r"\Aline 0",
+            r"20\n\z",
+        ] {
+            let mut doc = OpenDocument::new(
+                "line 0: TODO_10\nline 1: plain\nline 2: TODO_20\n".to_owned(),
+                DocumentOrigin::Untitled,
+            );
+            doc.find_replace.open = true;
+            doc.find_replace.use_regex = true;
+            doc.find_replace.query = rune::TextEdit::new(pattern);
+            doc.refresh_find_matches();
+            doc.reset_find_scan_counts();
+
+            assert!(doc.replace_source_range(16..22, "line X", false));
+            assert_eq!(
+                doc.full_find_scan_count(),
+                1,
+                "expected full scan for pattern {pattern:?}"
+            );
+            assert_eq!(
+                doc.incremental_source_find_scan_count(),
+                0,
+                "expected no incremental scan for pattern {pattern:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn regex_replace_all_reuses_cached_query_and_skips_captures_for_literal_replacement() {
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            // Source mode: literal replacement reuses cached PreparedQuery and skips capture expansion.
+            let initial = "alpha TODO_1 beta TODO_22 gamma TODO_333\n".to_owned();
+            s.open_document_in_tab(OpenDocument::new(initial.clone(), DocumentOrigin::Untitled));
+            let doc = open_document_mut(s);
+            doc.find_replace.open = true;
+            doc.find_replace.replace_open = true;
+            doc.find_replace.use_regex = true;
+            doc.find_replace.query = rune::TextEdit::new(r"(TODO)_([0-9]+)");
+            doc.find_replace.replacement = rune::TextEdit::new("DONE");
+            doc.refresh_find_matches();
+            assert_eq!(doc.find_replace.matches.len(), 3);
+
+            doc.reset_find_scan_counts();
+            if let Some(q) = doc.find_replace.cached_query() {
+                q.reset_regex_capture_expand_count();
+            }
+
+            assert_eq!(doc.replace_all_matches(tx), 3);
+            assert_eq!(doc.find_replace.prepared_query_build_count(), 0);
+            assert_eq!(
+                doc.find_replace
+                    .cached_query()
+                    .expect("cached query present")
+                    .regex_capture_expand_count(),
+                0
+            );
+            assert_eq!(doc.edit.text, "alpha DONE beta DONE gamma DONE\n");
+
+            // Compare literal output against capture-expanded replacement ($$ -> $, $1-$2).
+            let mut doc2 = OpenDocument::new(initial, DocumentOrigin::Untitled);
+            doc2.find_replace.open = true;
+            doc2.find_replace.replace_open = true;
+            doc2.find_replace.use_regex = true;
+            doc2.find_replace.query = rune::TextEdit::new(r"(TODO)_([0-9]+)");
+            doc2.find_replace.replacement = rune::TextEdit::new("[$1:$2]");
+            doc2.refresh_find_matches();
+            doc2.reset_find_scan_counts();
+            assert_eq!(doc2.replace_all_matches(tx), 3);
+            assert_eq!(doc2.find_replace.prepared_query_build_count(), 0);
+            assert_eq!(
+                doc2.find_replace
+                    .cached_query()
+                    .expect("cached query present")
+                    .regex_capture_expand_count(),
+                3
+            );
+            assert_eq!(
+                doc2.edit.text,
+                "alpha [TODO:1] beta [TODO:22] gamma [TODO:333]\n"
+            );
+
+            // Preview mode: Replace All also reuses cached PreparedQuery and skips capture expansion.
+            let mut preview_doc = OpenDocument::file(
+                "First TODO_10 item\n\nSecond TODO_20 item\n".to_owned(),
+                std::path::PathBuf::from("preview-replace.md"),
+            );
+            assert_eq!(preview_doc.mode, DocumentMode::Preview);
+            preview_doc.find_replace.open = true;
+            preview_doc.find_replace.replace_open = true;
+            preview_doc.find_replace.use_regex = true;
+            preview_doc.find_replace.query = rune::TextEdit::new(r"TODO_(\d+)");
+            preview_doc.find_replace.replacement = rune::TextEdit::new("DONE");
+            preview_doc.refresh_find_matches();
+            assert_eq!(preview_doc.find_replace.matches.len(), 2);
+            preview_doc.reset_find_scan_counts();
+            if let Some(q) = preview_doc.find_replace.cached_query() {
+                q.reset_regex_capture_expand_count();
+            }
+
+            assert_eq!(preview_doc.replace_all_matches(tx), 2);
+            assert_eq!(preview_doc.find_replace.prepared_query_build_count(), 0);
+            assert_eq!(
+                preview_doc
+                    .find_replace
+                    .cached_query()
+                    .expect("cached query present")
+                    .regex_capture_expand_count(),
+                0
+            );
+            assert_eq!(
+                preview_doc.blocks.to_markdown(),
+                "First DONE item\n\nSecond DONE item\n"
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "3 MiB regex find/typing/replace_all latency benchmark"]
+    fn bench_regex_prefilter_incremental_and_replace_all_3mb() {
+        use std::time::Instant;
+
+        fn p95_ms(mut samples: Vec<f64>) -> f64 {
+            samples.sort_by(|a, b| a.total_cmp(b));
+            let idx = ((samples.len() * 95) / 100).min(samples.len().saturating_sub(1));
+            samples[idx]
+        }
+
+        const BLOCKS: usize = 20_000;
+        let filler = "Ordinary markdown prose paragraph without the target token, repeated to build a realistic three megabyte document for regex search benchmarking.";
+        let mut md = String::with_capacity(BLOCKS * 180);
+        for i in 0..BLOCKS {
+            if i % 50 == 0 {
+                md.push_str(&format!("Block {i:05}: TODO_{i:05} {filler}\n\n"));
+            } else {
+                md.push_str(&format!("Block {i:05}: {filler}\n\n"));
+            }
+        }
+        assert!(
+            md.len() > 3_000_000,
+            "expected >3 MiB doc, got {}",
+            md.len()
+        );
+
+        // 1. Preview regex search p95.
+        let mut preview_samples = Vec::with_capacity(10);
+        let mut last_mats = 0usize;
+        for _ in 0..10 {
+            let mut doc = OpenDocument::file(md.clone(), std::path::PathBuf::from("bench-3mb.md"));
+            assert_eq!(doc.mode, DocumentMode::Preview);
+            doc.find_replace.open = true;
+            doc.find_replace.use_regex = true;
+            doc.find_replace.case_sensitive = true;
+            doc.find_replace.query = rune::TextEdit::new(r"TODO_[0-9]+");
+            doc.blocks.reset_raw_materialization_count();
+            let t0 = Instant::now();
+            doc.refresh_find_matches();
+            preview_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+            last_mats = doc.blocks.raw_materialization_count();
+            assert_eq!(doc.find_replace.matches.len(), BLOCKS / 50);
+        }
+
+        // 2. Source regex single-line typing p95.
+        let mut doc = OpenDocument::new(md.clone(), DocumentOrigin::Untitled);
+        doc.find_replace.open = true;
+        doc.find_replace.use_regex = true;
+        doc.find_replace.case_sensitive = true;
+        doc.find_replace.query = rune::TextEdit::new(r"TODO_[0-9]+");
+        doc.refresh_find_matches();
+        let mut typing_samples = Vec::with_capacity(20);
+        for step in 0..20 {
+            let t0 = Instant::now();
+            let ch = if step % 2 == 0 { "x" } else { "y" };
+            assert!(doc.replace_source_range(0..1, ch, false));
+            typing_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        // 3. Replace All with literal replacement p95 (thousands of matches).
+        const REPLACE_ROWS: usize = 32_000;
+        let mut dense = String::with_capacity(3_200_000);
+        for i in 0..REPLACE_ROWS {
+            dense.push_str(&format!(
+                "Row {i:05}: item TODO_{i:05} and standard padding text for three megabyte replace all benchmark.\n"
+            ));
+        }
+        assert!(dense.len() > 3_000_000);
+        let mut replace_samples = Vec::with_capacity(10);
+        let mut rt = runtime();
+        for _ in 0..10 {
+            rt.update(|s, tx| {
+                s.open_document_in_tab(OpenDocument::new(dense.clone(), DocumentOrigin::Untitled));
+                let doc = open_document_mut(s);
+                doc.find_replace.open = true;
+                doc.find_replace.replace_open = true;
+                doc.find_replace.use_regex = true;
+                doc.find_replace.case_sensitive = true;
+                doc.find_replace.query = rune::TextEdit::new(r"TODO_[0-9]+");
+                doc.find_replace.replacement = rune::TextEdit::new("DONE");
+                doc.refresh_find_matches();
+                assert_eq!(doc.find_replace.matches.len(), REPLACE_ROWS);
+                let t0 = Instant::now();
+                assert_eq!(doc.replace_all_matches(tx), REPLACE_ROWS);
+                replace_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+            });
+        }
+
+        eprintln!(
+            "3MB BENCH preview_regex_p95={:.2}ms (raw_mats={last_mats}/{BLOCKS}) source_typing_p95={:.3}ms replace_all_literal_p95={:.2}ms",
+            p95_ms(preview_samples),
+            p95_ms(typing_samples),
+            p95_ms(replace_samples),
+        );
+    }
+
+    #[test]
     #[ignore = "repeatable performance benchmark; run with --ignored --nocapture"]
     fn benchmark_image_completions_across_multi_tab_workspace() {
         use crate::ui::preview::{preview_row_build_count, reset_preview_row_build_counter};

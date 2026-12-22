@@ -1,3 +1,6 @@
+use std::borrow::Cow;
+#[cfg(test)]
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -176,6 +179,10 @@ impl FindReplaceState {
                 self.use_regex,
             )
         })
+    }
+
+    pub(crate) fn cached_query(&self) -> Option<&PreparedQuery> {
+        self.cached_query.as_ref()
     }
 
     pub(crate) fn ensure_prepared_query(&mut self) -> &PreparedQuery {
@@ -594,6 +601,940 @@ fn contains_inline_formatting_byte(raw: &str) -> bool {
         .any(|b| matches!(b, b'*' | b'_' | b'`' | b'[' | b'~' | b'\\'))
 }
 
+#[derive(Clone, Copy, Debug)]
+struct RegexFlags {
+    case_insensitive: bool,
+    multi_line: bool,
+    dot_matches_new_line: bool,
+    ignore_whitespace: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RequiredLiteral {
+    text: String,
+    case_sensitive: bool,
+}
+
+#[derive(Clone, Debug)]
+struct RegexAnalysis {
+    can_match_newline: bool,
+    has_whole_doc_anchor: bool,
+    has_any_anchor: bool,
+    required_literals: Vec<RequiredLiteral>,
+}
+
+impl RegexAnalysis {
+    fn conservative() -> Self {
+        Self {
+            can_match_newline: true,
+            has_whole_doc_anchor: true,
+            has_any_anchor: true,
+            required_literals: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum LiteralShape {
+    Exact { text: String, case_sensitive: bool },
+    Empty,
+    General(Vec<RequiredLiteral>),
+}
+
+#[derive(Clone, Debug)]
+struct ExprInfo {
+    can_match_newline: bool,
+    has_whole_doc_anchor: bool,
+    has_any_anchor: bool,
+    literals: LiteralShape,
+}
+
+impl ExprInfo {
+    fn empty() -> Self {
+        Self {
+            can_match_newline: false,
+            has_whole_doc_anchor: false,
+            has_any_anchor: false,
+            literals: LiteralShape::Empty,
+        }
+    }
+
+    fn literal_char(ch: char, case_sensitive: bool) -> Self {
+        if ch == '\n' {
+            Self {
+                can_match_newline: true,
+                has_whole_doc_anchor: false,
+                has_any_anchor: false,
+                literals: LiteralShape::General(Vec::new()),
+            }
+        } else {
+            Self {
+                can_match_newline: false,
+                has_whole_doc_anchor: false,
+                has_any_anchor: false,
+                literals: LiteralShape::Exact {
+                    text: ch.to_string(),
+                    case_sensitive,
+                },
+            }
+        }
+    }
+
+    fn into_required_literals(self) -> Vec<RequiredLiteral> {
+        match self.literals {
+            LiteralShape::Exact {
+                text,
+                case_sensitive,
+            } if !text.is_empty() => vec![RequiredLiteral {
+                text,
+                case_sensitive,
+            }],
+            LiteralShape::Exact { .. } | LiteralShape::Empty => Vec::new(),
+            LiteralShape::General(lits) => lits,
+        }
+    }
+}
+
+struct RegexAnalyzer<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> RegexAnalyzer<'a> {
+    const MAX_DEPTH: usize = 64;
+    const MAX_REQUIRED_LITERALS: usize = 8;
+
+    fn new(src: &'a str) -> Self {
+        Self { src, pos: 0 }
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.src[self.pos..]
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    fn next_char(&mut self) -> Option<char> {
+        let ch = self.peek()?;
+        self.pos += ch.len_utf8();
+        Some(ch)
+    }
+
+    fn eat(&mut self, expected: char) -> bool {
+        if self.peek() == Some(expected) {
+            self.pos += expected.len_utf8();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn skip_ignored(&mut self, flags: RegexFlags) {
+        if !flags.ignore_whitespace {
+            return;
+        }
+        loop {
+            while let Some(ch) = self.peek() {
+                if ch.is_whitespace() {
+                    self.pos += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if self.eat('#') {
+                while let Some(ch) = self.next_char() {
+                    if ch == '\n' {
+                        break;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_alt(&mut self, flags: &mut RegexFlags, depth: usize) -> Result<ExprInfo, ()> {
+        if depth > Self::MAX_DEPTH {
+            return Err(());
+        }
+        let mut branches = Vec::new();
+        branches.push(self.parse_concat(flags, depth + 1)?);
+        while self.eat('|') {
+            branches.push(self.parse_concat(flags, depth + 1)?);
+        }
+        if branches.len() == 1 {
+            return Ok(branches.pop().expect("single branch"));
+        }
+        let can_match_newline = branches.iter().any(|b| b.can_match_newline);
+        let has_whole_doc_anchor = branches.iter().any(|b| b.has_whole_doc_anchor);
+        let has_any_anchor = branches.iter().any(|b| b.has_any_anchor);
+
+        let all_exact_same_case = branches.first().and_then(|first| match &first.literals {
+            LiteralShape::Exact { case_sensitive, .. } => Some(*case_sensitive),
+            _ => None,
+        });
+        let literals = if let Some(cs) = all_exact_same_case
+            && branches.iter().all(|b| {
+                matches!(
+                    &b.literals,
+                    LiteralShape::Exact { case_sensitive, .. } if *case_sensitive == cs
+                )
+            }) {
+            let texts: Vec<&str> = branches
+                .iter()
+                .filter_map(|b| match &b.literals {
+                    LiteralShape::Exact { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if texts.iter().all(|t| *t == texts[0]) {
+                LiteralShape::Exact {
+                    text: texts[0].to_owned(),
+                    case_sensitive: cs,
+                }
+            } else {
+                let prefix = common_char_prefix(&texts);
+                let mut lits = Vec::new();
+                if !prefix.is_empty() {
+                    lits.push(RequiredLiteral {
+                        text: prefix.to_owned(),
+                        case_sensitive: cs,
+                    });
+                }
+                LiteralShape::General(lits)
+            }
+        } else {
+            let mut branch_lits: Vec<Vec<RequiredLiteral>> = branches
+                .into_iter()
+                .map(ExprInfo::into_required_literals)
+                .collect();
+            let first = branch_lits.remove(0);
+            let common: Vec<RequiredLiteral> = first
+                .into_iter()
+                .filter(|lit| branch_lits.iter().all(|other| other.contains(lit)))
+                .collect();
+            LiteralShape::General(common)
+        };
+
+        Ok(ExprInfo {
+            can_match_newline,
+            has_whole_doc_anchor,
+            has_any_anchor,
+            literals,
+        })
+    }
+
+    fn parse_concat(&mut self, flags: &mut RegexFlags, depth: usize) -> Result<ExprInfo, ()> {
+        if depth > Self::MAX_DEPTH {
+            return Err(());
+        }
+        let mut items = Vec::new();
+        loop {
+            self.skip_ignored(*flags);
+            match self.peek() {
+                None | Some('|') | Some(')') => break,
+                _ => {
+                    let atom = self.parse_atom(flags, depth + 1)?;
+                    let quantified = self.parse_quantifiers(atom, *flags)?;
+                    items.push(quantified);
+                }
+            }
+        }
+
+        let mut can_match_newline = false;
+        let mut has_whole_doc_anchor = false;
+        let mut has_any_anchor = false;
+        let mut saw_general = false;
+        let mut lits: Vec<RequiredLiteral> = Vec::new();
+        let mut active_buf: Option<(String, bool)> = None;
+
+        for item in items {
+            can_match_newline |= item.can_match_newline;
+            has_whole_doc_anchor |= item.has_whole_doc_anchor;
+            has_any_anchor |= item.has_any_anchor;
+            match item.literals {
+                LiteralShape::Empty => {}
+                LiteralShape::Exact {
+                    text,
+                    case_sensitive,
+                } => match &mut active_buf {
+                    Some((buf, cs)) if *cs == case_sensitive => buf.push_str(&text),
+                    Some(_) => {
+                        let (buf, cs) = active_buf.take().expect("active_buf present");
+                        if !buf.is_empty() {
+                            lits.push(RequiredLiteral {
+                                text: buf,
+                                case_sensitive: cs,
+                            });
+                        }
+                        saw_general = true;
+                        active_buf = Some((text, case_sensitive));
+                    }
+                    None => active_buf = Some((text, case_sensitive)),
+                },
+                LiteralShape::General(sub_lits) => {
+                    saw_general = true;
+                    if let Some((buf, cs)) = active_buf.take()
+                        && !buf.is_empty()
+                    {
+                        lits.push(RequiredLiteral {
+                            text: buf,
+                            case_sensitive: cs,
+                        });
+                    }
+                    lits.extend(sub_lits);
+                }
+            }
+        }
+
+        let literals = if !saw_general {
+            match active_buf {
+                Some((text, case_sensitive)) if !text.is_empty() => LiteralShape::Exact {
+                    text,
+                    case_sensitive,
+                },
+                _ => LiteralShape::Empty,
+            }
+        } else {
+            if let Some((buf, cs)) = active_buf
+                && !buf.is_empty()
+            {
+                lits.push(RequiredLiteral {
+                    text: buf,
+                    case_sensitive: cs,
+                });
+            }
+            LiteralShape::General(lits)
+        };
+
+        Ok(ExprInfo {
+            can_match_newline,
+            has_whole_doc_anchor,
+            has_any_anchor,
+            literals,
+        })
+    }
+
+    fn parse_quantifiers(&mut self, mut expr: ExprInfo, flags: RegexFlags) -> Result<ExprInfo, ()> {
+        loop {
+            self.skip_ignored(flags);
+            let (min, max) = match self.peek() {
+                Some('?') => {
+                    self.next_char();
+                    (0usize, Some(1usize))
+                }
+                Some('*') => {
+                    self.next_char();
+                    (0usize, None)
+                }
+                Some('+') => {
+                    self.next_char();
+                    (1usize, None)
+                }
+                Some('{') => {
+                    let Some(bounds) = self.parse_counted_quantifier() else {
+                        return Err(());
+                    };
+                    bounds
+                }
+                _ => break,
+            };
+            self.skip_ignored(flags);
+            let _ = self.eat('?');
+            expr = apply_quantifier(expr, min, max);
+        }
+        Ok(expr)
+    }
+
+    fn parse_counted_quantifier(&mut self) -> Option<(usize, Option<usize>)> {
+        if !self.eat('{') {
+            return None;
+        }
+        let min = self.parse_decimal()?;
+        if self.eat('}') {
+            return Some((min, Some(min)));
+        }
+        if !self.eat(',') {
+            return None;
+        }
+        if self.eat('}') {
+            return Some((min, None));
+        }
+        let max = self.parse_decimal()?;
+        if !self.eat('}') {
+            return None;
+        }
+        Some((min, Some(max)))
+    }
+
+    fn parse_decimal(&mut self) -> Option<usize> {
+        let start = self.pos;
+        while let Some(ch) = self.peek() {
+            if ch.is_ascii_digit() {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            return None;
+        }
+        self.src[start..self.pos].parse::<usize>().ok()
+    }
+
+    fn parse_atom(&mut self, flags: &mut RegexFlags, depth: usize) -> Result<ExprInfo, ()> {
+        let ch = self.next_char().ok_or(())?;
+        match ch {
+            '.' => Ok(ExprInfo {
+                can_match_newline: flags.dot_matches_new_line,
+                has_whole_doc_anchor: false,
+                has_any_anchor: false,
+                literals: LiteralShape::General(Vec::new()),
+            }),
+            '^' | '$' => Ok(ExprInfo {
+                can_match_newline: false,
+                has_whole_doc_anchor: !flags.multi_line,
+                has_any_anchor: true,
+                literals: LiteralShape::Empty,
+            }),
+            '(' => self.parse_group(flags, depth + 1),
+            '[' => self.parse_char_class(*flags),
+            '\\' => self.parse_escape(*flags),
+            '?' | '*' | '+' | '{' => Err(()),
+            other => Ok(ExprInfo::literal_char(other, !flags.case_insensitive)),
+        }
+    }
+
+    fn parse_group(&mut self, flags: &mut RegexFlags, depth: usize) -> Result<ExprInfo, ()> {
+        if depth > Self::MAX_DEPTH {
+            return Err(());
+        }
+        if self.eat('?') {
+            if self.eat(':') {
+                let mut inner_flags = *flags;
+                let expr = self.parse_alt(&mut inner_flags, depth + 1)?;
+                if !self.eat(')') {
+                    return Err(());
+                }
+                return Ok(expr);
+            }
+            if self.eat('P') {
+                if !self.eat('<') {
+                    return Err(());
+                }
+                while let Some(c) = self.next_char() {
+                    if c == '>' {
+                        let mut inner_flags = *flags;
+                        let expr = self.parse_alt(&mut inner_flags, depth + 1)?;
+                        if !self.eat(')') {
+                            return Err(());
+                        }
+                        return Ok(expr);
+                    }
+                }
+                return Err(());
+            }
+            if self.eat('<') {
+                while let Some(c) = self.next_char() {
+                    if c == '>' {
+                        let mut inner_flags = *flags;
+                        let expr = self.parse_alt(&mut inner_flags, depth + 1)?;
+                        if !self.eat(')') {
+                            return Err(());
+                        }
+                        return Ok(expr);
+                    }
+                }
+                return Err(());
+            }
+            // Inline flags: `(?flags)` or `(?flags:expr)`
+            let mut updated = *flags;
+            let mut neg = false;
+            loop {
+                match self.next_char() {
+                    Some('-') => neg = true,
+                    Some('i') => updated.case_insensitive = !neg,
+                    Some('m') => updated.multi_line = !neg,
+                    Some('s') => updated.dot_matches_new_line = !neg,
+                    Some('x') => updated.ignore_whitespace = !neg,
+                    Some('U') | Some('u') => {}
+                    Some(')') => {
+                        *flags = updated;
+                        return Ok(ExprInfo::empty());
+                    }
+                    Some(':') => {
+                        let mut inner_flags = updated;
+                        let expr = self.parse_alt(&mut inner_flags, depth + 1)?;
+                        if !self.eat(')') {
+                            return Err(());
+                        }
+                        return Ok(expr);
+                    }
+                    _ => return Err(()),
+                }
+            }
+        } else {
+            let mut inner_flags = *flags;
+            let expr = self.parse_alt(&mut inner_flags, depth + 1)?;
+            if !self.eat(')') {
+                return Err(());
+            }
+            Ok(expr)
+        }
+    }
+
+    fn parse_escape(&mut self, flags: RegexFlags) -> Result<ExprInfo, ()> {
+        let ch = self.next_char().ok_or(())?;
+        let cs = !flags.case_insensitive;
+        match ch {
+            'n' => Ok(ExprInfo::literal_char('\n', cs)),
+            'r' => Ok(ExprInfo::literal_char('\r', cs)),
+            't' => Ok(ExprInfo::literal_char('\t', cs)),
+            'f' => Ok(ExprInfo::literal_char('\x0c', cs)),
+            'v' => Ok(ExprInfo::literal_char('\x0b', cs)),
+            'a' => Ok(ExprInfo::literal_char('\x07', cs)),
+            'A' | 'z' => Ok(ExprInfo {
+                can_match_newline: false,
+                has_whole_doc_anchor: true,
+                has_any_anchor: true,
+                literals: LiteralShape::Empty,
+            }),
+            'b' | 'B' => Ok(ExprInfo::empty()),
+            'd' | 'w' | 'S' => Ok(ExprInfo {
+                can_match_newline: false,
+                has_whole_doc_anchor: false,
+                has_any_anchor: false,
+                literals: LiteralShape::General(Vec::new()),
+            }),
+            'D' | 'W' | 's' => Ok(ExprInfo {
+                can_match_newline: true,
+                has_whole_doc_anchor: false,
+                has_any_anchor: false,
+                literals: LiteralShape::General(Vec::new()),
+            }),
+            'p' | 'P' => {
+                self.skip_unicode_property()?;
+                Ok(ExprInfo {
+                    can_match_newline: true,
+                    has_whole_doc_anchor: false,
+                    has_any_anchor: false,
+                    literals: LiteralShape::General(Vec::new()),
+                })
+            }
+            'x' => {
+                let decoded = self.parse_hex_escape(2)?;
+                Ok(ExprInfo::literal_char(decoded, cs))
+            }
+            'u' => {
+                let decoded = self.parse_hex_escape(4)?;
+                Ok(ExprInfo::literal_char(decoded, cs))
+            }
+            'U' => {
+                let decoded = self.parse_hex_escape(8)?;
+                Ok(ExprInfo::literal_char(decoded, cs))
+            }
+            'Q' => {
+                let mut can_match_newline = false;
+                let mut lits = Vec::new();
+                let mut buf = String::new();
+                while let Some(c) = self.next_char() {
+                    if c == '\\' && self.eat('E') {
+                        break;
+                    }
+                    if c == '\n' {
+                        can_match_newline = true;
+                        if !buf.is_empty() {
+                            lits.push(RequiredLiteral {
+                                text: std::mem::take(&mut buf),
+                                case_sensitive: cs,
+                            });
+                        }
+                    } else {
+                        buf.push(c);
+                    }
+                }
+                let literals = if !can_match_newline {
+                    if buf.is_empty() {
+                        LiteralShape::Empty
+                    } else {
+                        LiteralShape::Exact {
+                            text: buf,
+                            case_sensitive: cs,
+                        }
+                    }
+                } else {
+                    if !buf.is_empty() {
+                        lits.push(RequiredLiteral {
+                            text: buf,
+                            case_sensitive: cs,
+                        });
+                    }
+                    LiteralShape::General(lits)
+                };
+                Ok(ExprInfo {
+                    can_match_newline,
+                    has_whole_doc_anchor: false,
+                    has_any_anchor: false,
+                    literals,
+                })
+            }
+            c if !c.is_ascii_alphanumeric() => Ok(ExprInfo::literal_char(c, cs)),
+            _ => Err(()),
+        }
+    }
+
+    fn skip_unicode_property(&mut self) -> Result<(), ()> {
+        if self.eat('{') {
+            while let Some(c) = self.next_char() {
+                if c == '}' {
+                    return Ok(());
+                }
+            }
+            Err(())
+        } else {
+            self.next_char().map(|_| ()).ok_or(())
+        }
+    }
+
+    fn parse_hex_escape(&mut self, fixed_digits: usize) -> Result<char, ()> {
+        let hex = if self.eat('{') {
+            let start = self.pos;
+            while let Some(c) = self.peek() {
+                if c == '}' {
+                    break;
+                }
+                self.pos += c.len_utf8();
+            }
+            let slice = &self.src[start..self.pos];
+            if !self.eat('}') || slice.is_empty() {
+                return Err(());
+            }
+            slice
+        } else {
+            let start = self.pos;
+            for _ in 0..fixed_digits {
+                let c = self.next_char().ok_or(())?;
+                if !c.is_ascii_hexdigit() {
+                    return Err(());
+                }
+            }
+            &self.src[start..self.pos]
+        };
+        let cp = u32::from_str_radix(hex, 16).map_err(|_| ())?;
+        char::from_u32(cp).ok_or(())
+    }
+
+    fn parse_char_class(&mut self, flags: RegexFlags) -> Result<ExprInfo, ()> {
+        let negated = self.eat('^');
+        let mut saw_newline = false;
+        let mut has_complex = false;
+        let mut item_count = 0usize;
+        let mut single_literal: Option<char> = None;
+        let mut first = true;
+
+        loop {
+            let Some(ch) = self.peek() else {
+                return Err(());
+            };
+            if ch == ']' && !first {
+                self.next_char();
+                break;
+            }
+            first = false;
+
+            if ch == '[' {
+                if self.rest().starts_with("[:") {
+                    self.pos += 2;
+                    let posix_neg = self.eat('^');
+                    let name_start = self.pos;
+                    while let Some(c) = self.peek() {
+                        if c == ':' {
+                            break;
+                        }
+                        self.pos += c.len_utf8();
+                    }
+                    let name = &self.src[name_start..self.pos];
+                    if !self.rest().starts_with(":]") {
+                        return Err(());
+                    }
+                    self.pos += 2;
+                    if posix_neg || matches!(name, "space" | "cntrl" | "ascii") {
+                        saw_newline = true;
+                    }
+                    item_count += 2;
+                    single_literal = None;
+                    continue;
+                }
+                // Nested character class: skip balanced brackets conservatively.
+                self.skip_nested_char_class()?;
+                has_complex = true;
+                item_count += 2;
+                single_literal = None;
+                continue;
+            }
+
+            if self.rest().starts_with("&&")
+                || self.rest().starts_with("--")
+                || self.rest().starts_with("~~")
+            {
+                self.pos += 2;
+                has_complex = true;
+                item_count += 2;
+                single_literal = None;
+                continue;
+            }
+
+            let atom = self.parse_class_atom()?;
+            match atom {
+                ClassAtom::Literal(lo) => {
+                    if self.peek() == Some('-') && !self.rest()[1..].starts_with(']') {
+                        self.next_char();
+                        match self.parse_class_atom()? {
+                            ClassAtom::Literal(hi) => {
+                                if lo <= '\n' && '\n' <= hi {
+                                    saw_newline = true;
+                                }
+                            }
+                            ClassAtom::NonLiteral { matches_newline } => {
+                                saw_newline |= matches_newline;
+                                has_complex = true;
+                            }
+                        }
+                        item_count += 2;
+                        single_literal = None;
+                    } else {
+                        if lo == '\n' {
+                            saw_newline = true;
+                        }
+                        item_count += 1;
+                        if item_count == 1 {
+                            single_literal = Some(lo);
+                        } else {
+                            single_literal = None;
+                        }
+                    }
+                }
+                ClassAtom::NonLiteral { matches_newline } => {
+                    saw_newline |= matches_newline;
+                    item_count += 2;
+                    single_literal = None;
+                }
+            }
+        }
+
+        if has_complex {
+            return Ok(ExprInfo {
+                can_match_newline: true,
+                has_whole_doc_anchor: false,
+                has_any_anchor: false,
+                literals: LiteralShape::General(Vec::new()),
+            });
+        }
+        if negated {
+            return Ok(ExprInfo {
+                can_match_newline: !saw_newline,
+                has_whole_doc_anchor: false,
+                has_any_anchor: false,
+                literals: LiteralShape::General(Vec::new()),
+            });
+        }
+        let literals = if item_count == 1
+            && let Some(c) = single_literal
+            && c != '\n'
+        {
+            LiteralShape::Exact {
+                text: c.to_string(),
+                case_sensitive: !flags.case_insensitive,
+            }
+        } else {
+            LiteralShape::General(Vec::new())
+        };
+        Ok(ExprInfo {
+            can_match_newline: saw_newline,
+            has_whole_doc_anchor: false,
+            has_any_anchor: false,
+            literals,
+        })
+    }
+
+    fn skip_nested_char_class(&mut self) -> Result<(), ()> {
+        if !self.eat('[') {
+            return Err(());
+        }
+        let mut depth = 1usize;
+        let mut first_in_class = true;
+        while depth > 0 {
+            let ch = self.next_char().ok_or(())?;
+            match ch {
+                '\\' => {
+                    self.next_char().ok_or(())?;
+                    first_in_class = false;
+                }
+                '[' => {
+                    if self.rest().starts_with(':') {
+                        // POSIX class inside nested class
+                        self.next_char();
+                        while let Some(c) = self.next_char() {
+                            if c == ':' && self.eat(']') {
+                                break;
+                            }
+                        }
+                    } else {
+                        depth += 1;
+                        first_in_class = true;
+                        let _ = self.eat('^');
+                    }
+                }
+                ']' if !first_in_class => {
+                    depth -= 1;
+                    first_in_class = false;
+                }
+                _ => {
+                    first_in_class = false;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_class_atom(&mut self) -> Result<ClassAtom, ()> {
+        let ch = self.next_char().ok_or(())?;
+        if ch != '\\' {
+            return Ok(ClassAtom::Literal(ch));
+        }
+        let esc = self.next_char().ok_or(())?;
+        match esc {
+            'n' => Ok(ClassAtom::Literal('\n')),
+            'r' => Ok(ClassAtom::Literal('\r')),
+            't' => Ok(ClassAtom::Literal('\t')),
+            'f' => Ok(ClassAtom::Literal('\x0c')),
+            'v' => Ok(ClassAtom::Literal('\x0b')),
+            'a' => Ok(ClassAtom::Literal('\x07')),
+            'x' => Ok(ClassAtom::Literal(self.parse_hex_escape(2)?)),
+            'u' => Ok(ClassAtom::Literal(self.parse_hex_escape(4)?)),
+            'U' => Ok(ClassAtom::Literal(self.parse_hex_escape(8)?)),
+            'd' | 'w' | 'S' => Ok(ClassAtom::NonLiteral {
+                matches_newline: false,
+            }),
+            'D' | 'W' | 's' => Ok(ClassAtom::NonLiteral {
+                matches_newline: true,
+            }),
+            'p' | 'P' => {
+                self.skip_unicode_property()?;
+                Ok(ClassAtom::NonLiteral {
+                    matches_newline: true,
+                })
+            }
+            c if !c.is_ascii_alphanumeric() => Ok(ClassAtom::Literal(c)),
+            _ => Err(()),
+        }
+    }
+}
+
+enum ClassAtom {
+    Literal(char),
+    NonLiteral { matches_newline: bool },
+}
+
+fn apply_quantifier(expr: ExprInfo, min: usize, max: Option<usize>) -> ExprInfo {
+    let literals = if min == 0 {
+        LiteralShape::General(Vec::new())
+    } else if min == 1 && max == Some(1) {
+        expr.literals
+    } else {
+        match expr.literals {
+            LiteralShape::Empty => LiteralShape::Empty,
+            LiteralShape::Exact {
+                text,
+                case_sensitive,
+            } => {
+                if text.is_empty() {
+                    LiteralShape::Empty
+                } else {
+                    let max_reps = (64 / text.len()).clamp(1, 16);
+                    let reps = min.min(max_reps);
+                    if max == Some(min) && reps == min {
+                        LiteralShape::Exact {
+                            text: text.repeat(reps),
+                            case_sensitive,
+                        }
+                    } else {
+                        LiteralShape::General(vec![RequiredLiteral {
+                            text: text.repeat(reps),
+                            case_sensitive,
+                        }])
+                    }
+                }
+            }
+            LiteralShape::General(lits) => LiteralShape::General(lits),
+        }
+    };
+    ExprInfo {
+        can_match_newline: expr.can_match_newline,
+        has_whole_doc_anchor: expr.has_whole_doc_anchor,
+        has_any_anchor: expr.has_any_anchor,
+        literals,
+    }
+}
+
+fn common_char_prefix<'a>(texts: &[&'a str]) -> &'a str {
+    let Some(&first) = texts.first() else {
+        return "";
+    };
+    let mut end = 0usize;
+    for (idx, ch) in first.char_indices() {
+        let next_end = idx + ch.len_utf8();
+        if texts[1..]
+            .iter()
+            .all(|t| t.as_bytes().get(idx..next_end) == Some(&first.as_bytes()[idx..next_end]))
+        {
+            end = next_end;
+        } else {
+            break;
+        }
+    }
+    &first[..end]
+}
+
+fn analyze_regex(pattern: &str, case_sensitive: bool) -> RegexAnalysis {
+    let mut analyzer = RegexAnalyzer::new(pattern);
+    let mut flags = RegexFlags {
+        case_insensitive: !case_sensitive,
+        multi_line: false,
+        dot_matches_new_line: false,
+        ignore_whitespace: false,
+    };
+    let Ok(expr) = analyzer.parse_alt(&mut flags, 0) else {
+        return RegexAnalysis::conservative();
+    };
+    if analyzer.pos != pattern.len() {
+        return RegexAnalysis::conservative();
+    }
+    let can_match_newline = expr.can_match_newline;
+    let has_whole_doc_anchor = expr.has_whole_doc_anchor;
+    let has_any_anchor = expr.has_any_anchor;
+    let mut required_literals = expr.into_required_literals();
+    required_literals.retain(|lit| !lit.text.is_empty());
+    // Longest literals reject non-matching blocks fastest.
+    required_literals.sort_by(|a, b| {
+        b.text
+            .len()
+            .cmp(&a.text.len())
+            .then_with(|| a.text.cmp(&b.text))
+            .then_with(|| b.case_sensitive.cmp(&a.case_sensitive))
+    });
+    required_literals.dedup();
+    required_literals.truncate(RegexAnalyzer::MAX_REQUIRED_LITERALS);
+    RegexAnalysis {
+        can_match_newline,
+        has_whole_doc_anchor,
+        has_any_anchor,
+        required_literals,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct PreparedQuery {
     query: String,
@@ -610,6 +1551,12 @@ pub(crate) struct PreparedQuery {
     use_regex: bool,
     regex: Option<regex::Regex>,
     regex_error: Option<String>,
+    regex_can_match_newline: bool,
+    regex_has_whole_doc_anchor: bool,
+    regex_has_any_anchor: bool,
+    regex_required_literals: Vec<PreparedQuery>,
+    #[cfg(test)]
+    regex_capture_expand_count: Cell<usize>,
 }
 
 impl PreparedQuery {
@@ -631,6 +1578,16 @@ impl PreparedQuery {
                     Err(err) => (None, Some(err.to_string())),
                 }
             };
+            let analysis = if regex.is_some() {
+                analyze_regex(query, case_sensitive)
+            } else {
+                RegexAnalysis::conservative()
+            };
+            let regex_required_literals = analysis
+                .required_literals
+                .into_iter()
+                .map(|lit| PreparedQuery::new(&lit.text, lit.case_sensitive, false, false))
+                .collect();
             return Self {
                 query: query.to_owned(),
                 query_lower: String::new(),
@@ -640,12 +1597,18 @@ impl PreparedQuery {
                 caseless_exact_fast_path: false,
                 ascii_byte_fast_path: false,
                 is_single_char: false,
-                has_newline: false,
+                has_newline: analysis.can_match_newline,
                 case_sensitive,
                 whole_word,
                 use_regex: true,
                 regex,
                 regex_error,
+                regex_can_match_newline: analysis.can_match_newline,
+                regex_has_whole_doc_anchor: analysis.has_whole_doc_anchor,
+                regex_has_any_anchor: analysis.has_any_anchor,
+                regex_required_literals,
+                #[cfg(test)]
+                regex_capture_expand_count: Cell::new(0),
             };
         }
         let query_is_ascii = query.is_ascii();
@@ -705,11 +1668,31 @@ impl PreparedQuery {
             use_regex: false,
             regex: None,
             regex_error: None,
+            regex_can_match_newline: false,
+            regex_has_whole_doc_anchor: false,
+            regex_has_any_anchor: false,
+            regex_required_literals: Vec::new(),
+            #[cfg(test)]
+            regex_capture_expand_count: Cell::new(0),
         }
     }
 
-    pub(crate) fn has_newline(&self) -> bool {
-        self.has_newline
+    pub(crate) fn supports_incremental_source_scan(&self) -> bool {
+        if self.use_regex {
+            !self.regex_can_match_newline && !self.regex_has_whole_doc_anchor
+        } else {
+            !self.has_newline
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn regex_capture_expand_count(&self) -> usize {
+        self.regex_capture_expand_count.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_regex_capture_expand_count(&self) {
+        self.regex_capture_expand_count.set(0);
     }
 
     pub(crate) fn matches_config(
@@ -739,32 +1722,38 @@ impl PreparedQuery {
                 && self.query_lower.is_empty())
     }
 
-    pub(crate) fn expand_replacement(
+    pub(crate) fn expand_replacement<'a>(
         &self,
         haystack: &str,
         range: Range<usize>,
-        replacement: &str,
-    ) -> String {
+        replacement: &'a str,
+    ) -> Cow<'a, str> {
         let Some(re) = &self.regex else {
-            return replacement.to_owned();
+            return Cow::Borrowed(replacement);
         };
+        if !replacement.contains('$') {
+            return Cow::Borrowed(replacement);
+        }
         if range.start > range.end
             || range.end > haystack.len()
             || !haystack.is_char_boundary(range.start)
             || !haystack.is_char_boundary(range.end)
         {
-            return replacement.to_owned();
+            return Cow::Borrowed(replacement);
         }
+        #[cfg(test)]
+        self.regex_capture_expand_count
+            .set(self.regex_capture_expand_count.get() + 1);
         let caps = re
             .captures_at(haystack, range.start)
             .filter(|c| c.get(0).is_some_and(|m| m.range() == range))
             .or_else(|| re.captures(&haystack[range]));
         let Some(caps) = caps else {
-            return replacement.to_owned();
+            return Cow::Borrowed(replacement);
         };
         let mut out = String::new();
         caps.expand(replacement, &mut out);
-        out
+        Cow::Owned(out)
     }
 
     fn scan_ascii_bytes(
@@ -1083,7 +2072,28 @@ impl PreparedQuery {
             return false;
         }
         if self.use_regex {
-            return true;
+            if !allow_inline_fallback {
+                if !self.regex_has_any_anchor && !self.regex_can_match_newline {
+                    return self.contains_match(raw);
+                }
+                if self.contains_match(raw) {
+                    return true;
+                }
+                if self.regex_required_literals.is_empty() {
+                    return true;
+                }
+                return self.regex_required_literals.iter().all(|lit| {
+                    (!lit.case_sensitive && raw.contains('\u{017f}'))
+                        || lit.raw_slice_might_match(raw, false)
+                });
+            }
+            if self.regex_required_literals.is_empty() {
+                return true;
+            }
+            return self.regex_required_literals.iter().all(|lit| {
+                (!lit.case_sensitive && raw.contains('\u{017f}'))
+                    || lit.raw_slice_might_match(raw, true)
+            });
         }
         if self.contains_match(raw) {
             return true;
@@ -2833,5 +3843,121 @@ mod tests {
         let q = PreparedQuery::new(r"^Heading", false, false, true);
         assert!(q.raw_slice_might_match("# Heading", true));
         assert!(q.raw_slice_might_match("```rs\nHeading\n```", false));
+    }
+
+    #[test]
+    fn regex_raw_slice_prefilter_skips_non_matching_and_preserves_inline_and_multiline() {
+        // Required literal skips non-matching raw blocks in both inline and non-inline modes.
+        let todo = PreparedQuery::new(r"TODO_[0-9]+", true, false, true);
+        assert!(!todo.raw_slice_might_match("Plain paragraph without token", true));
+        assert!(!todo.raw_slice_might_match("todo_123 lowercase only", true));
+        assert!(todo.raw_slice_might_match("Task TODO_42 pending", true));
+        // Inline Markdown formatting splitting the required literal must still pass.
+        assert!(todo.raw_slice_might_match("**TO**DO_42", true));
+        assert!(todo.raw_slice_might_match("`TO`DO_42", true));
+        assert!(todo.raw_slice_might_match("_TODO__42", true));
+        assert!(todo.raw_slice_might_match("[TODO](https://example.com)_42", true));
+        // HTML entities and images must fall back conservatively to true.
+        assert!(todo.raw_slice_might_match("&#84;ODO_42", true));
+        assert!(todo.raw_slice_might_match("![alt](img.png)", true));
+        // Non-inline blocks (e.g. code/html) test contains_match directly for unanchored single-line regexes.
+        assert!(!todo.raw_slice_might_match("```rs\nTODO_abc\n```", false));
+        assert!(todo.raw_slice_might_match("```rs\nTODO_99\n```", false));
+
+        // Inline case-insensitivity flag `(?i)` overrides case_sensitive=true.
+        let ci_inline = PreparedQuery::new(r"(?i)TODO_\d+", true, false, true);
+        assert!(ci_inline.raw_slice_might_match("todo_123", true));
+        assert!(!ci_inline.raw_slice_might_match("unrelated text", true));
+
+        // Alternation with common suffix or common prefix extracts required literals.
+        let alt_suffix = PreparedQuery::new(r"(foo|bar)_baz", true, false, true);
+        assert!(!alt_suffix.raw_slice_might_match("plain prose", true));
+        assert!(alt_suffix.raw_slice_might_match("bar_baz", true));
+        let alt_prefix = PreparedQuery::new(r"(TODO_1|TODO_2)", true, false, true);
+        assert!(!alt_prefix.raw_slice_might_match("plain prose", true));
+        assert!(alt_prefix.raw_slice_might_match("TODO_2", true));
+
+        // Anchored regex skips code/rich blocks lacking the required literal, while preserving anchored code matches.
+        let anchored = PreparedQuery::new(r"^Heading", true, false, true);
+        assert!(!anchored.raw_slice_might_match("```rs\nOther\n```", false));
+        assert!(!anchored.raw_slice_might_match("Ordinary paragraph", true));
+        assert!(anchored.raw_slice_might_match("```rs\nHeading\n```", false));
+
+        // Multiline patterns preserve matches across `<br>`, hard breaks, and indented code blocks.
+        let multiline = PreparedQuery::new(r"alpha\nbar", true, false, true);
+        assert!(!multiline.raw_slice_might_match("completely unrelated", true));
+        assert!(multiline.raw_slice_might_match("alpha<br>bar", true));
+        assert!(multiline.raw_slice_might_match("alpha  \nbar", true));
+        assert!(multiline.raw_slice_might_match("    alpha\n    bar", false));
+        let dotall = PreparedQuery::new(r"(?s)start.*finish", true, false, true);
+        assert!(!dotall.raw_slice_might_match("start without end", true));
+        assert!(dotall.raw_slice_might_match("start\nmiddle\nfinish", true));
+
+        // Wildcard patterns without required literals fall back conservatively to true for inline blocks.
+        for wildcard in [r".*", r"\d+", r"[a-z]+", r"(foo)?"] {
+            let q = PreparedQuery::new(wildcard, false, false, true);
+            assert!(
+                q.raw_slice_might_match("any text", true),
+                "wildcard {wildcard:?} must fall back conservatively"
+            );
+        }
+        // Unanchored single-line `\d+` can still prefilter non-inline blocks directly via contains_match.
+        let digits = PreparedQuery::new(r"\d+", false, false, true);
+        assert!(!digits.raw_slice_might_match("```rs\nlet x = y;\n```", false));
+        assert!(digits.raw_slice_might_match("```rs\nlet x = 42;\n```", false));
+    }
+
+    #[test]
+    fn regex_incremental_source_scan_classification() {
+        for single_line in [
+            r"TODO_[0-9]+",
+            r"(\w+)-(\d+)",
+            r"foo[^\n]+bar",
+            r"(?m)^TODO_\d+$",
+            r"\bword\b",
+            r"a\.b",
+        ] {
+            let q = PreparedQuery::new(single_line, false, false, true);
+            assert!(
+                q.supports_incremental_source_scan(),
+                "expected {single_line:?} to support incremental source scan"
+            );
+        }
+
+        for full_scan_only in [
+            r"^alpha",
+            r"alpha$",
+            r"\Aalpha",
+            r"alpha\z",
+            r"alpha\nbeta",
+            r"alpha\s+beta",
+            r"(?s)alpha.*beta",
+            r"alpha\D+beta",
+            r"alpha\W+beta",
+            r"alpha[^a-z]+beta",
+            r"alpha\p{White_Space}beta",
+        ] {
+            let q = PreparedQuery::new(full_scan_only, false, false, true);
+            assert!(
+                !q.supports_incremental_source_scan(),
+                "expected {full_scan_only:?} to require full source scan"
+            );
+        }
+    }
+
+    #[test]
+    fn regex_expand_replacement_skips_captures_for_literal_templates() {
+        let q = PreparedQuery::new(r"(\w+)-(\d+)", false, false, true);
+        let haystack = "prefix item-42 suffix";
+        let ranges = q.find_matches(haystack);
+        assert_eq!(ranges, vec![7..14]);
+
+        let literal_cow = q.expand_replacement(haystack, ranges[0].clone(), "DONE");
+        assert!(matches!(literal_cow, Cow::Borrowed("DONE")));
+        assert_eq!(q.regex_capture_expand_count(), 0);
+
+        let expanded_cow = q.expand_replacement(haystack, ranges[0].clone(), "$1:$2");
+        assert_eq!(expanded_cow.as_ref(), "item:42");
+        assert_eq!(q.regex_capture_expand_count(), 1);
     }
 }
