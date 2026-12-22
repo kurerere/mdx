@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crate::doc_store::{ContentFingerprint, FingerprintSnapshot};
@@ -396,6 +396,8 @@ pub(crate) struct State {
     pub(crate) image_save_worker: ImageSaveWorker,
     pub(crate) image_loader: crate::image_loader::ImageLoader,
     pub(crate) session_worker: SessionRecoveryWorker,
+    pub(crate) startup_restore_worker: StartupRestoreWorker,
+    pub(crate) startup_restore: Option<StartupRestoreState>,
     pub(crate) session_manifest_dirty: bool,
     pub(crate) session_manifest_save_at: Option<f64>,
     pub(crate) last_persisted_session: Option<SessionManifest>,
@@ -413,7 +415,7 @@ pub(crate) struct DirtyReconcileJob {
     pub(crate) tab_id: u64,
     pub(crate) edit_rev: u64,
     pub(crate) generation: u64,
-    pub(crate) snapshot: FingerprintSnapshot,
+    pub(crate) snapshot: Arc<FingerprintSnapshot>,
     pub(crate) wake_handle: Option<rune::AppHandle<State>>,
 }
 
@@ -749,6 +751,579 @@ pub(crate) fn execute_document_io_job(
     }
 }
 
+pub(crate) enum PreparedRecoveryInfo {
+    None,
+    Recovered {
+        draft_id: String,
+        is_untitled: bool,
+    },
+    Conflict {
+        path: PathBuf,
+        draft_id: String,
+        recovered_contents: String,
+        disk_fingerprint: ContentFingerprint,
+    },
+}
+
+pub(crate) struct PreparedRestoredTab {
+    pub(crate) orig_idx: usize,
+    pub(crate) content: Option<Box<OpenDocument>>,
+    pub(crate) recovery: PreparedRecoveryInfo,
+}
+
+pub(crate) struct PreparedRestoredWindow {
+    pub(crate) active_idx: usize,
+    pub(crate) tabs: Vec<PreparedRestoredTab>,
+}
+
+struct MaterializedRestoredTab {
+    new_tab: Option<Tab>,
+    dedup_match: Option<(String, u64)>,
+    recovered: Option<RecoveredTabRef>,
+    conflict: Option<RecoveryConflict>,
+}
+
+pub(crate) struct StartupRestoreJob {
+    pub(crate) config_path: PathBuf,
+    pub(crate) restore_session_on_startup: bool,
+    pub(crate) text_scale: f32,
+    pub(crate) wake_handle: Option<rune::AppHandle<State>>,
+}
+
+pub(crate) enum StartupRestoreResult {
+    Skipped {
+        prune_recovery: bool,
+    },
+    PrimaryActiveTab {
+        orig_idx: usize,
+        tab: PreparedRestoredTab,
+    },
+    Finished {
+        primary_active_emitted: bool,
+        primary_restored_active: usize,
+        primary_remaining: Vec<PreparedRestoredTab>,
+        secondary_windows: Vec<PreparedRestoredWindow>,
+        keep_recovery_files: HashSet<String>,
+    },
+}
+
+pub(crate) struct StartupRestoreState {
+    pub(crate) config_path: PathBuf,
+    pub(crate) primary_active_tab_id: Option<u64>,
+    pub(crate) primary_active_orig_idx: Option<usize>,
+    pub(crate) primary_recovered_tabs: Vec<(usize, RecoveredTabRef)>,
+    pub(crate) primary_conflicts: Vec<(usize, RecoveryConflict)>,
+}
+
+impl StartupRestoreState {
+    fn new(config_path: PathBuf) -> Self {
+        Self {
+            config_path,
+            primary_active_tab_id: None,
+            primary_active_orig_idx: None,
+            primary_recovered_tabs: Vec::new(),
+            primary_conflicts: Vec::new(),
+        }
+    }
+}
+
+struct StartupRestoreWorkerInner {
+    pending: Option<StartupRestoreJob>,
+    completed: Vec<StartupRestoreResult>,
+    in_flight: bool,
+    shutdown: bool,
+    #[cfg(test)]
+    last_worker_thread_id: Option<std::thread::ThreadId>,
+    #[cfg(test)]
+    pause_before_start: bool,
+    #[cfg(test)]
+    pause_after_active_tab: bool,
+}
+
+pub(crate) struct StartupRestoreWorker {
+    shared: Arc<(Mutex<StartupRestoreWorkerInner>, Condvar)>,
+    cancel: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Default for StartupRestoreWorker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StartupRestoreWorker {
+    pub(crate) fn new() -> Self {
+        Self {
+            shared: Arc::new((
+                Mutex::new(StartupRestoreWorkerInner {
+                    pending: None,
+                    completed: Vec::new(),
+                    in_flight: false,
+                    shutdown: false,
+                    #[cfg(test)]
+                    last_worker_thread_id: None,
+                    #[cfg(test)]
+                    pause_before_start: false,
+                    #[cfg(test)]
+                    pause_after_active_tab: false,
+                }),
+                Condvar::new(),
+            )),
+            cancel: Arc::new(AtomicBool::new(false)),
+            worker: None,
+        }
+    }
+
+    pub(crate) fn enqueue(&mut self, job: StartupRestoreJob) {
+        self.cancel.store(false, Ordering::Relaxed);
+        let mut fallback = None;
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            inner.pending = Some(job);
+            if self.worker.is_none() {
+                let shared = Arc::clone(&self.shared);
+                let cancel = Arc::clone(&self.cancel);
+                match std::thread::Builder::new()
+                    .name("mdx-startup-restore".to_owned())
+                    .spawn(move || startup_restore_worker_loop(shared, cancel))
+                {
+                    Ok(handle) => self.worker = Some(handle),
+                    Err(_) => fallback = inner.pending.take(),
+                }
+            }
+            cvar.notify_all();
+        }
+        if let Some(job) = fallback {
+            execute_startup_restore_job(job, &self.cancel, &self.shared);
+        }
+    }
+
+    pub(crate) fn drain_completed(&self) -> Vec<StartupRestoreResult> {
+        let mut inner = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut inner.completed)
+    }
+
+    pub(crate) fn has_pending_or_in_flight(&self) -> bool {
+        let inner = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        inner.in_flight || inner.pending.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush(&self) {
+        if self.worker.is_none() {
+            return;
+        }
+        let (lock, cvar) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while inner.in_flight || inner.pending.is_some() {
+            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_worker(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_worker_thread_id(&self) -> Option<std::thread::ThreadId> {
+        self.shared
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_worker_thread_id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pause_before_start(&self, pause: bool) {
+        let (lock, cvar) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        inner.pause_before_start = pause;
+        cvar.notify_all();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pause_after_active_tab(&self, pause: bool) {
+        let (lock, cvar) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        inner.pause_after_active_tab = pause;
+        cvar.notify_all();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_completed_results(&self, min_count: usize) {
+        let (lock, cvar) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while inner.completed.len() < min_count && (inner.in_flight || inner.pending.is_some()) {
+            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for StartupRestoreWorker {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            inner.shutdown = true;
+            inner.pending = None;
+            #[cfg(test)]
+            {
+                inner.pause_before_start = false;
+                inner.pause_after_active_tab = false;
+            }
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn startup_restore_worker_loop(
+    shared: Arc<(Mutex<StartupRestoreWorkerInner>, Condvar)>,
+    cancel: Arc<AtomicBool>,
+) {
+    let (lock, cvar) = &*shared;
+    loop {
+        let job = {
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(job) = inner.pending.take() {
+                    inner.in_flight = true;
+                    break Some(job);
+                }
+                if inner.shutdown {
+                    break None;
+                }
+                inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let Some(job) = job else {
+            break;
+        };
+        execute_startup_restore_job(job, &cancel, &shared);
+        {
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            inner.in_flight = false;
+            cvar.notify_all();
+        }
+    }
+}
+
+struct RestoreTabContext<'a> {
+    cfg_path: &'a Path,
+    unclean: bool,
+    restore_session_on_startup: bool,
+    text_scale: f32,
+}
+
+fn prepare_restored_tab(
+    ctx: &RestoreTabContext<'_>,
+    window_tab_count: usize,
+    orig_idx: usize,
+    ptab: &PersistedTab,
+    seen_paths: &mut HashSet<PathBuf>,
+    keep_recovery_files: &mut HashSet<String>,
+) -> Option<PreparedRestoredTab> {
+    let target_mode = DocumentMode::from(ptab.mode);
+    let maybe_draft = if ctx.unclean {
+        ptab.recovery_id.as_deref().and_then(|id| {
+            let dpath = session::recovery_draft_path(ctx.cfg_path, id);
+            std::fs::read_to_string(&dpath)
+                .ok()
+                .map(|text| (id.to_owned(), dpath, text))
+        })
+    } else {
+        None
+    };
+
+    match &ptab.kind {
+        PersistedTabKind::Empty => {
+            if ctx.restore_session_on_startup && window_tab_count == 1 {
+                Some(PreparedRestoredTab {
+                    orig_idx,
+                    content: None,
+                    recovery: PreparedRecoveryInfo::None,
+                })
+            } else {
+                None
+            }
+        }
+        PersistedTabKind::Untitled => {
+            let (draft_id, dpath, draft_text) = maybe_draft?;
+            if let Some(fname) = dpath.file_name().and_then(|n| n.to_str()) {
+                keep_recovery_files.insert(fname.to_owned());
+            }
+            let mut doc = OpenDocument::new_with_text_scale(
+                String::new(),
+                DocumentOrigin::Untitled,
+                ctx.text_scale,
+            );
+            doc.recovery_id = draft_id.clone();
+            doc.set_mode_for_restore(target_mode);
+            doc.apply_recovered_contents(draft_text, ContentFingerprint::of_str(""));
+            Some(PreparedRestoredTab {
+                orig_idx,
+                content: Some(Box::new(doc)),
+                recovery: PreparedRecoveryInfo::Recovered {
+                    draft_id,
+                    is_untitled: true,
+                },
+            })
+        }
+        PersistedTabKind::File { path } => {
+            let canonical = crate::windows::canonicalize_path(path);
+            let dedup_key = canonical.clone().unwrap_or_else(|| path.clone());
+            if !seen_paths.insert(dedup_key) {
+                return None;
+            }
+            if !ctx.restore_session_on_startup && maybe_draft.is_none() {
+                return None;
+            }
+            match std::fs::read_to_string(path) {
+                Ok(disk_contents) => {
+                    let disk_fp = ContentFingerprint::of_str(&disk_contents);
+                    let mut doc = OpenDocument::file_with_canonical_path(
+                        disk_contents,
+                        path.clone(),
+                        canonical,
+                        ctx.text_scale,
+                    );
+                    doc.set_mode_for_restore(target_mode);
+
+                    let mut recovery = PreparedRecoveryInfo::None;
+                    if let Some((draft_id, dpath, draft_text)) = maybe_draft {
+                        if let Some(fname) = dpath.file_name().and_then(|n| n.to_str()) {
+                            keep_recovery_files.insert(fname.to_owned());
+                        }
+                        doc.recovery_id = draft_id.clone();
+                        let base_matches = ptab
+                            .base_fingerprint
+                            .map(ContentFingerprint::from)
+                            .is_some_and(|base_fp| base_fp == disk_fp);
+                        if base_matches {
+                            doc.apply_recovered_contents(draft_text, disk_fp);
+                            recovery = PreparedRecoveryInfo::Recovered {
+                                draft_id,
+                                is_untitled: false,
+                            };
+                        } else {
+                            recovery = PreparedRecoveryInfo::Conflict {
+                                path: path.clone(),
+                                draft_id,
+                                recovered_contents: draft_text,
+                                disk_fingerprint: disk_fp,
+                            };
+                        }
+                    }
+                    Some(PreparedRestoredTab {
+                        orig_idx,
+                        content: Some(Box::new(doc)),
+                        recovery,
+                    })
+                }
+                Err(_) => {
+                    let (draft_id, dpath, draft_text) = maybe_draft?;
+                    if let Some(fname) = dpath.file_name().and_then(|n| n.to_str()) {
+                        keep_recovery_files.insert(fname.to_owned());
+                    }
+                    let mut doc = OpenDocument::new_with_text_scale(
+                        String::new(),
+                        DocumentOrigin::Untitled,
+                        ctx.text_scale,
+                    );
+                    doc.recovery_id = draft_id.clone();
+                    doc.set_mode_for_restore(target_mode);
+                    doc.apply_recovered_contents(draft_text, ContentFingerprint::of_str(""));
+                    Some(PreparedRestoredTab {
+                        orig_idx,
+                        content: Some(Box::new(doc)),
+                        recovery: PreparedRecoveryInfo::Recovered {
+                            draft_id,
+                            is_untitled: true,
+                        },
+                    })
+                }
+            }
+        }
+    }
+}
+
+fn execute_startup_restore_job(
+    job: StartupRestoreJob,
+    cancel: &AtomicBool,
+    shared: &Arc<(Mutex<StartupRestoreWorkerInner>, Condvar)>,
+) {
+    let wake_handle = job.wake_handle.clone();
+    let emit = |result: StartupRestoreResult| {
+        {
+            let mut inner = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            inner.completed.push(result);
+            #[cfg(test)]
+            {
+                inner.last_worker_thread_id = Some(std::thread::current().id());
+            }
+        }
+        shared.1.notify_all();
+        if let Some(handle) = wake_handle.as_ref() {
+            handle.update_if(|s, tx| s.apply_completed_startup_restore(tx));
+        }
+    };
+
+    #[cfg(test)]
+    {
+        let (lock, cvar) = &**shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while inner.pause_before_start && !inner.shutdown && !cancel.load(Ordering::Relaxed) {
+            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
+
+    let manifest_path = session::session_manifest_path(&job.config_path);
+    let Some(manifest) = session::load_session_manifest(&manifest_path) else {
+        emit(StartupRestoreResult::Skipped {
+            prune_recovery: false,
+        });
+        return;
+    };
+
+    let unclean = !manifest.clean_shutdown;
+    if !unclean && !job.restore_session_on_startup {
+        emit(StartupRestoreResult::Skipped {
+            prune_recovery: true,
+        });
+        return;
+    }
+
+    let ctx = RestoreTabContext {
+        cfg_path: &job.config_path,
+        unclean,
+        restore_session_on_startup: job.restore_session_on_startup,
+        text_scale: job.text_scale,
+    };
+    let mut keep_recovery_files: HashSet<String> = HashSet::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    let mut primary_active_emitted = false;
+    let mut primary_restored_active: usize = 0;
+    let mut primary_remaining: Vec<PreparedRestoredTab> = Vec::new();
+    let mut secondary_windows: Vec<PreparedRestoredWindow> = Vec::new();
+
+    if let Some(win0) = manifest.windows.first() {
+        let handled_priority_idx = if !win0.tabs.is_empty() {
+            let priority_idx = if win0.active < win0.tabs.len() {
+                win0.active
+            } else {
+                0
+            };
+            if let Some(prepared) = prepare_restored_tab(
+                &ctx,
+                win0.tabs.len(),
+                priority_idx,
+                &win0.tabs[priority_idx],
+                &mut seen_paths,
+                &mut keep_recovery_files,
+            ) {
+                if prepared.content.is_some() {
+                    primary_active_emitted = true;
+                    emit(StartupRestoreResult::PrimaryActiveTab {
+                        orig_idx: priority_idx,
+                        tab: prepared,
+                    });
+                    #[cfg(test)]
+                    {
+                        let (lock, cvar) = &**shared;
+                        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while inner.pause_after_active_tab
+                            && !inner.shutdown
+                            && !cancel.load(Ordering::Relaxed)
+                        {
+                            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
+                        }
+                    }
+                } else {
+                    if priority_idx == win0.active {
+                        primary_restored_active = primary_remaining.len();
+                    }
+                    primary_remaining.push(prepared);
+                }
+            }
+            Some(priority_idx)
+        } else {
+            None
+        };
+
+        for (orig_idx, ptab) in win0.tabs.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            if handled_priority_idx == Some(orig_idx) {
+                continue;
+            }
+            if let Some(prepared) = prepare_restored_tab(
+                &ctx,
+                win0.tabs.len(),
+                orig_idx,
+                ptab,
+                &mut seen_paths,
+                &mut keep_recovery_files,
+            ) {
+                if !primary_active_emitted && orig_idx == win0.active {
+                    primary_restored_active = primary_remaining.len();
+                }
+                primary_remaining.push(prepared);
+            }
+        }
+    }
+
+    for win in manifest.windows.iter().skip(1) {
+        let mut tabs: Vec<PreparedRestoredTab> = Vec::new();
+        let mut restored_active: usize = 0;
+        for (orig_idx, ptab) in win.tabs.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Some(prepared) = prepare_restored_tab(
+                &ctx,
+                win.tabs.len(),
+                orig_idx,
+                ptab,
+                &mut seen_paths,
+                &mut keep_recovery_files,
+            ) {
+                if orig_idx == win.active {
+                    restored_active = tabs.len();
+                }
+                tabs.push(prepared);
+            }
+        }
+        if !tabs.is_empty() {
+            secondary_windows.push(PreparedRestoredWindow {
+                active_idx: restored_active,
+                tabs,
+            });
+        }
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
+
+    emit(StartupRestoreResult::Finished {
+        primary_active_emitted,
+        primary_restored_active,
+        primary_remaining,
+        secondary_windows,
+        keep_recovery_files,
+    });
+}
+
 #[cfg(test)]
 thread_local! {
     static DOCUMENT_SAVE_SYNC_ALL_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -764,7 +1339,7 @@ pub(crate) struct DocumentSaveJob {
     pub(crate) tab_id: u64,
     pub(crate) edit_rev: u64,
     pub(crate) path: PathBuf,
-    pub(crate) snapshot: FingerprintSnapshot,
+    pub(crate) snapshot: Arc<FingerprintSnapshot>,
     pub(crate) staged_dirs: Vec<Arc<tempfile::TempDir>>,
     pub(crate) expected_disk_fingerprint: Option<ContentFingerprint>,
     pub(crate) expected_disk_metadata: Option<DiskMetadata>,
@@ -1256,6 +1831,8 @@ impl Default for State {
             image_save_worker: ImageSaveWorker::new(),
             image_loader: crate::image_loader::ImageLoader::new(),
             session_worker: SessionRecoveryWorker::new(),
+            startup_restore_worker: StartupRestoreWorker::new(),
+            startup_restore: None,
             session_manifest_dirty: false,
             session_manifest_save_at: None,
             last_persisted_session: None,
@@ -3298,7 +3875,7 @@ impl State {
                 }
                 let is_auto_save = res.is_auto_save;
                 let mut draft_to_delete: Option<String> = None;
-                let mut conflict_snapshot: Option<(String, FingerprintSnapshot)> = None;
+                let mut conflict_snapshot: Option<(String, Arc<FingerprintSnapshot>)> = None;
                 let saved_clean = self.with_window_slot(&win_key, |s| match &res.outcome {
                     DocumentSaveOutcome::Saved {
                         fingerprint,
@@ -3807,16 +4384,18 @@ impl State {
         if updated.is_empty() {
             return false;
         }
+        let completed: std::collections::HashSet<crate::image_loader::ImageSourceKey> =
+            updated.into_iter().collect();
         let prose_w = 760.0f32;
         for tab in &mut self.tabs {
             if let Some(doc) = tab.as_document_mut() {
-                doc.update_image_block_heights(&self.image_loader, prose_w);
+                doc.update_image_block_heights(&self.image_loader, &completed, prose_w);
             }
         }
         for slot in self.other_windows.values_mut() {
             for tab in &mut slot.tabs {
                 if let Some(doc) = tab.as_document_mut() {
-                    doc.update_image_block_heights(&self.image_loader, prose_w);
+                    doc.update_image_block_heights(&self.image_loader, &completed, prose_w);
                 }
             }
         }
@@ -3965,7 +4544,7 @@ impl State {
             .enqueue(SessionRecoveryJob::DeleteDraft { path });
     }
 
-    fn write_recovery_draft_now(&mut self, draft_id: &str, snapshot: FingerprintSnapshot) {
+    fn write_recovery_draft_now(&mut self, draft_id: &str, snapshot: Arc<FingerprintSnapshot>) {
         let Some(cfg_path) = self.config_path.as_deref() else {
             return;
         };
@@ -4048,6 +4627,9 @@ impl State {
     }
 
     pub(crate) fn persist_session_manifest(&mut self, clean_shutdown: bool) {
+        if self.startup_restore.is_some() {
+            return;
+        }
         let Some(cfg_path) = self.config_path.as_deref() else {
             return;
         };
@@ -4064,6 +4646,10 @@ impl State {
     pub(crate) fn flush_clean_shutdown_session_sync(&mut self) {
         let mut dummy_tx = Tx::default();
         self.apply_completed_document_saves(&mut dummy_tx);
+        if self.startup_restore.is_some() {
+            self.session_worker.flush();
+            return;
+        }
         let Some(cfg_path) = self.config_path.clone() else {
             return;
         };
@@ -4098,7 +4684,7 @@ impl State {
         let wake_handle = self.primary_handle.clone();
 
         let mut auto_save_jobs: Vec<DocumentSaveJob> = Vec::new();
-        let mut drafts_to_write: Vec<(String, FingerprintSnapshot)> = Vec::new();
+        let mut drafts_to_write: Vec<(String, Arc<FingerprintSnapshot>)> = Vec::new();
         let mut drafts_to_delete: Vec<String> = Vec::new();
         let mut manifest_changed = false;
 
@@ -4207,7 +4793,7 @@ impl State {
             self.mark_session_manifest_dirty();
         }
 
-        if has_config_path && self.session_manifest_dirty {
+        if has_config_path && self.session_manifest_dirty && self.startup_restore.is_none() {
             match self.session_manifest_save_at {
                 None => {
                     let due = now + SESSION_MANIFEST_DEBOUNCE_SECS;
@@ -4228,10 +4814,460 @@ impl State {
         enqueued_auto_save
     }
 
+    fn collect_open_dirty_recovery_file_names(&self, cfg_path: &Path, keep: &mut HashSet<String>) {
+        let mut collect_tabs = |tabs: &[Tab]| {
+            for tab in tabs {
+                if let Some(doc) = tab.as_document()
+                    && doc.is_dirty()
+                {
+                    let dpath = session::recovery_draft_path(cfg_path, &doc.recovery_id);
+                    if let Some(fname) = dpath.file_name().and_then(|n| n.to_str()) {
+                        keep.insert(fname.to_owned());
+                    }
+                }
+            }
+        };
+        collect_tabs(&self.tabs);
+        for (key, slot) in &self.other_windows {
+            if self.is_window_open(key) {
+                collect_tabs(&slot.tabs);
+            }
+        }
+    }
+
+    fn open_restored_secondary_window_with_key(
+        &mut self,
+        new_key: String,
+        tabs: Vec<Tab>,
+        active: usize,
+        tx: &mut Tx,
+    ) {
+        let size = self.window_size.unwrap_or(DEFAULT_WINDOW_SIZE);
+        self.other_windows
+            .insert(new_key.clone(), WindowSlot::with_tabs(tabs, active));
+        let spec = crate::windows::build_secondary_window_spec(new_key.clone(), size, None);
+        let handle = tx.open_shared_window(spec);
+        let focus_seq = self.next_focus_seq;
+        self.next_focus_seq += 1;
+        self.window_meta.insert(
+            new_key,
+            WindowMeta {
+                open: true,
+                handle: Some(handle),
+                placement: None,
+                tab_bar_rect: None,
+                focus_seq,
+            },
+        );
+    }
+
+    fn materialize_prepared_tab(
+        &mut self,
+        target_window_key: &str,
+        prepared: PreparedRestoredTab,
+    ) -> MaterializedRestoredTab {
+        let Some(doc) = prepared.content else {
+            let tab_id = self.alloc_tab_id();
+            return MaterializedRestoredTab {
+                new_tab: Some(Tab::empty(tab_id)),
+                dedup_match: None,
+                recovered: None,
+                conflict: None,
+            };
+        };
+
+        if let DocumentOrigin::File(ref path) = doc.origin
+            && let Some((existing_win_key, existing_idx)) =
+                self.find_open_file_cached_across_windows(path, doc.canonical_path())
+        {
+            let mut recovered = None;
+            let mut conflict = None;
+            let existing_tab_id = self.with_window_slot(&existing_win_key, |s| {
+                let tab = &mut s.tabs[existing_idx];
+                let tab_id = tab.id;
+                if let Some(existing_doc) = tab.as_document_mut()
+                    && !existing_doc.is_dirty()
+                {
+                    match prepared.recovery {
+                        PreparedRecoveryInfo::None => {}
+                        PreparedRecoveryInfo::Recovered {
+                            draft_id,
+                            is_untitled,
+                        } => {
+                            *existing_doc = *doc;
+                            recovered = Some(RecoveredTabRef {
+                                window_key: existing_win_key.clone(),
+                                tab_id,
+                                draft_id,
+                                is_untitled,
+                            });
+                        }
+                        PreparedRecoveryInfo::Conflict {
+                            path,
+                            draft_id,
+                            recovered_contents,
+                            disk_fingerprint,
+                        } => {
+                            existing_doc.recovery_id = draft_id.clone();
+                            conflict = Some(RecoveryConflict {
+                                window_key: existing_win_key.clone(),
+                                tab_id,
+                                path,
+                                draft_id,
+                                recovered_contents,
+                                disk_fingerprint,
+                            });
+                        }
+                    }
+                }
+                tab_id
+            });
+            return MaterializedRestoredTab {
+                new_tab: None,
+                dedup_match: Some((existing_win_key, existing_tab_id)),
+                recovered,
+                conflict,
+            };
+        }
+
+        let tab_id = self.alloc_tab_id();
+        let (recovered, conflict) = match prepared.recovery {
+            PreparedRecoveryInfo::None => (None, None),
+            PreparedRecoveryInfo::Recovered {
+                draft_id,
+                is_untitled,
+            } => (
+                Some(RecoveredTabRef {
+                    window_key: target_window_key.to_owned(),
+                    tab_id,
+                    draft_id,
+                    is_untitled,
+                }),
+                None,
+            ),
+            PreparedRecoveryInfo::Conflict {
+                path,
+                draft_id,
+                recovered_contents,
+                disk_fingerprint,
+            } => (
+                None,
+                Some(RecoveryConflict {
+                    window_key: target_window_key.to_owned(),
+                    tab_id,
+                    path,
+                    draft_id,
+                    recovered_contents,
+                    disk_fingerprint,
+                }),
+            ),
+        };
+        MaterializedRestoredTab {
+            new_tab: Some(Tab::document(tab_id, *doc)),
+            dedup_match: None,
+            recovered,
+            conflict,
+        }
+    }
+
+    pub(crate) fn apply_completed_startup_restore(&mut self, tx: &mut Tx) -> bool {
+        let results = self.startup_restore_worker.drain_completed();
+        if results.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for result in results {
+            match result {
+                StartupRestoreResult::Skipped { prune_recovery } => {
+                    let Some(restore_state) = self.startup_restore.take() else {
+                        continue;
+                    };
+                    if prune_recovery {
+                        let mut keep_recovery_files = HashSet::new();
+                        self.collect_open_dirty_recovery_file_names(
+                            &restore_state.config_path,
+                            &mut keep_recovery_files,
+                        );
+                        let recovery_dir = session::recovery_dir_path(&restore_state.config_path);
+                        self.session_worker
+                            .enqueue(SessionRecoveryJob::PruneRecoveryDir {
+                                dir: recovery_dir,
+                                keep_file_names: keep_recovery_files,
+                            });
+                    }
+                    self.session_manifest_dirty = false;
+                    self.session_manifest_save_at = None;
+                    self.persist_session_manifest(false);
+                    changed = true;
+                }
+                StartupRestoreResult::PrimaryActiveTab { orig_idx, tab } => {
+                    if self.startup_restore.is_none() {
+                        continue;
+                    }
+                    let MaterializedRestoredTab {
+                        new_tab,
+                        dedup_match,
+                        recovered,
+                        conflict,
+                    } = self.materialize_prepared_tab(PRIMARY_WINDOW_KEY, tab);
+                    if let Some(restore_state) = self.startup_restore.as_mut() {
+                        if let Some(r) = recovered {
+                            restore_state.primary_recovered_tabs.push((orig_idx, r));
+                        }
+                        if let Some(c) = conflict {
+                            restore_state.primary_conflicts.push((orig_idx, c));
+                        }
+                    }
+                    if let Some(tab) = new_tab {
+                        let tab_id = tab.id;
+                        self.with_window_slot(PRIMARY_WINDOW_KEY, |s| {
+                            if s.tabs.len() == 1 && s.tabs[0].is_empty() {
+                                s.tabs[0] = tab;
+                                s.active = 0;
+                                s.sync_active_document_text_scale();
+                                s.sync_auto_folder_root();
+                            } else {
+                                let prev_active_id = s.tabs.get(s.active).map(|t| t.id);
+                                s.tabs.insert(0, tab);
+                                if let Some(id) = prev_active_id
+                                    && let Some(pos) = s.tabs.iter().position(|t| t.id == id)
+                                {
+                                    s.active = pos;
+                                }
+                            }
+                        });
+                        if let Some(restore_state) = self.startup_restore.as_mut() {
+                            restore_state.primary_active_tab_id = Some(tab_id);
+                            restore_state.primary_active_orig_idx = Some(orig_idx);
+                        }
+                    } else if let Some((existing_win_key, existing_tab_id)) = dedup_match
+                        && existing_win_key == PRIMARY_WINDOW_KEY
+                        && let Some(restore_state) = self.startup_restore.as_mut()
+                    {
+                        restore_state.primary_active_tab_id = Some(existing_tab_id);
+                        restore_state.primary_active_orig_idx = Some(orig_idx);
+                    }
+                    changed = true;
+                }
+                StartupRestoreResult::Finished {
+                    primary_active_emitted,
+                    mut primary_restored_active,
+                    mut primary_remaining,
+                    mut secondary_windows,
+                    mut keep_recovery_files,
+                } => {
+                    let Some(mut restore_state) = self.startup_restore.take() else {
+                        continue;
+                    };
+
+                    if !primary_active_emitted
+                        && primary_remaining.is_empty()
+                        && !secondary_windows.is_empty()
+                    {
+                        let promoted = secondary_windows.remove(0);
+                        primary_remaining = promoted.tabs;
+                        primary_restored_active = promoted.active_idx;
+                    }
+
+                    if let (Some(anchor_tab_id), Some(anchor_orig_idx)) = (
+                        restore_state.primary_active_tab_id,
+                        restore_state.primary_active_orig_idx,
+                    ) {
+                        let mut before_tabs: Vec<Tab> = Vec::new();
+                        let mut after_tabs: Vec<Tab> = Vec::new();
+                        for prepared in primary_remaining {
+                            let orig_idx = prepared.orig_idx;
+                            let MaterializedRestoredTab {
+                                new_tab,
+                                recovered,
+                                conflict,
+                                ..
+                            } = self.materialize_prepared_tab(PRIMARY_WINDOW_KEY, prepared);
+                            if let Some(r) = recovered {
+                                restore_state.primary_recovered_tabs.push((orig_idx, r));
+                            }
+                            if let Some(c) = conflict {
+                                restore_state.primary_conflicts.push((orig_idx, c));
+                            }
+                            if let Some(tab) = new_tab {
+                                if orig_idx < anchor_orig_idx {
+                                    before_tabs.push(tab);
+                                } else {
+                                    after_tabs.push(tab);
+                                }
+                            }
+                        }
+                        if !before_tabs.is_empty() || !after_tabs.is_empty() {
+                            self.with_window_slot(PRIMARY_WINDOW_KEY, |s| {
+                                let prev_active_id = s.tabs.get(s.active).map(|t| t.id);
+                                if let Some(mut anchor_pos) =
+                                    s.tabs.iter().position(|t| t.id == anchor_tab_id)
+                                {
+                                    for tab in before_tabs {
+                                        s.tabs.insert(anchor_pos, tab);
+                                        anchor_pos += 1;
+                                    }
+                                    for (offset, tab) in after_tabs.into_iter().enumerate() {
+                                        s.tabs.insert(anchor_pos + 1 + offset, tab);
+                                    }
+                                } else {
+                                    for (insert_idx, tab) in
+                                        before_tabs.into_iter().chain(after_tabs).enumerate()
+                                    {
+                                        s.tabs.insert(insert_idx, tab);
+                                    }
+                                }
+                                if let Some(id) = prev_active_id
+                                    && let Some(pos) = s.tabs.iter().position(|t| t.id == id)
+                                {
+                                    s.active = pos;
+                                }
+                            });
+                        }
+                    } else if !primary_remaining.is_empty() {
+                        let mut new_tabs: Vec<Tab> = Vec::new();
+                        let mut adjusted_active: usize = 0;
+                        for (idx, prepared) in primary_remaining.into_iter().enumerate() {
+                            let orig_idx = prepared.orig_idx;
+                            let MaterializedRestoredTab {
+                                new_tab,
+                                recovered,
+                                conflict,
+                                ..
+                            } = self.materialize_prepared_tab(PRIMARY_WINDOW_KEY, prepared);
+                            if let Some(r) = recovered {
+                                restore_state.primary_recovered_tabs.push((orig_idx, r));
+                            }
+                            if let Some(c) = conflict {
+                                restore_state.primary_conflicts.push((orig_idx, c));
+                            }
+                            if let Some(tab) = new_tab {
+                                if idx == primary_restored_active {
+                                    adjusted_active = new_tabs.len();
+                                }
+                                new_tabs.push(tab);
+                            }
+                        }
+                        if !new_tabs.is_empty() {
+                            self.with_window_slot(PRIMARY_WINDOW_KEY, |s| {
+                                if s.tabs.len() == 1 && s.tabs[0].is_empty() {
+                                    s.tabs = new_tabs;
+                                    s.active = adjusted_active.min(s.tabs.len().saturating_sub(1));
+                                    s.sync_active_document_text_scale();
+                                    s.sync_auto_folder_root();
+                                } else {
+                                    let prev_active_id = s.tabs.get(s.active).map(|t| t.id);
+                                    for (i, tab) in new_tabs.into_iter().enumerate() {
+                                        s.tabs.insert(i, tab);
+                                    }
+                                    if let Some(id) = prev_active_id
+                                        && let Some(pos) = s.tabs.iter().position(|t| t.id == id)
+                                    {
+                                        s.active = pos;
+                                    }
+                                }
+                            });
+                        }
+                    }
+
+                    let mut secondary_recovered: Vec<RecoveredTabRef> = Vec::new();
+                    let mut secondary_conflicts: Vec<RecoveryConflict> = Vec::new();
+                    for sec_win in secondary_windows {
+                        let candidate_key = format!("win-{}", self.next_window_id);
+                        let mut new_tabs: Vec<Tab> = Vec::new();
+                        let mut adjusted_active: usize = 0;
+                        for (idx, prepared) in sec_win.tabs.into_iter().enumerate() {
+                            let MaterializedRestoredTab {
+                                new_tab,
+                                recovered,
+                                conflict,
+                                ..
+                            } = self.materialize_prepared_tab(&candidate_key, prepared);
+                            if let Some(r) = recovered {
+                                secondary_recovered.push(r);
+                            }
+                            if let Some(c) = conflict {
+                                secondary_conflicts.push(c);
+                            }
+                            if let Some(tab) = new_tab {
+                                if idx == sec_win.active_idx {
+                                    adjusted_active = new_tabs.len();
+                                }
+                                new_tabs.push(tab);
+                            }
+                        }
+                        if !new_tabs.is_empty() {
+                            self.next_window_id += 1;
+                            let active = adjusted_active.min(new_tabs.len().saturating_sub(1));
+                            self.open_restored_secondary_window_with_key(
+                                candidate_key,
+                                new_tabs,
+                                active,
+                                tx,
+                            );
+                        }
+                    }
+
+                    restore_state
+                        .primary_recovered_tabs
+                        .sort_by_key(|(orig_idx, _)| *orig_idx);
+                    restore_state
+                        .primary_conflicts
+                        .sort_by_key(|(orig_idx, _)| *orig_idx);
+                    let mut recovered_tabs: Vec<RecoveredTabRef> = restore_state
+                        .primary_recovered_tabs
+                        .into_iter()
+                        .map(|(_, r)| r)
+                        .collect();
+                    recovered_tabs.extend(secondary_recovered);
+                    let mut conflicts: Vec<RecoveryConflict> = restore_state
+                        .primary_conflicts
+                        .into_iter()
+                        .map(|(_, c)| c)
+                        .collect();
+                    conflicts.extend(secondary_conflicts);
+                    if !recovered_tabs.is_empty() || !conflicts.is_empty() {
+                        self.recovery_prompt = Some(RecoveryPromptState {
+                            recovered_tabs,
+                            conflicts,
+                        });
+                    }
+
+                    self.collect_open_dirty_recovery_file_names(
+                        &restore_state.config_path,
+                        &mut keep_recovery_files,
+                    );
+                    let recovery_dir = session::recovery_dir_path(&restore_state.config_path);
+                    self.session_worker
+                        .enqueue(SessionRecoveryJob::PruneRecoveryDir {
+                            dir: recovery_dir,
+                            keep_file_names: keep_recovery_files,
+                        });
+                    self.session_manifest_dirty = false;
+                    self.session_manifest_save_at = None;
+                    self.persist_session_manifest(false);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     pub(crate) fn restore_startup_session(&mut self, tx: &mut Tx) {
         let Some(cfg_path) = self.config_path.clone() else {
             return;
         };
+        if self.should_use_async_doc_io() {
+            let text_scale = self.effective_text_scale();
+            self.startup_restore = Some(StartupRestoreState::new(cfg_path.clone()));
+            self.startup_restore_worker.enqueue(StartupRestoreJob {
+                config_path: cfg_path,
+                restore_session_on_startup: self.restore_session_on_startup,
+                text_scale,
+                wake_handle: self.primary_handle.clone(),
+            });
+            return;
+        }
         let manifest_path = session::session_manifest_path(&cfg_path);
         let Some(manifest) = session::load_session_manifest(&manifest_path) else {
             self.persist_session_manifest(false);
@@ -4250,7 +5286,12 @@ impl State {
             return;
         }
 
-        let text_scale = self.effective_text_scale();
+        let ctx = RestoreTabContext {
+            cfg_path: &cfg_path,
+            unclean,
+            restore_session_on_startup: self.restore_session_on_startup,
+            text_scale: self.effective_text_scale(),
+        };
         let mut recovered_tabs: Vec<RecoveredTabRef> = Vec::new();
         let mut conflicts: Vec<RecoveryConflict> = Vec::new();
         let mut keep_recovery_files: HashSet<String> = HashSet::new();
@@ -4262,145 +5303,54 @@ impl State {
             let mut restored_active: usize = 0;
 
             for (orig_idx, ptab) in win.tabs.iter().enumerate() {
-                let target_mode = DocumentMode::from(ptab.mode);
-                let maybe_draft = if unclean {
-                    ptab.recovery_id.as_deref().and_then(|id| {
-                        let dpath = session::recovery_draft_path(&cfg_path, id);
-                        std::fs::read_to_string(&dpath)
-                            .ok()
-                            .map(|text| (id.to_owned(), dpath, text))
-                    })
-                } else {
-                    None
+                let Some(prepared) = prepare_restored_tab(
+                    &ctx,
+                    win.tabs.len(),
+                    orig_idx,
+                    ptab,
+                    &mut seen_paths,
+                    &mut keep_recovery_files,
+                ) else {
+                    continue;
                 };
-
-                let built_tab: Option<Tab> = match &ptab.kind {
-                    PersistedTabKind::Empty => {
-                        if self.restore_session_on_startup && win.tabs.len() == 1 {
-                            Some(Tab::empty(self.alloc_tab_id()))
-                        } else {
-                            None
-                        }
-                    }
-                    PersistedTabKind::Untitled => {
-                        if let Some((draft_id, dpath, draft_text)) = maybe_draft {
-                            if let Some(fname) = dpath.file_name().and_then(|n| n.to_str()) {
-                                keep_recovery_files.insert(fname.to_owned());
-                            }
-                            let tab_id = self.alloc_tab_id();
-                            let mut doc = OpenDocument::new_with_text_scale(
-                                String::new(),
-                                DocumentOrigin::Untitled,
-                                text_scale,
-                            );
-                            doc.recovery_id = draft_id.clone();
-                            doc.set_mode_for_restore(target_mode);
-                            doc.apply_recovered_contents(
-                                draft_text,
-                                ContentFingerprint::of_str(""),
-                            );
-                            recovered_tabs.push(RecoveredTabRef {
-                                window_key: win.key.clone(),
-                                tab_id,
-                                draft_id,
-                                is_untitled: true,
-                            });
-                            Some(Tab::document(tab_id, doc))
-                        } else {
-                            None
-                        }
-                    }
-                    PersistedTabKind::File { path } => {
-                        let canonical = crate::windows::canonicalize_path(path);
-                        let dedup_key = canonical.clone().unwrap_or_else(|| path.clone());
-                        if !seen_paths.insert(dedup_key) {
-                            continue;
-                        }
-                        if !self.restore_session_on_startup && maybe_draft.is_none() {
-                            continue;
-                        }
-                        match std::fs::read_to_string(path) {
-                            Ok(disk_contents) => {
-                                let disk_fp = ContentFingerprint::of_str(&disk_contents);
-                                let tab_id = self.alloc_tab_id();
-                                let mut doc = OpenDocument::file_with_canonical_path(
-                                    disk_contents,
-                                    path.clone(),
-                                    canonical,
-                                    text_scale,
-                                );
-                                doc.set_mode_for_restore(target_mode);
-
-                                if let Some((draft_id, dpath, draft_text)) = maybe_draft {
-                                    if let Some(fname) = dpath.file_name().and_then(|n| n.to_str())
-                                    {
-                                        keep_recovery_files.insert(fname.to_owned());
-                                    }
-                                    doc.recovery_id = draft_id.clone();
-                                    let base_matches = ptab
-                                        .base_fingerprint
-                                        .map(ContentFingerprint::from)
-                                        .is_some_and(|base_fp| base_fp == disk_fp);
-                                    if base_matches {
-                                        doc.apply_recovered_contents(draft_text, disk_fp);
-                                        recovered_tabs.push(RecoveredTabRef {
-                                            window_key: win.key.clone(),
-                                            tab_id,
-                                            draft_id,
-                                            is_untitled: false,
-                                        });
-                                    } else {
-                                        conflicts.push(RecoveryConflict {
-                                            window_key: win.key.clone(),
-                                            tab_id,
-                                            path: path.clone(),
-                                            draft_id,
-                                            recovered_contents: draft_text,
-                                            disk_fingerprint: disk_fp,
-                                        });
-                                    }
-                                }
-                                Some(Tab::document(tab_id, doc))
-                            }
-                            Err(_) => {
-                                if let Some((draft_id, dpath, draft_text)) = maybe_draft {
-                                    if let Some(fname) = dpath.file_name().and_then(|n| n.to_str())
-                                    {
-                                        keep_recovery_files.insert(fname.to_owned());
-                                    }
-                                    let tab_id = self.alloc_tab_id();
-                                    let mut doc = OpenDocument::new_with_text_scale(
-                                        String::new(),
-                                        DocumentOrigin::Untitled,
-                                        text_scale,
-                                    );
-                                    doc.recovery_id = draft_id.clone();
-                                    doc.set_mode_for_restore(target_mode);
-                                    doc.apply_recovered_contents(
-                                        draft_text,
-                                        ContentFingerprint::of_str(""),
-                                    );
-                                    recovered_tabs.push(RecoveredTabRef {
-                                        window_key: win.key.clone(),
-                                        tab_id,
-                                        draft_id,
-                                        is_untitled: true,
-                                    });
-                                    Some(Tab::document(tab_id, doc))
-                                } else {
-                                    None
-                                }
-                            }
-                        }
-                    }
+                let tab_id = self.alloc_tab_id();
+                let tab = match prepared.content {
+                    Some(doc) => Tab::document(tab_id, *doc),
+                    None => Tab::empty(tab_id),
                 };
-
-                if let Some(tab) = built_tab {
-                    if orig_idx == win.active {
-                        restored_active = new_tabs.len();
+                match prepared.recovery {
+                    PreparedRecoveryInfo::None => {}
+                    PreparedRecoveryInfo::Recovered {
+                        draft_id,
+                        is_untitled,
+                    } => {
+                        recovered_tabs.push(RecoveredTabRef {
+                            window_key: win.key.clone(),
+                            tab_id,
+                            draft_id,
+                            is_untitled,
+                        });
                     }
-                    new_tabs.push(tab);
+                    PreparedRecoveryInfo::Conflict {
+                        path,
+                        draft_id,
+                        recovered_contents,
+                        disk_fingerprint,
+                    } => {
+                        conflicts.push(RecoveryConflict {
+                            window_key: win.key.clone(),
+                            tab_id,
+                            path,
+                            draft_id,
+                            recovered_contents,
+                            disk_fingerprint,
+                        });
+                    }
                 }
+                if orig_idx == win.active {
+                    restored_active = new_tabs.len();
+                }
+                new_tabs.push(tab);
             }
 
             if !new_tabs.is_empty() {
@@ -4427,23 +5377,7 @@ impl State {
                         c.window_key = new_key.clone();
                     }
                 }
-                let size = self.window_size.unwrap_or(DEFAULT_WINDOW_SIZE);
-                self.other_windows
-                    .insert(new_key.clone(), WindowSlot::with_tabs(tabs, active));
-                let spec = crate::windows::build_secondary_window_spec(new_key.clone(), size, None);
-                let handle = tx.open_shared_window(spec);
-                let focus_seq = self.next_focus_seq;
-                self.next_focus_seq += 1;
-                self.window_meta.insert(
-                    new_key,
-                    WindowMeta {
-                        open: true,
-                        handle: Some(handle),
-                        placement: None,
-                        tab_bar_rect: None,
-                        focus_seq,
-                    },
-                );
+                self.open_restored_secondary_window_with_key(new_key, tabs, active, tx);
             }
         }
 
@@ -5644,6 +6578,10 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.primary_handle.is_none() && s.doc_io_worker.has_pending_or_in_flight() {
         tx.wake_after(Duration::from_millis(16));
     }
+    let startup_restore_changed = s.apply_completed_startup_restore(tx);
+    if s.primary_handle.is_none() && s.startup_restore_worker.has_pending_or_in_flight() {
+        tx.wake_after(Duration::from_millis(16));
+    }
     let doc_save_changed = s.apply_completed_document_saves(tx);
     if s.primary_handle.is_none() && s.doc_save_worker.has_pending_or_in_flight() {
         tx.wake_after(Duration::from_millis(16));
@@ -5673,6 +6611,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let updater_changed = updater::poll_updater(s, now, tx);
     config_write_changed
         || doc_io_changed
+        || startup_restore_changed
         || doc_save_changed
         || export_changed
         || image_save_changed
