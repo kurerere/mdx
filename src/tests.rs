@@ -32373,4 +32373,216 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             focused_path(&rt)
         );
     }
+
+    #[test]
+    fn switch_to_preview_skips_canonical_serialization_and_cancels_untouched_roundtrip() {
+        let non_canonical = "*   First item\n*   Second item\n\nBody";
+        let mut doc = OpenDocument::new(non_canonical.to_owned(), DocumentOrigin::Untitled);
+        let mut tx = rune::Tx::default();
+        assert_eq!(doc.mode, DocumentMode::Source);
+
+        // Empty history: switching to Preview skips canonicalization and records no entries.
+        let before_canon =
+            crate::doc_store::block_store_canonical_serialize_count_on_current_thread();
+        doc.switch_to_preview_with_tx(&mut tx);
+        assert_eq!(doc.mode, DocumentMode::Preview);
+        assert_eq!(
+            crate::doc_store::block_store_canonical_serialize_count_on_current_thread(),
+            before_canon
+        );
+        assert_eq!(doc.history.undo_len(), 0);
+        assert_eq!(doc.history.redo_len(), 0);
+
+        // Switching back preserves exact non-canonical bytes.
+        doc.switch_to_source_with_tx(&mut tx);
+        assert_eq!(doc.mode, DocumentMode::Source);
+        assert_eq!(doc.edit.text, non_canonical);
+
+        // Make a Source edit so history is non-empty.
+        let end = doc.edit.text.len();
+        assert!(doc.replace_source_range(end..end, " edited", false));
+        let expected_after_edit = format!("{non_canonical} edited");
+        assert_eq!(doc.edit.text, expected_after_edit);
+        let base_undo_len = doc.history.undo_len();
+        let base_heap_bytes = doc.history.history_heap_bytes();
+
+        // Source -> Preview with non-empty history still avoids canonical serialization.
+        let before_canon =
+            crate::doc_store::block_store_canonical_serialize_count_on_current_thread();
+        doc.switch_to_preview_with_tx(&mut tx);
+        assert_eq!(doc.mode, DocumentMode::Preview);
+        assert_eq!(
+            crate::doc_store::block_store_canonical_serialize_count_on_current_thread(),
+            before_canon
+        );
+        assert_eq!(doc.history.undo_len(), base_undo_len + 1);
+        assert!(doc.history.history_heap_bytes() > base_heap_bytes);
+
+        // Explicit canonical serialization preallocates at least raw_source.len() and increments counter.
+        let canonical = doc.blocks.to_canonical_markdown();
+        assert!(canonical.capacity() >= expected_after_edit.len());
+        assert_eq!(
+            crate::doc_store::block_store_canonical_serialize_count_on_current_thread(),
+            before_canon + 1
+        );
+
+        // Untouched Preview -> Source cancels the deferred boundary and releases its Arc<str>.
+        doc.switch_to_source_with_tx(&mut tx);
+        assert_eq!(doc.mode, DocumentMode::Source);
+        assert_eq!(doc.edit.text, expected_after_edit);
+        assert_eq!(doc.history.undo_len(), base_undo_len);
+        assert_eq!(doc.history.history_heap_bytes(), base_heap_bytes);
+    }
+
+    #[test]
+    fn non_canonical_preview_edit_cross_mode_undo_redo_preserves_exact_source_bytes() {
+        let initial = "*   alpha\n\nBody";
+        let mut doc = OpenDocument::new(initial.to_owned(), DocumentOrigin::Untitled);
+        let mut tx = rune::Tx::default();
+
+        // Source edit on non-canonical Markdown.
+        let end = doc.edit.text.len();
+        assert!(doc.replace_source_range(end..end, " one", false));
+        let pre_switch = "*   alpha\n\nBody one";
+        assert_eq!(doc.edit.text, pre_switch);
+
+        // Switch to Preview without eager canonicalization.
+        let before_canon =
+            crate::doc_store::block_store_canonical_serialize_count_on_current_thread();
+        doc.switch_to_preview_with_tx(&mut tx);
+        assert_eq!(doc.mode, DocumentMode::Preview);
+        assert_eq!(
+            crate::doc_store::block_store_canonical_serialize_count_on_current_thread(),
+            before_canon
+        );
+
+        // Edit the paragraph block in Preview (touches BlockStore -> canonicalizes on serialize).
+        let para_id = doc.blocks.id_at(1).expect("paragraph block");
+        doc.focus_rich_block(para_id, Some("Body one".len()));
+        doc.ensure_edit_snapshot(para_id, None);
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(para_id) {
+            edit.text.push_str(" two");
+            edit.set_caret(edit.text.len());
+        }
+        doc.mark_block_modified(para_id);
+        doc.commit_edit_snapshot(para_id, None, false);
+        assert!(doc.blocks.is_touched());
+
+        // Switch to Source (now canonicalized with the Preview edit).
+        doc.switch_to_source_with_tx(&mut tx);
+        assert_eq!(doc.mode, DocumentMode::Source);
+        assert!(doc.edit.text.contains("Body one two"));
+        assert_ne!(doc.edit.text, format!("{pre_switch} two"));
+
+        // Undo #1: crosses back into Preview and undoes the Preview edit.
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.mode, DocumentMode::Preview);
+        assert!(!doc.markdown_text().contains("two"));
+
+        // Undo #2: crosses the original Source -> Preview boundary, restores exact pre-switch
+        // non-canonical Source bytes, and undoes the Source edit cleanly.
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.mode, DocumentMode::Source);
+        assert_eq!(doc.edit.text, initial);
+
+        // Redo #1: redoes Source edit -> exact pre-switch non-canonical bytes.
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.mode, DocumentMode::Source);
+        assert_eq!(doc.edit.text, pre_switch);
+
+        // Redo #2: crosses back into Preview and reapplies Preview edit.
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.mode, DocumentMode::Preview);
+        assert!(doc.markdown_text().contains("Body one two"));
+    }
+
+    #[test]
+    fn non_canonical_preview_edit_undo_then_manual_switch_to_source_undo_preserves_source_bytes() {
+        let initial = "*   alpha\n\nBody";
+        let mut doc = OpenDocument::new(initial.to_owned(), DocumentOrigin::Untitled);
+        let mut tx = rune::Tx::default();
+
+        let end = doc.edit.text.len();
+        assert!(doc.replace_source_range(end..end, " one", false));
+        assert_eq!(doc.edit.text, "*   alpha\n\nBody one");
+
+        doc.switch_to_preview_with_tx(&mut tx);
+        let para_id = doc.blocks.id_at(1).expect("paragraph block");
+        doc.focus_rich_block(para_id, Some("Body one".len()));
+        doc.ensure_edit_snapshot(para_id, None);
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(para_id) {
+            edit.text.push_str(" two");
+            edit.set_caret(edit.text.len());
+        }
+        doc.mark_block_modified(para_id);
+        doc.commit_edit_snapshot(para_id, None, false);
+
+        // Undo Preview edit while staying in Preview (BlockStore remains touched).
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.mode, DocumentMode::Preview);
+        assert!(doc.blocks.is_touched());
+
+        // Manually switch Preview -> Source; touched boundary must not cancel Deferred(pre_switch).
+        doc.switch_to_source_with_tx(&mut tx);
+        assert_eq!(doc.mode, DocumentMode::Source);
+
+        // Undo in Source crosses back through the deferred boundary and restores exact bytes.
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.mode, DocumentMode::Source);
+        assert_eq!(doc.edit.text, initial);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_switch_to_preview_large_document() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut md = String::new();
+        for i in 0..2_000 {
+            match i % 20 {
+                0 => md.push_str(&format!("# Section Heading {i}\n\n")),
+                5 => md.push_str(&format!(
+                    "```rust\nfn sample_{i}(x: usize) -> usize {{ x * 2 + {i} }}\n```\n\n"
+                )),
+                10 => md.push_str(&format!(
+                    "| **Col A {i}** | `Col B` | *Col C* |\n| --- | --- | --- |\n| val 1 | val 2 | [link](https://example.com/{i}) |\n\n"
+                )),
+                15 => md.push_str(&format!(
+                    "*   Bullet item **{i}** with `inline_code` and *emphasis*\n\n"
+                )),
+                _ => md.push_str(&format!(
+                    "Paragraph {i} with **bold text**, *italic emphasis*, `code_span`, and [link](https://example.com/{i}).\n\n"
+                )),
+            }
+        }
+
+        let mut empty_hist_ns = [0u128; 7];
+        for slot in &mut empty_hist_ns {
+            let mut doc = OpenDocument::new(md.clone(), DocumentOrigin::Untitled);
+            let t0 = Instant::now();
+            doc.switch_to_preview();
+            *slot = t0.elapsed().as_nanos();
+            black_box(doc.blocks.len());
+        }
+        empty_hist_ns.sort_unstable();
+        let empty_median_ms = empty_hist_ns[empty_hist_ns.len() / 2] as f64 / 1e6;
+
+        let mut with_hist_ns = [0u128; 7];
+        for slot in &mut with_hist_ns {
+            let mut doc = OpenDocument::new(md.clone(), DocumentOrigin::Untitled);
+            assert!(doc.replace_source_range(0..0, "<!-- edit -->\n", false));
+            let t0 = Instant::now();
+            doc.switch_to_preview();
+            *slot = t0.elapsed().as_nanos();
+            black_box(doc.blocks.len());
+        }
+        with_hist_ns.sort_unstable();
+        let with_hist_median_ms = with_hist_ns[with_hist_ns.len() / 2] as f64 / 1e6;
+
+        eprintln!(
+            "2000-block ({} bytes) switch_to_preview: empty_history={empty_median_ms:.3}ms with_history={with_hist_median_ms:.3}ms",
+            md.len()
+        );
+    }
 }
