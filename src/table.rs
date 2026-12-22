@@ -2013,7 +2013,8 @@ pub(crate) fn render_table_block(
     };
 
     let cols = table.col_count();
-    let avail_w = (prose_w.min(760.0) - 2.0 * TABLE_BORDER).max(160.0);
+    let quantized_prose_w = crate::ui::quantize_preview_width(prose_w);
+    let avail_w = (quantized_prose_w.min(760.0) - 2.0 * TABLE_BORDER).max(160.0);
     let dividers_w = cols.saturating_sub(1) as f32 * DIVIDER_W;
     let avail_cells_w = (avail_w - dividers_w).max(MIN_COL_WIDTH);
     let col_widths = measure_table_columns(

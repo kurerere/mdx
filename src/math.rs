@@ -1453,13 +1453,29 @@ pub(crate) fn estimate_math_block_height(line_count: usize, scale: f32) -> f32 {
     (base * scale).clamp(52.0, 320.0)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static MATH_DRAW_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_math_draw_count() {
+    MATH_DRAW_COUNT.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn math_draw_count() -> usize {
+    MATH_DRAW_COUNT.with(std::cell::Cell::get)
+}
+
 pub(crate) fn render_math_block_drawing(
     block_id: u64,
     body: &str,
-    max_width: f32,
     lang: Language,
     k: &Kit,
 ) -> Result<El, String> {
+    #[cfg(test)]
+    MATH_DRAW_COUNT.with(|c| c.set(c.get() + 1));
     let trimmed = body.trim();
     if trimmed.is_empty() {
         let t = strings(lang);
@@ -1488,12 +1504,12 @@ pub(crate) fn render_math_block_drawing(
     let content = row().px(18.0).py(16.0).center().child(rendered);
     let scroller = col()
         .w_full()
-        .max_w(max_width.max(240.0))
+        .max_w_full()
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
         .scroll_x()
-        .child(row().min_w(max_width.max(240.0)).center().child(content));
+        .child(row().min_w_frac(1.0).center().child(content));
     let bar = ScrollBar::scroll_bar_styled(scroller, subtle_scrollbar_style(k).horizontal());
     Ok(crate::ui::accessible_image(
         bar.key(format!("math-drawing-{block_id}")),
@@ -1506,22 +1522,14 @@ pub(crate) fn render_math_memo<V: Hash>(
     memo_key: String,
     block_id: u64,
     body: &str,
-    max_width: f32,
     lang: Language,
     k: &Kit,
     extra_version: V,
 ) -> El {
     memo(
         memo_key,
-        (
-            body,
-            max_width.to_bits(),
-            k.dark,
-            k.text_scale().to_bits(),
-            lang,
-            extra_version,
-        ),
-        || match render_math_block_drawing(block_id, body, max_width, lang, k) {
+        (body, k.dark, k.text_scale().to_bits(), lang, extra_version),
+        || match render_math_block_drawing(block_id, body, lang, k) {
             Ok(math_el) => col().w_full().child(math_el),
             Err(err_msg) => render_math_error_fallback(block_id, body, &err_msg, k),
         },
