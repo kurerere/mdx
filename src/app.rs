@@ -3804,9 +3804,11 @@ impl State {
                         disk_metadata,
                     } => {
                         let mut clean_save = false;
+                        let mut path_changed = false;
                         if let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id)
                             && let Some(doc) = s.tabs[tab_idx].as_document_mut()
                         {
+                            path_changed = doc.path() != Some(path.as_path());
                             if !migrated_images.is_empty() {
                                 let replacements: Vec<(String, String)> = migrated_images
                                     .iter()
@@ -3903,7 +3905,9 @@ impl State {
                             .unwrap_or(0);
                         record_recent(&mut s.recent, path);
                         s.sync_auto_folder_root();
-                        s.refresh_folder_tree();
+                        if !is_auto_save || path_changed {
+                            s.refresh_folder_tree();
+                        }
                         s.persist_config();
                         s.errors.clear_for_tab_save(tab_id);
                         clean_save
@@ -5624,7 +5628,11 @@ impl State {
         }
         self.sidebar_open = true;
         if self.sidebar_mode == SidebarMode::Files {
+            let prev_root = self.folder_tree.root.clone();
             self.sync_auto_folder_root();
+            if self.folder_tree.root.is_some() && self.folder_tree.root == prev_root {
+                self.refresh_folder_tree();
+            }
         } else if let Some(document) = self.active_document_mut()
             && document.mode == DocumentMode::Source
         {
@@ -5638,8 +5646,9 @@ impl State {
         }
         self.sidebar_mode = mode;
         if mode == SidebarMode::Files {
+            let prev_root = self.folder_tree.root.clone();
             self.sync_auto_folder_root();
-            if self.folder_tree.root.is_some() && self.folder_tree.entries.is_empty() {
+            if self.folder_tree.root.is_some() && self.folder_tree.root == prev_root {
                 self.refresh_folder_tree();
             }
         } else if let Some(document) = self.active_document_mut()
@@ -5717,6 +5726,9 @@ impl State {
     }
 
     pub(crate) fn refresh_folder_tree(&mut self) {
+        if !self.sidebar_open || self.sidebar_mode != SidebarMode::Files {
+            return;
+        }
         let dirs = self.folder_tree.dirs_to_refresh();
         for (dir, ancestors) in dirs {
             self.enqueue_folder_scan_job(dir, ancestors);
@@ -5744,24 +5756,29 @@ impl State {
         if results.is_empty() {
             return false;
         }
-        let mut changed = false;
+        let mut dirty_windows: Vec<String> = Vec::new();
         for res in results {
             if !self.is_window_open(&res.window_key) {
                 continue;
             }
             let applied = self.with_window_slot(&res.window_key, |s| {
-                s.folder_tree.apply_scan_result(
+                s.folder_tree.insert_scan_result(
                     res.dir,
                     res.dir_canonical,
                     res.scan_gen,
                     res.outcome,
                 )
             });
-            if applied {
-                changed = true;
+            if applied && !dirty_windows.contains(&res.window_key) {
+                dirty_windows.push(res.window_key);
             }
         }
-        changed
+        for window_key in &dirty_windows {
+            self.with_window_slot(window_key, |s| {
+                s.folder_tree.rebuild_flat_rows();
+            });
+        }
+        !dirty_windows.is_empty()
     }
 }
 

@@ -87,9 +87,24 @@ pub(crate) fn scan_directory(
     dir: &Path,
     ancestor_canonicals: &[PathBuf],
 ) -> std::io::Result<Vec<DirEntry>> {
+    let dir_canon = std::fs::canonicalize(dir).ok();
+    scan_directory_with(dir, dir_canon.as_deref(), ancestor_canonicals, |p| {
+        std::fs::canonicalize(p)
+    })
+}
+
+fn scan_directory_with<F>(
+    dir: &Path,
+    dir_canon: Option<&Path>,
+    ancestor_canonicals: &[PathBuf],
+    mut canonicalize: F,
+) -> std::io::Result<Vec<DirEntry>>
+where
+    F: FnMut(&Path) -> std::io::Result<PathBuf>,
+{
     let mut ancestors: HashSet<PathBuf> = ancestor_canonicals.iter().cloned().collect();
-    if let Ok(dir_canon) = std::fs::canonicalize(dir) {
-        ancestors.insert(dir_canon);
+    if let Some(canon) = dir_canon {
+        ancestors.insert(canon.to_path_buf());
     }
 
     let read_dir = std::fs::read_dir(dir)?;
@@ -99,7 +114,8 @@ pub(crate) fn scan_directory(
             continue;
         };
         let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy().into_owned();
         let is_hidden = is_hidden_name(&name);
         let Ok(ft) = entry.file_type() else {
             continue;
@@ -109,7 +125,7 @@ pub(crate) fn scan_directory(
             match std::fs::metadata(&path) {
                 Ok(meta) => {
                     let target_is_dir = meta.is_dir();
-                    let target_canon = std::fs::canonicalize(&path).ok();
+                    let target_canon = canonicalize(&path).ok();
                     let cycle = target_is_dir
                         && target_canon
                             .as_ref()
@@ -122,7 +138,7 @@ pub(crate) fn scan_directory(
                 }
             }
         } else if ft.is_dir() {
-            let canon = std::fs::canonicalize(&path).ok();
+            let canon = dir_canon.map(|parent| parent.join(&file_name));
             let cycle = canon.as_ref().is_some_and(|c| ancestors.contains(c));
             (true, canon, cycle)
         } else {
@@ -276,7 +292,7 @@ impl FolderTreeState {
         out
     }
 
-    pub(crate) fn apply_scan_result(
+    pub(crate) fn insert_scan_result(
         &mut self,
         dir: PathBuf,
         dir_canonical: Option<PathBuf>,
@@ -307,6 +323,19 @@ impl FolderTreeState {
                 self.entries.insert(dir, DirScanState::Error(err));
             }
         }
+        true
+    }
+
+    pub(crate) fn apply_scan_result(
+        &mut self,
+        dir: PathBuf,
+        dir_canonical: Option<PathBuf>,
+        scan_gen: u64,
+        outcome: Result<Vec<DirEntry>, String>,
+    ) -> bool {
+        if !self.insert_scan_result(dir, dir_canonical, scan_gen, outcome) {
+            return false;
+        }
         self.rebuild_flat_rows();
         true
     }
@@ -318,34 +347,45 @@ impl FolderTreeState {
     }
 
     pub(crate) fn rebuild_flat_rows(&mut self) {
-        self.flat_rows.clear();
-        let Some(root) = self.root.clone() else {
+        let mut rows = std::mem::take(&mut self.flat_rows);
+        rows.clear();
+        let Some(root) = self.root.as_deref() else {
+            self.flat_rows = rows;
             self.tree_rev = self.tree_rev.wrapping_add(1);
             return;
         };
-        let mut visited_stack = HashSet::new();
-        if let Some(root_c) = &self.root_canonical {
-            visited_stack.insert(root_c.clone());
+        let mut visited_stack: HashSet<&Path> = HashSet::new();
+        if let Some(root_c) = self.root_canonical.as_deref() {
+            visited_stack.insert(root_c);
         }
-        self.flatten_dir(&root, 0, &mut visited_stack);
+        self.flatten_dir(root, 0, &mut visited_stack, &mut rows);
+        self.flat_rows = rows;
         self.tree_rev = self.tree_rev.wrapping_add(1);
     }
 
-    fn flatten_dir(&mut self, dir: &Path, depth: usize, visited_stack: &mut HashSet<PathBuf>) {
-        let Some(state) = self.entries.get(dir).cloned() else {
+    fn flatten_dir<'a>(
+        &'a self,
+        dir: &Path,
+        depth: usize,
+        visited_stack: &mut HashSet<&'a Path>,
+        rows: &mut Vec<FlatTreeRow>,
+    ) {
+        let Some(state) = self.entries.get(dir) else {
             return;
         };
         match state {
             DirScanState::Loading => {}
             DirScanState::Error(msg) => {
                 if depth > 0 {
-                    self.flat_rows.push(FlatTreeRow {
+                    rows.push(FlatTreeRow {
                         key: format!("tree-err-{}", dir.to_string_lossy()),
                         path: dir.to_path_buf(),
                         canonical_path: None,
                         name: msg.clone(),
                         depth,
-                        kind: FlatRowKind::Status { message: msg },
+                        kind: FlatRowKind::Status {
+                            message: msg.clone(),
+                        },
                     });
                 }
             }
@@ -358,16 +398,16 @@ impl FolderTreeState {
                         let cycle_in_stack = entry.is_symlink_cycle
                             || entry
                                 .canonical_path
-                                .as_ref()
+                                .as_deref()
                                 .is_some_and(|c| visited_stack.contains(c));
                         let expanded = !cycle_in_stack && self.expanded.contains(&entry.path);
                         let loading = expanded
                             && matches!(self.entries.get(&entry.path), Some(DirScanState::Loading));
-                        self.flat_rows.push(FlatTreeRow {
+                        rows.push(FlatTreeRow {
                             key: format!("tree-dir-{}", entry.path.to_string_lossy()),
                             path: entry.path.clone(),
                             canonical_path: entry.canonical_path.clone(),
-                            name: entry.name,
+                            name: entry.name.clone(),
                             depth,
                             kind: FlatRowKind::Dir {
                                 expanded,
@@ -378,10 +418,10 @@ impl FolderTreeState {
                         if expanded {
                             let inserted = entry
                                 .canonical_path
-                                .as_ref()
-                                .is_some_and(|c| visited_stack.insert(c.clone()));
-                            self.flatten_dir(&entry.path, depth + 1, visited_stack);
-                            if inserted && let Some(c) = &entry.canonical_path {
+                                .as_deref()
+                                .is_some_and(|c| visited_stack.insert(c));
+                            self.flatten_dir(&entry.path, depth + 1, visited_stack, rows);
+                            if inserted && let Some(c) = entry.canonical_path.as_deref() {
                                 visited_stack.remove(c);
                             }
                         }
@@ -389,11 +429,11 @@ impl FolderTreeState {
                         if !self.show_all_files && !entry.is_markdown {
                             continue;
                         }
-                        self.flat_rows.push(FlatTreeRow {
+                        rows.push(FlatTreeRow {
                             key: format!("tree-file-{}", entry.path.to_string_lossy()),
-                            path: entry.path,
-                            canonical_path: entry.canonical_path,
-                            name: entry.name,
+                            path: entry.path.clone(),
+                            canonical_path: entry.canonical_path.clone(),
+                            name: entry.name.clone(),
                             depth,
                             kind: FlatRowKind::File {
                                 is_markdown: entry.is_markdown,
@@ -536,6 +576,14 @@ impl FolderScanWorker {
     }
 
     #[cfg(test)]
+    pub(crate) fn jobs_completed(&self) -> usize {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .jobs_completed
+    }
+
+    #[cfg(test)]
     pub(crate) fn last_worker_thread_id(&self) -> Option<std::thread::ThreadId> {
         let (lock, _) = &*self.shared;
         lock.lock()
@@ -548,7 +596,13 @@ fn execute_folder_scan_job(
     job: FolderScanJob,
 ) -> (FolderScanResult, Option<rune::AppHandle<State>>) {
     let dir_canonical = std::fs::canonicalize(&job.dir).ok();
-    let outcome = scan_directory(&job.dir, &job.ancestor_canonicals).map_err(|e| e.to_string());
+    let outcome = scan_directory_with(
+        &job.dir,
+        dir_canonical.as_deref(),
+        &job.ancestor_canonicals,
+        |p| std::fs::canonicalize(p),
+    )
+    .map_err(|e| e.to_string());
     (
         FolderScanResult {
             window_key: job.window_key,
@@ -797,5 +851,99 @@ mod tests {
         let entries = results[0].outcome.as_ref().unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "readme.md");
+    }
+
+    #[test]
+    fn scan_directory_derives_regular_subdir_canonical_paths_without_extra_canonicalize_calls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for name in ["alpha", "beta", "gamma", "delta"] {
+            std::fs::create_dir(root.join(name)).unwrap();
+        }
+        std::fs::write(root.join("readme.md"), "# Readme\n").unwrap();
+
+        let root_canon = std::fs::canonicalize(root).unwrap();
+        let mut canonicalize_calls = 0usize;
+        let entries = scan_directory_with(root, Some(&root_canon), &[], |p| {
+            canonicalize_calls += 1;
+            std::fs::canonicalize(p)
+        })
+        .unwrap();
+
+        assert_eq!(
+            canonicalize_calls, 0,
+            "regular subdirectories must derive canonical_path from parent without calling canonicalize"
+        );
+        for name in ["alpha", "beta", "gamma", "delta"] {
+            let entry = entries
+                .iter()
+                .find(|e| e.name == name)
+                .expect("regular subdir present");
+            assert!(entry.is_dir);
+            assert!(!entry.is_symlink_cycle);
+            assert_eq!(
+                entry.canonical_path,
+                Some(std::fs::canonicalize(root.join(name)).unwrap())
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let nested_parent = root.join("alpha");
+            let nested_child = nested_parent.join("child");
+            std::fs::create_dir(&nested_child).unwrap();
+            symlink(&nested_parent, nested_child.join("cycle-to-alpha")).unwrap();
+            symlink(root.join("beta"), root.join("link-to-beta")).unwrap();
+
+            // Root scan should only call canonicalize for the single symlink entry, not regular subdirs.
+            let mut root_calls = 0usize;
+            let root_entries = scan_directory_with(root, Some(&root_canon), &[], |p| {
+                root_calls += 1;
+                std::fs::canonicalize(p)
+            })
+            .unwrap();
+            assert_eq!(root_calls, 1);
+
+            let mut tree = FolderTreeState::default();
+            tree.set_root(root.to_path_buf(), true);
+            assert!(tree.apply_scan_result(
+                root.to_path_buf(),
+                Some(root_canon.clone()),
+                tree.scan_gen,
+                Ok(root_entries),
+            ));
+
+            assert!(tree.toggle_expand(&nested_parent));
+            let alpha_entries = scan_directory(
+                &nested_parent,
+                &tree.ancestor_canonicals_for(&nested_parent),
+            )
+            .unwrap();
+            assert!(tree.apply_scan_result(
+                nested_parent.clone(),
+                None,
+                tree.scan_gen,
+                Ok(alpha_entries),
+            ));
+
+            assert!(tree.toggle_expand(&nested_child));
+            let child_ancestors = tree.ancestor_canonicals_for(&nested_child);
+            assert!(
+                child_ancestors.contains(&std::fs::canonicalize(&nested_parent).unwrap()),
+                "derived canonical_path on regular ancestor subdir must be included in ancestor_canonicals_for"
+            );
+            let child_entries = scan_directory(&nested_child, &child_ancestors).unwrap();
+            let cycle_entry = child_entries
+                .iter()
+                .find(|e| e.name == "cycle-to-alpha")
+                .expect("cycle symlink present");
+            assert!(cycle_entry.is_dir);
+            assert!(
+                cycle_entry.is_symlink_cycle,
+                "symlink pointing to regular ancestor subdirectory must be flagged as a cycle"
+            );
+        }
     }
 }
