@@ -30824,6 +30824,19 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         }
     }
 
+    fn make_a11y_test_release() -> updater::ReleaseInfo {
+        updater::ReleaseInfo {
+            version: "9.9.9".to_owned(),
+            tag: "v9.9.9".to_owned(),
+            notes: "Release notes".to_owned(),
+            html_url: "https://example.com/releases/v9.9.9".to_owned(),
+            asset_name: "mdx.zip".to_owned(),
+            download_url: "https://example.com/mdx.zip".to_owned(),
+            checksum_url: None,
+            asset_size: Some(1024),
+        }
+    }
+
     fn collect_a11y_nodes<'a>(node: &'a serde_json::Value, out: &mut Vec<&'a serde_json::Value>) {
         out.push(node);
         if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
@@ -31234,6 +31247,393 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         )
         .expect("mermaid error banner");
         assert_eq!(mermaid_err["role"], "alert");
+    }
+
+    #[test]
+    fn updater_dialog_footer_buttons_and_close_restore_focus_and_guard_restarting() {
+        let mut rt = runtime();
+        let release = make_a11y_test_release();
+
+        // 1. ConfirmUpdate: update-confirm-later
+        rt.update(|s, _| {
+            s.updater.phase = updater::UpdatePhase::Available(release.clone());
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "update-indicator");
+        assert_eq!(
+            rt.state.updater.dialog,
+            Some(updater::UpdateDialogKind::ConfirmUpdate)
+        );
+        click(&mut rt, "update-confirm-later");
+        assert_eq!(rt.state.updater.dialog, None);
+        assert!(
+            !rt.state
+                .overlay_focus_stack
+                .iter()
+                .any(|e| e.kind == OverlayKind::UpdaterDialog)
+        );
+        assert_eq!(focused_key(&rt).as_deref(), Some("update-indicator"));
+
+        // 2. ConfirmUpdate: update-confirm-start
+        click(&mut rt, "update-indicator");
+        click(&mut rt, "update-confirm-start");
+        assert_eq!(rt.state.updater.dialog, None);
+        assert!(matches!(
+            rt.state.updater.phase,
+            updater::UpdatePhase::Downloading { .. }
+        ));
+        assert!(
+            !rt.state
+                .overlay_focus_stack
+                .iter()
+                .any(|e| e.kind == OverlayKind::UpdaterDialog)
+        );
+        assert_eq!(focused_key(&rt).as_deref(), Some("update-indicator"));
+
+        // 3. Downloading: update-download-hide
+        click(&mut rt, "update-indicator");
+        assert_eq!(
+            rt.state.updater.dialog,
+            Some(updater::UpdateDialogKind::Downloading)
+        );
+        click(&mut rt, "update-download-hide");
+        assert_eq!(rt.state.updater.dialog, None);
+        assert!(
+            !rt.state
+                .overlay_focus_stack
+                .iter()
+                .any(|e| e.kind == OverlayKind::UpdaterDialog)
+        );
+        assert_eq!(focused_key(&rt).as_deref(), Some("update-indicator"));
+
+        // 4. Downloading: update-download-cancel
+        click(&mut rt, "update-indicator");
+        click(&mut rt, "update-download-cancel");
+        assert_eq!(rt.state.updater.dialog, None);
+        assert!(matches!(
+            rt.state.updater.phase,
+            updater::UpdatePhase::Available(_)
+        ));
+        assert!(
+            !rt.state
+                .overlay_focus_stack
+                .iter()
+                .any(|e| e.kind == OverlayKind::UpdaterDialog)
+        );
+        assert_eq!(focused_key(&rt).as_deref(), Some("update-indicator"));
+
+        // 5. ConfirmRestart: update-restart-later
+        rt.update(|s, _| {
+            s.updater.set_ready_for_test(release.clone());
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "update-indicator");
+        assert_eq!(
+            rt.state.updater.dialog,
+            Some(updater::UpdateDialogKind::ConfirmRestart)
+        );
+        click(&mut rt, "update-restart-later");
+        assert_eq!(rt.state.updater.dialog, None);
+        assert!(
+            !rt.state
+                .overlay_focus_stack
+                .iter()
+                .any(|e| e.kind == OverlayKind::UpdaterDialog)
+        );
+        assert_eq!(focused_key(&rt).as_deref(), Some("update-indicator"));
+
+        // 6. ConfirmRestart while Restarting must NOT close dialog or restore focus.
+        click(&mut rt, "update-indicator");
+        rt.update(|s, tx| {
+            s.updater.phase = updater::UpdatePhase::Restarting {
+                release: release.clone(),
+            };
+            tx.focus("update-confirm-restart", true);
+        });
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, tx| s.close_updater_dialog(tx));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.updater.dialog,
+            Some(updater::UpdateDialogKind::ConfirmRestart)
+        );
+        assert_ne!(focused_key(&rt).as_deref(), Some("update-indicator"));
+
+        // 7. Error: update-error-close and update-error-retry
+        rt.update(|s, _| {
+            s.updater.dialog = None;
+            s.clear_overlay_focus(OverlayKind::UpdaterDialog);
+            s.updater.phase = updater::UpdatePhase::Failed {
+                release: release.clone(),
+                error: updater::UpdateError::from_download_error("network error".to_owned()),
+            };
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "update-indicator");
+        assert_eq!(
+            rt.state.updater.dialog,
+            Some(updater::UpdateDialogKind::Error)
+        );
+        click(&mut rt, "update-error-close");
+        assert_eq!(rt.state.updater.dialog, None);
+        assert!(
+            !rt.state
+                .overlay_focus_stack
+                .iter()
+                .any(|e| e.kind == OverlayKind::UpdaterDialog)
+        );
+        assert_eq!(focused_key(&rt).as_deref(), Some("update-indicator"));
+
+        click(&mut rt, "update-indicator");
+        click(&mut rt, "update-error-retry");
+        assert_eq!(rt.state.updater.dialog, None);
+        assert!(matches!(
+            rt.state.updater.phase,
+            updater::UpdatePhase::Downloading { .. }
+        ));
+        assert!(
+            !rt.state
+                .overlay_focus_stack
+                .iter()
+                .any(|e| e.kind == OverlayKind::UpdaterDialog)
+        );
+        assert_eq!(focused_key(&rt).as_deref(), Some("update-indicator"));
+    }
+
+    #[test]
+    fn recovery_prompt_accept_and_discard_restore_overlay_focus() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new("# Draft\n".to_owned(), DocumentOrigin::Untitled),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        // 1. Accept restores recorded overlay focus trigger.
+        rt.update(|s, _| {
+            s.push_overlay_focus(OverlayKind::RecoveryPrompt, "outline-toggle", true);
+            s.recovery_prompt = Some(RecoveryPromptState {
+                recovered_tabs: vec![],
+                conflicts: vec![],
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "recovery-prompt-accept");
+        assert!(rt.state.recovery_prompt.is_none());
+        assert!(
+            !rt.state
+                .overlay_focus_stack
+                .iter()
+                .any(|e| e.kind == OverlayKind::RecoveryPrompt)
+        );
+        assert_eq!(focused_key(&rt).as_deref(), Some("outline-toggle"));
+
+        // 2. Discard with no recorded trigger restores focus to a valid fallback target.
+        rt.update(|s, tx| {
+            tx.focus("recovery-prompt-discard", true);
+            s.recovery_prompt = Some(RecoveryPromptState {
+                recovered_tabs: vec![],
+                conflicts: vec![],
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "recovery-prompt-discard");
+        assert!(rt.state.recovery_prompt.is_none());
+        assert!(
+            !rt.state
+                .overlay_focus_stack
+                .iter()
+                .any(|e| e.kind == OverlayKind::RecoveryPrompt)
+        );
+        let restored = focused_key(&rt);
+        assert!(
+            restored.is_some() && restored.as_deref() != Some("recovery-prompt-discard"),
+            "discarding recovery prompt must restore focus to a valid target, got {restored:?}"
+        );
+    }
+
+    #[test]
+    fn update_indicator_activates_on_enter_and_space() {
+        let mut rt = runtime();
+        let release = make_a11y_test_release();
+        rt.update(|s, _| {
+            s.updater.phase = updater::UpdatePhase::Available(release);
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let indicator = element_info(&rt, "update-indicator");
+        assert_eq!(indicator.role, "button");
+        assert!(indicator.focusable);
+        assert!(
+            indicator.rect[2] >= 26.0 - 0.1 && indicator.rect[3] >= 26.0 - 0.1,
+            "update-indicator must keep 26x26 size, got {:?}",
+            indicator.rect
+        );
+
+        // Focus update-indicator and activate with Enter.
+        rt.update(|_, tx| tx.focus("update-indicator", true));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("update-indicator"));
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.updater.dialog,
+            Some(updater::UpdateDialogKind::ConfirmUpdate)
+        );
+
+        // Dismiss dialog, focus returns to update-indicator, then activate with Space.
+        click(&mut rt, "update-confirm-later");
+        assert_eq!(rt.state.updater.dialog, None);
+        assert_eq!(focused_key(&rt).as_deref(), Some("update-indicator"));
+        rt.key(KeyEvent {
+            key: Key::Text(" ".to_owned()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.updater.dialog,
+            Some(updater::UpdateDialogKind::ConfirmUpdate)
+        );
+    }
+
+    #[test]
+    fn files_toolbar_buttons_meet_min_target_size_and_fit_at_min_sidebar_width() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("readme.md"), "# Hello\n").expect("write md");
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.sidebar_open = true;
+            s.sidebar_mode = crate::folder_tree::SidebarMode::Files;
+            s.outline_width = OUTLINE_MIN_WIDTH;
+            s.folder_tree.set_root(dir.path().to_path_buf(), true);
+        });
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let panel = element_info(&rt, "outline-panel");
+        let keys = [
+            "files-new-file",
+            "files-toggle-all",
+            "files-refresh",
+            "files-open-folder",
+        ];
+        let infos: Vec<rune::ElementInfo> = keys.iter().map(|k| element_info(&rt, k)).collect();
+        for (key, info) in keys.iter().zip(&infos) {
+            assert!(
+                info.rect[2] >= crate::ui::MIN_TARGET_SIZE - 0.1
+                    && info.rect[3] >= crate::ui::MIN_TARGET_SIZE - 0.1,
+                "{key} must be at least 24x24px, got {:?}",
+                info.rect
+            );
+            assert!(
+                info.rect[0] + info.rect[2] <= panel.rect[0] + panel.rect[2] + 0.5,
+                "{key} overflows outline-panel at OUTLINE_MIN_WIDTH: button={:?}, panel={:?}",
+                info.rect,
+                panel.rect
+            );
+        }
+        for pair in infos.windows(2) {
+            let gap = pair[1].rect[0] - (pair[0].rect[0] + pair[0].rect[2]);
+            assert!(
+                gap >= 3.9,
+                "adjacent files toolbar buttons must have >= 4px gap without overlap, got {gap:.2} ({:?} vs {:?})",
+                pair[0].rect,
+                pair[1].rect
+            );
+        }
+    }
+
+    #[test]
+    fn sidebar_header_resize_buttons_step_clamp_disable_and_persist() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.load_config(cfg_path.clone(), None);
+            s.appearance.language = Language::En;
+            s.sidebar_open = true;
+        });
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let body_w = element_info(&rt, "document-body").rect[2];
+        let max_w = outline_max_width(body_w);
+
+        let narrow = element_info(&rt, "outline-resize-narrow");
+        let widen = element_info(&rt, "outline-resize-widen");
+        assert_eq!(narrow.label.as_deref(), Some("Narrow sidebar"));
+        assert_eq!(widen.label.as_deref(), Some("Widen sidebar"));
+        assert!(
+            narrow.rect[2] >= crate::ui::MIN_TARGET_SIZE - 0.1
+                && narrow.rect[3] >= crate::ui::MIN_TARGET_SIZE - 0.1,
+            "outline-resize-narrow must be >= 24x24px, got {:?}",
+            narrow.rect
+        );
+        assert!(
+            widen.rect[2] >= crate::ui::MIN_TARGET_SIZE - 0.1
+                && widen.rect[3] >= crate::ui::MIN_TARGET_SIZE - 0.1,
+            "outline-resize-widen must be >= 24x24px, got {:?}",
+            widen.rect
+        );
+        assert!(narrow.focusable);
+        assert!(widen.focusable);
+
+        // Single-clicking widen increases width by OUTLINE_KEY_STEP_LARGE and persists config.
+        let initial_w = rt.state.outline_width;
+        let expected_widened = clamp_outline_width(initial_w + OUTLINE_KEY_STEP_LARGE, body_w);
+        click(&mut rt, "outline-resize-widen");
+        assert_eq!(rt.state.outline_width, expected_widened);
+        rt.state.flush_config_sync();
+        let saved = settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("saved outline width");
+        assert_eq!(saved.outline_width, expected_widened);
+
+        // Single-clicking narrow decreases width by OUTLINE_KEY_STEP_LARGE.
+        let widened_w = rt.state.outline_width;
+        click(&mut rt, "outline-resize-narrow");
+        assert_eq!(
+            rt.state.outline_width,
+            clamp_outline_width(widened_w - OUTLINE_KEY_STEP_LARGE, body_w)
+        );
+
+        // Narrow to minimum bound and verify narrow button is disabled.
+        for _ in 0..10 {
+            if rt.state.outline_width <= OUTLINE_MIN_WIDTH + 0.01 {
+                break;
+            }
+            click(&mut rt, "outline-resize-narrow");
+        }
+        assert_eq!(rt.state.outline_width, OUTLINE_MIN_WIDTH);
+        assert!(
+            !element_info(&rt, "outline-resize-narrow").focusable,
+            "outline-resize-narrow must be disabled at OUTLINE_MIN_WIDTH"
+        );
+        assert!(element_info(&rt, "outline-resize-widen").focusable);
+
+        // Widen to maximum bound and verify widen button is disabled.
+        for _ in 0..15 {
+            if rt.state.outline_width >= max_w - 0.01 {
+                break;
+            }
+            click(&mut rt, "outline-resize-widen");
+        }
+        assert_eq!(rt.state.outline_width, max_w);
+        assert!(
+            !element_info(&rt, "outline-resize-widen").focusable,
+            "outline-resize-widen must be disabled at outline_max_width(body_w)"
+        );
+        assert!(element_info(&rt, "outline-resize-narrow").focusable);
     }
 
     #[test]

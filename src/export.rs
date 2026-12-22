@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use pulldown_cmark::{CowStr, Event, HeadingLevel, Parser, Tag, TagEnd, html};
+use pulldown_cmark::{CodeBlockKind, CowStr, Event, HeadingLevel, Parser, Tag, TagEnd, html};
 
 use crate::app::{State, file_name};
 use crate::doc_store::FingerprintSnapshot;
@@ -277,8 +277,10 @@ pub(crate) fn render_markdown_to_html_document(
         processed_events.extend(active.inner_events);
     }
 
+    let accessible_events = enhance_export_accessibility(processed_events);
+
     let mut body_html = String::new();
-    html::push_html(&mut body_html, processed_events.into_iter());
+    html::push_html(&mut body_html, accessible_events.into_iter());
 
     let outline_html = if options.include_outline && !headings.is_empty() {
         render_outline_nav(&headings, options.lang)
@@ -327,6 +329,80 @@ pub(crate) fn render_markdown_to_html_document(
     }
 }
 
+fn task_item_plain_text(remaining_events: &[Event<'_>]) -> String {
+    let mut raw = String::new();
+    for event in remaining_events {
+        match event {
+            Event::Start(Tag::List(_) | Tag::CodeBlock(_)) | Event::End(TagEnd::Item) => break,
+            Event::Text(t) | Event::Code(t) => raw.push_str(t),
+            Event::SoftBreak | Event::HardBreak | Event::End(TagEnd::Paragraph) => raw.push(' '),
+            _ => {}
+        }
+    }
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn enhance_export_accessibility<'a>(events: Vec<Event<'a>>) -> Vec<Event<'a>> {
+    let mut labels: Vec<Option<String>> = vec![None; events.len()];
+    for (idx, event) in events.iter().enumerate() {
+        if matches!(event, Event::TaskListMarker(_)) {
+            let text = task_item_plain_text(&events[idx + 1..]);
+            let label = if text.is_empty() {
+                "Task item".to_owned()
+            } else {
+                text
+            };
+            labels[idx] = Some(label);
+        }
+    }
+
+    let mut out = Vec::with_capacity(events.len());
+    for (idx, event) in events.into_iter().enumerate() {
+        match event {
+            Event::TaskListMarker(checked) => {
+                let label = labels[idx].as_deref().unwrap_or("Task item");
+                let escaped_label = escape_html(label);
+                let input_html = if checked {
+                    format!(
+                        "<input disabled=\"\" type=\"checkbox\" checked=\"\" aria-label=\"{escaped_label}\"/>"
+                    )
+                } else {
+                    format!(
+                        "<input disabled=\"\" type=\"checkbox\" aria-label=\"{escaped_label}\"/>"
+                    )
+                };
+                out.push(Event::InlineHtml(CowStr::from(input_html)));
+            }
+            Event::Start(Tag::CodeBlock(kind)) => {
+                let open_html = match kind {
+                    CodeBlockKind::Fenced(info) => {
+                        let lang = info
+                            .trim()
+                            .split([' ', '\t', ','])
+                            .next()
+                            .unwrap_or_default();
+                        if lang.is_empty() {
+                            "<pre tabindex=\"0\"><code>".to_owned()
+                        } else {
+                            format!(
+                                "<pre tabindex=\"0\"><code class=\"language-{}\">",
+                                escape_html(lang)
+                            )
+                        }
+                    }
+                    CodeBlockKind::Indented => "<pre tabindex=\"0\"><code>".to_owned(),
+                };
+                out.push(Event::Html(CowStr::from(open_html)));
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                out.push(Event::Html(CowStr::from("</code></pre>\n")));
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn render_outline_nav(headings: &[OutlineHeading], lang: Language) -> String {
     let t = strings(lang);
     let mut out = String::new();
@@ -335,7 +411,7 @@ fn render_outline_nav(headings: &[OutlineHeading], lang: Language) -> String {
         escape_html(t.outline_minimap)
     ));
     out.push_str(&format!(
-        "      <div class=\"mdx-outline-title\">{}</div>\n",
+        "      <h2 class=\"mdx-outline-title\">{}</h2>\n",
         escape_html(t.outline)
     ));
     out.push_str("      <ul>\n");
@@ -430,7 +506,7 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
       letter-spacing: 0.04em;
       text-transform: uppercase;
       color: var(--mdx-fg-muted);
-      margin-bottom: 8px;
+      margin: 0 0 8px;
     }}
     .mdx-outline ul {{
       list-style: none;
@@ -487,7 +563,7 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
     .mdx-prose li {{
       margin: 4px 0;
     }}
-    .mdx-prose li > input[type="checkbox"] {{
+    .mdx-prose li input[type="checkbox"] {{
       margin-right: 8px;
       vertical-align: middle;
     }}
@@ -515,6 +591,10 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
       border-radius: 8px;
       overflow-x: auto;
       line-height: 1.55;
+    }}
+    .mdx-prose pre:focus-visible {{
+      outline: 2px solid var(--mdx-link);
+      outline-offset: 2px;
     }}
     .mdx-prose pre code {{
       background: transparent;
@@ -552,7 +632,7 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
       border-radius: 6px;
     }}
     .mdx-prose del {{
-      opacity: 0.72;
+      color: var(--mdx-fg-muted);
     }}
     @page {{
       margin: 18mm 16mm;
@@ -1251,12 +1331,117 @@ mod tests {
             assert!(
                 rendered
                     .html
-                    .contains("<pre><code class=\"language-rust\">")
+                    .contains("<pre tabindex=\"0\"><code class=\"language-rust\">")
             );
             // Must be completely offline with no external stylesheet or font URLs.
             assert!(!rendered.html.contains("http://"));
             assert!(!rendered.html.contains("https://"));
         }
+    }
+
+    #[test]
+    fn strikethrough_uses_muted_color_instead_of_opacity() {
+        let md = "> ~~Deprecated quote~~\n\n~~Deprecated prose~~\n";
+        for dark in [false, true] {
+            let opts = HtmlExportOptions::new("Contrast", dark, Language::En, None, None);
+            let rendered = render_markdown_to_html_document(md, &opts);
+
+            assert!(
+                rendered
+                    .html
+                    .contains(".mdx-prose del {\n      color: var(--mdx-fg-muted);\n    }")
+            );
+            assert!(!rendered.html.contains("opacity: 0.72"));
+            assert!(rendered.html.contains("<del>Deprecated quote</del>"));
+        }
+    }
+
+    #[test]
+    fn task_list_checkboxes_have_accessible_escaped_labels_and_nested_isolation() {
+        let md = concat!(
+            "- [x] Ship \"v2\" & a < b > c\n",
+            "- [ ] Parent task\n",
+            "  - [x] Nested child task\n",
+            "- [ ] \n\n",
+            "- [ ] Loose item with `code`\n\n",
+            "- [x] Second loose item\n",
+        );
+        let opts = HtmlExportOptions::new("Tasks", false, Language::En, None, None);
+        let rendered = render_markdown_to_html_document(md, &opts);
+
+        assert!(rendered.html.contains(
+            "<input disabled=\"\" type=\"checkbox\" checked=\"\" aria-label=\"Ship &quot;v2&quot; &amp; a &lt; b &gt; c\"/>"
+        ));
+        assert!(
+            rendered
+                .html
+                .contains("<input disabled=\"\" type=\"checkbox\" aria-label=\"Parent task\"/>")
+        );
+        assert!(rendered.html.contains(
+            "<input disabled=\"\" type=\"checkbox\" checked=\"\" aria-label=\"Nested child task\"/>"
+        ));
+        assert!(
+            rendered
+                .html
+                .contains("<input disabled=\"\" type=\"checkbox\" aria-label=\"Task item\"/>")
+        );
+        assert!(rendered.html.contains(
+            "<input disabled=\"\" type=\"checkbox\" aria-label=\"Loose item with code\"/>"
+        ));
+        assert!(rendered.html.contains(
+            "<input disabled=\"\" type=\"checkbox\" checked=\"\" aria-label=\"Second loose item\"/>"
+        ));
+        assert!(
+            rendered
+                .html
+                .contains(".mdx-prose li input[type=\"checkbox\"] {")
+        );
+        assert!(
+            !rendered
+                .html
+                .contains(".mdx-prose li > input[type=\"checkbox\"]")
+        );
+    }
+
+    #[test]
+    fn code_blocks_are_keyboard_focusable_and_escape_html_content() {
+        let md = concat!(
+            "```rust\nlet html = \"<pre>raw</pre>\";\n```\n\n",
+            "```\nplain fenced\n```\n\n",
+            "    indented <pre>block</pre>\n",
+        );
+        let opts = HtmlExportOptions::new("Code", false, Language::En, None, None);
+        let rendered = render_markdown_to_html_document(md, &opts);
+
+        assert!(rendered.html.contains(
+            "<pre tabindex=\"0\"><code class=\"language-rust\">let html = \"&lt;pre&gt;raw&lt;/pre&gt;\";\n</code></pre>"
+        ));
+        assert!(
+            rendered
+                .html
+                .contains("<pre tabindex=\"0\"><code>plain fenced\n</code></pre>")
+        );
+        assert!(rendered.html.contains(
+            "<pre tabindex=\"0\"><code>indented &lt;pre&gt;block&lt;/pre&gt;\n</code></pre>"
+        ));
+        assert!(rendered.html.contains(
+            ".mdx-prose pre:focus-visible {\n      outline: 2px solid var(--mdx-link);\n      outline-offset: 2px;\n    }"
+        ));
+    }
+
+    #[test]
+    fn outline_title_uses_semantic_h2_heading_with_reset_top_margin() {
+        let md = "# Section One\n\nBody.\n";
+        let opts = HtmlExportOptions::new("Outline", false, Language::En, None, None);
+        let rendered = render_markdown_to_html_document(md, &opts);
+
+        assert!(
+            rendered
+                .html
+                .contains("<h2 class=\"mdx-outline-title\">Outline</h2>")
+        );
+        assert!(!rendered.html.contains("<div class=\"mdx-outline-title\">"));
+        assert!(rendered.html.contains("margin: 0 0 8px;"));
     }
 
     #[test]
