@@ -28273,6 +28273,112 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn link_popover_caches_target_check_across_idle_frames() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let index_path = dir.path().join("index.md");
+        let guide_path = dir.path().join("guide.md");
+        let notes_path = dir.path().join("notes.md");
+        let other_dir = tempfile::tempdir().expect("other tempdir");
+        let other_index_path = other_dir.path().join("index.md");
+        std::fs::write(&index_path, "Open [Guide](guide.md) here.\n").expect("write index");
+        std::fs::write(&guide_path, "# Guide Page\n").expect("write guide");
+        std::fs::write(&notes_path, "# Notes Page\n").expect("write notes");
+        std::fs::write(&other_index_path, "# Other\n").expect("write other index");
+
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &index_path));
+        rt.frame(0.0);
+
+        let block_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            doc.focus_rich_block(block_id, None);
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(block_id)
+            {
+                edit.set_selection(5, 10);
+                edit.focused = true;
+            }
+            doc.open_link_popover(block_id, None, tx);
+        });
+        // First frame populates the cache for guide.md.
+        rt.frame(1.0 / 60.0);
+        assert!(
+            element_info(&rt, "link-open").focusable,
+            "link-open should be enabled for valid relative .md link"
+        );
+
+        // Repeated idle frames with unchanged URL and document path must not canonicalize again.
+        let count_after_first = windows::canonicalize_count_on_current_thread();
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            count_after_first,
+            "idle frames with unchanged relative .md URL should not call canonicalize_path"
+        );
+        assert!(element_info(&rt, "link-open").focusable);
+
+        // Editing the URL to an invalid target updates link-open enablement.
+        rt.update(|s, _| {
+            let lp = s
+                .active_document_mut()
+                .unwrap()
+                .link_popover
+                .as_mut()
+                .unwrap();
+            lp.url_edit = rune::TextEdit::new("missing.md".to_owned());
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            !element_info(&rt, "link-open").focusable,
+            "link-open should be disabled for missing relative .md link"
+        );
+
+        // Editing the URL to another valid relative .md link recomputes once, then caches again.
+        let count_before_notes = windows::canonicalize_count_on_current_thread();
+        rt.update(|s, _| {
+            let lp = s
+                .active_document_mut()
+                .unwrap()
+                .link_popover
+                .as_mut()
+                .unwrap();
+            lp.url_edit = rune::TextEdit::new("notes.md".to_owned());
+        });
+        rt.frame(1.0 / 60.0);
+        let count_after_notes = windows::canonicalize_count_on_current_thread();
+        assert_eq!(
+            count_after_notes,
+            count_before_notes + 1,
+            "changing to another valid relative .md link should canonicalize once"
+        );
+        assert!(
+            element_info(&rt, "link-open").focusable,
+            "link-open should be enabled for valid notes.md link"
+        );
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            count_after_notes,
+            "subsequent idle frames after URL update should not call canonicalize_path"
+        );
+
+        // Changing the active document path (e.g. Save As) invalidates the cache.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.origin = DocumentOrigin::File(other_index_path.clone());
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            !element_info(&rt, "link-open").focusable,
+            "link-open should be disabled after moving document to directory without notes.md"
+        );
+    }
+
+    #[test]
     fn cmd_click_opens_relative_markdown_links_without_focusing_unfocused_blocks() {
         let dir = tempfile::tempdir().expect("tempdir");
         let index_path = dir.path().join("index.md");
