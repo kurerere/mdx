@@ -2,19 +2,15 @@ name: CI
 
 on:
   push:
-    branches: [main]
-  pull_request:
-    branches: [main]
-  schedule:
-    - cron: "0 6 * * 1"
+    branches: ["**"]
   workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.head.ref || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_INCREMENTAL: "0"
@@ -33,7 +29,6 @@ jobs:
 
   linux:
     name: Linux check & test
-    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -67,7 +62,6 @@ jobs:
 
   windows:
     name: Windows check & test
-    if: github.event_name != 'schedule'
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -89,7 +83,6 @@ jobs:
 
   macos:
     name: macOS check & test
-    if: github.event_name != 'schedule'
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
