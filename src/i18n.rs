@@ -434,6 +434,14 @@ pub struct Strings {
     pub save_conflict_overwrite: &'static str,
     pub save_conflict_reload: &'static str,
     pub save_conflict_save_as: &'static str,
+    pub save_conflict_diff_unified: &'static str,
+    pub save_conflict_diff_side_by_side: &'static str,
+    pub save_conflict_diff_disk: &'static str,
+    pub save_conflict_diff_memory: &'static str,
+    pub save_conflict_diff_truncated: &'static str,
+    pub save_conflict_diff_non_utf8: &'static str,
+    pub save_conflict_diff_unreadable: &'static str,
+    pub save_conflict_diff_identical: &'static str,
     pub external_change_notice: &'static str,
     pub reload_skipped_notice: &'static str,
     pub reload_retry_action: &'static str,
@@ -724,6 +732,14 @@ pub static ZH: Strings = Strings {
     save_conflict_overwrite: "覆盖磁盘文件",
     save_conflict_reload: "从磁盘重新加载",
     save_conflict_save_as: "另存为…",
+    save_conflict_diff_unified: "合并视图",
+    save_conflict_diff_side_by_side: "并排对比",
+    save_conflict_diff_disk: "磁盘版本",
+    save_conflict_diff_memory: "当前编辑",
+    save_conflict_diff_truncated: "文件较大，仅展示部分差异",
+    save_conflict_diff_non_utf8: "磁盘文件包含非 UTF-8 内容，无法显示文本差异预览。",
+    save_conflict_diff_unreadable: "无法读取磁盘文件内容以生成差异预览。",
+    save_conflict_diff_identical: "磁盘版本与当前编辑内容无文本行差异。",
     external_change_notice: "该文件已在外部被修改，保存前请选择如何处理。",
     reload_skipped_notice: "重新加载未应用，因为加载期间发生了本地编辑或模式切换。",
     reload_retry_action: "重试重新加载",
@@ -1014,6 +1030,14 @@ pub static EN: Strings = Strings {
     save_conflict_overwrite: "Overwrite",
     save_conflict_reload: "Reload from disk",
     save_conflict_save_as: "Save As…",
+    save_conflict_diff_unified: "Unified",
+    save_conflict_diff_side_by_side: "Side by side",
+    save_conflict_diff_disk: "On disk",
+    save_conflict_diff_memory: "In editor",
+    save_conflict_diff_truncated: "Preview truncated for large file",
+    save_conflict_diff_non_utf8: "Disk file is not valid UTF-8; text diff preview is unavailable.",
+    save_conflict_diff_unreadable: "Unable to read disk file for diff preview.",
+    save_conflict_diff_identical: "No line differences between disk and editor content.",
     external_change_notice: "This file changed on disk outside mdx.",
     reload_skipped_notice: "Reload was skipped because local edits or a mode switch occurred.",
     reload_retry_action: "Retry reload",
@@ -1629,6 +1653,13 @@ pub fn save_conflict_description(lang: Language, name: &str) -> String {
         Language::En => format!(
             "\"{name}\" has been modified on disk by another program. Overwriting will replace those changes. Choose to overwrite, reload from disk, or save to a different file."
         ),
+    }
+}
+
+pub fn save_conflict_diff_skipped_lines(lang: Language, count: usize) -> String {
+    match lang {
+        Language::Zh => format!("··· 省略 {count} 行未更改内容 ···"),
+        Language::En => format!("··· {count} unchanged lines ···"),
     }
 }
 

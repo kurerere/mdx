@@ -794,6 +794,7 @@ pub(crate) fn handle_window_close(s: &mut State, tx: &mut Tx) {
         }
     }
 
+    s.reconcile_file_watcher();
     s.persist_config();
     if s.open_window_count() == 0 {
         tx.quit();
