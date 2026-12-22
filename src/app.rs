@@ -3579,13 +3579,25 @@ impl State {
 
         let mut folder_refreshed = false;
         if self.sidebar_mode == SidebarMode::Files {
-            let path_matches_dir = |dir: &Path, dir_canon: Option<&Path>| -> bool {
-                paths.iter().any(|p| {
-                    p == dir
-                        || p.parent() == Some(dir)
-                        || dir_canon.is_some_and(|dc| p == dc || p.parent() == Some(dc))
-                })
-            };
+            let mut internal_paths: Vec<PathBuf> = Vec::new();
+            if let Some(cfg_path) = self.config_path.as_deref() {
+                for p in [
+                    cfg_path.to_path_buf(),
+                    session::session_manifest_path(cfg_path),
+                    session::recovery_dir_path(cfg_path),
+                ] {
+                    if let Some(canon) = crate::windows::canonicalize_path(&p)
+                        && canon != p
+                    {
+                        internal_paths.push(canon);
+                    }
+                    internal_paths.push(p);
+                }
+            }
+            let dir_needs_refresh =
+                |tree: &FolderTreeState, dir: &Path, dir_canon: Option<&Path>| -> bool {
+                    folder_dir_needs_refresh(tree, dir, dir_canon, &paths, &internal_paths)
+                };
 
             let mut windows_to_refresh: Vec<String> = Vec::new();
             if self.is_window_open(&self.loaded_window) && self.sidebar_open {
@@ -3594,12 +3606,12 @@ impl State {
                     .folder_tree
                     .root
                     .as_deref()
-                    .is_some_and(|r| path_matches_dir(r, root_canon));
+                    .is_some_and(|r| dir_needs_refresh(&self.folder_tree, r, root_canon));
                 let expanded_match = self
                     .folder_tree
                     .expanded
                     .iter()
-                    .any(|d| path_matches_dir(d, None));
+                    .any(|d| dir_needs_refresh(&self.folder_tree, d, None));
                 if root_match || expanded_match {
                     windows_to_refresh.push(self.loaded_window.clone());
                 }
@@ -3613,12 +3625,12 @@ impl State {
                     .folder_tree
                     .root
                     .as_deref()
-                    .is_some_and(|r| path_matches_dir(r, root_canon));
+                    .is_some_and(|r| dir_needs_refresh(&slot.folder_tree, r, root_canon));
                 let expanded_match = slot
                     .folder_tree
                     .expanded
                     .iter()
-                    .any(|d| path_matches_dir(d, None));
+                    .any(|d| dir_needs_refresh(&slot.folder_tree, d, None));
                 if root_match || expanded_match {
                     windows_to_refresh.push(key.clone());
                 }
@@ -7385,4 +7397,70 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         || source_metadata_changed
         || default_editor_changed
         || updater_changed
+}
+
+fn is_mdx_temp_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            (name.starts_with(".mdx-save-")
+                || name.starts_with(".mdx-cfg-")
+                || name.starts_with(".mdx-session-")
+                || name.starts_with(".mdx-recovery-"))
+                && name.ends_with(".tmp")
+        })
+}
+
+fn folder_dir_needs_refresh(
+    tree: &FolderTreeState,
+    dir: &Path,
+    dir_canon: Option<&Path>,
+    paths: &[PathBuf],
+    internal_paths: &[PathBuf],
+) -> bool {
+    for p in paths {
+        let is_dir_self = p == dir || dir_canon.is_some_and(|dc| p == dc);
+        let is_direct_child =
+            p.parent() == Some(dir) || dir_canon.is_some_and(|dc| p.parent() == Some(dc));
+        if !is_dir_self && !is_direct_child {
+            continue;
+        }
+        if is_dir_self {
+            return true;
+        }
+        if is_mdx_temp_file(p) {
+            continue;
+        }
+        if internal_paths.iter().any(|internal| p == internal) {
+            continue;
+        }
+        let Some(crate::folder_tree::DirScanState::Loaded(entries)) = tree.entries.get(dir) else {
+            return true;
+        };
+        let existing = p.file_name().and_then(|name| {
+            entries
+                .iter()
+                .find(|entry| entry.path.file_name() == Some(name))
+        });
+        match (existing, std::fs::symlink_metadata(p)) {
+            // New entry appeared on disk that is not in the cached listing.
+            (None, Ok(_)) => return true,
+            // Transient file created and already removed/renamed before debounce flushed.
+            (None, Err(_)) => {}
+            // Previously listed entry was removed or renamed away.
+            (Some(_), Err(_)) => return true,
+            // Existing entry still exists: only rescan if its file/dir kind changed.
+            (Some(entry), Ok(sym_meta)) => {
+                let current_is_dir = if sym_meta.file_type().is_symlink() {
+                    std::fs::metadata(p).is_ok_and(|m| m.is_dir())
+                } else {
+                    sym_meta.is_dir()
+                };
+                if current_is_dir != entry.is_dir {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }

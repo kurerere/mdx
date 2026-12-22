@@ -35917,7 +35917,9 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         );
         assert_eq!(dirty_doc.edit.text, "local dirty edit\n");
 
-        // 3. Self-save suppression: overwrite dirty tab, drain watcher event, verify no spurious notice.
+        // 3. Self-save suppression: overwrite dirty tab, drain watcher event, verify no spurious notice
+        //    and no redundant folder tree scan for an already-listed file.
+        let folder_jobs_before_self_save = s.folder_scan_worker.jobs_completed();
         assert!(
             enqueue_document_save_for_tab_with_options(
                 &mut s,
@@ -35929,11 +35931,24 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         );
         s.doc_save_worker.flush();
         assert!(s.apply_completed_document_saves(&mut tx));
+        // Apply the manual-save folder refresh before draining watcher events so we isolate
+        // whether the debounced watcher event from the self-save triggers an extra scan.
+        s.folder_scan_worker.flush();
+        let _ = s.apply_completed_folder_scans();
+        let folder_jobs_after_manual_save = s.folder_scan_worker.jobs_completed();
+        assert!(folder_jobs_after_manual_save >= folder_jobs_before_self_save);
         if s.file_watcher.wait_for_events(Duration::from_secs(2)) {
             let _ = s.apply_file_watcher_events(&mut tx);
             s.doc_io_worker.flush();
             let _ = s.apply_completed_document_io(&mut tx);
+            s.folder_scan_worker.flush();
+            let _ = s.apply_completed_folder_scans();
         }
+        assert_eq!(
+            s.folder_scan_worker.jobs_completed(),
+            folder_jobs_after_manual_save,
+            "watcher event from self-save of existing file must not trigger folder tree scan"
+        );
         let saved_doc = s
             .tabs
             .iter()
@@ -35962,6 +35977,87 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                 .iter()
                 .any(|row| row.path == new_file),
             "folder tree should refresh and include newly created file"
+        );
+
+        // 5. External deletion of a listed file triggers folder tree refresh.
+        std::fs::remove_file(&new_file).expect("remove externally created file");
+        assert!(
+            s.file_watcher.wait_for_events(Duration::from_secs(3)),
+            "watcher should emit debounced event when a file is removed from watched folder root"
+        );
+        assert!(s.apply_file_watcher_events(&mut tx));
+        s.folder_scan_worker.flush();
+        assert!(s.apply_completed_folder_scans());
+        assert!(
+            !s.folder_tree
+                .flat_rows
+                .iter()
+                .any(|row| row.path == new_file),
+            "folder tree should refresh and remove deleted file"
+        );
+    }
+
+    #[test]
+    fn auto_save_with_visible_files_sidebar_skips_folder_tree_scan_after_watcher_debounce() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        let doc_path = dir.path().join("notes.md");
+        std::fs::write(&doc_path, "# Notes\n").expect("seed doc");
+
+        let mut state = State::default();
+        state.apply_loaded_config(cfg_path, settings::ConfigLoadOutcome::Missing, None);
+        state.set_auto_save_enabled(true);
+        state.set_auto_save_interval_secs(30);
+        state.open_folder(dir.path());
+        state.folder_scan_worker.flush();
+        assert!(state.apply_completed_folder_scans());
+        load_file(&mut state, &doc_path);
+        state.folder_scan_worker.flush();
+        let _ = state.apply_completed_folder_scans();
+        assert!(
+            state.file_watcher.wait_synced(Duration::from_secs(3)),
+            "file watcher should sync watches before auto-save"
+        );
+
+        let baseline_jobs = state.folder_scan_worker.jobs_completed();
+        let mut tx = Tx::default();
+        state.sidebar_open = true;
+        state.sidebar_mode = crate::folder_tree::SidebarMode::Files;
+
+        if let Some(doc) = state.active_document_mut() {
+            doc.switch_to_source();
+            doc.insert_source_text("\nAuto-save edit.", true);
+            assert!(doc.is_dirty());
+        }
+        poll_app(&mut state, 10.0, &mut tx);
+        poll_app(&mut state, 41.0, &mut tx);
+        state.doc_save_worker.flush();
+        poll_app(&mut state, 41.5, &mut tx);
+        assert!(
+            !state.active_document().unwrap().is_dirty(),
+            "auto-save should complete cleanly"
+        );
+
+        // Explicitly wait for the debounced OS watcher events from the atomic auto-save
+        // (and config write) to flush, reproducing slower filesystems/CI runners.
+        assert!(
+            state.file_watcher.wait_for_events(Duration::from_secs(3)),
+            "watcher should emit debounced events after auto-save write"
+        );
+        poll_app(&mut state, 42.0, &mut tx);
+        state.doc_io_worker.flush();
+        poll_app(&mut state, 42.1, &mut tx);
+        state.folder_scan_worker.flush();
+
+        assert_eq!(
+            state.folder_scan_worker.jobs_completed(),
+            baseline_jobs,
+            "debounced watcher events from auto-save and config writes must enqueue zero folder scan jobs"
+        );
+        assert!(
+            state.active_document().unwrap().notice.is_none(),
+            "auto-save self-write must not trigger ExternalChange notice"
         );
     }
 }
