@@ -29837,4 +29837,463 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         assert!(doc.apply_undo(&mut tx));
         assert_eq!(doc.blocks.to_markdown(), original_md);
     }
+
+    #[test]
+    fn rich_block_kind_a11y_label_includes_nested_list_depth() {
+        for lang in [Language::En, Language::Zh] {
+            let t = crate::i18n::strings(lang);
+            assert_eq!(
+                RichBlockKind::Bullet {
+                    level: 0,
+                    heading: None,
+                }
+                .a11y_label(lang),
+                t.slash_bullet_list
+            );
+            assert_eq!(
+                RichBlockKind::Numbered {
+                    level: 0,
+                    heading: None,
+                }
+                .a11y_label(lang),
+                t.slash_ordered_list
+            );
+            assert_eq!(
+                RichBlockKind::Task {
+                    level: 0,
+                    checked: false,
+                }
+                .a11y_label(lang),
+                t.task_item
+            );
+
+            let nested_bullet = RichBlockKind::Bullet {
+                level: 2,
+                heading: None,
+            }
+            .a11y_label(lang);
+            assert!(nested_bullet.contains(t.slash_bullet_list));
+            assert!(nested_bullet.contains('3'), "got: {nested_bullet}");
+
+            let nested_numbered = RichBlockKind::Numbered {
+                level: 1,
+                heading: Some(2),
+            }
+            .a11y_label(lang);
+            assert!(nested_numbered.contains(t.slash_ordered_list));
+            assert!(nested_numbered.contains(t.slash_heading2));
+            assert!(nested_numbered.contains('2'), "got: {nested_numbered}");
+
+            let nested_task = RichBlockKind::Task {
+                level: 1,
+                checked: true,
+            }
+            .a11y_label(lang);
+            assert!(nested_task.contains(t.task_item));
+            assert!(nested_task.contains('2'), "got: {nested_task}");
+        }
+    }
+
+    #[test]
+    fn sidebar_tabs_tree_and_minimap_expose_aria_roles_and_states() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root_file = dir.path().join("guide.md");
+        let sub_dir = dir.path().join("nested");
+        std::fs::create_dir(&sub_dir).expect("create subdir");
+        let nested_file = sub_dir.join("child.md");
+        std::fs::write(&root_file, "# Top\n\n## Second\n\nBody\n").expect("write root_file");
+        std::fs::write(&nested_file, "# Child\n").expect("write nested_file");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_document_in_tab(OpenDocument::file(
+                "# Top\n\n## Second\n\nBody\n".into(),
+                root_file.clone(),
+            ));
+            s.sidebar_open = true;
+            s.sidebar_mode = crate::folder_tree::SidebarMode::Files;
+            s.folder_tree.root = Some(dir.path().to_path_buf());
+            s.folder_tree.flat_rows = vec![
+                crate::folder_tree::FlatTreeRow {
+                    key: "tree-dir-nested".into(),
+                    path: sub_dir.clone(),
+                    canonical_path: None,
+                    name: "nested".into(),
+                    depth: 0,
+                    kind: crate::folder_tree::FlatRowKind::Dir {
+                        expanded: true,
+                        loading: true,
+                        symlink_cycle: false,
+                    },
+                },
+                crate::folder_tree::FlatTreeRow {
+                    key: "tree-file-guide".into(),
+                    path: root_file.clone(),
+                    canonical_path: None,
+                    name: "guide.md".into(),
+                    depth: 1,
+                    kind: crate::folder_tree::FlatRowKind::File { is_markdown: true },
+                },
+                crate::folder_tree::FlatTreeRow {
+                    key: "tree-dir-loop".into(),
+                    path: sub_dir.join("loop"),
+                    canonical_path: None,
+                    name: "loop".into(),
+                    depth: 1,
+                    kind: crate::folder_tree::FlatRowKind::Dir {
+                        expanded: false,
+                        loading: false,
+                        symlink_cycle: true,
+                    },
+                },
+            ];
+            s.folder_tree.tree_rev += 1;
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let tree = rt.accessibility_json();
+        let switcher =
+            find_a11y_node(&tree, "sidebar-mode-switcher").expect("sidebar-mode-switcher");
+        assert_eq!(switcher["role"], "tab-list");
+        assert_eq!(switcher["orientation"], "horizontal");
+
+        let files_tab = find_a11y_node(&tree, "sidebar-tab-files").expect("sidebar-tab-files");
+        assert_eq!(files_tab["role"], "tab");
+        assert!(a11y_states(files_tab).contains(&"selected"));
+
+        let outline_tab =
+            find_a11y_node(&tree, "sidebar-tab-outline").expect("sidebar-tab-outline");
+        assert_eq!(outline_tab["role"], "tab");
+        assert!(a11y_states(outline_tab).contains(&"unselected"));
+
+        let tree_list = find_a11y_node(&tree, "files-tree-list").expect("files-tree-list");
+        assert_eq!(tree_list["role"], "tree");
+
+        let dir_row = find_a11y_node(&tree, "tree-dir-nested").expect("tree-dir-nested");
+        assert_eq!(dir_row["role"], "tree-item");
+        assert_eq!(dir_row["level"], 1);
+        let dir_states = a11y_states(dir_row);
+        assert!(dir_states.contains(&"expanded"));
+        assert!(dir_states.contains(&"busy"));
+
+        let file_row = find_a11y_node(&tree, "tree-file-guide").expect("tree-file-guide");
+        assert_eq!(file_row["role"], "tree-item");
+        assert_eq!(file_row["level"], 2);
+        assert!(a11y_states(file_row).contains(&"selected"));
+        assert_eq!(file_row["current"], "location");
+
+        let loop_row = find_a11y_node(&tree, "tree-dir-loop").expect("tree-dir-loop");
+        assert_eq!(loop_row["role"], "tree-item");
+        assert_eq!(loop_row["level"], 2);
+        assert!(a11y_states(loop_row).contains(&"disabled"));
+
+        // files-toggle-all keeps a stable label when toggled.
+        let toggle_off = find_a11y_node(&tree, "files-toggle-all").expect("files-toggle-all");
+        assert_eq!(toggle_off["name"], crate::i18n::EN.show_all_files);
+        assert!(a11y_states(toggle_off).contains(&"unchecked"));
+
+        click(&mut rt, "files-toggle-all");
+        let tree_all = rt.accessibility_json();
+        let toggle_on = find_a11y_node(&tree_all, "files-toggle-all").expect("files-toggle-all on");
+        assert_eq!(toggle_on["name"], crate::i18n::EN.show_all_files);
+        assert!(a11y_states(toggle_on).contains(&"checked"));
+
+        // Collapsed minimap trigger exposes collapsed state; expanded active minimap row exposes selected + current.
+        rt.update(|s, _| {
+            s.sidebar_open = false;
+            s.outline_minimap_open = false;
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let minimap_closed_tree = rt.accessibility_json();
+        let minimap_trigger =
+            find_a11y_node(&minimap_closed_tree, "outline-minimap").expect("outline-minimap");
+        assert!(a11y_states(minimap_trigger).contains(&"collapsed"));
+
+        let first_heading_key = open_document(&rt.state).cached_headings[0].key.clone();
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.active_heading = Some(first_heading_key.clone());
+            }
+            s.outline_minimap_open = true;
+        });
+        rt.frame(1.0 / 60.0);
+        let minimap_open_tree = rt.accessibility_json();
+        let active_minimap_row = find_a11y_node(
+            &minimap_open_tree,
+            &format!("minimap-row-{first_heading_key}"),
+        )
+        .expect("active minimap row");
+        assert!(a11y_states(active_minimap_row).contains(&"selected"));
+        assert_eq!(active_minimap_row["current"], "location");
+    }
+
+    #[test]
+    fn disclosure_buttons_and_contextual_labels_expose_states_and_names() {
+        let long_code = (1..=30)
+            .map(|i| format!("let x{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let md = format!("```rust\n{long_code}\n```\n");
+
+        let mut rt = runtime();
+        let io_err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "access denied");
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_document_in_tab(OpenDocument::file(md.clone(), PathBuf::from("notes.md")));
+            s.push_error(crate::error::AppError::save_file(
+                PathBuf::from("notes.md"),
+                &io_err,
+                1,
+            ));
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        // Clean action-save uses static Save label; dirty action-save announces unsaved changes.
+        let clean_tree = rt.accessibility_json();
+        let save_clean = find_a11y_node(&clean_tree, "action-save").expect("action-save clean");
+        assert_eq!(save_clean["name"], crate::i18n::EN.shortcut_save);
+
+        // error-bar-details and expand-code-0 start collapsed.
+        let err_details = find_a11y_node(&clean_tree, "error-bar-details").expect("error details");
+        assert!(a11y_states(err_details).contains(&"collapsed"));
+        let expand_code = find_a11y_node(&clean_tree, "expand-code-0").expect("expand-code-0");
+        assert!(a11y_states(expand_code).contains(&"collapsed"));
+
+        click(&mut rt, "error-bar-details");
+        assert!(
+            rt.state.errors.items()[0].details_expanded,
+            "clicking error-bar-details should toggle details_expanded"
+        );
+        click(&mut rt, "expand-code-0");
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.cached_dirty = true;
+            }
+        });
+        rt.frame(1.0 / 60.0);
+
+        let expanded_tree = rt.accessibility_json();
+        let err_details_open =
+            find_a11y_node(&expanded_tree, "error-bar-details").expect("error details open");
+        assert!(
+            a11y_states(err_details_open).contains(&"expanded"),
+            "err_details_open = {err_details_open}"
+        );
+        let expand_code_open =
+            find_a11y_node(&expanded_tree, "expand-code-0").expect("expand-code-0 open");
+        assert!(a11y_states(expand_code_open).contains(&"expanded"));
+        let save_dirty = find_a11y_node(&expanded_tree, "action-save").expect("action-save dirty");
+        let save_dirty_name = save_dirty["name"].as_str().unwrap_or("");
+        assert!(save_dirty_name.contains(crate::i18n::EN.shortcut_save));
+        assert!(save_dirty_name.contains(crate::i18n::EN.tab_attention));
+
+        // Settings dialog: default-md-editor-error-details, auto-save-toggle, restore-session-toggle, shortcut-reset-{id}.
+        click(&mut rt, "settings-button");
+        click(&mut rt, "settings-nav-general");
+        rt.update(|s, _| {
+            if let Some(dialog) = &mut s.settings {
+                dialog.default_editor.feedback =
+                    Some(crate::settings::DefaultEditorFeedback::Failed(
+                        crate::default_editor::DefaultEditorError::Other {
+                            detail: "registry access denied".into(),
+                        },
+                    ));
+                dialog.default_editor.error_details_open = false;
+            }
+        });
+        rt.frame(1.0 / 60.0);
+
+        let settings_tree = rt.accessibility_json();
+        let def_details = find_a11y_node(&settings_tree, "default-md-editor-error-details")
+            .expect("default-md-editor-error-details");
+        assert!(a11y_states(def_details).contains(&"collapsed"));
+        let auto_save =
+            find_a11y_node(&settings_tree, "auto-save-toggle").expect("auto-save-toggle");
+        assert_eq!(auto_save["name"], crate::i18n::EN.auto_save);
+        let restore_session = find_a11y_node(&settings_tree, "restore-session-toggle")
+            .expect("restore-session-toggle");
+        assert_eq!(restore_session["name"], crate::i18n::EN.restore_session);
+
+        click(&mut rt, "default-md-editor-error-details");
+        let settings_tree2 = rt.accessibility_json();
+        let def_details_open = find_a11y_node(&settings_tree2, "default-md-editor-error-details")
+            .expect("default-md-editor-error-details open");
+        assert!(a11y_states(def_details_open).contains(&"expanded"));
+
+        click(&mut rt, "settings-nav-shortcuts");
+        rt.update(|s, _| {
+            s.shortcuts
+                .set(crate::shortcuts::ShortcutAction::Find, None);
+        });
+        rt.frame(1.0 / 60.0);
+        let shortcuts_tree = rt.accessibility_json();
+        let reset_find =
+            find_a11y_node(&shortcuts_tree, "shortcut-reset-find").expect("shortcut-reset-find");
+        let reset_name = reset_find["name"].as_str().unwrap_or("");
+        assert!(reset_name.contains(crate::i18n::EN.shortcut_reset));
+        assert!(reset_name.contains(crate::i18n::EN.shortcut_find));
+
+        // Update error details disclosure in updater dialog.
+        rt.update(|s, _| {
+            s.settings = None;
+            s.updater.phase = crate::updater::UpdatePhase::Failed {
+                release: crate::scenes::scene_release_info(),
+                error: crate::updater::UpdateError::Other {
+                    detail: "tls handshake failed".into(),
+                },
+            };
+            s.updater.dialog = Some(crate::updater::UpdateDialogKind::Error);
+            s.updater.error_details_open = false;
+        });
+        rt.frame(1.0 / 60.0);
+        let upd_tree = rt.accessibility_json();
+        let upd_details =
+            find_a11y_node(&upd_tree, "update-error-details").expect("update-error-details");
+        assert!(a11y_states(upd_details).contains(&"collapsed"));
+
+        click(&mut rt, "update-error-details");
+        let upd_tree2 = rt.accessibility_json();
+        let upd_details_open =
+            find_a11y_node(&upd_tree2, "update-error-details").expect("update-error-details open");
+        assert!(a11y_states(upd_details_open).contains(&"expanded"));
+    }
+
+    #[test]
+    fn rich_blocks_interactive_cards_and_live_banners_expose_semantics() {
+        let md = concat!(
+            "## Section Heading\n\n",
+            "> Quoted line\n\n",
+            "- Top bullet\n",
+            "  - Nested bullet\n\n",
+            "---\n\n",
+            "```rust\nfn main() {}\n```\n\n",
+            "![Architecture diagram](diagram.png)\n",
+        );
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_document_in_tab(OpenDocument::file(md.into(), PathBuf::from("doc.md")));
+            s.drag_over = true;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let doc = open_document(&rt.state);
+        let mut heading_id = None;
+        let mut quote_id = None;
+        let mut code_id = None;
+        let mut image_id = None;
+        let mut rule_id = None;
+        for idx in 0..doc.blocks.len() {
+            let id = doc.blocks.id_at(idx).unwrap();
+            doc.blocks.with_block(idx, None, |b| match b {
+                EditorBlock::Rich {
+                    kind: RichBlockKind::Heading(2),
+                    ..
+                } => heading_id = Some(id),
+                EditorBlock::Rich {
+                    kind: RichBlockKind::Quote { .. },
+                    ..
+                } => quote_id = Some(id),
+                EditorBlock::Code { .. } => code_id = Some(id),
+                EditorBlock::Image { .. } => image_id = Some(id),
+                EditorBlock::Rule { .. } => rule_id = Some(id),
+                _ => {}
+            });
+        }
+
+        let tree = rt.accessibility_json();
+
+        let heading =
+            find_a11y_node(&tree, &format!("rich-block-{}", heading_id.unwrap())).expect("heading");
+        assert_eq!(heading["role"], "heading");
+        assert_eq!(heading["level"], 2);
+
+        let quote =
+            find_a11y_node(&tree, &format!("rich-quote-{}", quote_id.unwrap())).expect("quote");
+        assert_eq!(quote["role"], "blockquote");
+
+        let rule = find_a11y_node(&tree, &format!("rich-rule-{}", rule_id.unwrap())).expect("rule");
+        assert_eq!(rule["role"], "splitter");
+
+        let code_card =
+            find_a11y_node(&tree, &format!("code-block-{}", code_id.unwrap())).expect("code card");
+        assert_eq!(code_card["role"], "button");
+        let code_name = code_card["name"].as_str().unwrap_or("");
+        assert!(code_name.contains("rust"), "got: {code_name}");
+
+        let image_card = find_a11y_node(&tree, &format!("rich-image-{}", image_id.unwrap()))
+            .expect("image card");
+        assert_eq!(image_card["role"], "button");
+        let image_name = image_card["name"].as_str().unwrap_or("");
+        assert!(
+            image_name.contains("Architecture diagram"),
+            "got: {image_name}"
+        );
+
+        let drop_ind = find_a11y_node(&tree, "drop-indicator").expect("drop-indicator");
+        assert_eq!(drop_ind["role"], "status");
+
+        // Verify listitem roles and levels appear in the tree.
+        fn collect_list_items(node: &serde_json::Value, out: &mut Vec<Option<u64>>) {
+            if node.get("role").and_then(|v| v.as_str()) == Some("list-item") {
+                out.push(node.get("level").and_then(|v| v.as_u64()));
+            }
+            if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
+                for child in children {
+                    collect_list_items(child, out);
+                }
+            }
+        }
+        let mut list_levels = Vec::new();
+        collect_list_items(&tree, &mut list_levels);
+        assert!(
+            list_levels.contains(&Some(1)) && list_levels.contains(&Some(2)),
+            "expected list-item levels 1 and 2, got {list_levels:?}"
+        );
+
+        // Open a focused doc with invalid math and invalid Mermaid at the top of the viewport.
+        let err_md = concat!("$$\n}\n$$\n\n", "```mermaid\nnot_a_valid_diagram\n```\n",);
+        rt.update(|s, _| {
+            s.drag_over = false;
+            s.open_document_in_tab(OpenDocument::file(
+                err_md.into(),
+                PathBuf::from("errors.md"),
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let err_doc = open_document(&rt.state);
+        let mut math_err_id = None;
+        let mut mermaid_err_id = None;
+        for idx in 0..err_doc.blocks.len() {
+            let id = err_doc.blocks.id_at(idx).unwrap();
+            err_doc.blocks.with_block(idx, None, |b| match b {
+                EditorBlock::MathBlock { .. } => math_err_id = Some(id),
+                EditorBlock::Code { language, .. } if language.as_deref() == Some("mermaid") => {
+                    mermaid_err_id = Some(id);
+                }
+                _ => {}
+            });
+        }
+        let err_tree = rt.accessibility_json();
+
+        let math_err = find_a11y_node(&err_tree, &format!("math-error-{}", math_err_id.unwrap()))
+            .unwrap_or_else(|| panic!("math error banner missing; tree={err_tree}"));
+        assert_eq!(math_err["role"], "alert");
+
+        let mermaid_err = find_a11y_node(
+            &err_tree,
+            &format!("mermaid-error-{}", mermaid_err_id.unwrap()),
+        )
+        .expect("mermaid error banner");
+        assert_eq!(mermaid_err["role"], "alert");
+    }
 }

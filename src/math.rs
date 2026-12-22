@@ -1522,14 +1522,16 @@ pub(crate) fn render_math_memo<V: Hash>(
     )
 }
 
-pub(crate) fn render_math_error_fallback(_block_id: u64, body: &str, message: &str, k: &Kit) -> El {
+pub(crate) fn render_math_error_fallback(block_id: u64, body: &str, message: &str, k: &Kit) -> El {
     let c = &k.c;
     let border = k.alpha(c.danger.icon, if k.dark { 0.35 } else { 0.25 });
     let bg = k.alpha(c.danger.bg, if k.dark { 0.45 } else { 0.75 });
     col()
         .w_full()
-        .child(
+        .child(crate::ui::alert_banner(
             row()
+                .key(format!("math-error-{block_id}"))
+                .label(message.to_owned())
                 .w_full()
                 .px(12.0)
                 .py(6.0)
@@ -1547,7 +1549,7 @@ pub(crate) fn render_math_error_fallback(_block_id: u64, body: &str, message: &s
                         .wrap_anywhere()
                         .w_full(),
                 ),
-        )
+        ))
         .child(
             row().w_full().px(14.0).py(12.0).child(
                 text(body.to_owned())

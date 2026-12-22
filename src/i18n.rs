@@ -203,7 +203,6 @@ pub struct Strings {
     pub new_file_in_folder: &'static str,
     pub refresh_folder: &'static str,
     pub show_all_files: &'static str,
-    pub show_markdown_only: &'static str,
     pub no_folder_open: &'static str,
     pub empty_folder: &'static str,
     pub loading_folder: &'static str,
@@ -490,7 +489,6 @@ pub static ZH: Strings = Strings {
     new_file_in_folder: "新建 Markdown 文件",
     refresh_folder: "刷新文件夹",
     show_all_files: "显示全部与隐藏文件",
-    show_markdown_only: "仅显示 Markdown 文件",
     no_folder_open: "未打开文件夹",
     empty_folder: "文件夹为空",
     loading_folder: "正在读取…",
@@ -777,7 +775,6 @@ pub static EN: Strings = Strings {
     new_file_in_folder: "New Markdown File",
     refresh_folder: "Refresh Folder",
     show_all_files: "Show All & Hidden Files",
-    show_markdown_only: "Show Markdown Files Only",
     no_folder_open: "No folder open",
     empty_folder: "Folder is empty",
     loading_folder: "Loading…",
@@ -1690,6 +1687,70 @@ pub fn shortcut_clear_label(lang: Language, action_label: &str) -> String {
     match lang {
         Language::Zh => format!("清除「{action_label}」快捷键"),
         Language::En => format!("Clear shortcut for {action_label}"),
+    }
+}
+
+pub fn shortcut_reset_label(lang: Language, action_label: &str) -> String {
+    let t = strings(lang);
+    match lang {
+        Language::Zh => format!("{}「{action_label}」快捷键", t.shortcut_reset),
+        Language::En => format!("{} shortcut for {action_label}", t.shortcut_reset),
+    }
+}
+
+pub fn save_unsaved_label(lang: Language) -> String {
+    let t = strings(lang);
+    match lang {
+        Language::Zh => format!("{}（{}）", t.shortcut_save, t.tab_attention),
+        Language::En => format!("{} ({})", t.shortcut_save, t.tab_attention),
+    }
+}
+
+pub fn nested_list_level_label(lang: Language, base: &str, level: u8) -> String {
+    let depth = u32::from(level) + 1;
+    match lang {
+        Language::Zh => format!("{base}，第 {depth} 级"),
+        Language::En => format!("{base}, level {depth}"),
+    }
+}
+
+pub fn code_block_card_label(lang: Language, language: Option<&str>, is_mermaid: bool) -> String {
+    let t = strings(lang);
+    if is_mermaid {
+        return match lang {
+            Language::Zh => format!("{}{}", t.edit, t.slash_mermaid),
+            Language::En => format!("{} {}", t.edit, t.slash_mermaid),
+        };
+    }
+    match language.map(str::trim).filter(|l| !l.is_empty()) {
+        Some(code_lang) => match lang {
+            Language::Zh => format!("{} {code_lang} {}", t.edit, t.slash_code_block),
+            Language::En => format!("{} {code_lang} {}", t.edit, t.slash_code_block),
+        },
+        None => t.edit_code_block.to_owned(),
+    }
+}
+
+pub fn image_card_label(lang: Language, alt: &str, url: &str) -> String {
+    let t = strings(lang);
+    let trimmed_alt = alt.trim();
+    let trimmed_url = url.trim();
+    let descriptor = if !trimmed_alt.is_empty() {
+        Some(trimmed_alt)
+    } else if !trimmed_url.is_empty() {
+        Some(trimmed_url)
+    } else {
+        None
+    };
+    match descriptor {
+        Some(desc) => match lang {
+            Language::Zh => format!("{}{}：{desc}", t.edit, t.image_generic),
+            Language::En => format!("{} {}: {desc}", t.edit, t.image_generic),
+        },
+        None => match lang {
+            Language::Zh => format!("{}{}", t.edit, t.image_generic),
+            Language::En => format!("{} {}", t.edit, t.image_generic),
+        },
     }
 }
 

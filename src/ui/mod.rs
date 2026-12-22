@@ -442,7 +442,7 @@ pub(crate) fn error_banner_item(
     let detail = item.error.detail().map(str::to_owned);
     if let Some(ref detail_str) = detail {
         has_actions = true;
-        actions = actions.child(
+        actions = actions.child(accessible_disclosure_button(
             Button::new(if item.details_expanded {
                 t.error_hide_details
             } else {
@@ -455,7 +455,9 @@ pub(crate) fn error_banner_item(
             })
             .build(k)
             .key(details_key),
-        );
+            item.details_expanded,
+            Some(detail_text_key.as_str()),
+        ));
         if item.details_expanded {
             let copy_detail = detail_str.clone();
             actions = actions.child(
@@ -1010,7 +1012,7 @@ fn drop_indicator_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
             .center()
             .px(24.0)
             .fill(k.alpha(c.page, if k.dark { 0.72 } else { 0.78 }))
-            .child(
+            .child(status_region(
                 col()
                     .key("drop-indicator")
                     .min_w(320.0)
@@ -1029,7 +1031,7 @@ fn drop_indicator_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                             .a11y_hidden(),
                     )
                     .child(text(label).font(k.ty.ui_medium).color(c.text_base)),
-            ),
+            )),
     );
 }
 

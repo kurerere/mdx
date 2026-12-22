@@ -126,7 +126,7 @@ pub(crate) fn wrap_code_frame(
         } else {
             expand_lines(lang, lines)
         };
-        controls = controls.child(
+        controls = controls.child(crate::ui::accessible_disclosure_button(
             Button::new(toggle_label)
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
@@ -143,7 +143,9 @@ pub(crate) fn wrap_code_frame(
                 })
                 .build(k)
                 .key(format!("expand-code-{index}")),
-        );
+            expanded,
+            None,
+        ));
     }
     controls = controls.child(copy);
 
@@ -342,8 +344,6 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
         } else {
             Cursor::Text
         })
-        .focusable(true)
-        .press_on_return()
         .on_drag(move |s: &mut State, d: &mut Drag, tx| {
             if let Some(doc) = s.active_document_mut() {
                 doc.atomic_drag_start(block_id, d, tx);
@@ -368,7 +368,8 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
             }
         })
         .child(inner);
-    let card = k.focus_ring(wrapper, 2.0, 2.0);
+    let card_label = crate::i18n::code_block_card_label(lang, language, is_mermaid);
+    let card = crate::ui::accessible_interactive_card(wrapper, card_label, k);
     #[cfg(test)]
     CODE_CARD_BUILD_NANOS.with(|c| c.set(c.get() + build_start.elapsed().as_nanos()));
     card
