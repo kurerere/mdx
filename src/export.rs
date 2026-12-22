@@ -967,7 +967,7 @@ pub(crate) struct ExportJob {
     pub(crate) window_key: String,
     pub(crate) format: ExportFormat,
     pub(crate) path: PathBuf,
-    pub(crate) snapshot: FingerprintSnapshot,
+    pub(crate) snapshot: Arc<FingerprintSnapshot>,
     pub(crate) options: HtmlExportOptions,
     pub(crate) wake_handle: Option<rune::AppHandle<State>>,
     #[cfg(test)]

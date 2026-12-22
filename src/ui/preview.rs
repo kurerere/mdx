@@ -3012,10 +3012,11 @@ pub(crate) fn markdown_document(
                                 (ed_sig, None)
                             }
                         };
-                        let image_loader_rev = if matches!(block, EditorBlock::Image { .. }) {
-                            s.image_loader.revision()
-                        } else {
-                            0
+                        let image_loader_rev = match block {
+                            EditorBlock::Image { url, .. } => {
+                                s.image_loader.revision_for(url, doc.path())
+                            }
+                            _ => 0,
                         };
                         let image_editing_here = doc
                             .image_editor
