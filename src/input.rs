@@ -126,10 +126,10 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.key == Key::Escape
-        && let Some(doc) = s.active_document_mut()
-        && doc.find_replace_open()
+        && s.active_document()
+            .is_some_and(OpenDocument::find_replace_open)
     {
-        doc.close_find_replace(tx);
+        s.close_find_replace(tx);
         return true;
     }
     if ev.key == Key::Escape
@@ -145,16 +145,12 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
-    if s.shortcuts.matches(ShortcutAction::Find, ev, tx)
-        && let Some(doc) = s.active_document_mut()
-    {
-        doc.open_find_replace(false, tx);
+    if s.shortcuts.matches(ShortcutAction::Find, ev, tx) && s.active_document().is_some() {
+        s.open_find_replace(false, None, tx);
         return true;
     }
-    if s.shortcuts.matches(ShortcutAction::Replace, ev, tx)
-        && let Some(doc) = s.active_document_mut()
-    {
-        doc.open_find_replace(true, tx);
+    if s.shortcuts.matches(ShortcutAction::Replace, ev, tx) && s.active_document().is_some() {
+        s.open_find_replace(true, None, tx);
         return true;
     }
     if s.shortcuts.matches(ShortcutAction::Reload, ev, tx) {
