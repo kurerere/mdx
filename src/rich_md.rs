@@ -2057,6 +2057,211 @@ fn write_heading_hashes<W: std::fmt::Write>(out: &mut W, heading: Option<u8>) ->
     Ok(())
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum EditedBlockSnapshot {
+    Rich {
+        kind: RichBlockKind,
+        edit: TextEdit,
+    },
+    Code {
+        fence: FenceKind,
+        text: String,
+    },
+    Table {
+        markdown: String,
+    },
+    Rule,
+    Html {
+        raw: String,
+    },
+    Frontmatter {
+        text: String,
+    },
+    MathBlock {
+        text: String,
+    },
+    FootnoteDef {
+        label: String,
+        edit: TextEdit,
+    },
+    Image {
+        alt: String,
+        url: String,
+        title: Option<String>,
+    },
+}
+
+impl EditedBlockSnapshot {
+    pub(crate) fn from_editor_block(block: &EditorBlock) -> Self {
+        match block {
+            EditorBlock::Rich { kind, edit, .. } => Self::Rich {
+                kind: *kind,
+                edit: edit.clone(),
+            },
+            EditorBlock::Code { fence, edit, .. } => Self::Code {
+                fence: fence.clone(),
+                text: edit.text.clone(),
+            },
+            EditorBlock::Table { table, .. } => Self::Table {
+                markdown: serialize_gfm_table(table),
+            },
+            EditorBlock::Rule { .. } => Self::Rule,
+            EditorBlock::Html { raw, .. } => Self::Html { raw: raw.clone() },
+            EditorBlock::Frontmatter { edit, .. } => Self::Frontmatter {
+                text: edit.text.clone(),
+            },
+            EditorBlock::MathBlock { edit, .. } => Self::MathBlock {
+                text: edit.text.clone(),
+            },
+            EditorBlock::FootnoteDef { label, edit, .. } => Self::FootnoteDef {
+                label: label.clone(),
+                edit: edit.clone(),
+            },
+            EditorBlock::Image {
+                alt, url, title, ..
+            } => Self::Image {
+                alt: alt.clone(),
+                url: url.clone(),
+                title: title.clone(),
+            },
+        }
+    }
+
+    pub(crate) fn is_list(&self) -> bool {
+        matches!(self, Self::Rich { kind, .. } if kind.is_list())
+    }
+
+    pub(crate) fn is_empty_paragraph(&self) -> bool {
+        matches!(
+            self,
+            Self::Rich {
+                kind: RichBlockKind::Paragraph,
+                edit,
+            } if edit.text.is_empty()
+        )
+    }
+
+    pub(crate) fn write_markdown<W: std::fmt::Write>(
+        &self,
+        out: &mut W,
+        ordered_counters: &mut [usize; 4],
+    ) -> std::fmt::Result {
+        if !self.is_list() {
+            *ordered_counters = [0; 4];
+        }
+        match self {
+            Self::Rich { kind, edit } => {
+                write_rich_block_markdown(out, *kind, edit, ordered_counters)
+            }
+            Self::Code { fence, text } => out.write_str(&serialize_code_block(fence, text)),
+            Self::Table { markdown } => out.write_str(markdown),
+            Self::Rule => out.write_str("---"),
+            Self::Html { raw } => out.write_str(raw),
+            Self::Frontmatter { text } => write_frontmatter_markdown(out, text),
+            Self::MathBlock { text } => write_math_block_markdown(out, text),
+            Self::FootnoteDef { label, edit } => write_footnote_def_markdown(out, label, edit),
+            Self::Image { alt, url, title } => {
+                out.write_str(&format_markdown_image(alt, url, title.as_deref()))
+            }
+        }
+    }
+}
+
+fn write_rich_block_markdown<W: std::fmt::Write>(
+    out: &mut W,
+    kind: RichBlockKind,
+    edit: &TextEdit,
+    ordered_counters: &mut [usize; 4],
+) -> std::fmt::Result {
+    let inline = serialize_inline_markdown(edit);
+    match kind {
+        RichBlockKind::Paragraph => out.write_str(&inline),
+        RichBlockKind::Heading(lvl) => {
+            write_heading_hashes(out, Some(lvl))?;
+            out.write_str(&inline)
+        }
+        RichBlockKind::Quote { heading } => {
+            for (line_idx, line) in inline.split('\n').enumerate() {
+                if line_idx > 0 {
+                    out.write_char('\n')?;
+                }
+                out.write_str("> ")?;
+                if line_idx == 0 {
+                    write_heading_hashes(out, heading)?;
+                }
+                out.write_str(line)?;
+            }
+            Ok(())
+        }
+        RichBlockKind::Bullet { level, heading } => {
+            let slot = (level as usize).min(3);
+            for counter in ordered_counters.iter_mut().skip(slot) {
+                *counter = 0;
+            }
+            let indent = "    ".repeat(level.min(MAX_LIST_LEVEL) as usize);
+            out.write_str(&indent)?;
+            out.write_str("- ")?;
+            write_heading_hashes(out, heading)?;
+            out.write_str(&inline)
+        }
+        RichBlockKind::Numbered { level, heading } => {
+            let slot = (level as usize).min(3);
+            for counter in ordered_counters.iter_mut().skip(slot + 1) {
+                *counter = 0;
+            }
+            ordered_counters[slot] += 1;
+            let n = ordered_counters[slot];
+            let indent = "    ".repeat(level.min(MAX_LIST_LEVEL) as usize);
+            write!(out, "{indent}{n}. ")?;
+            write_heading_hashes(out, heading)?;
+            out.write_str(&inline)
+        }
+        RichBlockKind::Task { level, checked } => {
+            let slot = (level as usize).min(3);
+            for counter in ordered_counters.iter_mut().skip(slot) {
+                *counter = 0;
+            }
+            let indent = "    ".repeat(level.min(MAX_LIST_LEVEL) as usize);
+            let box_mark = if checked { "[x]" } else { "[ ]" };
+            write!(out, "{indent}- {box_mark} {inline}")
+        }
+    }
+}
+
+fn write_frontmatter_markdown<W: std::fmt::Write>(out: &mut W, text: &str) -> std::fmt::Result {
+    out.write_str("---\n")?;
+    out.write_str(text)?;
+    if !text.is_empty() && !text.ends_with('\n') {
+        out.write_char('\n')?;
+    }
+    out.write_str("---")
+}
+
+fn write_math_block_markdown<W: std::fmt::Write>(out: &mut W, text: &str) -> std::fmt::Result {
+    out.write_str("$$\n")?;
+    out.write_str(text)?;
+    if !text.is_empty() && !text.ends_with('\n') {
+        out.write_char('\n')?;
+    }
+    out.write_str("$$")
+}
+
+fn write_footnote_def_markdown<W: std::fmt::Write>(
+    out: &mut W,
+    label: &str,
+    edit: &TextEdit,
+) -> std::fmt::Result {
+    let inline = serialize_inline_markdown(edit);
+    write!(out, "[^{label}]: ")?;
+    for (line_idx, line) in inline.split('\n').enumerate() {
+        if line_idx > 0 {
+            out.write_str("\n    ")?;
+        }
+        out.write_str(line)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn write_editor_block_markdown<W: std::fmt::Write>(
     out: &mut W,
     block: &EditorBlock,
@@ -2069,58 +2274,7 @@ pub(crate) fn write_editor_block_markdown<W: std::fmt::Write>(
 
     match block {
         EditorBlock::Rich { kind, edit, .. } => {
-            let inline = serialize_inline_markdown(edit);
-            match *kind {
-                RichBlockKind::Paragraph => out.write_str(&inline)?,
-                RichBlockKind::Heading(lvl) => {
-                    write_heading_hashes(out, Some(lvl))?;
-                    out.write_str(&inline)?;
-                }
-                RichBlockKind::Quote { heading } => {
-                    for (line_idx, line) in inline.split('\n').enumerate() {
-                        if line_idx > 0 {
-                            out.write_char('\n')?;
-                        }
-                        out.write_str("> ")?;
-                        if line_idx == 0 {
-                            write_heading_hashes(out, heading)?;
-                        }
-                        out.write_str(line)?;
-                    }
-                }
-                RichBlockKind::Bullet { level, heading } => {
-                    let slot = (level as usize).min(3);
-                    for counter in ordered_counters.iter_mut().skip(slot) {
-                        *counter = 0;
-                    }
-                    let indent = "    ".repeat(level.min(MAX_LIST_LEVEL) as usize);
-                    out.write_str(&indent)?;
-                    out.write_str("- ")?;
-                    write_heading_hashes(out, heading)?;
-                    out.write_str(&inline)?;
-                }
-                RichBlockKind::Numbered { level, heading } => {
-                    let slot = (level as usize).min(3);
-                    for counter in ordered_counters.iter_mut().skip(slot + 1) {
-                        *counter = 0;
-                    }
-                    ordered_counters[slot] += 1;
-                    let n = ordered_counters[slot];
-                    let indent = "    ".repeat(level.min(MAX_LIST_LEVEL) as usize);
-                    write!(out, "{indent}{n}. ")?;
-                    write_heading_hashes(out, heading)?;
-                    out.write_str(&inline)?;
-                }
-                RichBlockKind::Task { level, checked } => {
-                    let slot = (level as usize).min(3);
-                    for counter in ordered_counters.iter_mut().skip(slot) {
-                        *counter = 0;
-                    }
-                    let indent = "    ".repeat(level.min(MAX_LIST_LEVEL) as usize);
-                    let box_mark = if checked { "[x]" } else { "[ ]" };
-                    write!(out, "{indent}- {box_mark} {inline}")?;
-                }
-            }
+            write_rich_block_markdown(out, *kind, edit, ordered_counters)?;
         }
         EditorBlock::Code { fence, edit, .. } => {
             out.write_str(&serialize_code_block(fence, &edit.text))?;
@@ -2135,30 +2289,13 @@ pub(crate) fn write_editor_block_markdown<W: std::fmt::Write>(
             out.write_str(raw)?;
         }
         EditorBlock::Frontmatter { edit, .. } => {
-            out.write_str("---\n")?;
-            out.write_str(&edit.text)?;
-            if !edit.text.is_empty() && !edit.text.ends_with('\n') {
-                out.write_char('\n')?;
-            }
-            out.write_str("---")?;
+            write_frontmatter_markdown(out, &edit.text)?;
         }
         EditorBlock::MathBlock { edit, .. } => {
-            out.write_str("$$\n")?;
-            out.write_str(&edit.text)?;
-            if !edit.text.is_empty() && !edit.text.ends_with('\n') {
-                out.write_char('\n')?;
-            }
-            out.write_str("$$")?;
+            write_math_block_markdown(out, &edit.text)?;
         }
         EditorBlock::FootnoteDef { label, edit, .. } => {
-            let inline = serialize_inline_markdown(edit);
-            write!(out, "[^{label}]: ")?;
-            for (line_idx, line) in inline.split('\n').enumerate() {
-                if line_idx > 0 {
-                    out.write_str("\n    ")?;
-                }
-                out.write_str(line)?;
-            }
+            write_footnote_def_markdown(out, label, edit)?;
         }
         EditorBlock::Image {
             alt, url, title, ..
