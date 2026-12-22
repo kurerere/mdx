@@ -14313,6 +14313,224 @@ let c = 3;
         }
     }
 
+    fn composite_srgb_over(fg: Color, bg: Color) -> Color {
+        let a = fg.a.clamp(0.0, 1.0);
+        let blend = |f: f32, b: f32| {
+            let s = rune::color::srgb_encode(f) * a + rune::color::srgb_encode(b) * (1.0 - a);
+            rune::color::srgb_decode(s)
+        };
+        Color {
+            r: blend(fg.r, bg.r),
+            g: blend(fg.g, bg.g),
+            b: blend(fg.b, bg.b),
+            a: 1.0,
+        }
+    }
+
+    fn wcag_contrast_ratio(a: Color, b: Color) -> f32 {
+        let lum = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+        let la = lum(a);
+        let lb = lum(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn text_tokens_meet_wcag_aa_contrast_and_preserve_hierarchy() {
+        let light = kit(false);
+        let light_outline = crate::ui::outline::outline_surface_bg(&light);
+        let light_card = rune::color::hex("#f8f8f8").expect("valid hex color");
+        let light_soft = rune::color::hex("#f5f5f5").expect("valid hex color");
+        let light_badge_rest =
+            composite_srgb_over(light.alpha(light.c.border_focus, 0.10), light.c.page);
+        let light_badge_hover =
+            composite_srgb_over(light.alpha(light.c.border_focus, 0.18), light.c.page);
+
+        for (surface_name, surface) in [
+            ("page", light.c.page),
+            ("outline_surface_bg", light_outline),
+            ("layer_01", light.c.layer_01),
+            ("preview_card", light_card),
+            ("soft_surface", light_soft),
+        ] {
+            let fg = composite_srgb_over(light.c.text_faint, surface);
+            let ratio = wcag_contrast_ratio(fg, surface);
+            assert!(
+                ratio >= 4.5,
+                "light text_faint over {surface_name} must be >= 4.5:1, got {ratio:.2}:1"
+            );
+        }
+
+        for (token_name, color) in [
+            ("text_accent", light.c.text_accent),
+            ("border_focus", light.c.border_focus),
+        ] {
+            for (surface_name, surface) in [
+                ("page", light.c.page),
+                ("outline_surface_bg", light_outline),
+                ("preview_card", light_card),
+                ("footnote_badge_rest", light_badge_rest),
+                ("footnote_badge_hover", light_badge_hover),
+            ] {
+                let fg = composite_srgb_over(color, surface);
+                let ratio = wcag_contrast_ratio(fg, surface);
+                assert!(
+                    ratio >= 4.5,
+                    "light {token_name} over {surface_name} must be >= 4.5:1, got {ratio:.2}:1"
+                );
+            }
+        }
+
+        // Preserve visual hierarchy in light theme: text_base > text_muted > text_faint contrast.
+        let base_ratio = wcag_contrast_ratio(
+            composite_srgb_over(light.c.text_base, light.c.page),
+            light.c.page,
+        );
+        let muted_ratio = wcag_contrast_ratio(
+            composite_srgb_over(light.c.text_muted, light.c.page),
+            light.c.page,
+        );
+        let faint_ratio = wcag_contrast_ratio(
+            composite_srgb_over(light.c.text_faint, light.c.page),
+            light.c.page,
+        );
+        assert!(
+            base_ratio > muted_ratio && muted_ratio > faint_ratio,
+            "light text hierarchy must stay text_base ({base_ratio:.2}) > text_muted ({muted_ratio:.2}) > text_faint ({faint_ratio:.2})"
+        );
+
+        // Preserve dark theme text tokens from Kit::neutral(true) and confirm >= 4.5:1.
+        let dark = kit(true);
+        let neutral_dark = rune_kit::Kit::neutral(true);
+        assert!(colors_close(dark.c.text_faint, neutral_dark.c.text_faint));
+        assert!(colors_close(dark.c.text_accent, neutral_dark.c.text_accent));
+        assert!(colors_close(
+            dark.c.border_focus,
+            neutral_dark.c.border_focus
+        ));
+        for (token_name, color) in [
+            ("text_faint", dark.c.text_faint),
+            ("text_accent", dark.c.text_accent),
+            ("border_focus", dark.c.border_focus),
+        ] {
+            let fg = composite_srgb_over(color, dark.c.page);
+            let ratio = wcag_contrast_ratio(fg, dark.c.page);
+            assert!(
+                ratio >= 4.5,
+                "dark {token_name} over page must be >= 4.5:1, got {ratio:.2}:1"
+            );
+        }
+    }
+
+    #[test]
+    fn non_text_ui_and_diagram_tokens_meet_wcag_contrast_in_both_themes() {
+        for dark in [false, true] {
+            let k = kit(dark);
+            let theme = if dark { "dark" } else { "light" };
+
+            // Collapsed outline minimap dashes.
+            let (h1_dash, sub_dash) = crate::ui::outline::minimap_dash_colors(&k);
+            let h1_ratio = wcag_contrast_ratio(composite_srgb_over(h1_dash, k.c.page), k.c.page);
+            let sub_ratio = wcag_contrast_ratio(composite_srgb_over(sub_dash, k.c.page), k.c.page);
+            assert!(
+                h1_ratio >= 3.0,
+                "{theme} minimap h1_dash over page must be >= 3:1, got {h1_ratio:.2}:1"
+            );
+            assert!(
+                sub_ratio >= 3.0,
+                "{theme} minimap sub_dash over page must be >= 3:1, got {sub_ratio:.2}:1"
+            );
+            assert!(
+                h1_ratio > sub_ratio,
+                "{theme} minimap h1_dash ({h1_ratio:.2}:1) must remain stronger than sub_dash ({sub_ratio:.2}:1)"
+            );
+
+            // Mermaid node_border over node_fill and diagram surface.
+            let node_border = crate::mermaid::mermaid_node_border(&k);
+            let node_fill = if dark {
+                composite_srgb_over(k.c.layer_02, k.c.bg_base)
+            } else {
+                k.c.bg_base
+            };
+            for (surface_name, surface) in [("node_fill", node_fill), ("bg_base", k.c.bg_base)] {
+                let ratio = wcag_contrast_ratio(composite_srgb_over(node_border, surface), surface);
+                assert!(
+                    ratio >= 3.0,
+                    "{theme} mermaid node_border over {surface_name} must be >= 3:1, got {ratio:.2}:1"
+                );
+            }
+
+            // Custom scrollbar thumbs (shared by subtle_scrollbar_style and markdown_style).
+            let (thumb, thumb_hover) = crate::ui::scrollbar_thumb_colors(&k);
+            for (token_name, color) in [("thumb", thumb), ("thumb_hover", thumb_hover)] {
+                for (surface_name, surface) in [
+                    ("bg_base", k.c.bg_base),
+                    ("page", k.c.page),
+                    ("layer_01", k.c.layer_01),
+                ] {
+                    let ratio = wcag_contrast_ratio(composite_srgb_over(color, surface), surface);
+                    assert!(
+                        ratio >= 3.0,
+                        "{theme} scrollbar {token_name} over {surface_name} must be >= 3:1, got {ratio:.2}:1"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn image_editor_controls_use_control_border_and_meet_wcag_contrast_in_both_themes() {
+        for dark in [false, true] {
+            let mut rt = runtime();
+            let k = kit(dark);
+            let theme = if dark { "dark" } else { "light" };
+            rt.update(|s, _| {
+                s.appearance.theme = if dark { Theme::Dark } else { Theme::Light };
+                let doc = OpenDocument::file(
+                    "![Sample alt](assets/sample.png)\n".to_owned(),
+                    PathBuf::from("image-contrast.md"),
+                );
+                s.tabs = vec![Tab::document(1, doc)];
+                s.active = 0;
+            });
+            rt.frame(1.0 / 60.0);
+
+            let img_id = open_document(&rt.state)
+                .blocks
+                .id_at(0)
+                .expect("image block");
+            click(&mut rt, &format!("rich-image-{img_id}"));
+            rt.frame(1.0 / 60.0);
+
+            // Blur image editor inputs so unfocused borders settle after transition.
+            rt.update(|_, tx| tx.focus("settings-button", true));
+            for _ in 0..30 {
+                rt.frame(1.0 / 60.0);
+            }
+
+            let expected = crate::ui::control_border(&k);
+            for key in [
+                format!("image-alt-input-{img_id}"),
+                format!("image-url-input-{img_id}"),
+                format!("image-edit-done-{img_id}"),
+            ] {
+                let border = element_info(&rt, &key)
+                    .border_color
+                    .unwrap_or_else(|| panic!("{theme} {key} border_color"));
+                assert!(
+                    colors_close(border, expected),
+                    "{theme} {key} must use control_border, got {border:?} (expected {expected:?})"
+                );
+                let ratio =
+                    wcag_contrast_ratio(composite_srgb_over(border, k.c.bg_base), k.c.bg_base);
+                assert!(
+                    ratio >= 3.0,
+                    "{theme} {key} border over bg_base must be >= 3:1, got {ratio:.2}:1"
+                );
+            }
+        }
+    }
+
     #[test]
     fn link_url_input_unfocused_border_meets_wcag_non_text_contrast_in_both_themes() {
         for dark in [false, true] {
