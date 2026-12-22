@@ -25019,6 +25019,248 @@ Tail paragraph
         );
     }
 
+    #[test]
+    fn hidden_or_outline_sidebar_and_auto_save_skip_folder_tree_scans() {
+        let dir = make_temp_test_dir("folder-tree-gating");
+        let cfg_path = dir.join("config.json");
+        let doc_path = dir.join("notes.md");
+        std::fs::write(&doc_path, "# Notes\n").unwrap();
+
+        let mut state = State::default();
+        state.apply_loaded_config(cfg_path, settings::ConfigLoadOutcome::Missing, None);
+        state.set_auto_save_enabled(true);
+        state.set_auto_save_interval_secs(30);
+        state.open_folder(&dir);
+        state.folder_scan_worker.flush();
+        assert!(state.apply_completed_folder_scans());
+        load_file(&mut state, &doc_path);
+        state.folder_scan_worker.flush();
+        let _ = state.apply_completed_folder_scans();
+
+        let baseline_jobs = state.folder_scan_worker.jobs_completed();
+        let mut tx = Tx::default();
+
+        // 1. Focus event while sidebar is closed enqueues zero scan jobs.
+        state.sidebar_open = false;
+        state.sidebar_mode = crate::folder_tree::SidebarMode::Files;
+        crate::windows::handle_window_focus(&mut state, true, &mut tx);
+        state.folder_scan_worker.flush();
+        assert!(!state.folder_scan_worker.has_pending_or_in_flight());
+        assert!(state.folder_scan_worker.drain_completed().is_empty());
+        assert_eq!(state.folder_scan_worker.jobs_completed(), baseline_jobs);
+
+        // 2. Focus event while sidebar is open in Outline mode enqueues zero scan jobs.
+        state.sidebar_open = true;
+        state.sidebar_mode = crate::folder_tree::SidebarMode::Outline;
+        crate::windows::handle_window_focus(&mut state, true, &mut tx);
+        state.folder_scan_worker.flush();
+        assert!(!state.folder_scan_worker.has_pending_or_in_flight());
+        assert!(state.folder_scan_worker.drain_completed().is_empty());
+        assert_eq!(state.folder_scan_worker.jobs_completed(), baseline_jobs);
+
+        // 3. Auto-save of an existing file (unchanged path) enqueues zero scan jobs in all modes:
+        //    closed, Outline, and visible Files sidebar.
+        let mut now = 10.0;
+        for (idx, (open, mode)) in [
+            (false, crate::folder_tree::SidebarMode::Files),
+            (true, crate::folder_tree::SidebarMode::Outline),
+            (true, crate::folder_tree::SidebarMode::Files),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            state.sidebar_open = open;
+            state.sidebar_mode = mode;
+            if let Some(doc) = state.active_document_mut() {
+                doc.switch_to_source();
+                doc.insert_source_text(&format!("\nAuto-save edit {idx}."), true);
+                assert!(doc.is_dirty());
+            }
+            poll_app(&mut state, now, &mut tx);
+            now += 31.0;
+            poll_app(&mut state, now, &mut tx);
+            state.doc_save_worker.flush();
+            now += 0.5;
+            poll_app(&mut state, now, &mut tx);
+            state.folder_scan_worker.flush();
+
+            assert_eq!(state.doc_save_worker.jobs_completed(), idx + 1);
+            assert!(
+                !state.active_document().unwrap().is_dirty(),
+                "auto-save {idx} should complete cleanly"
+            );
+            assert_eq!(
+                state.folder_scan_worker.jobs_completed(),
+                baseline_jobs,
+                "auto-save {idx} with unchanged path must enqueue zero folder scan jobs"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revealing_or_switching_to_files_sidebar_refreshes_external_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("initial.md"), "# Initial\n").unwrap();
+
+        let mut state = State::default();
+        state.open_folder(root);
+        state.folder_scan_worker.flush();
+        assert!(state.apply_completed_folder_scans());
+        assert_eq!(state.folder_tree.flat_rows.len(), 1);
+
+        let mut tx = Tx::default();
+
+        // Hide sidebar, create a file externally, verify focus does not scan, then reopen sidebar.
+        state.toggle_sidebar(&mut tx);
+        assert!(!state.sidebar_open);
+        std::fs::write(root.join("created-while-closed.md"), "# Closed\n").unwrap();
+
+        let jobs_before_focus = state.folder_scan_worker.jobs_completed();
+        crate::windows::handle_window_focus(&mut state, true, &mut tx);
+        state.folder_scan_worker.flush();
+        assert_eq!(state.folder_scan_worker.jobs_completed(), jobs_before_focus);
+
+        state.toggle_sidebar(&mut tx);
+        assert!(state.sidebar_open);
+        assert_eq!(state.sidebar_mode, crate::folder_tree::SidebarMode::Files);
+        state.folder_scan_worker.flush();
+        assert!(state.apply_completed_folder_scans());
+        assert!(
+            state
+                .folder_tree
+                .flat_rows
+                .iter()
+                .any(|r| r.name == "created-while-closed.md"),
+            "reopening Files sidebar must refresh and display externally created files"
+        );
+
+        // Switch to Outline, create another file externally, verify focus does not scan, then switch back to Files.
+        state.set_sidebar_mode(crate::folder_tree::SidebarMode::Outline);
+        std::fs::write(root.join("created-while-outline.md"), "# Outline\n").unwrap();
+
+        let jobs_before_outline_focus = state.folder_scan_worker.jobs_completed();
+        crate::windows::handle_window_focus(&mut state, true, &mut tx);
+        state.folder_scan_worker.flush();
+        assert_eq!(
+            state.folder_scan_worker.jobs_completed(),
+            jobs_before_outline_focus
+        );
+
+        state.set_sidebar_mode(crate::folder_tree::SidebarMode::Files);
+        state.folder_scan_worker.flush();
+        assert!(state.apply_completed_folder_scans());
+        assert!(
+            state
+                .folder_tree
+                .flat_rows
+                .iter()
+                .any(|r| r.name == "created-while-outline.md"),
+            "switching from Outline to Files must refresh and display externally created files"
+        );
+    }
+
+    #[test]
+    fn apply_completed_folder_scans_batches_flat_row_rebuilds_per_window() {
+        let tmp_a = tempfile::tempdir().unwrap();
+        let tmp_b = tempfile::tempdir().unwrap();
+        let expanded_count = 8usize;
+        let mut subdirs_a = Vec::with_capacity(expanded_count);
+        for i in 0..expanded_count {
+            let sub = tmp_a.path().join(format!("dir-{i:02}"));
+            std::fs::create_dir(&sub).unwrap();
+            std::fs::write(sub.join(format!("note-{i:02}.md")), format!("# Note {i}\n")).unwrap();
+            subdirs_a.push(sub);
+        }
+        let sub_b = tmp_b.path().join("docs");
+        std::fs::create_dir(&sub_b).unwrap();
+        std::fs::write(sub_b.join("guide.md"), "# Guide\n").unwrap();
+
+        let mut state = State::default();
+        state.open_folder(tmp_a.path());
+        state.folder_scan_worker.flush();
+        assert!(state.apply_completed_folder_scans());
+        for sub in &subdirs_a {
+            state.toggle_folder_expand(sub);
+        }
+        state.folder_scan_worker.flush();
+        assert!(state.apply_completed_folder_scans());
+
+        // Set up a second open window with its own expanded folder tree.
+        state.window_meta.insert(
+            "win-2".to_owned(),
+            crate::windows::WindowMeta {
+                open: true,
+                ..Default::default()
+            },
+        );
+        state.swap_loaded_window("win-2");
+        state.open_folder(tmp_b.path());
+        state.folder_scan_worker.flush();
+        assert!(state.apply_completed_folder_scans());
+        state.toggle_folder_expand(&sub_b);
+        state.folder_scan_worker.flush();
+        assert!(state.apply_completed_folder_scans());
+        let rev_b_before = state.folder_tree.tree_rev;
+
+        // Switch back to primary window and enqueue refreshes for both windows before draining.
+        state.swap_loaded_window(crate::windows::PRIMARY_WINDOW_KEY);
+        let rev_a_before = state.folder_tree.tree_rev;
+        let stale_gen = state.folder_tree.scan_gen.wrapping_sub(1);
+        state.refresh_folder_tree();
+        state.with_window_slot("win-2", State::refresh_folder_tree);
+        // Also enqueue a stale scan result for primary window to verify scan_gen filtering.
+        state
+            .folder_scan_worker
+            .enqueue(crate::folder_tree::FolderScanJob {
+                window_key: crate::windows::PRIMARY_WINDOW_KEY.to_owned(),
+                dir: tmp_a.path().to_path_buf(),
+                ancestor_canonicals: Vec::new(),
+                scan_gen: stale_gen,
+                wake_handle: None,
+            });
+        state.folder_scan_worker.flush();
+
+        // Draining all 1 + expanded_count scans for main and 2 scans for win-2 must rebuild
+        // flat_rows exactly once per affected window.
+        assert!(state.apply_completed_folder_scans());
+        assert_eq!(
+            state.folder_tree.tree_rev,
+            rev_a_before + 1,
+            "primary window should rebuild flat_rows once for the entire drained batch"
+        );
+        assert_eq!(
+            state.folder_tree.flat_rows.len(),
+            expanded_count * 2,
+            "all expanded directories and their markdown files must be flattened"
+        );
+        let rev_b_after = state.with_window_slot("win-2", |s| {
+            assert_eq!(s.folder_tree.flat_rows.len(), 2);
+            s.folder_tree.tree_rev
+        });
+        assert_eq!(
+            rev_b_after,
+            rev_b_before + 1,
+            "secondary window should rebuild flat_rows once for its drained batch"
+        );
+
+        // A batch containing only a stale scan_gen result must return false and not rebuild.
+        state
+            .folder_scan_worker
+            .enqueue(crate::folder_tree::FolderScanJob {
+                window_key: crate::windows::PRIMARY_WINDOW_KEY.to_owned(),
+                dir: tmp_a.path().to_path_buf(),
+                ancestor_canonicals: Vec::new(),
+                scan_gen: stale_gen,
+                wake_handle: None,
+            });
+        state.folder_scan_worker.flush();
+        assert!(!state.apply_completed_folder_scans());
+        assert_eq!(state.folder_tree.tree_rev, rev_a_before + 1);
+    }
+
     fn assert_doc_synced_to_scale(doc: &OpenDocument, expected_scale: f32) {
         assert!(
             (doc.cached_text_scale - expected_scale).abs() < 1e-4,
