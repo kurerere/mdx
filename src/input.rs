@@ -34,7 +34,7 @@ pub(crate) fn toggle_outline(s: &mut State, _tx: &mut Tx) {
         if let Some(document) = s.active_document_mut()
             && document.mode == DocumentMode::Source
         {
-            document.refresh_source_headings();
+            document.refresh_source_headings_if_dirty();
         }
     }
 }

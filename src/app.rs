@@ -2529,6 +2529,13 @@ impl State {
         if let Some(idx) = self.tabs.iter().position(|t| t.key_id() == id) {
             self.commit_active_document_block();
             self.active = idx;
+            if self.sidebar_open
+                && self.sidebar_mode == SidebarMode::Outline
+                && let Some(doc) = self.active_document_mut()
+                && doc.mode == DocumentMode::Source
+            {
+                doc.refresh_source_headings_if_dirty();
+            }
             self.sync_active_document_text_scale();
             self.sync_auto_folder_root();
         }
@@ -3041,6 +3048,9 @@ impl State {
                             Ok(prepared) => {
                                 let retired =
                                     doc.apply_prepared_reload_for_scale(*prepared, effective_scale);
+                                if doc.mode == DocumentMode::Source {
+                                    doc.flush_source_metadata(true);
+                                }
                                 doc.canonical_path = canonical_path;
                                 if doc.find_replace_open() {
                                     doc.scroll_to_current_find_match(tx);
@@ -3582,6 +3592,8 @@ impl State {
                     } else {
                         saved_path.to_string_lossy().replace('\\', "/")
                     };
+                    let outline_visible =
+                        self.sidebar_open && self.sidebar_mode == SidebarMode::Outline;
                     let Some(doc) = self.find_document_by_tab_id_mut(res.tab_id) else {
                         self.discard_orphaned_image_save(&saved_path, res.tab_id);
                         changed = true;
@@ -3696,6 +3708,7 @@ impl State {
                             doc.edit.set_caret(clamped);
                             doc.edit.insert(&md);
                             doc.commit_source_snapshot_with_coalesce(false);
+                            doc.flush_source_metadata(outline_visible);
                             self.errors.clear_for_clipboard_image(res.tab_id);
                             changed = true;
                         }
@@ -3784,6 +3797,30 @@ impl State {
             for tab in &mut slot.tabs {
                 if let Some(doc) = tab.as_document_mut() {
                     changed |= doc.poll_mermaid_preview_debounce(now);
+                }
+            }
+        }
+        changed
+    }
+
+    pub(crate) fn poll_source_metadata_debounces(&mut self, now: f64) -> bool {
+        let mut changed = false;
+        let primary_outline_visible =
+            self.sidebar_open && self.sidebar_mode == SidebarMode::Outline;
+        for tab in &mut self.tabs {
+            if let Some(doc) = tab.as_document_mut() {
+                changed |= doc.poll_source_metadata_debounce(now, primary_outline_visible);
+            }
+        }
+        for (key, slot) in &mut self.other_windows {
+            if !self.window_meta.get(key).is_some_and(|m| m.open) {
+                continue;
+            }
+            let slot_outline_visible =
+                slot.sidebar_open && self.sidebar_mode == SidebarMode::Outline;
+            for tab in &mut slot.tabs {
+                if let Some(doc) = tab.as_document_mut() {
+                    changed |= doc.poll_source_metadata_debounce(now, slot_outline_visible);
                 }
             }
         }
@@ -4657,7 +4694,7 @@ impl State {
         } else if let Some(document) = self.active_document_mut()
             && document.mode == DocumentMode::Source
         {
-            document.refresh_source_headings();
+            document.refresh_source_headings_if_dirty();
         }
     }
 
@@ -4674,7 +4711,7 @@ impl State {
         } else if let Some(document) = self.active_document_mut()
             && document.mode == DocumentMode::Source
         {
-            document.refresh_source_headings();
+            document.refresh_source_headings_if_dirty();
         }
         self.persist_config();
     }
@@ -5047,6 +5084,9 @@ pub(crate) fn enqueue_document_save_for_tab_with_options(
         let doc = s
             .find_tab_any_window_mut(tab_id)
             .and_then(Tab::as_document_mut)?;
+        if doc.mode == DocumentMode::Source {
+            doc.flush_source_metadata(true);
+        }
         let saving_same_file = doc.path().is_some_and(|p| {
             p == path.as_path() || doc.canonical_path().is_some_and(|cp| cp == path.as_path())
         });
@@ -5393,6 +5433,9 @@ pub(crate) fn reload_tab_from_disk_force_with_manual(
             if let Some(doc) = s.tabs[tab_idx].as_document_mut() {
                 let draft_id = doc.recovery_id.clone();
                 doc.apply_prepared_reload_for_scale(prepared, text_scale);
+                if doc.mode == DocumentMode::Source {
+                    doc.flush_source_metadata(true);
+                }
                 doc.canonical_path = crate::windows::canonicalize_path(&path);
                 if doc.find_replace_open() {
                     doc.scroll_to_current_find_match(tx);
@@ -5576,6 +5619,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let saved_badges_changed = s.poll_saved_tab_badges(now, tx);
     let auto_save_changed = s.poll_auto_save_and_recovery(now, tx);
     let mermaid_changed = s.poll_mermaid_preview_debounces(now);
+    let source_metadata_changed = s.poll_source_metadata_debounces(now);
     s.poll_stale_tab_tear();
     let default_editor_changed = s.poll_default_editor(tx);
     let updater_changed = updater::poll_updater(s, now, tx);
@@ -5590,6 +5634,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         || saved_badges_changed
         || auto_save_changed
         || mermaid_changed
+        || source_metadata_changed
         || default_editor_changed
         || updater_changed
 }

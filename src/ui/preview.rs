@@ -3940,9 +3940,9 @@ pub(crate) fn source_content(
                 doc.edit.focused = focused;
             }
         })
-        .on_input_change(|s: &mut State, _| {
+        .on_input_change(|s: &mut State, tx| {
             if let Some(document) = s.active_document_mut() {
-                document.commit_source_snapshot();
+                document.commit_source_snapshot_with_tx(tx);
             }
         })
         .on_input_paste(|s: &mut State, content, tx| handle_source_input_paste(s, content, tx))
@@ -4045,7 +4045,7 @@ fn handle_source_input_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if let Some(fmt) = format_shortcut_for_key(ev) {
         doc.ensure_source_snapshot();
         if format::apply_source_format(&mut doc.edit, fmt) {
-            doc.commit_source_snapshot_with_coalesce(false);
+            doc.commit_source_snapshot_with_coalesce_and_tx(false, tx);
             return true;
         }
     }
@@ -4053,7 +4053,7 @@ fn handle_source_input_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key == Key::Tab && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt && !ev.mods.logo {
         doc.ensure_source_snapshot();
         if format::indent_source_lines(&mut doc.edit, ev.mods.shift) {
-            doc.commit_source_snapshot_with_coalesce(false);
+            doc.commit_source_snapshot_with_coalesce_and_tx(false, tx);
         }
         return true;
     }
@@ -4075,7 +4075,7 @@ fn handle_source_input_paste(s: &mut State, content: &rune::ClipboardContent, tx
     match format::handle_source_smart_paste(&mut doc.edit, content, doc_path.as_deref(), lang) {
         SmartPasteOutcome::NotHandled => false,
         SmartPasteOutcome::Applied => {
-            doc.commit_source_snapshot_with_coalesce(false);
+            doc.commit_source_snapshot_with_coalesce_and_tx(false, tx);
             s.errors.clear_for_clipboard_image(tab_id);
             true
         }

@@ -32373,4 +32373,418 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             focused_path(&rt)
         );
     }
+
+    fn runtime_with_markdown(markdown: &str) -> Runtime<State> {
+        settings::register_bundled_fonts();
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut state = State::default();
+        state.open_document_in_tab(OpenDocument::file(
+            markdown.to_owned(),
+            PathBuf::from("test.md"),
+        ));
+        let mut rt = Runtime::new(state, view, DEFAULT_WINDOW_SIZE, env);
+        rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn source_typing_burst_above_8kb_debounces_stats_and_defers_headings_when_outline_closed() {
+        use crate::folder_tree::SidebarMode;
+        let mut large_md = String::with_capacity(12 * 1024);
+        large_md.push_str("# Intro\n\n");
+        while large_md.len() < INLINE_FINGERPRINT_MAX_BYTES + 2048 {
+            large_md.push_str("## Section\n\nSome prose words for a large markdown buffer.\n\n");
+        }
+        let mut rt = runtime_with_markdown(&large_md);
+        rt.update(|s, tx| {
+            s.sidebar_open = false;
+            s.sidebar_mode = SidebarMode::Outline;
+            open_document_mut(s).switch_to_source_with_tx(tx);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let initial_stats = open_document(&rt.state).text_stats();
+        assert_eq!(
+            initial_stats,
+            count_text_stats(&open_document(&rt.state).edit.text)
+        );
+
+        // Reset counters after initial Source setup and first frame.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.source_heading_parse_count = 0;
+            doc.source_stats_scan_count.set(0);
+            let end = doc.edit.text.len();
+            doc.edit.set_caret(end);
+        });
+
+        // Simulate a 30-keystroke burst adding a new heading and words, rendering a frame per keystroke.
+        let burst = "\n## New Heading\nadded thirty!";
+        assert_eq!(burst.chars().count(), 29);
+        for ch in burst.chars().chain(std::iter::once('!')) {
+            rt.update(|s, tx| {
+                let doc = open_document_mut(s);
+                doc.ensure_source_snapshot();
+                doc.edit.insert(&ch.to_string());
+                doc.commit_source_snapshot_with_tx(tx);
+            });
+            rt.frame(1.0 / 60.0);
+            // word_count_pill ran on this frame; during active debounce it must return cached stats
+            // without running count_text_stats or parse_headings.
+            let doc = open_document(&rt.state);
+            assert!(doc.source_metadata_debounce_at.is_some());
+            assert_eq!(doc.source_heading_parse_count, 0);
+            assert_eq!(doc.source_stats_scan_count.get(), 0);
+            assert_eq!(doc.text_stats(), initial_stats);
+        }
+
+        // Advance past debounce deadline and poll_app once.
+        rt.frame(SOURCE_METADATA_DEBOUNCE_SECS + 0.05);
+        rt.update(|s, tx| {
+            assert!(
+                poll_app(s, tx.clock(), tx),
+                "poll_app should fire once the Source metadata debounce expires"
+            );
+        });
+        rt.frame(1.0 / 60.0);
+
+        let expected_stats = count_text_stats(&open_document(&rt.state).edit.text);
+        {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.source_stats_scan_count.get(), 1);
+            assert_eq!(doc.source_heading_parse_count, 0);
+            assert!(doc.cached_source_headings_dirty);
+            assert!(doc.source_metadata_debounce_at.is_none());
+            assert_eq!(doc.text_stats(), expected_stats);
+        }
+
+        // Opening the outline via toggle_outline immediately refreshes dirty headings and jumps to exact byte offset.
+        rt.update(toggle_outline);
+        rt.frame(1.0 / 60.0);
+        {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.source_heading_parse_count, 1);
+            assert!(!doc.cached_source_headings_dirty);
+            let last = doc.cached_headings.last().expect("new heading present");
+            assert_eq!(last.text, "New Heading");
+            let expected_offset = doc
+                .edit
+                .text
+                .rfind("## New Heading")
+                .expect("heading substring");
+            assert_eq!(last.offset, expected_offset);
+        }
+
+        // Clicking / jumping to the newly parsed heading lands on the exact byte offset.
+        let target_offset = open_document(&rt.state)
+            .cached_headings
+            .last()
+            .expect("new heading")
+            .offset;
+        rt.update(|s, tx| {
+            open_document_mut(s).jump_to_source_offset(target_offset, tx);
+        });
+        assert_eq!(open_document(&rt.state).edit.focus, target_offset);
+    }
+
+    #[test]
+    fn source_typing_burst_above_8kb_refreshes_headings_and_stats_once_when_outline_open() {
+        use crate::folder_tree::SidebarMode;
+        let mut large_md = String::with_capacity(12 * 1024);
+        large_md.push_str("# Top\n\n");
+        while large_md.len() < INLINE_FINGERPRINT_MAX_BYTES + 2048 {
+            large_md.push_str("## Body\n\nParagraph content for outline-open debounce test.\n\n");
+        }
+        let mut rt = runtime_with_markdown(&large_md);
+        rt.update(|s, tx| {
+            s.sidebar_open = true;
+            s.sidebar_mode = SidebarMode::Outline;
+            open_document_mut(s).switch_to_source_with_tx(tx);
+        });
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.source_heading_parse_count = 0;
+            doc.source_stats_scan_count.set(0);
+            let end = doc.edit.text.len();
+            doc.edit.set_caret(end);
+        });
+
+        let burst = "\n### Live Heading Burst 123456";
+        assert_eq!(burst.chars().count(), 30);
+        for ch in burst.chars() {
+            rt.update(|s, tx| {
+                let doc = open_document_mut(s);
+                doc.ensure_source_snapshot();
+                doc.edit.insert(&ch.to_string());
+                doc.commit_source_snapshot_with_tx(tx);
+            });
+            rt.frame(1.0 / 60.0);
+        }
+
+        {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.source_heading_parse_count, 0);
+            assert_eq!(doc.source_stats_scan_count.get(), 0);
+        }
+
+        rt.frame(SOURCE_METADATA_DEBOUNCE_SECS + 0.05);
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let doc = open_document(&rt.state);
+        assert_eq!(doc.source_heading_parse_count, 1);
+        assert_eq!(doc.source_stats_scan_count.get(), 1);
+        assert!(!doc.cached_source_headings_dirty);
+        assert_eq!(doc.text_stats(), count_text_stats(&doc.edit.text));
+        assert_eq!(
+            doc.cached_headings.last().map(|h| h.text.as_str()),
+            Some("Live Heading Burst 123456")
+        );
+    }
+
+    #[test]
+    fn source_metadata_flushes_on_sidebar_open_mode_switch_save_and_reload_and_stays_sync_under_8kb()
+     {
+        use crate::folder_tree::SidebarMode;
+        let mut large_md = String::with_capacity(12 * 1024);
+        large_md.push_str("# Start\n\n");
+        while large_md.len() < INLINE_FINGERPRINT_MAX_BYTES + 2048 {
+            large_md.push_str("## Repeat\n\nWord count accuracy verification text.\n\n");
+        }
+
+        // 1. Flush on toggle_sidebar and set_sidebar_mode.
+        let mut rt = runtime_with_markdown(&large_md);
+        rt.update(|s, tx| {
+            s.sidebar_open = false;
+            s.sidebar_mode = SidebarMode::Outline;
+            open_document_mut(s).switch_to_source_with_tx(tx);
+        });
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            let end = doc.edit.text.len();
+            doc.edit.set_caret(end);
+            doc.ensure_source_snapshot();
+            doc.edit.insert("\n## Sidebar Toggle Heading\n");
+            doc.commit_source_snapshot_with_tx(tx);
+        });
+        assert!(open_document(&rt.state).cached_source_headings_dirty);
+        rt.update(|s, tx| s.toggle_sidebar(tx));
+        assert!(!open_document(&rt.state).cached_source_headings_dirty);
+        assert_eq!(
+            open_document(&rt.state)
+                .cached_headings
+                .last()
+                .map(|h| h.text.as_str()),
+            Some("Sidebar Toggle Heading")
+        );
+
+        rt.update(|s, tx| {
+            s.set_sidebar_mode(SidebarMode::Files);
+            let doc = open_document_mut(s);
+            let end = doc.edit.text.len();
+            doc.edit.set_caret(end);
+            doc.ensure_source_snapshot();
+            doc.edit.insert("\n## Mode Tab Heading\n");
+            doc.commit_source_snapshot_with_tx(tx);
+        });
+        assert!(open_document(&rt.state).cached_source_headings_dirty);
+        rt.update(|s, _| s.set_sidebar_mode(SidebarMode::Outline));
+        assert!(!open_document(&rt.state).cached_source_headings_dirty);
+        assert_eq!(
+            open_document(&rt.state)
+                .cached_headings
+                .last()
+                .map(|h| h.text.as_str()),
+            Some("Mode Tab Heading")
+        );
+
+        // 2. Flush on save during active debounce.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let save_path = tmp.path().join("source-flush.md");
+        rt.update(|s, tx| {
+            s.sidebar_open = false;
+            let doc = open_document_mut(s);
+            let end = doc.edit.text.len();
+            doc.edit.set_caret(end);
+            doc.ensure_source_snapshot();
+            doc.edit.insert("\n## Saved Heading\nextra saved words\n");
+            doc.commit_source_snapshot_with_tx(tx);
+        });
+        assert!(
+            open_document(&rt.state)
+                .source_metadata_debounce_at
+                .is_some()
+        );
+        rt.update(|s, _| {
+            write_document_to_path(s, save_path.clone());
+        });
+        {
+            let doc = open_document(&rt.state);
+            assert!(doc.source_metadata_debounce_at.is_none());
+            assert!(!doc.cached_source_headings_dirty);
+            assert_eq!(doc.text_stats(), count_text_stats(&doc.edit.text));
+            assert_eq!(
+                doc.cached_headings.last().map(|h| h.text.as_str()),
+                Some("Saved Heading")
+            );
+        }
+
+        // 3. Flush on Source -> Preview mode switch during active debounce.
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            let end = doc.edit.text.len();
+            doc.edit.set_caret(end);
+            doc.ensure_source_snapshot();
+            doc.edit.insert("\n## Preview Switch Heading\nmore words\n");
+            doc.commit_source_snapshot_with_tx(tx);
+        });
+        let expected_preview_stats = count_text_stats(&open_document(&rt.state).edit.text);
+        rt.update(|s, tx| open_document_mut(s).switch_to_preview_with_tx(tx));
+        {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.mode, DocumentMode::Preview);
+            assert!(doc.source_metadata_debounce_at.is_none());
+            assert!(!doc.cached_source_headings_dirty);
+            assert_eq!(doc.text_stats().words, expected_preview_stats.words);
+            assert_eq!(
+                doc.cached_headings.last().map(|h| h.text.as_str()),
+                Some("Preview Switch Heading")
+            );
+        }
+
+        // 4. Flush on reload in Source mode during active debounce.
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.switch_to_source_with_tx(tx);
+            let end = doc.edit.text.len();
+            doc.edit.set_caret(end);
+            doc.ensure_source_snapshot();
+            doc.edit.insert("\n## Unsaved Edit\n");
+            doc.commit_source_snapshot_with_tx(tx);
+        });
+        assert!(
+            open_document(&rt.state)
+                .source_metadata_debounce_at
+                .is_some()
+        );
+        rt.update(|s, tx| {
+            let tab_id = s.active_tab().id;
+            assert!(reload_tab_from_disk_force(s, tab_id, tx));
+        });
+        {
+            let doc = open_document(&rt.state);
+            assert!(doc.source_metadata_debounce_at.is_none());
+            assert!(!doc.cached_source_headings_dirty);
+            assert_eq!(doc.text_stats(), count_text_stats(&doc.edit.text));
+            assert_eq!(
+                doc.cached_headings.last().map(|h| h.text.as_str()),
+                Some("Saved Heading")
+            );
+        }
+
+        // 5. Small buffer (<= 8 KiB) stays synchronous with no debounce timer.
+        let mut small_rt = runtime_with_markdown("# Small\n\nhello world\n");
+        small_rt.update(|s, tx| {
+            open_document_mut(s).switch_to_source_with_tx(tx);
+        });
+        small_rt.frame(1.0 / 60.0);
+        small_rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            let end = doc.edit.text.len();
+            doc.edit.set_caret(end);
+            doc.ensure_source_snapshot();
+            doc.edit.insert("\n## Instant\nmore\n");
+            doc.commit_source_snapshot_with_tx(tx);
+        });
+        let small_doc = open_document(&small_rt.state);
+        assert!(small_doc.source_metadata_debounce_at.is_none());
+        assert!(!small_doc.cached_source_headings_dirty);
+        assert_eq!(
+            small_doc.text_stats(),
+            count_text_stats(&small_doc.edit.text)
+        );
+        assert_eq!(
+            small_doc.cached_headings.last().map(|h| h.text.as_str()),
+            Some("Instant")
+        );
+    }
+
+    #[test]
+    #[ignore = "repeatable Source typing burst before-vs-after benchmark; run with cargo test --release -- --ignored --nocapture"]
+    fn bench_source_large_doc_30_keystroke_burst_before_vs_after() {
+        use crate::folder_tree::SidebarMode;
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let line = "# Section Heading\n\nSome markdown paragraph content with words and `code` for benchmark.\n\n";
+        let mut base = String::with_capacity(256 * 1024 + 128);
+        while base.len() < 256 * 1024 {
+            base.push_str(line);
+        }
+        let burst = "\n## Benchmark Heading 12345678";
+        assert_eq!(burst.chars().count(), 30);
+
+        // Baseline (before): every keystroke synchronously runs refresh_source_headings() and count_text_stats().
+        let mut before_doc = OpenDocument::file(base.clone(), PathBuf::from("bench-src-before.md"));
+        before_doc.switch_to_source();
+        let end = before_doc.edit.text.len();
+        before_doc.edit.set_caret(end);
+        let t0 = Instant::now();
+        for ch in burst.chars() {
+            before_doc.ensure_source_snapshot();
+            before_doc.edit.insert(&ch.to_string());
+            before_doc.commit_source_snapshot();
+            before_doc.refresh_source_headings();
+            black_box(count_text_stats(&before_doc.edit.text));
+        }
+        let before_total = t0.elapsed();
+
+        // After (outline closed): 30 keystrokes + 30 word_count_pill text_stats() reads + 1 poll_app settle.
+        let mut after_doc = OpenDocument::file(base, PathBuf::from("bench-src-after.md"));
+        after_doc.switch_to_source();
+        let _ = after_doc.text_stats();
+        let end = after_doc.edit.text.len();
+        after_doc.edit.set_caret(end);
+        let mut st = State {
+            tabs: vec![Tab::document(1, after_doc)],
+            active: 0,
+            sidebar_open: false,
+            sidebar_mode: SidebarMode::Outline,
+            ..Default::default()
+        };
+        let mut tx = Tx::default();
+        let t1 = Instant::now();
+        for ch in burst.chars() {
+            let doc = open_document_mut(&mut st);
+            doc.ensure_source_snapshot();
+            doc.edit.insert(&ch.to_string());
+            doc.commit_source_snapshot_with_tx(&mut tx);
+            black_box(doc.text_stats());
+        }
+        let after_typing_only = t1.elapsed();
+        assert!(poll_app(
+            &mut st,
+            tx.clock() + SOURCE_METADATA_DEBOUNCE_SECS + 0.05,
+            &mut tx
+        ));
+        let after_with_settle = t1.elapsed();
+
+        println!(
+            "256 KiB Source 30-keystroke burst: before={:.2}ms ({:.3}ms/key) | after_typing={:.2}ms ({:.3}ms/key) | after_with_settle={:.2}ms",
+            before_total.as_secs_f64() * 1000.0,
+            before_total.as_secs_f64() * 1000.0 / 30.0,
+            after_typing_only.as_secs_f64() * 1000.0,
+            after_typing_only.as_secs_f64() * 1000.0 / 30.0,
+            after_with_settle.as_secs_f64() * 1000.0,
+        );
+    }
 }
