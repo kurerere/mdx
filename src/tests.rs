@@ -28341,6 +28341,233 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn source_mode_escape_exits_focus_to_mode_toggle_and_preserves_tab_indent() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new("- one\n- two".to_owned(), DocumentOrigin::Untitled),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        click(&mut rt, "input");
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).edit.focused);
+        assert!(rt.find("source-editor-exit-hint").is_some());
+
+        // Tab and Shift+Tab still indent/outdent while focused.
+        rt.update(|s, _| {
+            s.active_document_mut().unwrap().edit.set_selection(0, 5);
+        });
+        rt.frame(1.0 / 60.0);
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Tab,
+                mods: Mods::default(),
+            },
+        );
+        assert!(open_document(&rt.state).edit.focused);
+        assert_eq!(open_document(&rt.state).edit.text, "  - one\n- two");
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Tab,
+                mods: Mods {
+                    shift: true,
+                    ..Mods::default()
+                },
+            },
+        );
+        assert!(open_document(&rt.state).edit.focused);
+        assert_eq!(open_document(&rt.state).edit.text, "- one\n- two");
+
+        // Unmodified Escape blurs source-editor and moves keyboard focus to mode-toggle.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        assert!(!open_document(&rt.state).edit.focused);
+        assert_eq!(focused_key(&rt).as_deref(), Some("mode-toggle"));
+        assert!(rt.find("source-editor-exit-hint").is_none());
+
+        // Subsequent Tab traverses chrome instead of trapping focus in source-editor.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Tab,
+                mods: Mods::default(),
+            },
+        );
+        assert_ne!(focused_key(&rt).as_deref(), Some("mode-toggle"));
+        assert!(!open_document(&rt.state).edit.focused);
+    }
+
+    #[test]
+    fn source_mode_escape_precedence_dismisses_find_replace_and_overlays_first() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new("hello world".to_owned(), DocumentOrigin::Untitled),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Open find/replace while in source mode, then focus the source editor.
+        rt.update(|s, tx| {
+            s.active_document_mut()
+                .unwrap()
+                .open_find_replace(false, tx);
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "input");
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).find_replace_open());
+        assert!(open_document(&rt.state).edit.focused);
+
+        // First Escape closes find/replace without moving focus to mode-toggle.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        assert!(!open_document(&rt.state).find_replace_open());
+        assert_ne!(focused_key(&rt).as_deref(), Some("mode-toggle"));
+
+        // Re-focus source editor and show an export notice.
+        click(&mut rt, "input");
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| {
+            s.export_notice = Some(crate::export::ExportNotice {
+                message: "Exported".to_owned(),
+                open_path: None,
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.export_notice.is_some());
+        assert!(open_document(&rt.state).edit.focused);
+
+        // Escape dismisses the export notice first while keeping source-editor focused.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        assert!(rt.state.export_notice.is_none());
+        assert!(open_document(&rt.state).edit.focused);
+        assert_ne!(focused_key(&rt).as_deref(), Some("mode-toggle"));
+
+        // Open a top overlay (tab context menu): Escape dismisses it without focusing mode-toggle.
+        rt.update(|s, _| {
+            let tab_id = s.active_tab().id;
+            s.tab_context_menu = Some(TabContextMenuState {
+                tab_id,
+                x: 40.0,
+                y: 20.0,
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.tab_context_menu.is_some());
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        assert!(rt.state.tab_context_menu.is_none());
+        assert_ne!(focused_key(&rt).as_deref(), Some("mode-toggle"));
+
+        // Re-focus source editor; now with no overlays/notices open, Escape exits to mode-toggle.
+        click(&mut rt, "input");
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).edit.focused);
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        assert!(!open_document(&rt.state).edit.focused);
+        assert_eq!(focused_key(&rt).as_deref(), Some("mode-toggle"));
+    }
+
+    #[test]
+    fn source_mode_editor_exposes_localized_exit_description_and_hint() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::Zh;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new("# Title".to_owned(), DocumentOrigin::Untitled),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Accessible description is present on source-editor and input in ZH.
+        let zh_shell = element_info(&rt, "source-editor");
+        assert_eq!(
+            zh_shell.description.as_deref(),
+            Some("按 Esc 退出源码编辑器")
+        );
+        let zh_input = element_info(&rt, "input");
+        assert_eq!(
+            zh_input.description.as_deref(),
+            Some("按 Esc 退出源码编辑器")
+        );
+
+        // Focused in ZH: localized exit hint is visible.
+        click(&mut rt, "input");
+        rt.frame(1.0 / 60.0);
+        let zh_hint = element_info(&rt, "source-editor-exit-hint");
+        assert_eq!(zh_hint.text.as_deref(), Some("Esc 退出"));
+
+        // Switch to EN: both accessible description and visible hint update.
+        rt.update(|s, _| s.appearance.language = Language::En);
+        rt.frame(1.0 / 60.0);
+        let en_shell = element_info(&rt, "source-editor");
+        assert_eq!(
+            en_shell.description.as_deref(),
+            Some("Press Escape to exit source editor")
+        );
+        let en_input = element_info(&rt, "input");
+        assert_eq!(
+            en_input.description.as_deref(),
+            Some("Press Escape to exit source editor")
+        );
+        let en_hint = element_info(&rt, "source-editor-exit-hint");
+        assert_eq!(en_hint.text.as_deref(), Some("Esc to exit"));
+
+        // After exiting focus with Escape, hint is hidden while description remains.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        assert!(rt.find("source-editor-exit-hint").is_none());
+        let blurred_shell = element_info(&rt, "source-editor");
+        assert_eq!(
+            blurred_shell.description.as_deref(),
+            Some("Press Escape to exit source editor")
+        );
+    }
+
+    #[test]
     fn source_mode_smart_paste_urls_images_html_and_deferred_png_save() {
         let dir = tempfile::tempdir().expect("tempdir");
         let doc_path = dir.path().join("note.md");
