@@ -8,8 +8,8 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rune::{
-    AppHandle, Color, Cursor, Curve, Easing, El, Family, LineCap, MotionIntent, ScrollSpec, Shape,
-    Spring, SpringPair, TextStyle, Transition, Tx, col, el, icon, row, text,
+    AppHandle, Color, Curve, Easing, El, Family, LineCap, MotionIntent, ScrollSpec, Shape, Spring,
+    SpringPair, TextStyle, Transition, Tx, col, el, icon, row, text,
 };
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Dialog, Kit, Markdown, MarkdownStyle, ScrollBar,
@@ -2948,18 +2948,15 @@ pub fn update_indicator(s: &State, k: &Kit, reduced_motion: bool) -> Option<El> 
 
     let mut button = row()
         .key("update-indicator")
-        .role("button")
-        .label(tooltip.clone())
-        .help(tooltip)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
+        .help(tooltip.clone())
         .no_window_drag()
         .size(26.0, 26.0)
         .center()
         .radius(13.0)
         .fill(fill)
         .hover(hover)
-        .press(press);
+        .press(press)
+        .child(inner);
     if reduced_motion {
         button = button.motion(Spring::NONE).transition(Transition::none());
     } else {
@@ -2977,11 +2974,14 @@ pub fn update_indicator(s: &State, k: &Kit, reduced_motion: bool) -> Option<El> 
                     }),
             );
     }
-    let button = button
-        .on_press(|s: &mut State, tx: &mut Tx| s.open_updater_indicator_dialog(tx))
-        .child(inner);
 
-    Some(k.focus_ring(button, 2.0, 2.0))
+    Some(crate::ui::accessible_button(
+        button,
+        tooltip,
+        true,
+        k,
+        |s: &mut State, tx: &mut Tx| s.open_updater_indicator_dialog(tx),
+    ))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3182,14 +3182,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                 .fit()
                 .description(format!("v{current} → v{}", release.version))
                 .close_label(t.update_later)
-                .on_close_tx(|s: &mut State, tx: &mut Tx| {
-                    s.updater.dialog = None;
-                    s.restore_overlay_focus(
-                        crate::app::OverlayKind::UpdaterDialog,
-                        Some("update-indicator"),
-                        tx,
-                    );
-                });
+                .on_close_tx(|s: &mut State, tx: &mut Tx| s.close_updater_dialog(tx));
 
             if !release.notes.trim().is_empty() {
                 dialog = dialog.child(render_release_notes(
@@ -3208,7 +3201,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                     Button::new(t.update_later)
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Regular)
-                        .on_press(|s: &mut State, tx: &mut Tx| s.updater.close_dialog(tx))
+                        .on_press(|s: &mut State, tx: &mut Tx| s.close_updater_dialog(tx))
                         .build(k)
                         .key("update-confirm-later"),
                 )
@@ -3216,7 +3209,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                     Button::new(t.update_now)
                         .variant(ButtonVariant::Contrast)
                         .control_size(ControlSize::Regular)
-                        .on_press(|s: &mut State, tx: &mut Tx| s.updater.start_download(tx))
+                        .on_press(|s: &mut State, tx: &mut Tx| s.start_updater_download(tx))
                         .build(k)
                         .key("update-confirm-start"),
                 );
@@ -3294,7 +3287,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                     Button::new(t.update_cancel)
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Regular)
-                        .on_press(|s: &mut State, tx: &mut Tx| s.updater.cancel_download(tx))
+                        .on_press(|s: &mut State, tx: &mut Tx| s.cancel_updater_download(tx))
                         .build(k)
                         .key("update-download-cancel"),
                 )
@@ -3302,7 +3295,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                     Button::new(t.update_hide)
                         .variant(ButtonVariant::Contrast)
                         .control_size(ControlSize::Regular)
-                        .on_press(|s: &mut State, tx: &mut Tx| s.updater.close_dialog(tx))
+                        .on_press(|s: &mut State, tx: &mut Tx| s.close_updater_dialog(tx))
                         .build(k)
                         .key("update-download-hide"),
                 );
@@ -3313,14 +3306,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                 .fit()
                 .description(format!("v{}", release.version))
                 .close_label(t.update_hide)
-                .on_close_tx(|s: &mut State, tx: &mut Tx| {
-                    s.updater.dialog = None;
-                    s.restore_overlay_focus(
-                        crate::app::OverlayKind::UpdaterDialog,
-                        Some("update-indicator"),
-                        tx,
-                    );
-                })
+                .on_close_tx(|s: &mut State, tx: &mut Tx| s.close_updater_dialog(tx))
                 .child(progress_body)
                 .footer(footer)
                 .build(k, overlays);
@@ -3338,16 +3324,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                 .fit()
                 .description(description)
                 .close_label(t.update_later)
-                .on_close_tx(|s: &mut State, tx: &mut Tx| {
-                    if !matches!(s.updater.phase, UpdatePhase::Restarting { .. }) {
-                        s.updater.dialog = None;
-                        s.restore_overlay_focus(
-                            crate::app::OverlayKind::UpdaterDialog,
-                            Some("update-indicator"),
-                            tx,
-                        );
-                    }
-                });
+                .on_close_tx(|s: &mut State, tx: &mut Tx| s.close_updater_dialog(tx));
 
             if !restarting && s.has_unsaved_documents_any_window() {
                 dialog = dialog.child(
@@ -3384,7 +3361,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Regular)
                         .disabled(restarting)
-                        .on_press(|s: &mut State, tx: &mut Tx| s.updater.close_dialog(tx))
+                        .on_press(|s: &mut State, tx: &mut Tx| s.close_updater_dialog(tx))
                         .build(k)
                         .key("update-restart-later"),
                 )
@@ -3500,7 +3477,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                     Button::new(t.update_later)
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Regular)
-                        .on_press(|s: &mut State, tx: &mut Tx| s.updater.close_dialog(tx))
+                        .on_press(|s: &mut State, tx: &mut Tx| s.close_updater_dialog(tx))
                         .build(k)
                         .key("update-error-close"),
                 )
@@ -3508,7 +3485,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                     Button::new(t.update_retry)
                         .variant(ButtonVariant::Contrast)
                         .control_size(ControlSize::Regular)
-                        .on_press(|s: &mut State, tx: &mut Tx| s.updater.start_download(tx))
+                        .on_press(|s: &mut State, tx: &mut Tx| s.start_updater_download(tx))
                         .build(k)
                         .key("update-error-retry"),
                 );
@@ -3519,14 +3496,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                 .fit()
                 .description(format!("v{}", release.version))
                 .close_label(t.update_later)
-                .on_close_tx(|s: &mut State, tx: &mut Tx| {
-                    s.updater.dialog = None;
-                    s.restore_overlay_focus(
-                        crate::app::OverlayKind::UpdaterDialog,
-                        Some("update-indicator"),
-                        tx,
-                    );
-                })
+                .on_close_tx(|s: &mut State, tx: &mut Tx| s.close_updater_dialog(tx))
                 .child(body)
                 .footer(footer)
                 .build(k, overlays);

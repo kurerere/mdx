@@ -253,7 +253,7 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
                 .h_full()
                 .motion(drawer_spring)
                 .transition(drawer_transition)
-                .child(outline_panel(s, outline_w, lang, k))
+                .child(outline_panel(s, outline_w, body_w, lang, k))
                 .child(vertical_rule(k).key("outline-divider")),
         );
     }
