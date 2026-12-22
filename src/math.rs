@@ -1444,6 +1444,10 @@ fn render_node(node: &MathNode, ctx: RenderCtx, k: &Kit) -> El {
     }
 }
 
+pub(crate) fn normalize_tex_label(tex: &str) -> String {
+    tex.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub(crate) fn estimate_math_block_height(line_count: usize, scale: f32) -> f32 {
     let base = 52.0 + line_count.saturating_sub(1) as f32 * 26.0;
     (base * scale).clamp(52.0, 320.0)
@@ -1473,13 +1477,14 @@ pub(crate) fn render_math_block_drawing(
     }
 
     let nodes = parse_tex(trimmed).map_err(|err| err.message)?;
+    let normalized = normalize_tex_label(trimmed);
     let ctx = RenderCtx {
         font_size: k.text_size(17.5),
         display_mode: true,
         font: MathFont::Default,
         color: k.c.text_base,
     };
-    let rendered = render_nodes(&nodes, ctx, k);
+    let rendered = render_nodes(&nodes, ctx, k).a11y_hidden();
     let content = row().px(18.0).py(16.0).center().child(rendered);
     let scroller = col()
         .w_full()
@@ -1489,9 +1494,10 @@ pub(crate) fn render_math_block_drawing(
         })
         .scroll_x()
         .child(row().min_w(max_width.max(240.0)).center().child(content));
-    Ok(ScrollBar::scroll_bar_styled(
-        scroller,
-        subtle_scrollbar_style(k).horizontal(),
+    let bar = ScrollBar::scroll_bar_styled(scroller, subtle_scrollbar_style(k).horizontal());
+    Ok(crate::ui::accessible_image(
+        bar.key(format!("math-drawing-{block_id}")),
+        normalized,
     ))
 }
 
@@ -1565,7 +1571,8 @@ pub(crate) fn render_math_error_fallback(_block_id: u64, body: &str, message: &s
 }
 
 pub(crate) fn render_inline_math(tex: &str, font_size: f32, text_color: Color, k: &Kit) -> El {
-    match parse_tex(tex.trim()) {
+    let trimmed = tex.trim();
+    match parse_tex(trimmed) {
         Ok(nodes) => {
             let ctx = RenderCtx {
                 font_size,
@@ -1573,32 +1580,44 @@ pub(crate) fn render_inline_math(tex: &str, font_size: f32, text_color: Color, k
                 font: MathFont::Default,
                 color: text_color,
             };
-            row()
-                .px(2.0)
-                .center_y()
-                .self_center()
-                .child(render_nodes(&nodes, ctx, k))
+            let normalized = normalize_tex_label(trimmed);
+            crate::ui::accessible_image(
+                row()
+                    .px(2.0)
+                    .center_y()
+                    .self_center()
+                    .child(render_nodes(&nodes, ctx, k).a11y_hidden()),
+                normalized,
+            )
         }
         Err(err) => {
             let c = &k.c;
             let bg = k.alpha(c.danger.bg, if k.dark { 0.50 } else { 0.80 });
             let border = k.alpha(c.danger.icon, if k.dark { 0.45 } else { 0.35 });
-            row()
+            let raw = format!("${tex}$");
+            let a11y_label = format!("{raw}: {}", err.message);
+            let chip = row()
                 .px(4.0)
                 .py(1.0)
                 .radius(4.0)
                 .fill(bg)
                 .border(0.75, border)
+                .focusable(true)
+                .role("status")
+                .label(a11y_label)
+                .description(err.message.clone())
                 .help(err.message)
                 .child(
-                    text(format!("${tex}$"))
+                    text(raw)
                         .font(TextStyle {
                             size: (font_size * 0.90).max(11.0),
                             line_height: (font_size * 1.25).ceil(),
                             ..k.ty.mono
                         })
-                        .color(c.danger.fg),
-                )
+                        .color(c.danger.fg)
+                        .a11y_hidden(),
+                );
+            k.focus_ring(chip, 2.0, 2.0)
         }
     }
 }

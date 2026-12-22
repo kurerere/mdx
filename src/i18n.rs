@@ -1062,6 +1062,11 @@ pub fn jump_to_heading(lang: Language, heading: &str) -> String {
     }
 }
 
+pub fn footnote_backref_label(lang: Language, label: &str) -> String {
+    let base = strings(lang).footnote_backref;
+    format!("{base} {label}")
+}
+
 pub fn table_label(lang: Language, rows: usize, cols: usize) -> String {
     match lang {
         Language::Zh => format!("表格，{rows}行{cols}列"),
