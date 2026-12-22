@@ -1840,7 +1840,12 @@ fn download_and_stage_update_with_config(
 
         on_installing();
 
-        let actual = format!("{:x}", hasher.finalize());
+        let digest = hasher.finalize();
+        let mut actual = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut actual, "{byte:02x}");
+        }
         verify_sha256_manifest_with(
             release.checksum_url.as_deref(),
             &release.asset_name,
