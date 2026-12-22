@@ -27406,6 +27406,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             s.image_loader
                 .set_policy(crate::image_loader::RemoteImagePolicy {
                     allow_http: true,
+                    allow_loopback: true,
                     ..crate::image_loader::RemoteImagePolicy::default()
                 });
             s.image_loader
