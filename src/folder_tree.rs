@@ -83,6 +83,7 @@ pub(crate) fn sort_dir_entries(entries: &mut [DirEntry]) {
 
 /// Scans a single directory (non-recursively) while detecting symlink cycles against
 /// `ancestor_canonicals` (the canonical paths of the root and all ancestors down to `dir`).
+#[cfg(any(debug_assertions, test, feature = "dev-scenes"))]
 pub(crate) fn scan_directory(
     dir: &Path,
     ancestor_canonicals: &[PathBuf],
@@ -326,6 +327,7 @@ impl FolderTreeState {
         true
     }
 
+    #[cfg(any(debug_assertions, test, feature = "dev-scenes"))]
     pub(crate) fn apply_scan_result(
         &mut self,
         dir: PathBuf,

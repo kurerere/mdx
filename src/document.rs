@@ -6637,6 +6637,7 @@ impl OpenDocument {
         Self::new(String::new(), DocumentOrigin::Untitled)
     }
 
+    #[cfg(any(debug_assertions, test, feature = "dev-scenes"))]
     pub(crate) fn file(contents: String, path: PathBuf) -> Self {
         Self::file_with_text_scale(contents, path, 1.0)
     }
