@@ -1198,6 +1198,9 @@ pub(crate) fn delete_entry_permanently(path: &Path) -> std::io::Result<()> {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn trash_entry(path: &Path) -> Result<(), TrashError> {
+    if let Err(e) = std::fs::symlink_metadata(path) {
+        return Err(TrashError::Failed(e));
+    }
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     // Prefer macOS built-in `trash` utility (macOS 14+) or AppleScript Finder move to trash.
     if let Ok(status) = std::process::Command::new("/usr/bin/trash")
@@ -1207,9 +1210,7 @@ pub(crate) fn trash_entry(path: &Path) -> Result<(), TrashError> {
     {
         return Ok(());
     }
-    let script = format!(
-        "on run argv\n  set p to POSIX file (item 1 of argv)\n  tell application \"Finder\" to delete p\nend run"
-    );
+    let script = "on run argv\n  set p to POSIX file (item 1 of argv)\n  tell application \"Finder\" to delete p\nend run";
     match std::process::Command::new("osascript")
         .arg("-e")
         .arg(script)
@@ -1230,12 +1231,17 @@ pub(crate) fn trash_entry(path: &Path) -> Result<(), TrashError> {
 }
 
 #[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
 pub(crate) fn trash_entry(path: &Path) -> Result<(), TrashError> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::{
         FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,
         SHFileOperationW,
     };
+
+    if let Err(e) = std::fs::symlink_metadata(path) {
+        return Err(TrashError::Failed(e));
+    }
 
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     wide.push(0);
