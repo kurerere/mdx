@@ -21,7 +21,7 @@ use crate::folder_tree::SidebarMode;
 use crate::i18n::{
     Language, default_editor_error_message, shortcut_clear_label, shortcut_conflict_message,
     shortcut_conflict_replace_label, shortcut_conflict_swap_label, shortcut_instructions,
-    shortcut_invalid_key_message, shortcut_recording_label, strings,
+    shortcut_invalid_key_message, shortcut_recording_label, shortcut_reset_label, strings,
 };
 use crate::shortcuts::{ShortcutAction, ShortcutConfig};
 use crate::worker::{SingleThreadWorker, WorkerFlushHandle, WorkerPolicy};
@@ -1532,21 +1532,25 @@ pub fn settings_dialog(
                             let detail_owned = detail.to_owned();
                             let copy_detail = detail_owned.clone();
                             let mut actions = row().gap(8.0).center_y().child(
-                                Button::new(if details_open {
-                                    t.error_hide_details
-                                } else {
-                                    t.error_show_details
-                                })
-                                .variant(ButtonVariant::Ghost)
-                                .control_size(ControlSize::Small)
-                                .on_press(|s: &mut State| {
-                                    if let Some(dialog) = &mut s.settings {
-                                        dialog.default_editor.error_details_open =
-                                            !dialog.default_editor.error_details_open;
-                                    }
-                                })
-                                .build(k)
-                                .key("default-md-editor-error-details"),
+                                crate::ui::accessible_disclosure_button(
+                                    Button::new(if details_open {
+                                        t.error_hide_details
+                                    } else {
+                                        t.error_show_details
+                                    })
+                                    .variant(ButtonVariant::Ghost)
+                                    .control_size(ControlSize::Small)
+                                    .on_press(|s: &mut State| {
+                                        if let Some(dialog) = &mut s.settings {
+                                            dialog.default_editor.error_details_open =
+                                                !dialog.default_editor.error_details_open;
+                                        }
+                                    })
+                                    .build(k)
+                                    .key("default-md-editor-error-details"),
+                                    details_open,
+                                    Some("default-md-editor-detail-text"),
+                                ),
                             );
                             if details_open {
                                 actions = actions.child(
@@ -1598,7 +1602,8 @@ pub fn settings_dialog(
                     s.set_auto_save_enabled(!s.auto_save_enabled);
                 })
                 .build(k)
-                .key("auto-save-toggle"),
+                .key("auto-save-toggle")
+                .label(t.auto_save),
                 auto_save_enabled,
             );
 
@@ -1643,7 +1648,8 @@ pub fn settings_dialog(
                     s.set_restore_session_on_startup(!s.restore_session_on_startup);
                 })
                 .build(k)
-                .key("restore-session-toggle"),
+                .key("restore-session-toggle")
+                .label(t.restore_session),
                 restore_session,
             );
 
@@ -1774,7 +1780,8 @@ pub fn settings_dialog(
                                 s.persist_config();
                             })
                             .build(k)
-                            .key(format!("shortcut-reset-{}", action.id()));
+                            .key(format!("shortcut-reset-{}", action.id()))
+                            .label(shortcut_reset_label(lang, action.label(lang)));
                         right = right.child(reset_btn);
                     }
                     if is_bound {

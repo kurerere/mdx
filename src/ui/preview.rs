@@ -96,7 +96,11 @@ fn rich_unfocused_field(
         .press_on_return()
         .on_layout_tx(move |s: &mut State, rect, tx| {
             record_rich_field_layout(s, doc_tab_id, block_id, rect, tx);
-        })
+        });
+    if let Some(h) = kind.heading_level() {
+        box_el = box_el.role("heading").level(u32::from(h));
+    }
+    box_el = box_el
         .on_press(move |s: &mut State, tx: &mut Tx| {
             if tx.mods().shift || tx.mods().cmd {
                 return;
@@ -885,6 +889,7 @@ fn wrap_rich_container(
     match kind {
         RichBlockKind::Quote { .. } => col()
             .key(format!("rich-quote-{block_id}"))
+            .role("blockquote")
             .w_full()
             .border_sides(
                 [0.0, 0.0, 0.0, 3.0],
@@ -906,6 +911,8 @@ fn wrap_rich_container(
             };
             let marker_w = (marker_style.size * 1.1).max(k.text_size(16.0)).round();
             row()
+                .role("listitem")
+                .level(u32::from(level) + 1)
                 .w_full()
                 .pl((level as f32) * 20.0)
                 .gap(4.0)
@@ -931,6 +938,8 @@ fn wrap_rich_container(
             };
             let marker_w = (marker_style.size * 1.45).max(k.text_size(22.0)).round();
             row()
+                .role("listitem")
+                .level(u32::from(level) + 1)
                 .w_full()
                 .pl((level as f32) * 20.0)
                 .gap(4.0)
@@ -997,6 +1006,8 @@ fn wrap_rich_container(
                 },
             );
             row()
+                .role("listitem")
+                .level(u32::from(level) + 1)
                 .w_full()
                 .pl((level as f32) * 20.0)
                 .gap(4.0)
@@ -2221,13 +2232,11 @@ fn render_image_block(
         }
     };
 
-    let clickable_card = k.focus_ring(
+    let clickable_card = accessible_interactive_card(
         col()
             .key(format!("rich-image-{block_id}"))
             .w_full()
             .cursor(Cursor::Pointer)
-            .focusable(true)
-            .press_on_return()
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 if let Some(doc) = s.active_document_mut()
                     && doc.open_image_editor(block_id, ImageEditorField::Alt)
@@ -2243,8 +2252,8 @@ fn render_image_block(
                 }
             })
             .child(card_visual),
-        2.0,
-        2.0,
+        crate::i18n::image_card_label(lang, alt, url),
+        k,
     );
 
     let mut container = col().w_full().gap(6.0).child(clickable_card);
@@ -3229,6 +3238,7 @@ pub(crate) fn markdown_document(
                                 }
                                 EditorBlock::Rule { .. } => col()
                                     .key(format!("rich-rule-{block_id}"))
+                                    .role("separator")
                                     .w_full()
                                     .py(10.0)
                                     .on_drag(move |s: &mut State, d: &mut Drag, tx| {

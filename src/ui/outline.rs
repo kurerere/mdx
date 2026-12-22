@@ -8,8 +8,8 @@ use crate::i18n::{
     Language, error_read_folder, file_row_label, folder_row_label, jump_to_heading, strings,
 };
 use rune::{
-    Color, Cursor, Curve, Easing, El, GrowthSpec, Key, Orientation, Phase, ScrollSpec, Spring,
-    SpringPair, Transition, Tx, Vec2, col, el, icon, memo, row, text,
+    Color, Current, Cursor, Curve, Easing, El, GrowthSpec, Key, Orientation, Phase, ScrollSpec,
+    Spring, SpringPair, Transition, Tx, Vec2, col, el, icon, memo, row, text,
 };
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar, glyphs,
@@ -58,6 +58,7 @@ fn sidebar_mode_tab(
     key: &'static str,
     label: &'static str,
     selected: bool,
+    controls: Option<&str>,
     mode: SidebarMode,
     k: &Kit,
 ) -> El {
@@ -67,7 +68,7 @@ fn sidebar_mode_tab(
     } else {
         Color::TRANSPARENT
     };
-    crate::ui::accessible_option_button(
+    crate::ui::accessible_tab(
         row()
             .key(key)
             .grow(1.0)
@@ -93,6 +94,7 @@ fn sidebar_mode_tab(
             ),
         label,
         selected,
+        controls,
         true,
         k,
         move |s: &mut State| s.set_sidebar_mode(mode),
@@ -122,11 +124,6 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
         &glyphs::EYE
     } else {
         &glyphs::EYE_OFF
-    };
-    let filter_label = if tree.show_all_files {
-        t.show_markdown_only
-    } else {
-        t.show_all_files
     };
 
     let toolbar = row()
@@ -169,8 +166,8 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                             IconButtonVariant::GhostMuted
                         })
                         .control_size(ControlSize::Regular)
-                        .label(filter_label)
-                        .help(filter_label)
+                        .label(t.show_all_files)
+                        .help(t.show_all_files)
                         .on_press(State::toggle_folder_show_all)
                         .build(k)
                         .checked(tree.show_all_files)
@@ -262,6 +259,7 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
         let show_all = tree.show_all_files;
         col()
             .key("files-tree-list")
+            .role("tree")
             .w_full()
             .gap(1.0)
             .padding(6.0)
@@ -386,11 +384,16 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                                         .a11y_hidden(),
                                 );
                             }
-                            crate::ui::accessible_expandable_button(
+                            crate::ui::accessible_tree_row(
                                 row_el,
                                 label,
-                                expanded,
-                                !symlink_cycle,
+                                crate::ui::TreeRowA11y {
+                                    depth: item.depth,
+                                    expanded: Some(expanded),
+                                    loading,
+                                    selected: false,
+                                    enabled: !symlink_cycle,
+                                },
                                 &panel_kit,
                                 move |s: &mut State| s.toggle_folder_expand(&dir_path),
                             )
@@ -419,7 +422,7 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                                 &glyphs::FILE
                             };
                             let label = file_row_label(lang, &item.name);
-                            crate::ui::accessible_option_button(
+                            crate::ui::accessible_tree_row(
                                 row()
                                     .key(item.key.clone())
                                     .w_full()
@@ -462,8 +465,13 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                                             .a11y_hidden(),
                                     ),
                                 label,
-                                is_active,
-                                true,
+                                crate::ui::TreeRowA11y {
+                                    depth: item.depth,
+                                    expanded: None,
+                                    loading: false,
+                                    selected: is_active,
+                                    enabled: true,
+                                },
                                 &panel_kit,
                                 move |s: &mut State| load_file(s, &file_path),
                             )
@@ -502,6 +510,8 @@ pub(crate) fn outline_panel(s: &State, width: f32, body_w: f32, lang: Language, 
 
     let mode_switcher = row()
         .key("sidebar-mode-switcher")
+        .role("tablist")
+        .orientation(Orientation::Horizontal)
         .w_full()
         .gap(2.0)
         .padding(2.0)
@@ -512,6 +522,7 @@ pub(crate) fn outline_panel(s: &State, width: f32, body_w: f32, lang: Language, 
             "sidebar-tab-files",
             t.files,
             mode == SidebarMode::Files,
+            Some("files-scroll"),
             SidebarMode::Files,
             k,
         ))
@@ -519,6 +530,7 @@ pub(crate) fn outline_panel(s: &State, width: f32, body_w: f32, lang: Language, 
             "sidebar-tab-outline",
             t.outline,
             mode == SidebarMode::Outline,
+            None,
             SidebarMode::Outline,
             k,
         ));
@@ -988,7 +1000,7 @@ pub(crate) fn outline_minimap(
                                 row().w(slot_w)
                             };
 
-                            crate::ui::focusable_button_ring(
+                            let mut minimap_row = crate::ui::with_selected_state(
                                 crate::ui::scaled_row_height(
                                     row()
                                         .role("button")
@@ -1040,8 +1052,12 @@ pub(crate) fn outline_minimap(
                                         .grow(1.0)
                                         .min_w(0.0),
                                 ),
-                                &minimap_kit,
-                            )
+                                is_active,
+                            );
+                            if is_active {
+                                minimap_row = minimap_row.current(Current::Location);
+                            }
+                            crate::ui::focusable_button_ring(minimap_row, &minimap_kit)
                         },
                     )
                 },
@@ -1118,39 +1134,43 @@ pub(crate) fn outline_minimap(
         }
         let t = strings(lang);
         crate::ui::focusable_button_ring(
-            crate::ui::ensure_min_target(
-                col()
-                    .key("outline-minimap")
-                    .role("button")
-                    .label(t.outline_minimap)
-                    .focusable(true)
-                    .px(6.0)
-                    .py(8.0)
-                    .max_h((body_h - 140.0).max(160.0))
-                    .clip_soft(0.0)
-                    .cursor(Cursor::Pointer)
-                    .transition(dash_transition)
-                    .on_key(|s: &mut State, ev, tx| {
-                        let activate =
-                            ev.key == Key::Enter || matches!(&ev.key, Key::Text(t) if t == " ");
-                        if !activate {
-                            return false;
-                        }
-                        if s.outline_minimap_open {
-                            s.dismiss_outline_minimap(tx);
-                        } else {
-                            s.open_outline_minimap_keyboard(tx);
-                        }
-                        true
-                    })
-                    .on_press(|s: &mut State, tx: &mut Tx| {
-                        if !s.outline_minimap_open {
-                            s.outline_minimap_open = true;
-                            s.outline_minimap_dismissed_while_hovered = false;
-                            tx.live_only();
-                        }
-                    })
-                    .child(dashes),
+            crate::ui::accessible_disclosure_button(
+                crate::ui::ensure_min_target(
+                    col()
+                        .key("outline-minimap")
+                        .role("button")
+                        .label(t.outline_minimap)
+                        .focusable(true)
+                        .px(6.0)
+                        .py(8.0)
+                        .max_h((body_h - 140.0).max(160.0))
+                        .clip_soft(0.0)
+                        .cursor(Cursor::Pointer)
+                        .transition(dash_transition)
+                        .on_key(|s: &mut State, ev, tx| {
+                            let activate =
+                                ev.key == Key::Enter || matches!(&ev.key, Key::Text(t) if t == " ");
+                            if !activate {
+                                return false;
+                            }
+                            if s.outline_minimap_open {
+                                s.dismiss_outline_minimap(tx);
+                            } else {
+                                s.open_outline_minimap_keyboard(tx);
+                            }
+                            true
+                        })
+                        .on_press(|s: &mut State, tx: &mut Tx| {
+                            if !s.outline_minimap_open {
+                                s.outline_minimap_open = true;
+                                s.outline_minimap_dismissed_while_hovered = false;
+                                tx.live_only();
+                            }
+                        })
+                        .child(dashes),
+                ),
+                false,
+                Some("outline-minimap-card"),
             ),
             k,
         )

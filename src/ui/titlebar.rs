@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::app::*;
 use crate::document::*;
 use crate::i18n;
@@ -715,7 +717,7 @@ pub(crate) fn word_count_pill(document: &OpenDocument, lang: Language, k: &Kit) 
 
 struct RailButtonSpec {
     key: &'static str,
-    label: &'static str,
+    label: Cow<'static, str>,
     action: ShortcutAction,
     glyph: &'static rune::Icon,
     glyph_size: f32,
@@ -761,7 +763,7 @@ fn rail_icon_button(
     };
     let mut button = row()
         .key(spec.key)
-        .help(spec.label)
+        .help(spec.label.clone())
         .help_side(Side::Left)
         .w(32.0)
         .h(32.0)
@@ -813,7 +815,7 @@ pub(crate) fn document_action_rail(
         s,
         RailButtonSpec {
             key: "action-find",
-            label: t.shortcut_find,
+            label: Cow::Borrowed(t.shortcut_find),
             action: ShortcutAction::Find,
             glyph: &glyphs::SEARCH,
             glyph_size: 15.0,
@@ -844,9 +846,11 @@ pub(crate) fn document_action_rail(
         RailButtonSpec {
             key: "action-save",
             label: if saving {
-                t.saving_file
+                Cow::Borrowed(t.saving_file)
+            } else if dirty {
+                Cow::Owned(i18n::save_unsaved_label(lang))
             } else {
-                t.shortcut_save
+                Cow::Borrowed(t.shortcut_save)
             },
             action: ShortcutAction::Save,
             glyph: &SAVE_ICON,
@@ -868,11 +872,11 @@ pub(crate) fn document_action_rail(
         s,
         RailButtonSpec {
             key: "action-reload",
-            label: if reloading {
+            label: Cow::Borrowed(if reloading {
                 t.reloading_file
             } else {
                 t.shortcut_reload
-            },
+            }),
             action: ShortcutAction::Reload,
             glyph: &REFRESH_ICON,
             glyph_size: 16.0,
@@ -893,7 +897,7 @@ pub(crate) fn document_action_rail(
         s,
         RailButtonSpec {
             key: "action-export-html",
-            label: t.export_html,
+            label: Cow::Borrowed(t.export_html),
             action: ShortcutAction::ExportHtml,
             glyph: &EXPORT_HTML_ICON,
             glyph_size: 16.0,
@@ -914,7 +918,7 @@ pub(crate) fn document_action_rail(
         s,
         RailButtonSpec {
             key: "action-export-pdf",
-            label: t.export_pdf,
+            label: Cow::Borrowed(t.export_pdf),
             action: ShortcutAction::ExportPdf,
             glyph: &EXPORT_PDF_ICON,
             glyph_size: 16.0,

@@ -3413,20 +3413,26 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
 
             if let Some(detail) = err_detail {
                 let copy_detail = detail.clone();
-                let mut detail_actions = row().gap(8.0).center_y().child(
-                    Button::new(if details_open {
-                        t.error_hide_details
-                    } else {
-                        t.error_show_details
-                    })
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .on_press(|s: &mut State| {
-                        s.updater.error_details_open = !s.updater.error_details_open;
-                    })
-                    .build(k)
-                    .key("update-error-details"),
-                );
+                let mut detail_actions =
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(crate::ui::accessible_disclosure_button(
+                            Button::new(if details_open {
+                                t.error_hide_details
+                            } else {
+                                t.error_show_details
+                            })
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut State| {
+                                s.updater.error_details_open = !s.updater.error_details_open;
+                            })
+                            .build(k)
+                            .key("update-error-details"),
+                            details_open,
+                            Some("update-error-detail-text"),
+                        ));
                 if details_open {
                     detail_actions = detail_actions.child(
                         Button::new(t.error_copy_details)

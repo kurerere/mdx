@@ -264,19 +264,22 @@ pub(crate) fn render_mermaid_error_banner(block_id: u64, message: &str, k: &Kit)
     let c = &k.c;
     let border = k.alpha(c.danger.icon, if k.dark { 0.35 } else { 0.25 });
     let bg = k.alpha(c.danger.bg, if k.dark { 0.55 } else { 0.85 });
-    row()
-        .key(format!("mermaid-error-{block_id}"))
-        .w_full()
-        .px(12.0)
-        .py(8.0)
-        .fill(bg)
-        .border_sides([0.0, 0.0, 0.5, 0.0], border)
-        .child(
-            text(message.to_owned())
-                .font(crate::ui::scaled_text_style(k, 12.0, 400.0, 17.0))
-                .color(c.danger.fg)
-                .wrap()
-                .wrap_anywhere()
-                .w_full(),
-        )
+    crate::ui::alert_banner(
+        row()
+            .key(format!("mermaid-error-{block_id}"))
+            .label(message.to_owned())
+            .w_full()
+            .px(12.0)
+            .py(8.0)
+            .fill(bg)
+            .border_sides([0.0, 0.0, 0.5, 0.0], border)
+            .child(
+                text(message.to_owned())
+                    .font(crate::ui::scaled_text_style(k, 12.0, 400.0, 17.0))
+                    .color(c.danger.fg)
+                    .wrap()
+                    .wrap_anywhere()
+                    .w_full(),
+            ),
+    )
 }

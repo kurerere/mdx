@@ -11,7 +11,9 @@ use rune::{Block, MAX_LIST_LEVEL, Mark, MarkRange, TextEdit};
 use crate::blocks::{FenceKind, serialize_code_block};
 #[cfg(test)]
 use crate::blocks::{code_block_body, detect_fence_with_kind, extract_link_ref_defs};
-use crate::i18n::{Language, heading_level_label, nested_block_heading, strings};
+use crate::i18n::{
+    Language, heading_level_label, nested_block_heading, nested_list_level_label, strings,
+};
 #[cfg(test)]
 use crate::table::parse_gfm_table;
 use crate::table::{TableEditState, serialize_gfm_table};
@@ -81,23 +83,66 @@ impl RichBlockKind {
                 t.slash_quote,
                 heading_level_label(lang, h.clamp(1, 6)),
             )),
-            Self::Bullet { heading: None, .. } => Cow::Borrowed(t.slash_bullet_list),
             Self::Bullet {
-                heading: Some(h), ..
+                level: 0,
+                heading: None,
+            } => Cow::Borrowed(t.slash_bullet_list),
+            Self::Bullet {
+                level,
+                heading: None,
+            } => Cow::Owned(nested_list_level_label(lang, t.slash_bullet_list, level)),
+            Self::Bullet {
+                level: 0,
+                heading: Some(h),
             } => Cow::Owned(nested_block_heading(
                 lang,
                 t.slash_bullet_list,
                 heading_level_label(lang, h.clamp(1, 6)),
             )),
-            Self::Numbered { heading: None, .. } => Cow::Borrowed(t.slash_ordered_list),
+            Self::Bullet {
+                level,
+                heading: Some(h),
+            } => Cow::Owned(nested_list_level_label(
+                lang,
+                &nested_block_heading(
+                    lang,
+                    t.slash_bullet_list,
+                    heading_level_label(lang, h.clamp(1, 6)),
+                ),
+                level,
+            )),
             Self::Numbered {
-                heading: Some(h), ..
+                level: 0,
+                heading: None,
+            } => Cow::Borrowed(t.slash_ordered_list),
+            Self::Numbered {
+                level,
+                heading: None,
+            } => Cow::Owned(nested_list_level_label(lang, t.slash_ordered_list, level)),
+            Self::Numbered {
+                level: 0,
+                heading: Some(h),
             } => Cow::Owned(nested_block_heading(
                 lang,
                 t.slash_ordered_list,
                 heading_level_label(lang, h.clamp(1, 6)),
             )),
-            Self::Task { .. } => Cow::Borrowed(t.task_item),
+            Self::Numbered {
+                level,
+                heading: Some(h),
+            } => Cow::Owned(nested_list_level_label(
+                lang,
+                &nested_block_heading(
+                    lang,
+                    t.slash_ordered_list,
+                    heading_level_label(lang, h.clamp(1, 6)),
+                ),
+                level,
+            )),
+            Self::Task { level: 0, .. } => Cow::Borrowed(t.task_item),
+            Self::Task { level, .. } => {
+                Cow::Owned(nested_list_level_label(lang, t.task_item, level))
+            }
         }
     }
 
