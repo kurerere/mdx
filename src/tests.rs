@@ -30010,14 +30010,15 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             "expand state change must rebuild CodeView"
         );
 
-        // D. Narrow pane width below PROSE_MAX_WIDTH
+        // D. Narrow pane width below PROSE_MAX_WIDTH: CodeView wraps to container width without
+        // invalidating its syntax-highlight memo.
         reset_code_source_view_build_counter();
         rt.set_viewport((520.0, 800.0), 2.0);
         rt.frame(1.0 / 60.0);
         assert_eq!(
             code_source_view_build_count(),
-            1,
-            "narrow pane width below PROSE_MAX_WIDTH must rebuild CodeView"
+            0,
+            "narrow pane width below PROSE_MAX_WIDTH must keep CodeView cached"
         );
 
         // E. Theme change (k.dark)
@@ -30423,8 +30424,9 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         let table_id = table_id.expect("Table block");
         let html_id = html_id.expect("Html block");
 
-        // Resize the window across narrow widths (pane_w < 884px): Rich and Rule rows must hit
-        // memo cache while Code, Table, and Html rows still rebuild.
+        // Resize the window across narrow widths (pane_w < 884px) crossing 32px bucket
+        // boundaries: width-invariant Rich, Rule, Code, and Html rows must hit memo cache while
+        // quantized Table rows rebuild once per 32px bucket.
         reset_preview_row_build_counter();
         for width in [740.0f32, 700.0f32] {
             rt.set_viewport((width, 1200.0), 2.0);
@@ -30439,22 +30441,23 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                 "Rich block (id={id}) must not rebuild on narrow window resize, got built_ids={window_built_ids:?}"
             );
         }
-        assert!(
-            !window_built_ids.contains(&rule_id),
-            "Rule block (id={rule_id}) must not rebuild on narrow window resize, got built_ids={window_built_ids:?}"
-        );
-        for (kind, id) in [("Code", code_id), ("Table", table_id), ("Html", html_id)] {
+        for (kind, id) in [("Rule", rule_id), ("Code", code_id), ("Html", html_id)] {
             assert!(
-                window_built_ids.contains(&id),
-                "{kind} block (id={id}) must still rebuild on narrow window resize, got built_ids={window_built_ids:?}"
+                !window_built_ids.contains(&id),
+                "{kind} block (id={id}) must not rebuild on narrow window resize, got built_ids={window_built_ids:?}"
             );
         }
+        assert!(
+            window_built_ids.contains(&table_id),
+            "Table block (id={table_id}) must still rebuild across 32px narrow window resizes, got built_ids={window_built_ids:?}"
+        );
         assert_eq!(
-            window_builds, 6,
-            "expected only Code, Table, and Html blocks to rebuild across 2 narrow window resizes, got {window_builds} (built_ids={window_built_ids:?})"
+            window_builds, 1,
+            "expected only Table block to rebuild once across 760 -> 740 -> 700 (one 32px bucket crossing), got {window_builds} (built_ids={window_built_ids:?})"
         );
 
-        // Resizing the outline panel while pane_w < 884px must also skip Rich and Rule rebuilds.
+        // Resizing the outline panel while pane_w < 884px must skip Rich, Rule, Code, and Html
+        // rebuilds, and only rebuild Table when crossing a 32px width bucket.
         rt.set_viewport((860.0, 1200.0), 2.0);
         rt.update(|s, tx| {
             s.sidebar_open = true;
@@ -30466,7 +30469,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
 
         reset_preview_row_build_counter();
         rt.update(|s, tx| {
-            s.outline_width = 224.0;
+            s.outline_width = 240.0;
             tx.instant();
         });
         rt.frame(1.0 / 60.0);
@@ -30478,19 +30481,19 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                 "Rich block (id={id}) must not rebuild on outline resize, got built_ids={outline_built_ids:?}"
             );
         }
-        assert!(
-            !outline_built_ids.contains(&rule_id),
-            "Rule block (id={rule_id}) must not rebuild on outline resize, got built_ids={outline_built_ids:?}"
-        );
-        for (kind, id) in [("Code", code_id), ("Table", table_id), ("Html", html_id)] {
+        for (kind, id) in [("Rule", rule_id), ("Code", code_id), ("Html", html_id)] {
             assert!(
-                outline_built_ids.contains(&id),
-                "{kind} block (id={id}) must still rebuild on outline resize, got built_ids={outline_built_ids:?}"
+                !outline_built_ids.contains(&id),
+                "{kind} block (id={id}) must not rebuild on outline resize, got built_ids={outline_built_ids:?}"
             );
         }
+        assert!(
+            outline_built_ids.contains(&table_id),
+            "Table block (id={table_id}) must rebuild when outline resize crosses a 32px bucket, got built_ids={outline_built_ids:?}"
+        );
         assert_eq!(
-            outline_builds, 3,
-            "expected only Code, Table, and Html blocks to rebuild on outline resize, got {outline_builds} (built_ids={outline_built_ids:?})"
+            outline_builds, 1,
+            "expected only Table block to rebuild on outline bucket change, got {outline_builds} (built_ids={outline_built_ids:?})"
         );
     }
 
@@ -32371,6 +32374,256 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             focused_path(&rt).is_some_and(|p| p.contains("source-editor/")),
             "expected focus path inside source-editor, got {:?}",
             focused_path(&rt)
+        );
+    }
+
+    #[test]
+    fn preview_resize_within_bucket_and_200px_sweep_avoid_heavy_block_rebuilds() {
+        // 1. Verify quantize_preview_width floors downward in 32px steps and clamps to [200, 760].
+        assert_eq!(crate::ui::quantize_preview_width(120.0), 200.0);
+        assert_eq!(crate::ui::quantize_preview_width(200.0), 200.0);
+        assert_eq!(crate::ui::quantize_preview_width(231.0), 200.0);
+        assert_eq!(crate::ui::quantize_preview_width(232.0), 232.0);
+        assert_eq!(crate::ui::quantize_preview_width(520.0), 520.0);
+        assert_eq!(crate::ui::quantize_preview_width(551.0), 520.0);
+        assert_eq!(crate::ui::quantize_preview_width(552.0), 552.0);
+        assert_eq!(crate::ui::quantize_preview_width(759.0), 744.0);
+        assert_eq!(crate::ui::quantize_preview_width(760.0), 760.0);
+        assert_eq!(crate::ui::quantize_preview_width(920.0), 760.0);
+        for w in 200..=760 {
+            let wf = w as f32;
+            let q = crate::ui::quantize_preview_width(wf);
+            assert!(
+                (200.0..=wf).contains(&q),
+                "quantized width {q} must be in [200.0, {wf}] so tables never clip"
+            );
+        }
+
+        let md = concat!(
+            "# Heavy Preview Resize\n\n",
+            "```rust\n",
+            "fn compute_bucket(width: f32) -> f32 {\n",
+            "    (width / 32.0).floor() * 32.0\n",
+            "}\n",
+            "```\n\n",
+            "```diff\n",
+            "-let old = prose_w as u32;\n",
+            "+let new = quantize_preview_width(prose_w) as u32;\n",
+            "```\n\n",
+            "$$\n",
+            "E = mc^2\n",
+            "$$\n\n",
+            "$$\n",
+            "\\sum_{k=1}^{n} \\frac{a_k x^k + b_k y^k + c_k z^k}{1 + k^2 + k^4} = \\int_0^\\infty \\frac{\\sin(tx)\\cos(ty)}{1 + t^2 + t^4}\\,dt + \\prod_{j=1}^{m} (1 + \\alpha_j x^j)\n",
+            "$$\n\n",
+            "| Column A | Column B | Column C |\n",
+            "| --- | --- | --- |\n",
+            "| Alpha value | Beta description | Gamma detail |\n",
+            "| Delta value | Epsilon description | Zeta detail |\n\n",
+            "<div class=\"note\"><p>Embedded HTML preview block content.</p></div>\n",
+        );
+
+        let viewport_for_prose = |prose_w: f32| prose_w + 48.0 + GUTTER_WIDTH;
+        let mut rt = runtime();
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        rt.set_viewport((viewport_for_prose(520.0), 2600.0), 2.0);
+        rt.update(|s, _| {
+            s.sidebar_open = false;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.to_owned(), PathBuf::from("heavy-resize.md")),
+            )];
+            s.active = 0;
+        });
+        for _ in 0..4 {
+            rt.frame(0.001);
+        }
+
+        let (rust_code_id, diff_code_id, narrow_math_id, wide_math_id, table_id, html_id) = {
+            let doc = open_document(&rt.state);
+            let mut rust_id = None;
+            let mut diff_id = None;
+            let mut math_ids = Vec::new();
+            let mut tbl_id = None;
+            let mut h_id = None;
+            for i in 0..doc.blocks.len() {
+                doc.blocks.with_block(i, None, |b| match b {
+                    EditorBlock::Code { id, language, .. } => {
+                        if language.as_deref() == Some("diff") {
+                            diff_id = Some(*id);
+                        } else {
+                            rust_id = Some(*id);
+                        }
+                    }
+                    EditorBlock::MathBlock { id, .. } => math_ids.push(*id),
+                    EditorBlock::Table { id, .. } => tbl_id = Some(*id),
+                    EditorBlock::Html { id, .. } => h_id = Some(*id),
+                    _ => {}
+                });
+            }
+            (
+                rust_id.expect("rust code block"),
+                diff_id.expect("diff code block"),
+                math_ids[0],
+                math_ids[1],
+                tbl_id.expect("table block"),
+                h_id.expect("html block"),
+            )
+        };
+
+        // 2. Resize across a 20px range within a single 32px bucket [520, 552): zero rebuilds.
+        crate::ui::preview::reset_preview_row_build_counter();
+        crate::ui::code_block::reset_code_source_view_build_counter();
+        crate::math::reset_math_draw_count();
+        for pw in 521..=540 {
+            rt.set_viewport((viewport_for_prose(pw as f32), 2600.0), 2.0);
+            rt.frame(0.001);
+        }
+        assert_eq!(
+            crate::ui::preview::preview_row_build_count(),
+            0,
+            "resizing 20px within a single 32px bucket must trigger 0 preview row rebuilds, built {:?}",
+            crate::ui::preview::preview_built_block_ids()
+        );
+        assert_eq!(
+            crate::ui::code_block::code_source_view_build_count(),
+            0,
+            "resizing 20px within a single 32px bucket must trigger 0 CodeView rebuilds"
+        );
+        assert_eq!(
+            crate::math::math_draw_count(),
+            0,
+            "resizing 20px within a single 32px bucket must trigger 0 MathBlock redraws"
+        );
+
+        // 3. Verify MathBlock centering (narrow) and width constraint (wide) on resize.
+        let narrow_card_key = format!("math-card-{narrow_math_id}");
+        let narrow_drawing_key = format!("math-drawing-{narrow_math_id}");
+        let narrow_card = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(narrow_card_key.as_str()))
+            .expect("narrow math card rect");
+        let narrow_drawing = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(narrow_drawing_key.as_str()))
+            .expect("narrow math drawing rect");
+        let card_center_x = narrow_card.rect[0] + narrow_card.rect[2] * 0.5;
+        let drawing_center_x = narrow_drawing.rect[0] + narrow_drawing.rect[2] * 0.5;
+        assert!(
+            (card_center_x - drawing_center_x).abs() <= 2.0,
+            "narrow math drawing must remain centered inside its card (card_cx={card_center_x}, drawing_cx={drawing_center_x})"
+        );
+        let wide_card_key = format!("math-card-{wide_math_id}");
+        let wide_drawing_key = format!("math-drawing-{wide_math_id}");
+        let wide_card = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(wide_card_key.as_str()))
+            .expect("wide math card rect");
+        let wide_drawing = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(wide_drawing_key.as_str()))
+            .expect("wide math drawing rect");
+        assert!(
+            wide_drawing.rect[2] <= wide_card.rect[2] + 1.0,
+            "wide math scroller must stay bounded inside its card (drawing_w={}, card_w={})",
+            wide_drawing.rect[2],
+            wide_card.rect[2]
+        );
+
+        // 4. Sweep prose_w by 1px across 200px (620 -> 421) and verify >90% rebuild reduction.
+        rt.set_viewport((viewport_for_prose(620.0), 2600.0), 2.0);
+        rt.frame(0.001);
+        let table_grid_key = format!("table-grid-{table_id}");
+        let table_container_key = format!("rich-table-{table_id}");
+        let table_width_before = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(table_grid_key.as_str()))
+            .expect("table grid at 620px")
+            .rect[2];
+
+        crate::ui::preview::reset_preview_row_build_counter();
+        crate::ui::code_block::reset_code_source_view_build_counter();
+        crate::math::reset_math_draw_count();
+        for pw in (421..620).rev() {
+            rt.set_viewport((viewport_for_prose(pw as f32), 2600.0), 2.0);
+            rt.frame(0.001);
+        }
+
+        let built_ids = crate::ui::preview::preview_built_block_ids();
+        let rust_builds = built_ids.iter().filter(|&&id| id == rust_code_id).count();
+        let diff_builds = built_ids.iter().filter(|&&id| id == diff_code_id).count();
+        let math_builds = built_ids
+            .iter()
+            .filter(|&&id| id == narrow_math_id || id == wide_math_id)
+            .count();
+        let html_builds = built_ids.iter().filter(|&&id| id == html_id).count();
+        let table_builds = built_ids.iter().filter(|&&id| id == table_id).count();
+
+        assert_eq!(
+            rust_builds, 0,
+            "standard Code block must trigger 0 row rebuilds across 200px sweep"
+        );
+        assert_eq!(
+            crate::ui::code_block::code_source_view_build_count(),
+            0,
+            "standard CodeView must trigger 0 syntax-highlight rebuilds across 200px sweep"
+        );
+        assert_eq!(
+            math_builds, 0,
+            "MathBlock must trigger 0 row rebuilds across 200px sweep"
+        );
+        assert_eq!(
+            crate::math::math_draw_count(),
+            0,
+            "MathBlock must trigger 0 LaTeX layout redraws across 200px sweep"
+        );
+        assert_eq!(
+            html_builds, 0,
+            "Html block must trigger 0 row rebuilds across 200px sweep"
+        );
+        assert!(
+            (5..=7).contains(&table_builds),
+            "Table block must rebuild once per 32px bucket across 200px (expected 5..=7, got {table_builds})"
+        );
+        assert!(
+            (5..=7).contains(&diff_builds),
+            "diff Code block must rebuild once per 32px bucket across 200px (expected 5..=7, got {diff_builds})"
+        );
+
+        let total_heavy_builds = built_ids.len();
+        // Unquantized baseline for 6 heavy blocks across 199 1px steps is 1,194 rebuilds.
+        let unquantized_baseline = 6 * 199;
+        assert!(
+            total_heavy_builds * 10 <= unquantized_baseline,
+            "expected >=90% reduction in heavy block rebuilds (got {total_heavy_builds} vs baseline {unquantized_baseline})"
+        );
+
+        let table_grid_after = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(table_grid_key.as_str()))
+            .expect("table grid at 421px");
+        let table_container_after = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(table_container_key.as_str()))
+            .expect("table container at 421px");
+        assert!(
+            table_grid_after.rect[2] < table_width_before,
+            "table grid must shrink cleanly across 32px boundaries (before={table_width_before}, after={})",
+            table_grid_after.rect[2]
+        );
+        assert!(
+            table_grid_after.rect[2] <= table_container_after.rect[2] + 1.0,
+            "non-overflowing table grid must not clip past its container (grid_w={}, container_w={})",
+            table_grid_after.rect[2],
+            table_container_after.rect[2]
         );
     }
 }

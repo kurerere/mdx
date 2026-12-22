@@ -188,13 +188,27 @@ pub(crate) fn gutter_focus_visibility(
     focused_block == Some(block_id) || focused_gutter_block == Some(block_id)
 }
 
-pub(crate) fn markdown_style(k: &Kit, width: f32) -> MarkdownStyle {
+pub(crate) const PREVIEW_WIDTH_BUCKET: f32 = 32.0;
+
+pub(crate) fn quantize_width_bucket(width: f32, min_width: f32, max_width: f32) -> f32 {
+    let clamped = width.clamp(min_width, max_width);
+    if clamped >= max_width {
+        return max_width;
+    }
+    let steps = ((clamped - min_width) / PREVIEW_WIDTH_BUCKET).floor();
+    (min_width + steps * PREVIEW_WIDTH_BUCKET).clamp(min_width, max_width)
+}
+
+pub(crate) fn quantize_preview_width(prose_w: f32) -> f32 {
+    quantize_width_bucket(prose_w, 200.0, PROSE_MAX_WIDTH)
+}
+
+pub(crate) fn markdown_style_fluid(k: &Kit) -> MarkdownStyle {
     let hairline = k.alpha(k.c.text_base, if k.dark { 0.18 } else { 0.09 });
     let soft_fill = k.alpha(k.c.text_base, if k.dark { 0.075 } else { 0.04 });
     let code_fill = k.alpha(k.c.text_base, if k.dark { 0.09 } else { 0.032 });
     let (thumb, thumb_hover) = scrollbar_thumb_colors(k);
     MarkdownStyle::from_kit(k)
-        .text_width(width)
         .prose_width(760.0)
         .prose_center(true)
         .table_full_width(true)
@@ -215,6 +229,10 @@ pub(crate) fn markdown_style(k: &Kit, width: f32) -> MarkdownStyle {
         .list_margin(4.0, 14.0)
         .quote_margin(12.0, 18.0)
         .code_margin(12.0, 22.0)
+}
+
+pub(crate) fn markdown_style(k: &Kit, width: f32) -> MarkdownStyle {
+    markdown_style_fluid(k).text_width(width)
 }
 
 pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>) -> El {

@@ -12,15 +12,9 @@ use crate::table::subtle_scrollbar_style;
 pub(crate) const DEFAULT_MERMAID_TEMPLATE: &str = "flowchart LR\n    A[Start] --> B[End]";
 pub(crate) const MERMAID_WIDTH_MIN: f32 = 240.0;
 pub(crate) const MERMAID_WIDTH_MAX: f32 = 758.0;
-pub(crate) const MERMAID_WIDTH_BUCKET: f32 = 32.0;
 
 pub(crate) fn quantize_mermaid_width(max_width: f32) -> f32 {
-    let clamped = max_width.clamp(MERMAID_WIDTH_MIN, MERMAID_WIDTH_MAX);
-    if clamped >= MERMAID_WIDTH_MAX {
-        return MERMAID_WIDTH_MAX;
-    }
-    let steps = ((clamped - MERMAID_WIDTH_MIN) / MERMAID_WIDTH_BUCKET).floor();
-    (MERMAID_WIDTH_MIN + steps * MERMAID_WIDTH_BUCKET).clamp(MERMAID_WIDTH_MIN, MERMAID_WIDTH_MAX)
+    crate::ui::quantize_width_bucket(max_width, MERMAID_WIDTH_MIN, MERMAID_WIDTH_MAX)
 }
 
 pub(crate) fn is_mermaid_language(language: Option<&str>) -> bool {

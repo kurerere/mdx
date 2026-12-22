@@ -1621,7 +1621,6 @@ fn render_math_block_card(
     edit: &TextEdit,
     active: bool,
     find_ranges: &[(usize, usize, bool)],
-    prose_w: f32,
     lang: Language,
     k: &Kit,
 ) -> El {
@@ -1633,7 +1632,6 @@ fn render_math_block_card(
     } else {
         control_border(k)
     };
-    let max_math_w = (prose_w - 28.0).max(240.0);
 
     if active {
         let mono_style = TextStyle {
@@ -1761,7 +1759,6 @@ fn render_math_block_card(
             format!("math-live-{block_id}"),
             block_id,
             &edit.text,
-            max_math_w,
             lang,
             k,
             1u8,
@@ -1794,7 +1791,6 @@ fn render_math_block_card(
             format!("math-view-{block_id}"),
             block_id,
             &edit.text,
-            max_math_w,
             lang,
             k,
             0u8,
@@ -2840,6 +2836,9 @@ pub(crate) fn markdown_document(
     }
 
     let prose_key = prose_w as u32;
+    let quantized_prose_key = quantize_preview_width(prose_w) as u32;
+    let mermaid_prose_key =
+        crate::mermaid::quantize_mermaid_width((prose_w.min(760.0) - 2.0).max(240.0)) as u32;
     let rich_style = rich_style_for_kit(k);
     let row_kit = Rc::new(k.clone());
     let dark = k.dark;
@@ -3069,12 +3068,25 @@ pub(crate) fn markdown_document(
                             EditorBlock::Rich { .. }
                             | EditorBlock::Rule { .. }
                             | EditorBlock::Frontmatter { .. }
-                            | EditorBlock::FootnoteDef { .. } => 0,
-                            EditorBlock::Code { .. }
+                            | EditorBlock::FootnoteDef { .. }
                             | EditorBlock::MathBlock { .. }
-                            | EditorBlock::Table { .. }
-                            | EditorBlock::Html { .. }
-                            | EditorBlock::Image { .. } => prose_key,
+                            | EditorBlock::Html { .. } => 0,
+                            EditorBlock::Code { language, .. } => {
+                                if active_code_here {
+                                    prose_key
+                                } else if crate::mermaid::is_mermaid_language(language.as_deref()) {
+                                    mermaid_prose_key
+                                } else if language
+                                    .as_deref()
+                                    .is_some_and(|l| l.eq_ignore_ascii_case("diff"))
+                                {
+                                    quantized_prose_key
+                                } else {
+                                    0
+                                }
+                            }
+                            EditorBlock::Table { .. } => quantized_prose_key,
+                            EditorBlock::Image { .. } => prose_key,
                         };
                         let flags = u16::from(focused_here)
                             | (u16::from(active_code_here) << 1)
@@ -3201,7 +3213,6 @@ pub(crate) fn markdown_document(
                                         edit,
                                         active_math_here,
                                         &find_linear,
-                                        prose_w,
                                         lang,
                                         &row_kit,
                                     )
@@ -3250,8 +3261,7 @@ pub(crate) fn markdown_document(
                                     })
                                     .child(horizontal_rule(&row_kit)),
                                 EditorBlock::Html { raw, .. } => {
-                                    let style =
-                                        markdown_style(&row_kit, prose_w).prose_center(false);
+                                    let style = markdown_style_fluid(&row_kit).prose_center(false);
                                     let mut html_box = col()
                                         .key(format!("rich-html-{block_id}"))
                                         .w_full()

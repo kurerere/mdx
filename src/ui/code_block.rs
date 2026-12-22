@@ -208,20 +208,15 @@ pub(crate) struct CodeCardSpec<'a> {
     pub(crate) lang: Language,
 }
 
-fn code_source_wrap_width(prose_w: f32) -> f32 {
-    (prose_w.min(760.0) - 29.0).max(120.0)
-}
-
 pub(crate) fn render_code_source_view(
     body: &str,
     language: Option<&str>,
-    prose_w: f32,
+    _prose_w: f32,
     find_ranges: &[(usize, usize, bool)],
     k: &Kit,
 ) -> El {
     #[cfg(test)]
     CODE_SOURCE_VIEW_BUILDS.with(|c| c.set(c.get() + 1));
-    let wrap_w = code_source_wrap_width(prose_w);
     let hls = highlights_for_ranges(find_ranges, body, k);
     let mut view = CodeView::new(body)
         .language_opt(language.map(str::to_owned))
@@ -232,7 +227,7 @@ pub(crate) fn render_code_source_view(
         })
         .line_numbers(false)
         .wrap_anywhere(true)
-        .wrap_width(Some(wrap_w))
+        .wrap_width(Some(crate::ui::PROSE_MAX_WIDTH))
         .plain()
         .padding(14.0, 12.0)
         .selectable(true);
@@ -297,7 +292,8 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
         };
         wrap_code_frame(card_content, language, meta, k)
     } else if language.is_some_and(|l| l.eq_ignore_ascii_case("diff")) && find_ranges.is_empty() {
-        let style = markdown_style(k, prose_w).prose_center(false);
+        let style =
+            markdown_style(k, crate::ui::quantize_preview_width(prose_w)).prose_center(false);
         let raw = blocks::serialize_code_block(fence, display_body);
         let lang_owned = language.map(str::to_owned);
         let frame_kit = k.clone();
@@ -320,7 +316,6 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
             .code_frame(move |card, frame| code_frame(card, frame, meta, &frame_kit))
             .build(k)
     } else {
-        let wrap_w = code_source_wrap_width(prose_w);
         let code_view = memo(
             format!("code-view-{tab_id}-{block_id}"),
             (
@@ -328,7 +323,6 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
                 block_rev,
                 language,
                 expanded,
-                wrap_w.to_bits(),
                 k.dark,
                 k.text_scale().to_bits(),
                 find_sig,
