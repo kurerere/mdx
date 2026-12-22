@@ -13,9 +13,11 @@ use crate::export::{
     default_export_file_name,
 };
 use crate::folder_tree::{
-    FolderScanJob, FolderScanWorker, FolderTreeState, SidebarMode, create_new_markdown_file,
+    FolderScanJob, FolderScanWorker, FolderTreeState, MAX_INDEXED_FILES, RecursiveIndexJob,
+    SidebarMode, create_new_markdown_file,
 };
 use crate::i18n::{Language, export_pdf_fallback_message, export_succeeded_message, strings};
+use crate::palette::{CommandPaletteMode, CommandPaletteState};
 use crate::session::{
     self, PersistedDocumentMode, PersistedFingerprint, PersistedTab, PersistedTabKind,
     PersistedWindow, RECOVERY_SNAPSHOT_DEBOUNCE_SECS, SESSION_MANIFEST_DEBOUNCE_SECS,
@@ -171,6 +173,7 @@ pub(crate) struct OutlineDragState {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OverlayKind {
+    CommandPalette,
     TabContextMenu,
     CodeLangPicker,
     BlockMenu,
@@ -374,6 +377,7 @@ pub(crate) struct State {
     pub(crate) last_system_dark: AtomicBool,
     pub(crate) shortcuts: ShortcutConfig,
     pub(crate) settings: Option<SettingsDialogState>,
+    pub(crate) command_palette: Option<CommandPaletteState>,
     pub(crate) default_editor_backend: Arc<dyn default_editor::DefaultEditorBackend>,
     pub(crate) default_editor_worker: default_editor::DefaultEditorWorker,
     pub(crate) default_editor_last_status: Option<default_editor::DefaultEditorStatus>,
@@ -1809,6 +1813,7 @@ impl Default for State {
             last_system_dark: AtomicBool::new(false),
             shortcuts: ShortcutConfig::default(),
             settings: None,
+            command_palette: None,
             default_editor_backend: Arc::new(default_editor::NoopDefaultEditorBackend),
             default_editor_worker: default_editor::DefaultEditorWorker::new(),
             default_editor_last_status: None,
@@ -2752,7 +2757,50 @@ impl State {
         true
     }
 
+    pub(crate) fn open_command_palette(&mut self, mode: CommandPaletteMode, tx: &mut Tx) {
+        if self.updater.has_open_dialog()
+            || self.unsaved_confirm.is_some()
+            || self.save_conflict.is_some()
+            || self.recovery_prompt.is_some()
+            || self.settings.is_some()
+        {
+            return;
+        }
+        self.tab_context_menu = None;
+        self.clear_overlay_focus(OverlayKind::TabContextMenu);
+        self.outline_drag = None;
+        self.reset_outline_minimap_state();
+        if self.command_palette.is_none() {
+            let prior = tx
+                .focused()
+                .filter(|k| !k.is_empty() && *k != "command-palette-input")
+                .map(|k| (k.to_owned(), !Self::is_text_input_focus_key(k)))
+                .or_else(|| self.current_find_replace_editor_focus())
+                .or_else(|| self.fallback_focus_target());
+            if let Some((key, keyboard)) = prior {
+                self.push_overlay_focus(OverlayKind::CommandPalette, key, keyboard);
+            }
+        }
+        self.command_palette = Some(CommandPaletteState::new(mode));
+        if mode == CommandPaletteMode::Files {
+            self.ensure_recursive_file_index();
+        }
+        tx.focus("command-palette-input", false);
+    }
+
+    pub(crate) fn dismiss_command_palette(&mut self, tx: &mut Tx) -> bool {
+        if self.command_palette.is_none() {
+            return false;
+        }
+        self.command_palette = None;
+        self.restore_overlay_focus(OverlayKind::CommandPalette, None, tx);
+        true
+    }
+
     pub(crate) fn dismiss_top_overlay_on_escape(&mut self, tx: &mut Tx) -> bool {
+        if self.dismiss_command_palette(tx) {
+            return true;
+        }
         if self.dismiss_tab_context_menu(tx) {
             return true;
         }
@@ -2782,6 +2830,8 @@ impl State {
     }
 
     pub(crate) fn open_updater_indicator_dialog(&mut self, tx: &mut Tx) {
+        self.command_palette = None;
+        self.clear_overlay_focus(OverlayKind::CommandPalette);
         self.settings = None;
         self.clear_overlay_focus(OverlayKind::Settings);
         if matches!(
@@ -2821,6 +2871,8 @@ impl State {
     }
 
     pub(crate) fn open_unsaved_confirm(&mut self, action: UnsavedConfirmAction) {
+        self.command_palette = None;
+        self.clear_overlay_focus(OverlayKind::CommandPalette);
         self.tab_context_menu = None;
         self.clear_overlay_focus(OverlayKind::TabContextMenu);
         self.settings = None;
@@ -2832,6 +2884,8 @@ impl State {
     }
 
     pub(crate) fn open_save_conflict(&mut self, conflict: SaveConflictDialogState) {
+        self.command_palette = None;
+        self.clear_overlay_focus(OverlayKind::CommandPalette);
         self.tab_context_menu = None;
         self.clear_overlay_focus(OverlayKind::TabContextMenu);
         self.settings = None;
@@ -2980,6 +3034,8 @@ impl State {
 
     pub(crate) fn open_settings(&mut self) {
         self.commit_active_document_block();
+        self.command_palette = None;
+        self.clear_overlay_focus(OverlayKind::CommandPalette);
         self.tab_context_menu = None;
         self.clear_overlay_focus(OverlayKind::TabContextMenu);
         self.unsaved_confirm = None;
@@ -5814,7 +5870,36 @@ impl State {
         self.folder_tree.toggle_show_all_files();
     }
 
+    pub(crate) fn ensure_recursive_file_index(&mut self) {
+        if !self.folder_tree.needs_recursive_index() {
+            return;
+        }
+        let Some(root) = self.folder_tree.root.clone() else {
+            return;
+        };
+        let show_all_files = self.folder_tree.show_all_files;
+        let scan_gen = self.folder_tree.scan_gen;
+        self.folder_tree.mark_recursive_index_loading();
+        let job = RecursiveIndexJob {
+            window_key: self.loaded_window.clone(),
+            root,
+            show_all_files,
+            max_files: MAX_INDEXED_FILES,
+            scan_gen,
+            wake_handle: self.primary_handle.clone(),
+        };
+        self.folder_scan_worker.enqueue_recursive_index(job);
+    }
+
     pub(crate) fn refresh_folder_tree(&mut self) {
+        self.folder_tree.invalidate_file_index();
+        if self
+            .command_palette
+            .as_ref()
+            .is_some_and(|p| p.mode() == CommandPaletteMode::Files)
+        {
+            self.ensure_recursive_file_index();
+        }
         if !self.sidebar_open || self.sidebar_mode != SidebarMode::Files {
             return;
         }
@@ -5842,7 +5927,8 @@ impl State {
 
     pub(crate) fn apply_completed_folder_scans(&mut self) -> bool {
         let results = self.folder_scan_worker.drain_completed();
-        if results.is_empty() {
+        let index_results = self.folder_scan_worker.drain_completed_indices();
+        if results.is_empty() && index_results.is_empty() {
             return false;
         }
         let mut dirty_windows: Vec<String> = Vec::new();
@@ -5867,7 +5953,24 @@ impl State {
                 s.folder_tree.rebuild_flat_rows();
             });
         }
-        !dirty_windows.is_empty()
+        let mut index_applied = false;
+        for res in index_results {
+            if !self.is_window_open(&res.window_key) {
+                continue;
+            }
+            let applied = self.with_window_slot(&res.window_key, |s| {
+                s.folder_tree.apply_recursive_index_result(
+                    res.root,
+                    res.show_all_files,
+                    res.scan_gen,
+                    res.outcome,
+                )
+            });
+            if applied {
+                index_applied = true;
+            }
+        }
+        !dirty_windows.is_empty() || index_applied
     }
 }
 

@@ -28709,7 +28709,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         );
         assert_eq!(
             cfg.spec(crate::shortcuts::ShortcutAction::ExportPdf),
-            "mod+shift+p"
+            "mod+alt+p"
         );
         assert!(
             cfg.chord(crate::shortcuts::ShortcutAction::ExportHtml)

@@ -19,6 +19,7 @@ mod image_loader;
 mod input;
 mod math;
 mod mermaid;
+mod palette;
 mod rich_md;
 #[cfg(any(debug_assertions, test, feature = "dev-scenes"))]
 mod scenes;
