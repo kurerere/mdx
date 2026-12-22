@@ -816,6 +816,7 @@ pub(crate) struct OpenDocument {
     pub(crate) cached_text_scale: f32,
     pub(crate) cached_dirty: bool,
     pub(crate) cached_source_snapshot: Option<(u64, Arc<str>)>,
+    pub(crate) cached_preview_snapshot: Option<(u64, LineEnding, Arc<FingerprintSnapshot>)>,
     pub(crate) edit_rev: u64,
     pub(crate) saved_rev: Option<u64>,
     pub(crate) dirty_reconcile_pending: bool,
@@ -927,6 +928,7 @@ impl OpenDocument {
             cached_text_scale,
             cached_dirty: false,
             cached_source_snapshot: None,
+            cached_preview_snapshot: None,
             edit_rev: 0,
             saved_rev: Some(0),
             dirty_reconcile_pending: false,
@@ -1568,7 +1570,7 @@ impl OpenDocument {
         self.dirty_reconcile_pending || self.dirty_reconcile_in_flight.is_some()
     }
 
-    pub(crate) fn fingerprint_snapshot(&mut self) -> FingerprintSnapshot {
+    pub(crate) fn fingerprint_snapshot(&mut self) -> Arc<FingerprintSnapshot> {
         match self.mode {
             DocumentMode::Source => {
                 let text = match &self.cached_source_snapshot {
@@ -1579,16 +1581,28 @@ impl OpenDocument {
                         text
                     }
                 };
-                FingerprintSnapshot::Source {
+                Arc::new(FingerprintSnapshot::Source {
                     text,
                     line_ending: self.line_ending,
-                }
+                })
             }
-            DocumentMode::Preview => self.blocks.fingerprint_snapshot(self.line_ending),
+            DocumentMode::Preview => match &self.cached_preview_snapshot {
+                Some((rev, ending, snapshot))
+                    if *rev == self.edit_rev && *ending == self.line_ending =>
+                {
+                    Arc::clone(snapshot)
+                }
+                _ => {
+                    let snapshot = Arc::new(self.blocks.fingerprint_snapshot(self.line_ending));
+                    self.cached_preview_snapshot =
+                        Some((self.edit_rev, self.line_ending, Arc::clone(&snapshot)));
+                    snapshot
+                }
+            },
         }
     }
 
-    pub(crate) fn prepare_async_dirty_reconcile(&mut self) -> (u64, u64, FingerprintSnapshot) {
+    pub(crate) fn prepare_async_dirty_reconcile(&mut self) -> (u64, u64, Arc<FingerprintSnapshot>) {
         self.dirty_reconcile_gen = self.dirty_reconcile_gen.wrapping_add(1);
         let edit_rev = self.edit_rev;
         let generation = self.dirty_reconcile_gen;
@@ -1645,6 +1659,7 @@ impl OpenDocument {
 
     pub(crate) fn refresh_dirty_after_edit(&mut self) {
         self.cached_source_snapshot = None;
+        self.cached_preview_snapshot = None;
         self.dirty_reconcile_in_flight = None;
         if self.saved_rev == Some(self.edit_rev) {
             self.cached_dirty = false;
@@ -2802,6 +2817,7 @@ impl OpenDocument {
         self.pending_edit_snapshot = None;
         self.pending_source_snapshot = None;
         self.cached_source_snapshot = None;
+        self.cached_preview_snapshot = None;
         match target_mode {
             DocumentMode::Source => {
                 if markdown.len() <= INLINE_FINGERPRINT_MAX_BYTES {
@@ -3192,6 +3208,7 @@ impl OpenDocument {
         self.pending_edit_snapshot = None;
         self.pending_source_snapshot = None;
         self.cached_source_snapshot = None;
+        self.cached_preview_snapshot = None;
         if text.len() <= INLINE_FINGERPRINT_MAX_BYTES {
             self.cached_text_stats.set(count_text_stats(&text));
             self.cached_source_stats_dirty.set(false);
@@ -3296,6 +3313,7 @@ impl OpenDocument {
         self.pending_edit_snapshot = None;
         self.pending_source_snapshot = None;
         self.cached_source_snapshot = None;
+        self.cached_preview_snapshot = None;
         let text = std::mem::take(&mut self.edit.text);
         self.edit = TextEdit::new("");
         self.blocks = BlockStore::from_markdown(text.clone(), &mut self.next_block_id);
@@ -3723,6 +3741,9 @@ impl OpenDocument {
                 let changed_ids = self.blocks.rewrite_urls(replacements);
                 for id in &changed_ids {
                     self.bump_block_rev(*id);
+                }
+                if !changed_ids.is_empty() {
+                    self.cached_preview_snapshot = None;
                 }
                 !changed_ids.is_empty()
             }
@@ -6354,6 +6375,7 @@ impl OpenDocument {
         self.saved_rev = Some(self.edit_rev);
         self.cached_dirty = false;
         self.cached_source_snapshot = None;
+        self.cached_preview_snapshot = None;
         self.dirty_reconcile_pending = false;
         self.dirty_reconcile_at = None;
         self.dirty_reconcile_in_flight = None;
