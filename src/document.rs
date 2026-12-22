@@ -424,6 +424,9 @@ pub(crate) enum PreparedReloadBody {
     },
 }
 
+pub(crate) const DISK_METADATA_RECENCY_GUARD: std::time::Duration =
+    std::time::Duration::from_secs(2);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DiskMetadata {
     pub(crate) len: u64,
@@ -441,6 +444,76 @@ impl DiskMetadata {
     pub(crate) fn read_path(path: &Path) -> Option<Self> {
         std::fs::metadata(path).ok().as_ref().map(Self::from_fs)
     }
+
+    pub(crate) fn matches_outside_recency_guard(
+        self,
+        expected: Self,
+        now: std::time::SystemTime,
+    ) -> bool {
+        if self != expected {
+            return false;
+        }
+        let Some(modified) = self.modified else {
+            return false;
+        };
+        now.duration_since(modified)
+            .is_ok_and(|age| age >= DISK_METADATA_RECENCY_GUARD)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DiskFingerprintCheck {
+    Missing,
+    UnchangedMetadata(DiskMetadata),
+    Hashed {
+        fingerprint: ContentFingerprint,
+        metadata: DiskMetadata,
+    },
+}
+
+#[cfg(test)]
+thread_local! {
+    static DISK_FINGERPRINT_READ_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn disk_fingerprint_read_count_on_current_thread() -> usize {
+    DISK_FINGERPRINT_READ_COUNT.with(std::cell::Cell::get)
+}
+
+pub(crate) fn check_disk_fingerprint_or_metadata(
+    path: &Path,
+    expected_metadata: Option<DiskMetadata>,
+) -> std::io::Result<DiskFingerprintCheck> {
+    check_disk_fingerprint_or_metadata_at(path, expected_metadata, std::time::SystemTime::now())
+}
+
+pub(crate) fn check_disk_fingerprint_or_metadata_at(
+    path: &Path,
+    expected_metadata: Option<DiskMetadata>,
+    now: std::time::SystemTime,
+) -> std::io::Result<DiskFingerprintCheck> {
+    if let Some(expected) = expected_metadata {
+        match std::fs::metadata(path) {
+            Ok(meta) => {
+                let current = DiskMetadata::from_fs(&meta);
+                if current.matches_outside_recency_guard(expected, now) {
+                    return Ok(DiskFingerprintCheck::UnchangedMetadata(current));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(DiskFingerprintCheck::Missing);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    match read_disk_fingerprint_and_metadata(path)? {
+        Some((fingerprint, metadata)) => Ok(DiskFingerprintCheck::Hashed {
+            fingerprint,
+            metadata,
+        }),
+        None => Ok(DiskFingerprintCheck::Missing),
+    }
 }
 
 pub(crate) fn read_disk_fingerprint_and_metadata(
@@ -453,6 +526,8 @@ pub(crate) fn read_disk_fingerprint_and_metadata(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
     };
+    #[cfg(test)]
+    DISK_FINGERPRINT_READ_COUNT.with(|c| c.set(c.get() + 1));
     let meta = DiskMetadata::from_fs(&file.metadata()?);
     let mut hasher = crate::doc_store::FingerprintHasher::new();
     let mut buf = [0u8; 16 * 1024];
