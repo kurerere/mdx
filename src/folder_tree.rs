@@ -13,6 +13,7 @@ pub enum SidebarMode {
     #[default]
     Outline,
     Files,
+    Search,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

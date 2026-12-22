@@ -25,6 +25,7 @@ impl ShortcutGroup {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ShortcutAction {
     Find,
+    FindInFolder,
     Replace,
     Reload,
     FindNext,
@@ -50,6 +51,7 @@ pub enum ShortcutAction {
 impl ShortcutAction {
     pub const ALL: &'static [ShortcutAction] = &[
         Self::Find,
+        Self::FindInFolder,
         Self::Replace,
         Self::Reload,
         Self::FindNext,
@@ -77,6 +79,7 @@ impl ShortcutAction {
             ShortcutGroup::Search,
             &[
                 Self::Find,
+                Self::FindInFolder,
                 Self::Replace,
                 Self::Reload,
                 Self::FindNext,
@@ -114,6 +117,7 @@ impl ShortcutAction {
     pub const fn id(self) -> &'static str {
         match self {
             Self::Find => "find",
+            Self::FindInFolder => "find-in-folder",
             Self::Replace => "replace",
             Self::Reload => "reload",
             Self::FindNext => "find-next",
@@ -140,6 +144,7 @@ impl ShortcutAction {
     pub const fn default_spec(self) -> &'static str {
         match self {
             Self::Find => "mod+f",
+            Self::FindInFolder => "mod+shift+f",
             Self::Replace => "mod+h",
             Self::Reload => "mod+r",
             Self::FindNext => "mod+g",
@@ -171,6 +176,7 @@ impl ShortcutAction {
         let t = strings(lang);
         match self {
             Self::Find => t.shortcut_find,
+            Self::FindInFolder => t.shortcut_find_in_folder,
             Self::Replace => t.shortcut_replace,
             Self::Reload => t.shortcut_reload,
             Self::FindNext => t.shortcut_find_next,
@@ -199,6 +205,7 @@ impl ShortcutAction {
 #[serde(default)]
 pub struct ShortcutConfig {
     pub find: String,
+    pub find_in_folder: String,
     pub replace: String,
     pub reload: String,
     pub find_next: String,
@@ -225,6 +232,7 @@ impl Default for ShortcutConfig {
     fn default() -> Self {
         Self {
             find: ShortcutAction::Find.default_spec().to_owned(),
+            find_in_folder: ShortcutAction::FindInFolder.default_spec().to_owned(),
             replace: ShortcutAction::Replace.default_spec().to_owned(),
             reload: ShortcutAction::Reload.default_spec().to_owned(),
             find_next: ShortcutAction::FindNext.default_spec().to_owned(),
@@ -253,6 +261,7 @@ impl ShortcutConfig {
     pub fn spec(&self, action: ShortcutAction) -> &str {
         match action {
             ShortcutAction::Find => &self.find,
+            ShortcutAction::FindInFolder => &self.find_in_folder,
             ShortcutAction::Replace => &self.replace,
             ShortcutAction::Reload => &self.reload,
             ShortcutAction::FindNext => &self.find_next,
@@ -279,6 +288,7 @@ impl ShortcutConfig {
     fn spec_mut(&mut self, action: ShortcutAction) -> &mut String {
         match action {
             ShortcutAction::Find => &mut self.find,
+            ShortcutAction::FindInFolder => &mut self.find_in_folder,
             ShortcutAction::Replace => &mut self.replace,
             ShortcutAction::Reload => &mut self.reload,
             ShortcutAction::FindNext => &mut self.find_next,
@@ -580,5 +590,16 @@ mod tests {
         cfg.reset(ShortcutAction::Reload);
         assert!(cfg.is_default(ShortcutAction::Reload));
         assert!(cfg.is_all_default());
+    }
+
+    #[test]
+    fn shortcut_config_deserializes_without_find_in_folder_using_default() {
+        let legacy_json = r#"{"find":"mod+f","replace":"mod+h"}"#;
+        let cfg: ShortcutConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(cfg.find_in_folder, "mod+shift+f");
+        assert_eq!(
+            cfg.chord(ShortcutAction::FindInFolder),
+            Some(ShortcutAction::FindInFolder.default_chord())
+        );
     }
 }

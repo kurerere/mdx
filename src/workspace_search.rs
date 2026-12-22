@@ -1,0 +1,1169 @@
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
+
+use rune::TextEdit;
+
+use crate::app::State;
+use crate::find_replace::PreparedQuery;
+use crate::folder_tree::{is_hidden_name, is_markdown_file};
+
+pub(crate) const WORKSPACE_SEARCH_DEBOUNCE_SECS: f64 = 0.15;
+pub(crate) const MAX_SEARCH_FILE_BYTES: u64 = 10 * 1024 * 1024;
+pub(crate) const MAX_TOTAL_MATCHES: usize = 10_000;
+const RESULT_BATCH_FILES: usize = 16;
+const RESULT_BATCH_INTERVAL_MS: u128 = 50;
+const MAX_SNIPPET_CHARS: usize = 120;
+const SNIPPET_LEADING_CONTEXT_CHARS: usize = 12;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WorkspaceSearchMatch {
+    pub(crate) line_number: usize,
+    pub(crate) byte_offset: usize,
+    pub(crate) byte_end: usize,
+    pub(crate) snippet: String,
+    pub(crate) snippet_match_range: Range<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WorkspaceSearchFileGroup {
+    pub(crate) path: PathBuf,
+    pub(crate) canonical_path: Option<PathBuf>,
+    pub(crate) display_path: String,
+    pub(crate) matches: Vec<WorkspaceSearchMatch>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FlatSearchRowKind {
+    FileHeader { group_idx: usize },
+    Match { group_idx: usize, match_idx: usize },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FlatSearchRow {
+    pub(crate) key: String,
+    pub(crate) kind: FlatSearchRowKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingSearchNavigation {
+    pub(crate) path: PathBuf,
+    pub(crate) canonical_path: Option<PathBuf>,
+    pub(crate) byte_offset: usize,
+    pub(crate) byte_end: usize,
+    pub(crate) line_number: usize,
+    pub(crate) match_idx: usize,
+    pub(crate) query: String,
+    pub(crate) case_sensitive: bool,
+    pub(crate) whole_word: bool,
+    pub(crate) use_regex: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct WorkspaceSearchState {
+    pub(crate) query: TextEdit,
+    pub(crate) case_sensitive: bool,
+    pub(crate) whole_word: bool,
+    pub(crate) use_regex: bool,
+    pub(crate) regex_error: Option<String>,
+    pub(crate) debounce_at: Option<f64>,
+    pub(crate) active_gen: u64,
+    pub(crate) cancel_token: Arc<AtomicU64>,
+    pub(crate) groups: Vec<WorkspaceSearchFileGroup>,
+    pub(crate) collapsed_files: BTreeSet<PathBuf>,
+    pub(crate) flat_rows: Vec<FlatSearchRow>,
+    pub(crate) total_matches: usize,
+    pub(crate) total_files_matched: usize,
+    pub(crate) files_scanned: usize,
+    pub(crate) truncated: bool,
+    pub(crate) scanning: bool,
+    pub(crate) results_rev: u64,
+    pub(crate) searched_root: Option<PathBuf>,
+    pub(crate) pending_navigation: Option<PendingSearchNavigation>,
+}
+
+impl Default for WorkspaceSearchState {
+    fn default() -> Self {
+        Self {
+            query: TextEdit::default(),
+            case_sensitive: false,
+            whole_word: false,
+            use_regex: false,
+            regex_error: None,
+            debounce_at: None,
+            active_gen: 0,
+            cancel_token: Arc::new(AtomicU64::new(0)),
+            groups: Vec::new(),
+            collapsed_files: BTreeSet::new(),
+            flat_rows: Vec::new(),
+            total_matches: 0,
+            total_files_matched: 0,
+            files_scanned: 0,
+            truncated: false,
+            scanning: false,
+            results_rev: 0,
+            searched_root: None,
+            pending_navigation: None,
+        }
+    }
+}
+
+impl WorkspaceSearchState {
+    pub(crate) fn next_generation(&mut self) -> u64 {
+        self.active_gen = self.active_gen.wrapping_add(1);
+        if self.active_gen == 0 {
+            self.active_gen = 1;
+        }
+        self.cancel_token.store(self.active_gen, Ordering::SeqCst);
+        self.active_gen
+    }
+
+    pub(crate) fn cancel_active(&mut self) {
+        self.debounce_at = None;
+        let _ = self.next_generation();
+        self.scanning = false;
+    }
+
+    pub(crate) fn clear_results(&mut self) {
+        self.cancel_active();
+        self.regex_error = None;
+        self.groups.clear();
+        self.collapsed_files.clear();
+        self.flat_rows.clear();
+        self.total_matches = 0;
+        self.total_files_matched = 0;
+        self.files_scanned = 0;
+        self.truncated = false;
+        self.searched_root = None;
+        self.results_rev = self.results_rev.wrapping_add(1);
+    }
+
+    pub(crate) fn begin_scan(&mut self, root: PathBuf) -> u64 {
+        self.debounce_at = None;
+        let generation = self.next_generation();
+        self.regex_error = None;
+        self.groups.clear();
+        self.flat_rows.clear();
+        self.total_matches = 0;
+        self.total_files_matched = 0;
+        self.files_scanned = 0;
+        self.truncated = false;
+        self.scanning = true;
+        self.searched_root = Some(root);
+        self.results_rev = self.results_rev.wrapping_add(1);
+        generation
+    }
+
+    pub(crate) fn toggle_file_collapsed(&mut self, path: &Path) {
+        if !self.collapsed_files.remove(path) {
+            self.collapsed_files.insert(path.to_path_buf());
+        }
+        self.rebuild_flat_rows();
+    }
+
+    pub(crate) fn is_file_collapsed(&self, path: &Path) -> bool {
+        self.collapsed_files.contains(path)
+    }
+
+    pub(crate) fn apply_update(&mut self, update: WorkspaceSearchUpdate) -> bool {
+        if update.generation != self.active_gen {
+            return false;
+        }
+        match update.kind {
+            WorkspaceSearchUpdateKind::Batch {
+                groups,
+                files_scanned,
+            } => {
+                self.files_scanned = self.files_scanned.max(files_scanned);
+                if !groups.is_empty() {
+                    for group in groups {
+                        self.total_matches += group.matches.len();
+                        self.total_files_matched += 1;
+                        self.groups.push(group);
+                    }
+                    self.rebuild_flat_rows();
+                } else {
+                    self.results_rev = self.results_rev.wrapping_add(1);
+                }
+            }
+            WorkspaceSearchUpdateKind::Finished {
+                groups,
+                files_scanned,
+                truncated,
+                regex_error,
+            } => {
+                self.files_scanned = self.files_scanned.max(files_scanned);
+                self.truncated = truncated;
+                self.regex_error = regex_error;
+                self.scanning = false;
+                if !groups.is_empty() {
+                    for group in groups {
+                        self.total_matches += group.matches.len();
+                        self.total_files_matched += 1;
+                        self.groups.push(group);
+                    }
+                }
+                self.rebuild_flat_rows();
+            }
+        }
+        true
+    }
+
+    pub(crate) fn rebuild_flat_rows(&mut self) {
+        let mut rows = std::mem::take(&mut self.flat_rows);
+        rows.clear();
+        for (group_idx, group) in self.groups.iter().enumerate() {
+            let path_key = group.path.to_string_lossy();
+            rows.push(FlatSearchRow {
+                key: format!("search-file-{group_idx}-{path_key}"),
+                kind: FlatSearchRowKind::FileHeader { group_idx },
+            });
+            if !self.collapsed_files.contains(&group.path) {
+                for (match_idx, m) in group.matches.iter().enumerate() {
+                    rows.push(FlatSearchRow {
+                        key: format!(
+                            "search-match-{group_idx}-{match_idx}-{}-{}",
+                            m.line_number, m.byte_offset
+                        ),
+                        kind: FlatSearchRowKind::Match {
+                            group_idx,
+                            match_idx,
+                        },
+                    });
+                }
+            }
+        }
+        self.flat_rows = rows;
+        self.results_rev = self.results_rev.wrapping_add(1);
+    }
+}
+
+pub(crate) struct WorkspaceSearchJob {
+    pub(crate) window_key: String,
+    pub(crate) root: PathBuf,
+    pub(crate) query: String,
+    pub(crate) case_sensitive: bool,
+    pub(crate) whole_word: bool,
+    pub(crate) use_regex: bool,
+    pub(crate) show_all_files: bool,
+    pub(crate) generation: u64,
+    pub(crate) cancel_token: Arc<AtomicU64>,
+    pub(crate) dirty_buffers: HashMap<PathBuf, String>,
+    pub(crate) wake_handle: Option<rune::AppHandle<State>>,
+}
+
+pub(crate) enum WorkspaceSearchUpdateKind {
+    Batch {
+        groups: Vec<WorkspaceSearchFileGroup>,
+        files_scanned: usize,
+    },
+    Finished {
+        groups: Vec<WorkspaceSearchFileGroup>,
+        files_scanned: usize,
+        truncated: bool,
+        regex_error: Option<String>,
+    },
+}
+
+pub(crate) struct WorkspaceSearchUpdate {
+    pub(crate) window_key: String,
+    pub(crate) generation: u64,
+    pub(crate) kind: WorkspaceSearchUpdateKind,
+}
+
+struct WorkspaceSearchWorkerInner {
+    pending: Option<WorkspaceSearchJob>,
+    completed: VecDeque<WorkspaceSearchUpdate>,
+    in_flight: bool,
+    shutdown: bool,
+    #[cfg(test)]
+    jobs_completed: usize,
+    #[cfg(test)]
+    last_worker_thread_id: Option<std::thread::ThreadId>,
+    #[cfg(test)]
+    per_file_delay: Option<std::time::Duration>,
+}
+
+pub(crate) struct WorkspaceSearchWorker {
+    shared: Arc<(Mutex<WorkspaceSearchWorkerInner>, Condvar)>,
+    shutdown_flag: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    #[cfg(test)]
+    force_spawn_failure: bool,
+}
+
+impl Default for WorkspaceSearchWorker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WorkspaceSearchWorker {
+    pub(crate) fn new() -> Self {
+        Self {
+            shared: Arc::new((
+                Mutex::new(WorkspaceSearchWorkerInner {
+                    pending: None,
+                    completed: VecDeque::new(),
+                    in_flight: false,
+                    shutdown: false,
+                    #[cfg(test)]
+                    jobs_completed: 0,
+                    #[cfg(test)]
+                    last_worker_thread_id: None,
+                    #[cfg(test)]
+                    per_file_delay: None,
+                }),
+                Condvar::new(),
+            )),
+            shutdown_flag: Arc::new(AtomicBool::new(false)),
+            worker: None,
+            #[cfg(test)]
+            force_spawn_failure: false,
+        }
+    }
+
+    pub(crate) fn enqueue(&mut self, job: WorkspaceSearchJob) {
+        let mut fallback = None;
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            // Latest-wins queue: a newer search supersedes any queued job.
+            inner.pending = Some(job);
+            if self.worker.is_none() {
+                let shared = Arc::clone(&self.shared);
+                let shutdown_flag = Arc::clone(&self.shutdown_flag);
+                #[cfg(test)]
+                let fail = self.force_spawn_failure;
+                #[cfg(not(test))]
+                let fail = false;
+                let spawned = if fail {
+                    Err(std::io::Error::other("forced spawn failure"))
+                } else {
+                    std::thread::Builder::new()
+                        .name("mdx-workspace-search".to_owned())
+                        .spawn(move || workspace_search_worker_loop(shared, shutdown_flag))
+                };
+                match spawned {
+                    Ok(handle) => self.worker = Some(handle),
+                    Err(_) => fallback = inner.pending.take(),
+                }
+            }
+            cvar.notify_all();
+        }
+        if let Some(job) = fallback {
+            let shared = Arc::clone(&self.shared);
+            let shutdown_flag = Arc::clone(&self.shutdown_flag);
+            execute_workspace_search_job(job, &shared, &shutdown_flag, None);
+            let (lock, cvar) = &*self.shared;
+            #[cfg(test)]
+            {
+                let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+                inner.jobs_completed += 1;
+                inner.last_worker_thread_id = Some(std::thread::current().id());
+            }
+            #[cfg(not(test))]
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            cvar.notify_all();
+        }
+    }
+
+    pub(crate) fn drain_completed(&self) -> Vec<WorkspaceSearchUpdate> {
+        let (lock, _) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        inner.completed.drain(..).collect()
+    }
+
+    pub(crate) fn has_pending_or_in_flight(&self) -> bool {
+        let (lock, _) = &*self.shared;
+        let inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        inner.in_flight || inner.pending.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush(&self) {
+        if self.worker.is_none() {
+            return;
+        }
+        let (lock, cvar) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while inner.in_flight || inner.pending.is_some() {
+            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_per_file_delay(&self, delay: Option<std::time::Duration>) {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .per_file_delay = delay;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn jobs_completed(&self) -> usize {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .jobs_completed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_worker_thread_id(&self) -> Option<std::thread::ThreadId> {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_worker_thread_id
+    }
+}
+
+impl Drop for WorkspaceSearchWorker {
+    fn drop(&mut self) {
+        self.shutdown_flag.store(true, Ordering::SeqCst);
+        let Some(handle) = self.worker.take() else {
+            return;
+        };
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            inner.shutdown = true;
+            inner.pending = None;
+            cvar.notify_all();
+        }
+        let _ = handle.join();
+    }
+}
+
+fn workspace_search_worker_loop(
+    shared: Arc<(Mutex<WorkspaceSearchWorkerInner>, Condvar)>,
+    shutdown_flag: Arc<AtomicBool>,
+) {
+    let (lock, cvar) = &*shared;
+    loop {
+        #[cfg(test)]
+        let mut per_file_delay = None;
+        #[cfg(not(test))]
+        let per_file_delay: Option<std::time::Duration> = None;
+
+        let job = {
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if inner.shutdown {
+                    break None;
+                }
+                if let Some(job) = inner.pending.take() {
+                    inner.in_flight = true;
+                    #[cfg(test)]
+                    {
+                        per_file_delay = inner.per_file_delay;
+                    }
+                    break Some(job);
+                }
+                inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let Some(job) = job else {
+            break;
+        };
+        execute_workspace_search_job(job, &shared, &shutdown_flag, per_file_delay);
+        {
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            inner.in_flight = false;
+            #[cfg(test)]
+            {
+                inner.jobs_completed += 1;
+                inner.last_worker_thread_id = Some(std::thread::current().id());
+            }
+            if inner.pending.is_none() {
+                cvar.notify_all();
+            }
+        }
+    }
+}
+
+fn is_cancelled(job: &WorkspaceSearchJob, shutdown_flag: &AtomicBool) -> bool {
+    shutdown_flag.load(Ordering::Relaxed)
+        || job.cancel_token.load(Ordering::Relaxed) != job.generation
+}
+
+fn push_update_and_wake(
+    shared: &Arc<(Mutex<WorkspaceSearchWorkerInner>, Condvar)>,
+    update: WorkspaceSearchUpdate,
+    wake_handle: Option<&rune::AppHandle<State>>,
+) {
+    {
+        let (lock, _) = &**shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        inner.completed.push_back(update);
+    }
+    if let Some(handle) = wake_handle {
+        handle.update_if(|s, _| s.apply_completed_workspace_search());
+    }
+}
+
+fn execute_workspace_search_job(
+    job: WorkspaceSearchJob,
+    shared: &Arc<(Mutex<WorkspaceSearchWorkerInner>, Condvar)>,
+    shutdown_flag: &AtomicBool,
+    per_file_delay: Option<std::time::Duration>,
+) {
+    if is_cancelled(&job, shutdown_flag) {
+        return;
+    }
+
+    let prepared = PreparedQuery::new(
+        &job.query,
+        job.case_sensitive,
+        job.whole_word,
+        job.use_regex,
+    );
+
+    if let Some(err) = prepared.regex_error() {
+        push_update_and_wake(
+            shared,
+            WorkspaceSearchUpdate {
+                window_key: job.window_key.clone(),
+                generation: job.generation,
+                kind: WorkspaceSearchUpdateKind::Finished {
+                    groups: Vec::new(),
+                    files_scanned: 0,
+                    truncated: false,
+                    regex_error: Some(err.to_owned()),
+                },
+            },
+            job.wake_handle.as_ref(),
+        );
+        return;
+    }
+
+    if prepared.is_empty() {
+        push_update_and_wake(
+            shared,
+            WorkspaceSearchUpdate {
+                window_key: job.window_key.clone(),
+                generation: job.generation,
+                kind: WorkspaceSearchUpdateKind::Finished {
+                    groups: Vec::new(),
+                    files_scanned: 0,
+                    truncated: false,
+                    regex_error: None,
+                },
+            },
+            job.wake_handle.as_ref(),
+        );
+        return;
+    }
+
+    let mut ctx = WalkContext {
+        job: &job,
+        prepared: &prepared,
+        shared,
+        shutdown_flag,
+        per_file_delay,
+        ancestor_canonicals: HashSet::new(),
+        pending_batch: Vec::new(),
+        last_flush: Instant::now(),
+        files_scanned: 0,
+        total_matches: 0,
+        truncated: false,
+    };
+
+    if let Ok(root_canon) = std::fs::canonicalize(&job.root) {
+        ctx.ancestor_canonicals.insert(root_canon);
+    }
+
+    walk_directory(&job.root, &mut ctx);
+
+    if is_cancelled(&job, shutdown_flag) {
+        return;
+    }
+
+    let remaining = std::mem::take(&mut ctx.pending_batch);
+    push_update_and_wake(
+        shared,
+        WorkspaceSearchUpdate {
+            window_key: job.window_key.clone(),
+            generation: job.generation,
+            kind: WorkspaceSearchUpdateKind::Finished {
+                groups: remaining,
+                files_scanned: ctx.files_scanned,
+                truncated: ctx.truncated,
+                regex_error: None,
+            },
+        },
+        job.wake_handle.as_ref(),
+    );
+}
+
+struct WalkContext<'a> {
+    job: &'a WorkspaceSearchJob,
+    prepared: &'a PreparedQuery,
+    shared: &'a Arc<(Mutex<WorkspaceSearchWorkerInner>, Condvar)>,
+    shutdown_flag: &'a AtomicBool,
+    per_file_delay: Option<std::time::Duration>,
+    ancestor_canonicals: HashSet<PathBuf>,
+    pending_batch: Vec<WorkspaceSearchFileGroup>,
+    last_flush: Instant,
+    files_scanned: usize,
+    total_matches: usize,
+    truncated: bool,
+}
+
+impl WalkContext<'_> {
+    fn should_stop(&self) -> bool {
+        self.truncated || is_cancelled(self.job, self.shutdown_flag)
+    }
+
+    fn maybe_flush_batch(&mut self) {
+        if self.pending_batch.is_empty() {
+            return;
+        }
+        if self.pending_batch.len() >= RESULT_BATCH_FILES
+            || self.last_flush.elapsed().as_millis() >= RESULT_BATCH_INTERVAL_MS
+        {
+            let groups = std::mem::take(&mut self.pending_batch);
+            self.last_flush = Instant::now();
+            push_update_and_wake(
+                self.shared,
+                WorkspaceSearchUpdate {
+                    window_key: self.job.window_key.clone(),
+                    generation: self.job.generation,
+                    kind: WorkspaceSearchUpdateKind::Batch {
+                        groups,
+                        files_scanned: self.files_scanned,
+                    },
+                },
+                self.job.wake_handle.as_ref(),
+            );
+        }
+    }
+}
+
+struct WalkEntry {
+    path: PathBuf,
+    name: String,
+    is_dir: bool,
+    is_symlink: bool,
+}
+
+fn walk_directory(dir: &Path, ctx: &mut WalkContext<'_>) {
+    if ctx.should_stop() {
+        return;
+    }
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
+
+    let mut entries = Vec::new();
+    for item in read_dir {
+        if ctx.should_stop() {
+            return;
+        }
+        let Ok(entry) = item else {
+            continue;
+        };
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy().into_owned();
+        if !ctx.job.show_all_files && is_hidden_name(&name) {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        let is_symlink = ft.is_symlink();
+        let is_dir = if is_symlink {
+            match std::fs::metadata(&path) {
+                Ok(meta) => meta.is_dir(),
+                Err(_) => continue, // Broken symlink
+            }
+        } else {
+            ft.is_dir()
+        };
+        entries.push(WalkEntry {
+            path,
+            name,
+            is_dir,
+            is_symlink,
+        });
+    }
+
+    // Sort files before directories (or deterministically by lowercase name) so root files appear first.
+    entries.sort_by(|a, b| {
+        a.is_dir
+            .cmp(&b.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    for entry in entries {
+        if ctx.should_stop() {
+            return;
+        }
+        if entry.is_dir {
+            let canon = std::fs::canonicalize(&entry.path).ok();
+            if let Some(ref c) = canon
+                && ctx.ancestor_canonicals.contains(c)
+            {
+                // Skip symlink cycle back to an ancestor directory.
+                continue;
+            }
+            let inserted = canon
+                .as_ref()
+                .is_some_and(|c| ctx.ancestor_canonicals.insert(c.clone()));
+            walk_directory(&entry.path, ctx);
+            if inserted && let Some(ref c) = canon {
+                ctx.ancestor_canonicals.remove(c);
+            }
+        } else if is_markdown_file(&entry.path) {
+            search_file(&entry.path, entry.is_symlink, ctx);
+        }
+    }
+}
+
+fn search_file(path: &Path, is_symlink: bool, ctx: &mut WalkContext<'_>) {
+    if ctx.should_stop() {
+        return;
+    }
+    if let Some(delay) = ctx.per_file_delay {
+        std::thread::sleep(delay);
+        if ctx.should_stop() {
+            return;
+        }
+    }
+
+    let canonical_path = if is_symlink || !ctx.job.dirty_buffers.is_empty() {
+        std::fs::canonicalize(path).ok()
+    } else {
+        None
+    };
+
+    let dirty_text = ctx.job.dirty_buffers.get(path).or_else(|| {
+        canonical_path
+            .as_ref()
+            .and_then(|c| ctx.job.dirty_buffers.get(c))
+    });
+
+    let owned_text;
+    let text: &str = if let Some(buf) = dirty_text {
+        if buf.len() as u64 > MAX_SEARCH_FILE_BYTES {
+            return;
+        }
+        buf.as_str()
+    } else {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return;
+        };
+        if !meta.is_file() || meta.len() > MAX_SEARCH_FILE_BYTES {
+            return;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        if bytes.len() as u64 > MAX_SEARCH_FILE_BYTES || bytes.contains(&0) {
+            return;
+        }
+        let Ok(s) = String::from_utf8(bytes) else {
+            return;
+        };
+        owned_text = s;
+        owned_text.as_str()
+    };
+
+    ctx.files_scanned += 1;
+
+    let raw_matches = ctx.prepared.find_matches(text);
+    if raw_matches.is_empty() {
+        return;
+    }
+
+    let remaining_budget = MAX_TOTAL_MATCHES.saturating_sub(ctx.total_matches);
+    if remaining_budget == 0 {
+        ctx.truncated = true;
+        return;
+    }
+
+    let take_count = raw_matches.len().min(remaining_budget);
+    if raw_matches.len() > remaining_budget {
+        ctx.truncated = true;
+    }
+
+    let matches = build_file_matches(text, &raw_matches[..take_count]);
+    if matches.is_empty() {
+        return;
+    }
+
+    ctx.total_matches += matches.len();
+    let display_path = format_relative_path(&ctx.job.root, path);
+    ctx.pending_batch.push(WorkspaceSearchFileGroup {
+        path: path.to_path_buf(),
+        canonical_path,
+        display_path,
+        matches,
+    });
+    ctx.maybe_flush_batch();
+}
+
+pub(crate) fn format_relative_path(root: &Path, path: &Path) -> String {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        parts.push(comp.as_os_str().to_string_lossy().into_owned());
+    }
+    if parts.is_empty() {
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string())
+    } else {
+        parts.join("/")
+    }
+}
+
+pub(crate) fn build_file_matches(text: &str, ranges: &[Range<usize>]) -> Vec<WorkspaceSearchMatch> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(ranges.len());
+    let mut current_line = 1usize;
+    let mut last_counted_offset = 0usize;
+
+    for range in ranges {
+        if range.start > text.len()
+            || range.end > text.len()
+            || range.start >= range.end
+            || !text.is_char_boundary(range.start)
+            || !text.is_char_boundary(range.end)
+        {
+            continue;
+        }
+        if range.start > last_counted_offset {
+            current_line += bytes[last_counted_offset..range.start]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count();
+            last_counted_offset = range.start;
+        }
+
+        let line_start = bytes[..range.start]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |nl| nl + 1);
+        let raw_line_end = bytes[range.start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(text.len(), |rel| range.start + rel);
+        let line_end = if raw_line_end > line_start && bytes[raw_line_end - 1] == b'\r' {
+            raw_line_end - 1
+        } else {
+            raw_line_end
+        };
+
+        let line = &text[line_start..line_end];
+        let match_in_line_start = range.start - line_start;
+        let match_in_line_end = range.end.min(line_end) - line_start;
+        let (snippet, snippet_match_range) =
+            build_snippet(line, match_in_line_start..match_in_line_end);
+
+        out.push(WorkspaceSearchMatch {
+            line_number: current_line,
+            byte_offset: range.start,
+            byte_end: range.end,
+            snippet,
+            snippet_match_range,
+        });
+    }
+    out
+}
+
+fn build_snippet(line: &str, match_range: Range<usize>) -> (String, Range<usize>) {
+    let trimmed_start = line.len() - line.trim_start().len();
+    let trimmed = line[trimmed_start..].trim_end();
+    if trimmed.is_empty() {
+        return (String::new(), 0..0);
+    }
+
+    let rel_start = match_range
+        .start
+        .saturating_sub(trimmed_start)
+        .min(trimmed.len());
+    let rel_end = match_range
+        .end
+        .saturating_sub(trimmed_start)
+        .min(trimmed.len());
+
+    let mut char_indices: Vec<usize> = trimmed.char_indices().map(|(i, _)| i).collect();
+    let char_count = char_indices.len();
+    char_indices.push(trimmed.len());
+
+    let match_start_char = char_indices
+        .binary_search(&rel_start)
+        .unwrap_or_else(|i| i.saturating_sub(1));
+    if char_count <= MAX_SNIPPET_CHARS && match_start_char <= SNIPPET_LEADING_CONTEXT_CHARS {
+        let s = trimmed.floor_char_boundary(rel_start);
+        let e = trimmed
+            .ceil_char_boundary(rel_end)
+            .max(s)
+            .min(trimmed.len());
+        return (trimmed.to_owned(), s..e);
+    }
+
+    // Window around the match so it is always visible in narrow sidebars and long lines.
+    let win_start_char = match_start_char.saturating_sub(SNIPPET_LEADING_CONTEXT_CHARS);
+    let win_end_char = (win_start_char + MAX_SNIPPET_CHARS).min(char_count);
+    let win_start_byte = char_indices[win_start_char];
+    let win_end_byte = char_indices[win_end_char];
+
+    let mut snippet = String::with_capacity(win_end_byte - win_start_byte + 8);
+    let prefix_len = if win_start_char > 0 {
+        snippet.push('…');
+        '…'.len_utf8()
+    } else {
+        0
+    };
+    snippet.push_str(&trimmed[win_start_byte..win_end_byte]);
+    if win_end_char < char_count {
+        snippet.push('…');
+    }
+
+    let hl_start = prefix_len + rel_start.saturating_sub(win_start_byte);
+    let hl_end = prefix_len + rel_end.min(win_end_byte).saturating_sub(win_start_byte);
+    let hl_start = snippet.floor_char_boundary(hl_start.min(snippet.len()));
+    let hl_end = snippet
+        .ceil_char_boundary(hl_end.min(snippet.len()))
+        .max(hl_start)
+        .min(snippet.len());
+
+    (snippet, hl_start..hl_end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn run_sync_job(
+        root: &Path,
+        query: &str,
+        case_sensitive: bool,
+        whole_word: bool,
+        use_regex: bool,
+        show_all_files: bool,
+        dirty_buffers: HashMap<PathBuf, String>,
+    ) -> WorkspaceSearchState {
+        let mut state = WorkspaceSearchState::default();
+        let generation = state.begin_scan(root.to_path_buf());
+        let mut worker = WorkspaceSearchWorker::new();
+        worker.enqueue(WorkspaceSearchJob {
+            window_key: "main".to_owned(),
+            root: root.to_path_buf(),
+            query: query.to_owned(),
+            case_sensitive,
+            whole_word,
+            use_regex,
+            show_all_files,
+            generation,
+            cancel_token: Arc::clone(&state.cancel_token),
+            dirty_buffers,
+            wake_handle: None,
+        });
+        worker.flush();
+        assert_ne!(
+            worker.last_worker_thread_id(),
+            Some(std::thread::current().id())
+        );
+        assert!(worker.jobs_completed() >= 1);
+        for update in worker.drain_completed() {
+            state.apply_update(update);
+        }
+        state
+    }
+
+    #[test]
+    fn walks_nested_markdown_and_skips_hidden_and_non_markdown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("note.md"), "# Hello\nfindme here\n").unwrap();
+        std::fs::write(root.join("ignore.txt"), "findme in txt\n").unwrap();
+        std::fs::create_dir_all(root.join("sub/deep")).unwrap();
+        std::fs::write(root.join("sub/deep/doc.mdx"), "another findme line\n").unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/hidden.md"), "findme in git\n").unwrap();
+        std::fs::write(root.join(".secret.md"), "findme in hidden file\n").unwrap();
+
+        let state = run_sync_job(root, "findme", false, false, false, false, HashMap::new());
+        assert!(!state.scanning);
+        assert_eq!(state.total_files_matched, 2);
+        assert_eq!(state.total_matches, 2);
+        let paths: Vec<&str> = state
+            .groups
+            .iter()
+            .map(|g| g.display_path.as_str())
+            .collect();
+        assert_eq!(paths, vec!["note.md", "sub/deep/doc.mdx"]);
+        assert_eq!(state.groups[0].matches[0].line_number, 2);
+        assert_eq!(state.groups[0].matches[0].snippet, "findme here");
+        let r = state.groups[0].matches[0].snippet_match_range.clone();
+        assert_eq!(&state.groups[0].matches[0].snippet[r], "findme");
+
+        // With show_all_files = true, hidden markdown files are included too.
+        let state_all = run_sync_job(root, "findme", false, false, false, true, HashMap::new());
+        assert_eq!(state_all.total_files_matched, 4);
+        assert_eq!(state_all.total_matches, 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_symlink_cycles_without_infinite_recursion() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("a/b/doc.md"), "cycle_needle\n").unwrap();
+        symlink(root, root.join("a/b/loop_to_root")).unwrap();
+        symlink(root.join("a"), root.join("a/b/loop_to_a")).unwrap();
+
+        let state = run_sync_job(
+            root,
+            "cycle_needle",
+            false,
+            false,
+            false,
+            false,
+            HashMap::new(),
+        );
+        assert!(!state.scanning);
+        assert_eq!(state.total_files_matched, 1);
+        assert_eq!(state.total_matches, 1);
+        assert_eq!(state.groups[0].display_path, "a/b/doc.md");
+    }
+
+    #[test]
+    fn dirty_buffer_overlay_overrides_stale_disk_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let file = root.join("draft.md");
+        std::fs::write(&file, "old_disk_token\n").unwrap();
+
+        let mut dirty = HashMap::new();
+        dirty.insert(file.clone(), "fresh_unsaved_token\n".to_owned());
+
+        let old_state = run_sync_job(
+            root,
+            "old_disk_token",
+            false,
+            false,
+            false,
+            false,
+            dirty.clone(),
+        );
+        assert_eq!(old_state.total_matches, 0);
+
+        let new_state = run_sync_job(
+            root,
+            "fresh_unsaved_token",
+            false,
+            false,
+            false,
+            false,
+            dirty,
+        );
+        assert_eq!(new_state.total_files_matched, 1);
+        assert_eq!(new_state.total_matches, 1);
+        assert_eq!(
+            new_state.groups[0].matches[0].snippet,
+            "fresh_unsaved_token"
+        );
+    }
+
+    #[test]
+    fn cancels_obsolete_generation_between_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for i in 0..12 {
+            std::fs::write(root.join(format!("f{i:02}.md")), "alpha beta\n").unwrap();
+        }
+
+        let mut state = WorkspaceSearchState::default();
+        let mut worker = WorkspaceSearchWorker::new();
+        worker.set_per_file_delay(Some(Duration::from_millis(8)));
+
+        let gen1 = state.begin_scan(root.to_path_buf());
+        worker.enqueue(WorkspaceSearchJob {
+            window_key: "main".to_owned(),
+            root: root.to_path_buf(),
+            query: "alpha".to_owned(),
+            case_sensitive: false,
+            whole_word: false,
+            use_regex: false,
+            show_all_files: false,
+            generation: gen1,
+            cancel_token: Arc::clone(&state.cancel_token),
+            dirty_buffers: HashMap::new(),
+            wake_handle: None,
+        });
+
+        // Immediately supersede with gen2 while gen1 is running.
+        std::thread::sleep(Duration::from_millis(12));
+        worker.set_per_file_delay(None);
+        let gen2 = state.begin_scan(root.to_path_buf());
+        worker.enqueue(WorkspaceSearchJob {
+            window_key: "main".to_owned(),
+            root: root.to_path_buf(),
+            query: "beta".to_owned(),
+            case_sensitive: false,
+            whole_word: false,
+            use_regex: false,
+            show_all_files: false,
+            generation: gen2,
+            cancel_token: Arc::clone(&state.cancel_token),
+            dirty_buffers: HashMap::new(),
+            wake_handle: None,
+        });
+
+        worker.flush();
+        for update in worker.drain_completed() {
+            state.apply_update(update);
+        }
+
+        assert!(!state.scanning);
+        assert_eq!(state.active_gen, gen2);
+        assert_eq!(state.total_files_matched, 12);
+        assert_eq!(state.total_matches, 12);
+        for group in &state.groups {
+            let m = &group.matches[0];
+            assert_eq!(&m.snippet[m.snippet_match_range.clone()], "beta");
+        }
+    }
+
+    #[test]
+    fn skips_binary_files_and_reports_invalid_regex_and_case_whole_word() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("binary.md"), b"needle\0binary").unwrap();
+        std::fs::write(root.join("words.md"), "Foo foo foobar\n").unwrap();
+
+        let err_state = run_sync_job(root, "[unclosed", false, false, true, false, HashMap::new());
+        assert!(!err_state.scanning);
+        assert!(err_state.regex_error.is_some());
+        assert_eq!(err_state.total_matches, 0);
+
+        let exact = run_sync_job(root, "foo", true, true, false, false, HashMap::new());
+        assert_eq!(exact.total_files_matched, 1);
+        assert_eq!(exact.total_matches, 1);
+        assert_eq!(exact.groups[0].display_path, "words.md");
+        assert_eq!(exact.groups[0].matches[0].byte_offset, 4);
+    }
+
+    #[test]
+    fn snippet_windowing_preserves_utf8_boundaries_and_highlight_range() {
+        let long_line = format!("{}中文目标{}", "a".repeat(120), "b".repeat(120));
+        let start = 120;
+        let end = start + "中文目标".len();
+        let (snippet, hl) = build_snippet(&long_line, start..end);
+        assert!(snippet.starts_with('…'));
+        assert!(snippet.ends_with('…'));
+        assert_eq!(&snippet[hl], "中文目标");
+    }
+}

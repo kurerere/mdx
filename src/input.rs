@@ -145,6 +145,10 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
+    if s.shortcuts.matches(ShortcutAction::FindInFolder, ev, tx) {
+        s.open_workspace_search(tx);
+        return true;
+    }
     if s.shortcuts.matches(ShortcutAction::Find, ev, tx) && s.active_document().is_some() {
         s.open_find_replace(false, None, tx);
         return true;
@@ -184,8 +188,10 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     let cmd_ch = format::command_char(&ev.key);
+    let search_input_focused = s.workspace_search.query.focused;
     if ev.mods.cmd
         && !ev.mods.alt
+        && !search_input_focused
         && let Some(doc) = s.active_document_mut()
         && !doc.find_replace_input_focused()
         && doc.link_popover.is_none()
@@ -203,7 +209,8 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
     }
-    if let Some(doc) = s.active_document_mut()
+    if !search_input_focused
+        && let Some(doc) = s.active_document_mut()
         && doc.mode == DocumentMode::Preview
         && !doc.find_replace_input_focused()
     {

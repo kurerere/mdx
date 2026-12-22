@@ -198,6 +198,12 @@ pub struct Strings {
     pub source: &'static str,
     pub outline: &'static str,
     pub files: &'static str,
+    pub search: &'static str,
+    pub search_in_folder_placeholder: &'static str,
+    pub search_prompt: &'static str,
+    pub search_scanning: &'static str,
+    pub search_no_results: &'static str,
+    pub search_clear: &'static str,
     pub open_folder: &'static str,
     pub open_folder_title: &'static str,
     pub new_file_in_folder: &'static str,
@@ -443,6 +449,7 @@ pub struct Strings {
     pub shortcuts_group_file: &'static str,
     pub shortcuts_group_view: &'static str,
     pub shortcut_find: &'static str,
+    pub shortcut_find_in_folder: &'static str,
     pub shortcut_replace: &'static str,
     pub shortcut_reload: &'static str,
     pub shortcut_find_next: &'static str,
@@ -488,6 +495,12 @@ pub static ZH: Strings = Strings {
     source: "源码",
     outline: "大纲",
     files: "文件",
+    search: "搜索",
+    search_in_folder_placeholder: "在文件夹中搜索…",
+    search_prompt: "输入关键词以搜索文件夹中的 Markdown 文件",
+    search_scanning: "正在搜索…",
+    search_no_results: "未找到匹配结果",
+    search_clear: "清除搜索",
     open_folder: "打开文件夹",
     open_folder_title: "打开文件夹",
     new_file_in_folder: "新建 Markdown 文件",
@@ -733,6 +746,7 @@ pub static ZH: Strings = Strings {
     shortcuts_group_file: "文件与标签页",
     shortcuts_group_view: "视图与应用",
     shortcut_find: "查找",
+    shortcut_find_in_folder: "在文件夹中查找",
     shortcut_replace: "替换",
     shortcut_reload: "刷新文档",
     shortcut_find_next: "下一个匹配",
@@ -778,6 +792,12 @@ pub static EN: Strings = Strings {
     source: "Source",
     outline: "Outline",
     files: "Files",
+    search: "Search",
+    search_in_folder_placeholder: "Search in folder…",
+    search_prompt: "Type to search Markdown files in this folder",
+    search_scanning: "Searching…",
+    search_no_results: "No results found",
+    search_clear: "Clear search",
     open_folder: "Open Folder",
     open_folder_title: "Open Folder",
     new_file_in_folder: "New Markdown File",
@@ -1023,6 +1043,7 @@ pub static EN: Strings = Strings {
     shortcuts_group_file: "File & Tabs",
     shortcuts_group_view: "View & App",
     shortcut_find: "Find",
+    shortcut_find_in_folder: "Find in Folder",
     shortcut_replace: "Replace",
     shortcut_reload: "Reload from Disk",
     shortcut_find_next: "Find Next",
@@ -1048,6 +1069,39 @@ pub const fn strings(lang: Language) -> &'static Strings {
     match lang {
         Language::Zh => &ZH,
         Language::En => &EN,
+    }
+}
+
+pub fn workspace_search_summary(
+    lang: Language,
+    matches: usize,
+    files: usize,
+    scanning: bool,
+) -> String {
+    match lang {
+        Language::Zh => {
+            if scanning {
+                format!("{matches} 个结果，{files} 个文件（搜索中…）")
+            } else {
+                format!("{matches} 个结果，{files} 个文件")
+            }
+        }
+        Language::En => {
+            let match_word = if matches == 1 { "result" } else { "results" };
+            let file_word = if files == 1 { "file" } else { "files" };
+            if scanning {
+                format!("{matches} {match_word} in {files} {file_word} (searching…)")
+            } else {
+                format!("{matches} {match_word} in {files} {file_word}")
+            }
+        }
+    }
+}
+
+pub fn workspace_search_truncated_notice(lang: Language, limit: usize) -> String {
+    match lang {
+        Language::Zh => format!("结果已达上限，仅显示前 {limit} 条匹配"),
+        Language::En => format!("Showing first {limit} matches (limit reached)"),
     }
 }
 

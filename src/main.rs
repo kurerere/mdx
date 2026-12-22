@@ -34,6 +34,7 @@ mod ui;
 mod updater;
 mod windows;
 mod worker;
+mod workspace_search;
 
 use std::path::PathBuf;
 use std::sync::Arc;

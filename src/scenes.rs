@@ -120,6 +120,25 @@ pub(crate) fn app_scenes() -> &'static [SceneEntry] {
                 );
             }
         }),
+        ("search-sidebar", |s| {
+            load_scene_doc(s);
+            s.appearance.language = Language::En;
+            if let Ok(cwd) = std::env::current_dir() {
+                s.open_folder(&cwd);
+                s.sidebar_mode = crate::folder_tree::SidebarMode::Search;
+                s.sidebar_open = true;
+                s.workspace_search.query = rune::TextEdit::new("Markdown");
+                s.dispatch_workspace_search_now();
+                // Wait briefly for the local repo scan to finish in the scene.
+                for _ in 0..200 {
+                    s.apply_completed_workspace_search();
+                    if !s.workspace_search.scanning {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        }),
         ("source", |s| {
             load_scene_doc(s);
             if let Some(document) = s.active_document_mut() {
