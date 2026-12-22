@@ -32373,4 +32373,273 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             focused_path(&rt)
         );
     }
+
+    #[test]
+    #[ignore = "repeatable performance benchmark; run with --ignored --nocapture"]
+    fn benchmark_image_completions_across_multi_tab_workspace() {
+        use crate::ui::preview::{preview_row_build_count, reset_preview_row_build_counter};
+        use std::time::Instant;
+
+        const TABS: usize = 12;
+        const IMAGES_PER_TAB: usize = 30;
+        const COMPLETIONS: usize = 20;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let seed_path = dir.path().join("seed.png");
+        std::fs::write(&seed_path, decode_test_b64(TEST_PNG_64X48_B64)).expect("write seed png");
+
+        let mut rt = runtime();
+        // Decode one real PNG once so we can inject realistic Ready states deterministically.
+        let ready_state = {
+            let _ = rt
+                .state
+                .image_loader
+                .get_or_request(&seed_path.to_string_lossy(), None, None);
+            rt.state.image_loader.flush();
+            let _ = rt.state.image_loader.apply_completed();
+            rt.state
+                .image_loader
+                .peek(&seed_path.to_string_lossy(), None)
+                .expect("seed image should be Ready")
+        };
+
+        let mut doc_paths = Vec::with_capacity(TABS);
+        rt.update(|s, _| {
+            s.tabs.clear();
+            for tab_idx in 0..TABS {
+                let doc_path = dir.path().join(format!("tab_{tab_idx}.md"));
+                let mut md = String::new();
+                for img_idx in 0..IMAGES_PER_TAB {
+                    md.push_str(&format!(
+                        "![Tab {tab_idx} image {img_idx}](assets/t{tab_idx}_img_{img_idx}.png)\n\n"
+                    ));
+                    md.push_str("Supporting paragraph between images.\n\n");
+                }
+                let mut doc = OpenDocument::file(md, doc_path.clone());
+                doc.switch_to_preview();
+                s.tabs.push(Tab::document((tab_idx + 1) as u64, doc));
+                doc_paths.push(doc_path);
+            }
+            s.active = 0;
+        });
+
+        // Settle initial frame so all visible rows are memoized.
+        rt.frame(0.001);
+        rt.state.image_loader.flush();
+        rt.update(|s, _| {
+            let _ = s.apply_completed_image_loads();
+        });
+        rt.frame(0.001);
+
+        // Measure K single-image completions arriving one-by-one on tab 0 while T-1 other tabs stay open.
+        reset_preview_row_build_counter();
+        let mut apply_elapsed = std::time::Duration::ZERO;
+        let mut frame_elapsed = std::time::Duration::ZERO;
+        let tab0_path = doc_paths[0].clone();
+
+        for i in 0..COMPLETIONS {
+            let url = format!("assets/t0_img_{i}.png");
+            rt.state.image_loader.push_completed_for_test(
+                &url,
+                Some(&tab0_path),
+                ready_state.clone(),
+            );
+            let t0 = Instant::now();
+            rt.update(|s, _| {
+                assert!(s.apply_completed_image_loads());
+            });
+            apply_elapsed += t0.elapsed();
+
+            let t1 = Instant::now();
+            rt.frame(0.001);
+            frame_elapsed += t1.elapsed();
+        }
+
+        let total_rebuilds = preview_row_build_count();
+        eprintln!(
+            "BENCH image_completions: tabs={TABS} images_per_tab={IMAGES_PER_TAB} completions={COMPLETIONS} apply_ms={:.3} frame_ms={:.3} total_ms={:.3} row_rebuilds={total_rebuilds}",
+            apply_elapsed.as_secs_f64() * 1000.0,
+            frame_elapsed.as_secs_f64() * 1000.0,
+            (apply_elapsed + frame_elapsed).as_secs_f64() * 1000.0,
+        );
+    }
+
+    #[test]
+    fn image_completion_updates_only_matching_blocks_and_memos_across_tabs() {
+        use crate::ui::preview::{preview_built_block_ids, reset_preview_row_build_counter};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let seed_path = dir.path().join("seed.png");
+        std::fs::write(&seed_path, decode_test_b64(TEST_PNG_64X48_B64)).expect("write seed png");
+
+        let tab1_path = dir.path().join("tab1.md");
+        let tab2_path = dir.path().join("tab2.md");
+
+        let mut rt = runtime();
+        let ready_state = {
+            let _ = rt
+                .state
+                .image_loader
+                .get_or_request(&seed_path.to_string_lossy(), None, None);
+            rt.state.image_loader.flush();
+            let _ = rt.state.image_loader.apply_completed();
+            rt.state
+                .image_loader
+                .peek(&seed_path.to_string_lossy(), None)
+                .expect("seed image should be Ready")
+        };
+
+        rt.update(|s, _| {
+            let mut doc1 = OpenDocument::file(
+                "![Image A](assets/img_a.png)\n\n![Image B](assets/img_b.png)\n\n![Image C](assets/img_c.png)\n"
+                    .to_owned(),
+                tab1_path.clone(),
+            );
+            doc1.switch_to_preview();
+
+            let mut doc2 = OpenDocument::file(
+                "![Other Tab Image](assets/img_other.png)\n".to_owned(),
+                tab2_path.clone(),
+            );
+            doc2.switch_to_preview();
+
+            s.tabs = vec![Tab::document(1, doc1), Tab::document(2, doc2)];
+            s.active = 0;
+        });
+
+        // Initial render + settle any background missing-file attempts.
+        rt.frame(0.001);
+        rt.state.image_loader.flush();
+        rt.update(|s, _| {
+            let _ = s.apply_completed_image_loads();
+        });
+        rt.frame(0.001);
+
+        let (id_a, id_b, id_c, rev_a_before, rev_b_before, rev_c_before) = {
+            let doc1 = rt.state.tabs[0].as_document().unwrap();
+            let a = doc1.blocks.id_at(0).unwrap();
+            let b = doc1.blocks.id_at(1).unwrap();
+            let c = doc1.blocks.id_at(2).unwrap();
+            (
+                a,
+                b,
+                c,
+                doc1.block_revs.get(&a).copied().unwrap_or(0),
+                doc1.block_revs.get(&b).copied().unwrap_or(0),
+                doc1.block_revs.get(&c).copied().unwrap_or(0),
+            )
+        };
+        let (id_other, rev_other_before, height_other_before) = {
+            let doc2 = rt.state.tabs[1].as_document().unwrap();
+            let o = doc2.blocks.id_at(0).unwrap();
+            (
+                o,
+                doc2.block_revs.get(&o).copied().unwrap_or(0),
+                doc2.cached_row_heights[0],
+            )
+        };
+        let loader_rev_a_before = rt
+            .state
+            .image_loader
+            .revision_for("assets/img_a.png", Some(&tab1_path));
+        let loader_rev_b_before = rt
+            .state
+            .image_loader
+            .revision_for("assets/img_b.png", Some(&tab1_path));
+        let loader_rev_other_before = rt
+            .state
+            .image_loader
+            .revision_for("assets/img_other.png", Some(&tab2_path));
+
+        // Complete ONLY image A.
+        reset_preview_row_build_counter();
+        rt.state.image_loader.push_completed_for_test(
+            "assets/img_a.png",
+            Some(&tab1_path),
+            ready_state.clone(),
+        );
+        rt.update(|s, _| {
+            assert!(s.apply_completed_image_loads());
+        });
+        rt.frame(0.001);
+
+        // 1. Per-key loader revisions: only image A changed.
+        assert_eq!(
+            rt.state
+                .image_loader
+                .revision_for("assets/img_a.png", Some(&tab1_path)),
+            loader_rev_a_before + 1
+        );
+        assert_eq!(
+            rt.state
+                .image_loader
+                .revision_for("assets/img_b.png", Some(&tab1_path)),
+            loader_rev_b_before,
+            "completing image A must not change image_loader_rev for image B in same tab"
+        );
+        assert_eq!(
+            rt.state
+                .image_loader
+                .revision_for("assets/img_other.png", Some(&tab2_path)),
+            loader_rev_other_before,
+            "completing image A must not change image_loader_rev for image in another tab"
+        );
+
+        // 2. Document block_revs: only image A bumped; image B, C, and tab 2 untouched.
+        {
+            let doc1 = rt.state.tabs[0].as_document().unwrap();
+            assert_eq!(
+                doc1.block_revs.get(&id_a).copied().unwrap_or(0),
+                rev_a_before + 1
+            );
+            assert_eq!(
+                doc1.block_revs.get(&id_b).copied().unwrap_or(0),
+                rev_b_before,
+                "completing image A must not bump block_rev for image B"
+            );
+            assert_eq!(
+                doc1.block_revs.get(&id_c).copied().unwrap_or(0),
+                rev_c_before,
+                "completing image A must not bump block_rev for image C"
+            );
+            let doc2 = rt.state.tabs[1].as_document().unwrap();
+            assert_eq!(
+                doc2.block_revs.get(&id_other).copied().unwrap_or(0),
+                rev_other_before,
+                "completing image A must not bump block_rev in another tab"
+            );
+            assert_eq!(doc2.cached_row_heights[0], height_other_before);
+        }
+
+        // 3. Preview row memoization: only image A rebuilt, not image B or C.
+        let built_after_a = preview_built_block_ids();
+        assert_eq!(
+            built_after_a,
+            vec![id_a],
+            "expected only image A ({id_a}) to rebuild its preview row memo, got {built_after_a:?}"
+        );
+
+        // 4. Completing image B and image C one-by-one rebuilds only 1 row each (O(K), not O(K^2)).
+        reset_preview_row_build_counter();
+        for (url, expected_id) in [("assets/img_b.png", id_b), ("assets/img_c.png", id_c)] {
+            rt.state.image_loader.push_completed_for_test(
+                url,
+                Some(&tab1_path),
+                ready_state.clone(),
+            );
+            rt.update(|s, _| {
+                assert!(s.apply_completed_image_loads());
+            });
+            rt.frame(0.001);
+            assert!(
+                preview_built_block_ids().contains(&expected_id),
+                "expected {expected_id} to rebuild after completing {url}"
+            );
+        }
+        assert_eq!(
+            preview_built_block_ids(),
+            vec![id_b, id_c],
+            "completing K distinct images should trigger O(K) visible image memo rebuilds"
+        );
+    }
 }
