@@ -1187,34 +1187,37 @@ fn render_inline_rich_flow(
                 let badge_bg = k.alpha(c.border_focus, if k.dark { 0.18 } else { 0.10 });
                 let badge_hover = k.alpha(c.border_focus, if k.dark { 0.30 } else { 0.18 });
                 let sup_size = (font_style.size * 0.72).max(10.0);
-                let badge = row()
-                    .px(4.0)
-                    .py(1.0)
-                    .mx(1.0)
-                    .mb((font_style.size * 0.32).round())
-                    .radius(4.0)
-                    .fill(badge_bg)
-                    .hover(badge_hover)
-                    .cursor(Cursor::Pointer)
-                    .role("button")
-                    .label(format!("Footnote {label}"))
-                    .help(t.footnote_jump_def)
-                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                let badge = accessible_button(
+                    row()
+                        .px(4.0)
+                        .py(1.0)
+                        .mx(1.0)
+                        .mb((font_style.size * 0.32).round())
+                        .radius(4.0)
+                        .fill(badge_bg)
+                        .hover(badge_hover)
+                        .help(t.footnote_jump_def)
+                        .child(
+                            text(label.clone())
+                                .font(TextStyle {
+                                    size: sup_size,
+                                    weight: 600.0,
+                                    line_height: (sup_size * 1.2).ceil(),
+                                    ..font_style
+                                })
+                                .color(c.border_focus)
+                                .pixel_snap(false)
+                                .a11y_hidden(),
+                        ),
+                    format!("Footnote {label}"),
+                    true,
+                    k,
+                    move |s: &mut State, tx: &mut Tx| {
                         if let Some(doc) = s.active_document_mut() {
                             doc.jump_to_footnote_def(&jump_label, tx);
                         }
-                    })
-                    .child(
-                        text(label.clone())
-                            .font(TextStyle {
-                                size: sup_size,
-                                weight: 600.0,
-                                line_height: (sup_size * 1.2).ceil(),
-                                ..font_style
-                            })
-                            .color(c.border_focus)
-                            .pixel_snap(false),
-                    );
+                    },
+                );
                 flow = flow.child(badge);
             }
         }
@@ -1301,36 +1304,57 @@ fn render_frontmatter_card(
     };
     let summary = summarize_frontmatter_keys(&edit.text);
 
-    let toggle_btn = row()
-        .px(7.0)
-        .py(3.0)
-        .radius(5.0)
-        .hover(c.hover)
-        .press(c.pressed)
-        .cursor(Cursor::Pointer)
-        .role("button")
-        .label(if collapsed { t.expand } else { t.collapse })
-        .on_press(move |s: &mut State| {
+    let toggle_label = if collapsed { t.expand } else { t.collapse };
+    let toggle_btn = accessible_expandable_button(
+        ensure_min_target(
+            row()
+                .key(format!("frontmatter-toggle-{block_id}"))
+                .center()
+                .px(7.0)
+                .py(3.0)
+                .radius(5.0)
+                .hover(c.hover)
+                .press(c.pressed)
+                .child(
+                    text(toggle_label)
+                        .font(k.ty.ui_compact)
+                        .color(c.text_muted)
+                        .a11y_hidden(),
+                ),
+        ),
+        toggle_label,
+        !collapsed,
+        true,
+        k,
+        move |s: &mut State| {
             if let Some(doc) = s.active_document_mut() {
                 doc.toggle_frontmatter_collapsed(block_id);
             }
-        })
-        .child(
-            text(if collapsed { t.expand } else { t.collapse })
-                .font(k.ty.ui_compact)
-                .color(c.text_muted),
-        );
+        },
+    );
 
-    let edit_btn = row()
-        .px(7.0)
-        .py(3.0)
-        .radius(5.0)
-        .hover(c.hover)
-        .press(c.pressed)
-        .cursor(Cursor::Pointer)
-        .role("button")
-        .label(if active { t.done } else { t.edit })
-        .on_press(move |s: &mut State, tx: &mut Tx| {
+    let edit_label = if active { t.done } else { t.edit };
+    let edit_btn = accessible_button(
+        ensure_min_target(
+            row()
+                .key(format!("frontmatter-edit-{block_id}"))
+                .center()
+                .px(7.0)
+                .py(3.0)
+                .radius(5.0)
+                .hover(c.hover)
+                .press(c.pressed)
+                .child(
+                    text(edit_label)
+                        .font(k.ty.ui_compact)
+                        .color(if active { c.border_focus } else { c.text_muted })
+                        .a11y_hidden(),
+                ),
+        ),
+        edit_label,
+        true,
+        k,
+        move |s: &mut State, tx: &mut Tx| {
             if let Some(doc) = s.active_document_mut() {
                 if active {
                     doc.active_frontmatter_block = None;
@@ -1352,12 +1376,8 @@ fn render_frontmatter_card(
                     tx.focus(format!("frontmatter-editor-{block_id}/input"), false);
                 }
             }
-        })
-        .child(
-            text(if active { t.done } else { t.edit })
-                .font(k.ty.ui_compact)
-                .color(if active { c.border_focus } else { c.text_muted }),
-        );
+        },
+    );
 
     let mut header = row()
         .w_full()
@@ -1395,7 +1415,7 @@ fn render_frontmatter_card(
         );
     if collapsed && !summary.is_empty() {
         header = header.child(
-            text(summary)
+            text(&summary)
                 .font(TextStyle {
                     size: k.text_size(11.5),
                     line_height: k.text_size(16.0),
@@ -1498,13 +1518,23 @@ fn render_frontmatter_card(
                     .child(field),
             );
         } else {
+            let body_label = if summary.is_empty() {
+                t.frontmatter_title.to_owned()
+            } else {
+                format!("{}: {summary}", t.frontmatter_title)
+            };
             let mut body_col = col()
+                .key(format!("frontmatter-body-{block_id}"))
+                .role("button")
+                .label(body_label)
                 .w_full()
                 .px(12.0)
                 .py(8.0)
                 .gap(4.0)
                 .border_sides([0.5, 0.0, 0.0, 0.0], control_border(k))
                 .cursor(Cursor::Text)
+                .focusable(true)
+                .press_on_return()
                 .on_press(move |s: &mut State, tx: &mut Tx| {
                     if let Some(doc) = s.active_document_mut() {
                         doc.clear_editor_focus();
@@ -1578,7 +1608,7 @@ fn render_frontmatter_card(
                     }
                 }
             }
-            card = card.child(body_col);
+            card = card.child(k.focus_ring(body_col, 2.0, -2.0));
         }
     }
 
@@ -1633,27 +1663,36 @@ fn render_math_block_card(
                     .color(c.text_muted),
             )
             .child(el().grow(1.0))
-            .child(
-                row()
-                    .px(8.0)
-                    .py(3.0)
-                    .radius(5.0)
-                    .hover(c.hover)
-                    .press(c.pressed)
-                    .cursor(Cursor::Pointer)
-                    .role("button")
-                    .label(t.done)
-                    .on_press(move |s: &mut State, tx: &mut Tx| {
-                        if let Some(doc) = s.active_document_mut() {
-                            doc.active_math_block = None;
-                            doc.focused_block = None;
-                            doc.blocks.clear_focus();
-                            doc.bump_block_rev(block_id);
-                        }
-                        tx.blur();
-                    })
-                    .child(text(t.done).font(k.ty.ui_compact).color(c.border_focus)),
-            );
+            .child(accessible_button(
+                ensure_min_target(
+                    row()
+                        .key(format!("math-done-{block_id}"))
+                        .center()
+                        .px(8.0)
+                        .py(3.0)
+                        .radius(5.0)
+                        .hover(c.hover)
+                        .press(c.pressed)
+                        .child(
+                            text(t.done)
+                                .font(k.ty.ui_compact)
+                                .color(c.border_focus)
+                                .a11y_hidden(),
+                        ),
+                ),
+                t.done,
+                true,
+                k,
+                move |s: &mut State, tx: &mut Tx| {
+                    if let Some(doc) = s.active_document_mut() {
+                        doc.active_math_block = None;
+                        doc.focused_block = None;
+                        doc.blocks.clear_focus();
+                        doc.bump_block_rev(block_id);
+                    }
+                    tx.blur();
+                },
+            ));
 
         let mut field = text_input(edit, mono_style)
             .key(format!("math-editor-{block_id}/input"))
@@ -1760,6 +1799,14 @@ fn render_math_block_card(
             k,
             0u8,
         );
+        let math_label = {
+            let normalized = math::normalize_tex_label(&edit.text);
+            if normalized.is_empty() {
+                format!("{}: {}", t.math_block_title, t.math_placeholder)
+            } else {
+                format!("{}: {normalized}", t.math_block_title)
+            }
+        };
         let mut card = col()
             .key(format!("math-card-{block_id}"))
             .w_full()
@@ -1769,7 +1816,9 @@ fn render_math_block_card(
             .hover(k.alpha(c.text_base, if k.dark { 0.10 } else { 0.045 }))
             .cursor(Cursor::Pointer)
             .role("button")
-            .label(t.math_block_title)
+            .label(math_label)
+            .focusable(true)
+            .press_on_return()
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 if let Some(doc) = s.active_document_mut() {
                     doc.clear_editor_focus();
@@ -1796,7 +1845,7 @@ fn render_math_block_card(
             let active_border = rune::oklch(0.76, 0.17, 65.0).alpha(0.60);
             card = card.border(1.25, active_border);
         }
-        card
+        k.focus_ring(card, 2.0, 2.0)
     }
 }
 
@@ -1927,51 +1976,67 @@ fn render_footnote_def_block(
                 .font(font_style)
                 .color(c.text_faint)
         };
-        col()
-            .key(format!("footnote-block-{block_id}"))
-            .w_full()
-            .min_h(font_style.line_height)
-            .cursor(Cursor::Text)
-            .on_press(move |s: &mut State, tx: &mut Tx| {
-                if let Some(doc) = s.active_document_mut() {
-                    doc.clear_editor_focus();
-                    if let Some(EditorBlock::FootnoteDef { edit, .. }) =
-                        doc.blocks.materialize_by_id_mut(block_id)
-                    {
-                        edit.focused = true;
+        k.focus_ring(
+            col()
+                .key(format!("footnote-block-{block_id}"))
+                .role("button")
+                .label(format!("Footnote {label}"))
+                .w_full()
+                .min_h(font_style.line_height)
+                .cursor(Cursor::Text)
+                .focusable(true)
+                .press_on_return()
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    if let Some(doc) = s.active_document_mut() {
+                        doc.clear_editor_focus();
+                        if let Some(EditorBlock::FootnoteDef { edit, .. }) =
+                            doc.blocks.materialize_by_id_mut(block_id)
+                        {
+                            edit.focused = true;
+                        }
+                        doc.focused_block = Some(block_id);
+                        doc.bump_block_rev(block_id);
+                        tx.focus(format!("footnote-block-{block_id}"), false);
                     }
-                    doc.focused_block = Some(block_id);
-                    doc.bump_block_rev(block_id);
-                    tx.focus(format!("footnote-block-{block_id}"), false);
-                }
-            })
-            .child(content)
+                })
+                .child(content),
+            2.0,
+            2.0,
+        )
     };
 
-    let backref_btn = row()
-        .px(5.0)
-        .py(2.0)
-        .radius(4.0)
-        .hover(c.hover)
-        .press(c.pressed)
-        .cursor(Cursor::Pointer)
-        .role("button")
-        .label(t.footnote_backref)
-        .help(t.footnote_backref)
-        .on_press(move |s: &mut State, tx: &mut Tx| {
+    let backref_label = crate::i18n::footnote_backref_label(lang, label);
+    let backref_btn = accessible_button(
+        ensure_min_target(
+            row()
+                .key(format!("footnote-backref-{block_id}"))
+                .center()
+                .px(5.0)
+                .py(2.0)
+                .radius(4.0)
+                .hover(c.hover)
+                .press(c.pressed)
+                .help(backref_label.clone())
+                .child(
+                    text("↩")
+                        .font(TextStyle {
+                            size: k.text_size(12.0),
+                            line_height: k.text_size(16.0),
+                            ..k.ty.ui_compact
+                        })
+                        .color(c.border_focus)
+                        .a11y_hidden(),
+                ),
+        ),
+        backref_label,
+        true,
+        k,
+        move |s: &mut State, tx: &mut Tx| {
             if let Some(doc) = s.active_document_mut() {
                 doc.jump_to_footnote_ref(&back_label, tx);
             }
-        })
-        .child(
-            text("↩")
-                .font(TextStyle {
-                    size: k.text_size(12.0),
-                    line_height: k.text_size(16.0),
-                    ..k.ty.ui_compact
-                })
-                .color(c.border_focus),
-        );
+        },
+    );
 
     row()
         .key(format!("footnote-def-{block_id}"))
@@ -3901,6 +3966,7 @@ pub(crate) fn source_content(
         .placeholder(t.markdown_placeholder, c.text_faint)
         .caret(c.text_base, k.selection())
         .label(t.markdown_source)
+        .description_static(t.source_editor_a11y_description)
         .w_full()
         .on_edit(|s: &mut State| {
             let doc = s
@@ -3945,6 +4011,7 @@ pub(crate) fn source_content(
     let shell = col()
         .key("source-editor")
         .role("textbox")
+        .description_static(t.source_editor_a11y_description)
         .w_full()
         .min_h(min_inner + 2.0 * padding)
         .padding(padding)
@@ -3960,7 +4027,7 @@ pub(crate) fn source_content(
     } else {
         k.elevate(shell, k.elevation.input())
     };
-    col()
+    let mut pane = col()
         .key("content-pane")
         .motion(drawer_spring)
         .grow(1.0)
@@ -3976,13 +4043,44 @@ pub(crate) fn source_content(
                 .px(18.0)
                 .pb(18.0)
                 .child(shell),
-        )
+        );
+    if document.edit.focused {
+        let hint_pill = row()
+            .key("source-editor-exit-hint-pill")
+            .pin(Some(54.0), Some(15.0), None, None)
+            .px(8.0)
+            .py(4.0)
+            .center()
+            .radius(6.0)
+            .fill(k.alpha(c.bg_base, 0.92))
+            .border(1.0, control_border(k))
+            .child(
+                text(t.source_editor_exit_hint)
+                    .key("source-editor-exit-hint")
+                    .font(TextStyle::new(11.0, 400.0).lh(14.0))
+                    .color(c.text_muted),
+            );
+        pane = pane.child(hint_pill);
+    }
+    pane
 }
 
-fn handle_source_input_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+fn handle_source_input_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(doc) = s.active_document_mut() else {
         return false;
     };
+
+    if ev.key == Key::Escape
+        && !ev.mods.ctrl
+        && !ev.mods.cmd
+        && !ev.mods.alt
+        && !ev.mods.shift
+        && !ev.mods.logo
+    {
+        doc.edit.focused = false;
+        tx.focus("mode-toggle", true);
+        return true;
+    }
 
     if let Some(fmt) = format_shortcut_for_key(ev) {
         doc.ensure_source_snapshot();

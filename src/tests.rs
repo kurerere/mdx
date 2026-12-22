@@ -28341,6 +28341,233 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn source_mode_escape_exits_focus_to_mode_toggle_and_preserves_tab_indent() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new("- one\n- two".to_owned(), DocumentOrigin::Untitled),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        click(&mut rt, "input");
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).edit.focused);
+        assert!(rt.find("source-editor-exit-hint").is_some());
+
+        // Tab and Shift+Tab still indent/outdent while focused.
+        rt.update(|s, _| {
+            s.active_document_mut().unwrap().edit.set_selection(0, 5);
+        });
+        rt.frame(1.0 / 60.0);
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Tab,
+                mods: Mods::default(),
+            },
+        );
+        assert!(open_document(&rt.state).edit.focused);
+        assert_eq!(open_document(&rt.state).edit.text, "  - one\n- two");
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Tab,
+                mods: Mods {
+                    shift: true,
+                    ..Mods::default()
+                },
+            },
+        );
+        assert!(open_document(&rt.state).edit.focused);
+        assert_eq!(open_document(&rt.state).edit.text, "- one\n- two");
+
+        // Unmodified Escape blurs source-editor and moves keyboard focus to mode-toggle.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        assert!(!open_document(&rt.state).edit.focused);
+        assert_eq!(focused_key(&rt).as_deref(), Some("mode-toggle"));
+        assert!(rt.find("source-editor-exit-hint").is_none());
+
+        // Subsequent Tab traverses chrome instead of trapping focus in source-editor.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Tab,
+                mods: Mods::default(),
+            },
+        );
+        assert_ne!(focused_key(&rt).as_deref(), Some("mode-toggle"));
+        assert!(!open_document(&rt.state).edit.focused);
+    }
+
+    #[test]
+    fn source_mode_escape_precedence_dismisses_find_replace_and_overlays_first() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new("hello world".to_owned(), DocumentOrigin::Untitled),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Open find/replace while in source mode, then focus the source editor.
+        rt.update(|s, tx| {
+            s.active_document_mut()
+                .unwrap()
+                .open_find_replace(false, tx);
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "input");
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).find_replace_open());
+        assert!(open_document(&rt.state).edit.focused);
+
+        // First Escape closes find/replace without moving focus to mode-toggle.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        assert!(!open_document(&rt.state).find_replace_open());
+        assert_ne!(focused_key(&rt).as_deref(), Some("mode-toggle"));
+
+        // Re-focus source editor and show an export notice.
+        click(&mut rt, "input");
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| {
+            s.export_notice = Some(crate::export::ExportNotice {
+                message: "Exported".to_owned(),
+                open_path: None,
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.export_notice.is_some());
+        assert!(open_document(&rt.state).edit.focused);
+
+        // Escape dismisses the export notice first while keeping source-editor focused.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        assert!(rt.state.export_notice.is_none());
+        assert!(open_document(&rt.state).edit.focused);
+        assert_ne!(focused_key(&rt).as_deref(), Some("mode-toggle"));
+
+        // Open a top overlay (tab context menu): Escape dismisses it without focusing mode-toggle.
+        rt.update(|s, _| {
+            let tab_id = s.active_tab().id;
+            s.tab_context_menu = Some(TabContextMenuState {
+                tab_id,
+                x: 40.0,
+                y: 20.0,
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.tab_context_menu.is_some());
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        assert!(rt.state.tab_context_menu.is_none());
+        assert_ne!(focused_key(&rt).as_deref(), Some("mode-toggle"));
+
+        // Re-focus source editor; now with no overlays/notices open, Escape exits to mode-toggle.
+        click(&mut rt, "input");
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).edit.focused);
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        assert!(!open_document(&rt.state).edit.focused);
+        assert_eq!(focused_key(&rt).as_deref(), Some("mode-toggle"));
+    }
+
+    #[test]
+    fn source_mode_editor_exposes_localized_exit_description_and_hint() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::Zh;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new("# Title".to_owned(), DocumentOrigin::Untitled),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Accessible description is present on source-editor and input in ZH.
+        let zh_shell = element_info(&rt, "source-editor");
+        assert_eq!(
+            zh_shell.description.as_deref(),
+            Some("按 Esc 退出源码编辑器")
+        );
+        let zh_input = element_info(&rt, "input");
+        assert_eq!(
+            zh_input.description.as_deref(),
+            Some("按 Esc 退出源码编辑器")
+        );
+
+        // Focused in ZH: localized exit hint is visible.
+        click(&mut rt, "input");
+        rt.frame(1.0 / 60.0);
+        let zh_hint = element_info(&rt, "source-editor-exit-hint");
+        assert_eq!(zh_hint.text.as_deref(), Some("Esc 退出"));
+
+        // Switch to EN: both accessible description and visible hint update.
+        rt.update(|s, _| s.appearance.language = Language::En);
+        rt.frame(1.0 / 60.0);
+        let en_shell = element_info(&rt, "source-editor");
+        assert_eq!(
+            en_shell.description.as_deref(),
+            Some("Press Escape to exit source editor")
+        );
+        let en_input = element_info(&rt, "input");
+        assert_eq!(
+            en_input.description.as_deref(),
+            Some("Press Escape to exit source editor")
+        );
+        let en_hint = element_info(&rt, "source-editor-exit-hint");
+        assert_eq!(en_hint.text.as_deref(), Some("Esc to exit"));
+
+        // After exiting focus with Escape, hint is hidden while description remains.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        );
+        assert!(rt.find("source-editor-exit-hint").is_none());
+        let blurred_shell = element_info(&rt, "source-editor");
+        assert_eq!(
+            blurred_shell.description.as_deref(),
+            Some("Press Escape to exit source editor")
+        );
+    }
+
+    #[test]
     fn source_mode_smart_paste_urls_images_html_and_deferred_png_save() {
         let dir = tempfile::tempdir().expect("tempdir");
         let doc_path = dir.path().join("note.md");
@@ -29894,6 +30121,15 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         }
     }
 
+    fn collect_a11y_nodes<'a>(node: &'a serde_json::Value, out: &mut Vec<&'a serde_json::Value>) {
+        out.push(node);
+        if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
+            for child in children {
+                collect_a11y_nodes(child, out);
+            }
+        }
+    }
+
     #[test]
     fn sidebar_tabs_tree_and_minimap_expose_aria_roles_and_states() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -30295,5 +30531,358 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         )
         .expect("mermaid error banner");
         assert_eq!(mermaid_err["role"], "alert");
+    }
+
+    #[test]
+    fn frontmatter_math_and_footnote_a11y_keyboard_states_targets_and_math_labels() {
+        let md = concat!(
+            "---\n",
+            "title: Demo\n",
+            "author: Alice\n",
+            "---\n\n",
+            "Inline $a^2 + b^2$ and broken $\\frac{1$ with note[^1].\n\n",
+            "$$\n",
+            "\\frac{1}{2}\n",
+            "= 0.5\n",
+            "$$\n\n",
+            "[^1]: Footnote body text.\n",
+        );
+
+        let mut rt = runtime();
+        let mut empty_math_id = 0u64;
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_document_in_tab(OpenDocument::file(
+                md.to_owned(),
+                PathBuf::from("a11y-fm-math-fn.md"),
+            ));
+            if let Some(doc) = s.active_document_mut() {
+                let id = doc.alloc_block_id();
+                empty_math_id = id;
+                let insert_at = doc.blocks.len().saturating_sub(1);
+                doc.blocks.insert_block(
+                    insert_at,
+                    EditorBlock::MathBlock {
+                        id,
+                        edit: rune::TextEdit::new(String::new()),
+                    },
+                );
+            }
+        });
+        rt.frame(1.0 / 60.0);
+
+        let (fm_id, para_id, math_id, fn_id) = {
+            let doc = open_document(&rt.state);
+            let mut fm = None;
+            let mut para = None;
+            let mut math = None;
+            let mut fn_def = None;
+            for i in 0..doc.blocks.len() {
+                let id = doc.blocks.id_at(i).unwrap();
+                match doc.blocks.kind_tag_at(i) {
+                    Some(crate::rich_md::BlockKindTag::Frontmatter) => fm = Some(id),
+                    Some(crate::rich_md::BlockKindTag::Rich(_)) => para = Some(id),
+                    Some(crate::rich_md::BlockKindTag::MathBlock) if id != empty_math_id => {
+                        math = Some(id)
+                    }
+                    Some(crate::rich_md::BlockKindTag::FootnoteDef) => fn_def = Some(id),
+                    _ => {}
+                }
+            }
+            (
+                fm.expect("frontmatter block"),
+                para.expect("paragraph block"),
+                math.expect("populated math block"),
+                fn_def.expect("footnote def block"),
+            )
+        };
+
+        let fm_toggle_key = format!("frontmatter-toggle-{fm_id}");
+        let fm_edit_key = format!("frontmatter-edit-{fm_id}");
+        let fm_body_key = format!("frontmatter-body-{fm_id}");
+        let fm_input_key = format!("frontmatter-editor-{fm_id}/input");
+        let math_card_key = format!("math-card-{math_id}");
+        let math_drawing_key = format!("math-drawing-{math_id}");
+        let math_done_key = format!("math-done-{math_id}");
+        let math_input_key = format!("math-editor-{math_id}/input");
+        let empty_math_card_key = format!("math-card-{empty_math_id}");
+        let fn_block_key = format!("footnote-block-{fn_id}");
+        let fn_backref_key = format!("footnote-backref-{fn_id}");
+
+        let enter = KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        };
+        let escape = KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        };
+
+        // 1. Target sizes >= 24x24px for non-inline buttons (toggle, edit, backref).
+        for key in [&fm_toggle_key, &fm_edit_key, &fn_backref_key] {
+            let info = element_info(&rt, key);
+            assert!(
+                info.rect[2] >= crate::ui::MIN_TARGET_SIZE - 0.1
+                    && info.rect[3] >= crate::ui::MIN_TARGET_SIZE - 0.1,
+                "{key} must be at least 24x24px, got {:?}",
+                info.rect
+            );
+        }
+
+        // 2. Accessibility tree checks in unfocused preview state.
+        let tree = rt.accessibility_json();
+        let fm_toggle = find_a11y_node(&tree, &fm_toggle_key).expect("frontmatter toggle");
+        assert_eq!(fm_toggle["role"], "button");
+        assert!(a11y_states(fm_toggle).contains(&"expanded"));
+
+        let fm_body = find_a11y_node(&tree, &fm_body_key).expect("frontmatter body");
+        assert_eq!(fm_body["role"], "button");
+        let fm_body_name = fm_body["name"].as_str().unwrap_or("");
+        assert!(fm_body_name.contains("YAML Frontmatter"));
+        assert!(fm_body_name.contains("title · author"));
+
+        let math_card = find_a11y_node(&tree, &math_card_key).expect("math card");
+        assert_eq!(math_card["role"], "button");
+        let math_card_name = math_card["name"].as_str().unwrap_or("");
+        assert!(math_card_name.contains("LaTeX Math"));
+        assert!(math_card_name.contains("\\frac{1}{2} = 0.5"));
+        assert!(
+            math_card
+                .get("children")
+                .and_then(|v| v.as_array())
+                .is_none_or(|c| c.is_empty()),
+            "unfocused math card button should not leak inner glyph children: {math_card}"
+        );
+        let math_drawing_el = element_info(&rt, &math_drawing_key);
+        assert_eq!(math_drawing_el.role, "img");
+        assert_eq!(math_drawing_el.label.as_deref(), Some("\\frac{1}{2} = 0.5"));
+
+        let empty_math_card = find_a11y_node(&tree, &empty_math_card_key).expect("empty math card");
+        let t_en = crate::i18n::strings(Language::En);
+        assert!(
+            empty_math_card["name"]
+                .as_str()
+                .unwrap_or("")
+                .contains(t_en.math_placeholder)
+        );
+
+        let mut all_nodes = Vec::new();
+        collect_a11y_nodes(&tree, &mut all_nodes);
+
+        // Inline math image exposes normalized LaTeX and hides inner glyphs.
+        let inline_math_node = all_nodes
+            .iter()
+            .copied()
+            .find(|n| n["role"] == "image" && n["name"] == "a^2 + b^2")
+            .expect("inline math accessible image");
+        assert!(
+            inline_math_node
+                .get("children")
+                .and_then(|v| v.as_array())
+                .is_none_or(|c| c.is_empty()),
+            "inner inline math glyphs must be hidden: {inline_math_node}"
+        );
+
+        // Inline math error chip is keyboard-focusable and exposes expression + error message.
+        let inline_err_node = all_nodes
+            .iter()
+            .copied()
+            .find(|n| {
+                n["role"] == "status"
+                    && n["name"].as_str().is_some_and(|s| s.contains("$\\frac{1$"))
+            })
+            .expect("inline math error status node");
+        let err_name = inline_err_node["name"].as_str().unwrap();
+        assert!(
+            err_name.len() > "$\\frac{1$: ".len(),
+            "inline math error label should include parse error message, got {err_name:?}"
+        );
+        let err_el = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.label.as_deref().is_some_and(|l| l.contains("$\\frac{1$")))
+            .expect("inline math error element");
+        assert!(err_el.focusable, "inline math error chip must be focusable");
+
+        // Unfocused footnote block and contextual backref label.
+        let fn_block = find_a11y_node(&tree, &fn_block_key).expect("footnote block");
+        assert_eq!(fn_block["role"], "button");
+        assert_eq!(fn_block["name"], "Footnote 1");
+
+        let fn_backref = find_a11y_node(&tree, &fn_backref_key).expect("footnote backref");
+        assert_eq!(fn_backref["role"], "button");
+        assert_eq!(fn_backref["name"], "Jump back to reference 1");
+        assert_eq!(
+            crate::i18n::footnote_backref_label(Language::Zh, "1"),
+            "返回正文引用 1"
+        );
+
+        // 3. Keyboard activation on frontmatter toggle button flips expanded/collapsed state.
+        rt.update(|_, tx| tx.focus(fm_toggle_key.clone(), true));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some(fm_toggle_key.as_str()));
+        rt.key(enter.clone());
+        rt.frame(1.0 / 60.0);
+        assert!(
+            open_document(&rt.state)
+                .collapsed_frontmatter
+                .contains(&fm_id)
+        );
+        let collapsed_tree = rt.accessibility_json();
+        let fm_toggle_collapsed =
+            find_a11y_node(&collapsed_tree, &fm_toggle_key).expect("collapsed toggle");
+        assert!(a11y_states(fm_toggle_collapsed).contains(&"collapsed"));
+        rt.key(enter.clone());
+        rt.frame(1.0 / 60.0);
+        assert!(
+            !open_document(&rt.state)
+                .collapsed_frontmatter
+                .contains(&fm_id)
+        );
+
+        // 4. Keyboard activation on frontmatter edit button enters edit mode.
+        rt.update(|_, tx| tx.focus(fm_edit_key.clone(), true));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some(fm_edit_key.as_str()));
+        rt.key(enter.clone());
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state).active_frontmatter_block,
+            Some(fm_id)
+        );
+        assert_eq!(focused_key(&rt).as_deref(), Some(fm_input_key.as_str()));
+        rt.key(escape.clone());
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).active_frontmatter_block, None);
+
+        // 5. Keyboard activation on unfocused frontmatter body enters edit mode.
+        rt.update(|_, tx| tx.focus(fm_body_key.clone(), true));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some(fm_body_key.as_str()));
+        rt.key(enter.clone());
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state).active_frontmatter_block,
+            Some(fm_id)
+        );
+        rt.key(escape.clone());
+        rt.frame(1.0 / 60.0);
+
+        // 6. Keyboard activation on unfocused math card opens editor; Done button meets target size
+        //    and closes editor on Return; live preview drawing exposes accessible image.
+        rt.update(|_, tx| tx.focus(math_card_key.clone(), true));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some(math_card_key.as_str()));
+        rt.key(enter.clone());
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).active_math_block, Some(math_id));
+        assert_eq!(focused_key(&rt).as_deref(), Some(math_input_key.as_str()));
+
+        let done_info = element_info(&rt, &math_done_key);
+        assert!(
+            done_info.rect[2] >= crate::ui::MIN_TARGET_SIZE - 0.1
+                && done_info.rect[3] >= crate::ui::MIN_TARGET_SIZE - 0.1,
+            "math Done button must be at least 24x24px, got {:?}",
+            done_info.rect
+        );
+        let live_tree = rt.accessibility_json();
+        let live_drawing =
+            find_a11y_node(&live_tree, &math_drawing_key).expect("live math drawing");
+        assert_eq!(live_drawing["role"], "image");
+        assert_eq!(live_drawing["name"], "\\frac{1}{2} = 0.5");
+        let mut live_descendants = Vec::new();
+        collect_a11y_nodes(live_drawing, &mut live_descendants);
+        assert!(
+            live_descendants
+                .iter()
+                .skip(1)
+                .all(|n| n["role"] == "scroll-view"),
+            "inner math glyph nodes must be hidden in live preview: {live_drawing}"
+        );
+
+        // Verify math Done button is focusable and activates on Return.
+        let done_el = element_info(&rt, &math_done_key);
+        assert!(done_el.focusable, "math Done button must be focusable");
+        click(&mut rt, &math_done_key);
+        assert_eq!(open_document(&rt.state).active_math_block, None);
+
+        // 7. Inline footnote reference badge is focusable and jumps to footnote definition on Return.
+        let fn_ref_el = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.is_none() && e.label.as_deref() == Some("Footnote 1"))
+            .expect("inline FootnoteRef badge");
+        assert!(
+            fn_ref_el.focusable,
+            "inline FootnoteRef badge must be focusable"
+        );
+        // Tab from the paragraph container to reach the inline FootnoteRef badge.
+        let para_key = format!("rich-block-{para_id}");
+        rt.update(|_, tx| tx.focus(para_key.clone(), true));
+        rt.frame(1.0 / 60.0);
+        let mut reached_ref = false;
+        for _ in 0..8 {
+            rt.key(KeyEvent {
+                key: Key::Tab,
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+            if rt
+                .elements()
+                .into_iter()
+                .any(|e| e.focused && e.key.is_none() && e.label.as_deref() == Some("Footnote 1"))
+            {
+                reached_ref = true;
+                break;
+            }
+        }
+        assert!(reached_ref, "Tab should reach inline FootnoteRef badge");
+        let fn_rev_before = open_document(&rt.state)
+            .block_revs
+            .get(&fn_id)
+            .copied()
+            .unwrap_or(0);
+        rt.key(enter.clone());
+        rt.frame(1.0 / 60.0);
+        assert!(
+            open_document(&rt.state)
+                .block_revs
+                .get(&fn_id)
+                .copied()
+                .unwrap_or(0)
+                > fn_rev_before,
+            "pressing Return on inline FootnoteRef badge should jump to footnote definition"
+        );
+
+        // 8. Unfocused footnote block enters edit mode on Return.
+        rt.update(|_, tx| tx.focus(fn_block_key.clone(), true));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some(fn_block_key.as_str()));
+        rt.key(enter.clone());
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).focused_block, Some(fn_id));
+        rt.key(escape);
+        rt.frame(1.0 / 60.0);
+
+        // 9. Footnote backref button jumps back to referencing paragraph on Return.
+        let para_rev_before = open_document(&rt.state)
+            .block_revs
+            .get(&para_id)
+            .copied()
+            .unwrap_or(0);
+        rt.update(|_, tx| tx.focus(fn_backref_key.clone(), true));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some(fn_backref_key.as_str()));
+        rt.key(enter);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            open_document(&rt.state)
+                .block_revs
+                .get(&para_id)
+                .copied()
+                .unwrap_or(0)
+                > para_rev_before,
+            "pressing Return on footnote backref button should jump back to referencing paragraph"
+        );
     }
 }
