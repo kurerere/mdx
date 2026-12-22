@@ -811,13 +811,15 @@ pub(crate) fn document_action_rail(
         },
         k,
         |s: &mut State, tx| {
-            if let Some(doc) = s.active_document_mut() {
-                if doc.find_replace.open {
-                    doc.close_find_replace(tx);
-                } else {
+            if s.active_document()
+                .is_some_and(OpenDocument::find_replace_open)
+            {
+                s.close_find_replace(tx);
+            } else {
+                if let Some(doc) = s.active_document_mut() {
                     doc.find_replace.replace_open = false;
-                    doc.open_find_replace(false, tx);
                 }
+                s.open_find_replace(false, Some(("action-find", true)), tx);
             }
         },
     );

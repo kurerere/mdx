@@ -177,6 +177,7 @@ pub(crate) enum OverlayKind {
     FormatBlockPicker,
     LinkPopover,
     OutlineMinimap,
+    FindReplace,
     Settings,
     UnsavedConfirm,
     SaveConflict,
@@ -1690,6 +1691,9 @@ impl State {
         if key == "settings-button" {
             return true;
         }
+        if key == "action-find" {
+            return self.active_document().is_some();
+        }
         if key == "update-indicator" {
             return !matches!(self.updater.phase, updater::UpdatePhase::Idle);
         }
@@ -1743,8 +1747,12 @@ impl State {
             return rest.parse::<u64>().ok().is_some_and(|block_id| {
                 self.active_document().is_some_and(|doc| {
                     doc.mode == DocumentMode::Preview
-                        && doc.active_code_block == Some(block_id)
-                        && doc.blocks.position_by_id(block_id).is_some()
+                        && doc
+                            .blocks
+                            .with_block_by_id(block_id, doc.focused_block, |b| {
+                                matches!(b, crate::rich_md::EditorBlock::Code { .. })
+                            })
+                            .unwrap_or(false)
                 })
             });
         }
@@ -1840,6 +1848,9 @@ impl State {
                 doc.blocks.materialize_by_id_mut(block_id)
         {
             edit.focused = true;
+            doc.active_code_block = Some(block_id);
+            doc.focused_block = Some(block_id);
+            doc.bump_block_rev(block_id);
         } else if let Some(rest) = target.strip_prefix("rich-block-")
             && let Ok(block_id) = rest.parse::<u64>()
             && let Some(doc) = self.active_document_mut()
@@ -1867,6 +1878,85 @@ impl State {
         };
         if let Some((key, keyboard)) = candidate {
             self.focus_validated_target(key, keyboard, tx);
+        }
+    }
+
+    fn current_find_replace_editor_focus(&self) -> Option<(String, bool)> {
+        let doc = self.active_document()?;
+        match doc.mode {
+            DocumentMode::Source => Some(("source-editor".to_owned(), false)),
+            DocumentMode::Preview => {
+                if let Some(code_id) = doc.active_code_block
+                    && doc.blocks.position_by_id(code_id).is_some()
+                {
+                    return Some((format!("code-editor-{code_id}/input"), false));
+                }
+                let fid = doc.focused_block?;
+                doc.blocks
+                    .with_block_by_id(fid, doc.focused_block, |b| match b {
+                        crate::rich_md::EditorBlock::Rich { .. } => {
+                            Some((format!("rich-block-{fid}"), false))
+                        }
+                        crate::rich_md::EditorBlock::Code { .. } => {
+                            Some((format!("code-editor-{fid}/input"), false))
+                        }
+                        crate::rich_md::EditorBlock::Table { table, .. } => {
+                            let (r, c) = table.active_cell;
+                            table
+                                .cell(r, c)
+                                .map(|_| (crate::table::cell_key(fid, r, c), false))
+                        }
+                        _ => None,
+                    })
+                    .flatten()
+            }
+        }
+    }
+
+    pub(crate) fn open_find_replace(
+        &mut self,
+        replace: bool,
+        fallback_trigger: Option<(&str, bool)>,
+        tx: &mut Tx,
+    ) {
+        let Some((was_open, bar_focused)) = self
+            .active_document()
+            .map(|doc| (doc.find_replace.open, doc.find_replace.has_input_focus()))
+        else {
+            return;
+        };
+        let editor_focus = if !bar_focused {
+            self.current_find_replace_editor_focus()
+        } else {
+            None
+        };
+        if !was_open {
+            let prior = editor_focus
+                .or_else(|| fallback_trigger.map(|(k, kb)| (k.to_owned(), kb)))
+                .or_else(|| self.fallback_focus_target());
+            if let Some((key, keyboard)) = prior {
+                self.push_overlay_focus(OverlayKind::FindReplace, key, keyboard);
+            }
+        } else if let Some((key, keyboard)) = editor_focus {
+            self.push_overlay_focus(OverlayKind::FindReplace, key, keyboard);
+        }
+        if let Some(doc) = self.active_document_mut() {
+            doc.open_find_replace(replace, tx);
+        }
+    }
+
+    pub(crate) fn close_find_replace(&mut self, tx: &mut Tx) {
+        let Some(mode) = self.active_document_mut().map(|doc| {
+            doc.close_find_replace(tx);
+            doc.mode
+        }) else {
+            self.clear_overlay_focus(OverlayKind::FindReplace);
+            return;
+        };
+        if mode == DocumentMode::Source {
+            self.clear_overlay_focus(OverlayKind::FindReplace);
+        } else {
+            self.restore_overlay_focus(OverlayKind::FindReplace, None, tx);
         }
     }
 

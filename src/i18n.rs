@@ -1737,6 +1737,13 @@ pub fn find_match_status(lang: Language, current: usize, total: usize) -> String
     }
 }
 
+pub fn find_regex_error(lang: Language, error: &str) -> String {
+    match lang {
+        Language::Zh => format!("正则表达式错误：{error}"),
+        Language::En => format!("Regex error: {error}"),
+    }
+}
+
 pub fn heading_level_label(lang: Language, level: u8) -> &'static str {
     let t = strings(lang);
     match level {

@@ -5525,8 +5525,6 @@ impl OpenDocument {
         self.find_replace.bump_rev();
         if self.mode == DocumentMode::Source {
             tx.focus("source-editor", false);
-        } else {
-            tx.blur();
         }
     }
 

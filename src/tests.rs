@@ -30644,4 +30644,389 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             "pressing Return on footnote backref button should jump back to referencing paragraph"
         );
     }
+
+    #[test]
+    fn find_replace_tab_and_shift_tab_traverse_all_controls_when_replace_open() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file("Alpha beta Alpha\n".to_owned(), PathBuf::from("fr-tab.md")),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let cmd_mods = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('h'),
+                mods: cmd_mods,
+            },
+        ));
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.find_replace.query = rune::TextEdit::new("Alpha");
+            doc.find_replace.query.focused = true;
+            doc.find_replace.replacement.focused = false;
+            doc.refresh_find_matches();
+            tx.focus("find-input", false);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("find-input"));
+        assert!(open_document(&rt.state).find_replace.replace_open);
+        assert_eq!(open_document(&rt.state).find_replace.matches.len(), 2);
+
+        let expected_forward = [
+            "find-case-toggle",
+            "find-word-toggle",
+            "find-regex-toggle",
+            "find-prev",
+            "find-next",
+            "find-close",
+            "replace-input",
+        ];
+        for expected in expected_forward {
+            rt.key(KeyEvent {
+                key: Key::Tab,
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(
+                focused_key(&rt).as_deref(),
+                Some(expected),
+                "Tab from find-input should reach {expected} in DOM order"
+            );
+        }
+
+        let shift_mods = Mods {
+            shift: true,
+            ..Mods::default()
+        };
+        let expected_reverse = [
+            "find-close",
+            "find-next",
+            "find-prev",
+            "find-regex-toggle",
+            "find-word-toggle",
+            "find-case-toggle",
+            "find-input",
+        ];
+        for expected in expected_reverse {
+            rt.key(KeyEvent {
+                key: Key::Tab,
+                mods: shift_mods,
+            });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(
+                focused_key(&rt).as_deref(),
+                Some(expected),
+                "Shift+Tab from replace-input should reach {expected} in reverse DOM order"
+            );
+        }
+    }
+
+    #[test]
+    fn find_replace_regex_error_renders_alert_banner_and_omits_zero_count() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(
+                    "Alpha beta\n".to_owned(),
+                    PathBuf::from("fr-regex-alert.md"),
+                ),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let cmd_mods = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('f'),
+                mods: cmd_mods,
+            },
+        ));
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.find_replace.use_regex = true;
+            doc.find_replace.query.text = "(unclosed".to_owned();
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(open_document(&rt.state).find_replace.regex_error.is_some());
+        assert!(rt.find("find-regex-error").is_some());
+        let alert = element_info(&rt, "find-regex-error");
+        assert_eq!(alert.role, "alert");
+        let alert_label = alert.label.as_deref().unwrap_or("");
+        assert!(
+            alert_label.starts_with("Regex error:"),
+            "expected explicit non-color prefix in alert label, got: {alert_label:?}"
+        );
+        assert!(
+            alert_label.contains("unclosed"),
+            "expected regex error detail in alert label, got: {alert_label:?}"
+        );
+        assert!(
+            rt.elements().iter().any(|e| {
+                e.path.contains("find-regex-error")
+                    && e.text
+                        .as_deref()
+                        .is_some_and(|t| t.starts_with("Regex error:") && t.contains("unclosed"))
+            }),
+            "expected visible error text inside find-regex-error alert banner"
+        );
+
+        let count = element_info(&rt, "find-count");
+        assert_eq!(count.role, "status");
+        assert_eq!(count.label, None);
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|e| e.path.contains("find-count") && e.text.as_deref() == Some("0/0")),
+            "find-count must omit 0/0 while regex_error is present"
+        );
+
+        // Localized prefix in Chinese and wrapped layout at high text scale.
+        rt.update(|s, _| {
+            s.appearance.language = Language::Zh;
+            s.appearance.text_scale = 1.5;
+            let doc = open_document_mut(s);
+            doc.find_replace.query.text =
+                "(very_long_unclosed_group_pattern_for_wrapping_check_1234567890".to_owned();
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+        let alert_zh = element_info(&rt, "find-regex-error");
+        let bar = element_info(&rt, "find-replace-bar");
+        assert_eq!(alert_zh.role, "alert");
+        assert!(
+            alert_zh
+                .label
+                .as_deref()
+                .is_some_and(|l| l.starts_with("正则表达式错误：")),
+            "expected Chinese regex error prefix, got: {:?}",
+            alert_zh.label
+        );
+        assert!(
+            alert_zh.rect[0] >= bar.rect[0] - 0.5
+                && alert_zh.rect[0] + alert_zh.rect[2] <= bar.rect[0] + bar.rect[2] + 0.5,
+            "regex error banner must stay within find-replace-bar bounds: alert={:?}, bar={:?}",
+            alert_zh.rect,
+            bar.rect
+        );
+
+        // Clearing the regex error removes the alert banner and restores match count.
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.appearance.text_scale = 1.0;
+            let doc = open_document_mut(s);
+            doc.find_replace.query.text = "Alpha".to_owned();
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("find-regex-error").is_none());
+        let count_ok = element_info(&rt, "find-count");
+        assert_eq!(count_ok.label.as_deref(), Some("1 of 1 match"));
+    }
+
+    #[test]
+    fn find_replace_close_restores_preview_focus_and_falls_back_cleanly() {
+        let md = "# Heading\n\nParagraph text.\n\n```rust\nlet x = 1;\n```\n\n| A | B |\n|---|---|\n| c1 | c2 |\n";
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.to_owned(), PathBuf::from("fr-focus.md")),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let (para_id, code_id, table_id) = {
+            let doc = open_document(&rt.state);
+            let para_id = doc.blocks.id_at(1).expect("paragraph block");
+            let code_id = doc.blocks.id_at(2).expect("code block");
+            let table_id = doc.blocks.id_at(3).expect("table block");
+            (para_id, code_id, table_id)
+        };
+        let para_key = format!("rich-block-{para_id}");
+        let code_key = format!("code-editor-{code_id}/input");
+        let table_cell_key = crate::table::cell_key(table_id, 1, 0);
+        let tab_key = active_tab_key(&rt.state);
+        let cmd_mods = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+
+        // 1. Rich block focus restored on Escape.
+        rt.update(|s, tx| {
+            open_document_mut(s).focus_rich_block(para_id, Some(0));
+            tx.focus(para_key.clone(), false);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('f'),
+                mods: cmd_mods,
+            },
+        ));
+        assert_eq!(focused_key(&rt).as_deref(), Some("find-input"));
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!open_document(&rt.state).find_replace_open());
+        assert_eq!(focused_key(&rt).as_deref(), Some(para_key.as_str()));
+        assert_eq!(open_document(&rt.state).focused_block, Some(para_id));
+
+        // 2. Code block focus + active_code_block restored on close (even after Cmd+H while open).
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.active_code_block = Some(code_id);
+            doc.focused_block = Some(code_id);
+            if let Some(EditorBlock::Code { edit, .. }) = doc.blocks.materialize_by_id_mut(code_id)
+            {
+                edit.focused = true;
+            }
+            doc.bump_block_rev(code_id);
+            tx.focus(code_key.clone(), false);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('f'),
+                mods: cmd_mods,
+            },
+        ));
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('h'),
+                mods: cmd_mods,
+            },
+        ));
+        click(&mut rt, "find-close");
+        rt.frame(1.0 / 60.0);
+        assert!(!open_document(&rt.state).find_replace_open());
+        assert!(
+            focused_path(&rt).is_some_and(
+                |p| p.contains(&format!("code-editor-{code_id}/")) && p.ends_with("/input")
+            ),
+            "expected focus path inside code-editor-{code_id}/.../input, got {:?}",
+            focused_path(&rt)
+        );
+        assert_eq!(open_document(&rt.state).active_code_block, Some(code_id));
+
+        // 3. Table cell focus restored on Escape.
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.clear_editor_focus();
+            doc.focused_block = Some(table_id);
+            if let Some(EditorBlock::Table { table, .. }) =
+                doc.blocks.materialize_by_id_mut(table_id)
+            {
+                table.active_cell = (1, 0);
+                if let Some(cell) = table.cell_mut(1, 0) {
+                    cell.focused = true;
+                }
+            }
+            doc.bump_block_rev(table_id);
+            tx.focus(table_cell_key.clone(), false);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('f'),
+                mods: cmd_mods,
+            },
+        ));
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some(table_cell_key.as_str()));
+
+        // 4. Opening via action-find when no editor block is focused restores action-find.
+        rt.update(|s, tx| {
+            open_document_mut(s).clear_editor_focus();
+            tx.focus("action-find", true);
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "action-find");
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).find_replace_open());
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("action-find"));
+
+        // 5. Deleted prior block falls back cleanly to active tab instead of blurring.
+        rt.update(|s, tx| {
+            open_document_mut(s).focus_rich_block(para_id, Some(0));
+            tx.focus(para_key.clone(), false);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('f'),
+                mods: cmd_mods,
+            },
+        ));
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            if let Some(idx) = doc.blocks.position_by_id(para_id) {
+                doc.blocks.remove_block(idx);
+            }
+        });
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some(tab_key.as_str()));
+
+        // 6. Source mode continues restoring focus to source-editor.
+        click(&mut rt, "mode-toggle");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('f'),
+                mods: cmd_mods,
+            },
+        ));
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            focused_path(&rt).is_some_and(|p| p.contains("source-editor/")),
+            "expected focus path inside source-editor, got {:?}",
+            focused_path(&rt)
+        );
+    }
 }

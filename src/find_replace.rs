@@ -1235,17 +1235,18 @@ pub(crate) fn find_replace_bar(
     };
 
     let has_query = !fr.query.text.is_empty();
+    let has_regex_error = fr.regex_error.is_some();
     let match_count = fr.matches.len();
     let has_matches = match_count > 0;
 
-    let count_text = if !has_query {
+    let count_text = if !has_query || has_regex_error {
         String::new()
     } else if has_matches {
         format!("{}/{}", fr.current + 1, match_count)
     } else {
         "0/0".to_owned()
     };
-    let count_color = if has_query && !has_matches {
+    let count_color = if has_query && !has_matches && !has_regex_error {
         c.danger.fg
     } else {
         c.text_muted
@@ -1312,6 +1313,10 @@ pub(crate) fn find_replace_bar(
             }
         })
         .on_input_key(|s: &mut State, ev, tx| {
+            if ev.key == Key::Escape {
+                s.close_find_replace(tx);
+                return true;
+            }
             let Some(doc) = s.active_document_mut() else {
                 return false;
             };
@@ -1321,24 +1326,6 @@ pub(crate) fn find_replace_bar(
                 } else {
                     doc.find_next(tx);
                 }
-                return true;
-            }
-            if ev.key == Key::Tab
-                && !ev.mods.cmd
-                && !ev.mods.ctrl
-                && !ev.mods.alt
-                && !ev.mods.shift
-                && doc.find_replace.replace_open
-            {
-                doc.find_replace.query.focused = false;
-                doc.find_replace.replacement.focused = true;
-                let len = doc.find_replace.replacement.text.len();
-                doc.find_replace.replacement.set_selection(0, len);
-                tx.focus("replace-input", false);
-                return true;
-            }
-            if ev.key == Key::Escape {
-                doc.close_find_replace(tx);
                 return true;
             }
             false
@@ -1446,7 +1433,7 @@ pub(crate) fn find_replace_bar(
         .px(4.0)
         .center()
         .child(text(count_text).font(k.ty.small_medium).color(count_color));
-    if has_query {
+    if has_query && !has_regex_error {
         let current = if has_matches { fr.current + 1 } else { 0 };
         count_row = count_row.label(crate::i18n::find_match_status(lang, current, match_count));
     }
@@ -1488,9 +1475,7 @@ pub(crate) fn find_replace_bar(
         true,
         k,
         |s, tx| {
-            if let Some(doc) = s.active_document_mut() {
-                doc.close_find_replace(tx);
-            }
+            s.close_find_replace(tx);
         },
     );
 
@@ -1530,6 +1515,10 @@ pub(crate) fn find_replace_bar(
                 }
             })
             .on_input_key(|s: &mut State, ev, tx| {
+                if ev.key == Key::Escape {
+                    s.close_find_replace(tx);
+                    return true;
+                }
                 let Some(doc) = s.active_document_mut() else {
                     return false;
                 };
@@ -1544,23 +1533,6 @@ pub(crate) fn find_replace_bar(
                     && !ev.mods.shift
                 {
                     doc.replace_current_match(tx);
-                    return true;
-                }
-                if ev.key == Key::Tab
-                    && ev.mods.shift
-                    && !ev.mods.cmd
-                    && !ev.mods.ctrl
-                    && !ev.mods.alt
-                {
-                    doc.find_replace.replacement.focused = false;
-                    doc.find_replace.query.focused = true;
-                    let len = doc.find_replace.query.text.len();
-                    doc.find_replace.query.set_selection(0, len);
-                    tx.focus("find-input", false);
-                    return true;
-                }
-                if ev.key == Key::Escape {
-                    doc.close_find_replace(tx);
                     return true;
                 }
                 false
@@ -1613,6 +1585,33 @@ pub(crate) fn find_replace_bar(
             .child(replace_all_btn);
 
         card_col = card_col.child(replace_row);
+    }
+
+    if let Some(err) = fr.regex_error.as_deref() {
+        let err_msg = crate::i18n::find_regex_error(lang, err.trim());
+        let err_border = k.alpha(c.danger.icon, if k.dark { 0.35 } else { 0.25 });
+        let error_row = crate::ui::alert_banner(
+            row()
+                .key("find-regex-error")
+                .label(err_msg.clone())
+                .w_full()
+                .max_w((max_bar_w - 16.0).max(0.0))
+                .min_w(0.0)
+                .px(8.0)
+                .py(5.0)
+                .radius(6.0)
+                .fill(c.danger.bg)
+                .border(1.0, err_border)
+                .child(
+                    text(err_msg)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .font(k.ty.small)
+                        .color(c.danger.fg)
+                        .wrap(),
+                ),
+        );
+        card_col = card_col.child(error_row);
     }
 
     let card = col()
