@@ -2130,6 +2130,32 @@ impl State {
         self.updater.open_indicator_dialog(tx);
     }
 
+    pub(crate) fn close_updater_dialog(&mut self, tx: &mut Tx) {
+        if matches!(self.updater.phase, updater::UpdatePhase::Restarting { .. }) {
+            return;
+        }
+        self.updater.close_dialog(tx);
+        self.restore_overlay_focus(OverlayKind::UpdaterDialog, Some("update-indicator"), tx);
+    }
+
+    pub(crate) fn cancel_updater_download(&mut self, tx: &mut Tx) {
+        if matches!(self.updater.phase, updater::UpdatePhase::Restarting { .. }) {
+            return;
+        }
+        self.updater.cancel_download(tx);
+        self.restore_overlay_focus(OverlayKind::UpdaterDialog, Some("update-indicator"), tx);
+    }
+
+    pub(crate) fn start_updater_download(&mut self, tx: &mut Tx) {
+        if matches!(self.updater.phase, updater::UpdatePhase::Restarting { .. })
+            || self.updater.phase.release().is_none()
+        {
+            return;
+        }
+        self.updater.start_download(tx);
+        self.restore_overlay_focus(OverlayKind::UpdaterDialog, Some("update-indicator"), tx);
+    }
+
     pub(crate) fn open_unsaved_confirm(&mut self, action: UnsavedConfirmAction) {
         self.tab_context_menu = None;
         self.clear_overlay_focus(OverlayKind::TabContextMenu);
@@ -4352,7 +4378,6 @@ impl State {
         let Some(prompt) = self.recovery_prompt.take() else {
             return;
         };
-        self.clear_overlay_focus(OverlayKind::RecoveryPrompt);
         for conflict in prompt.conflicts {
             let win_key = self
                 .find_window_for_tab(conflict.tab_id)
@@ -4369,14 +4394,13 @@ impl State {
             });
         }
         self.mark_session_manifest_dirty();
-        let _ = tx;
+        self.restore_overlay_focus(OverlayKind::RecoveryPrompt, None, tx);
     }
 
     pub(crate) fn discard_recovery_prompt(&mut self, tx: &mut Tx) {
         let Some(prompt) = self.recovery_prompt.take() else {
             return;
         };
-        self.clear_overlay_focus(OverlayKind::RecoveryPrompt);
         if !prompt.conflicts.is_empty() {
             for conflict in prompt.conflicts {
                 self.delete_recovery_draft_by_id(&conflict.draft_id);
@@ -4399,6 +4423,7 @@ impl State {
             }
         }
         self.mark_session_manifest_dirty();
+        self.restore_overlay_focus(OverlayKind::RecoveryPrompt, None, tx);
     }
 
     pub(crate) fn reconcile_all_dirty_flags(&mut self) {

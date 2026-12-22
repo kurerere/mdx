@@ -148,12 +148,12 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
         )
         .child(
             row()
-                .gap(2.0)
+                .gap(4.0)
                 .center_y()
                 .child(
                     IconButton::new(&glyphs::PLUS)
                         .variant(IconButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Small)
+                        .control_size(ControlSize::Regular)
                         .label(t.new_file_in_folder)
                         .help(t.new_file_in_folder)
                         .disabled(!has_root)
@@ -168,7 +168,7 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                         } else {
                             IconButtonVariant::GhostMuted
                         })
-                        .control_size(ControlSize::Small)
+                        .control_size(ControlSize::Regular)
                         .label(filter_label)
                         .help(filter_label)
                         .on_press(State::toggle_folder_show_all)
@@ -179,7 +179,7 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                 .child(
                     IconButton::new(&crate::ui::REFRESH_ICON)
                         .variant(IconButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Small)
+                        .control_size(ControlSize::Regular)
                         .label(t.refresh_folder)
                         .help(t.refresh_folder)
                         .disabled(!has_root)
@@ -190,7 +190,7 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                 .child(
                     IconButton::new(&glyphs::FOLDER_OPEN)
                         .variant(IconButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Small)
+                        .control_size(ControlSize::Regular)
                         .label(t.open_folder)
                         .help(t.open_folder)
                         .on_press(request_open_folder)
@@ -493,7 +493,7 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
         )
 }
 
-pub(crate) fn outline_panel(s: &State, width: f32, lang: Language, k: &Kit) -> El {
+pub(crate) fn outline_panel(s: &State, width: f32, body_w: f32, lang: Language, k: &Kit) -> El {
     let t = strings(lang);
     let c = &k.c;
     let dark = k.dark;
@@ -675,6 +675,40 @@ pub(crate) fn outline_panel(s: &State, width: f32, lang: Language, k: &Kit) -> E
         }
     };
 
+    let max_width = outline_max_width(body_w);
+    let can_narrow = width > OUTLINE_MIN_WIDTH + 0.01;
+    let can_widen = width < max_width - 0.01;
+
+    let narrow_button = IconButton::new(&glyphs::CHEVRON_LEFT)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Regular)
+        .label(t.narrow_sidebar)
+        .help(t.narrow_sidebar)
+        .disabled(!can_narrow)
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            s.outline_drag = None;
+            s.outline_width = clamp_outline_width(s.outline_width - OUTLINE_KEY_STEP_LARGE, body_w);
+            s.persist_config();
+            tx.instant();
+        })
+        .build(k)
+        .key("outline-resize-narrow");
+
+    let widen_button = IconButton::new(&glyphs::CHEVRON_RIGHT)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Regular)
+        .label(t.widen_sidebar)
+        .help(t.widen_sidebar)
+        .disabled(!can_widen)
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            s.outline_drag = None;
+            s.outline_width = clamp_outline_width(s.outline_width + OUTLINE_KEY_STEP_LARGE, body_w);
+            s.persist_config();
+            tx.instant();
+        })
+        .build(k)
+        .key("outline-resize-widen");
+
     col()
         .key("outline-panel")
         .w(width)
@@ -688,7 +722,10 @@ pub(crate) fn outline_panel(s: &State, width: f32, lang: Language, k: &Kit) -> E
                 .pr(8.0)
                 .py(6.0)
                 .gap(4.0)
-                .center_y(),
+                .justify_end()
+                .center_y()
+                .child(narrow_button)
+                .child(widen_button),
         )
         .child(row().w_full().px(10.0).pb(8.0).child(mode_switcher))
         .child(body)
