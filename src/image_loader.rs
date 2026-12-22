@@ -1,8 +1,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rune::{Image, ImageCache, ImageLimits};
 
@@ -23,6 +24,8 @@ const DEFAULT_REMOTE_WORKERS: usize = 4;
 #[derive(Clone, Debug)]
 pub(crate) struct RemoteImagePolicy {
     pub(crate) allow_http: bool,
+    #[cfg(test)]
+    pub(crate) allow_loopback: bool,
     pub(crate) timeout: Duration,
     pub(crate) max_redirects: u32,
     pub(crate) max_bytes: usize,
@@ -33,6 +36,8 @@ impl Default for RemoteImagePolicy {
     fn default() -> Self {
         Self {
             allow_http: false,
+            #[cfg(test)]
+            allow_loopback: false,
             timeout: DEFAULT_REMOTE_TIMEOUT,
             max_redirects: DEFAULT_MAX_REDIRECTS,
             max_bytes: DEFAULT_MAX_IMAGE_BYTES,
@@ -84,6 +89,213 @@ fn has_url_scheme(s: &str) -> Option<&str> {
     }
 }
 
+fn canonicalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+    }
+}
+
+fn is_blocked_ipv4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    // 0.0.0.0/8 ("this network" / unspecified)
+    if o[0] == 0 {
+        return true;
+    }
+    // RFC 1918 private, loopback, link-local (includes 169.254.169.254),
+    // broadcast, multicast, documentation (TEST-NET-1/2/3).
+    if v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || v4.is_documentation()
+        || v4.is_unspecified()
+    {
+        return true;
+    }
+    // 100.64.0.0/10 (CGNAT / RFC 6598 shared address space)
+    if o[0] == 100 && (o[1] & 0xc0) == 64 {
+        return true;
+    }
+    // 192.0.0.0/24 (IETF protocol assignments)
+    if o[0] == 192 && o[1] == 0 && o[2] == 0 {
+        return true;
+    }
+    // 198.18.0.0/15 (benchmarking, RFC 2544)
+    if o[0] == 198 && (o[1] == 18 || o[1] == 19) {
+        return true;
+    }
+    // 240.0.0.0/4 (reserved for future use, includes broadcast)
+    if o[0] >= 240 {
+        return true;
+    }
+    false
+}
+
+fn is_blocked_ipv6(v6: Ipv6Addr) -> bool {
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return is_blocked_ipv4(v4);
+    }
+    if v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        || v6.is_unique_local()
+        || v6.is_unicast_link_local()
+    {
+        return true;
+    }
+    let segs = v6.segments();
+    // 2001:db8::/32 (documentation, RFC 3849)
+    if segs[0] == 0x2001 && segs[1] == 0x0db8 {
+        return true;
+    }
+    // 3fff::/20 (documentation, RFC 9637)
+    if segs[0] == 0x3fff && (segs[1] & 0xf000) == 0 {
+        return true;
+    }
+    // 2001:2::/48 (benchmarking, RFC 5180)
+    if segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000 {
+        return true;
+    }
+    // 100::/64 (discard-only, RFC 6666)
+    if segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 {
+        return true;
+    }
+    // fec0::/10 (deprecated site-local)
+    if (segs[0] & 0xffc0) == 0xfec0 {
+        return true;
+    }
+    // 64:ff9b:1::/48 (NAT64 local-use, RFC 8215)
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
+        return true;
+    }
+    // 64:ff9b::/96 (NAT64 well-known prefix embedding IPv4)
+    if segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0
+        && segs[5] == 0
+    {
+        let embedded = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        );
+        if is_blocked_ipv4(embedded) {
+            return true;
+        }
+    }
+    // ::/96 (deprecated IPv4-compatible IPv6 addresses)
+    if segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0
+    {
+        return true;
+    }
+    false
+}
+
+pub(crate) fn is_blocked_remote_ip(ip: IpAddr) -> bool {
+    match canonicalize_ip(ip) {
+        IpAddr::V4(v4) => is_blocked_ipv4(v4),
+        IpAddr::V6(v6) => is_blocked_ipv6(v6),
+    }
+}
+
+fn is_blocked_remote_ip_with_loopback(ip: IpAddr, allow_loopback: bool) -> bool {
+    let canonical = canonicalize_ip(ip);
+    if allow_loopback && canonical.is_loopback() {
+        return false;
+    }
+    is_blocked_remote_ip(canonical)
+}
+
+fn policy_allows_loopback(policy: &RemoteImagePolicy) -> bool {
+    #[cfg(test)]
+    {
+        policy.allow_loopback
+    }
+    #[cfg(not(test))]
+    {
+        let _ = policy;
+        false
+    }
+}
+
+fn validate_remote_image_url(url: &str, policy: &RemoteImagePolicy) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("Empty remote image URL".to_owned());
+    }
+    let without_fragment = trimmed
+        .split_once('#')
+        .map_or(trimmed, |(before, _)| before);
+    let uri: ureq::http::Uri = without_fragment
+        .parse()
+        .map_err(|e| format!("Invalid remote image URL: {e}"))?;
+    let scheme = uri
+        .scheme_str()
+        .ok_or_else(|| "Remote image URL missing scheme".to_owned())?;
+    if scheme.eq_ignore_ascii_case("https") {
+        // allowed
+    } else if scheme.eq_ignore_ascii_case("http") {
+        if !policy.allow_http {
+            return Err("Only HTTPS remote images are allowed".to_owned());
+        }
+    } else {
+        return Err(format!("Unsupported image URL scheme: {scheme}"));
+    }
+
+    let authority = uri
+        .authority()
+        .ok_or_else(|| "Remote image URL missing host".to_owned())?;
+    if authority.as_str().contains('@') {
+        return Err("Remote image URL must not contain credentials".to_owned());
+    }
+    let raw_host = authority.host();
+    if raw_host.is_empty() {
+        return Err("Remote image URL missing host".to_owned());
+    }
+
+    // Strip brackets from IPv6 literals (http::Uri retains them) and trailing FQDN dot.
+    let unbracketed = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host);
+    if unbracketed.is_empty() {
+        return Err("Remote image URL missing host".to_owned());
+    }
+    // Reject IPv6 zone IDs (e.g. [fe80::1%25eth0]).
+    if raw_host.starts_with('[') && unbracketed.contains('%') {
+        return Err(format!("Blocked non-public remote image host: {raw_host}"));
+    }
+
+    let normalized_host = unbracketed.trim_end_matches('.').to_ascii_lowercase();
+    if normalized_host.is_empty() {
+        return Err("Remote image URL missing host".to_owned());
+    }
+
+    if normalized_host == "localhost"
+        || normalized_host.ends_with(".localhost")
+        || normalized_host.ends_with(".local")
+        || normalized_host.ends_with(".internal")
+    {
+        return Err(format!("Blocked non-public remote image host: {raw_host}"));
+    }
+
+    if let Ok(ip) = normalized_host.parse::<IpAddr>()
+        && is_blocked_remote_ip_with_loopback(ip, policy_allows_loopback(policy))
+    {
+        return Err(format!("Blocked non-public remote image IP: {raw_host}"));
+    }
+
+    Ok(())
+}
+
 pub(crate) fn resolve_image_source(
     raw_url: &str,
     doc_path: Option<&Path>,
@@ -95,14 +307,9 @@ pub(crate) fn resolve_image_source(
     }
 
     if let Some(scheme) = has_url_scheme(trimmed) {
-        if scheme.eq_ignore_ascii_case("https") {
+        if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http") {
+            validate_remote_image_url(trimmed, policy)?;
             return Ok(ImageSourceKey::Remote(trimmed.to_owned()));
-        }
-        if scheme.eq_ignore_ascii_case("http") {
-            if policy.allow_http {
-                return Ok(ImageSourceKey::Remote(trimmed.to_owned()));
-            }
-            return Err("Only HTTPS remote images are allowed".to_owned());
         }
         if scheme.eq_ignore_ascii_case("file") {
             let local = if let Some(rest) = trimmed
@@ -636,13 +843,185 @@ fn read_local_image_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, Stri
     Ok(bytes)
 }
 
+#[derive(Debug)]
+struct ValidatedRemoteResolver {
+    inner: ureq::unversioned::resolver::DefaultResolver,
+    allow_loopback: bool,
+}
+
+impl ValidatedRemoteResolver {
+    fn new(policy: &RemoteImagePolicy) -> Self {
+        Self {
+            inner: ureq::unversioned::resolver::DefaultResolver::default(),
+            allow_loopback: policy_allows_loopback(policy),
+        }
+    }
+}
+
+fn validate_resolved_addrs(addrs: &[SocketAddr], allow_loopback: bool) -> Result<(), String> {
+    if addrs.is_empty() {
+        return Err("Remote image host resolved to no addresses".to_owned());
+    }
+    for addr in addrs {
+        if is_blocked_remote_ip_with_loopback(addr.ip(), allow_loopback) {
+            return Err(format!(
+                "Blocked non-public remote IP address: {}",
+                addr.ip()
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl ureq::unversioned::resolver::Resolver for ValidatedRemoteResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let resolved = self.inner.resolve(uri, config, timeout)?;
+        validate_resolved_addrs(&resolved, self.allow_loopback).map_err(|msg| {
+            ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                msg,
+            ))
+        })?;
+        Ok(resolved)
+    }
+}
+
 fn build_remote_agent(policy: &RemoteImagePolicy) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(policy.timeout))
         .https_only(!policy.allow_http)
-        .max_redirects(policy.max_redirects)
+        .max_redirects(0)
         .build();
-    config.into()
+    ureq::Agent::with_parts(
+        config,
+        ureq::unversioned::transport::DefaultConnector::default(),
+        ValidatedRemoteResolver::new(policy),
+    )
+}
+
+fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+fn normalize_url_path(path: &str) -> String {
+    let trailing_slash = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    let mut normalized = format!("/{}", segments.join("/"));
+    if trailing_slash && !normalized.ends_with('/') {
+        normalized.push('/');
+    }
+    normalized
+}
+
+fn resolve_redirect_url(current_url: &str, location: &str) -> Result<String, String> {
+    let raw_location = location.trim();
+    let without_fragment = raw_location
+        .split_once('#')
+        .map_or(raw_location, |(before, _)| before)
+        .trim();
+    if without_fragment.is_empty() {
+        return Err("Redirect response has empty Location header".to_owned());
+    }
+
+    let current_without_fragment = current_url
+        .trim()
+        .split_once('#')
+        .map_or(current_url.trim(), |(before, _)| before);
+    let current_uri: ureq::http::Uri = current_without_fragment
+        .parse()
+        .map_err(|e| format!("Invalid current remote image URL `{current_url}`: {e}"))?;
+    let current_scheme = current_uri
+        .scheme_str()
+        .ok_or_else(|| format!("Current remote image URL missing scheme `{current_url}`"))?;
+    let current_authority = current_uri
+        .authority()
+        .ok_or_else(|| format!("Current remote image URL missing authority `{current_url}`"))?;
+
+    if let Some(rest) = without_fragment.strip_prefix("//") {
+        return Ok(format!("{current_scheme}://{rest}"));
+    }
+
+    if let Ok(parsed) = without_fragment.parse::<ureq::http::Uri>()
+        && parsed.scheme().is_some()
+    {
+        return Ok(without_fragment.to_owned());
+    }
+
+    if without_fragment.starts_with('/') {
+        return Ok(format!(
+            "{current_scheme}://{current_authority}{without_fragment}"
+        ));
+    }
+
+    if without_fragment.starts_with('?') {
+        return Ok(format!(
+            "{current_scheme}://{current_authority}{}{without_fragment}",
+            current_uri.path()
+        ));
+    }
+
+    let (rel_path, rel_query) = match without_fragment.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (without_fragment, None),
+    };
+    let current_path = current_uri.path();
+    let base_dir = match current_path.rfind('/') {
+        Some(idx) => &current_path[..=idx],
+        None => "/",
+    };
+    let merged = normalize_url_path(&format!("{base_dir}{rel_path}"));
+    match rel_query {
+        Some(q) => Ok(format!(
+            "{current_scheme}://{current_authority}{merged}?{q}"
+        )),
+        None => Ok(format!("{current_scheme}://{current_authority}{merged}")),
+    }
+}
+
+fn follow_validated_image_redirects_with<T>(
+    initial_url: &str,
+    policy: &RemoteImagePolicy,
+    mut send: impl FnMut(&str) -> Result<(u16, Option<String>, T), String>,
+) -> Result<T, String> {
+    let mut current_url = initial_url.trim().to_owned();
+    validate_remote_image_url(&current_url, policy)?;
+
+    for hop in 0..=policy.max_redirects {
+        let (status, location, payload) = send(&current_url)?;
+        if !is_redirect_status(status) {
+            return Ok(payload);
+        }
+        if hop == policy.max_redirects {
+            return Err(format!(
+                "Too many redirects while fetching remote image (max {})",
+                policy.max_redirects
+            ));
+        }
+        let location =
+            location.ok_or_else(|| format!("Redirect ({status}) missing Location header"))?;
+        let next_url = resolve_redirect_url(&current_url, &location)?;
+        validate_remote_image_url(&next_url, policy)?;
+        current_url = next_url;
+    }
+
+    Err(format!(
+        "Too many redirects while fetching remote image (max {})",
+        policy.max_redirects
+    ))
 }
 
 fn fetch_remote_image_bytes(
@@ -650,10 +1029,35 @@ fn fetch_remote_image_bytes(
     policy: &RemoteImagePolicy,
     agent: &ureq::Agent,
 ) -> Result<Vec<u8>, String> {
-    let response = agent
-        .get(url)
-        .call()
-        .map_err(|e| format!("Network fetch failed: {e}"))?;
+    let deadline = Instant::now() + policy.timeout;
+    let response = follow_validated_image_redirects_with(url, policy, |target_url| {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("Network fetch failed: timed out".to_owned());
+        }
+        let response = agent
+            .get(target_url)
+            .config()
+            .timeout_global(Some(remaining))
+            .build()
+            .call()
+            .map_err(|e| format!("Network fetch failed: {e}"))?;
+        let status = response.status().as_u16();
+        let location = if is_redirect_status(status) {
+            match response.headers().get("location") {
+                Some(val) => {
+                    let s = val
+                        .to_str()
+                        .map_err(|e| format!("Invalid Location header encoding: {e}"))?;
+                    Some(s.to_owned())
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        Ok((status, location, response))
+    })?;
     let mut bytes = Vec::new();
     response
         .into_body()
@@ -842,6 +1246,7 @@ mod tests {
         let test_loader = ImageLoader::new();
         test_loader.set_policy(RemoteImagePolicy {
             allow_http: true,
+            allow_loopback: true,
             ..RemoteImagePolicy::default()
         });
         let url = format!("http://{addr}/remote.png");
@@ -966,6 +1371,7 @@ mod tests {
 
         loader.set_policy(RemoteImagePolicy {
             allow_http: true,
+            allow_loopback: true,
             ..RemoteImagePolicy::default()
         });
         for i in 0..6 {
@@ -1029,6 +1435,7 @@ mod tests {
         let loader = ImageLoader::new();
         loader.set_policy(RemoteImagePolicy {
             allow_http: true,
+            allow_loopback: true,
             timeout: Duration::from_secs(5),
             ..RemoteImagePolicy::default()
         });
@@ -1154,6 +1561,7 @@ mod tests {
         let loader = ImageLoader::new();
         loader.set_policy(RemoteImagePolicy {
             allow_http: true,
+            allow_loopback: true,
             ..RemoteImagePolicy::default()
         });
 
@@ -1239,6 +1647,7 @@ mod tests {
         let loader = ImageLoader::new();
         loader.set_policy(RemoteImagePolicy {
             allow_http: true,
+            allow_loopback: true,
             ..RemoteImagePolicy::default()
         });
 
@@ -1310,6 +1719,7 @@ mod tests {
         let loader = ImageLoader::new();
         loader.set_policy(RemoteImagePolicy {
             allow_http: true,
+            allow_loopback: true,
             max_redirects: 0,
             ..RemoteImagePolicy::default()
         });
@@ -1330,6 +1740,7 @@ mod tests {
 
         loader.set_policy(RemoteImagePolicy {
             allow_http: true,
+            allow_loopback: true,
             max_redirects: 2,
             ..RemoteImagePolicy::default()
         });
@@ -1408,6 +1819,346 @@ mod tests {
             loader.revision_for("b.png", Some(&doc_path)),
             1,
             "rekeying a.png must not affect unrelated b.png revision"
+        );
+    }
+
+    #[test]
+    fn is_blocked_remote_ip_rejects_non_public_and_mapped_ranges() {
+        let blocked = [
+            "127.0.0.1",
+            "127.255.255.254",
+            "::1",
+            "::ffff:127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.1",
+            "::ffff:10.0.0.1",
+            "::ffff:192.168.1.1",
+            "169.254.169.254",
+            "::ffff:169.254.169.254",
+            "fe80::1",
+            "100.64.0.1",
+            "100.127.255.254",
+            "fc00::1",
+            "fd12:3456::1",
+            "0.0.0.0",
+            "0.1.2.3",
+            "::",
+            "255.255.255.255",
+            "224.0.0.1",
+            "ff02::1",
+            "192.0.2.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "2001:db8::1",
+            "198.18.0.1",
+            "198.19.255.254",
+            "2001:2::1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::1",
+        ];
+        for raw in blocked {
+            let ip: IpAddr = raw.parse().expect("valid ip");
+            assert!(
+                is_blocked_remote_ip(ip),
+                "expected non-public IP {raw} to be blocked"
+            );
+        }
+
+        let allowed = [
+            "1.1.1.1",
+            "8.8.8.8",
+            "93.184.216.34",
+            "2606:4700:4700::1111",
+            "2001:4860:4860::8888",
+            "::ffff:93.184.216.34",
+        ];
+        for raw in allowed {
+            let ip: IpAddr = raw.parse().expect("valid ip");
+            assert!(
+                !is_blocked_remote_ip(ip),
+                "expected public IP {raw} to be allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_image_source_rejects_loopback_private_local_and_metadata_urls() {
+        let policy = RemoteImagePolicy::default();
+        let blocked_urls = [
+            "https://127.0.0.1/pic.png",
+            "https://[::1]/pic.png",
+            "https://localhost/pic.png",
+            "https://localhost./pic.png",
+            "https://sub.localhost/pic.png",
+            "https://printer.local/pic.png",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "https://[::ffff:127.0.0.1]/pic.png",
+            "https://10.0.0.1/pic.png",
+            "https://172.16.0.1/pic.png",
+            "https://192.168.1.1/pic.png",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[fe80::1]/pic.png",
+            "https://[fc00::1]/pic.png",
+            "https://100.64.0.1/pic.png",
+            "https://user:pass@example.com/pic.png",
+        ];
+        for url in blocked_urls {
+            assert!(
+                resolve_image_source(url, None, &policy).is_err(),
+                "expected {url} to be rejected under default policy"
+            );
+        }
+
+        assert!(
+            resolve_image_source("https://example.com/pic.png", None, &policy).is_ok(),
+            "public HTTPS host should be accepted"
+        );
+        assert!(
+            resolve_image_source("https://93.184.216.34/pic.png", None, &policy).is_ok(),
+            "public HTTPS IP literal should be accepted"
+        );
+    }
+
+    #[test]
+    fn image_loader_blocks_loopback_and_metadata_without_opening_tcp_connection() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        listener
+            .set_nonblocking(true)
+            .expect("set listener nonblocking");
+        let addr = listener.local_addr().expect("local addr");
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let accepted_bg = Arc::clone(&accepted);
+        let stop_bg = Arc::clone(&stop);
+
+        let monitor = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((_stream, _)) => {
+                        accepted_bg.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let loader = ImageLoader::new();
+        let loopback_url = format!("https://{addr}/mdx-ssrf-marker.png");
+        let state = loader.get_or_request(&loopback_url, None, None);
+        assert!(
+            matches!(state, ImageLoadState::Failed(_)),
+            "default policy must fail loopback URL immediately, got {state:?}"
+        );
+        loader.flush();
+        std::thread::sleep(Duration::from_millis(30));
+
+        stop.store(true, Ordering::SeqCst);
+        monitor.join().expect("join monitor");
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            0,
+            "loopback listener must accept 0 connections for blocked URL"
+        );
+
+        let metadata_res = resolve_image_source(
+            "https://169.254.169.254/latest/meta-data/",
+            None,
+            &RemoteImagePolicy::default(),
+        );
+        assert!(metadata_res.is_err());
+    }
+
+    #[test]
+    fn validate_resolved_addrs_rejects_any_non_public_record() {
+        let public_v4: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let public_v6: SocketAddr = "[2606:4700:4700::1111]:443".parse().unwrap();
+        let private_v4: SocketAddr = "10.0.0.1:443".parse().unwrap();
+        let loopback_v4: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let mapped_loopback: SocketAddr = "[::ffff:127.0.0.1]:443".parse().unwrap();
+        let metadata_v4: SocketAddr = "169.254.169.254:443".parse().unwrap();
+
+        assert!(validate_resolved_addrs(&[public_v4, public_v6], false).is_ok());
+        assert!(validate_resolved_addrs(&[], false).is_err());
+        assert!(validate_resolved_addrs(&[loopback_v4], false).is_err());
+        assert!(validate_resolved_addrs(&[mapped_loopback], false).is_err());
+        assert!(validate_resolved_addrs(&[metadata_v4], false).is_err());
+        // Multi-record DNS response containing both public and private records must be rejected.
+        assert!(validate_resolved_addrs(&[public_v4, private_v4], false).is_err());
+        assert!(validate_resolved_addrs(&[public_v4, loopback_v4], false).is_err());
+        // Loopback opt-in allows loopback only, still blocks private/metadata.
+        assert!(validate_resolved_addrs(&[loopback_v4], true).is_ok());
+        assert!(validate_resolved_addrs(&[private_v4], true).is_err());
+        assert!(validate_resolved_addrs(&[metadata_v4], true).is_err());
+    }
+
+    #[test]
+    fn follow_validated_image_redirects_blocks_non_public_targets_and_scheme_downgrade() {
+        let policy = RemoteImagePolicy::default();
+        let blocked_targets = [
+            "https://127.0.0.1/secret.png",
+            "https://[::1]/secret.png",
+            "https://localhost/secret.png",
+            "https://[::ffff:127.0.0.1]/secret.png",
+            "https://10.0.0.1/secret.png",
+            "https://192.168.1.1/secret.png",
+            "https://169.254.169.254/latest/meta-data/",
+            "http://example.com/downgraded.png",
+        ];
+
+        for target in blocked_targets {
+            let mut hops = 0usize;
+            let res: Result<&str, String> = follow_validated_image_redirects_with(
+                "https://example.com/start.png",
+                &policy,
+                |_url| {
+                    hops += 1;
+                    Ok((302, Some(target.to_owned()), "redirect"))
+                },
+            );
+            assert!(
+                res.is_err(),
+                "redirect to {target} must be rejected under default policy"
+            );
+            assert_eq!(
+                hops, 1,
+                "blocked redirect target {target} must fail before issuing hop 2"
+            );
+        }
+
+        // Valid relative redirect on a public HTTPS host should succeed.
+        let mut seen = Vec::new();
+        let res = follow_validated_image_redirects_with(
+            "https://example.com/images/start.png",
+            &policy,
+            |url| {
+                seen.push(url.to_owned());
+                if seen.len() == 1 {
+                    Ok((302, Some("../final.png".to_owned()), "hop"))
+                } else {
+                    Ok((200, None, "ok"))
+                }
+            },
+        );
+        assert_eq!(res.as_deref(), Ok("ok"));
+        assert_eq!(
+            seen,
+            vec![
+                "https://example.com/images/start.png".to_owned(),
+                "https://example.com/final.png".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn image_loader_blocks_http_redirect_to_metadata_and_private_ips() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = std::thread::spawn(move || {
+            let targets = [
+                "http://169.254.169.254/latest/meta-data/",
+                "http://10.0.0.1/internal.png",
+                "http://192.168.1.1/router.png",
+            ];
+            for target in targets {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = read_http_request_headers(&mut stream);
+                let header = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        });
+
+        let loader = ImageLoader::new();
+        loader.set_policy(RemoteImagePolicy {
+            allow_http: true,
+            allow_loopback: true,
+            ..RemoteImagePolicy::default()
+        });
+
+        for i in 0..3 {
+            let url = format!("http://{addr}/redir-{i}.png");
+            assert!(matches!(
+                loader.get_or_request(&url, None, None),
+                ImageLoadState::Loading
+            ));
+            loader.flush();
+            assert!(!loader.apply_completed().is_empty());
+            assert!(
+                matches!(loader.peek(&url, None), Some(ImageLoadState::Failed(ref msg)) if msg.contains("Blocked")),
+                "redirect #{i} to non-public target must fail with Blocked error, got {:?}",
+                loader.peek(&url, None)
+            );
+        }
+
+        server.join().expect("join server");
+    }
+
+    #[test]
+    fn validated_remote_resolver_blocks_loopback_before_tcp_connect() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        listener
+            .set_nonblocking(true)
+            .expect("set listener nonblocking");
+        let addr = listener.local_addr().expect("local addr");
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let accepted_bg = Arc::clone(&accepted);
+        let stop_bg = Arc::clone(&stop);
+
+        let monitor = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((_stream, _)) => {
+                        accepted_bg.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Build an agent with allow_http = true and allow_loopback = false (default).
+        // Calling agent.get directly bypasses resolve_image_source and exercises
+        // ValidatedRemoteResolver on the ureq::Agent.
+        let policy = RemoteImagePolicy {
+            allow_http: true,
+            ..RemoteImagePolicy::default()
+        };
+        let agent = build_remote_agent(&policy);
+        let url = format!("http://{addr}/resolver-check.png");
+        let err = agent
+            .get(&url)
+            .call()
+            .expect_err("ValidatedRemoteResolver must block loopback before TCP connect");
+        assert!(
+            err.to_string().contains("Blocked non-public remote IP"),
+            "unexpected resolver error: {err}"
+        );
+
+        std::thread::sleep(Duration::from_millis(30));
+        stop.store(true, Ordering::SeqCst);
+        monitor.join().expect("join monitor");
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            0,
+            "ValidatedRemoteResolver must prevent TCP connection to loopback"
         );
     }
 }
