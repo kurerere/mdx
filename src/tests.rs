@@ -36059,21 +36059,21 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             assert!(!doc.split_preview_dirty);
             assert!(doc.blocks.to_markdown().contains("## Second"));
             assert!(doc.is_dirty());
+            assert!(doc.history.has_undo());
         }
 
-        // Undo updates both source buffer and preview blocks.
-        let mod_mods = Mods {
-            cmd: cfg!(target_os = "macos"),
-            ctrl: !cfg!(target_os = "macos"),
+        // Undo updates both source buffer and preview blocks via handle_key's primary modifier.
+        let undo_mods = Mods {
+            cmd: true,
             ..Mods::default()
         };
-        dispatch_key(
+        assert!(dispatch_key(
             &mut rt,
             KeyEvent {
                 key: Key::Text("z".into()),
-                mods: mod_mods,
+                mods: undo_mods,
             },
-        );
+        ));
         rt.frame(1.0 / 60.0);
         {
             let doc = rt.state.active_document().unwrap();

@@ -2796,13 +2796,28 @@ impl OpenDocument {
             .text
             .ceil_char_boundary(self.edit.anchor.max(self.edit.focus).min(len));
         match &mut self.pending_source_snapshot {
-            Some(prev)
-                if prev.rev == self.edit_rev
-                    && prev.before_len == len
-                    && prev.contains_selection_with_margin(sel_start, sel_end) =>
-            {
-                prev.anchor = anchor;
-                prev.caret = caret;
+            Some(prev) if prev.rev == self.edit_rev => {
+                let text_unchanged = prev.before_len == len
+                    && self
+                        .edit
+                        .text
+                        .get(prev.window_start..prev.window_start + prev.window.len())
+                        == Some(prev.window.as_str());
+                if !text_unchanged {
+                    // Text was already mutated in-place before `commit_source_snapshot` ran
+                    // (for example, Rune invoking `on_edit` again before `on_input_change`).
+                    // Keep the original pre-edit snapshot intact so the diff is not lost.
+                } else if prev.contains_selection_with_margin(sel_start, sel_end) {
+                    prev.anchor = anchor;
+                    prev.caret = caret;
+                } else {
+                    *prev = SourceSnapshot::capture(
+                        &self.edit.text,
+                        self.edit.anchor,
+                        self.edit.focus,
+                        self.edit_rev,
+                    );
+                }
             }
             slot => {
                 *slot = Some(SourceSnapshot::capture(
