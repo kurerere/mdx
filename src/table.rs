@@ -75,8 +75,7 @@ impl TableAlign {
 }
 
 pub(crate) fn subtle_scrollbar_style(k: &Kit) -> ScrollBarStyle {
-    let thumb = k.alpha(k.c.text_base, if k.dark { 0.30 } else { 0.28 });
-    let thumb_hover = k.alpha(k.c.text_base, if k.dark { 0.48 } else { 0.46 });
+    let (thumb, thumb_hover) = crate::ui::scrollbar_thumb_colors(k);
     ScrollBarStyle::from_kit(k)
         .thumb(thumb)
         .thumb_hover(thumb_hover)

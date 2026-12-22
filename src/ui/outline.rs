@@ -48,6 +48,12 @@ pub(crate) fn outline_surface_bg(k: &Kit) -> Color {
     }
 }
 
+pub(crate) fn minimap_dash_colors(k: &Kit) -> (Color, Color) {
+    let h1_dash = k.alpha(k.c.text_base, if k.dark { 0.56 } else { 0.62 });
+    let sub_dash = k.alpha(k.c.text_base, if k.dark { 0.42 } else { 0.50 });
+    (h1_dash, sub_dash)
+}
+
 fn sidebar_mode_tab(
     key: &'static str,
     label: &'static str,
@@ -1047,8 +1053,7 @@ pub(crate) fn outline_minimap(
             })
         };
         let visible_count = collapsed_minimap_dash_limit(headings.len(), body_h);
-        let h1_dash = k.alpha(c.text_base, if dark { 0.36 } else { 0.30 });
-        let sub_dash = k.alpha(c.text_base, if dark { 0.22 } else { 0.18 });
+        let (h1_dash, sub_dash) = minimap_dash_colors(k);
         let mut dashes = col().gap(if headings.len() > 24 { 4.0 } else { 6.0 });
         for h in &headings[..visible_count] {
             let is_active = active_key == Some(h.key.as_str());

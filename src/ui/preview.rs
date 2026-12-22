@@ -2296,7 +2296,7 @@ fn render_image_block(
                 if ed.alt_edit.focused {
                     c.border_focus
                 } else {
-                    hairline
+                    control_border(k)
                 },
             )
             .on_edit(move |s: &mut State| {
@@ -2370,7 +2370,7 @@ fn render_image_block(
                 if ed.url_edit.focused {
                     c.border_focus
                 } else {
-                    hairline
+                    control_border(k)
                 },
             )
             .on_edit(move |s: &mut State| {
@@ -2433,7 +2433,7 @@ fn render_image_block(
                 .py(5.0)
                 .radius(5.0)
                 .fill(c.bg_base)
-                .border(1.0, hairline)
+                .border(1.0, control_border(k))
                 .center()
                 .child(
                     text(t.image_edit_done.to_owned())

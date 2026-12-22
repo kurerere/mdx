@@ -65,6 +65,12 @@ pub(crate) fn control_border_strong(k: &Kit) -> Color {
     k.alpha(k.c.text_base, if k.dark { 0.62 } else { 0.66 })
 }
 
+pub(crate) fn scrollbar_thumb_colors(k: &Kit) -> (Color, Color) {
+    let thumb = k.alpha(k.c.text_base, if k.dark { 0.45 } else { 0.50 });
+    let thumb_hover = k.alpha(k.c.text_base, if k.dark { 0.60 } else { 0.64 });
+    (thumb, thumb_hover)
+}
+
 pub(crate) const PROSE_MAX_WIDTH: f32 = 760.0;
 pub(crate) const GUTTER_WIDTH: f32 = 76.0;
 pub(crate) const COLUMN_MAX_WIDTH: f32 = PROSE_MAX_WIDTH + GUTTER_WIDTH;
@@ -182,8 +188,7 @@ pub(crate) fn markdown_style(k: &Kit, width: f32) -> MarkdownStyle {
     let hairline = k.alpha(k.c.text_base, if k.dark { 0.18 } else { 0.09 });
     let soft_fill = k.alpha(k.c.text_base, if k.dark { 0.075 } else { 0.04 });
     let code_fill = k.alpha(k.c.text_base, if k.dark { 0.09 } else { 0.032 });
-    let thumb = k.alpha(k.c.text_base, if k.dark { 0.30 } else { 0.28 });
-    let thumb_hover = k.alpha(k.c.text_base, if k.dark { 0.48 } else { 0.46 });
+    let (thumb, thumb_hover) = scrollbar_thumb_colors(k);
     MarkdownStyle::from_kit(k)
         .text_width(width)
         .prose_width(760.0)
@@ -812,6 +817,10 @@ pub(crate) fn kit_with_scale(dark: bool, text_scale: f32) -> Kit {
     let mut k = Kit::neutral(dark);
     if !dark {
         k.c.page = k.c.bg_base;
+        k.c.text_faint = rune::color::hex("#686c73").expect("valid hex color");
+        let accent = rune::color::hex("#175cc0").expect("valid hex color");
+        k.c.text_accent = accent;
+        k.c.border_focus = accent;
     }
     k.metrics.dialog = Some(DialogMetrics {
         radius: 12.0,
