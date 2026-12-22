@@ -14,8 +14,8 @@ use crate::hit_test::*;
 use crate::i18n::{Language, strings};
 use crate::math::{self, RichInlineToken};
 use crate::rich_md::{
-    EditorBlock, RichBlockKind, apply_block_input_rule, apply_inline_input_rule, merge_rich_edits,
-    split_rich_edit,
+    AlertKind, EditorBlock, RichBlockKind, apply_block_input_rule, apply_inline_input_rule,
+    merge_rich_edits, split_rich_edit,
 };
 use crate::selection;
 use crate::slash::{active_slash_query, filter_commands};
@@ -872,6 +872,69 @@ fn handle_rich_submit(s: &mut State, block_id: u64, tx: &mut Tx) {
     }
 }
 
+static ALERT_NOTE_ICON: rune::Icon = rune::Icon {
+    name: "mdx-alert-note",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="6.25" stroke="currentColor" stroke-width="1.5"/><path d="M8 7.2V11.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="8" cy="4.9" r="0.9" fill="currentColor"/>"#,
+};
+
+static ALERT_TIP_ICON: rune::Icon = rune::Icon {
+    name: "mdx-alert-tip",
+    view: 16.0,
+    body: r#"<path d="M8 1.9a4.35 4.35 0 0 0-2.6 7.84c.42.32.7.8.75 1.33l.05.43h3.6l.05-.43c.05-.53.33-1.01.75-1.33A4.35 4.35 0 0 0 8 1.9Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/><path d="M6.4 13.7h3.2" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/>"#,
+};
+
+static ALERT_IMPORTANT_ICON: rune::Icon = rune::Icon {
+    name: "mdx-alert-important",
+    view: 16.0,
+    body: r#"<path d="M2.25 3.75A1.5 1.5 0 0 1 3.75 2.25h8.5a1.5 1.5 0 0 1 1.5 1.5v6.5a1.5 1.5 0 0 1-1.5 1.5H6.5L3.5 14v-2.25h.25a1.5 1.5 0 0 1-1.5-1.5v-6.5Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/><path d="M8 4.8v2.9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="8" cy="9.7" r="0.85" fill="currentColor"/>"#,
+};
+
+static ALERT_WARNING_ICON: rune::Icon = rune::Icon {
+    name: "mdx-alert-warning",
+    view: 16.0,
+    body: r#"<path d="M7.14 2.75a1 1 0 0 1 1.72 0l5.26 9.15a1 1 0 0 1-.86 1.5H2.74a1 1 0 0 1-.86-1.5l5.26-9.15Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/><path d="M8 6.1v3.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="8" cy="11.35" r="0.85" fill="currentColor"/>"#,
+};
+
+static ALERT_CAUTION_ICON: rune::Icon = rune::Icon {
+    name: "mdx-alert-caution",
+    view: 16.0,
+    body: r#"<path d="M5.4 2.1h5.2l3.3 3.3v5.2l-3.3 3.3H5.4l-3.3-3.3V5.4l3.3-3.3Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/><path d="M8 5.2v3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="8" cy="10.9" r="0.85" fill="currentColor"/>"#,
+};
+
+pub(crate) fn alert_icon(alert: AlertKind) -> &'static rune::Icon {
+    match alert {
+        AlertKind::Note => &ALERT_NOTE_ICON,
+        AlertKind::Tip => &ALERT_TIP_ICON,
+        AlertKind::Important => &ALERT_IMPORTANT_ICON,
+        AlertKind::Warning => &ALERT_WARNING_ICON,
+        AlertKind::Caution => &ALERT_CAUTION_ICON,
+    }
+}
+
+pub(crate) fn alert_palette(alert: AlertKind, k: &Kit) -> (Color, Color, Color) {
+    let hex = |s: &str| rune::color::hex(s).expect("valid alert hex color");
+    let (accent, title_fg) = if k.dark {
+        match alert {
+            AlertKind::Note => (hex("#4493F8"), hex("#6CB6FF")),
+            AlertKind::Tip => (hex("#3FB950"), hex("#56D364")),
+            AlertKind::Important => (hex("#A371F7"), hex("#D2B3FF")),
+            AlertKind::Warning => (hex("#D29922"), hex("#E3B341")),
+            AlertKind::Caution => (hex("#F85149"), hex("#FF7B72")),
+        }
+    } else {
+        match alert {
+            AlertKind::Note => (hex("#0969DA"), hex("#0969DA")),
+            AlertKind::Tip => (hex("#1A7F37"), hex("#1A7F37")),
+            AlertKind::Important => (hex("#8250DF"), hex("#8250DF")),
+            AlertKind::Warning => (hex("#9A6700"), hex("#9A6700")),
+            AlertKind::Caution => (hex("#CF222E"), hex("#CF222E")),
+        }
+    };
+    let bg = k.alpha(accent, if k.dark { 0.12 } else { 0.07 });
+    (accent, bg, title_fg)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn wrap_rich_container(
     block_id: u64,
@@ -887,7 +950,33 @@ fn wrap_rich_container(
     let c = &k.c;
 
     match kind {
-        RichBlockKind::Quote { .. } => col()
+        RichBlockKind::Quote {
+            alert: Some(alert), ..
+        } => {
+            let (accent, bg, title_fg) = alert_palette(alert, k);
+            let title = alert.label(lang);
+            let title_style = k.text(TextStyle::new(13.5, 600.0).lh(20.0));
+            col()
+                .key(format!("rich-alert-{block_id}"))
+                .role("note")
+                .label(title)
+                .w_full()
+                .fill(bg)
+                .radius(6.0)
+                .border_sides([0.0, 0.0, 0.0, 3.5], accent)
+                .px(14.0)
+                .py(10.0)
+                .gap(6.0)
+                .child(
+                    row()
+                        .center_y()
+                        .gap(6.0)
+                        .child(icon(alert_icon(alert), 15.0).color(title_fg).a11y_hidden())
+                        .child(text(title).font(title_style).color(title_fg)),
+                )
+                .child(field)
+        }
+        RichBlockKind::Quote { alert: None, .. } => col()
             .key(format!("rich-quote-{block_id}"))
             .role("blockquote")
             .w_full()
@@ -1040,7 +1129,7 @@ pub(crate) fn rich_block_widget(
     let c = &k.c;
     let font_style = rich_text_style(kind, k);
     let text_color = match kind {
-        RichBlockKind::Quote { .. } => c.text_muted,
+        RichBlockKind::Quote { alert: None, .. } => c.text_muted,
         RichBlockKind::Task { checked: true, .. } => c.text_muted,
         _ => c.text_base,
     };

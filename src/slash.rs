@@ -4,7 +4,7 @@ use rune_kit::{Kit, ScrollBar};
 use crate::State;
 use crate::app::OverlayKind;
 use crate::i18n::{Language, strings};
-use crate::rich_md::{EditorBlock, RichBlockKind};
+use crate::rich_md::{AlertKind, EditorBlock, RichBlockKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SlashCommand {
@@ -16,6 +16,11 @@ pub(crate) enum SlashCommand {
     OrderedList,
     TaskList,
     Quote,
+    AlertNote,
+    AlertTip,
+    AlertImportant,
+    AlertWarning,
+    AlertCaution,
     CodeBlock,
     Mermaid,
     MathBlock,
@@ -33,6 +38,11 @@ const ALL_COMMANDS: &[SlashCommand] = &[
     SlashCommand::OrderedList,
     SlashCommand::TaskList,
     SlashCommand::Quote,
+    SlashCommand::AlertNote,
+    SlashCommand::AlertTip,
+    SlashCommand::AlertImportant,
+    SlashCommand::AlertWarning,
+    SlashCommand::AlertCaution,
     SlashCommand::CodeBlock,
     SlashCommand::Mermaid,
     SlashCommand::MathBlock,
@@ -52,6 +62,11 @@ impl SlashCommand {
             Self::OrderedList => "numbered",
             Self::TaskList => "todo",
             Self::Quote => "quote",
+            Self::AlertNote => "alert-note",
+            Self::AlertTip => "alert-tip",
+            Self::AlertImportant => "alert-important",
+            Self::AlertWarning => "alert-warning",
+            Self::AlertCaution => "alert-caution",
             Self::CodeBlock => "code",
             Self::Mermaid => "mermaid",
             Self::MathBlock => "math",
@@ -72,6 +87,11 @@ impl SlashCommand {
             Self::OrderedList => t.slash_ordered_list,
             Self::TaskList => t.slash_task_list,
             Self::Quote => t.slash_quote,
+            Self::AlertNote => t.slash_alert_note,
+            Self::AlertTip => t.slash_alert_tip,
+            Self::AlertImportant => t.slash_alert_important,
+            Self::AlertWarning => t.slash_alert_warning,
+            Self::AlertCaution => t.slash_alert_caution,
             Self::CodeBlock => t.slash_code_block,
             Self::Mermaid => t.slash_mermaid,
             Self::MathBlock => t.slash_math_block,
@@ -91,6 +111,11 @@ impl SlashCommand {
             Self::OrderedList => "1.",
             Self::TaskList => "☑",
             Self::Quote => "❝",
+            Self::AlertNote => AlertKind::Note.badge(),
+            Self::AlertTip => AlertKind::Tip.badge(),
+            Self::AlertImportant => AlertKind::Important.badge(),
+            Self::AlertWarning => AlertKind::Warning.badge(),
+            Self::AlertCaution => AlertKind::Caution.badge(),
             Self::CodeBlock => "</>",
             Self::Mermaid => "◇",
             Self::MathBlock => "∑",
@@ -110,6 +135,11 @@ impl SlashCommand {
             Self::OrderedList => "1.",
             Self::TaskList => "- [ ]",
             Self::Quote => ">",
+            Self::AlertNote => "> [!NOTE]",
+            Self::AlertTip => "> [!TIP]",
+            Self::AlertImportant => "> [!IMPORTANT]",
+            Self::AlertWarning => "> [!WARNING]",
+            Self::AlertCaution => "> [!CAUTION]",
             Self::CodeBlock => "```",
             Self::Mermaid => "```mermaid",
             Self::MathBlock => "$$",
@@ -129,6 +159,13 @@ impl SlashCommand {
             Self::OrderedList => &["ol", "numbered", "ordered", "youxuliebiao"],
             Self::TaskList => &["todo", "task", "check", "checkbox", "daiban"],
             Self::Quote => &["quote", "blockquote", "yinyong"],
+            Self::AlertNote => &["note", "alert", "callout", "info", "zhuyi", "beizhu"],
+            Self::AlertTip => &["tip", "alert", "callout", "hint", "tishi", "jianyi"],
+            Self::AlertImportant => &["important", "alert", "callout", "zhongyao"],
+            Self::AlertWarning => &["warning", "warn", "alert", "callout", "jinggao"],
+            Self::AlertCaution => &[
+                "caution", "danger", "alert", "callout", "xiaoxin", "weixian",
+            ],
             Self::CodeBlock => &["code", "fence", "daima"],
             Self::Mermaid => &[
                 "mermaid",
@@ -404,7 +441,14 @@ const CONVERT_CHOICES: &[(&str, &str, RichBlockKind)] = &[
             checked: false,
         },
     ),
-    ("quote", "❝", RichBlockKind::Quote { heading: None }),
+    (
+        "quote",
+        "❝",
+        RichBlockKind::Quote {
+            heading: None,
+            alert: None,
+        },
+    ),
 ];
 
 pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
@@ -772,7 +816,10 @@ mod tests {
                 level: 0,
                 checked: false,
             },
-            RichBlockKind::Quote { heading: None },
+            RichBlockKind::Quote {
+                heading: None,
+                alert: None,
+            },
         ] {
             let block = EditorBlock::Rich {
                 id: 10,
@@ -815,5 +862,27 @@ mod tests {
             edit: selected_edit,
         };
         assert_eq!(active_slash_query(&selected_block, None), None);
+    }
+
+    #[test]
+    fn slash_filter_matches_gfm_alert_commands() {
+        let all_alerts = filter_commands("alert");
+        assert_eq!(
+            all_alerts,
+            vec![
+                SlashCommand::AlertNote,
+                SlashCommand::AlertTip,
+                SlashCommand::AlertImportant,
+                SlashCommand::AlertWarning,
+                SlashCommand::AlertCaution,
+            ]
+        );
+        assert!(filter_commands("note").contains(&SlashCommand::AlertNote));
+        assert!(filter_commands("tip").contains(&SlashCommand::AlertTip));
+        assert!(filter_commands("important").contains(&SlashCommand::AlertImportant));
+        assert!(filter_commands("warning").contains(&SlashCommand::AlertWarning));
+        assert!(filter_commands("caution").contains(&SlashCommand::AlertCaution));
+        assert!(filter_commands("注意").contains(&SlashCommand::AlertNote));
+        assert!(filter_commands("警告").contains(&SlashCommand::AlertWarning));
     }
 }
