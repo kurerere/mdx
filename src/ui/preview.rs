@@ -228,7 +228,7 @@ fn rich_unfocused_field(
         };
         if let Some(tokens) = inline_tokens {
             box_el = box_el.child(render_inline_rich_flow(
-                edit, &tokens, font_style, text_color, rich_style, lang, k,
+                block_id, edit, &tokens, font_style, text_color, rich_style, lang, k,
             ));
         } else {
             let mut display = if edit.is_plain() {
@@ -1123,8 +1123,190 @@ pub(crate) fn compute_target_slot(
     lo
 }
 
+struct InlineMarkCursor<'a> {
+    marks: &'a [rune::MarkRange],
+    sorted_indices: Option<Vec<usize>>,
+    next_pos: usize,
+    active: Vec<usize>,
+}
+
+impl<'a> InlineMarkCursor<'a> {
+    fn new(marks: &'a [rune::MarkRange]) -> Self {
+        let is_sorted = marks.windows(2).all(|w| w[0].start <= w[1].start);
+        let sorted_indices = if is_sorted {
+            None
+        } else {
+            let mut idx: Vec<usize> = (0..marks.len()).collect();
+            idx.sort_unstable_by_key(|&i| (marks[i].start, marks[i].end));
+            Some(idx)
+        };
+        Self {
+            marks,
+            sorted_indices,
+            next_pos: 0,
+            active: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn mark_index_at(&self, pos: usize) -> usize {
+        match &self.sorted_indices {
+            Some(indices) => indices[pos],
+            None => pos,
+        }
+    }
+
+    /// Advances the monotonic cursor to `[abs_start, abs_end)` and returns the
+    /// underlying marks slice along with the indices that overlap this segment.
+    fn advance_to(
+        &mut self,
+        abs_start: usize,
+        abs_end: usize,
+    ) -> (&'a [rune::MarkRange], &[usize]) {
+        self.active.retain(|&idx| self.marks[idx].end > abs_start);
+        let total = self.marks.len();
+        while self.next_pos < total {
+            let idx = self.mark_index_at(self.next_pos);
+            let m = &self.marks[idx];
+            if m.start >= abs_end {
+                break;
+            }
+            self.next_pos += 1;
+            if m.end > abs_start {
+                self.active.push(idx);
+            }
+        }
+        (self.marks, &self.active)
+    }
+}
+
+type InlineStrikeRange = (usize, usize, Option<Color>);
+
+fn push_inline_mark_span(
+    r_start: u32,
+    r_end: u32,
+    mark: &rune::Mark,
+    font_style: TextStyle,
+    rich_style: RichStyle,
+    spans: &mut Vec<rune::Span>,
+    strikes: &mut Vec<InlineStrikeRange>,
+) {
+    if r_start >= r_end {
+        return;
+    }
+    match mark {
+        rune::Mark::Bold => {
+            spans.push(rune::Span {
+                start: r_start,
+                end: r_end,
+                weight: Some((font_style.weight + 250.0).clamp(600.0, 900.0)),
+                ..rune::Span::default()
+            });
+        }
+        rune::Mark::Italic => {
+            spans.push(rune::Span {
+                start: r_start,
+                end: r_end,
+                italic: true,
+                ..rune::Span::default()
+            });
+        }
+        rune::Mark::Underline => {
+            spans.push(rune::Span {
+                start: r_start,
+                end: r_end,
+                underline: Some(Color::TRANSPARENT),
+                ..rune::Span::default()
+            });
+        }
+        rune::Mark::Strike => {
+            strikes.push((r_start as usize, r_end as usize, None));
+        }
+        rune::Mark::Code => {
+            spans.push(rune::Span {
+                start: r_start,
+                end: r_end,
+                mono: true,
+                color: rich_style.code_fg,
+                bg: Some(rich_style.code_bg),
+                bg_pad: 2.0,
+                ..rune::Span::default()
+            });
+        }
+        rune::Mark::Color(hex) => {
+            if let Some(c) = rune::hex(hex) {
+                spans.push(rune::Span {
+                    start: r_start,
+                    end: r_end,
+                    color: Some(c),
+                    ..rune::Span::default()
+                });
+            }
+        }
+        rune::Mark::Link(_) => {
+            spans.push(rune::Span {
+                start: r_start,
+                end: r_end,
+                color: Some(rich_style.link),
+                underline: Some(rich_style.link.alpha(0.65)),
+                ..rune::Span::default()
+            });
+        }
+        rune::Mark::Pill(_) => {}
+        _ => {}
+    }
+}
+
+fn build_inline_segment_spans(
+    abs_start: usize,
+    abs_end: usize,
+    marks: &[rune::MarkRange],
+    active_indices: &[usize],
+    font_style: TextStyle,
+    rich_style: RichStyle,
+) -> (Vec<rune::Span>, Vec<InlineStrikeRange>) {
+    let mut spans = Vec::with_capacity(active_indices.len());
+    let mut strikes = Vec::new();
+    // Emit non-link marks before `Mark::Link` so link color and underline win
+    // over overlapping `Mark::Color`, matching `TextEdit::rich_display_specs`.
+    for &idx in active_indices {
+        let m = &marks[idx];
+        if !matches!(m.mark, rune::Mark::Link(_)) {
+            let s = (m.start.max(abs_start) - abs_start) as u32;
+            let e = (m.end.min(abs_end) - abs_start) as u32;
+            push_inline_mark_span(
+                s,
+                e,
+                &m.mark,
+                font_style,
+                rich_style,
+                &mut spans,
+                &mut strikes,
+            );
+        }
+    }
+    for &idx in active_indices {
+        let m = &marks[idx];
+        if matches!(m.mark, rune::Mark::Link(_)) {
+            let s = (m.start.max(abs_start) - abs_start) as u32;
+            let e = (m.end.min(abs_end) - abs_start) as u32;
+            push_inline_mark_span(
+                s,
+                e,
+                &m.mark,
+                font_style,
+                rich_style,
+                &mut spans,
+                &mut strikes,
+            );
+        }
+    }
+    (spans, strikes)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_inline_rich_flow(
+    block_id: u64,
     edit: &TextEdit,
     tokens: &[RichInlineToken],
     font_style: TextStyle,
@@ -1136,46 +1318,68 @@ fn render_inline_rich_flow(
     let t = strings(lang);
     let c = &k.c;
     let mut flow = row().w_full().flex_wrap().center_y();
-    let marks = edit.marks();
+    let mut mark_cursor = InlineMarkCursor::new(edit.marks());
 
-    for token in tokens {
-        match token {
+    let mut token_idx = 0usize;
+    while token_idx < tokens.len() {
+        match &tokens[token_idx] {
             RichInlineToken::Text { start, end } => {
-                let slice = &edit.text[*start..*end];
-                if slice.is_empty() {
-                    continue;
+                // Coalesce adjacent contiguous `Text` tokens if present.
+                let run_start = *start;
+                let mut run_end = *end;
+                while token_idx + 1 < tokens.len()
+                    && let RichInlineToken::Text {
+                        start: next_start,
+                        end: next_end,
+                    } = tokens[token_idx + 1]
+                    && next_start == run_end
+                {
+                    run_end = next_end;
+                    token_idx += 1;
                 }
-                // Split into word chunks so wrapping flows naturally around inline math and footnote badges.
-                let mut chunk_start = 0usize;
-                for (idx, ch) in slice.char_indices() {
-                    if ch == ' ' {
-                        let chunk_end = idx + ch.len_utf8();
-                        let seg = &slice[chunk_start..chunk_end];
+                let slice = &edit.text[run_start..run_end];
+                if !slice.is_empty() {
+                    // Split into word chunks so wrapping flows naturally around inline math
+                    // and footnote badges, coalescing runs of consecutive spaces onto the
+                    // preceding chunk while preserving exact flex-wrap line breaking.
+                    let bytes = slice.as_bytes();
+                    let mut chunk_start = 0usize;
+                    let mut i = 0usize;
+                    while i < bytes.len() {
+                        if bytes[i] == b' ' {
+                            while i < bytes.len() && bytes[i] == b' ' {
+                                i += 1;
+                            }
+                            let seg = &slice[chunk_start..i];
+                            flow = flow.child(render_inline_text_segment(
+                                seg,
+                                run_start + chunk_start,
+                                &mut mark_cursor,
+                                font_style,
+                                text_color,
+                                rich_style,
+                            ));
+                            chunk_start = i;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if chunk_start < slice.len() {
+                        let seg = &slice[chunk_start..];
                         flow = flow.child(render_inline_text_segment(
                             seg,
-                            *start + chunk_start,
-                            marks,
+                            run_start + chunk_start,
+                            &mut mark_cursor,
                             font_style,
                             text_color,
                             rich_style,
                         ));
-                        chunk_start = chunk_end;
                     }
                 }
-                if chunk_start < slice.len() {
-                    let seg = &slice[chunk_start..];
-                    flow = flow.child(render_inline_text_segment(
-                        seg,
-                        *start + chunk_start,
-                        marks,
-                        font_style,
-                        text_color,
-                        rich_style,
-                    ));
-                }
             }
-            RichInlineToken::InlineMath { tex, .. } => {
-                flow = flow.child(math::render_inline_math(
+            RichInlineToken::InlineMath { start, tex, .. } => {
+                flow = flow.child(math::render_inline_math_memo(
+                    format!("inline-math-{block_id}-{start}"),
                     tex,
                     font_style.size,
                     text_color,
@@ -1221,6 +1425,7 @@ fn render_inline_rich_flow(
                 flow = flow.child(badge);
             }
         }
+        token_idx += 1;
     }
     flow
 }
@@ -1228,42 +1433,36 @@ fn render_inline_rich_flow(
 fn render_inline_text_segment(
     seg: &str,
     abs_start: usize,
-    all_marks: &[rune::MarkRange],
+    mark_cursor: &mut InlineMarkCursor<'_>,
     font_style: TextStyle,
     text_color: Color,
     rich_style: RichStyle,
 ) -> El {
     let abs_end = abs_start + seg.len();
-    let local_marks: Vec<rune::MarkRange> = all_marks
-        .iter()
-        .filter_map(|m| {
-            let s = m.start.max(abs_start);
-            let e = m.end.min(abs_end);
-            (s < e).then(|| rune::MarkRange::new((s - abs_start)..(e - abs_start), m.mark.clone()))
-        })
-        .collect();
-    if local_marks.is_empty() {
-        text(seg.to_owned())
+    let (marks, active) = mark_cursor.advance_to(abs_start, abs_end);
+    if active.is_empty() {
+        return text(seg.to_owned())
             .font(font_style)
             .color(text_color)
-            .pixel_snap(false)
-    } else {
-        let sub_edit = crate::rich_md::new_rich_edit(seg.to_owned(), local_marks);
-        let (spans, strikes, _, _) = sub_edit.rich_display_specs(font_style, rich_style);
-        let mut el = rich(sub_edit.text.clone(), spans)
-            .font(font_style)
-            .color(text_color)
-            .rich_style(rich_style)
             .pixel_snap(false);
-        if !strikes.is_empty() {
-            el = el.strikes(
-                strikes
-                    .into_iter()
-                    .map(|(s, e, clr)| (s as usize, e as usize, clr)),
-            );
-        }
-        el
     }
+    let (spans, strikes) =
+        build_inline_segment_spans(abs_start, abs_end, marks, active, font_style, rich_style);
+    if spans.is_empty() && strikes.is_empty() {
+        return text(seg.to_owned())
+            .font(font_style)
+            .color(text_color)
+            .pixel_snap(false);
+    }
+    let mut el = rich(seg.to_owned(), spans)
+        .font(font_style)
+        .color(text_color)
+        .rich_style(rich_style)
+        .pixel_snap(false);
+    if !strikes.is_empty() {
+        el = el.strikes(strikes);
+    }
+    el
 }
 
 fn summarize_frontmatter_keys(yaml: &str) -> String {
@@ -1931,6 +2130,7 @@ fn render_footnote_def_block(
                 && let Some(tokens) = math::scan_rich_inline_tokens(&edit.text, edit.marks())
             {
                 render_inline_rich_flow(
+                    block_id,
                     edit,
                     &tokens,
                     font_style,
@@ -4098,5 +4298,136 @@ fn handle_source_input_paste(s: &mut State, content: &rune::ClipboardContent, tx
             ));
             true
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn slice_inline_marks_cursor_bench(
+    text: &str,
+    marks: &[rune::MarkRange],
+    font_style: TextStyle,
+    rich_style: RichStyle,
+) -> (usize, usize) {
+    let mut cursor = InlineMarkCursor::new(marks);
+    let mut total_spans = 0usize;
+    let mut total_strikes = 0usize;
+    let bytes = text.as_bytes();
+    let mut chunk_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b' ' {
+            while i < bytes.len() && bytes[i] == b' ' {
+                i += 1;
+            }
+            let (marks, active) = cursor.advance_to(chunk_start, i);
+            if !active.is_empty() {
+                let (spans, strikes) = build_inline_segment_spans(
+                    chunk_start,
+                    i,
+                    marks,
+                    active,
+                    font_style,
+                    rich_style,
+                );
+                total_spans += spans.len();
+                total_strikes += strikes.len();
+            }
+            chunk_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if chunk_start < text.len() {
+        let (marks, active) = cursor.advance_to(chunk_start, text.len());
+        if !active.is_empty() {
+            let (spans, strikes) = build_inline_segment_spans(
+                chunk_start,
+                text.len(),
+                marks,
+                active,
+                font_style,
+                rich_style,
+            );
+            total_spans += spans.len();
+            total_strikes += strikes.len();
+        }
+    }
+    (total_spans, total_strikes)
+}
+
+#[cfg(test)]
+mod inline_flow_tests {
+    use super::*;
+
+    #[test]
+    fn inline_mark_cursor_matches_rich_display_specs_across_overlapping_marks() {
+        let mut text = String::new();
+        let mut word_ranges = Vec::new();
+        for w in 0..120 {
+            let start = text.len();
+            text.push_str(&format!("word{w}"));
+            if w + 1 < 120 {
+                text.push(' ');
+            }
+            word_ranges.push((start, text.len()));
+        }
+
+        // Build overlapping marks across all supported mark kinds in unsorted order.
+        let mut marks = Vec::new();
+        for i in 0..40 {
+            let s = word_ranges[i * 2].0;
+            let e = word_ranges[(i * 2 + 5).min(word_ranges.len() - 1)].1;
+            let mark = match i % 5 {
+                0 => rune::Mark::Bold,
+                1 => rune::Mark::Italic,
+                2 => rune::Mark::Strike,
+                3 => rune::Mark::Code,
+                _ => rune::Mark::Link(format!("https://example.com/{i}")),
+            };
+            marks.push(rune::MarkRange::new(s..e, mark));
+        }
+        // Reverse so unsorted-input handling is also exercised.
+        marks.reverse();
+
+        let font_style = TextStyle::new(15.0, 400.0);
+        let rich_style = RichStyle::default();
+
+        let mut cursor = InlineMarkCursor::new(&marks);
+        for &(start, end) in &word_ranges {
+            let seg = &text[start..end];
+            let (marks_slice, active) = cursor.advance_to(start, end);
+            let (actual_spans, actual_strikes) =
+                build_inline_segment_spans(start, end, marks_slice, active, font_style, rich_style);
+
+            // Compare against baseline filter + new_rich_edit + rich_display_specs.
+            let local_marks: Vec<rune::MarkRange> = marks
+                .iter()
+                .filter_map(|m| {
+                    let s = m.start.max(start);
+                    let e = m.end.min(end);
+                    (s < e).then(|| rune::MarkRange::new((s - start)..(e - start), m.mark.clone()))
+                })
+                .collect();
+            let (expected_spans, expected_strikes) = if local_marks.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                let sub_edit = crate::rich_md::new_rich_edit(seg.to_owned(), local_marks);
+                let (sp, st, _, _) = sub_edit.rich_display_specs(font_style, rich_style);
+                (
+                    sp,
+                    st.into_iter()
+                        .map(|(s, e, clr)| (s as usize, e as usize, clr))
+                        .collect(),
+                )
+            };
+
+            assert_eq!(
+                actual_spans.len(),
+                expected_spans.len(),
+                "word {start}..{end}"
+            );
+            assert_eq!(actual_strikes, expected_strikes, "strikes {start}..{end}");
+        }
+        assert!(cursor.next_pos <= marks.len());
     }
 }
