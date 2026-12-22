@@ -34713,6 +34713,294 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn inline_math_cache_hits_and_misses_preserve_a11y_and_avoid_redundant_parse_tex() {
+        let md = concat!(
+            "Paragraph with **bold** $a^2 + b^2$, repeated $a^2 + b^2$, ",
+            "~~strike~~, `$code$`, invalid $\\frac{1$, and note[^1].\n\n",
+            "[^1]: Footnote with $x + y$ and broken $\\sqrt{$.\n",
+        );
+
+        let mut rt = runtime();
+        crate::math::clear_inline_tex_parse_cache_on_current_thread();
+        crate::math::reset_parse_tex_call_count_on_current_thread();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_document_in_tab(OpenDocument::file(
+                md.to_owned(),
+                PathBuf::from("inline-math-cache-a11y.md"),
+            ));
+        });
+        // First render (cold cache): parses each distinct inline math expression once.
+        rt.frame(1.0 / 60.0);
+        let cold_parses = crate::math::parse_tex_call_count_on_current_thread();
+
+        let extract_inline_math_a11y = |rt: &rune::Runtime<State>| {
+            let tree = rt.accessibility_json();
+            let mut nodes = Vec::new();
+            collect_a11y_nodes(&tree, &mut nodes);
+            let mut math_images: Vec<String> = nodes
+                .iter()
+                .filter(|n| n["role"] == "image")
+                .filter_map(|n| n["name"].as_str().map(ToOwned::to_owned))
+                .collect();
+            math_images.sort();
+            let mut math_errors: Vec<String> = nodes
+                .iter()
+                .filter(|n| {
+                    n["role"] == "status" && n["name"].as_str().is_some_and(|s| s.starts_with('$'))
+                })
+                .filter_map(|n| n["name"].as_str().map(ToOwned::to_owned))
+                .collect();
+            math_errors.sort();
+            (math_images, math_errors)
+        };
+
+        let (cold_images, cold_errors) = extract_inline_math_a11y(&rt);
+        assert_eq!(
+            cold_parses, 4,
+            "expected 4 distinct inline TeX parses on cold render (got {cold_parses}; images={cold_images:?}, errors={cold_errors:?})"
+        );
+        assert_eq!(cold_images, vec!["a^2 + b^2", "a^2 + b^2", "x + y"]);
+        assert_eq!(cold_errors.len(), 2);
+        assert!(cold_errors.iter().any(|e| e.contains("$\\frac{1$")));
+        assert!(cold_errors.iter().any(|e| e.contains("$\\sqrt{$")));
+
+        // Repeated renders (even after bumping block revisions so blocks rebuild):
+        // must hit the parse cache and perform zero redundant `parse_tex` calls,
+        // while preserving identical accessible output.
+        crate::math::reset_parse_tex_call_count_on_current_thread();
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            let ids: Vec<u64> = (0..doc.blocks.len())
+                .filter_map(|i| doc.blocks.id_at(i))
+                .collect();
+            for id in ids {
+                doc.bump_block_rev(id);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let warm_parses = crate::math::parse_tex_call_count_on_current_thread();
+        assert_eq!(
+            warm_parses, 0,
+            "expected zero redundant parse_tex calls on repeated renders, got {warm_parses}"
+        );
+
+        let (warm_images, warm_errors) = extract_inline_math_a11y(&rt);
+        assert_eq!(warm_images, cold_images);
+        assert_eq!(warm_errors, cold_errors);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_scan_rich_inline_tokens_unclosed_dollars_and_code_marks() {
+        fn build_input(dollars: usize, code_spans: usize) -> (String, Vec<rune::MarkRange>) {
+            let mut text = String::new();
+            let mut marks = Vec::with_capacity(code_spans);
+            for i in 0..dollars {
+                if i < code_spans {
+                    let start = text.len();
+                    text.push_str("inline_code_token");
+                    let end = text.len();
+                    marks.push(rune::MarkRange::new(start..end, rune::Mark::Code));
+                    text.push(' ');
+                }
+                text.push_str("$19.99 ");
+            }
+            (text, marks)
+        }
+
+        fn baseline_scan(
+            text: &str,
+            marks: &[rune::MarkRange],
+        ) -> Option<Vec<crate::math::RichInlineToken>> {
+            fn is_in_code(offset: usize, marks: &[rune::MarkRange]) -> bool {
+                marks.iter().any(|m| {
+                    matches!(m.mark, rune::Mark::Code) && offset >= m.start && offset < m.end
+                })
+            }
+            if !text.contains('$') && !text.contains("[^") {
+                return None;
+            }
+            let bytes = text.as_bytes();
+            let len = bytes.len();
+            let mut i = 0usize;
+            while i < len {
+                if is_in_code(i, marks) {
+                    i += text[i..].chars().next().map_or(1, char::len_utf8);
+                    continue;
+                }
+                if bytes[i] == b'$'
+                    && (i == 0 || bytes[i - 1] != b'\\')
+                    && (i + 1 < len && bytes[i + 1] != b'$')
+                    && !bytes[i + 1].is_ascii_whitespace()
+                {
+                    let mut j = i + 1;
+                    while j < len {
+                        if bytes[j] == b'\n' {
+                            break;
+                        }
+                        if bytes[j] == b'$'
+                            && bytes[j - 1] != b'\\'
+                            && !bytes[j - 1].is_ascii_whitespace()
+                            && !is_in_code(j, marks)
+                        {
+                            break;
+                        }
+                        j += 1;
+                    }
+                }
+                i += text[i..].chars().next().map_or(1, char::len_utf8);
+            }
+            None
+        }
+
+        let (text_1x, marks_1x) = build_input(500, 200);
+        let (text_2x, marks_2x) = build_input(1000, 400);
+        let iters = 20;
+
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            assert_eq!(baseline_scan(&text_1x, &marks_1x), None);
+        }
+        let baseline_1x = t0.elapsed();
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            assert_eq!(
+                crate::math::scan_rich_inline_tokens(&text_1x, &marks_1x),
+                None
+            );
+        }
+        let opt_1x = t1.elapsed();
+
+        let t2 = std::time::Instant::now();
+        for _ in 0..iters {
+            assert_eq!(
+                crate::math::scan_rich_inline_tokens(&text_2x, &marks_2x),
+                None
+            );
+        }
+        let opt_2x = t2.elapsed();
+
+        eprintln!(
+            "scan_rich_inline_tokens (500 $, 200 code, {iters}x): baseline={baseline_1x:?}, optimized={opt_1x:?}, 2x_optimized={opt_2x:?}, speedup={:.1}x",
+            baseline_1x.as_secs_f64() / opt_1x.as_secs_f64().max(1e-9),
+        );
+        assert!(
+            opt_1x < baseline_1x,
+            "expected optimized scanner ({opt_1x:?}) to be faster than baseline ({baseline_1x:?})"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_inline_rich_flow_mark_slicing_and_math_memo() {
+        let mut text = String::new();
+        let mut word_ranges = Vec::with_capacity(300);
+        for w in 0..300 {
+            let start = text.len();
+            if w % 15 == 7 && w / 15 < 20 {
+                text.push_str(&format!("$x_{{{w}}} + y^{{{w}}}$"));
+            } else {
+                text.push_str(&format!("word{w}"));
+            }
+            if w + 1 < 300 {
+                text.push(' ');
+            }
+            word_ranges.push((start, text.len()));
+        }
+
+        let mut marks = Vec::with_capacity(100);
+        for i in 0..100 {
+            let s = word_ranges[i * 3].0;
+            let e = word_ranges[(i * 3 + 6).min(word_ranges.len() - 1)].1;
+            let mark = match i % 4 {
+                0 => rune::Mark::Bold,
+                1 => rune::Mark::Italic,
+                2 => rune::Mark::Strike,
+                _ => rune::Mark::Link(format!("https://example.com/{i}")),
+            };
+            marks.push(rune::MarkRange::new(s..e, mark));
+        }
+
+        let font_style = rune::TextStyle::new(15.0, 400.0);
+        let rich_style = rune::RichStyle::default();
+        let iters = 100;
+
+        let t_base = std::time::Instant::now();
+        for _ in 0..iters {
+            let mut spans_count = 0usize;
+            for &(start, end) in &word_ranges {
+                let seg = &text[start..end];
+                let local_marks: Vec<rune::MarkRange> = marks
+                    .iter()
+                    .filter_map(|m| {
+                        let s = m.start.max(start);
+                        let e = m.end.min(end);
+                        (s < e)
+                            .then(|| rune::MarkRange::new((s - start)..(e - start), m.mark.clone()))
+                    })
+                    .collect();
+                if !local_marks.is_empty() {
+                    let sub_edit = crate::rich_md::new_rich_edit(seg.to_owned(), local_marks);
+                    let (sp, st, _, _) = sub_edit.rich_display_specs(font_style, rich_style);
+                    spans_count += sp.len() + st.len();
+                }
+            }
+            assert!(spans_count > 0);
+        }
+        let base_dur = t_base.elapsed();
+
+        let t_opt = std::time::Instant::now();
+        for _ in 0..iters {
+            let (sp, st) = crate::ui::preview::slice_inline_marks_cursor_bench(
+                &text, &marks, font_style, rich_style,
+            );
+            assert!(sp + st > 0);
+        }
+        let opt_dur = t_opt.elapsed();
+
+        // Repeated headless Preview renders with 20 inline math expressions: 0 redundant parse_tex calls.
+        crate::math::clear_inline_tex_parse_cache_on_current_thread();
+        crate::math::reset_parse_tex_call_count_on_current_thread();
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.open_document_in_tab(OpenDocument::file(
+                text.clone(),
+                PathBuf::from("bench-inline-math.md"),
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+        let cold_parses = crate::math::parse_tex_call_count_on_current_thread();
+        assert_eq!(cold_parses, 20);
+
+        crate::math::reset_parse_tex_call_count_on_current_thread();
+        let t_frames = std::time::Instant::now();
+        for _ in 0..10 {
+            rt.update(|s, _| {
+                let doc = open_document_mut(s);
+                if let Some(id) = doc.blocks.id_at(0) {
+                    doc.bump_block_rev(id);
+                }
+            });
+            rt.frame(1.0 / 60.0);
+        }
+        let frames_dur = t_frames.elapsed();
+        let warm_parses = crate::math::parse_tex_call_count_on_current_thread();
+        assert_eq!(warm_parses, 0);
+
+        eprintln!(
+            "inline mark slicing (300 words, 100 marks, {iters}x): baseline={base_dur:?}, optimized={opt_dur:?}, speedup={:.1}x; 10 repeated Preview frames (20 inline math): {frames_dur:?}, redundant parse_tex={warm_parses}",
+            base_dur.as_secs_f64() / opt_dur.as_secs_f64().max(1e-9),
+        );
+        assert!(
+            opt_dur < base_dur,
+            "expected optimized mark slicing ({opt_dur:?}) to be faster than baseline ({base_dur:?})"
+        );
+    }
+
+    #[test]
     #[ignore = "repeatable performance benchmark; run with --ignored --nocapture"]
     fn benchmark_image_completions_across_multi_tab_workspace() {
         use crate::ui::preview::{preview_row_build_count, reset_preview_row_build_counter};

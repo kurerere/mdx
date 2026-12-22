@@ -1,4 +1,7 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::hash::Hash;
+use std::sync::Arc;
 
 use rune::{Align, Color, El, Mark, MarkRange, ScrollSpec, TextStyle, col, el, memo, row, text};
 use rune_kit::{Kit, ScrollBar};
@@ -974,7 +977,36 @@ fn lookup_operator(cmd: &str) -> Option<&'static str> {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static PARSE_TEX_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SCAN_DOLLAR_LOOKAHEAD_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn parse_tex_call_count_on_current_thread() -> usize {
+    PARSE_TEX_CALLS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_parse_tex_call_count_on_current_thread() {
+    PARSE_TEX_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn scan_dollar_lookahead_steps_on_current_thread() -> usize {
+    SCAN_DOLLAR_LOOKAHEAD_STEPS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_scan_dollar_lookahead_steps_on_current_thread() {
+    SCAN_DOLLAR_LOOKAHEAD_STEPS.with(|c| c.set(0));
+}
+
 pub(crate) fn parse_tex(input: &str) -> Result<Vec<MathNode>, MathError> {
+    #[cfg(test)]
+    PARSE_TEX_CALLS.with(|c| c.set(c.get() + 1));
+
     let mut parser = TexParser::new(input);
     let nodes = parser.parse_sequence(false)?;
     if let Some(extra) = parser.peek() {
@@ -1580,9 +1612,106 @@ pub(crate) fn render_math_error_fallback(block_id: u64, body: &str, message: &st
         )
 }
 
+const INLINE_TEX_PARSE_CACHE_CAP: usize = 512;
+
+type CachedParseResult = Arc<Result<Vec<MathNode>, MathError>>;
+
+struct InlineTexParseCache {
+    clock: u64,
+    entries: HashMap<String, (u64, CachedParseResult)>,
+}
+
+impl InlineTexParseCache {
+    fn new() -> Self {
+        Self {
+            clock: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get_or_parse(&mut self, trimmed: &str) -> CachedParseResult {
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        if let Some((last_used, cached)) = self.entries.get_mut(trimmed) {
+            *last_used = tick;
+            return Arc::clone(cached);
+        }
+
+        let parsed = Arc::new(parse_tex(trimmed));
+        if self.entries.len() >= INLINE_TEX_PARSE_CACHE_CAP
+            && let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&evict_key);
+        }
+        self.entries
+            .insert(trimmed.to_owned(), (tick, Arc::clone(&parsed)));
+        parsed
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.clock = 0;
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+thread_local! {
+    static INLINE_TEX_PARSE_CACHE: RefCell<InlineTexParseCache> =
+        RefCell::new(InlineTexParseCache::new());
+}
+
+pub(crate) fn parse_tex_cached(trimmed: &str) -> CachedParseResult {
+    INLINE_TEX_PARSE_CACHE.with(|cache| cache.borrow_mut().get_or_parse(trimmed))
+}
+
+#[cfg(test)]
+pub(crate) fn clear_inline_tex_parse_cache_on_current_thread() {
+    INLINE_TEX_PARSE_CACHE.with(|cache| cache.borrow_mut().clear());
+}
+
+#[cfg(test)]
+pub(crate) fn inline_tex_parse_cache_len_on_current_thread() -> usize {
+    INLINE_TEX_PARSE_CACHE.with(|cache| cache.borrow().len())
+}
+
+fn color_bits(c: Color) -> (u32, u32, u32, u32) {
+    (c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits())
+}
+
+pub(crate) fn render_inline_math_memo(
+    memo_key: String,
+    tex: &str,
+    font_size: f32,
+    text_color: Color,
+    k: &Kit,
+) -> El {
+    memo(
+        memo_key,
+        (
+            tex,
+            font_size.to_bits(),
+            color_bits(text_color),
+            k.dark,
+            k.text_scale().to_bits(),
+            rune::text::font_epoch(),
+        ),
+        || render_inline_math(tex, font_size, text_color, k),
+    )
+}
+
 pub(crate) fn render_inline_math(tex: &str, font_size: f32, text_color: Color, k: &Kit) -> El {
     let trimmed = tex.trim();
-    match parse_tex(trimmed) {
+    let parsed = parse_tex_cached(trimmed);
+    match parsed.as_ref() {
         Ok(nodes) => {
             let ctx = RenderCtx {
                 font_size,
@@ -1596,7 +1725,7 @@ pub(crate) fn render_inline_math(tex: &str, font_size: f32, text_color: Color, k
                     .px(2.0)
                     .center_y()
                     .self_center()
-                    .child(render_nodes(&nodes, ctx, k).a11y_hidden()),
+                    .child(render_nodes(nodes, ctx, k).a11y_hidden()),
                 normalized,
             )
         }
@@ -1616,7 +1745,7 @@ pub(crate) fn render_inline_math(tex: &str, font_size: f32, text_color: Color, k
                 .role("status")
                 .label(a11y_label)
                 .description(err.message.clone())
-                .help(err.message)
+                .help(err.message.clone())
                 .child(
                     text(raw)
                         .font(TextStyle {
@@ -1650,10 +1779,73 @@ pub(crate) enum RichInlineToken {
     },
 }
 
-fn is_in_code_mark(offset: usize, marks: &[MarkRange]) -> bool {
-    marks
-        .iter()
-        .any(|m| matches!(m.mark, Mark::Code) && offset >= m.start && offset < m.end)
+fn build_code_mark_intervals(marks: &[MarkRange], len: usize) -> Vec<(usize, usize)> {
+    let mut intervals: Vec<(usize, usize)> = Vec::new();
+    let mut sorted = true;
+    let mut prev_start = 0usize;
+    for m in marks {
+        if matches!(m.mark, Mark::Code) {
+            let s = m.start.min(len);
+            let e = m.end.min(len);
+            if s < e {
+                if !intervals.is_empty() && s < prev_start {
+                    sorted = false;
+                }
+                prev_start = s;
+                intervals.push((s, e));
+            }
+        }
+    }
+    if intervals.len() <= 1 {
+        return intervals;
+    }
+    if !sorted {
+        intervals.sort_unstable_by_key(|&(s, e)| (s, e));
+    }
+    let mut write = 0usize;
+    for read in 1..intervals.len() {
+        let (s, e) = intervals[read];
+        if s <= intervals[write].1 {
+            if e > intervals[write].1 {
+                intervals[write].1 = e;
+            }
+        } else {
+            write += 1;
+            intervals[write] = (s, e);
+        }
+    }
+    intervals.truncate(write + 1);
+    intervals
+}
+
+#[inline]
+fn advance_code_cursor(
+    intervals: &[(usize, usize)],
+    cursor: &mut usize,
+    offset: usize,
+) -> Option<usize> {
+    while *cursor < intervals.len() && intervals[*cursor].1 <= offset {
+        *cursor += 1;
+    }
+    if *cursor < intervals.len() && intervals[*cursor].0 <= offset {
+        Some(intervals[*cursor].1)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn in_code_intervals_from(
+    intervals: &[(usize, usize)],
+    start_cursor: usize,
+    offset: usize,
+) -> bool {
+    let slice = &intervals[start_cursor..];
+    if slice.is_empty() {
+        return false;
+    }
+    let idx = slice.partition_point(|&(_, e)| e <= offset);
+    idx < slice.len() && slice[idx].0 <= offset
 }
 
 /// Scans an unfocused rich block's text for `$...$` inline math and `[^label]` footnote
@@ -1669,14 +1861,22 @@ pub(crate) fn scan_rich_inline_tokens(
 
     let bytes = text.as_bytes();
     let len = bytes.len();
+    let code_intervals = build_code_mark_intervals(marks, len);
+    let mut code_cursor = 0usize;
+    let mut no_closing_dollar_before = 0usize;
     let mut tokens = Vec::new();
     let mut has_special = false;
     let mut text_start = 0usize;
     let mut i = 0usize;
 
     while i < len {
-        if is_in_code_mark(i, marks) {
-            i += text[i..].chars().next().map_or(1, char::len_utf8);
+        if let Some(code_end) = advance_code_cursor(&code_intervals, &mut code_cursor, i) {
+            let next = text.ceil_char_boundary(code_end.min(len));
+            i = if next > i {
+                next
+            } else {
+                i + text[i..].chars().next().map_or(1, char::len_utf8)
+            };
             continue;
         }
 
@@ -1692,7 +1892,11 @@ pub(crate) fn scan_rich_inline_tokens(
                 }
                 j += 1;
             }
-            if valid && j > label_start && j < len && bytes[j] == b']' && !is_in_code_mark(j, marks)
+            if valid
+                && j > label_start
+                && j < len
+                && bytes[j] == b']'
+                && !in_code_intervals_from(&code_intervals, code_cursor, j)
             {
                 if text_start < i {
                     tokens.push(RichInlineToken::Text {
@@ -1713,21 +1917,26 @@ pub(crate) fn scan_rich_inline_tokens(
         }
 
         // Check for inline math `$...$` (not escaped `\$` and not `$$`)
-        if bytes[i] == b'$'
+        if i >= no_closing_dollar_before
+            && bytes[i] == b'$'
             && (i == 0 || bytes[i - 1] != b'\\')
             && (i + 1 < len && bytes[i + 1] != b'$')
             && !bytes[i + 1].is_ascii_whitespace()
         {
             let mut j = i + 1;
+            let mut look_code_cursor = code_cursor;
             let mut found_end = None;
             while j < len {
+                #[cfg(test)]
+                SCAN_DOLLAR_LOOKAHEAD_STEPS.with(|c| c.set(c.get() + 1));
+
                 if bytes[j] == b'\n' {
                     break;
                 }
                 if bytes[j] == b'$'
                     && bytes[j - 1] != b'\\'
                     && !bytes[j - 1].is_ascii_whitespace()
-                    && !is_in_code_mark(j, marks)
+                    && advance_code_cursor(&code_intervals, &mut look_code_cursor, j).is_none()
                 {
                     found_end = Some(j);
                     break;
@@ -1753,6 +1962,10 @@ pub(crate) fn scan_rich_inline_tokens(
                     text_start = i;
                     continue;
                 }
+            } else {
+                // No valid closing `$` exists anywhere in `(i + 1)..j` on this line,
+                // so no subsequent opening `$` before `j` can close on this line either.
+                no_closing_dollar_before = j;
             }
         }
 
@@ -1846,5 +2059,240 @@ mod tests {
             t,
             RichInlineToken::InlineMath { tex, .. } if tex == "code"
         )));
+    }
+
+    fn reference_scan_rich_inline_tokens(
+        text: &str,
+        marks: &[MarkRange],
+    ) -> Option<Vec<RichInlineToken>> {
+        fn ref_in_code(offset: usize, marks: &[MarkRange]) -> bool {
+            marks
+                .iter()
+                .any(|m| matches!(m.mark, Mark::Code) && offset >= m.start && offset < m.end)
+        }
+
+        if !text.contains('$') && !text.contains("[^") {
+            return None;
+        }
+        let bytes = text.as_bytes();
+        let len = bytes.len();
+        let mut tokens = Vec::new();
+        let mut has_special = false;
+        let mut text_start = 0usize;
+        let mut i = 0usize;
+        while i < len {
+            if ref_in_code(i, marks) {
+                i += text[i..].chars().next().map_or(1, char::len_utf8);
+                continue;
+            }
+            if bytes[i] == b'[' && i + 2 < len && bytes[i + 1] == b'^' {
+                let label_start = i + 2;
+                let mut j = label_start;
+                let mut valid = true;
+                while j < len && bytes[j] != b']' {
+                    if bytes[j].is_ascii_whitespace() || bytes[j] == b'[' {
+                        valid = false;
+                        break;
+                    }
+                    j += 1;
+                }
+                if valid && j > label_start && j < len && bytes[j] == b']' && !ref_in_code(j, marks)
+                {
+                    if text_start < i {
+                        tokens.push(RichInlineToken::Text {
+                            start: text_start,
+                            end: i,
+                        });
+                    }
+                    tokens.push(RichInlineToken::FootnoteRef {
+                        start: i,
+                        end: j + 1,
+                        label: text[label_start..j].to_owned(),
+                    });
+                    has_special = true;
+                    i = j + 1;
+                    text_start = i;
+                    continue;
+                }
+            }
+            if bytes[i] == b'$'
+                && (i == 0 || bytes[i - 1] != b'\\')
+                && (i + 1 < len && bytes[i + 1] != b'$')
+                && !bytes[i + 1].is_ascii_whitespace()
+            {
+                let mut j = i + 1;
+                let mut found_end = None;
+                while j < len {
+                    if bytes[j] == b'\n' {
+                        break;
+                    }
+                    if bytes[j] == b'$'
+                        && bytes[j - 1] != b'\\'
+                        && !bytes[j - 1].is_ascii_whitespace()
+                        && !ref_in_code(j, marks)
+                    {
+                        found_end = Some(j);
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some(end_dollar) = found_end {
+                    let tex = &text[i + 1..end_dollar];
+                    if !tex.is_empty() {
+                        if text_start < i {
+                            tokens.push(RichInlineToken::Text {
+                                start: text_start,
+                                end: i,
+                            });
+                        }
+                        tokens.push(RichInlineToken::InlineMath {
+                            start: i,
+                            end: end_dollar + 1,
+                            tex: tex.to_owned(),
+                        });
+                        has_special = true;
+                        i = end_dollar + 1;
+                        text_start = i;
+                        continue;
+                    }
+                }
+            }
+            i += text[i..].chars().next().map_or(1, char::len_utf8);
+        }
+        if !has_special {
+            return None;
+        }
+        if text_start < len {
+            tokens.push(RichInlineToken::Text {
+                start: text_start,
+                end: len,
+            });
+        }
+        Some(tokens)
+    }
+
+    #[test]
+    fn scan_rich_inline_tokens_matches_reference_across_edge_cases() {
+        let cases: Vec<(&str, Vec<MarkRange>)> = vec![
+            ("No math or footnote here.", vec![]),
+            ("Escaped \\$5 and \\$10 only.", vec![]),
+            ("Display $$x^2 + y^2$$ is skipped.", vec![]),
+            ("Spaces $ x $ and $x $ and $ x$ are skipped.", vec![]),
+            ("Currency $10 and $20 and $30 unclosed.", vec![]),
+            (
+                "Line1 $10 and $20\nLine2 $a+b$ and $30\nLine3 [^fn1]",
+                vec![],
+            ),
+            (
+                "Adjacent $a$$b$ and [^1][^two] and [^bad label] and [^a[b] and [^].",
+                vec![],
+            ),
+            ("Escaped end $a \\$ b$ ok.", vec![]),
+            (
+                "UTF-8 公式 $α + β$ 与代码 $code$ 和注释[^注1] 以及 $10 和 $20",
+                vec![MarkRange::new(
+                    "UTF-8 公式 $α + β$ 与代码 ".len().."UTF-8 公式 $α + β$ 与代码 $code$".len(),
+                    Mark::Code,
+                )],
+            ),
+            (
+                // Unsorted and overlapping code marks, including one covering only closing `$` or `]`.
+                "A $x$ B $y$ C [^1] D $z$",
+                vec![
+                    MarkRange::new(17..18, Mark::Code), // closing `]` of [^1]
+                    MarkRange::new(8..10, Mark::Code),  // `$y`
+                    MarkRange::new(9..11, Mark::Code),  // `y$` overlapping
+                    MarkRange::new(2..3, Mark::Bold),   // non-code mark
+                ],
+            ),
+        ];
+
+        for (text, marks) in &cases {
+            let expected = reference_scan_rich_inline_tokens(text, marks);
+            let actual = scan_rich_inline_tokens(text, marks);
+            assert_eq!(
+                actual, expected,
+                "mismatch for input {text:?} with marks {marks:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scan_rich_inline_tokens_unclosed_dollars_and_code_marks_scale_linearly_regression() {
+        let mut text = String::new();
+        let mut marks = Vec::new();
+        for i in 0..500 {
+            if i < 200 {
+                let start = text.len();
+                text.push_str("code_span");
+                let end = text.len();
+                marks.push(MarkRange::new(start..end, Mark::Code));
+                text.push(' ');
+            }
+            text.push_str("$100 ");
+        }
+
+        reset_scan_dollar_lookahead_steps_on_current_thread();
+        let tokens = scan_rich_inline_tokens(&text, &marks);
+        let steps = scan_dollar_lookahead_steps_on_current_thread();
+        assert_eq!(tokens, None);
+        assert!(
+            steps <= text.len(),
+            "dollar lookahead must be linear (visited {steps} steps for {} bytes)",
+            text.len()
+        );
+
+        // Multi-line unclosed dollars plus valid math on the final line.
+        let mut multiline = String::new();
+        for line in 0..10 {
+            for _ in 0..50 {
+                multiline.push_str("$42 ");
+            }
+            if line == 9 {
+                multiline.push_str("\nfinal $x^2 + 1$ end");
+            } else {
+                multiline.push('\n');
+            }
+        }
+        reset_scan_dollar_lookahead_steps_on_current_thread();
+        let tokens = scan_rich_inline_tokens(&multiline, &[]).expect("should find final math");
+        let steps = scan_dollar_lookahead_steps_on_current_thread();
+        assert!(tokens.iter().any(|t| matches!(
+            t,
+            RichInlineToken::InlineMath { tex, .. } if tex == "x^2 + 1"
+        )));
+        assert!(
+            steps <= multiline.len(),
+            "multi-line dollar lookahead must be linear (visited {steps} steps for {} bytes)",
+            multiline.len()
+        );
+    }
+
+    #[test]
+    fn inline_tex_parse_cache_reuses_results_and_stays_bounded() {
+        clear_inline_tex_parse_cache_on_current_thread();
+        reset_parse_tex_call_count_on_current_thread();
+
+        let first_ok = parse_tex_cached("E = mc^2");
+        let second_ok = parse_tex_cached("E = mc^2");
+        assert_eq!(parse_tex_call_count_on_current_thread(), 1);
+        assert_eq!(first_ok.as_ref(), second_ok.as_ref());
+        assert!(first_ok.is_ok());
+
+        let first_err = parse_tex_cached(r"\frac{1");
+        let second_err = parse_tex_cached(r"\frac{1");
+        assert_eq!(parse_tex_call_count_on_current_thread(), 2);
+        assert_eq!(first_err.as_ref(), second_err.as_ref());
+        assert!(first_err.is_err());
+
+        // Exceeding capacity must evict and remain strictly bounded.
+        for i in 0..(INLINE_TEX_PARSE_CACHE_CAP + 64) {
+            let expr = format!("x_{{{i}}} + {i}");
+            let _ = parse_tex_cached(&expr);
+        }
+        assert!(
+            inline_tex_parse_cache_len_on_current_thread() <= INLINE_TEX_PARSE_CACHE_CAP,
+            "inline TeX parse cache exceeded capacity bound"
+        );
     }
 }
