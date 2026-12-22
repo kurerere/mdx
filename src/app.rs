@@ -367,6 +367,8 @@ pub(crate) struct State {
     pub(crate) save_conflict: Option<SaveConflictDialogState>,
     pub(crate) pending_after_save: Option<PendingAfterSave>,
     pub(crate) appearance: AppearanceSettings,
+    pub(crate) focus_mode: bool,
+    pub(crate) typewriter_mode: bool,
     pub(crate) auto_save_enabled: bool,
     pub(crate) auto_save_interval_secs: u64,
     pub(crate) restore_session_on_startup: bool,
@@ -1802,6 +1804,8 @@ impl Default for State {
             save_conflict: None,
             pending_after_save: None,
             appearance: AppearanceSettings::default(),
+            focus_mode: false,
+            typewriter_mode: false,
             auto_save_enabled: false,
             auto_save_interval_secs: settings::AUTO_SAVE_INTERVAL_DEFAULT_SECS,
             restore_session_on_startup: true,
@@ -1919,6 +1923,10 @@ impl State {
             base_font: self.appearance.base_font.clone(),
             code_font: self.appearance.code_font.clone(),
             text_scale: self.appearance.text_scale,
+            prose_width: self.appearance.prose_width,
+            line_height: settings::sanitize_line_height(self.appearance.line_height),
+            focus_mode: self.focus_mode,
+            typewriter_mode: self.typewriter_mode,
             shortcuts: self.shortcuts.clone(),
             outline_width: self.outline_width,
             sidebar_mode: self.sidebar_mode,
@@ -1980,15 +1988,140 @@ impl State {
 
     pub(crate) fn sync_active_document_text_scale(&mut self) {
         let scale = self.effective_text_scale();
+        let prose_width = self.appearance.prose_width;
+        let line_height = settings::sanitize_line_height(self.appearance.line_height);
         if let Some(doc) = self.active_document_mut() {
-            doc.sync_text_scale(scale);
+            doc.sync_layout_metrics(scale, prose_width, line_height);
         }
     }
 
     pub(crate) fn invalidate_document_layouts_for_scale(&mut self, scale: f32) {
+        let prose_width = self.appearance.prose_width;
+        let line_height = settings::sanitize_line_height(self.appearance.line_height);
         if let Some(doc) = self.active_document_mut() {
-            doc.sync_text_scale(scale);
+            doc.sync_layout_metrics(scale, prose_width, line_height);
         }
+    }
+
+    pub(crate) fn set_focus_mode(&mut self, enabled: bool) -> bool {
+        if self.focus_mode == enabled {
+            return false;
+        }
+        self.focus_mode = enabled;
+        self.persist_config();
+        true
+    }
+
+    pub(crate) fn toggle_focus_mode(&mut self) -> bool {
+        self.set_focus_mode(!self.focus_mode)
+    }
+
+    pub(crate) fn set_typewriter_mode(&mut self, enabled: bool, tx: &mut Tx) -> bool {
+        if self.typewriter_mode == enabled {
+            return false;
+        }
+        self.typewriter_mode = enabled;
+        if let Some(doc) = self.active_document_mut() {
+            doc.typewriter_last_target = None;
+            doc.typewriter_last_source_line = None;
+        }
+        if enabled {
+            self.sync_typewriter_scroll(tx);
+        }
+        self.persist_config();
+        true
+    }
+
+    pub(crate) fn toggle_typewriter_mode(&mut self, tx: &mut Tx) -> bool {
+        self.set_typewriter_mode(!self.typewriter_mode, tx)
+    }
+
+    pub(crate) fn sync_typewriter_scroll(&mut self, tx: &mut Tx) {
+        if !self.typewriter_mode {
+            if let Some(doc) = self.active_document_mut() {
+                doc.typewriter_last_target = None;
+                doc.typewriter_last_source_line = None;
+            }
+            return;
+        }
+        let Some(doc) = self.active_document_mut() else {
+            return;
+        };
+        match doc.mode {
+            DocumentMode::Preview => {
+                doc.typewriter_last_source_line = None;
+                let current = doc.active_block_id().map(|id| {
+                    let rev = doc.block_revs.get(&id).copied().unwrap_or(0);
+                    (id, doc.structure_rev, rev)
+                });
+                if current == doc.typewriter_last_target {
+                    return;
+                }
+                doc.typewriter_last_target = current;
+                if let Some((block_id, _, _)) = current
+                    && let Some(idx) = doc.blocks.position_by_id(block_id)
+                    && let Some(row_key) = doc.cached_row_keys.get(idx).cloned()
+                {
+                    tx.scroll_center_in("document-scroll", row_key);
+                }
+            }
+            DocumentMode::Source => {
+                doc.typewriter_last_target = None;
+                let line = doc.source_caret_line();
+                if doc.typewriter_last_source_line == Some(line) {
+                    return;
+                }
+                doc.typewriter_last_source_line = Some(line);
+                let target_y = doc.source_typewriter_scroll_y();
+                tx.scroll_to_y("source-scroll", target_y);
+            }
+        }
+    }
+
+    pub(crate) fn force_typewriter_recenter(&mut self, tx: &mut Tx) {
+        if !self.typewriter_mode {
+            return;
+        }
+        if let Some(doc) = self.active_document_mut() {
+            doc.typewriter_last_target = None;
+            doc.typewriter_last_source_line = None;
+        }
+        self.sync_typewriter_scroll(tx);
+    }
+
+    pub(crate) fn set_prose_width(&mut self, width: settings::ProseWidth) -> bool {
+        if self.appearance.prose_width == width {
+            return false;
+        }
+        self.appearance.prose_width = width;
+        self.sync_active_document_text_scale();
+        self.persist_config();
+        true
+    }
+
+    pub(crate) fn set_line_height(&mut self, next: f32) -> bool {
+        let clamped = settings::sanitize_line_height(next);
+        if (self.appearance.line_height - clamped).abs() < 1e-4 {
+            return false;
+        }
+        self.appearance.line_height = clamped;
+        self.sync_active_document_text_scale();
+        self.persist_config();
+        true
+    }
+
+    pub(crate) fn step_line_height_up(&mut self) -> bool {
+        let next = settings::step_line_height_up(self.appearance.line_height);
+        self.set_line_height(next)
+    }
+
+    pub(crate) fn step_line_height_down(&mut self) -> bool {
+        let next = settings::step_line_height_down(self.appearance.line_height);
+        self.set_line_height(next)
+    }
+
+    pub(crate) fn reset_line_height(&mut self) -> bool {
+        self.set_line_height(settings::LINE_HEIGHT_DEFAULT)
     }
 
     pub(crate) fn set_text_scale(&mut self, next: f32) -> bool {
@@ -2161,6 +2294,10 @@ impl State {
         self.appearance.base_font = cfg.base_font;
         self.appearance.code_font = cfg.code_font;
         self.appearance.text_scale = settings::sanitize_text_scale(cfg.text_scale);
+        self.appearance.prose_width = cfg.prose_width;
+        self.appearance.line_height = settings::sanitize_line_height(cfg.line_height);
+        self.focus_mode = cfg.focus_mode;
+        self.typewriter_mode = cfg.typewriter_mode;
         self.shortcuts = cfg.shortcuts;
         self.invalidate_document_layouts_for_scale(self.effective_text_scale());
         if cfg.outline_width.is_finite() {
@@ -6670,6 +6807,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.poll_stale_tab_tear();
     let default_editor_changed = s.poll_default_editor(tx);
     let updater_changed = updater::poll_updater(s, now, tx);
+    s.sync_typewriter_scroll(tx);
     config_write_changed
         || doc_io_changed
         || startup_restore_changed

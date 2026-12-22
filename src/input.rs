@@ -439,6 +439,16 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
+    if s.shortcuts.matches(ShortcutAction::ToggleFocusMode, ev, tx) {
+        s.toggle_focus_mode();
+        return true;
+    }
+    if s.shortcuts
+        .matches(ShortcutAction::ToggleTypewriterMode, ev, tx)
+    {
+        s.toggle_typewriter_mode(tx);
+        return true;
+    }
     if s.shortcuts.matches(ShortcutAction::ZoomIn, ev, tx) {
         s.zoom_in();
         return true;
