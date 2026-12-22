@@ -3891,6 +3891,7 @@ pub(crate) fn source_content(
         .placeholder(t.markdown_placeholder, c.text_faint)
         .caret(c.text_base, k.selection())
         .label(t.markdown_source)
+        .description_static(t.source_editor_a11y_description)
         .w_full()
         .on_edit(|s: &mut State| {
             let doc = s
@@ -3935,6 +3936,7 @@ pub(crate) fn source_content(
     let shell = col()
         .key("source-editor")
         .role("textbox")
+        .description_static(t.source_editor_a11y_description)
         .w_full()
         .min_h(min_inner + 2.0 * padding)
         .padding(padding)
@@ -3950,7 +3952,7 @@ pub(crate) fn source_content(
     } else {
         k.elevate(shell, k.elevation.input())
     };
-    col()
+    let mut pane = col()
         .key("content-pane")
         .motion(drawer_spring)
         .grow(1.0)
@@ -3966,13 +3968,44 @@ pub(crate) fn source_content(
                 .px(18.0)
                 .pb(18.0)
                 .child(shell),
-        )
+        );
+    if document.edit.focused {
+        let hint_pill = row()
+            .key("source-editor-exit-hint-pill")
+            .pin(Some(54.0), Some(15.0), None, None)
+            .px(8.0)
+            .py(4.0)
+            .center()
+            .radius(6.0)
+            .fill(k.alpha(c.bg_base, 0.92))
+            .border(1.0, control_border(k))
+            .child(
+                text(t.source_editor_exit_hint)
+                    .key("source-editor-exit-hint")
+                    .font(TextStyle::new(11.0, 400.0).lh(14.0))
+                    .color(c.text_muted),
+            );
+        pane = pane.child(hint_pill);
+    }
+    pane
 }
 
-fn handle_source_input_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+fn handle_source_input_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(doc) = s.active_document_mut() else {
         return false;
     };
+
+    if ev.key == Key::Escape
+        && !ev.mods.ctrl
+        && !ev.mods.cmd
+        && !ev.mods.alt
+        && !ev.mods.shift
+        && !ev.mods.logo
+    {
+        doc.edit.focused = false;
+        tx.focus("mode-toggle", true);
+        return true;
+    }
 
     if let Some(fmt) = format_shortcut_for_key(ev) {
         doc.ensure_source_snapshot();
