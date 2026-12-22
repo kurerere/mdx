@@ -1554,6 +1554,16 @@ fn fallback_random_suffix() -> String {
     format!("{:016x}{:016x}", h1.finish(), h2.finish())
 }
 
+fn encode_lower_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
 fn generate_staging_random_suffix() -> String {
     #[cfg(unix)]
     {
@@ -1562,12 +1572,7 @@ fn generate_staging_random_suffix() -> String {
             .and_then(|mut f| f.read_exact(&mut bytes))
             .is_ok()
         {
-            let mut hex = String::with_capacity(bytes.len() * 2);
-            for byte in bytes {
-                use std::fmt::Write as _;
-                let _ = write!(&mut hex, "{byte:02x}");
-            }
-            return hex;
+            return encode_lower_hex(&bytes);
         }
     }
     fallback_random_suffix()
@@ -1840,7 +1845,7 @@ fn download_and_stage_update_with_config(
 
         on_installing();
 
-        let actual = format!("{:x}", hasher.finalize());
+        let actual = encode_lower_hex(&hasher.finalize());
         verify_sha256_manifest_with(
             release.checksum_url.as_deref(),
             &release.asset_name,
@@ -4138,6 +4143,51 @@ mod tests {
             |_| Ok(sums),
         )
         .expect("matching sha256 over trusted github https succeeds");
+    }
+
+    #[test]
+    fn encode_lower_hex_formats_bytes_and_sha256_digests() {
+        assert_eq!(encode_lower_hex(&[]), "");
+        assert_eq!(
+            encode_lower_hex(&[0x00, 0x0a, 0x0f, 0x10, 0xff]),
+            "000a0f10ff"
+        );
+
+        let empty_digest = encode_lower_hex(&Sha256::digest(b""));
+        assert_eq!(
+            empty_digest,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+
+        let mut hasher = Sha256::new();
+        let cancel = AtomicBool::new(false);
+        let mut out = Vec::new();
+        let mut reader = io::Cursor::new(b"abc".as_slice());
+        stream_download_to_writer(
+            &mut reader,
+            &mut out,
+            &mut hasher,
+            &cancel,
+            Some(3),
+            64,
+            |_, _| {},
+        )
+        .expect("streaming sample payload succeeds");
+        let actual = encode_lower_hex(&hasher.finalize());
+        assert_eq!(
+            actual,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let sums = format!("{actual}  mdx-v0.2.0-linux-x86_64.tar.gz\n");
+        verify_sha256_manifest_with(
+            Some("https://github.com/kurerere/mdx/releases/download/v0.2.0/SHA256SUMS.txt"),
+            "mdx-v0.2.0-linux-x86_64.tar.gz",
+            &actual,
+            false,
+            |_| Ok(sums),
+        )
+        .expect("streamed sha256 hex digest verifies against manifest");
     }
 
     #[test]
