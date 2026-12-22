@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use rune::{El, ScrollSpec, TextStyle, col, memo, row, text};
+use rune::{El, ScrollSpec, col, memo, row, text};
 use rune_kit::{Kit, MarkdownStyle, ScrollBar};
 
 use crate::i18n::{Language, mermaid_diagram_label, strings};
@@ -125,11 +125,15 @@ pub(crate) fn mermaid_diagram_alt(lang: Language, body: &str) -> String {
     )
 }
 
+pub(crate) fn mermaid_node_border(k: &Kit) -> rune::Color {
+    k.alpha(k.c.text_base, if k.dark { 0.48 } else { 0.52 })
+}
+
 pub(crate) fn mermaid_style(k: &Kit, max_width: f32) -> MarkdownStyle {
     let c = &k.c;
     let hairline = k.alpha(c.text_base, if k.dark { 0.16 } else { 0.12 });
     let node_fill = if k.dark { c.layer_02 } else { c.bg_base };
-    let node_border = k.alpha(c.text_base, if k.dark { 0.20 } else { 0.18 });
+    let node_border = mermaid_node_border(k);
     let line = k.alpha(c.text_base, if k.dark { 0.56 } else { 0.48 });
     let cluster_fill = k.alpha(c.text_base, if k.dark { 0.04 } else { 0.03 });
     MarkdownStyle::from_kit(k)
@@ -271,11 +275,7 @@ pub(crate) fn render_mermaid_error_banner(block_id: u64, message: &str, k: &Kit)
             .border_sides([0.0, 0.0, 0.5, 0.0], border)
             .child(
                 text(message.to_owned())
-                    .font(TextStyle {
-                        size: 12.0,
-                        line_height: 17.0,
-                        ..k.ty.ui_compact
-                    })
+                    .font(crate::ui::scaled_text_style(k, 12.0, 400.0, 17.0))
                     .color(c.danger.fg)
                     .wrap()
                     .wrap_anywhere()

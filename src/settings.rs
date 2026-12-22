@@ -1948,6 +1948,7 @@ pub fn settings_dialog(
                                             text(err_msg)
                                                 .grow(1.0)
                                                 .min_w(0.0)
+                                                .wrap()
                                                 .font(k.ty.ui_compact)
                                                 .color(k.c.danger.fg),
                                         )
@@ -1968,6 +1969,9 @@ pub fn settings_dialog(
                                         .fill(k.c.danger.bg)
                                         .child(
                                             text(err_msg)
+                                                .grow(1.0)
+                                                .min_w(0.0)
+                                                .wrap()
                                                 .font(k.ty.ui_compact)
                                                 .color(k.c.danger.fg),
                                         ),

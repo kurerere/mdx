@@ -905,7 +905,7 @@ pub(crate) fn code_lang_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
 
     let menu = col()
         .key("code-lang-picker")
-        .w(220.0)
+        .w(crate::ui::scaled_width(k, 220.0))
         .padding(6.0)
         .gap(6.0)
         .radius(10.0)

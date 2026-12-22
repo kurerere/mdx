@@ -2132,11 +2132,7 @@ fn render_image_block(
             if !alt.trim().is_empty() && editor.is_none() {
                 inner = inner.child(
                     text(alt.to_owned())
-                        .font(TextStyle {
-                            size: 12.5,
-                            line_height: 18.0,
-                            ..k.ty.ui_compact
-                        })
+                        .font(crate::ui::scaled_text_style(k, 12.5, 400.0, 18.0))
                         .color(c.text_muted)
                         .wrap()
                         .wrap_anywhere(),
@@ -2147,7 +2143,10 @@ fn render_image_block(
         crate::image_loader::ImageLoadState::Loading => {
             let mut placeholder = col()
                 .w_full()
-                .h(crate::image_loader::DEFAULT_IMAGE_BLOCK_HEIGHT)
+                .min_h(crate::ui::scaled_height(
+                    k,
+                    crate::image_loader::DEFAULT_IMAGE_BLOCK_HEIGHT,
+                ))
                 .px(16.0)
                 .py(12.0)
                 .center()
@@ -2157,21 +2156,13 @@ fn render_image_block(
                 .radius(8.0)
                 .child(
                     text(t.image_loading.to_owned())
-                        .font(TextStyle {
-                            size: 13.0,
-                            line_height: 18.0,
-                            ..k.ty.ui_compact
-                        })
+                        .font(crate::ui::scaled_text_style(k, 13.0, 400.0, 18.0))
                         .color(c.text_muted),
                 );
             if !alt.trim().is_empty() {
                 placeholder = placeholder.child(
                     text(alt.to_owned())
-                        .font(TextStyle {
-                            size: 12.0,
-                            line_height: 17.0,
-                            ..k.ty.ui_compact
-                        })
+                        .font(crate::ui::scaled_text_style(k, 12.0, 400.0, 17.0))
                         .color(c.text_faint)
                         .wrap()
                         .wrap_anywhere(),
@@ -2192,7 +2183,10 @@ fn render_image_block(
             let mut fallback = col()
                 .key(format!("image-error-{block_id}"))
                 .w_full()
-                .min_h(crate::image_loader::IMAGE_ERROR_CARD_HEIGHT)
+                .min_h(crate::ui::scaled_height(
+                    k,
+                    crate::image_loader::IMAGE_ERROR_CARD_HEIGHT,
+                ))
                 .px(14.0)
                 .py(12.0)
                 .gap(4.0)
@@ -2201,22 +2195,13 @@ fn render_image_block(
                 .radius(8.0)
                 .child(
                     text(t.image_load_failed.to_owned())
-                        .font(TextStyle {
-                            size: 13.0,
-                            line_height: 18.0,
-                            weight: 600.0,
-                            ..k.ty.ui_compact
-                        })
+                        .font(crate::ui::scaled_text_style(k, 13.0, 600.0, 18.0))
                         .color(c.danger.fg),
                 );
             if !alt.trim().is_empty() {
                 fallback = fallback.child(
                     text(alt.to_owned())
-                        .font(TextStyle {
-                            size: 12.5,
-                            line_height: 18.0,
-                            ..k.ty.ui_compact
-                        })
+                        .font(crate::ui::scaled_text_style(k, 12.5, 400.0, 18.0))
                         .color(c.text_base)
                         .wrap()
                         .wrap_anywhere()
@@ -2226,11 +2211,7 @@ fn render_image_block(
             if !url.trim().is_empty() {
                 fallback = fallback.child(
                     text(url.to_owned())
-                        .font(TextStyle {
-                            size: 12.0,
-                            line_height: 17.0,
-                            ..k.ty.small
-                        })
+                        .font(crate::ui::scaled_text_style(k, 12.0, 400.0, 17.0))
                         .color(c.text_muted)
                         .wrap()
                         .wrap_anywhere()
@@ -2240,11 +2221,7 @@ fn render_image_block(
             if !err_detail.is_empty() {
                 fallback = fallback.child(
                     text(err_detail.clone())
-                        .font(TextStyle {
-                            size: 11.5,
-                            line_height: 16.0,
-                            ..k.ty.ui_compact
-                        })
+                        .font(crate::ui::scaled_text_style(k, 11.5, 400.0, 16.0))
                         .color(c.text_faint)
                         .wrap()
                         .wrap_anywhere()
@@ -2282,11 +2259,7 @@ fn render_image_block(
     let mut container = col().w_full().gap(6.0).child(clickable_card);
 
     if let Some(ed) = editor {
-        let input_style = TextStyle {
-            size: 13.0,
-            line_height: 18.0,
-            ..k.ty.ui_compact
-        };
+        let input_style = crate::ui::scaled_text_style(k, 13.0, 400.0, 18.0);
         let alt_field = text_input(&ed.alt_edit, input_style)
             .key(format!("image-alt-input-{block_id}"))
             .color(c.text_base)
@@ -2305,7 +2278,7 @@ fn render_image_block(
                 if ed.alt_edit.focused {
                     c.border_focus
                 } else {
-                    hairline
+                    control_border(k)
                 },
             )
             .on_edit(move |s: &mut State| {
@@ -2379,7 +2352,7 @@ fn render_image_block(
                 if ed.url_edit.focused {
                     c.border_focus
                 } else {
-                    hairline
+                    control_border(k)
                 },
             )
             .on_edit(move |s: &mut State| {
@@ -2442,16 +2415,11 @@ fn render_image_block(
                 .py(5.0)
                 .radius(5.0)
                 .fill(c.bg_base)
-                .border(1.0, hairline)
+                .border(1.0, control_border(k))
                 .center()
                 .child(
                     text(t.image_edit_done.to_owned())
-                        .font(TextStyle {
-                            size: 12.0,
-                            line_height: 16.0,
-                            weight: 500.0,
-                            ..k.ty.ui_compact
-                        })
+                        .font(crate::ui::scaled_text_style(k, 12.0, 500.0, 16.0))
                         .color(c.text_base),
                 ),
             t.image_edit_done,
@@ -2481,13 +2449,9 @@ fn render_image_block(
                     .align(Align::Center)
                     .child(
                         text(t.image_alt_label.to_owned())
-                            .font(TextStyle {
-                                size: 12.0,
-                                line_height: 16.0,
-                                ..k.ty.ui_compact
-                            })
+                            .font(crate::ui::scaled_text_style(k, 12.0, 400.0, 16.0))
                             .color(c.text_muted)
-                            .w(68.0),
+                            .w(crate::ui::scaled_width(k, 68.0)),
                     )
                     .child(alt_field),
             )
@@ -2498,13 +2462,9 @@ fn render_image_block(
                     .align(Align::Center)
                     .child(
                         text(t.image_url_label.to_owned())
-                            .font(TextStyle {
-                                size: 12.0,
-                                line_height: 16.0,
-                                ..k.ty.ui_compact
-                            })
+                            .font(crate::ui::scaled_text_style(k, 12.0, 400.0, 16.0))
                             .color(c.text_muted)
-                            .w(68.0),
+                            .w(crate::ui::scaled_width(k, 68.0)),
                     )
                     .child(url_field)
                     .child(done_btn),

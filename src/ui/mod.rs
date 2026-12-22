@@ -49,6 +49,10 @@ pub(crate) fn scaled_height(k: &Kit, base_h: f32) -> f32 {
     k.text_size(base_h).round().max(MIN_TARGET_SIZE)
 }
 
+pub(crate) fn scaled_width(k: &Kit, base_w: f32) -> f32 {
+    k.text_size(base_w).round().max(MIN_TARGET_SIZE)
+}
+
 pub(crate) fn scaled_row_height(el: El, k: &Kit, base_h: f32, pad_y: f32) -> El {
     el.min_h(scaled_height(k, base_h)).py(pad_y)
 }
@@ -63,6 +67,12 @@ pub(crate) fn control_border(k: &Kit) -> Color {
 
 pub(crate) fn control_border_strong(k: &Kit) -> Color {
     k.alpha(k.c.text_base, if k.dark { 0.62 } else { 0.66 })
+}
+
+pub(crate) fn scrollbar_thumb_colors(k: &Kit) -> (Color, Color) {
+    let thumb = k.alpha(k.c.text_base, if k.dark { 0.45 } else { 0.50 });
+    let thumb_hover = k.alpha(k.c.text_base, if k.dark { 0.60 } else { 0.64 });
+    (thumb, thumb_hover)
 }
 
 pub(crate) const PROSE_MAX_WIDTH: f32 = 760.0;
@@ -182,8 +192,7 @@ pub(crate) fn markdown_style(k: &Kit, width: f32) -> MarkdownStyle {
     let hairline = k.alpha(k.c.text_base, if k.dark { 0.18 } else { 0.09 });
     let soft_fill = k.alpha(k.c.text_base, if k.dark { 0.075 } else { 0.04 });
     let code_fill = k.alpha(k.c.text_base, if k.dark { 0.09 } else { 0.032 });
-    let thumb = k.alpha(k.c.text_base, if k.dark { 0.30 } else { 0.28 });
-    let thumb_hover = k.alpha(k.c.text_base, if k.dark { 0.48 } else { 0.46 });
+    let (thumb, thumb_hover) = scrollbar_thumb_colors(k);
     MarkdownStyle::from_kit(k)
         .text_width(width)
         .prose_width(760.0)
@@ -684,6 +693,7 @@ pub(crate) fn document_notice_bar(
                 text(message)
                     .font(k.ty.small)
                     .color(k.c.warning.fg)
+                    .wrap()
                     .grow(1.0)
                     .min_w(0.0),
             )
@@ -713,6 +723,7 @@ pub(crate) fn export_notice_bar(
             text(notice.message.clone())
                 .font(k.ty.small)
                 .color(k.c.text_base)
+                .wrap()
                 .grow(1.0)
                 .min_w(0.0),
         );
@@ -803,6 +814,7 @@ pub(crate) fn config_alert_bar(alert: &ConfigAlert, lang: Language, k: &Kit) -> 
                 text(message)
                     .font(k.ty.small)
                     .color(fg)
+                    .wrap()
                     .grow(1.0)
                     .min_w(0.0),
             )
@@ -814,6 +826,10 @@ pub(crate) fn kit_with_scale(dark: bool, text_scale: f32) -> Kit {
     let mut k = Kit::neutral(dark);
     if !dark {
         k.c.page = k.c.bg_base;
+        k.c.text_faint = rune::color::hex("#686c73").expect("valid hex color");
+        let accent = rune::color::hex("#175cc0").expect("valid hex color");
+        k.c.text_accent = accent;
+        k.c.border_focus = accent;
     }
     k.metrics.dialog = Some(DialogMetrics {
         radius: 12.0,
@@ -1113,11 +1129,11 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         .layout_size("app")
         .unwrap_or([DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT]);
     if s.save_conflict.is_some() {
-        save_conflict_dialog(s, &k, &mut overlays);
+        save_conflict_dialog(s, &k, viewport, &mut overlays);
     } else if s.unsaved_confirm.is_some() {
-        unsaved_confirm_dialog(s, &k, &mut overlays);
+        unsaved_confirm_dialog(s, &k, viewport, &mut overlays);
     } else if s.recovery_prompt.is_some() {
-        recovery_prompt_dialog(s, &k, &mut overlays);
+        recovery_prompt_dialog(s, &k, viewport, &mut overlays);
     } else if s.settings.is_some() {
         settings_dialog(s, &k, cx.system_dark(), viewport, &mut overlays);
     } else {

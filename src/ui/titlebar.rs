@@ -20,7 +20,16 @@ use rune_kit::{
     MenuItem, glyphs,
 };
 
-pub(crate) fn unsaved_confirm_dialog(s: &State, k: &Kit, overlays: &mut Vec<El>) {
+fn scaled_dialog_width(k: &Kit, base_w: f32, viewport: [f32; 2]) -> f32 {
+    crate::ui::scaled_width(k, base_w).min((viewport[0] - 40.0).max(320.0))
+}
+
+pub(crate) fn unsaved_confirm_dialog(
+    s: &State,
+    k: &Kit,
+    viewport: [f32; 2],
+    overlays: &mut Vec<El>,
+) {
     let Some(action) = s.unsaved_confirm else {
         return;
     };
@@ -61,7 +70,7 @@ pub(crate) fn unsaved_confirm_dialog(s: &State, k: &Kit, overlays: &mut Vec<El>)
             );
         Dialog::new("unsaved-confirm", t.reload_confirm_title)
             .open(true)
-            .width(420.0)
+            .width(scaled_dialog_width(k, 420.0, viewport))
             .fit()
             .description(desc)
             .close_label(t.unsaved_cancel)
@@ -131,7 +140,7 @@ pub(crate) fn unsaved_confirm_dialog(s: &State, k: &Kit, overlays: &mut Vec<El>)
 
     Dialog::new("unsaved-confirm", t.unsaved_confirm_title)
         .open(true)
-        .width(420.0)
+        .width(scaled_dialog_width(k, 420.0, viewport))
         .fit()
         .description(desc)
         .close_label(t.unsaved_cancel)
@@ -142,7 +151,7 @@ pub(crate) fn unsaved_confirm_dialog(s: &State, k: &Kit, overlays: &mut Vec<El>)
         .build(k, overlays);
 }
 
-pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, overlays: &mut Vec<El>) {
+pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<El>) {
     let Some(conflict) = &s.save_conflict else {
         return;
     };
@@ -202,7 +211,7 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, overlays: &mut Vec<El>) {
 
     Dialog::new("save-conflict", t.save_conflict_title)
         .open(true)
-        .width(520.0)
+        .width(scaled_dialog_width(k, 520.0, viewport))
         .fit()
         .description(desc)
         .close_label(t.unsaved_cancel)
@@ -213,7 +222,12 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, overlays: &mut Vec<El>) {
         .build(k, overlays);
 }
 
-pub(crate) fn recovery_prompt_dialog(s: &State, k: &Kit, overlays: &mut Vec<El>) {
+pub(crate) fn recovery_prompt_dialog(
+    s: &State,
+    k: &Kit,
+    viewport: [f32; 2],
+    overlays: &mut Vec<El>,
+) {
     let Some(prompt) = &s.recovery_prompt else {
         return;
     };
@@ -259,7 +273,7 @@ pub(crate) fn recovery_prompt_dialog(s: &State, k: &Kit, overlays: &mut Vec<El>)
 
     Dialog::new("recovery-prompt", t.recovery_prompt_title)
         .open(true)
-        .width(440.0)
+        .width(scaled_dialog_width(k, 440.0, viewport))
         .fit()
         .description(desc)
         .close_label(discard_label)
@@ -380,6 +394,7 @@ pub(crate) fn tab_bar(
         .key("tab-actions-button")
         .no_window_drag();
     let trailing_actions = row().gap(4.0).center_y().child(new_tab).child(tab_actions);
+    let trailing_width = crate::ui::scaled_width(k, 26.0) * 2.0 + 4.0;
     let can_tear_out = s.tabs.len() > 1 || s.has_other_open_window();
     let tear_spec = can_tear_out.then(|| TearOutSpec {
         lone: s.has_other_open_window(),
@@ -397,7 +412,7 @@ pub(crate) fn tab_bar(
         .hover_none(true)
         .tabs(items)
         .trailing_action(trailing_actions)
-        .trailing_width(56.0)
+        .trailing_width(trailing_width)
         .on_select(|s: &mut State, id, _| s.select_tab_by_id(id))
         .on_close(|s: &mut State, id, _| s.request_close_tab_by_id(id))
         .on_reorder(|s: &mut State, r, _| s.reorder_tab(r))
@@ -813,13 +828,15 @@ pub(crate) fn document_action_rail(
         },
         k,
         |s: &mut State, tx| {
-            if let Some(doc) = s.active_document_mut() {
-                if doc.find_replace.open {
-                    doc.close_find_replace(tx);
-                } else {
+            if s.active_document()
+                .is_some_and(OpenDocument::find_replace_open)
+            {
+                s.close_find_replace(tx);
+            } else {
+                if let Some(doc) = s.active_document_mut() {
                     doc.find_replace.replace_open = false;
-                    doc.open_find_replace(false, tx);
                 }
+                s.open_find_replace(false, Some(("action-find", true)), tx);
             }
         },
     );

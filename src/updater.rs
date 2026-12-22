@@ -1554,6 +1554,16 @@ fn fallback_random_suffix() -> String {
     format!("{:016x}{:016x}", h1.finish(), h2.finish())
 }
 
+fn encode_lower_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
 fn generate_staging_random_suffix() -> String {
     #[cfg(unix)]
     {
@@ -1562,12 +1572,7 @@ fn generate_staging_random_suffix() -> String {
             .and_then(|mut f| f.read_exact(&mut bytes))
             .is_ok()
         {
-            let mut hex = String::with_capacity(bytes.len() * 2);
-            for byte in bytes {
-                use std::fmt::Write as _;
-                let _ = write!(&mut hex, "{byte:02x}");
-            }
-            return hex;
+            return encode_lower_hex(&bytes);
         }
     }
     fallback_random_suffix()
@@ -1840,12 +1845,7 @@ fn download_and_stage_update_with_config(
 
         on_installing();
 
-        let digest = hasher.finalize();
-        let mut actual = String::with_capacity(digest.len() * 2);
-        for byte in digest {
-            use std::fmt::Write as _;
-            let _ = write!(&mut actual, "{byte:02x}");
-        }
+        let actual = encode_lower_hex(&hasher.finalize());
         verify_sha256_manifest_with(
             release.checksum_url.as_deref(),
             &release.asset_name,
@@ -2824,6 +2824,10 @@ pub fn update_indicator(s: &State, k: &Kit, reduced_motion: bool) -> Option<El> 
         s.updater.indeterminate_phase
     };
 
+    let badge_size = crate::ui::scaled_height(k, 26.0);
+    let icon_size = k.text_size(14.0).round();
+    let progress_style = crate::ui::scaled_text_style(k, 9.5, 650.0, 10.0);
+
     let inner = match &s.updater.phase {
         UpdatePhase::Idle => return None,
         UpdatePhase::Available(_) | UpdatePhase::Failed { .. } => row()
@@ -2842,11 +2846,12 @@ pub fn update_indicator(s: &State, k: &Kit, reduced_motion: bool) -> Option<El> 
                         exit: Spring::new(0.14, 0.0),
                     })
             })
-            .child(icon(&UPDATE_ARROW_ICON, 14.0).color(fg).a11y_hidden()),
+            .child(icon(&UPDATE_ARROW_ICON, icon_size).color(fg).a11y_hidden()),
         UpdatePhase::Downloading { total, .. } => {
             let ring_progress = total.map(|_| s.updater.display_progress);
             let track = k.alpha(fg, if k.dark { 0.24 } else { 0.18 });
-            let shape = progress_ring_shape(ring_progress, indeterminate_phase, 26.0, track, fg);
+            let shape =
+                progress_ring_shape(ring_progress, indeterminate_phase, badge_size, track, fg);
             let mut ring_el = row()
                 .key("update-glyph-progress")
                 .absolute(0.0, 0.0)
@@ -2865,11 +2870,7 @@ pub fn update_indicator(s: &State, k: &Kit, reduced_motion: bool) -> Option<El> 
                         })
                 });
             if ring_progress.is_some() {
-                ring_el = ring_el.child(
-                    text(format!("{pct}"))
-                        .font(TextStyle::new(9.5, 650.0).lh(10.0))
-                        .color(fg),
-                );
+                ring_el = ring_el.child(text(format!("{pct}")).font(progress_style).color(fg));
             }
             ring_el
         }
@@ -2878,7 +2879,7 @@ pub fn update_indicator(s: &State, k: &Kit, reduced_motion: bool) -> Option<El> 
             let shape = progress_ring_shape(
                 Some(s.updater.display_progress.max(0.95)),
                 indeterminate_phase,
-                26.0,
+                badge_size,
                 track,
                 fg,
             );
@@ -2899,11 +2900,7 @@ pub fn update_indicator(s: &State, k: &Kit, reduced_motion: bool) -> Option<El> 
                             exit: Spring::new(0.14, 0.0),
                         })
                 })
-                .child(
-                    text("99")
-                        .font(TextStyle::new(9.5, 650.0).lh(10.0))
-                        .color(fg),
-                )
+                .child(text("99").font(progress_style).color(fg))
         }
         UpdatePhase::ReadyToRestart { .. } => {
             let mut ready = row()
@@ -2926,11 +2923,11 @@ pub fn update_indicator(s: &State, k: &Kit, reduced_motion: bool) -> Option<El> 
                             exit: Spring::new(0.14, 0.0),
                         })
                 })
-                .child(icon(&UPDATE_CHECK_ICON, 14.0).color(fg).a11y_hidden())
+                .child(icon(&UPDATE_CHECK_ICON, icon_size).color(fg).a11y_hidden())
         }
         UpdatePhase::Restarting { .. } => {
             let track = k.alpha(fg, if k.dark { 0.24 } else { 0.18 });
-            let shape = progress_ring_shape(None, indeterminate_phase, 26.0, track, fg);
+            let shape = progress_ring_shape(None, indeterminate_phase, badge_size, track, fg);
             row()
                 .key("update-glyph-restarting")
                 .absolute(0.0, 0.0)
@@ -2959,9 +2956,9 @@ pub fn update_indicator(s: &State, k: &Kit, reduced_motion: bool) -> Option<El> 
         .focusable(true)
         .cursor(Cursor::Pointer)
         .no_window_drag()
-        .size(26.0, 26.0)
+        .size(badge_size, badge_size)
         .center()
-        .radius(13.0)
+        .radius(badge_size * 0.5)
         .fill(fill)
         .hover(hover)
         .press(press);
@@ -4149,6 +4146,51 @@ mod tests {
             |_| Ok(sums),
         )
         .expect("matching sha256 over trusted github https succeeds");
+    }
+
+    #[test]
+    fn encode_lower_hex_formats_bytes_and_sha256_digests() {
+        assert_eq!(encode_lower_hex(&[]), "");
+        assert_eq!(
+            encode_lower_hex(&[0x00, 0x0a, 0x0f, 0x10, 0xff]),
+            "000a0f10ff"
+        );
+
+        let empty_digest = encode_lower_hex(&Sha256::digest(b""));
+        assert_eq!(
+            empty_digest,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+
+        let mut hasher = Sha256::new();
+        let cancel = AtomicBool::new(false);
+        let mut out = Vec::new();
+        let mut reader = io::Cursor::new(b"abc".as_slice());
+        stream_download_to_writer(
+            &mut reader,
+            &mut out,
+            &mut hasher,
+            &cancel,
+            Some(3),
+            64,
+            |_, _| {},
+        )
+        .expect("streaming sample payload succeeds");
+        let actual = encode_lower_hex(&hasher.finalize());
+        assert_eq!(
+            actual,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let sums = format!("{actual}  mdx-v0.2.0-linux-x86_64.tar.gz\n");
+        verify_sha256_manifest_with(
+            Some("https://github.com/kurerere/mdx/releases/download/v0.2.0/SHA256SUMS.txt"),
+            "mdx-v0.2.0-linux-x86_64.tar.gz",
+            &actual,
+            false,
+            |_| Ok(sums),
+        )
+        .expect("streamed sha256 hex digest verifies against manifest");
     }
 
     #[test]

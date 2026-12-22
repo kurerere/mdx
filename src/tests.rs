@@ -14313,6 +14313,224 @@ let c = 3;
         }
     }
 
+    fn composite_srgb_over(fg: Color, bg: Color) -> Color {
+        let a = fg.a.clamp(0.0, 1.0);
+        let blend = |f: f32, b: f32| {
+            let s = rune::color::srgb_encode(f) * a + rune::color::srgb_encode(b) * (1.0 - a);
+            rune::color::srgb_decode(s)
+        };
+        Color {
+            r: blend(fg.r, bg.r),
+            g: blend(fg.g, bg.g),
+            b: blend(fg.b, bg.b),
+            a: 1.0,
+        }
+    }
+
+    fn wcag_contrast_ratio(a: Color, b: Color) -> f32 {
+        let lum = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+        let la = lum(a);
+        let lb = lum(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn text_tokens_meet_wcag_aa_contrast_and_preserve_hierarchy() {
+        let light = kit(false);
+        let light_outline = crate::ui::outline::outline_surface_bg(&light);
+        let light_card = rune::color::hex("#f8f8f8").expect("valid hex color");
+        let light_soft = rune::color::hex("#f5f5f5").expect("valid hex color");
+        let light_badge_rest =
+            composite_srgb_over(light.alpha(light.c.border_focus, 0.10), light.c.page);
+        let light_badge_hover =
+            composite_srgb_over(light.alpha(light.c.border_focus, 0.18), light.c.page);
+
+        for (surface_name, surface) in [
+            ("page", light.c.page),
+            ("outline_surface_bg", light_outline),
+            ("layer_01", light.c.layer_01),
+            ("preview_card", light_card),
+            ("soft_surface", light_soft),
+        ] {
+            let fg = composite_srgb_over(light.c.text_faint, surface);
+            let ratio = wcag_contrast_ratio(fg, surface);
+            assert!(
+                ratio >= 4.5,
+                "light text_faint over {surface_name} must be >= 4.5:1, got {ratio:.2}:1"
+            );
+        }
+
+        for (token_name, color) in [
+            ("text_accent", light.c.text_accent),
+            ("border_focus", light.c.border_focus),
+        ] {
+            for (surface_name, surface) in [
+                ("page", light.c.page),
+                ("outline_surface_bg", light_outline),
+                ("preview_card", light_card),
+                ("footnote_badge_rest", light_badge_rest),
+                ("footnote_badge_hover", light_badge_hover),
+            ] {
+                let fg = composite_srgb_over(color, surface);
+                let ratio = wcag_contrast_ratio(fg, surface);
+                assert!(
+                    ratio >= 4.5,
+                    "light {token_name} over {surface_name} must be >= 4.5:1, got {ratio:.2}:1"
+                );
+            }
+        }
+
+        // Preserve visual hierarchy in light theme: text_base > text_muted > text_faint contrast.
+        let base_ratio = wcag_contrast_ratio(
+            composite_srgb_over(light.c.text_base, light.c.page),
+            light.c.page,
+        );
+        let muted_ratio = wcag_contrast_ratio(
+            composite_srgb_over(light.c.text_muted, light.c.page),
+            light.c.page,
+        );
+        let faint_ratio = wcag_contrast_ratio(
+            composite_srgb_over(light.c.text_faint, light.c.page),
+            light.c.page,
+        );
+        assert!(
+            base_ratio > muted_ratio && muted_ratio > faint_ratio,
+            "light text hierarchy must stay text_base ({base_ratio:.2}) > text_muted ({muted_ratio:.2}) > text_faint ({faint_ratio:.2})"
+        );
+
+        // Preserve dark theme text tokens from Kit::neutral(true) and confirm >= 4.5:1.
+        let dark = kit(true);
+        let neutral_dark = rune_kit::Kit::neutral(true);
+        assert!(colors_close(dark.c.text_faint, neutral_dark.c.text_faint));
+        assert!(colors_close(dark.c.text_accent, neutral_dark.c.text_accent));
+        assert!(colors_close(
+            dark.c.border_focus,
+            neutral_dark.c.border_focus
+        ));
+        for (token_name, color) in [
+            ("text_faint", dark.c.text_faint),
+            ("text_accent", dark.c.text_accent),
+            ("border_focus", dark.c.border_focus),
+        ] {
+            let fg = composite_srgb_over(color, dark.c.page);
+            let ratio = wcag_contrast_ratio(fg, dark.c.page);
+            assert!(
+                ratio >= 4.5,
+                "dark {token_name} over page must be >= 4.5:1, got {ratio:.2}:1"
+            );
+        }
+    }
+
+    #[test]
+    fn non_text_ui_and_diagram_tokens_meet_wcag_contrast_in_both_themes() {
+        for dark in [false, true] {
+            let k = kit(dark);
+            let theme = if dark { "dark" } else { "light" };
+
+            // Collapsed outline minimap dashes.
+            let (h1_dash, sub_dash) = crate::ui::outline::minimap_dash_colors(&k);
+            let h1_ratio = wcag_contrast_ratio(composite_srgb_over(h1_dash, k.c.page), k.c.page);
+            let sub_ratio = wcag_contrast_ratio(composite_srgb_over(sub_dash, k.c.page), k.c.page);
+            assert!(
+                h1_ratio >= 3.0,
+                "{theme} minimap h1_dash over page must be >= 3:1, got {h1_ratio:.2}:1"
+            );
+            assert!(
+                sub_ratio >= 3.0,
+                "{theme} minimap sub_dash over page must be >= 3:1, got {sub_ratio:.2}:1"
+            );
+            assert!(
+                h1_ratio > sub_ratio,
+                "{theme} minimap h1_dash ({h1_ratio:.2}:1) must remain stronger than sub_dash ({sub_ratio:.2}:1)"
+            );
+
+            // Mermaid node_border over node_fill and diagram surface.
+            let node_border = crate::mermaid::mermaid_node_border(&k);
+            let node_fill = if dark {
+                composite_srgb_over(k.c.layer_02, k.c.bg_base)
+            } else {
+                k.c.bg_base
+            };
+            for (surface_name, surface) in [("node_fill", node_fill), ("bg_base", k.c.bg_base)] {
+                let ratio = wcag_contrast_ratio(composite_srgb_over(node_border, surface), surface);
+                assert!(
+                    ratio >= 3.0,
+                    "{theme} mermaid node_border over {surface_name} must be >= 3:1, got {ratio:.2}:1"
+                );
+            }
+
+            // Custom scrollbar thumbs (shared by subtle_scrollbar_style and markdown_style).
+            let (thumb, thumb_hover) = crate::ui::scrollbar_thumb_colors(&k);
+            for (token_name, color) in [("thumb", thumb), ("thumb_hover", thumb_hover)] {
+                for (surface_name, surface) in [
+                    ("bg_base", k.c.bg_base),
+                    ("page", k.c.page),
+                    ("layer_01", k.c.layer_01),
+                ] {
+                    let ratio = wcag_contrast_ratio(composite_srgb_over(color, surface), surface);
+                    assert!(
+                        ratio >= 3.0,
+                        "{theme} scrollbar {token_name} over {surface_name} must be >= 3:1, got {ratio:.2}:1"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn image_editor_controls_use_control_border_and_meet_wcag_contrast_in_both_themes() {
+        for dark in [false, true] {
+            let mut rt = runtime();
+            let k = kit(dark);
+            let theme = if dark { "dark" } else { "light" };
+            rt.update(|s, _| {
+                s.appearance.theme = if dark { Theme::Dark } else { Theme::Light };
+                let doc = OpenDocument::file(
+                    "![Sample alt](assets/sample.png)\n".to_owned(),
+                    PathBuf::from("image-contrast.md"),
+                );
+                s.tabs = vec![Tab::document(1, doc)];
+                s.active = 0;
+            });
+            rt.frame(1.0 / 60.0);
+
+            let img_id = open_document(&rt.state)
+                .blocks
+                .id_at(0)
+                .expect("image block");
+            click(&mut rt, &format!("rich-image-{img_id}"));
+            rt.frame(1.0 / 60.0);
+
+            // Blur image editor inputs so unfocused borders settle after transition.
+            rt.update(|_, tx| tx.focus("settings-button", true));
+            for _ in 0..30 {
+                rt.frame(1.0 / 60.0);
+            }
+
+            let expected = crate::ui::control_border(&k);
+            for key in [
+                format!("image-alt-input-{img_id}"),
+                format!("image-url-input-{img_id}"),
+                format!("image-edit-done-{img_id}"),
+            ] {
+                let border = element_info(&rt, &key)
+                    .border_color
+                    .unwrap_or_else(|| panic!("{theme} {key} border_color"));
+                assert!(
+                    colors_close(border, expected),
+                    "{theme} {key} must use control_border, got {border:?} (expected {expected:?})"
+                );
+                let ratio =
+                    wcag_contrast_ratio(composite_srgb_over(border, k.c.bg_base), k.c.bg_base);
+                assert!(
+                    ratio >= 3.0,
+                    "{theme} {key} border over bg_base must be >= 3:1, got {ratio:.2}:1"
+                );
+            }
+        }
+    }
+
     #[test]
     fn link_url_input_unfocused_border_meets_wcag_non_text_contrast_in_both_themes() {
         for dark in [false, true] {
@@ -16728,6 +16946,491 @@ let c = 3;
 
         // Smoke-check that changelog_markdown_style builds cleanly at 2.0x.
         let _ = crate::updater::changelog_markdown_style(&k2, 400.0);
+
+        assert_eq!(crate::ui::scaled_width(&k1, 244.0), 244.0);
+        assert_eq!(crate::ui::scaled_width(&k2, 244.0), 488.0);
+        assert!(
+            crate::ui::scaled_width(&k_small, 24.0) >= crate::ui::MIN_TARGET_SIZE,
+            "scaled_width must never shrink below MIN_TARGET_SIZE"
+        );
+    }
+
+    #[test]
+    fn text_scaling_200_percent_images_mermaid_table_updater_and_collapsed_code() {
+        let long_code: String = (1..=20)
+            .map(|i| format!("let line_{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let md = format!(
+            "![Architecture diagram](missing-diagram.png)\n\n```mermaid\ninvalid %%% syntax\n```\n\n```rust\n{long_code}\n```\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n"
+        );
+
+        let setup_rt = |scale: f32| {
+            let mut rt = Runtime::new(
+                State::default(),
+                view,
+                DEFAULT_WINDOW_SIZE,
+                Env {
+                    system_dark: false,
+                    scale: 2.0,
+                },
+            );
+            rt.set_system_text_scale(scale);
+            rt.update(|s, _| {
+                s.appearance.language = Language::En;
+                let mut doc = OpenDocument::new(md.clone(), DocumentOrigin::Untitled);
+                doc.switch_to_preview();
+                s.tabs = vec![Tab::document(1, doc)];
+                s.active = 0;
+                s.updater.phase = crate::updater::UpdatePhase::Downloading {
+                    release: crate::updater::ReleaseInfo {
+                        version: "9.9.9".to_owned(),
+                        tag: "v9.9.9".to_owned(),
+                        notes: String::new(),
+                        html_url: "https://example.com/releases/v9.9.9".to_owned(),
+                        asset_name: "mdx.zip".to_owned(),
+                        download_url: "https://example.com/mdx.zip".to_owned(),
+                        asset_size: Some(100),
+                        checksum_url: None,
+                    },
+                    downloaded: 42,
+                    total: Some(100),
+                };
+                s.updater.display_progress = 0.42;
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            rt
+        };
+
+        let mut rt1 = setup_rt(1.0);
+        let mut rt2 = setup_rt(2.0);
+
+        let (img_id, mermaid_id, table_id) = {
+            let doc = open_document(&rt1.state);
+            let mut img = None;
+            let mut mer = None;
+            let mut tbl = None;
+            for i in 0..doc.blocks.len() {
+                let Some(id) = doc.blocks.id_at(i) else {
+                    continue;
+                };
+                doc.blocks.with_block(i, doc.focused_block, |b| match b {
+                    EditorBlock::Image { .. } if img.is_none() => img = Some(id),
+                    EditorBlock::Code { language, .. }
+                        if mer.is_none() && language.as_deref() == Some("mermaid") =>
+                    {
+                        mer = Some(id);
+                    }
+                    EditorBlock::Table { .. } if tbl.is_none() => tbl = Some(id),
+                    _ => {}
+                });
+            }
+            (img.unwrap(), mer.unwrap(), tbl.unwrap())
+        };
+
+        // 1. Updater badge scales from 26x26 at 1.0x to 52x52 at 2.0x.
+        let upd1 = element_info(&rt1, "update-indicator");
+        let upd2 = element_info(&rt2, "update-indicator");
+        assert!((upd1.rect[2] - 26.0).abs() < 0.5 && (upd1.rect[3] - 26.0).abs() < 0.5);
+        assert!((upd2.rect[2] - 52.0).abs() < 0.5 && (upd2.rect[3] - 52.0).abs() < 0.5);
+
+        // 2. Image loading placeholder and error card scale proportionally, and inline editor scales.
+        let img_load1 = element_info(&rt1, &format!("image-loading-{img_id}"));
+        let img_load2 = element_info(&rt2, &format!("image-loading-{img_id}"));
+        assert!(
+            img_load2.rect[3] >= crate::image_loader::DEFAULT_IMAGE_BLOCK_HEIGHT * 2.0 - 0.5,
+            "image loading placeholder should scale to at least 440px at 2.0x: {}",
+            img_load2.rect[3]
+        );
+        assert!(
+            img_load2.rect[3] > img_load1.rect[3] * 1.8,
+            "image loading placeholder should double at 2.0x: 1x={}, 2x={}",
+            img_load1.rect[3],
+            img_load2.rect[3]
+        );
+
+        for rt in [&mut rt1, &mut rt2] {
+            rt.state.image_loader.flush();
+            rt.update(|s, tx| {
+                poll_app(s, tx.clock(), tx);
+            });
+            rt.frame(1.0 / 60.0);
+        }
+
+        let img_err1 = element_info(&rt1, &format!("image-error-{img_id}"));
+        let img_err2 = element_info(&rt2, &format!("image-error-{img_id}"));
+        assert!(
+            img_err2.rect[3] >= crate::image_loader::IMAGE_ERROR_CARD_HEIGHT * 2.0 - 0.5,
+            "image error card min height should scale at 2.0x: {}",
+            img_err2.rect[3]
+        );
+        assert!(
+            img_err2.rect[3] > img_err1.rect[3] * 1.5,
+            "image error card should grow at 2.0x: 1x={}, 2x={}",
+            img_err1.rect[3],
+            img_err2.rect[3]
+        );
+
+        for rt in [&mut rt1, &mut rt2] {
+            rt.update(|s, _| {
+                s.active_document_mut()
+                    .unwrap()
+                    .open_image_editor(img_id, ImageEditorField::Alt);
+            });
+            rt.frame(1.0 / 60.0);
+        }
+        let alt1 = element_info(&rt1, &format!("image-alt-input-{img_id}"));
+        let alt2 = element_info(&rt2, &format!("image-alt-input-{img_id}"));
+        let done2 = element_info(&rt2, &format!("image-edit-done-{img_id}"));
+        assert!(
+            alt2.rect[3] > alt1.rect[3] * 1.4,
+            "image alt input height should grow at 2.0x: 1x={}, 2x={}",
+            alt1.rect[3],
+            alt2.rect[3]
+        );
+        assert_in_viewport(&alt2, DEFAULT_WINDOW_SIZE);
+        assert_in_viewport(&done2, DEFAULT_WINDOW_SIZE);
+        assert!(
+            alt2.rect[0] > alt1.rect[0] + 40.0,
+            "image editor label column should scale from 68px to 136px at 2.0x: 1x x={}, 2x x={}",
+            alt1.rect[0],
+            alt2.rect[0]
+        );
+
+        // 3. Mermaid error banner text scales at 2.0x.
+        let mer1 = element_info(&rt1, &format!("mermaid-error-{mermaid_id}"));
+        let mer2 = element_info(&rt2, &format!("mermaid-error-{mermaid_id}"));
+        assert!(
+            mer2.rect[3] > mer1.rect[3] * 1.4,
+            "mermaid error banner should grow at 2.0x: 1x={}, 2x={}",
+            mer1.rect[3],
+            mer2.rect[3]
+        );
+
+        // 4. Collapsed code block scales max_h at 2.0x.
+        let code1 = element_info(&rt1, "code-frame-1");
+        let code2 = element_info(&rt2, "code-frame-1");
+        assert!(
+            code2.rect[3] > code1.rect[3] + 150.0,
+            "collapsed code block should grow at 2.0x: 1x={}, 2x={}",
+            code1.rect[3],
+            code2.rect[3]
+        );
+
+        // 5. Table exit hint scales at 2.0x.
+        for rt in [&mut rt1, &mut rt2] {
+            rt.update(|s, _| {
+                let doc = s.active_document_mut().unwrap();
+                doc.commit_image_editor();
+                doc.focused_block = Some(table_id);
+                if let Some(EditorBlock::Table { table, .. }) =
+                    doc.blocks.materialize_by_id_mut(table_id)
+                {
+                    table.focus_cell(table_id, 0, 0);
+                }
+            });
+            rt.frame(1.0 / 60.0);
+        }
+        let hint1 = element_info(&rt1, "table-exit-hint");
+        let hint2 = element_info(&rt2, "table-exit-hint");
+        assert!(
+            hint2.rect[3] > hint1.rect[3] * 1.6,
+            "table-exit-hint height should double at 2.0x: 1x={}, 2x={}",
+            hint1.rect[3],
+            hint2.rect[3]
+        );
+    }
+
+    #[test]
+    fn text_scaling_200_percent_titlebar_dialogs_popovers_empty_and_wrapping_banners() {
+        let k2 = crate::ui::kit_with_scale(false, 2.0);
+        let mut rt = Runtime::new(
+            State::default(),
+            view,
+            DEFAULT_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 2.0,
+            },
+        );
+        rt.set_system_text_scale(2.0);
+
+        // 1. Empty state scaled widths at 2.0x.
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::empty(1)];
+            s.active = 0;
+            s.recent = vec![PathBuf::from("/tmp/very-long-workspace-folder/notes.md")];
+        });
+        rt.frame(1.0 / 60.0);
+        let empty_actions = element_info(&rt, "empty-actions");
+        let recent_files = element_info(&rt, "recent-files");
+        assert!((empty_actions.rect[2] - 520.0).abs() < 1.0);
+        assert!((recent_files.rect[2] - 640.0).abs() < 1.0);
+
+        // 2. TabStrip trailing actions with many tabs stay unclipped and non-overlapping.
+        rt.update(|s, _| {
+            s.tabs = (1..=8)
+                .map(|id| {
+                    Tab::document(
+                        id,
+                        OpenDocument::file(
+                            "# Heading\n\nParagraph text for formatting.\n\n```rust\nfn main() {}\n```\n"
+                                .to_owned(),
+                            PathBuf::from(format!("document-tab-{id}.md")),
+                        ),
+                    )
+                })
+                .collect();
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let new_tab = element_info(&rt, "new-tab-button");
+        let tab_actions = element_info(&rt, "tab-actions-button");
+        assert_in_viewport(&new_tab, DEFAULT_WINDOW_SIZE);
+        assert_in_viewport(&tab_actions, DEFAULT_WINDOW_SIZE);
+        assert!(
+            new_tab.rect[0] + new_tab.rect[2] <= tab_actions.rect[0] + 0.5,
+            "trailing tab actions must not overlap: new_tab={:?}, tab_actions={:?}",
+            new_tab.rect,
+            tab_actions.rect
+        );
+
+        // 3. Popovers and format toolbar scale widths proportionally at 2.0x.
+        let (para_idx, para_id, code_id) = {
+            let doc = open_document(&rt.state);
+            let mut para = None;
+            let mut code = None;
+            for i in 0..doc.blocks.len() {
+                let Some(id) = doc.blocks.id_at(i) else {
+                    continue;
+                };
+                doc.blocks.with_block(i, doc.focused_block, |b| match b {
+                    EditorBlock::Rich {
+                        kind: RichBlockKind::Paragraph,
+                        ..
+                    } if para.is_none() => para = Some((i, id)),
+                    EditorBlock::Code { .. } if code.is_none() => code = Some(id),
+                    _ => {}
+                });
+            }
+            let (pi, pid) = para.unwrap();
+            (pi, pid, code.unwrap())
+        };
+
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.focus_rich_block(para_id, None);
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(para_id)
+            {
+                edit.text = "/".to_owned();
+                edit.set_caret(1);
+                edit.focused = true;
+            }
+            doc.slash_dismissed_block = None;
+        });
+        rt.frame(1.0 / 60.0);
+        let slash_menu = element_info(&rt, "slash-menu");
+        assert!((slash_menu.rect[2] - 488.0).abs() < 1.0);
+        assert_in_viewport(&slash_menu, DEFAULT_WINDOW_SIZE);
+
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(para_id)
+            {
+                edit.text = "Paragraph text for formatting.".to_owned();
+                edit.set_selection(0, 9);
+                edit.focused = true;
+            }
+            doc.format_block_picker = true;
+        });
+        rt.frame(1.0 / 60.0);
+        let fmt_bold = element_info(&rt, "format-bold");
+        let fmt_menu = element_info(&rt, "format-block-menu");
+        assert!((fmt_bold.rect[2] - 56.0).abs() < 1.0 && (fmt_bold.rect[3] - 52.0).abs() < 1.0);
+        assert!((fmt_menu.rect[2] - 304.0).abs() < 1.0);
+
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            doc.format_block_picker = false;
+            doc.open_link_popover(para_id, None, tx);
+        });
+        rt.frame(1.0 / 60.0);
+        let link_input = element_info(&rt, "link-url-input");
+        assert!((link_input.rect[2] - 420.0).abs() < 1.0);
+
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.link_popover = None;
+            doc.clear_editor_focus();
+            doc.block_menu = Some(para_idx);
+        });
+        rt.frame(1.0 / 60.0);
+        let block_menu = element_info(&rt, "block-menu");
+        assert!((block_menu.rect[2] - 312.0).abs() < 1.0);
+
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.block_menu = None;
+            doc.open_code_lang_picker(code_id);
+        });
+        rt.frame(1.0 / 60.0);
+        let lang_picker = element_info(&rt, "code-lang-picker");
+        assert!((lang_picker.rect[2] - 440.0).abs() < 1.0);
+
+        // 4. Confirm, save-conflict, and recovery dialogs fit scaled footer buttons cleanly.
+        rt.update(|s, _| {
+            s.active_document_mut().unwrap().code_lang_picker = None;
+            let tab_id = s.active_tab().id;
+            s.unsaved_confirm = Some(UnsavedConfirmAction::CloseTab(tab_id));
+        });
+        rt.frame(1.0 / 60.0);
+        let u_cancel = element_info(&rt, "unsaved-confirm-cancel");
+        let u_discard = element_info(&rt, "unsaved-confirm-discard");
+        let u_save = element_info(&rt, "unsaved-confirm-save");
+        for b in [&u_cancel, &u_discard, &u_save] {
+            assert_in_viewport(b, DEFAULT_WINDOW_SIZE);
+        }
+        assert!(u_cancel.rect[0] + u_cancel.rect[2] <= u_discard.rect[0] + 0.5);
+        assert!(u_discard.rect[0] + u_discard.rect[2] <= u_save.rect[0] + 0.5);
+
+        rt.update(|s, _| {
+            s.unsaved_confirm = None;
+            let tab_id = s.active_tab().id;
+            s.open_save_conflict(SaveConflictDialogState {
+                tab_id,
+                path: PathBuf::from("document-tab-1.md"),
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        let c_cancel = element_info(&rt, "save-conflict-cancel");
+        let c_save_as = element_info(&rt, "save-conflict-save-as");
+        let c_reload = element_info(&rt, "save-conflict-reload");
+        let c_overwrite = element_info(&rt, "save-conflict-overwrite");
+        for b in [&c_cancel, &c_save_as, &c_reload, &c_overwrite] {
+            assert_in_viewport(b, DEFAULT_WINDOW_SIZE);
+        }
+        assert!(c_cancel.rect[0] + c_cancel.rect[2] <= c_save_as.rect[0] + 0.5);
+        assert!(c_save_as.rect[0] + c_save_as.rect[2] <= c_reload.rect[0] + 0.5);
+        assert!(c_reload.rect[0] + c_reload.rect[2] <= c_overwrite.rect[0] + 0.5);
+
+        rt.update(|s, _| {
+            s.save_conflict = None;
+            s.recovery_prompt = Some(RecoveryPromptState {
+                recovered_tabs: vec![],
+                conflicts: vec![RecoveryConflict {
+                    window_key: crate::windows::PRIMARY_WINDOW_KEY.to_owned(),
+                    tab_id: 1,
+                    path: PathBuf::from("conflict.md"),
+                    draft_id: "draft-1".to_owned(),
+                    recovered_contents: "# Recovered\n".to_owned(),
+                    disk_fingerprint: crate::doc_store::ContentFingerprint::of_str("# Disk\n"),
+                }],
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        let r_discard = element_info(&rt, "recovery-prompt-discard");
+        let r_accept = element_info(&rt, "recovery-prompt-accept");
+        assert_in_viewport(&r_discard, DEFAULT_WINDOW_SIZE);
+        assert_in_viewport(&r_accept, DEFAULT_WINDOW_SIZE);
+        assert!(r_discard.rect[0] + r_discard.rect[2] <= r_accept.rect[0] + 0.5);
+
+        // 5. All five notice/error banners wrap onto multiple lines at 2.0x in a 640px window.
+        let mut narrow = Runtime::new(
+            State::default(),
+            view,
+            MIN_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 2.0,
+            },
+        );
+        narrow.set_system_text_scale(2.0);
+        narrow.update(|s, _| {
+            s.appearance.language = Language::En;
+            let mut doc = OpenDocument::file("# Hi\n".to_owned(), PathBuf::from("banner.md"));
+            doc.notice = Some(DocumentNotice::ExternalChange {
+                disk_fingerprint: crate::doc_store::ContentFingerprint::of_str("# Changed\n"),
+                disk_metadata: None,
+            });
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+            s.export_notice = Some(crate::export::ExportNotice {
+                message: "Exported HTML document to /Users/example/Documents/projects/quarterly-accessibility-report.html successfully.".to_owned(),
+                open_path: None,
+            });
+            s.config_alert = Some(ConfigAlert::SaveFailed {
+                error: "Permission denied while persisting configuration file to disk path".to_owned(),
+            });
+        });
+        narrow.frame(1.0 / 60.0);
+        let single_small_h = k2.ty.small.line_height + 12.0;
+        let doc_bar = element_info(&narrow, "document-notice-bar");
+        let exp_bar = element_info(&narrow, "export-notice-bar");
+        let cfg_bar = element_info(&narrow, "config-alert-bar");
+        assert!(
+            doc_bar.rect[3] > single_small_h * 1.4,
+            "document-notice-bar should wrap onto multiple lines at 2.0x: h={}, single={single_small_h}",
+            doc_bar.rect[3]
+        );
+        assert!(
+            exp_bar.rect[3] > single_small_h * 1.4,
+            "export-notice-bar should wrap onto multiple lines at 2.0x: h={}, single={single_small_h}",
+            exp_bar.rect[3]
+        );
+        assert!(
+            cfg_bar.rect[3] > single_small_h * 1.4,
+            "config-alert-bar should wrap onto multiple lines at 2.0x: h={}, single={single_small_h}",
+            cfg_bar.rect[3]
+        );
+        assert_in_viewport(&element_info(&narrow, "notice-dismiss"), MIN_WINDOW_SIZE);
+        assert_in_viewport(
+            &element_info(&narrow, "export-notice-close"),
+            MIN_WINDOW_SIZE,
+        );
+        assert_in_viewport(
+            &element_info(&narrow, "config-alert-dismiss"),
+            MIN_WINDOW_SIZE,
+        );
+
+        // Shortcut conflict and invalid banners wrap inside Settings -> Shortcuts at 2.0x.
+        narrow.update(|s, _| {
+            s.settings = Some(settings::SettingsDialogState {
+                section: settings::SettingsSection::Shortcuts,
+                recording_shortcut: Some(crate::shortcuts::ShortcutAction::Reload),
+                shortcut_error: Some(settings::ShortcutRecordingError::Conflict {
+                    action: crate::shortcuts::ShortcutAction::Reload,
+                    owner: crate::shortcuts::ShortcutAction::Find,
+                    chord: rune::Chord::parse("mod+f").expect("valid chord"),
+                }),
+                ..settings::SettingsDialogState::default()
+            });
+        });
+        narrow.frame(1.0 / 60.0);
+        let single_compact_h = k2.ty.ui_compact.line_height + 12.0;
+        let conflict_bar = element_info(&narrow, "shortcut-conflict");
+        assert!(
+            conflict_bar.rect[3] > single_compact_h * 1.4,
+            "shortcut-conflict should wrap onto multiple lines at 2.0x: h={}, single={single_compact_h}",
+            conflict_bar.rect[3]
+        );
+
+        narrow.update(|s, _| {
+            if let Some(st) = s.settings.as_mut() {
+                st.shortcut_error = Some(settings::ShortcutRecordingError::InvalidKey(
+                    crate::shortcuts::ShortcutAction::Reload,
+                ));
+            }
+        });
+        narrow.frame(1.0 / 60.0);
+        let invalid_bar = element_info(&narrow, "shortcut-invalid");
+        assert!(
+            invalid_bar.rect[3] > single_compact_h * 1.4,
+            "shortcut-invalid should wrap onto multiple lines at 2.0x: h={}, single={single_compact_h}",
+            invalid_bar.rect[3]
+        );
     }
 
     #[test]
@@ -30883,6 +31586,391 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                 .unwrap_or(0)
                 > para_rev_before,
             "pressing Return on footnote backref button should jump back to referencing paragraph"
+        );
+    }
+
+    #[test]
+    fn find_replace_tab_and_shift_tab_traverse_all_controls_when_replace_open() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file("Alpha beta Alpha\n".to_owned(), PathBuf::from("fr-tab.md")),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let cmd_mods = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('h'),
+                mods: cmd_mods,
+            },
+        ));
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.find_replace.query = rune::TextEdit::new("Alpha");
+            doc.find_replace.query.focused = true;
+            doc.find_replace.replacement.focused = false;
+            doc.refresh_find_matches();
+            tx.focus("find-input", false);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("find-input"));
+        assert!(open_document(&rt.state).find_replace.replace_open);
+        assert_eq!(open_document(&rt.state).find_replace.matches.len(), 2);
+
+        let expected_forward = [
+            "find-case-toggle",
+            "find-word-toggle",
+            "find-regex-toggle",
+            "find-prev",
+            "find-next",
+            "find-close",
+            "replace-input",
+        ];
+        for expected in expected_forward {
+            rt.key(KeyEvent {
+                key: Key::Tab,
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(
+                focused_key(&rt).as_deref(),
+                Some(expected),
+                "Tab from find-input should reach {expected} in DOM order"
+            );
+        }
+
+        let shift_mods = Mods {
+            shift: true,
+            ..Mods::default()
+        };
+        let expected_reverse = [
+            "find-close",
+            "find-next",
+            "find-prev",
+            "find-regex-toggle",
+            "find-word-toggle",
+            "find-case-toggle",
+            "find-input",
+        ];
+        for expected in expected_reverse {
+            rt.key(KeyEvent {
+                key: Key::Tab,
+                mods: shift_mods,
+            });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(
+                focused_key(&rt).as_deref(),
+                Some(expected),
+                "Shift+Tab from replace-input should reach {expected} in reverse DOM order"
+            );
+        }
+    }
+
+    #[test]
+    fn find_replace_regex_error_renders_alert_banner_and_omits_zero_count() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(
+                    "Alpha beta\n".to_owned(),
+                    PathBuf::from("fr-regex-alert.md"),
+                ),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let cmd_mods = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('f'),
+                mods: cmd_mods,
+            },
+        ));
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.find_replace.use_regex = true;
+            doc.find_replace.query.text = "(unclosed".to_owned();
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(open_document(&rt.state).find_replace.regex_error.is_some());
+        assert!(rt.find("find-regex-error").is_some());
+        let alert = element_info(&rt, "find-regex-error");
+        assert_eq!(alert.role, "alert");
+        let alert_label = alert.label.as_deref().unwrap_or("");
+        assert!(
+            alert_label.starts_with("Regex error:"),
+            "expected explicit non-color prefix in alert label, got: {alert_label:?}"
+        );
+        assert!(
+            alert_label.contains("unclosed"),
+            "expected regex error detail in alert label, got: {alert_label:?}"
+        );
+        assert!(
+            rt.elements().iter().any(|e| {
+                e.path.contains("find-regex-error")
+                    && e.text
+                        .as_deref()
+                        .is_some_and(|t| t.starts_with("Regex error:") && t.contains("unclosed"))
+            }),
+            "expected visible error text inside find-regex-error alert banner"
+        );
+
+        let count = element_info(&rt, "find-count");
+        assert_eq!(count.role, "status");
+        assert_eq!(count.label, None);
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|e| e.path.contains("find-count") && e.text.as_deref() == Some("0/0")),
+            "find-count must omit 0/0 while regex_error is present"
+        );
+
+        // Localized prefix in Chinese and wrapped layout at high text scale.
+        rt.update(|s, _| {
+            s.appearance.language = Language::Zh;
+            s.appearance.text_scale = 1.5;
+            let doc = open_document_mut(s);
+            doc.find_replace.query.text =
+                "(very_long_unclosed_group_pattern_for_wrapping_check_1234567890".to_owned();
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+        let alert_zh = element_info(&rt, "find-regex-error");
+        let bar = element_info(&rt, "find-replace-bar");
+        assert_eq!(alert_zh.role, "alert");
+        assert!(
+            alert_zh
+                .label
+                .as_deref()
+                .is_some_and(|l| l.starts_with("正则表达式错误：")),
+            "expected Chinese regex error prefix, got: {:?}",
+            alert_zh.label
+        );
+        assert!(
+            alert_zh.rect[0] >= bar.rect[0] - 0.5
+                && alert_zh.rect[0] + alert_zh.rect[2] <= bar.rect[0] + bar.rect[2] + 0.5,
+            "regex error banner must stay within find-replace-bar bounds: alert={:?}, bar={:?}",
+            alert_zh.rect,
+            bar.rect
+        );
+
+        // Clearing the regex error removes the alert banner and restores match count.
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.appearance.text_scale = 1.0;
+            let doc = open_document_mut(s);
+            doc.find_replace.query.text = "Alpha".to_owned();
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("find-regex-error").is_none());
+        let count_ok = element_info(&rt, "find-count");
+        assert_eq!(count_ok.label.as_deref(), Some("1 of 1 match"));
+    }
+
+    #[test]
+    fn find_replace_close_restores_preview_focus_and_falls_back_cleanly() {
+        let md = "# Heading\n\nParagraph text.\n\n```rust\nlet x = 1;\n```\n\n| A | B |\n|---|---|\n| c1 | c2 |\n";
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.to_owned(), PathBuf::from("fr-focus.md")),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let (para_id, code_id, table_id) = {
+            let doc = open_document(&rt.state);
+            let para_id = doc.blocks.id_at(1).expect("paragraph block");
+            let code_id = doc.blocks.id_at(2).expect("code block");
+            let table_id = doc.blocks.id_at(3).expect("table block");
+            (para_id, code_id, table_id)
+        };
+        let para_key = format!("rich-block-{para_id}");
+        let code_key = format!("code-editor-{code_id}/input");
+        let table_cell_key = crate::table::cell_key(table_id, 1, 0);
+        let tab_key = active_tab_key(&rt.state);
+        let cmd_mods = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+
+        // 1. Rich block focus restored on Escape.
+        rt.update(|s, tx| {
+            open_document_mut(s).focus_rich_block(para_id, Some(0));
+            tx.focus(para_key.clone(), false);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('f'),
+                mods: cmd_mods,
+            },
+        ));
+        assert_eq!(focused_key(&rt).as_deref(), Some("find-input"));
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!open_document(&rt.state).find_replace_open());
+        assert_eq!(focused_key(&rt).as_deref(), Some(para_key.as_str()));
+        assert_eq!(open_document(&rt.state).focused_block, Some(para_id));
+
+        // 2. Code block focus + active_code_block restored on close (even after Cmd+H while open).
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.active_code_block = Some(code_id);
+            doc.focused_block = Some(code_id);
+            if let Some(EditorBlock::Code { edit, .. }) = doc.blocks.materialize_by_id_mut(code_id)
+            {
+                edit.focused = true;
+            }
+            doc.bump_block_rev(code_id);
+            tx.focus(code_key.clone(), false);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('f'),
+                mods: cmd_mods,
+            },
+        ));
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('h'),
+                mods: cmd_mods,
+            },
+        ));
+        click(&mut rt, "find-close");
+        rt.frame(1.0 / 60.0);
+        assert!(!open_document(&rt.state).find_replace_open());
+        assert!(
+            focused_path(&rt).is_some_and(
+                |p| p.contains(&format!("code-editor-{code_id}/")) && p.ends_with("/input")
+            ),
+            "expected focus path inside code-editor-{code_id}/.../input, got {:?}",
+            focused_path(&rt)
+        );
+        assert_eq!(open_document(&rt.state).active_code_block, Some(code_id));
+
+        // 3. Table cell focus restored on Escape.
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.clear_editor_focus();
+            doc.focused_block = Some(table_id);
+            if let Some(EditorBlock::Table { table, .. }) =
+                doc.blocks.materialize_by_id_mut(table_id)
+            {
+                table.active_cell = (1, 0);
+                if let Some(cell) = table.cell_mut(1, 0) {
+                    cell.focused = true;
+                }
+            }
+            doc.bump_block_rev(table_id);
+            tx.focus(table_cell_key.clone(), false);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('f'),
+                mods: cmd_mods,
+            },
+        ));
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some(table_cell_key.as_str()));
+
+        // 4. Opening via action-find when no editor block is focused restores action-find.
+        rt.update(|s, tx| {
+            open_document_mut(s).clear_editor_focus();
+            tx.focus("action-find", true);
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "action-find");
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).find_replace_open());
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("action-find"));
+
+        // 5. Deleted prior block falls back cleanly to active tab instead of blurring.
+        rt.update(|s, tx| {
+            open_document_mut(s).focus_rich_block(para_id, Some(0));
+            tx.focus(para_key.clone(), false);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('f'),
+                mods: cmd_mods,
+            },
+        ));
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            if let Some(idx) = doc.blocks.position_by_id(para_id) {
+                doc.blocks.remove_block(idx);
+            }
+        });
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some(tab_key.as_str()));
+
+        // 6. Source mode continues restoring focus to source-editor.
+        click(&mut rt, "mode-toggle");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('f'),
+                mods: cmd_mods,
+            },
+        ));
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            focused_path(&rt).is_some_and(|p| p.contains("source-editor/")),
+            "expected focus path inside source-editor, got {:?}",
+            focused_path(&rt)
         );
     }
 }
