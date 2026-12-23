@@ -3815,25 +3815,25 @@ impl OpenDocument {
         };
         let block_id = ed.block_id;
         let next_alt = ed.alt_edit.text.clone();
-        let next_url = ed.url_edit.text.clone();
-        let mut changed = false;
+        let draft_url = ed.url_edit.text.clone();
+        let mut alt_changed = false;
+        let mut url_draft_differs = false;
         if let Some(EditorBlock::Image { alt, url, .. }) =
             self.blocks.materialize_by_id_mut(block_id)
         {
             if *alt != next_alt {
                 *alt = next_alt;
-                changed = true;
+                alt_changed = true;
             }
-            if *url != next_url {
-                *url = next_url;
-                changed = true;
-            }
+            url_draft_differs = *url != draft_url;
         }
-        if changed {
+        if alt_changed {
             self.bump_block_rev(block_id);
             self.mark_block_modified(block_id);
+        } else if url_draft_differs {
+            self.bump_block_rev(block_id);
         }
-        changed
+        alt_changed
     }
 
     pub(crate) fn commit_image_editor(&mut self) -> bool {

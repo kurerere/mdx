@@ -36273,4 +36273,260 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             "auto-save self-write must not trigger ExternalChange notice"
         );
     }
+
+    #[test]
+    fn failed_image_retry_button_evicts_failure_and_reloads_without_opening_editor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let assets = dir.path().join("assets");
+        std::fs::create_dir_all(&assets).expect("create assets dir");
+        let doc_path = dir.path().join("doc.md");
+        let target_png = assets.join("later.png");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            let mut doc = OpenDocument::file(
+                "![Later image](assets/later.png)\n".to_owned(),
+                doc_path.clone(),
+            );
+            doc.switch_to_preview();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+        rt.state.image_loader.flush();
+        rt.update(|s, tx| {
+            let _ = poll_app(s, tx.clock(), tx);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let img_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        assert!(
+            rt.find(&format!("image-error-{img_id}")).is_some(),
+            "missing local image should render error card"
+        );
+        assert!(
+            rt.find(&format!("image-retry-{img_id}")).is_some(),
+            "failed image card should expose Retry button"
+        );
+
+        // Create the missing file, then click Retry.
+        std::fs::write(&target_png, decode_test_b64(TEST_PNG_64X48_B64)).expect("write later.png");
+
+        click(&mut rt, &format!("image-retry-{img_id}"));
+        rt.frame(1.0 / 60.0);
+        assert!(
+            open_document(&rt.state).image_editor.is_none(),
+            "clicking Retry must not open the inline image editor"
+        );
+
+        rt.state.image_loader.flush();
+        rt.update(|s, tx| {
+            let _ = poll_app(s, tx.clock(), tx);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.find(&format!("image-pixels-{img_id}")).is_some(),
+            "retrying after file becomes available should render the image"
+        );
+    }
+
+    #[test]
+    fn failed_image_card_click_focuses_url_input_and_typing_defers_load_until_enter() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let assets = dir.path().join("assets");
+        std::fs::create_dir_all(&assets).expect("create assets dir");
+        let doc_path = dir.path().join("doc.md");
+        let final_rel = "assets/typed_thirty_chars0.png";
+        assert_eq!(final_rel.len(), 30);
+        std::fs::write(
+            dir.path().join(final_rel),
+            decode_test_b64(TEST_PNG_64X48_B64),
+        )
+        .expect("write final png");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            let mut doc = OpenDocument::file(
+                "![Broken](assets/missing.png)\n".to_owned(),
+                doc_path.clone(),
+            );
+            doc.switch_to_preview();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+        rt.state.image_loader.flush();
+        rt.update(|s, tx| {
+            let _ = poll_app(s, tx.clock(), tx);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let img_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        let jobs_before_edit = rt.state.image_loader.jobs_completed();
+
+        // Clicking a failed image card should focus the URL input instead of Alt.
+        click(&mut rt, &format!("image-error-{img_id}"));
+        rt.frame(1.0 / 60.0);
+        let ed = open_document(&rt.state)
+            .image_editor
+            .as_ref()
+            .expect("clicking failed image card should open inline editor");
+        assert_eq!(ed.active_field, ImageEditorField::Url);
+        assert!(ed.url_edit.focused, "URL field should be focused");
+        assert!(!ed.alt_edit.focused, "Alt field should not be focused");
+
+        // Type the 30-character path character by character; verify zero intermediate loads.
+        for len in 1..=final_rel.len() {
+            let prefix = &final_rel[..len];
+            rt.update(|s, _| {
+                let doc = s.active_document_mut().unwrap();
+                let ed = doc.image_editor.as_mut().unwrap();
+                ed.url_edit.text = prefix.to_owned();
+                doc.sync_image_editor_edits();
+            });
+            rt.frame(1.0 / 60.0);
+        }
+        rt.state.image_loader.flush();
+        assert_eq!(
+            rt.state.image_loader.jobs_completed(),
+            jobs_before_edit,
+            "typing intermediate URL prefixes must not enqueue any image loads"
+        );
+        for len in 1..final_rel.len() {
+            let prefix = &final_rel[..len];
+            assert!(
+                rt.state
+                    .image_loader
+                    .peek(prefix, Some(&doc_path))
+                    .is_none(),
+                "partial prefix `{prefix}` must not be cached in ImageLoader"
+            );
+        }
+
+        // Press Enter to commit the final URL and trigger a single load.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Enter,
+                mods: Mods::default(),
+            },
+        );
+        rt.frame(1.0 / 60.0);
+        rt.state.image_loader.flush();
+        rt.update(|s, tx| {
+            let _ = poll_app(s, tx.clock(), tx);
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(
+            rt.state.image_loader.jobs_completed(),
+            jobs_before_edit + 1,
+            "committing final URL should trigger exactly one image load"
+        );
+        assert!(
+            rt.find(&format!("image-pixels-{img_id}")).is_some(),
+            "committed valid URL should render the image"
+        );
+    }
+
+    #[test]
+    fn math_and_mermaid_error_banners_and_empty_mermaid_placeholder_are_localized_in_en_and_zh() {
+        let md = "Inline bad math $\\frac{1$ here.\n\n$$\n\\frac{1\n$$\n\n```mermaid\nnot valid mermaid syntax %%%%\n```\n\n```mermaid\n```\n";
+        for (lang, expected_math_cue, expected_mermaid_cue, expected_placeholder) in [
+            (
+                Language::En,
+                "position",
+                "Unable to render Mermaid diagram",
+                "Click to edit Mermaid diagram",
+            ),
+            (
+                Language::Zh,
+                "第",
+                "无法渲染 Mermaid 图表",
+                "点击输入 Mermaid 图表",
+            ),
+        ] {
+            let mut rt = runtime();
+            rt.update(|s, _| {
+                s.appearance.language = lang;
+                let mut doc =
+                    OpenDocument::file(md.to_owned(), std::path::PathBuf::from("errors.md"));
+                doc.switch_to_preview();
+                s.tabs = vec![Tab::document(1, doc)];
+                s.active = 0;
+            });
+            rt.frame(1.0 / 60.0);
+
+            let doc = open_document(&rt.state);
+            let math_id = doc.blocks.id_at(1).unwrap();
+            let bad_mermaid_id = doc.blocks.id_at(2).unwrap();
+            let empty_mermaid_id = doc.blocks.id_at(3).unwrap();
+
+            let tree = rt.accessibility_json();
+            let tree_str = tree.to_string();
+
+            // 1. Block math error banner has localized 1-based offset cue and alert role.
+            let math_err = find_a11y_node(&tree, &format!("math-error-{math_id}"))
+                .expect("invalid math block should render math-error banner");
+            assert_eq!(math_err.get("role").and_then(|v| v.as_str()), Some("alert"));
+            let math_label = math_err.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            assert!(
+                math_label.contains(expected_math_cue),
+                "math error label for {lang:?} should include `{expected_math_cue}`, got `{math_label}`"
+            );
+
+            // 2. Inline math error exposes localized accessible description in accessibility tree.
+            assert!(
+                tree_str.contains(expected_math_cue),
+                "inline math error in tree for {lang:?} should include `{expected_math_cue}`"
+            );
+
+            // 3. Invalid Mermaid error banner has localized header + recovery cue and alert role.
+            let mer_err = find_a11y_node(&tree, &format!("mermaid-error-{bad_mermaid_id}"))
+                .expect("invalid mermaid block should render mermaid-error banner");
+            assert_eq!(mer_err.get("role").and_then(|v| v.as_str()), Some("alert"));
+            let mer_label = mer_err.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            assert!(
+                mer_label.contains(expected_mermaid_cue),
+                "mermaid error label for {lang:?} should include `{expected_mermaid_cue}`, got `{mer_label}`"
+            );
+
+            // 4. Empty Mermaid block shows localized placeholder and opens editor on click.
+            assert!(
+                rt.find(&format!("mermaid-empty-{empty_mermaid_id}"))
+                    .is_some(),
+                "empty mermaid block should render mermaid-empty placeholder"
+            );
+            assert!(
+                tree_str.contains(expected_placeholder),
+                "empty mermaid placeholder for {lang:?} should include `{expected_placeholder}`"
+            );
+
+            click(&mut rt, &format!("mermaid-empty-{empty_mermaid_id}"));
+            rt.frame(1.0 / 60.0);
+            assert_eq!(
+                open_document(&rt.state).active_code_block,
+                Some(empty_mermaid_id),
+                "clicking empty mermaid placeholder should open the mermaid editor"
+            );
+            assert!(
+                rt.find(&format!("code-editor-{empty_mermaid_id}"))
+                    .is_some(),
+                "mermaid code editor should be mounted after clicking placeholder"
+            );
+            let editor_focused = open_document(&rt.state)
+                .blocks
+                .with_block_by_id(empty_mermaid_id, Some(empty_mermaid_id), |b| match b {
+                    EditorBlock::Code { edit, .. } => edit.focused,
+                    _ => false,
+                })
+                .unwrap_or(false);
+            assert!(
+                editor_focused,
+                "clicking empty mermaid placeholder should focus the mermaid editor"
+            );
+        }
+    }
 }

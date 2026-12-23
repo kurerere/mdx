@@ -1383,6 +1383,7 @@ fn render_inline_rich_flow(
                     tex,
                     font_style.size,
                     text_color,
+                    lang,
                     k,
                 ));
             }
@@ -2284,6 +2285,22 @@ pub(crate) fn block_handle_top_offset(block: &EditorBlock) -> f32 {
     }
 }
 
+fn commit_active_image_editor(s: &mut State) {
+    let committed = s.active_document_mut().and_then(|doc| {
+        let draft_url = doc
+            .image_editor
+            .as_ref()
+            .map(|ed| ed.url_edit.text.clone())?;
+        let doc_path = doc.path().map(std::path::Path::to_path_buf);
+        doc.commit_image_editor().then_some((draft_url, doc_path))
+    });
+    if let Some((committed_url, doc_path)) = committed {
+        let _ = s
+            .image_loader
+            .invalidate_failed(&committed_url, doc_path.as_deref());
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_image_block(
     block_id: u64,
@@ -2369,15 +2386,76 @@ fn render_image_block(
                 accessible_alt,
             )
         }
-        crate::image_loader::ImageLoadState::Failed(err_detail) => {
+        crate::image_loader::ImageLoadState::Failed(err) => {
             let err_border = k.alpha(c.danger.icon, if k.dark { 0.40 } else { 0.30 });
+            let err_reason = crate::i18n::image_load_error_message(lang, err);
             let err_label = if !alt.trim().is_empty() {
-                format!("{}: {} ({})", t.image_load_failed, alt.trim(), url)
+                format!(
+                    "{}: {} ({}). {} {}",
+                    t.image_load_failed,
+                    alt.trim(),
+                    url,
+                    err_reason,
+                    t.image_error_hint
+                )
+            } else if !url.trim().is_empty() {
+                format!(
+                    "{}: {}. {} {}",
+                    t.image_load_failed, url, err_reason, t.image_error_hint
+                )
             } else {
-                format!("{}: {}", t.image_load_failed, url)
+                format!(
+                    "{}. {} {}",
+                    t.image_load_failed, err_reason, t.image_error_hint
+                )
             };
+            let retry_url = url.to_owned();
+            let retry_btn = accessible_button(
+                row()
+                    .key(format!("image-retry-{block_id}"))
+                    .px(10.0)
+                    .py(4.0)
+                    .radius(5.0)
+                    .fill(c.bg_base)
+                    .border(1.0, control_border(k))
+                    .center()
+                    .child(
+                        text(t.image_retry.to_owned())
+                            .font(crate::ui::scaled_text_style(k, 12.0, 500.0, 16.0))
+                            .color(c.text_base),
+                    ),
+                t.image_retry,
+                true,
+                k,
+                move |s: &mut State, _tx: &mut Tx| {
+                    let doc_path = s
+                        .active_document()
+                        .and_then(|doc| doc.path().map(std::path::Path::to_path_buf));
+                    let _ = s.image_loader.retry(
+                        &retry_url,
+                        doc_path.as_deref(),
+                        s.primary_handle.clone(),
+                    );
+                    if let Some(doc) = s.active_document_mut() {
+                        doc.bump_block_rev(block_id);
+                        doc.refresh_single_block_metadata(block_id);
+                    }
+                },
+            );
+            let header = row()
+                .w_full()
+                .gap(8.0)
+                .align(Align::Center)
+                .child(
+                    text(t.image_load_failed.to_owned())
+                        .font(crate::ui::scaled_text_style(k, 13.0, 600.0, 18.0))
+                        .color(c.danger.fg)
+                        .grow(1.0),
+                )
+                .child(retry_btn);
             let mut fallback = col()
                 .key(format!("image-error-{block_id}"))
+                .label(err_label)
                 .w_full()
                 .min_h(crate::ui::scaled_height(
                     k,
@@ -2389,16 +2467,28 @@ fn render_image_block(
                 .fill(c.layer_01)
                 .border(1.0, err_border)
                 .radius(8.0)
+                .child(header)
                 .child(
-                    text(t.image_load_failed.to_owned())
-                        .font(crate::ui::scaled_text_style(k, 13.0, 600.0, 18.0))
-                        .color(c.danger.fg),
+                    text(err_reason)
+                        .font(crate::ui::scaled_text_style(k, 12.0, 400.0, 17.0))
+                        .color(c.text_base)
+                        .wrap()
+                        .wrap_anywhere()
+                        .w_full(),
+                )
+                .child(
+                    text(t.image_error_hint.to_owned())
+                        .font(crate::ui::scaled_text_style(k, 11.5, 400.0, 16.0))
+                        .color(c.text_muted)
+                        .wrap()
+                        .wrap_anywhere()
+                        .w_full(),
                 );
             if !alt.trim().is_empty() {
                 fallback = fallback.child(
                     text(alt.to_owned())
-                        .font(crate::ui::scaled_text_style(k, 12.5, 400.0, 18.0))
-                        .color(c.text_base)
+                        .font(crate::ui::scaled_text_style(k, 12.0, 400.0, 17.0))
+                        .color(c.text_muted)
                         .wrap()
                         .wrap_anywhere()
                         .w_full(),
@@ -2407,16 +2497,6 @@ fn render_image_block(
             if !url.trim().is_empty() {
                 fallback = fallback.child(
                     text(url.to_owned())
-                        .font(crate::ui::scaled_text_style(k, 12.0, 400.0, 17.0))
-                        .color(c.text_muted)
-                        .wrap()
-                        .wrap_anywhere()
-                        .w_full(),
-                );
-            }
-            if !err_detail.is_empty() {
-                fallback = fallback.child(
-                    text(err_detail.clone())
                         .font(crate::ui::scaled_text_style(k, 11.5, 400.0, 16.0))
                         .color(c.text_faint)
                         .wrap()
@@ -2424,20 +2504,36 @@ fn render_image_block(
                         .w_full(),
                 );
             }
-            accessible_image(fallback, err_label)
+            if let Some(detail) = err.detail() {
+                fallback = fallback.child(
+                    text(detail.to_owned())
+                        .font(crate::ui::scaled_text_style(k, 11.0, 400.0, 15.0))
+                        .color(c.text_faint)
+                        .wrap()
+                        .wrap_anywhere()
+                        .w_full(),
+                );
+            }
+            crate::ui::alert_banner(fallback)
         }
     };
 
+    let is_failed = matches!(load_state, crate::image_loader::ImageLoadState::Failed(_));
     let clickable_card = accessible_interactive_card(
         col()
             .key(format!("rich-image-{block_id}"))
             .w_full()
             .cursor(Cursor::Pointer)
             .on_press(move |s: &mut State, tx: &mut Tx| {
+                let (field, focus_key) = if is_failed {
+                    (ImageEditorField::Url, format!("image-url-input-{block_id}"))
+                } else {
+                    (ImageEditorField::Alt, format!("image-alt-input-{block_id}"))
+                };
                 if let Some(doc) = s.active_document_mut()
-                    && doc.open_image_editor(block_id, ImageEditorField::Alt)
+                    && doc.open_image_editor(block_id, field)
                 {
-                    tx.focus(format!("image-alt-input-{block_id}"), false);
+                    tx.focus(focus_key, false);
                 }
             })
             .on_drag(move |s: &mut State, d: &mut Drag, tx| {
@@ -2508,9 +2604,7 @@ fn render_image_block(
             })
             .on_input_key(move |s: &mut State, ev, tx| match ev.key {
                 Key::Escape => {
-                    if let Some(doc) = s.active_document_mut() {
-                        doc.commit_image_editor();
-                    }
+                    commit_active_image_editor(s);
                     tx.blur();
                     true
                 }
@@ -2524,9 +2618,7 @@ fn render_image_block(
                 _ => false,
             })
             .on_submit(move |s: &mut State, tx| {
-                if let Some(doc) = s.active_document_mut() {
-                    doc.commit_image_editor();
-                }
+                commit_active_image_editor(s);
                 tx.blur();
             });
 
@@ -2582,9 +2674,7 @@ fn render_image_block(
             })
             .on_input_key(move |s: &mut State, ev, tx| match ev.key {
                 Key::Escape => {
-                    if let Some(doc) = s.active_document_mut() {
-                        doc.commit_image_editor();
-                    }
+                    commit_active_image_editor(s);
                     tx.blur();
                     true
                 }
@@ -2598,9 +2688,7 @@ fn render_image_block(
                 _ => false,
             })
             .on_submit(move |s: &mut State, tx| {
-                if let Some(doc) = s.active_document_mut() {
-                    doc.commit_image_editor();
-                }
+                commit_active_image_editor(s);
                 tx.blur();
             });
 
@@ -2622,9 +2710,7 @@ fn render_image_block(
             true,
             k,
             move |s: &mut State, tx: &mut Tx| {
-                if let Some(doc) = s.active_document_mut() {
-                    doc.commit_image_editor();
-                }
+                commit_active_image_editor(s);
                 tx.blur();
             },
         );
