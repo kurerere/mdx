@@ -12,7 +12,7 @@ use crate::shortcuts::ShortcutAction;
 use crate::ui::*;
 use crate::updater;
 use crate::windows::{detach_tab_to_new_window, handle_tab_tear_move, handle_tab_tear_out};
-use rune::{ChromeInsets, Cx, El, Key, Side, Tx, col, el, icon, row, text};
+use rune::{Align, ChromeInsets, Cx, El, Key, Side, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::shell::{
     TabItem, TabItemStatus, TabOrientation, TabOverflow, TabReorder, TabStrip, TearOutSpec,
     WindowTitlebar,
@@ -1388,6 +1388,69 @@ pub(crate) fn split_toggle(s: &State, document: &OpenDocument, lang: Language, k
     accessible_toggle_button(button, label, split_mode, true, k, toggle_split_mode)
 }
 
+pub(crate) const SPLIT_RATIO_PRESETS: [(f32, &str, u32); 3] = [
+    (0.30, "split-ratio-30", 30),
+    (0.50, "split-ratio-50", 50),
+    (0.70, "split-ratio-70", 70),
+];
+
+pub(crate) fn split_ratio_presets(s: &State, lang: Language, k: &Kit) -> El {
+    let t = strings(lang);
+    let c = &k.c;
+    let border = control_border(k);
+    let current_ratio = crate::settings::sanitize_split_ratio(s.split_ratio);
+    let text_style = TextStyle::new(k.text_size(10.5), 600.0);
+    let mut group = col()
+        .key("split-ratio-presets")
+        .role("group")
+        .label(t.split_ratio_presets)
+        .align(Align::End)
+        .gap(4.0);
+    for (ratio, key, pct) in SPLIT_RATIO_PRESETS {
+        let active = (current_ratio - ratio).abs() < 0.015;
+        let label = i18n::split_ratio_preset_label(lang, pct);
+        let fill = if active {
+            c.layer_02
+        } else {
+            k.alpha(c.bg_base, 0.92)
+        };
+        let button = row()
+            .key(key)
+            .help(label.clone())
+            .help_side(Side::Left)
+            .min_w(32.0)
+            .min_h(26.0)
+            .px(4.0)
+            .center()
+            .radius(8.0)
+            .fill(fill)
+            .border(1.0, border)
+            .hover(c.hover)
+            .press(c.pressed)
+            .child(
+                text(format!("{pct}%"))
+                    .font(text_style)
+                    .nowrap()
+                    .color(if active { c.text_base } else { c.icon_muted })
+                    .a11y_hidden(),
+            );
+        group = group.child(accessible_toggle_button(
+            button,
+            label,
+            active,
+            true,
+            k,
+            move |s: &mut State, tx: &mut Tx| {
+                s.split_drag = None;
+                s.split_ratio = crate::settings::sanitize_split_ratio(ratio);
+                s.persist_config();
+                tx.instant();
+            },
+        ));
+    }
+    group
+}
+
 pub(crate) fn word_count_pill(document: &OpenDocument, lang: Language, k: &Kit) -> El {
     let c = &k.c;
     let stats = document.text_stats();
@@ -1504,6 +1567,7 @@ fn rail_icon_button(
 pub(crate) fn document_action_rail(
     s: &State,
     document: &OpenDocument,
+    split_active: bool,
     lang: Language,
     k: &Kit,
     reduced_motion: bool,
@@ -1671,12 +1735,16 @@ pub(crate) fn document_action_rail(
         },
     );
 
-    col()
+    let mut rail = col()
         .key("document-action-rail")
         .pin(None, Some(48.0), Some(14.0), None)
+        .align(Align::End)
         .gap(6.0)
-        .child(split_toggle(s, document, lang, k))
-        .child(find_btn)
+        .child(split_toggle(s, document, lang, k));
+    if split_active {
+        rail = rail.child(split_ratio_presets(s, lang, k));
+    }
+    rail.child(find_btn)
         .child(save_btn)
         .child(reload_btn)
         .child(export_html_btn)
