@@ -180,6 +180,7 @@ pub(crate) enum OverlayKind {
     BlockMenu,
     FormatBlockPicker,
     LinkPopover,
+    WikiLinkAutocomplete,
     OutlineMinimap,
     FindReplace,
     Settings,
@@ -845,6 +846,7 @@ pub(crate) struct State {
     pub(crate) last_closed_session: Option<SessionManifest>,
     pub(crate) recovery_prompt: Option<RecoveryPromptState>,
     pub(crate) folder_scan_worker: FolderScanWorker,
+    pub(crate) link_index_worker: crate::wikilink::LinkIndexWorker,
     pub(crate) file_watcher: FileWatcher,
     pub(crate) next_open_batch_id: u64,
     pub(crate) pending_open_batches: BTreeMap<u64, OpenBatchState>,
@@ -2290,6 +2292,7 @@ impl Default for State {
             last_closed_session: None,
             recovery_prompt: None,
             folder_scan_worker: FolderScanWorker::new(),
+            link_index_worker: crate::wikilink::LinkIndexWorker::new(),
             file_watcher: FileWatcher::new(),
             next_open_batch_id: 1,
             pending_open_batches: BTreeMap::new(),
@@ -4735,11 +4738,12 @@ impl State {
                             .position(|t| t.id == active_id)
                             .or_else(|| s.tabs.iter().position(|t| t.id == tab_id))
                             .unwrap_or(0);
-                        record_recent(&mut s.recent, path);
+                        record_recent(&mut s.recent, path.clone());
                         s.sync_auto_folder_root();
                         if !is_auto_save || path_changed {
                             s.refresh_folder_tree();
                         }
+                        s.refresh_link_index_for_file(&path);
                         s.reconcile_file_watcher();
                         s.persist_config();
                         s.errors.clear_for_tab_save(tab_id);
@@ -6480,6 +6484,9 @@ impl State {
             if self.folder_tree.root.is_some() && self.folder_tree.root == prev_root {
                 self.refresh_folder_tree();
             }
+        } else if self.sidebar_mode == SidebarMode::Backlinks {
+            self.sync_auto_folder_root();
+            self.ensure_link_index();
         } else if let Some(document) = self.active_document_mut()
             && document.mode == DocumentMode::Source
         {
@@ -6499,6 +6506,9 @@ impl State {
             if self.folder_tree.root.is_some() && self.folder_tree.root == prev_root {
                 self.refresh_folder_tree();
             }
+        } else if mode == SidebarMode::Backlinks {
+            self.sync_auto_folder_root();
+            self.ensure_link_index();
         } else if let Some(document) = self.active_document_mut()
             && document.mode == DocumentMode::Source
         {
@@ -6526,6 +6536,7 @@ impl State {
         self.folder_tree.set_root(root.clone(), true);
         let ancestors = self.folder_tree.ancestor_canonicals_for(&root);
         self.enqueue_folder_scan_job(root, ancestors);
+        self.enqueue_link_index_full_scan();
         self.sidebar_open = true;
         if self.sidebar_mode != SidebarMode::Files {
             self.sidebar_mode = SidebarMode::Files;
@@ -6562,6 +6573,7 @@ impl State {
         self.folder_tree.set_root(parent_dir.clone(), false);
         let ancestors = self.folder_tree.ancestor_canonicals_for(&parent_dir);
         self.enqueue_folder_scan_job(parent_dir, ancestors);
+        self.enqueue_link_index_full_scan();
         self.reconcile_file_watcher();
     }
 
@@ -6624,12 +6636,123 @@ impl State {
             Ok(path) => {
                 self.errors.clear_create_file(&root);
                 self.refresh_folder_tree();
+                self.refresh_link_index_for_file(&path);
                 load_file(self, &path);
             }
             Err(e) => {
                 self.push_error(AppError::create_file(root, &e));
             }
         }
+    }
+
+    pub(crate) fn ensure_link_index(&mut self) {
+        let Some(root) = self.folder_tree.root.clone() else {
+            return;
+        };
+        if self.folder_tree.link_index.needs_scan(&root) {
+            self.enqueue_link_index_full_scan();
+        }
+    }
+
+    pub(crate) fn enqueue_link_index_full_scan(&mut self) {
+        let Some(root) = self.folder_tree.root.clone() else {
+            return;
+        };
+        let index_gen = self.folder_tree.link_index.mark_loading(root.clone());
+        let job = crate::wikilink::LinkIndexFullScanJob {
+            window_key: self.loaded_window.clone(),
+            root,
+            index_gen,
+            max_files: crate::wikilink::MAX_LINK_INDEX_FILES,
+            max_file_bytes: crate::wikilink::MAX_LINK_INDEX_FILE_BYTES,
+            wake_handle: self.primary_handle.clone(),
+        };
+        self.link_index_worker.enqueue_full_scan(job);
+    }
+
+    pub(crate) fn refresh_link_index_for_file(&mut self, path: &Path) {
+        let Some(root) = self.folder_tree.root.clone() else {
+            return;
+        };
+        if !self.folder_tree.link_index.loaded {
+            if !self.folder_tree.link_index.loading {
+                self.enqueue_link_index_full_scan();
+            }
+            return;
+        }
+        let index_gen = self.folder_tree.link_index.index_gen;
+        let job = crate::wikilink::LinkIndexFileRefreshJob {
+            window_key: self.loaded_window.clone(),
+            root,
+            file_path: path.to_path_buf(),
+            index_gen,
+            max_file_bytes: crate::wikilink::MAX_LINK_INDEX_FILE_BYTES,
+            wake_handle: self.primary_handle.clone(),
+        };
+        self.link_index_worker.enqueue_file_refresh(job);
+    }
+
+    pub(crate) fn apply_completed_link_index(&mut self) -> bool {
+        let results = self.link_index_worker.drain_completed();
+        if results.is_empty() {
+            return false;
+        }
+        let mut any_applied = false;
+        for res in results {
+            match res {
+                crate::wikilink::LinkIndexResult::FullScan {
+                    window_key,
+                    root,
+                    root_canonical,
+                    index_gen,
+                    notes,
+                    outgoing,
+                    truncated,
+                } => {
+                    if !self.is_window_open(&window_key) {
+                        continue;
+                    }
+                    let applied = self.with_window_slot(&window_key, |s| {
+                        s.folder_tree.link_index.apply_full_scan(
+                            root,
+                            root_canonical,
+                            index_gen,
+                            notes,
+                            outgoing,
+                            truncated,
+                        )
+                    });
+                    if applied {
+                        any_applied = true;
+                    }
+                }
+                crate::wikilink::LinkIndexResult::FileRefresh {
+                    window_key,
+                    root,
+                    index_gen,
+                    note,
+                    removed_canonical,
+                    links,
+                } => {
+                    if !self.is_window_open(&window_key) {
+                        continue;
+                    }
+                    let applied = self.with_window_slot(&window_key, |s| {
+                        s.folder_tree.link_index.apply_file_refresh(
+                            &root,
+                            index_gen,
+                            note,
+                            removed_canonical,
+                            links,
+                        )
+                    });
+                    if applied {
+                        any_applied = true;
+                    }
+                }
+            }
+        }
+        any_applied
     }
 
     pub(crate) fn apply_completed_folder_scans(&mut self) -> bool {
@@ -7472,6 +7595,10 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.primary_handle.is_none() && s.folder_scan_worker.has_pending_or_in_flight() {
         tx.wake_after(Duration::from_millis(16));
     }
+    let link_index_changed = s.apply_completed_link_index();
+    if s.primary_handle.is_none() && s.link_index_worker.has_pending_or_in_flight() {
+        tx.wake_after(Duration::from_millis(16));
+    }
     let watcher_changed = s.apply_file_watcher_events(tx);
     if s.primary_handle.is_none() && s.file_watcher.has_pending() {
         tx.wake_after(Duration::from_millis(16));
@@ -7492,6 +7619,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         || image_save_changed
         || image_load_changed
         || folder_scan_changed
+        || link_index_changed
         || watcher_changed
         || dirty_changed
         || saved_badges_changed

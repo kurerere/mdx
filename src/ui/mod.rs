@@ -1140,6 +1140,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     format_toolbar_overlay(s, &k, cx, &mut overlays);
     table_toolbar_overlay(s, &k, &mut overlays);
     slash_menu_overlay(s, &k, &mut overlays);
+    crate::wikilink::wikilink_autocomplete_overlay(s, &k, &mut overlays);
     block_menu_overlay(s, &k, &mut overlays);
     code_lang_picker_overlay(s, &k, &mut overlays);
     tab_context_menu_overlay(s, &k, &mut overlays);

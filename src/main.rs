@@ -34,6 +34,7 @@ mod table;
 mod tests;
 mod ui;
 mod updater;
+mod wikilink;
 mod windows;
 mod worker;
 

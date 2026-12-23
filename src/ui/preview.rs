@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::path::Path;
 use std::rc::Rc;
 
 use crate::app::*;
@@ -466,6 +467,72 @@ fn rich_focused_field(
 }
 
 fn handle_rich_input_key(s: &mut State, block_id: u64, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.folder_tree.root.is_some()
+        && let Some((Some(wiki_bid), wiki_q)) = crate::wikilink::active_doc_wikilink_query(s)
+        && wiki_bid == block_id
+    {
+        let active_canon = s
+            .active_document()
+            .and_then(OpenDocument::canonical_path)
+            .map(Path::to_path_buf);
+        let cands = crate::wikilink::filter_wikilink_candidates(
+            &s.folder_tree.link_index.notes,
+            &wiki_q.query,
+            active_canon.as_deref(),
+        );
+        if ev.key == Key::Escape {
+            s.clear_overlay_focus(crate::app::OverlayKind::WikiLinkAutocomplete);
+            if let Some(doc) = s.active_document_mut() {
+                doc.wikilink_dismissed = Some((Some(block_id), wiki_q.trigger_start));
+            }
+            return true;
+        }
+        if !cands.is_empty() {
+            if ev.key == Key::Down {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.wikilink_selected = (doc.wikilink_selected + 1) % cands.len();
+                    tx.scroll_into_view_in(
+                        "wikilink-menu-scroll",
+                        format!("wikilink-item-{}", doc.wikilink_selected),
+                    );
+                }
+                return true;
+            }
+            if ev.key == Key::Up {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.wikilink_selected = if doc.wikilink_selected == 0 {
+                        cands.len() - 1
+                    } else {
+                        doc.wikilink_selected - 1
+                    };
+                    tx.scroll_into_view_in(
+                        "wikilink-menu-scroll",
+                        format!("wikilink-item-{}", doc.wikilink_selected),
+                    );
+                }
+                return true;
+            }
+            if ev.key == Key::Tab && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt && !ev.mods.logo
+            {
+                let selected = s
+                    .active_document()
+                    .map_or(0, |d| d.wikilink_selected.min(cands.len() - 1));
+                let target = cands[selected].insert_target.clone();
+                s.clear_overlay_focus(crate::app::OverlayKind::WikiLinkAutocomplete);
+                if let Some(doc) = s.active_document_mut() {
+                    doc.apply_wikilink_completion(
+                        Some(block_id),
+                        wiki_q.trigger_start,
+                        wiki_q.caret,
+                        &target,
+                        tx,
+                    );
+                }
+                return true;
+            }
+        }
+    }
+
     let lang = s.appearance.language;
     let Some(doc) = s.active_document_mut() else {
         return false;
@@ -739,6 +806,38 @@ fn handle_rich_input_key(s: &mut State, block_id: u64, ev: &KeyEvent, tx: &mut T
 }
 
 fn handle_rich_submit(s: &mut State, block_id: u64, tx: &mut Tx) {
+    if s.folder_tree.root.is_some()
+        && let Some((Some(wiki_bid), wiki_q)) = crate::wikilink::active_doc_wikilink_query(s)
+        && wiki_bid == block_id
+    {
+        let active_canon = s
+            .active_document()
+            .and_then(OpenDocument::canonical_path)
+            .map(Path::to_path_buf);
+        let cands = crate::wikilink::filter_wikilink_candidates(
+            &s.folder_tree.link_index.notes,
+            &wiki_q.query,
+            active_canon.as_deref(),
+        );
+        if !cands.is_empty() {
+            let selected = s
+                .active_document()
+                .map_or(0, |d| d.wikilink_selected.min(cands.len() - 1));
+            let target = cands[selected].insert_target.clone();
+            s.clear_overlay_focus(crate::app::OverlayKind::WikiLinkAutocomplete);
+            if let Some(doc) = s.active_document_mut() {
+                doc.apply_wikilink_completion(
+                    Some(block_id),
+                    wiki_q.trigger_start,
+                    wiki_q.caret,
+                    &target,
+                    tx,
+                );
+            }
+            return;
+        }
+    }
+
     let lang = s.appearance.language;
     let Some(doc) = s.active_document_mut() else {
         return;
@@ -4237,6 +4336,81 @@ pub(crate) fn source_content(
 }
 
 fn handle_source_input_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.folder_tree.root.is_some()
+        && let Some((None, wiki_q)) = crate::wikilink::active_doc_wikilink_query(s)
+    {
+        let active_canon = s
+            .active_document()
+            .and_then(OpenDocument::canonical_path)
+            .map(Path::to_path_buf);
+        let cands = crate::wikilink::filter_wikilink_candidates(
+            &s.folder_tree.link_index.notes,
+            &wiki_q.query,
+            active_canon.as_deref(),
+        );
+        if ev.key == Key::Escape
+            && !ev.mods.ctrl
+            && !ev.mods.cmd
+            && !ev.mods.alt
+            && !ev.mods.shift
+            && !ev.mods.logo
+        {
+            s.clear_overlay_focus(crate::app::OverlayKind::WikiLinkAutocomplete);
+            if let Some(doc) = s.active_document_mut() {
+                doc.wikilink_dismissed = Some((None, wiki_q.trigger_start));
+            }
+            return true;
+        }
+        if !cands.is_empty() {
+            if ev.key == Key::Down {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.wikilink_selected = (doc.wikilink_selected + 1) % cands.len();
+                    tx.scroll_into_view_in(
+                        "wikilink-menu-scroll",
+                        format!("wikilink-item-{}", doc.wikilink_selected),
+                    );
+                }
+                return true;
+            }
+            if ev.key == Key::Up {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.wikilink_selected = if doc.wikilink_selected == 0 {
+                        cands.len() - 1
+                    } else {
+                        doc.wikilink_selected - 1
+                    };
+                    tx.scroll_into_view_in(
+                        "wikilink-menu-scroll",
+                        format!("wikilink-item-{}", doc.wikilink_selected),
+                    );
+                }
+                return true;
+            }
+            if matches!(ev.key, Key::Enter | Key::Tab)
+                && !ev.mods.ctrl
+                && !ev.mods.cmd
+                && !ev.mods.alt
+                && !ev.mods.logo
+            {
+                let selected = s
+                    .active_document()
+                    .map_or(0, |d| d.wikilink_selected.min(cands.len() - 1));
+                let target = cands[selected].insert_target.clone();
+                s.clear_overlay_focus(crate::app::OverlayKind::WikiLinkAutocomplete);
+                if let Some(doc) = s.active_document_mut() {
+                    doc.apply_wikilink_completion(
+                        None,
+                        wiki_q.trigger_start,
+                        wiki_q.caret,
+                        &target,
+                        tx,
+                    );
+                }
+                return true;
+            }
+        }
+    }
+
     let Some(doc) = s.active_document_mut() else {
         return false;
     };

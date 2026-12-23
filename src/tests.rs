@@ -36273,4 +36273,132 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             "auto-save self-write must not trigger ExternalChange notice"
         );
     }
+
+    #[test]
+    fn wikilink_backlinks_sidebar_tab_and_click_to_open_and_create() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target = tmp.path().join("Target.md");
+        let referrer = tmp.path().join("Referrer.md");
+        std::fs::write(&target, "# Target\n\nBody text.\n").unwrap();
+        std::fs::write(&referrer, "# Referrer\n\nLinks to [[Target]] here.\n").unwrap();
+
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            open_initial_paths(s, &[tmp.path().to_path_buf(), target.clone()]);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.state.link_index_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+            s.apply_completed_link_index();
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        // Sidebar displays Files, Outline, and Backlinks tabs.
+        assert!(rt.find("sidebar-tab-files").is_some());
+        assert!(rt.find("sidebar-tab-outline").is_some());
+        assert!(rt.find("sidebar-tab-backlinks").is_some());
+
+        // Switch to Backlinks tab and verify incoming reference to Target.md.
+        click(&mut rt, "sidebar-tab-backlinks");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.sidebar_mode,
+            crate::folder_tree::SidebarMode::Backlinks
+        );
+        assert!(rt.find("backlink-row-0").is_some());
+
+        // Clicking the backlink opens Referrer.md.
+        click(&mut rt, "backlink-row-0");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state).path().and_then(|p| p.file_name()),
+            Some(std::ffi::OsStr::new("Referrer.md"))
+        );
+
+        // Opening an unresolved wiki-link creates and opens CreatedNote.md in the active folder.
+        rt.update(|s, tx| {
+            let url = crate::rich_md::encode_wikilink_url("CreatedNote");
+            assert!(crate::document::open_link(s, &url, tx));
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(tmp.path().join("CreatedNote.md").is_file());
+        assert_eq!(
+            open_document(&rt.state).path().and_then(|p| p.file_name()),
+            Some(std::ffi::OsStr::new("CreatedNote.md"))
+        );
+    }
+
+    #[test]
+    fn wikilink_autocomplete_popover_works_in_preview_and_source_modes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let index_path = tmp.path().join("Index.md");
+        let alpha_path = tmp.path().join("Alpha.md");
+        let plan_path = tmp.path().join("Project Plan.md");
+        std::fs::write(&index_path, "Start\n").unwrap();
+        std::fs::write(&alpha_path, "# Alpha\n").unwrap();
+        std::fs::write(&plan_path, "# Project Plan\n").unwrap();
+
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            open_initial_paths(s, &[tmp.path().to_path_buf(), index_path.clone()]);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.state.link_index_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+            s.apply_completed_link_index();
+        });
+        rt.frame(1.0 / 60.0);
+
+        // 1. Preview mode: typing `[[Pro` opens wikilink-menu and selecting inserts a valid wiki-link.
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().expect("active doc");
+            let bid = doc.blocks.id_at(0).expect("first block");
+            doc.focus_rich_block(bid, None);
+            if let Some(crate::rich_md::EditorBlock::Rich { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(bid)
+            {
+                edit.text = "See [[Pro".to_owned();
+                let len = edit.text.len();
+                edit.set_caret(len);
+                edit.focused = true;
+            }
+            doc.bump_block_rev(bid);
+            tx.focus(format!("rich-block-{bid}"), false);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("wikilink-menu").is_some());
+        assert!(rt.find("wikilink-item-0").is_some());
+
+        click(&mut rt, "wikilink-item-0");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("wikilink-menu").is_none());
+        assert_eq!(
+            open_document(&rt.state).markdown_text().trim(),
+            "See [[Project Plan]]"
+        );
+
+        // 2. Source mode: typing `[[Al` opens wikilink-menu and selecting inserts `[[Alpha]]`.
+        click(&mut rt, "mode-toggle");
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().expect("active doc");
+            doc.edit.text = "Ref [[Al".to_owned();
+            let len = doc.edit.text.len();
+            doc.edit.set_caret(len);
+            doc.edit.focused = true;
+            tx.focus("source-editor", false);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("wikilink-menu").is_some());
+
+        // Click suggestion to insert `[[Alpha]]` in Source mode.
+        click(&mut rt, "wikilink-item-0");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("wikilink-menu").is_none());
+        assert_eq!(open_document(&rt.state).edit.text, "Ref [[Alpha]]");
+    }
 }
