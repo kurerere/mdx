@@ -30,6 +30,24 @@ use rune::{
 };
 use rune_kit::{FieldMetrics, Kit, Markdown, ScrollBar, TextAreaMetrics, glyphs};
 
+pub(crate) const FOCUS_DIMMED_OPACITY: f32 = 0.28;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PreviewLayoutSpec {
+    pub(crate) prose_width: crate::settings::ProseWidth,
+    pub(crate) line_height: f32,
+    pub(crate) focus_mode: bool,
+    pub(crate) typewriter_mode: bool,
+    pub(crate) viewport_h: f32,
+}
+
+fn apply_optional_max_w(el: El, max_w: Option<f32>) -> El {
+    match max_w {
+        Some(w) => el.max_w(w),
+        None => el,
+    }
+}
+
 #[cfg(test)]
 std::thread_local! {
     static PREVIEW_ROW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -319,7 +337,7 @@ fn rich_focused_field(
             find_rich_block_mut(&mut doc.blocks, block_id)
                 .map_or(&mut doc.fallback_edit, |(_, _, e)| e)
         })
-        .on_focus_change(move |s: &mut State, focused, _| {
+        .on_focus_change(move |s: &mut State, focused, tx| {
             if let Some(doc) = s.active_document_mut() {
                 if focused {
                     if doc.slash_dismissed_block != Some(block_id) {
@@ -334,6 +352,9 @@ fn rich_focused_field(
                 } else if doc.slash_dismissed_block == Some(block_id) {
                     doc.slash_dismissed_block = None;
                 }
+            }
+            if focused {
+                s.sync_typewriter_scroll(tx);
             }
         })
         .on_input_selection(move |s: &mut State, _| {
@@ -361,7 +382,7 @@ fn rich_focused_field(
                 })
                 .flatten()
         })
-        .on_input_change(move |s: &mut State, _| {
+        .on_input_change(move |s: &mut State, tx| {
             if let Some(doc) = s.active_document_mut() {
                 doc.format_block_picker = false;
                 let mut full_refresh = false;
@@ -400,6 +421,7 @@ fn rich_focused_field(
                 doc.mark_block_modified(block_id);
                 doc.commit_edit_snapshot(block_id, None, !full_refresh);
             }
+            s.sync_typewriter_scroll(tx);
         })
         .on_input_paste(move |s: &mut State, content, tx| {
             let lang = s.appearance.language;
@@ -1006,7 +1028,10 @@ fn wrap_rich_container(
             let marker_style = if heading.is_some() {
                 font_style
             } else {
-                k.ty.body
+                TextStyle {
+                    line_height: font_style.line_height,
+                    ..k.ty.body
+                }
             };
             let marker_w = (marker_style.size * 1.1).max(k.text_size(16.0)).round();
             row()
@@ -1031,7 +1056,7 @@ fn wrap_rich_container(
             } else {
                 TextStyle {
                     size: k.text_size(14.5),
-                    line_height: k.text_size(25.0),
+                    line_height: font_style.line_height,
                     ..k.ty.body
                 }
             };
@@ -1133,11 +1158,12 @@ pub(crate) fn rich_block_widget(
     focused_here: bool,
     selection: Option<(usize, usize)>,
     find_ranges: &[(usize, usize, bool)],
+    line_height: f32,
     lang: Language,
     k: &Kit,
 ) -> El {
     let c = &k.c;
-    let font_style = rich_text_style(kind, k);
+    let font_style = rich_text_style_with_line_height(kind, k, line_height);
     let text_color = match kind {
         RichBlockKind::Quote { .. } => c.text_muted,
         RichBlockKind::Task { checked: true, .. } => c.text_muted,
@@ -2782,6 +2808,8 @@ pub(crate) struct GutterBlockSpec {
     pub(crate) dragging_this: bool,
     pub(crate) dragging_moved: bool,
     pub(crate) drop_here: bool,
+    pub(crate) focus_dimmed: bool,
+    pub(crate) prose_width: crate::settings::ProseWidth,
 }
 
 pub(crate) fn render_block_with_gutter(
@@ -2802,6 +2830,8 @@ pub(crate) fn render_block_with_gutter(
         dragging_this,
         dragging_moved,
         drop_here,
+        focus_dimmed,
+        prose_width,
     } = spec;
     let t = strings(lang);
     let c = &k.c;
@@ -3009,68 +3039,92 @@ pub(crate) fn render_block_with_gutter(
         gutter = gutter.group_opacity(0.0, 1.0);
     }
 
-    let center = col()
-        .key(format!("center-{doc_tab_id}-{block_id}"))
-        .grow(1.0)
-        .min_w(0.0)
-        .max_w(PROSE_MAX_WIDTH)
-        .on_layout_tx(move |s: &mut State, rect, tx| {
-            if s.active_tab().id != doc_tab_id {
-                tx.live_only();
-                return;
-            }
-            let changed = s.active_document_mut().is_some_and(|doc| {
-                if doc.block_rects.get(&block_id).copied() != Some(rect) {
-                    doc.block_rects.insert(block_id, rect);
-                }
-                let doc_y = rect[1] - doc.canvas_y;
-                let doc_y_changed = doc
-                    .block_doc_y
-                    .get(&block_id)
-                    .is_none_or(|prev| (*prev - doc_y).abs() > 0.5);
-                if doc_y_changed {
-                    doc.block_doc_y.insert(block_id, doc_y);
-                }
-                is_heading && doc_y_changed && doc.update_active_heading_from_scroll()
-            });
-            if !changed {
-                tx.live_only();
-            }
-        })
-        .child(content);
+    let prose_max_w = prose_width.max_width();
+    let column_max_w = prose_max_w.map(|w| w + GUTTER_WIDTH);
 
-    let mut line_row = row()
-        .w_full()
-        .max_w(COLUMN_MAX_WIDTH)
-        .self_center()
-        .items_start()
-        .child(gutter)
-        .child(center);
+    let center = apply_optional_max_w(
+        col()
+            .key(format!("center-{doc_tab_id}-{block_id}"))
+            .grow(1.0)
+            .min_w(0.0),
+        prose_max_w,
+    )
+    .on_layout_tx(move |s: &mut State, rect, tx| {
+        if s.active_tab().id != doc_tab_id {
+            tx.live_only();
+            return;
+        }
+        let mut active_height_grew = false;
+        let changed = s.active_document_mut().is_some_and(|doc| {
+            let prev_rect = doc.block_rects.get(&block_id).copied();
+            if prev_rect != Some(rect) {
+                if let Some(prev) = prev_rect
+                    && (prev[3] - rect[3]).abs() > 1.0
+                    && doc.active_block_id() == Some(block_id)
+                {
+                    active_height_grew = true;
+                }
+                doc.block_rects.insert(block_id, rect);
+            }
+            let doc_y = rect[1] - doc.canvas_y;
+            let doc_y_changed = doc
+                .block_doc_y
+                .get(&block_id)
+                .is_none_or(|prev| (*prev - doc_y).abs() > 0.5);
+            if doc_y_changed {
+                doc.block_doc_y.insert(block_id, doc_y);
+            }
+            is_heading && doc_y_changed && doc.update_active_heading_from_scroll()
+        });
+        if active_height_grew && s.typewriter_mode {
+            s.force_typewriter_recenter(tx);
+        }
+        if !changed {
+            tx.live_only();
+        }
+    })
+    .child(content);
+
+    let mut line_row = apply_optional_max_w(
+        row()
+            .w_full()
+            .self_center()
+            .items_start()
+            .child(gutter)
+            .child(center),
+        column_max_w,
+    );
     if dragging_moved {
         line_row = line_row.opacity(0.45);
+    } else if focus_dimmed {
+        line_row = line_row.group_opacity(FOCUS_DIMMED_OPACITY, 1.0);
     }
     let mut wrapped = col().w_full().pt(top_gap).hover_group();
     if drop_here {
-        wrapped = wrapped.child(drop_indicator_row(k));
+        wrapped = wrapped.child(drop_indicator_row(k, prose_width));
     }
     wrapped.child(line_row)
 }
 
-pub(crate) fn drop_indicator_row(k: &Kit) -> El {
-    row()
-        .key("block-drop-indicator")
-        .w_full()
-        .max_w(COLUMN_MAX_WIDTH)
-        .self_center()
-        .child(el().w(GUTTER_WIDTH).h(2.0))
-        .child(
-            el().grow(1.0)
-                .min_w(0.0)
-                .max_w(PROSE_MAX_WIDTH)
-                .h(2.0)
-                .radius(1.0)
-                .fill(k.c.border_focus),
-        )
+pub(crate) fn drop_indicator_row(k: &Kit, prose_width: crate::settings::ProseWidth) -> El {
+    let prose_max_w = prose_width.max_width();
+    let column_max_w = prose_max_w.map(|w| w + GUTTER_WIDTH);
+    apply_optional_max_w(
+        row()
+            .key("block-drop-indicator")
+            .w_full()
+            .self_center()
+            .child(el().w(GUTTER_WIDTH).h(2.0))
+            .child(apply_optional_max_w(
+                el().grow(1.0)
+                    .min_w(0.0)
+                    .h(2.0)
+                    .radius(1.0)
+                    .fill(k.c.border_focus),
+                prose_max_w,
+            )),
+        column_max_w,
+    )
 }
 
 #[derive(Hash)]
@@ -3099,8 +3153,13 @@ pub(crate) fn markdown_document(
     lang: Language,
     k: &Kit,
     prose_w: f32,
+    layout: PreviewLayoutSpec,
 ) -> El {
     let t = strings(lang);
+    let prose_width = layout.prose_width;
+    let line_height = crate::settings::sanitize_line_height(layout.line_height);
+    let focus_mode = layout.focus_mode;
+    let column_max_w = prose_width.max_width().map(|w| w + GUTTER_WIDTH);
     let total_blocks = document.blocks.len();
     if total_blocks == 0 {
         return col()
@@ -3108,41 +3167,46 @@ pub(crate) fn markdown_document(
             .w_full()
             .instant_changes()
             .child(crate::ui::focusable_button_ring(
-                col()
-                    .key("empty-doc-block")
-                    .role("button")
-                    .label(t.type_content)
-                    .focusable(true)
-                    .w_full()
-                    .max_w(COLUMN_MAX_WIDTH)
-                    .self_center()
-                    .pl(GUTTER_WIDTH)
-                    .min_h(220.0)
-                    .py(8.0)
-                    .cursor(Cursor::Text)
-                    .on_press(|s: &mut State, tx: &mut Tx| {
-                        if let Some(doc) = s.active_document_mut() {
-                            doc.append_new_block(tx);
-                        }
-                    })
-                    .child(
-                        text(t.block_placeholder)
-                            .font(k.ty.body)
-                            .color(k.c.text_faint),
-                    ),
+                apply_optional_max_w(
+                    col()
+                        .key("empty-doc-block")
+                        .role("button")
+                        .label(t.type_content)
+                        .focusable(true)
+                        .w_full()
+                        .self_center()
+                        .pl(GUTTER_WIDTH)
+                        .min_h(220.0)
+                        .py(8.0)
+                        .cursor(Cursor::Text)
+                        .on_press(|s: &mut State, tx: &mut Tx| {
+                            if let Some(doc) = s.active_document_mut() {
+                                doc.append_new_block(tx);
+                            }
+                            s.sync_typewriter_scroll(tx);
+                        })
+                        .child(
+                            text(t.block_placeholder)
+                                .font(k.ty.body)
+                                .color(k.c.text_faint),
+                        ),
+                    column_max_w,
+                ),
                 k,
             ));
     }
 
     let prose_key = prose_w as u32;
-    let quantized_prose_key = quantize_preview_width(prose_w) as u32;
+    let quantized_prose_key = quantize_preview_width_for(prose_w, prose_width) as u32;
+    let diagram_cap = prose_width.max_width().unwrap_or(prose_w);
     let mermaid_prose_key =
-        crate::mermaid::quantize_mermaid_width((prose_w.min(760.0) - 2.0).max(240.0)) as u32;
+        crate::mermaid::quantize_mermaid_width((prose_w.min(diagram_cap) - 2.0).max(240.0)) as u32;
     let rich_style = rich_style_for_kit(k);
     let row_kit = Rc::new(k.clone());
     let dark = k.dark;
     let text_scale = k.text_scale();
     let text_scale_bits = text_scale.to_bits();
+    let line_height_bits = line_height.to_bits();
 
     col()
         .key("markdown-preview")
@@ -3150,7 +3214,13 @@ pub(crate) fn markdown_document(
         .instant_changes()
         .growth(GrowthSpec::default())
         .virtual_overscan(0.60, 0.50)
-        .virtual_rows_version((tab_id, document.structure_rev, text_scale_bits))
+        .virtual_rows_version((
+            tab_id,
+            document.structure_rev,
+            text_scale_bits,
+            prose_width,
+            line_height_bits,
+        ))
         .virtual_row_heights(move |s: &State, i: usize| -> Option<f32> {
             let doc = s.active_document()?;
             if i == doc.blocks.len() {
@@ -3159,12 +3229,27 @@ pub(crate) fn markdown_document(
             if let Some(block_id) = doc.blocks.id_at(i)
                 && doc.expanded_code.contains(&block_id)
             {
-                return Some(doc.blocks.estimate_slot_height(i, true, text_scale));
+                return Some(doc.blocks.estimate_slot_height_with_layout(
+                    i,
+                    true,
+                    text_scale,
+                    prose_width,
+                    line_height,
+                ));
             }
-            if (doc.cached_text_scale - text_scale).abs() < 1e-4 {
+            if (doc.cached_text_scale - text_scale).abs() < 1e-4
+                && doc.cached_prose_width == prose_width
+                && (doc.cached_line_height - line_height).abs() < 1e-4
+            {
                 doc.cached_row_heights.get(i).copied()
             } else {
-                Some(doc.blocks.estimate_slot_height(i, false, text_scale))
+                Some(doc.blocks.estimate_slot_height_with_layout(
+                    i,
+                    false,
+                    text_scale,
+                    prose_width,
+                    line_height,
+                ))
             }
         })
         .virtual_rows(
@@ -3199,7 +3284,7 @@ pub(crate) fn markdown_document(
                     let append_label = strings(lang).insert_block_below;
                     return memo(
                         format!("doc-append-{doc_tab_id}"),
-                        (drop_at_end, dark, lang, text_scale_bits),
+                        (drop_at_end, dark, lang, text_scale_bits, prose_width),
                         || {
                             let append = row_kit.focus_ring(
                                 el().label(append_label)
@@ -3213,6 +3298,7 @@ pub(crate) fn markdown_document(
                                         if let Some(doc) = s.active_document_mut() {
                                             doc.append_new_block(tx);
                                         }
+                                        s.sync_typewriter_scroll(tx);
                                     }),
                                 2.0,
                                 2.0,
@@ -3220,7 +3306,7 @@ pub(crate) fn markdown_document(
                             if drop_at_end {
                                 col()
                                     .w_full()
-                                    .child(drop_indicator_row(&row_kit))
+                                    .child(drop_indicator_row(&row_kit, prose_width))
                                     .child(append)
                             } else {
                                 append
@@ -3257,6 +3343,11 @@ pub(crate) fn markdown_document(
                 let dragging_moved =
                     dragging_this && doc.block_drag.as_ref().is_some_and(|d| d.moved);
                 let drop_here = drop_slot == Some(idx);
+                let focus_dimmed = focus_mode
+                    && doc.selection.is_none()
+                    && doc
+                        .active_block_id()
+                        .is_some_and(|active_id| active_id != block_id);
 
                 doc.blocks
                     .with_block(idx, doc.focused_block, |block| {
@@ -3348,13 +3439,15 @@ pub(crate) fn markdown_document(
                             top_gap_bits: u32,
                             ordered_num: Option<usize>,
                             code_idx: Option<usize>,
-                            flags: u16,
+                            flags: u32,
                             edit_sig: E,
                             sel_range: Option<(usize, usize)>,
                             table_sel: selection::TableVisualSelection,
                             block_selected: bool,
                             find_sig: u64,
                             prose_key: u32,
+                            prose_width: crate::settings::ProseWidth,
+                            line_height_bits: u32,
                             lang: Language,
                             text_scale_bits: u32,
                             image_loader_rev: u64,
@@ -3388,21 +3481,22 @@ pub(crate) fn markdown_document(
                             EditorBlock::Table { .. } => quantized_prose_key,
                             EditorBlock::Image { .. } => prose_key,
                         };
-                        let flags = u16::from(focused_here)
-                            | (u16::from(active_code_here) << 1)
-                            | (u16::from(expanded_here) << 2)
-                            | (u16::from(copied_here) << 3)
-                            | (u16::from(lang_picker_here) << 4)
-                            | (u16::from(menu_open_here) << 5)
-                            | (u16::from(dragging_this) << 6)
-                            | (u16::from(dragging_moved) << 7)
-                            | (u16::from(drop_here) << 8)
-                            | (u16::from(dark) << 9)
-                            | (u16::from(gutter_focused_here) << 10)
-                            | (u16::from(is_heading) << 11)
-                            | (u16::from(active_frontmatter_here) << 12)
-                            | (u16::from(collapsed_frontmatter_here) << 13)
-                            | (u16::from(active_math_here) << 14);
+                        let flags = u32::from(focused_here)
+                            | (u32::from(active_code_here) << 1)
+                            | (u32::from(expanded_here) << 2)
+                            | (u32::from(copied_here) << 3)
+                            | (u32::from(lang_picker_here) << 4)
+                            | (u32::from(menu_open_here) << 5)
+                            | (u32::from(dragging_this) << 6)
+                            | (u32::from(dragging_moved) << 7)
+                            | (u32::from(drop_here) << 8)
+                            | (u32::from(dark) << 9)
+                            | (u32::from(gutter_focused_here) << 10)
+                            | (u32::from(is_heading) << 11)
+                            | (u32::from(active_frontmatter_here) << 12)
+                            | (u32::from(collapsed_frontmatter_here) << 13)
+                            | (u32::from(active_math_here) << 14)
+                            | (u32::from(focus_dimmed) << 15);
                         let version = RowVersion {
                             block_rev,
                             top_gap_bits: top_gap.to_bits(),
@@ -3415,6 +3509,8 @@ pub(crate) fn markdown_document(
                             block_selected,
                             find_sig,
                             prose_key: row_prose_key,
+                            prose_width,
+                            line_height_bits,
                             lang,
                             text_scale_bits,
                             image_loader_rev,
@@ -3441,6 +3537,7 @@ pub(crate) fn markdown_document(
                                         focused_here,
                                         sel_range,
                                         &find_linear,
+                                        line_height,
                                         lang,
                                         &row_kit,
                                     )
@@ -3485,6 +3582,7 @@ pub(crate) fn markdown_document(
                                                 picker_open: lang_picker_here,
                                                 find_sig,
                                                 find_ranges: &find_linear,
+                                                prose_width,
                                                 lang,
                                             },
                                             prose_w,
@@ -3561,7 +3659,10 @@ pub(crate) fn markdown_document(
                                     })
                                     .child(horizontal_rule(&row_kit)),
                                 EditorBlock::Html { raw, .. } => {
-                                    let style = markdown_style_fluid(&row_kit).prose_center(false);
+                                    let html_prose_w = prose_width.max_width().unwrap_or(prose_w);
+                                    let style =
+                                        markdown_style_fluid_for_width(&row_kit, html_prose_w)
+                                            .prose_center(false);
                                     let mut html_box = col()
                                         .key(format!("rich-html-{block_id}"))
                                         .w_full()
@@ -3649,6 +3750,8 @@ pub(crate) fn markdown_document(
                                     dragging_this,
                                     dragging_moved,
                                     drop_here,
+                                    focus_dimmed,
+                                    prose_width,
                                 },
                                 content,
                                 lang,
@@ -3668,14 +3771,28 @@ pub(crate) fn preview_content(
     lang: Language,
     k: &Kit,
     pane_w: f32,
+    layout: PreviewLayoutSpec,
     drawer_spring: Spring,
 ) -> El {
-    let extra_right = (pane_w - (PROSE_MAX_WIDTH + 48.0 + GUTTER_WIDTH))
-        .clamp(0.0, GUTTER_WIDTH)
-        .floor();
-    let prose_w = (pane_w - 48.0 - extra_right - GUTTER_WIDTH)
-        .clamp(200.0, PROSE_MAX_WIDTH)
-        .floor();
+    let prose_width = layout.prose_width;
+    let (extra_right, prose_w) = match prose_width.max_width() {
+        Some(max_w) => {
+            let extra = (pane_w - (max_w + 48.0 + GUTTER_WIDTH))
+                .clamp(0.0, GUTTER_WIDTH)
+                .floor();
+            let prose = (pane_w - 48.0 - extra - GUTTER_WIDTH)
+                .clamp(200.0, max_w)
+                .floor();
+            (extra, prose)
+        }
+        None => (0.0, (pane_w - 48.0 - GUTTER_WIDTH).max(200.0).floor()),
+    };
+    let vertical_pad = if layout.typewriter_mode {
+        (layout.viewport_h * 0.5).max(48.0).round()
+    } else {
+        48.0
+    };
+    let column_max_w = prose_width.max_width().map(|w| w + GUTTER_WIDTH);
     let hit_kit = k.clone();
     let press_hit_kit = k.clone();
     let hit_rich_style = rich_style_for_kit(k);
@@ -4159,7 +4276,7 @@ pub(crate) fn preview_content(
                         .w_full()
                         .pl(24.0)
                         .pr(24.0 + extra_right)
-                        .py(48.0)
+                        .py(vertical_pad)
                         .on_press(|s: &mut State, tx: &mut Tx| {
                             if let Some(doc) = s.active_document_mut()
                                 && doc.selection.is_some()
@@ -4178,8 +4295,14 @@ pub(crate) fn preview_content(
                             let viewport_h =
                                 s.window_size.map_or(DEFAULT_WINDOW_SIZE.1, |(_, h)| h);
                             let preview_text_scale = s.effective_text_scale();
+                            let active_prose_width = s.appearance.prose_width;
+                            let active_line_height = s.appearance.line_height;
                             let changed = s.active_document_mut().is_some_and(|doc| {
-                                let scale_changed = doc.sync_text_scale(preview_text_scale);
+                                let scale_changed = doc.sync_layout_metrics(
+                                    preview_text_scale,
+                                    active_prose_width,
+                                    active_line_height,
+                                );
                                 let y_changed = (doc.canvas_y - rect[1]).abs() > 0.5;
                                 if y_changed {
                                     doc.canvas_y = rect[1];
@@ -4195,15 +4318,17 @@ pub(crate) fn preview_content(
                                 tx.live_only();
                             }
                         })
-                        .child(
+                        .child(apply_optional_max_w(
                             col()
                                 .key("markdown-column")
                                 .w_full()
-                                .max_w(COLUMN_MAX_WIDTH)
                                 .self_center()
                                 .motion(drawer_spring)
-                                .child(markdown_document(document, tab_id, lang, k, prose_w)),
-                        ),
+                                .child(markdown_document(
+                                    document, tab_id, lang, k, prose_w, layout,
+                                )),
+                            column_max_w,
+                        )),
                 )
                 .scroll_bar(k),
         )
@@ -4214,6 +4339,7 @@ pub(crate) fn source_content(
     lang: Language,
     k: &Kit,
     height: f32,
+    typewriter_mode: bool,
     drawer_spring: Spring,
     reduced_motion: bool,
 ) -> El {
@@ -4245,18 +4371,30 @@ pub(crate) fn source_content(
             doc.ensure_source_snapshot();
             &mut doc.edit
         })
-        .on_focus_change(|s: &mut State, focused, _| {
+        .on_focus_change(|s: &mut State, focused, tx| {
             if let Some(doc) = s.active_document_mut() {
                 doc.edit.focused = focused;
+            }
+            if focused {
+                s.sync_typewriter_scroll(tx);
             }
         })
         .on_input_change(|s: &mut State, tx| {
             if let Some(document) = s.active_document_mut() {
                 document.commit_source_snapshot_with_tx(tx);
             }
+            s.sync_typewriter_scroll(tx);
         })
-        .on_input_paste(|s: &mut State, content, tx| handle_source_input_paste(s, content, tx))
-        .on_input_key(|s: &mut State, ev, tx| handle_source_input_key(s, ev, tx));
+        .on_input_paste(|s: &mut State, content, tx| {
+            let handled = handle_source_input_paste(s, content, tx);
+            s.sync_typewriter_scroll(tx);
+            handled
+        })
+        .on_input_key(|s: &mut State, ev, tx| {
+            let handled = handle_source_input_key(s, ev, tx);
+            s.sync_typewriter_scroll(tx);
+            handled
+        });
     let hls = document
         .find_replace
         .source_highlights(&document.edit.text, k);
@@ -4266,6 +4404,16 @@ pub(crate) fn source_content(
     if !reduced_motion {
         field = field.animate_edit_layout();
     }
+    let source_pad = if typewriter_mode {
+        (max_inner * 0.5).max(0.0).round()
+    } else {
+        0.0
+    };
+    let scroll_child = if source_pad > 0.0 {
+        col().w_full().py(source_pad).child(field)
+    } else {
+        field
+    };
     let viewport = col()
         .key("source-scroll")
         .w_full()
@@ -4275,7 +4423,7 @@ pub(crate) fn source_content(
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .child(field);
+        .child(scroll_child);
     let scrolled = ScrollBar::scroll_bar(viewport, k);
     let field_metrics = k.metrics.field.unwrap_or_else(|| FieldMetrics::kit(k));
     let shell = col()

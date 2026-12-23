@@ -312,20 +312,38 @@ pub(crate) fn estimate_wrapped_lines(text: &str, font_size: f32, avail_w: f32) -
     total.max(1)
 }
 
+#[cfg(test)]
 pub(crate) fn estimate_block_content_height(
     block: &EditorBlock,
     expanded_code: bool,
     scale: f32,
 ) -> f32 {
-    const PROSE_W: f32 = 760.0;
+    estimate_block_content_height_with_layout(
+        block,
+        expanded_code,
+        scale,
+        crate::settings::ProseWidth::Standard,
+        crate::settings::LINE_HEIGHT_DEFAULT,
+    )
+}
+
+pub(crate) fn estimate_block_content_height_with_layout(
+    block: &EditorBlock,
+    expanded_code: bool,
+    scale: f32,
+    prose_width: crate::settings::ProseWidth,
+    line_height: f32,
+) -> f32 {
+    let prose_w = prose_width.estimation_width();
+    let code_avail_w = (prose_w - 30.0).max(200.0);
     let scale = sanitize_height_scale(scale);
     match block {
         EditorBlock::Rich { kind, edit, .. } => {
-            estimate_rich_content_height(*kind, &edit.text, PROSE_W, scale)
+            estimate_rich_content_height_with_layout(*kind, &edit.text, prose_w, scale, line_height)
         }
         EditorBlock::Code { language, edit, .. } => {
             let full_lines = edit.text.lines().count().max(1);
-            let wrapped_lines = estimate_wrapped_code_lines(&edit.text, CODE_VIEW_AVAIL_W, scale);
+            let wrapped_lines = estimate_wrapped_code_lines(&edit.text, code_avail_w, scale);
             estimate_code_content_height(
                 is_mermaid_language(language.as_deref()),
                 full_lines,
@@ -339,7 +357,7 @@ pub(crate) fn estimate_block_content_height(
             let total_rows = table.total_rows();
             let scale_bits = scale.to_bits();
             let col_w =
-                ((PROSE_W - 2.0 - cols.saturating_sub(1) as f32) / cols as f32 - 24.0).max(48.0);
+                ((prose_w - 2.0 - cols.saturating_sub(1) as f32) / cols as f32 - 24.0).max(48.0);
             let cell_font = 13.5 * scale;
             let cell_lh = 21.0 * scale;
             let min_row_h = cell_lh + 16.0;
@@ -353,7 +371,8 @@ pub(crate) fn estimate_block_content_height(
             };
 
             let mut cache_guard = table.cached_heights.borrow_mut();
-            if let Some(cached) = cache_guard.as_mut()
+            if prose_width == crate::settings::ProseWidth::Standard
+                && let Some(cached) = cache_guard.as_mut()
                 && cached.scale_bits == scale_bits
                 && cached.col_count == cols
                 && cached.row_heights.len() == total_rows
@@ -383,13 +402,15 @@ pub(crate) fn estimate_block_content_height(
                 total_row_height += f64::from(h);
                 row_heights.push(h);
             }
-            *cache_guard = Some(crate::table::CachedTableHeights {
-                scale_bits,
-                col_count: cols,
-                row_heights,
-                dirty_rows: Vec::new(),
-                total_row_height,
-            });
+            if prose_width == crate::settings::ProseWidth::Standard {
+                *cache_guard = Some(crate::table::CachedTableHeights {
+                    scale_bits,
+                    col_count: cols,
+                    row_heights,
+                    dirty_rows: Vec::new(),
+                    total_row_height,
+                });
+            }
             total_row_height as f32 + table.rows.len() as f32 + 2.0
         }
         EditorBlock::Rule { .. } => 21.0,
@@ -401,11 +422,12 @@ pub(crate) fn estimate_block_content_height(
             estimate_math_block_height(edit.text.lines().count().max(1), scale)
         }
         EditorBlock::FootnoteDef { edit, .. } => {
-            estimate_rich_content_height(
+            estimate_rich_content_height_with_layout(
                 RichBlockKind::Paragraph,
                 &edit.text,
-                PROSE_W - 44.0,
+                (prose_w - 44.0).max(160.0),
                 scale,
+                line_height,
             ) + 12.0
         }
         EditorBlock::Image { .. } => crate::image_loader::DEFAULT_IMAGE_BLOCK_HEIGHT,
@@ -425,7 +447,24 @@ pub(crate) fn estimate_rich_content_height(
     prose_w: f32,
     scale: f32,
 ) -> f32 {
+    estimate_rich_content_height_with_layout(
+        kind,
+        text,
+        prose_w,
+        scale,
+        crate::settings::LINE_HEIGHT_DEFAULT,
+    )
+}
+
+pub(crate) fn estimate_rich_content_height_with_layout(
+    kind: RichBlockKind,
+    text: &str,
+    prose_w: f32,
+    scale: f32,
+    line_height: f32,
+) -> f32 {
     let scale = sanitize_height_scale(scale);
+    let lh_scale = crate::settings::line_height_scale(line_height);
     let (base_font, base_lh): (f32, f32) = if let Some(lvl) = kind.heading_level() {
         match lvl {
             1 => (26.0, 36.0),
@@ -440,7 +479,7 @@ pub(crate) fn estimate_rich_content_height(
         (15.0, 25.0)
     };
     let font_size = base_font * scale;
-    let lh = base_lh * scale;
+    let lh = base_lh * scale * lh_scale;
     let indent = if let Some(lvl) = kind.list_level() {
         let marker_w = if kind.is_numbered() {
             (font_size * 1.45).max(22.0 * scale) + 4.0
@@ -778,9 +817,23 @@ impl BlockSlot {
         }
     }
 
-    fn content_height(&self, raw_source: &str, expanded_code: bool, scale: f32) -> f32 {
+    fn content_height_with_layout(
+        &self,
+        raw_source: &str,
+        expanded_code: bool,
+        scale: f32,
+        prose_width: crate::settings::ProseWidth,
+        line_height: f32,
+    ) -> f32 {
         let scale = sanitize_height_scale(scale);
-        let unscaled = (scale - 1.0).abs() < 1e-4;
+        let unscaled = (scale - 1.0).abs() < 1e-4
+            && prose_width == crate::settings::ProseWidth::Standard
+            && (crate::settings::sanitize_line_height(line_height)
+                - crate::settings::LINE_HEIGHT_DEFAULT)
+                .abs()
+                < 1e-4;
+        let prose_w = prose_width.estimation_width();
+        let code_avail_w = (prose_w - 30.0).max(200.0);
         match self {
             Self::Raw(meta) => {
                 if unscaled {
@@ -805,7 +858,13 @@ impl BlockSlot {
                             let measure_str = heading_text.as_deref().unwrap_or_else(|| {
                                 raw_source.get(meta.source_range.clone()).unwrap_or("")
                             });
-                            estimate_rich_content_height(*kind, measure_str, 760.0, scale)
+                            estimate_rich_content_height_with_layout(
+                                *kind,
+                                measure_str,
+                                prose_w,
+                                scale,
+                                line_height,
+                            )
                         }
                         RawBlockSummary::Code {
                             is_mermaid,
@@ -820,7 +879,7 @@ impl BlockSlot {
                                 *is_fenced,
                             );
                             let (_, wrapped) =
-                                code_block_line_metrics(raw, &fence, CODE_VIEW_AVAIL_W, scale);
+                                code_block_line_metrics(raw, &fence, code_avail_w, scale);
                             estimate_code_content_height(
                                 *is_mermaid,
                                 *line_count,
@@ -848,18 +907,25 @@ impl BlockSlot {
                         }
                         RawBlockSummary::FootnoteDef { .. } => {
                             let raw = raw_source.get(meta.source_range.clone()).unwrap_or("");
-                            estimate_rich_content_height(
+                            estimate_rich_content_height_with_layout(
                                 RichBlockKind::Paragraph,
                                 raw,
-                                716.0,
+                                (prose_w - 44.0).max(160.0),
                                 scale,
+                                line_height,
                             ) + 12.0
                         }
                         RawBlockSummary::Image { .. } => meta.content_height,
                     }
                 }
             }
-            Self::Edited(block) => estimate_block_content_height(block, expanded_code, scale),
+            Self::Edited(block) => estimate_block_content_height_with_layout(
+                block,
+                expanded_code,
+                scale,
+                prose_width,
+                line_height,
+            ),
         }
     }
 
@@ -2858,21 +2924,68 @@ impl BlockStore {
     }
 
     pub(crate) fn estimate_slot_height(&self, idx: usize, expanded_code: bool, scale: f32) -> f32 {
+        self.estimate_slot_height_with_layout(
+            idx,
+            expanded_code,
+            scale,
+            crate::settings::ProseWidth::Standard,
+            crate::settings::LINE_HEIGHT_DEFAULT,
+        )
+    }
+
+    pub(crate) fn estimate_slot_height_with_layout(
+        &self,
+        idx: usize,
+        expanded_code: bool,
+        scale: f32,
+        prose_width: crate::settings::ProseWidth,
+        line_height: f32,
+    ) -> f32 {
         let Some(slot) = self.slots.get(idx) else {
             return 0.0;
         };
+        let non_default_layout = (sanitize_height_scale(scale) - 1.0).abs() >= 1e-4
+            || prose_width != crate::settings::ProseWidth::Standard
+            || (crate::settings::sanitize_line_height(line_height)
+                - crate::settings::LINE_HEIGHT_DEFAULT)
+                .abs()
+                >= 1e-4;
         #[cfg(test)]
-        if matches!(slot, BlockSlot::Raw(_)) && (sanitize_height_scale(scale) - 1.0).abs() >= 1e-4 {
+        if matches!(slot, BlockSlot::Raw(_)) && non_default_layout {
             self.raw_height_scans.set(self.raw_height_scans.get() + 1);
         }
-        self.collapsed_gap_at(idx) + slot.content_height(&self.raw_source, expanded_code, scale)
+        #[cfg(not(test))]
+        let _ = non_default_layout;
+        self.collapsed_gap_at(idx)
+            + slot.content_height_with_layout(
+                &self.raw_source,
+                expanded_code,
+                scale,
+                prose_width,
+                line_height,
+            )
     }
 
     pub(crate) fn all_row_heights(&self, scale: f32) -> Vec<f32> {
+        self.all_row_heights_with_layout(
+            scale,
+            crate::settings::ProseWidth::Standard,
+            crate::settings::LINE_HEIGHT_DEFAULT,
+        )
+    }
+
+    pub(crate) fn all_row_heights_with_layout(
+        &self,
+        scale: f32,
+        prose_width: crate::settings::ProseWidth,
+        line_height: f32,
+    ) -> Vec<f32> {
         #[cfg(test)]
         RECORD_ALL_ROW_HEIGHTS_ON_THREAD.with(|c| c.set(c.get() + 1));
         (0..self.slots.len())
-            .map(|i| self.estimate_slot_height(i, false, scale))
+            .map(|i| {
+                self.estimate_slot_height_with_layout(i, false, scale, prose_width, line_height)
+            })
             .collect()
     }
 
@@ -5056,6 +5169,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "performance benchmark; run with cargo test --release -- --ignored --nocapture"]
     fn block_store_materialization_scales_independently_of_ref_defs_size() {
         fn build_doc(num_blocks: usize, num_defs: usize) -> String {
             let mut md = String::new();

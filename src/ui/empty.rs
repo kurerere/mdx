@@ -1,6 +1,7 @@
 use crate::app::*;
-use crate::i18n::strings;
+use crate::i18n::{recent_folder_label, starter_template_label, strings};
 use crate::shortcuts::ShortcutAction;
+use crate::templates::StarterTemplate;
 use crate::ui::*;
 use rune::{
     Color, Cursor, El, Icon, IntoPressHandler, ScrollSpec, TextStyle, col, el, icon, row, text,
@@ -255,7 +256,7 @@ pub(crate) fn empty_state(s: &State, k: &Kit, reduced_motion: bool) -> El {
         );
     }
 
-    let top_spacer = el().w_full().h(0.0).grow(1.0).min_h(24.0);
+    let top_spacer = el().w_full().h(0.0).grow(1.0).min_h(24.0).max_h(96.0);
     let mut bottom_slot = col()
         .w_full()
         .grow(1.18)
@@ -269,7 +270,7 @@ pub(crate) fn empty_state(s: &State, k: &Kit, reduced_motion: bool) -> El {
             .w_full()
             .max_w(scaled_width(k, 320.0))
             .pt(24.0)
-            .pb(24.0)
+            .pb(0.0)
             .gap(6.0)
             .child(horizontal_rule(k))
             .child(
@@ -329,6 +330,156 @@ pub(crate) fn empty_state(s: &State, k: &Kit, reduced_motion: bool) -> El {
         }
         bottom_slot = bottom_slot.child(recent_list);
     }
+
+    if !s.recent_folders.is_empty() {
+        let mut recent_folders_list = col()
+            .key("recent-folders")
+            .w_full()
+            .max_w(scaled_width(k, 320.0))
+            .pt(if s.recent.is_empty() { 24.0 } else { 14.0 })
+            .pb(0.0)
+            .gap(6.0)
+            .child(horizontal_rule(k))
+            .child(
+                row().w_full().pt(6.0).px(8.0).child(
+                    text(t.recent_folders)
+                        .font(k.ty.small_medium)
+                        .color(c.text_faint),
+                ),
+            );
+        for (index, path) in s.recent_folders.iter().enumerate() {
+            let name = file_name(path);
+            let parent = parent_name(path);
+            let accessible_label =
+                recent_folder_label(s.appearance.language, &name, parent.as_deref());
+            let target = path.clone();
+            let mut item_row = scaled_row_height(
+                row().key(format!("recent-folder-{index}")).w_full(),
+                k,
+                34.0,
+                4.0,
+            )
+            .px(8.0)
+            .center_y()
+            .justify_between()
+            .gap(12.0)
+            .radius(6.0)
+            .hover(c.hover)
+            .press(c.pressed)
+            .child(
+                row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .center_y()
+                    .gap(8.0)
+                    .a11y_hidden()
+                    .child(icon(&glyphs::FOLDER, 14.0).color(c.icon_muted))
+                    .child(
+                        text(name)
+                            .font(k.ty.ui_compact)
+                            .color(c.text_base)
+                            .truncate(),
+                    ),
+            );
+            if let Some(dir) = parent {
+                item_row = item_row.child(
+                    text(dir)
+                        .font(k.ty.small)
+                        .color(c.text_faint)
+                        .max_w(scaled_width(k, 140.0))
+                        .truncate()
+                        .a11y_hidden(),
+                );
+            }
+            recent_folders_list = recent_folders_list.child(crate::ui::accessible_button(
+                item_row,
+                accessible_label,
+                true,
+                k,
+                move |s: &mut State| {
+                    s.open_recent_folder(&target);
+                },
+            ));
+        }
+        bottom_slot = bottom_slot.child(recent_folders_list);
+    }
+
+    let (hairline, soft_surface, hover_border) = empty_surface_tokens(k);
+    let mut template_grid = col().w_full().gap(6.0);
+    for pair in StarterTemplate::ALL.chunks(2) {
+        let mut grid_row = row().w_full().gap(6.0);
+        for &tmpl in pair {
+            let title = tmpl.title(s.appearance.language);
+            let desc = tmpl.description(s.appearance.language);
+            let accessible_label = starter_template_label(s.appearance.language, title, desc);
+            let card = col()
+                .key(format!("starter-template-{}", tmpl.id()))
+                .grow(1.0)
+                .min_w(0.0)
+                .px(10.0)
+                .py(7.0)
+                .gap(2.0)
+                .radius(8.0)
+                .fill(soft_surface)
+                .border(1.0, hairline)
+                .hover(c.hover)
+                .press(c.pressed)
+                .hover_border(hover_border)
+                .press_border(hover_border)
+                .help(desc)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(6.0)
+                        .min_w(0.0)
+                        .a11y_hidden()
+                        .child(icon(&glyphs::FILE_TEXT, 13.0).color(c.icon_muted))
+                        .child(
+                            text(title)
+                                .font(k.ty.ui_compact)
+                                .color(c.text_base)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    text(desc)
+                        .font(k.ty.small)
+                        .color(c.text_faint)
+                        .truncate()
+                        .a11y_hidden(),
+                );
+            grid_row = grid_row.child(crate::ui::accessible_button(
+                card,
+                accessible_label,
+                true,
+                k,
+                move |s: &mut State| open_template_document(s, tmpl),
+            ));
+        }
+        template_grid = template_grid.child(grid_row);
+    }
+    let templates_section = col()
+        .key("starter-templates")
+        .w_full()
+        .max_w(scaled_width(k, 320.0))
+        .pt(if s.recent.is_empty() && s.recent_folders.is_empty() {
+            24.0
+        } else {
+            14.0
+        })
+        .pb(24.0)
+        .gap(8.0)
+        .child(horizontal_rule(k))
+        .child(
+            row().w_full().pt(4.0).px(8.0).child(
+                text(t.starter_templates)
+                    .font(k.ty.small_medium)
+                    .color(c.text_faint),
+            ),
+        )
+        .child(template_grid);
+    bottom_slot = bottom_slot.child(templates_section);
 
     let foreground = col()
         .w_full()

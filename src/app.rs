@@ -38,6 +38,7 @@ use rune::{CloseResponse, FileDialogOptions, FileDialogResult, QuitResponse, Tx,
 use rune_kit::shell::{TabDragState, TabReorder};
 
 pub(crate) const MAX_RECENT_FILES: usize = 5;
+pub(crate) const MAX_RECENT_FOLDERS: usize = 5;
 pub(crate) const TITLEBAR_HEIGHT: f32 = 38.0;
 pub(crate) const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
 pub(crate) const DEFAULT_WINDOW_HEIGHT: f32 = 800.0;
@@ -176,6 +177,7 @@ pub(crate) struct OutlineDragState {
 pub(crate) enum OverlayKind {
     CommandPalette,
     TabContextMenu,
+    FilesMenu,
     CodeLangPicker,
     BlockMenu,
     FormatBlockPicker,
@@ -633,6 +635,19 @@ impl SaveConflictDialogState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FilesMenuKind {
+    RecentFolders,
+    NewTemplate,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FilesMenuState {
+    pub(crate) kind: FilesMenuKind,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OverlayFocusEntry {
     pub(crate) kind: OverlayKind,
@@ -759,6 +774,7 @@ pub(crate) struct RecoveredTabRef {
 pub(crate) struct RecoveryPromptState {
     pub(crate) recovered_tabs: Vec<RecoveredTabRef>,
     pub(crate) conflicts: Vec<RecoveryConflict>,
+    pub(crate) confirming_discard: bool,
 }
 
 impl RecoveryPromptState {
@@ -784,6 +800,7 @@ pub(crate) struct State {
     pub(crate) next_tab_id: u64,
     pub(crate) tab_drag: TabDragState,
     pub(crate) tab_context_menu: Option<TabContextMenuState>,
+    pub(crate) files_menu: Option<FilesMenuState>,
     pub(crate) sidebar_open: bool,
     pub(crate) sidebar_mode: SidebarMode,
     pub(crate) folder_tree: FolderTreeState,
@@ -794,6 +811,7 @@ pub(crate) struct State {
     pub(crate) outline_minimap_dismissed_while_hovered: bool,
     pub(crate) overlay_focus_stack: Vec<OverlayFocusEntry>,
     pub(crate) recent: Vec<PathBuf>,
+    pub(crate) recent_folders: Vec<PathBuf>,
     pub(crate) config_path: Option<PathBuf>,
     pub(crate) last_persisted_config: Option<settings::PersistedConfig>,
     pub(crate) pending_persisted_config: Option<settings::PersistedConfig>,
@@ -808,6 +826,8 @@ pub(crate) struct State {
     pub(crate) save_conflict: Option<SaveConflictDialogState>,
     pub(crate) pending_after_save: Option<PendingAfterSave>,
     pub(crate) appearance: AppearanceSettings,
+    pub(crate) focus_mode: bool,
+    pub(crate) typewriter_mode: bool,
     pub(crate) auto_save_enabled: bool,
     pub(crate) auto_save_interval_secs: u64,
     pub(crate) restore_session_on_startup: bool,
@@ -2230,6 +2250,7 @@ impl Default for State {
             next_tab_id: 2,
             tab_drag: TabDragState::default(),
             tab_context_menu: None,
+            files_menu: None,
             sidebar_open: false,
             sidebar_mode: SidebarMode::default(),
             folder_tree: FolderTreeState::default(),
@@ -2240,6 +2261,7 @@ impl Default for State {
             outline_minimap_dismissed_while_hovered: false,
             overlay_focus_stack: Vec::new(),
             recent: Vec::new(),
+            recent_folders: Vec::new(),
             config_path: None,
             last_persisted_config: None,
             pending_persisted_config: None,
@@ -2254,6 +2276,8 @@ impl Default for State {
             save_conflict: None,
             pending_after_save: None,
             appearance: AppearanceSettings::default(),
+            focus_mode: false,
+            typewriter_mode: false,
             auto_save_enabled: false,
             auto_save_interval_secs: settings::AUTO_SAVE_INTERVAL_DEFAULT_SECS,
             restore_session_on_startup: true,
@@ -2374,6 +2398,10 @@ impl State {
             base_font: self.appearance.base_font.clone(),
             code_font: self.appearance.code_font.clone(),
             text_scale: self.appearance.text_scale,
+            prose_width: self.appearance.prose_width,
+            line_height: settings::sanitize_line_height(self.appearance.line_height),
+            focus_mode: self.focus_mode,
+            typewriter_mode: self.typewriter_mode,
             shortcuts: self.shortcuts.clone(),
             outline_width: self.outline_width,
             sidebar_mode: self.sidebar_mode,
@@ -2383,6 +2411,7 @@ impl State {
             last_seen_version: self.last_seen_version.clone(),
             pending_changelog: self.pending_changelog.clone(),
             recent: self.recent.clone(),
+            recent_folders: self.recent_folders.clone(),
             auto_save_enabled: self.auto_save_enabled,
             auto_save_interval_secs: settings::sanitize_auto_save_interval_secs(
                 self.auto_save_interval_secs,
@@ -2435,15 +2464,140 @@ impl State {
 
     pub(crate) fn sync_active_document_text_scale(&mut self) {
         let scale = self.effective_text_scale();
+        let prose_width = self.appearance.prose_width;
+        let line_height = settings::sanitize_line_height(self.appearance.line_height);
         if let Some(doc) = self.active_document_mut() {
-            doc.sync_text_scale(scale);
+            doc.sync_layout_metrics(scale, prose_width, line_height);
         }
     }
 
     pub(crate) fn invalidate_document_layouts_for_scale(&mut self, scale: f32) {
+        let prose_width = self.appearance.prose_width;
+        let line_height = settings::sanitize_line_height(self.appearance.line_height);
         if let Some(doc) = self.active_document_mut() {
-            doc.sync_text_scale(scale);
+            doc.sync_layout_metrics(scale, prose_width, line_height);
         }
+    }
+
+    pub(crate) fn set_focus_mode(&mut self, enabled: bool) -> bool {
+        if self.focus_mode == enabled {
+            return false;
+        }
+        self.focus_mode = enabled;
+        self.persist_config();
+        true
+    }
+
+    pub(crate) fn toggle_focus_mode(&mut self) -> bool {
+        self.set_focus_mode(!self.focus_mode)
+    }
+
+    pub(crate) fn set_typewriter_mode(&mut self, enabled: bool, tx: &mut Tx) -> bool {
+        if self.typewriter_mode == enabled {
+            return false;
+        }
+        self.typewriter_mode = enabled;
+        if let Some(doc) = self.active_document_mut() {
+            doc.typewriter_last_target = None;
+            doc.typewriter_last_source_line = None;
+        }
+        if enabled {
+            self.sync_typewriter_scroll(tx);
+        }
+        self.persist_config();
+        true
+    }
+
+    pub(crate) fn toggle_typewriter_mode(&mut self, tx: &mut Tx) -> bool {
+        self.set_typewriter_mode(!self.typewriter_mode, tx)
+    }
+
+    pub(crate) fn sync_typewriter_scroll(&mut self, tx: &mut Tx) {
+        if !self.typewriter_mode {
+            if let Some(doc) = self.active_document_mut() {
+                doc.typewriter_last_target = None;
+                doc.typewriter_last_source_line = None;
+            }
+            return;
+        }
+        let Some(doc) = self.active_document_mut() else {
+            return;
+        };
+        match doc.mode {
+            DocumentMode::Preview => {
+                doc.typewriter_last_source_line = None;
+                let current = doc.active_block_id().map(|id| {
+                    let rev = doc.block_revs.get(&id).copied().unwrap_or(0);
+                    (id, doc.structure_rev, rev)
+                });
+                if current == doc.typewriter_last_target {
+                    return;
+                }
+                doc.typewriter_last_target = current;
+                if let Some((block_id, _, _)) = current
+                    && let Some(idx) = doc.blocks.position_by_id(block_id)
+                    && let Some(row_key) = doc.cached_row_keys.get(idx).cloned()
+                {
+                    tx.scroll_center_in("document-scroll", row_key);
+                }
+            }
+            DocumentMode::Source => {
+                doc.typewriter_last_target = None;
+                let line = doc.source_caret_line();
+                if doc.typewriter_last_source_line == Some(line) {
+                    return;
+                }
+                doc.typewriter_last_source_line = Some(line);
+                let target_y = doc.source_typewriter_scroll_y();
+                tx.scroll_to_y("source-scroll", target_y);
+            }
+        }
+    }
+
+    pub(crate) fn force_typewriter_recenter(&mut self, tx: &mut Tx) {
+        if !self.typewriter_mode {
+            return;
+        }
+        if let Some(doc) = self.active_document_mut() {
+            doc.typewriter_last_target = None;
+            doc.typewriter_last_source_line = None;
+        }
+        self.sync_typewriter_scroll(tx);
+    }
+
+    pub(crate) fn set_prose_width(&mut self, width: settings::ProseWidth) -> bool {
+        if self.appearance.prose_width == width {
+            return false;
+        }
+        self.appearance.prose_width = width;
+        self.sync_active_document_text_scale();
+        self.persist_config();
+        true
+    }
+
+    pub(crate) fn set_line_height(&mut self, next: f32) -> bool {
+        let clamped = settings::sanitize_line_height(next);
+        if (self.appearance.line_height - clamped).abs() < 1e-4 {
+            return false;
+        }
+        self.appearance.line_height = clamped;
+        self.sync_active_document_text_scale();
+        self.persist_config();
+        true
+    }
+
+    pub(crate) fn step_line_height_up(&mut self) -> bool {
+        let next = settings::step_line_height_up(self.appearance.line_height);
+        self.set_line_height(next)
+    }
+
+    pub(crate) fn step_line_height_down(&mut self) -> bool {
+        let next = settings::step_line_height_down(self.appearance.line_height);
+        self.set_line_height(next)
+    }
+
+    pub(crate) fn reset_line_height(&mut self) -> bool {
+        self.set_line_height(settings::LINE_HEIGHT_DEFAULT)
     }
 
     pub(crate) fn set_text_scale(&mut self, next: f32) -> bool {
@@ -2616,6 +2770,10 @@ impl State {
         self.appearance.base_font = cfg.base_font;
         self.appearance.code_font = cfg.code_font;
         self.appearance.text_scale = settings::sanitize_text_scale(cfg.text_scale);
+        self.appearance.prose_width = cfg.prose_width;
+        self.appearance.line_height = settings::sanitize_line_height(cfg.line_height);
+        self.focus_mode = cfg.focus_mode;
+        self.typewriter_mode = cfg.typewriter_mode;
         self.shortcuts = cfg.shortcuts;
         self.invalidate_document_layouts_for_scale(self.effective_text_scale());
         if cfg.outline_width.is_finite() {
@@ -2630,6 +2788,8 @@ impl State {
         self.pending_changelog = cfg.pending_changelog;
         self.recent = cfg.recent;
         self.recent.truncate(MAX_RECENT_FILES);
+        self.recent_folders = cfg.recent_folders;
+        self.recent_folders.truncate(MAX_RECENT_FOLDERS);
         self.auto_save_enabled = cfg.auto_save_enabled;
         self.auto_save_interval_secs =
             settings::sanitize_auto_save_interval_secs(cfg.auto_save_interval_secs);
@@ -3122,6 +3282,48 @@ impl State {
         true
     }
 
+    pub(crate) fn open_files_menu_for_anchor(
+        &mut self,
+        kind: FilesMenuKind,
+        anchor_key: &'static str,
+        keyboard: bool,
+        tx: &mut Tx,
+    ) {
+        if self.files_menu.is_some_and(|m| m.kind == kind) {
+            self.dismiss_files_menu(tx);
+            return;
+        }
+        self.tab_context_menu = None;
+        self.clear_overlay_focus(OverlayKind::TabContextMenu);
+        self.push_overlay_focus(OverlayKind::FilesMenu, anchor_key, keyboard);
+        self.files_menu = Some(FilesMenuState {
+            kind,
+            x: 12.0,
+            y: TITLEBAR_HEIGHT + 72.0,
+        });
+        tx.read_layout(anchor_key, move |s: &mut State, rect, _| {
+            if let Some([x, y, _, h]) = rect
+                && let Some(menu) = &mut s.files_menu
+                && menu.kind == kind
+            {
+                menu.x = x;
+                menu.y = y + h + 4.0;
+            }
+        });
+    }
+
+    pub(crate) fn dismiss_files_menu(&mut self, tx: &mut Tx) -> bool {
+        let Some(menu) = self.files_menu.take() else {
+            return false;
+        };
+        let fallback = match menu.kind {
+            FilesMenuKind::RecentFolders => "files-folder-switcher",
+            FilesMenuKind::NewTemplate => "files-new-template",
+        };
+        self.restore_overlay_focus(OverlayKind::FilesMenu, Some(fallback), tx);
+        true
+    }
+
     pub(crate) fn dismiss_code_lang_picker(&mut self, tx: &mut Tx) -> bool {
         let block_id = self
             .active_document_mut()
@@ -3218,6 +3420,8 @@ impl State {
         }
         self.tab_context_menu = None;
         self.clear_overlay_focus(OverlayKind::TabContextMenu);
+        self.files_menu = None;
+        self.clear_overlay_focus(OverlayKind::FilesMenu);
         self.outline_drag = None;
         self.reset_outline_minimap_state();
         if self.command_palette.is_none() {
@@ -3252,6 +3456,9 @@ impl State {
             return true;
         }
         if self.dismiss_tab_context_menu(tx) {
+            return true;
+        }
+        if self.dismiss_files_menu(tx) {
             return true;
         }
         if self.dismiss_code_lang_picker(tx) {
@@ -3879,7 +4086,8 @@ impl State {
             AppError::CreateFile { .. } => {
                 self.create_file_in_root();
             }
-            AppError::DropImageRequiresOpenDoc
+            AppError::OpenFolder { .. }
+            | AppError::DropImageRequiresOpenDoc
             | AppError::DropMixedImagesSkipped
             | AppError::PasteImageTargetGone { .. }
             | AppError::ExportDocument { .. } => {}
@@ -6027,6 +6235,7 @@ impl State {
                         self.recovery_prompt = Some(RecoveryPromptState {
                             recovered_tabs,
                             conflicts,
+                            confirming_discard: false,
                         });
                     }
 
@@ -6185,6 +6394,7 @@ impl State {
             self.recovery_prompt = Some(RecoveryPromptState {
                 recovered_tabs,
                 conflicts,
+                confirming_discard: false,
             });
         }
 
@@ -6195,6 +6405,24 @@ impl State {
                 keep_file_names: keep_recovery_files,
             });
         self.persist_session_manifest(false);
+    }
+
+    pub(crate) fn dismiss_recovery_prompt(&mut self, tx: &mut Tx) {
+        if self.recovery_prompt.take().is_some() {
+            self.restore_overlay_focus(OverlayKind::RecoveryPrompt, None, tx);
+        }
+    }
+
+    pub(crate) fn begin_discard_recovery_prompt(&mut self) {
+        if let Some(prompt) = &mut self.recovery_prompt {
+            prompt.confirming_discard = true;
+        }
+    }
+
+    pub(crate) fn cancel_discard_recovery_prompt(&mut self) {
+        if let Some(prompt) = &mut self.recovery_prompt {
+            prompt.confirming_discard = false;
+        }
     }
 
     pub(crate) fn accept_recovery_prompt(&mut self, tx: &mut Tx) {
@@ -6531,19 +6759,38 @@ impl State {
 
     pub(crate) fn open_folder(&mut self, path: &Path) {
         self.outline_drag = None;
+        self.files_menu = None;
+        self.clear_overlay_focus(OverlayKind::FilesMenu);
         self.reset_outline_minimap_state();
         let root = path.to_path_buf();
+        record_recent_folder(&mut self.recent_folders, root.clone());
         self.folder_tree.set_root(root.clone(), true);
         let ancestors = self.folder_tree.ancestor_canonicals_for(&root);
-        self.enqueue_folder_scan_job(root, ancestors);
+        self.enqueue_folder_scan_job(root.clone(), ancestors);
         self.enqueue_link_index_full_scan();
         self.sidebar_open = true;
-        if self.sidebar_mode != SidebarMode::Files {
-            self.sidebar_mode = SidebarMode::Files;
-            self.persist_config();
-        }
+        self.sidebar_mode = SidebarMode::Files;
+        self.persist_config();
         self.errors.clear_open_dialog();
+        self.errors.clear_open_folder(&root);
         self.reconcile_file_watcher();
+    }
+
+    pub(crate) fn open_recent_folder(&mut self, path: &Path) -> bool {
+        self.files_menu = None;
+        self.clear_overlay_focus(OverlayKind::FilesMenu);
+        match std::fs::read_dir(path) {
+            Ok(_) => {
+                self.open_folder(path);
+                true
+            }
+            Err(err) => {
+                self.recent_folders.retain(|p| p != path);
+                self.persist_config();
+                self.push_error(AppError::open_folder(path.to_path_buf(), &err));
+                false
+            }
+        }
     }
 
     pub(crate) fn sync_auto_folder_root(&mut self) {
@@ -6633,6 +6880,31 @@ impl State {
             return;
         };
         match create_new_markdown_file(&root) {
+            Ok(path) => {
+                self.errors.clear_create_file(&root);
+                self.refresh_folder_tree();
+                self.refresh_link_index_for_file(&path);
+                load_file(self, &path);
+            }
+            Err(e) => {
+                self.push_error(AppError::create_file(root, &e));
+            }
+        }
+    }
+
+    pub(crate) fn create_file_in_root_from_template(
+        &mut self,
+        template: crate::templates::StarterTemplate,
+    ) {
+        let Some(root) = self.folder_tree.root.clone() else {
+            return;
+        };
+        let content = template.markdown(self.appearance.language);
+        match crate::folder_tree::create_new_markdown_file_with_content(
+            &root,
+            template.file_stem(),
+            content,
+        ) {
             Ok(path) => {
                 self.errors.clear_create_file(&root);
                 self.refresh_folder_tree();
@@ -6822,6 +7094,12 @@ pub(crate) fn record_recent(recent: &mut Vec<PathBuf>, path: PathBuf) {
     recent.retain(|p| p != &path);
     recent.insert(0, path);
     recent.truncate(MAX_RECENT_FILES);
+}
+
+pub(crate) fn record_recent_folder(recent_folders: &mut Vec<PathBuf>, path: PathBuf) {
+    recent_folders.retain(|p| p != &path);
+    recent_folders.insert(0, path);
+    recent_folders.truncate(MAX_RECENT_FOLDERS);
 }
 
 pub(crate) fn load_file(s: &mut State, path: &Path) {
@@ -7046,6 +7324,13 @@ pub(crate) fn open_blank_document(s: &mut State) {
     s.errors.clear();
 }
 
+pub(crate) fn open_template_document(s: &mut State, template: crate::templates::StarterTemplate) {
+    let markdown = template.markdown(s.appearance.language).to_owned();
+    let doc = OpenDocument::from_template(markdown, s.effective_text_scale());
+    s.open_document_in_tab(doc);
+    s.errors.clear();
+}
+
 pub(crate) fn enqueue_document_save_for_tab_with_options(
     s: &mut State,
     tab_id: u64,
@@ -7195,7 +7480,7 @@ pub(crate) fn enqueue_export_for_tab(
     let window_key = s
         .find_window_for_tab(tab_id)
         .unwrap_or_else(|| s.loaded_window.clone());
-    let Some((title, snapshot)) = s
+    let Some((title, snapshot, base_dir)) = s
         .find_tab_any_window_mut(tab_id)
         .and_then(Tab::as_document_mut)
         .map(|doc| {
@@ -7206,18 +7491,20 @@ pub(crate) fn enqueue_export_for_tab(
                 .filter(|st| !st.is_empty())
                 .unwrap_or(&doc_title)
                 .to_owned();
-            (stem, doc.fingerprint_snapshot())
+            let base_dir = doc.path().and_then(Path::parent).map(Path::to_path_buf);
+            (stem, doc.fingerprint_snapshot(), base_dir)
         })
     else {
         return false;
     };
-    let options = HtmlExportOptions::new(
+    let mut options = HtmlExportOptions::new(
         title,
         dark,
         lang,
         base_font.as_deref(),
         code_font.as_deref(),
     );
+    options.base_dir = base_dir;
     s.export_worker.enqueue(ExportJob {
         tab_id,
         window_key,
@@ -7611,6 +7898,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.poll_stale_tab_tear();
     let default_editor_changed = s.poll_default_editor(tx);
     let updater_changed = updater::poll_updater(s, now, tx);
+    s.sync_typewriter_scroll(tx);
     config_write_changed
         || doc_io_changed
         || startup_restore_changed
