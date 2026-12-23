@@ -1000,6 +1000,11 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
         tokens.quote_border,
     );
 
+    let note = options.preset.alert_tokens(AlertKind::Note);
+    let tip = options.preset.alert_tokens(AlertKind::Tip);
+    let important = options.preset.alert_tokens(AlertKind::Important);
+    let warning = options.preset.alert_tokens(AlertKind::Warning);
+    let caution = options.preset.alert_tokens(AlertKind::Caution);
     let (
         alert_note_accent,
         alert_note_fg,
@@ -1016,43 +1021,23 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
         alert_caution_accent,
         alert_caution_fg,
         alert_caution_bg,
-    ) = if options.preset.is_dark() {
-        (
-            "#4493f8",
-            "#6cb6ff",
-            "rgba(68, 147, 248, 0.12)",
-            "#3fb950",
-            "#56d364",
-            "rgba(63, 185, 80, 0.12)",
-            "#a371f7",
-            "#d2b3ff",
-            "rgba(163, 113, 247, 0.12)",
-            "#d29922",
-            "#e3b341",
-            "rgba(210, 153, 34, 0.12)",
-            "#f85149",
-            "#ff7b72",
-            "rgba(248, 81, 73, 0.12)",
-        )
-    } else {
-        (
-            "#0969da",
-            "#0969da",
-            "rgba(9, 105, 218, 0.07)",
-            "#1a7f37",
-            "#1a7f37",
-            "rgba(26, 127, 55, 0.07)",
-            "#8250df",
-            "#8250df",
-            "rgba(130, 80, 223, 0.07)",
-            "#9a6700",
-            "#9a6700",
-            "rgba(154, 103, 0, 0.07)",
-            "#cf222e",
-            "#cf222e",
-            "rgba(207, 34, 46, 0.07)",
-        )
-    };
+    ) = (
+        note.accent_hex,
+        note.fg_hex,
+        note.bg_css,
+        tip.accent_hex,
+        tip.fg_hex,
+        tip.bg_css,
+        important.accent_hex,
+        important.fg_hex,
+        important.bg_css,
+        warning.accent_hex,
+        warning.fg_hex,
+        warning.bg_css,
+        caution.accent_hex,
+        caution.fg_hex,
+        caution.bg_css,
+    );
 
     let mut css = format!(
         r#"    :root {{

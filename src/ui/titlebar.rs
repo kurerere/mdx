@@ -169,14 +169,11 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
 
     let view_mode = conflict.view_mode;
     let diff = &conflict.diff;
-    let added_fg = if k.dark {
-        rune::color::hex("#4ade80").expect("valid hex color")
-    } else {
-        rune::color::hex("#15803d").expect("valid hex color")
-    };
-    let added_bg = k.alpha(added_fg, if k.dark { 0.16 } else { 0.12 });
-    let removed_fg = k.c.danger.fg;
-    let removed_bg = k.alpha(k.c.danger.fg, if k.dark { 0.16 } else { 0.11 });
+    let diff_colors = diff_palette(k);
+    let added_fg = diff_colors.added_fg;
+    let added_bg = diff_colors.added_bg;
+    let removed_fg = diff_colors.removed_fg;
+    let removed_bg = diff_colors.removed_bg;
     let surface_bg = if k.dark { k.c.layer_01 } else { k.c.bg_base };
     let header_bg = if k.dark { k.c.layer_02 } else { k.c.layer_01 };
     let mono_style = rune::TextStyle {
@@ -225,7 +222,7 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
     let mode_toggle = row()
         .gap(4.0)
         .center_y()
-        .child(
+        .child(with_pressed_state(
             Button::new(t.save_conflict_diff_unified)
                 .variant(if view_mode == SaveConflictDiffView::Unified {
                     ButtonVariant::Contrast
@@ -240,8 +237,9 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
                 })
                 .build(k)
                 .key("save-conflict-view-unified"),
-        )
-        .child(
+            view_mode == SaveConflictDiffView::Unified,
+        ))
+        .child(with_pressed_state(
             Button::new(t.save_conflict_diff_side_by_side)
                 .variant(if view_mode == SaveConflictDiffView::SideBySide {
                     ButtonVariant::Contrast
@@ -256,7 +254,8 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
                 })
                 .build(k)
                 .key("save-conflict-view-side-by-side"),
-        );
+            view_mode == SaveConflictDiffView::SideBySide,
+        ));
 
     let toolbar = row()
         .w_full()
@@ -389,6 +388,11 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
                 );
                 continue;
             }
+            let (left_sign, left_sign_color) = if pair.disk_removed {
+                ("-", removed_fg)
+            } else {
+                (" ", k.c.text_muted)
+            };
             let mut left = row()
                 .grow(1.0)
                 .min_w(0.0)
@@ -400,6 +404,16 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
                         .font(gutter_style)
                         .color(k.c.text_muted)
                         .w(gutter_w)
+                        .nowrap(),
+                )
+                .child(
+                    text(left_sign)
+                        .font(rune::TextStyle {
+                            weight: 600.0,
+                            ..mono_style
+                        })
+                        .color(left_sign_color)
+                        .w(sign_w)
                         .nowrap(),
                 )
                 .child(
@@ -423,6 +437,11 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
                 left = left.fill(removed_bg);
             }
 
+            let (right_sign, right_sign_color) = if pair.memory_added {
+                ("+", added_fg)
+            } else {
+                (" ", k.c.text_muted)
+            };
             let mut right = row()
                 .grow(1.0)
                 .min_w(0.0)
@@ -434,6 +453,16 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
                         .font(gutter_style)
                         .color(k.c.text_muted)
                         .w(gutter_w)
+                        .nowrap(),
+                )
+                .child(
+                    text(right_sign)
+                        .font(rune::TextStyle {
+                            weight: 600.0,
+                            ..mono_style
+                        })
+                        .color(right_sign_color)
+                        .w(sign_w)
                         .nowrap(),
                 )
                 .child(
@@ -521,13 +550,15 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
             .child(horizontal_rule(k));
     }
 
-    diff_frame = diff_frame.child(
+    diff_frame = diff_frame.child(accessible_scroll_region(
         diff_list
             .h(diff_height)
             .min_h(0.0)
             .scroll_bar(k)
             .key("save-conflict-diff"),
-    );
+        t.save_conflict_diff_label,
+        k,
+    ));
 
     let body = col()
         .w_full()
@@ -723,11 +754,14 @@ pub(crate) fn recovery_prompt_dialog(
             }
             list = list.child(item_row);
         }
-        let scroller = list
-            .max_h(list_max_h)
-            .min_h(0.0)
-            .scroll_bar(k)
-            .key("recovery-prompt-draft-list");
+        let scroller = accessible_scroll_region(
+            list.max_h(list_max_h)
+                .min_h(0.0)
+                .scroll_bar(k)
+                .key("recovery-prompt-draft-list"),
+            t.recovery_prompt_draft_list_label,
+            k,
+        );
         let list_frame = col()
             .w_full()
             .fill(surface_bg)
@@ -740,7 +774,7 @@ pub(crate) fn recovery_prompt_dialog(
 
     if prompt.confirming_discard {
         has_body = true;
-        body = body.child(
+        body = body.child(alert_banner(
             row()
                 .key("recovery-prompt-discard-warning")
                 .w_full()
@@ -757,7 +791,7 @@ pub(crate) fn recovery_prompt_dialog(
                         .grow(1.0)
                         .min_w(0.0),
                 ),
-        );
+        ));
     }
 
     let footer = if prompt.confirming_discard {
@@ -768,8 +802,8 @@ pub(crate) fn recovery_prompt_dialog(
                 Button::new(t.unsaved_cancel)
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Regular)
-                    .on_press(|s: &mut State, _tx: &mut Tx| {
-                        s.cancel_discard_recovery_prompt();
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        s.cancel_discard_recovery_prompt(tx);
                     })
                     .build(k)
                     .key("recovery-prompt-cancel-discard"),
@@ -788,8 +822,8 @@ pub(crate) fn recovery_prompt_dialog(
             .center_y()
             .child(
                 danger_button(discard_label, k)
-                    .on_press(|s: &mut State, _tx: &mut Tx| {
-                        s.begin_discard_recovery_prompt();
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        s.begin_discard_recovery_prompt(tx);
                     })
                     .build(k)
                     .key("recovery-prompt-discard"),

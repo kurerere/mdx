@@ -1,5 +1,5 @@
-use rune::{AutoComplete, Current, Cursor, El, HasPopup, IntoPressHandler};
-use rune_kit::Kit;
+use rune::{AutoComplete, Current, Cursor, El, HasPopup, IntoPressHandler, Tx, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 
 pub(crate) fn status_region(el: El) -> El {
     el.role("status")
@@ -248,6 +248,71 @@ pub(crate) fn accessible_listbox_option<M>(
         .cursor(Cursor::Pointer)
         .on_press(on_press);
     k.focus_ring(option, 2.0, 2.0)
+}
+
+pub(crate) fn accessible_scroll_region(el: El, label: impl Into<String>, k: &Kit) -> El {
+    k.focus_ring(el.label(label).focusable(true), 2.0, 2.0)
+}
+
+pub(crate) fn focus_after_action(tx: &mut Tx, target_key: impl Into<String>) {
+    tx.focus(target_key.into(), true);
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CopyStatusTracker {
+    copied_key: Option<String>,
+}
+
+impl CopyStatusTracker {
+    pub(crate) fn mark_copied(&mut self, key: impl Into<String>) {
+        self.copied_key = Some(key.into());
+    }
+
+    pub(crate) fn is_copied(&self, key: &str) -> bool {
+        self.copied_key.as_deref() == Some(key)
+    }
+
+    pub(crate) fn clear_if(&mut self, key: &str) {
+        if self.is_copied(key) {
+            self.copied_key = None;
+        }
+    }
+}
+
+pub(crate) fn copy_details_with_status<S: 'static>(
+    button_key: impl Into<String>,
+    button_label: impl Into<String>,
+    copied_label: impl Into<String>,
+    detail: String,
+    copied: bool,
+    k: &Kit,
+    mark_copied: impl Fn(&mut S, &str) + 'static,
+) -> El {
+    let key = button_key.into();
+    let status_key = format!("{key}-status");
+    let press_key = key.clone();
+    let copied_label = copied_label.into();
+    let btn = Button::new(button_label)
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            tx.copy(&detail);
+            mark_copied(s, &press_key);
+        })
+        .build(k)
+        .key(key);
+
+    let mut group = row().gap(6.0).center_y().child(btn);
+    if copied {
+        group = group.child(status_region(
+            row()
+                .key(status_key)
+                .label(copied_label.clone())
+                .center_y()
+                .child(text(copied_label).font(k.ty.small).color(k.c.text_muted)),
+        ));
+    }
+    group
 }
 
 #[cfg(test)]
@@ -577,5 +642,125 @@ mod tests {
         let opt_dis = find_node(&tree, "opt-disabled").expect("disabled option");
         assert_eq!(opt_dis["role"], "list-box-option");
         assert!(node_states(opt_dis).contains(&"disabled"));
+    }
+
+    #[test]
+    fn scroll_region_focus_after_action_and_copy_status_helpers_work() {
+        #[derive(Default)]
+        struct HelperState {
+            swapped: bool,
+            copy_status: CopyStatusTracker,
+        }
+
+        fn helper_view(s: &HelperState, _cx: &mut Cx<HelperState>) -> El {
+            let k = crate::kit(false);
+            let mut root = col()
+                .key("root")
+                .w_full()
+                .h_full()
+                .gap(8.0)
+                .child(accessible_scroll_region(
+                    col()
+                        .key("test-scroll-region")
+                        .h(80.0)
+                        .child(text("Scrollable content")),
+                    "Diff preview",
+                    &k,
+                ))
+                .child(copy_details_with_status(
+                    "test-copy-btn",
+                    "Copy Details",
+                    "Copied",
+                    "detailed error trace".to_owned(),
+                    s.copy_status.is_copied("test-copy-btn"),
+                    &k,
+                    |state: &mut HelperState, key| {
+                        state.copy_status.mark_copied(key);
+                    },
+                ));
+
+            if s.swapped {
+                root = root.child(
+                    Button::new("Cancel")
+                        .on_press(|state: &mut HelperState, tx: &mut Tx| {
+                            state.swapped = false;
+                            focus_after_action(tx, "swap-primary");
+                        })
+                        .build(&k)
+                        .key("swap-secondary"),
+                );
+            } else {
+                root = root.child(
+                    Button::new("Discard")
+                        .on_press(|state: &mut HelperState, tx: &mut Tx| {
+                            state.swapped = true;
+                            focus_after_action(tx, "swap-secondary");
+                        })
+                        .build(&k)
+                        .key("swap-primary"),
+                );
+            }
+            root
+        }
+
+        let mut rt = Runtime::new(
+            HelperState::default(),
+            helper_view,
+            (640.0, 480.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(1.0 / 60.0);
+
+        // 1. accessible_scroll_region sets focusable(true) and descriptive label.
+        let scroll_info = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("test-scroll-region"))
+            .expect("scroll region");
+        assert!(scroll_info.focusable);
+        let tree = rt.accessibility_json();
+        let scroll_node = find_node(&tree, "test-scroll-region").expect("scroll a11y node");
+        assert_eq!(scroll_node["name"], "Diff preview");
+        assert!(find_node(&tree, "test-copy-btn-status").is_none());
+
+        // 2. copy_details_with_status emits status role without moving focus off the button.
+        rt.update(|_, tx| tx.focus("test-copy-btn", true));
+        rt.frame(1.0 / 60.0);
+        rt.click("test-copy-btn");
+        rt.frame(1.0 / 60.0);
+
+        let tree_after_copy = rt.accessibility_json();
+        let status_node =
+            find_node(&tree_after_copy, "test-copy-btn-status").expect("copy status node");
+        assert_eq!(status_node["role"], "status");
+        assert_eq!(status_node["name"], "Copied");
+        let focused_after_copy = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.focused)
+            .and_then(|e| e.key);
+        assert_eq!(focused_after_copy.as_deref(), Some("test-copy-btn"));
+
+        // 3. focus_after_action transfers focus across in-place control swaps.
+        rt.click("swap-primary");
+        rt.frame(1.0 / 60.0);
+        let focused_swapped = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.focused)
+            .and_then(|e| e.key);
+        assert_eq!(focused_swapped.as_deref(), Some("swap-secondary"));
+
+        rt.click("swap-secondary");
+        rt.frame(1.0 / 60.0);
+        let focused_restored = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.focused)
+            .and_then(|e| e.key);
+        assert_eq!(focused_restored.as_deref(), Some("swap-primary"));
     }
 }

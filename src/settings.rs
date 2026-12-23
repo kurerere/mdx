@@ -139,6 +139,15 @@ pub struct ThemePalette {
     pub text_accent: Color,
     pub border_base: Color,
     pub border_focus: Color,
+    pub icon_faint: Color,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct AlertTokens {
+    pub accent_hex: &'static str,
+    pub fg_hex: &'static str,
+    pub bg_css: &'static str,
+    pub bg_alpha: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,8 +169,29 @@ fn hex_color(hex: &str) -> Color {
 }
 
 impl ThemePreset {
+    pub const ALL: [Self; 6] = [
+        Self::Light,
+        Self::Dark,
+        Self::Sepia,
+        Self::Nord,
+        Self::SolarizedLight,
+        Self::SolarizedDark,
+    ];
+
     pub const fn is_dark(self) -> bool {
         matches!(self, Self::Dark | Self::Nord | Self::SolarizedDark)
+    }
+
+    pub fn from_kit(k: &Kit) -> Self {
+        let close = |a: Color, b: Color| {
+            (a.r - b.r).abs() < 1e-3 && (a.g - b.g).abs() < 1e-3 && (a.b - b.b).abs() < 1e-3
+        };
+        for preset in Self::ALL {
+            if preset.is_dark() == k.dark && close(k.c.page, preset.native_palette().page) {
+                return preset;
+            }
+        }
+        if k.dark { Self::Dark } else { Self::Light }
     }
 
     pub const fn slug(self) -> &'static str {
@@ -194,57 +224,272 @@ impl ThemePreset {
         if self.is_dark() { self } else { Self::Dark }
     }
 
-    pub fn native_palette(self) -> Option<ThemePalette> {
+    pub fn native_palette(self) -> ThemePalette {
         match self {
-            Self::Light | Self::Dark => None,
-            Self::Sepia => Some(ThemePalette {
+            Self::Light => ThemePalette {
+                page: hex_color("#ffffff"),
+                bg_base: hex_color("#ffffff"),
+                layer_01: rune::oklch(0.958, 0.004, 265.0),
+                layer_02: hex_color("#e4e6eb"),
+                text_base: rune::oklch(0.225, 0.006, 265.0),
+                text_muted: hex_color("#52565e"),
+                text_faint: hex_color("#5f646d"),
+                text_accent: hex_color("#175cc0"),
+                border_base: hex_color("#757a82"),
+                border_focus: hex_color("#175cc0"),
+                icon_faint: hex_color("#696e77"),
+            },
+            Self::Dark => ThemePalette {
+                page: rune::oklch(0.185, 0.004, 265.0),
+                bg_base: rune::oklch(0.232, 0.005, 265.0),
+                layer_01: rune::oklch(0.185, 0.004, 265.0),
+                layer_02: hex_color("#28292b"),
+                text_base: rune::oklch(0.955, 0.003, 265.0),
+                text_muted: hex_color("#b2b6bd"),
+                text_faint: hex_color("#9ca1aa"),
+                text_accent: hex_color("#6cb0ff"),
+                border_base: hex_color("#7d818a"),
+                border_focus: hex_color("#6cb0ff"),
+                icon_faint: hex_color("#8c919a"),
+            },
+            Self::Sepia => ThemePalette {
                 page: hex_color("#f6f0e4"),
                 bg_base: hex_color("#f1e9da"),
                 layer_01: hex_color("#ebe1ce"),
                 layer_02: hex_color("#e3d7c0"),
                 text_base: hex_color("#33261a"),
-                text_muted: hex_color("#5c4936"),
-                text_faint: hex_color("#735f4b"),
-                text_accent: hex_color("#9a4b16"),
-                border_base: hex_color("#d8cbb4"),
-                border_focus: hex_color("#9a4b16"),
-            }),
-            Self::Nord => Some(ThemePalette {
+                text_muted: hex_color("#544230"),
+                text_faint: hex_color("#63503d"),
+                text_accent: hex_color("#8e4312"),
+                border_base: hex_color("#7a6854"),
+                border_focus: hex_color("#8e4312"),
+                icon_faint: hex_color("#73614d"),
+            },
+            Self::Nord => ThemePalette {
                 page: hex_color("#2e3440"),
                 bg_base: hex_color("#272c36"),
                 layer_01: hex_color("#3b4252"),
                 layer_02: hex_color("#434c5e"),
                 text_base: hex_color("#eceff4"),
-                text_muted: hex_color("#c3ccd9"),
-                text_faint: hex_color("#9aa5b8"),
-                text_accent: hex_color("#88c0d0"),
-                border_base: hex_color("#4c566a"),
-                border_focus: hex_color("#88c0d0"),
-            }),
-            Self::SolarizedLight => Some(ThemePalette {
+                text_muted: hex_color("#cfd7e3"),
+                text_faint: hex_color("#b8c2d2"),
+                text_accent: hex_color("#98cedc"),
+                border_base: hex_color("#9aa5b8"),
+                border_focus: hex_color("#98cedc"),
+                icon_faint: hex_color("#a4afc2"),
+            },
+            Self::SolarizedLight => ThemePalette {
                 page: hex_color("#fdf6e3"),
                 bg_base: hex_color("#f5eedb"),
                 layer_01: hex_color("#eee8d5"),
                 layer_02: hex_color("#e5dec9"),
                 text_base: hex_color("#2f444c"),
-                text_muted: hex_color("#52666d"),
-                text_faint: hex_color("#5f737a"),
-                text_accent: hex_color("#1d6fa5"),
-                border_base: hex_color("#dcd4be"),
-                border_focus: hex_color("#1d6fa5"),
-            }),
-            Self::SolarizedDark => Some(ThemePalette {
+                text_muted: hex_color("#43565d"),
+                text_faint: hex_color("#4f6269"),
+                text_accent: hex_color("#146296"),
+                border_base: hex_color("#6d7b7f"),
+                border_focus: hex_color("#146296"),
+                icon_faint: hex_color("#65757a"),
+            },
+            Self::SolarizedDark => ThemePalette {
                 page: hex_color("#002b36"),
                 bg_base: hex_color("#00252f"),
                 layer_01: hex_color("#073642"),
                 layer_02: hex_color("#0d4452"),
                 text_base: hex_color("#d3dfdf"),
-                text_muted: hex_color("#93a8ac"),
-                text_faint: hex_color("#7f969b"),
-                text_accent: hex_color("#3ba1e6"),
-                border_base: hex_color("#1b4d5c"),
-                border_focus: hex_color("#3ba1e6"),
-            }),
+                text_muted: hex_color("#b2c5c8"),
+                text_faint: hex_color("#9db3b7"),
+                text_accent: hex_color("#67b8f0"),
+                border_base: hex_color("#7f979c"),
+                border_focus: hex_color("#67b8f0"),
+                icon_faint: hex_color("#8aa1a6"),
+            },
+        }
+    }
+
+    pub(crate) const fn alert_tokens(self, alert: crate::rich_md::AlertKind) -> AlertTokens {
+        use crate::rich_md::AlertKind;
+        match (self, alert) {
+            (Self::Light, AlertKind::Note) => AlertTokens {
+                accent_hex: "#0969da",
+                fg_hex: "#0969da",
+                bg_css: "rgba(9, 105, 218, 0.07)",
+                bg_alpha: 0.07,
+            },
+            (Self::Light, AlertKind::Tip) => AlertTokens {
+                accent_hex: "#1a7f37",
+                fg_hex: "#146c2e",
+                bg_css: "rgba(26, 127, 55, 0.07)",
+                bg_alpha: 0.07,
+            },
+            (Self::Light, AlertKind::Important) => AlertTokens {
+                accent_hex: "#8250df",
+                fg_hex: "#7240cf",
+                bg_css: "rgba(130, 80, 223, 0.07)",
+                bg_alpha: 0.07,
+            },
+            (Self::Light, AlertKind::Warning) => AlertTokens {
+                accent_hex: "#8a5a00",
+                fg_hex: "#825400",
+                bg_css: "rgba(138, 90, 0, 0.07)",
+                bg_alpha: 0.07,
+            },
+            (Self::Light, AlertKind::Caution) => AlertTokens {
+                accent_hex: "#cf222e",
+                fg_hex: "#bf1e29",
+                bg_css: "rgba(207, 34, 46, 0.07)",
+                bg_alpha: 0.07,
+            },
+            (Self::Dark, AlertKind::Note) => AlertTokens {
+                accent_hex: "#4493f8",
+                fg_hex: "#6cb6ff",
+                bg_css: "rgba(68, 147, 248, 0.12)",
+                bg_alpha: 0.12,
+            },
+            (Self::Dark, AlertKind::Tip) => AlertTokens {
+                accent_hex: "#3fb950",
+                fg_hex: "#56d364",
+                bg_css: "rgba(63, 185, 80, 0.12)",
+                bg_alpha: 0.12,
+            },
+            (Self::Dark, AlertKind::Important) => AlertTokens {
+                accent_hex: "#a371f7",
+                fg_hex: "#d2b3ff",
+                bg_css: "rgba(163, 113, 247, 0.12)",
+                bg_alpha: 0.12,
+            },
+            (Self::Dark, AlertKind::Warning) => AlertTokens {
+                accent_hex: "#d29922",
+                fg_hex: "#e3b341",
+                bg_css: "rgba(210, 153, 34, 0.12)",
+                bg_alpha: 0.12,
+            },
+            (Self::Dark, AlertKind::Caution) => AlertTokens {
+                accent_hex: "#f85149",
+                fg_hex: "#ff7b72",
+                bg_css: "rgba(248, 81, 73, 0.12)",
+                bg_alpha: 0.12,
+            },
+            (Self::Sepia, AlertKind::Note) => AlertTokens {
+                accent_hex: "#0c5ec2",
+                fg_hex: "#0a54ad",
+                bg_css: "rgba(12, 94, 194, 0.07)",
+                bg_alpha: 0.07,
+            },
+            (Self::Sepia, AlertKind::Tip) => AlertTokens {
+                accent_hex: "#176d2f",
+                fg_hex: "#14612a",
+                bg_css: "rgba(23, 109, 47, 0.07)",
+                bg_alpha: 0.07,
+            },
+            (Self::Sepia, AlertKind::Important) => AlertTokens {
+                accent_hex: "#6e3ec8",
+                fg_hex: "#6335b8",
+                bg_css: "rgba(110, 62, 200, 0.07)",
+                bg_alpha: 0.07,
+            },
+            (Self::Sepia, AlertKind::Warning) => AlertTokens {
+                accent_hex: "#7f5200",
+                fg_hex: "#764c00",
+                bg_css: "rgba(127, 82, 0, 0.07)",
+                bg_alpha: 0.07,
+            },
+            (Self::Sepia, AlertKind::Caution) => AlertTokens {
+                accent_hex: "#b51d28",
+                fg_hex: "#a81923",
+                bg_css: "rgba(181, 29, 40, 0.07)",
+                bg_alpha: 0.07,
+            },
+            (Self::Nord, AlertKind::Note) => AlertTokens {
+                accent_hex: "#6cb4ff",
+                fg_hex: "#8ec5ff",
+                bg_css: "rgba(108, 180, 255, 0.12)",
+                bg_alpha: 0.12,
+            },
+            (Self::Nord, AlertKind::Tip) => AlertTokens {
+                accent_hex: "#57cc68",
+                fg_hex: "#7ce089",
+                bg_css: "rgba(87, 204, 104, 0.12)",
+                bg_alpha: 0.12,
+            },
+            (Self::Nord, AlertKind::Important) => AlertTokens {
+                accent_hex: "#b88cff",
+                fg_hex: "#d8beff",
+                bg_css: "rgba(184, 140, 255, 0.12)",
+                bg_alpha: 0.12,
+            },
+            (Self::Nord, AlertKind::Warning) => AlertTokens {
+                accent_hex: "#e3b03b",
+                fg_hex: "#f0c869",
+                bg_css: "rgba(227, 176, 59, 0.12)",
+                bg_alpha: 0.12,
+            },
+            (Self::Nord, AlertKind::Caution) => AlertTokens {
+                accent_hex: "#ff7570",
+                fg_hex: "#ffa39e",
+                bg_css: "rgba(255, 117, 112, 0.12)",
+                bg_alpha: 0.12,
+            },
+            (Self::SolarizedLight, AlertKind::Note) => AlertTokens {
+                accent_hex: "#0b62ca",
+                fg_hex: "#0a58b5",
+                bg_css: "rgba(11, 98, 202, 0.07)",
+                bg_alpha: 0.07,
+            },
+            (Self::SolarizedLight, AlertKind::Tip) => AlertTokens {
+                accent_hex: "#167331",
+                fg_hex: "#13662b",
+                bg_css: "rgba(22, 115, 49, 0.07)",
+                bg_alpha: 0.07,
+            },
+            (Self::SolarizedLight, AlertKind::Important) => AlertTokens {
+                accent_hex: "#7443cf",
+                fg_hex: "#6939c2",
+                bg_css: "rgba(116, 67, 207, 0.07)",
+                bg_alpha: 0.07,
+            },
+            (Self::SolarizedLight, AlertKind::Warning) => AlertTokens {
+                accent_hex: "#845600",
+                fg_hex: "#7a4f00",
+                bg_css: "rgba(132, 86, 0, 0.07)",
+                bg_alpha: 0.07,
+            },
+            (Self::SolarizedLight, AlertKind::Caution) => AlertTokens {
+                accent_hex: "#be1f2a",
+                fg_hex: "#b01b25",
+                bg_css: "rgba(190, 31, 42, 0.07)",
+                bg_alpha: 0.07,
+            },
+            (Self::SolarizedDark, AlertKind::Note) => AlertTokens {
+                accent_hex: "#55a2ff",
+                fg_hex: "#7cc0ff",
+                bg_css: "rgba(85, 162, 255, 0.12)",
+                bg_alpha: 0.12,
+            },
+            (Self::SolarizedDark, AlertKind::Tip) => AlertTokens {
+                accent_hex: "#4ac75c",
+                fg_hex: "#68dd78",
+                bg_css: "rgba(74, 199, 92, 0.12)",
+                bg_alpha: 0.12,
+            },
+            (Self::SolarizedDark, AlertKind::Important) => AlertTokens {
+                accent_hex: "#b082ff",
+                fg_hex: "#d4b8ff",
+                bg_css: "rgba(176, 130, 255, 0.12)",
+                bg_alpha: 0.12,
+            },
+            (Self::SolarizedDark, AlertKind::Warning) => AlertTokens {
+                accent_hex: "#dfa62c",
+                fg_hex: "#edc155",
+                bg_css: "rgba(223, 166, 44, 0.12)",
+                bg_alpha: 0.12,
+            },
+            (Self::SolarizedDark, AlertKind::Caution) => AlertTokens {
+                accent_hex: "#ff6b63",
+                fg_hex: "#ff948d",
+                bg_css: "rgba(255, 107, 99, 0.12)",
+                bg_alpha: 0.12,
+            },
         }
     }
 
@@ -255,72 +500,72 @@ impl ThemePreset {
                 surface: "#fafafa",
                 fg: "#18181b",
                 fg_muted: "#52525b",
-                border: "rgba(24, 24, 27, 0.11)",
+                border: "rgba(24, 24, 27, 0.55)",
                 soft_fill: "rgba(24, 24, 27, 0.04)",
                 code_bg: "rgba(24, 24, 27, 0.036)",
                 inline_code_bg: "rgba(24, 24, 27, 0.06)",
-                link: "#2563eb",
-                quote_border: "rgba(24, 24, 27, 0.22)",
+                link: "#175cc0",
+                quote_border: "rgba(24, 24, 27, 0.55)",
             },
             Self::Dark => ExportThemeTokens {
                 bg: "#18181b",
                 surface: "#202024",
                 fg: "#f4f4f5",
                 fg_muted: "#a1a1aa",
-                border: "rgba(244, 244, 245, 0.16)",
+                border: "rgba(244, 244, 245, 0.52)",
                 soft_fill: "rgba(244, 244, 245, 0.075)",
                 code_bg: "rgba(244, 244, 245, 0.09)",
                 inline_code_bg: "rgba(244, 244, 245, 0.12)",
-                link: "#60a5fa",
-                quote_border: "rgba(244, 244, 245, 0.28)",
+                link: "#6cb0ff",
+                quote_border: "rgba(244, 244, 245, 0.55)",
             },
             Self::Sepia => ExportThemeTokens {
                 bg: "#f6f0e4",
                 surface: "#efe6d5",
                 fg: "#33261a",
-                fg_muted: "#5c4936",
-                border: "rgba(51, 38, 26, 0.16)",
+                fg_muted: "#544230",
+                border: "rgba(51, 38, 26, 0.58)",
                 soft_fill: "rgba(51, 38, 26, 0.05)",
                 code_bg: "rgba(51, 38, 26, 0.055)",
                 inline_code_bg: "rgba(51, 38, 26, 0.08)",
-                link: "#9a4b16",
-                quote_border: "rgba(154, 75, 22, 0.38)",
+                link: "#8e4312",
+                quote_border: "rgba(142, 67, 18, 0.78)",
             },
             Self::Nord => ExportThemeTokens {
                 bg: "#2e3440",
                 surface: "#3b4252",
                 fg: "#eceff4",
-                fg_muted: "#c3ccd9",
-                border: "rgba(216, 222, 233, 0.18)",
+                fg_muted: "#cfd7e3",
+                border: "rgba(216, 222, 233, 0.58)",
                 soft_fill: "rgba(216, 222, 233, 0.08)",
                 code_bg: "#3b4252",
                 inline_code_bg: "rgba(216, 222, 233, 0.12)",
-                link: "#88c0d0",
-                quote_border: "rgba(136, 192, 208, 0.45)",
+                link: "#98cedc",
+                quote_border: "rgba(152, 206, 220, 0.72)",
             },
             Self::SolarizedLight => ExportThemeTokens {
                 bg: "#fdf6e3",
                 surface: "#eee8d5",
                 fg: "#2f444c",
-                fg_muted: "#52666d",
-                border: "rgba(47, 68, 76, 0.16)",
+                fg_muted: "#43565d",
+                border: "rgba(47, 68, 76, 0.62)",
                 soft_fill: "rgba(47, 68, 76, 0.05)",
                 code_bg: "#eee8d5",
                 inline_code_bg: "rgba(47, 68, 76, 0.08)",
-                link: "#1d6fa5",
-                quote_border: "rgba(29, 111, 165, 0.35)",
+                link: "#146296",
+                quote_border: "rgba(20, 98, 150, 0.78)",
             },
             Self::SolarizedDark => ExportThemeTokens {
                 bg: "#002b36",
                 surface: "#073642",
                 fg: "#d3dfdf",
-                fg_muted: "#93a8ac",
-                border: "rgba(211, 223, 223, 0.18)",
+                fg_muted: "#b2c5c8",
+                border: "rgba(211, 223, 223, 0.56)",
                 soft_fill: "rgba(211, 223, 223, 0.075)",
                 code_bg: "#073642",
                 inline_code_bg: "rgba(211, 223, 223, 0.11)",
-                link: "#3ba1e6",
-                quote_border: "rgba(59, 161, 230, 0.42)",
+                link: "#67b8f0",
+                quote_border: "rgba(103, 184, 240, 0.68)",
             },
         }
     }
@@ -1407,6 +1652,7 @@ fn theme_card(
     } else if system_active {
         let badge_style =
             TextStyle::new(k.text_size(10.5).min(14.0), 500.0).lh(k.text_size(14.0).min(18.0));
+        let badge = crate::ui::accent_badge_palette(k);
         card_header = card_header.child(
             row()
                 .key(format!("{key}-system-active"))
@@ -1415,9 +1661,9 @@ fn theme_card(
                 .px(6.0)
                 .py(2.0)
                 .radius(999.0)
-                .fill(k.alpha(k.c.text_accent, if k.dark { 0.22 } else { 0.12 }))
-                .child(el().w(6.0).h(6.0).radius(999.0).fill(k.c.text_accent))
-                .child(text(system_badge).font(badge_style).color(k.c.text_accent)),
+                .fill(badge.bg)
+                .child(el().w(6.0).h(6.0).radius(999.0).fill(badge.fg))
+                .child(text(system_badge).font(badge_style).color(badge.fg)),
         );
     }
 
@@ -2298,7 +2544,6 @@ pub fn settings_dialog(
                             );
                         if let Some(detail) = err.detail() {
                             let detail_owned = detail.to_owned();
-                            let copy_detail = detail_owned.clone();
                             let mut actions = row().gap(8.0).center_y().child(
                                 crate::ui::accessible_disclosure_button(
                                     Button::new(if details_open {
@@ -2312,6 +2557,10 @@ pub fn settings_dialog(
                                         if let Some(dialog) = &mut s.settings {
                                             dialog.default_editor.error_details_open =
                                                 !dialog.default_editor.error_details_open;
+                                            if !dialog.default_editor.error_details_open {
+                                                s.copy_status
+                                                    .clear_if("default-md-editor-copy-details");
+                                            }
                                         }
                                     })
                                     .build(k)
@@ -2321,16 +2570,15 @@ pub fn settings_dialog(
                                 ),
                             );
                             if details_open {
-                                actions = actions.child(
-                                    Button::new(t.error_copy_details)
-                                        .variant(ButtonVariant::Ghost)
-                                        .control_size(ControlSize::Small)
-                                        .on_press(move |_: &mut State, tx: &mut Tx| {
-                                            tx.copy(&copy_detail);
-                                        })
-                                        .build(k)
-                                        .key("default-md-editor-copy-details"),
-                                );
+                                actions = actions.child(crate::ui::copy_details_with_status(
+                                    "default-md-editor-copy-details",
+                                    t.error_copy_details,
+                                    t.copied,
+                                    detail_owned.clone(),
+                                    s.copy_status.is_copied("default-md-editor-copy-details"),
+                                    k,
+                                    |s: &mut State, key| s.copy_status.mark_copied(key),
+                                ));
                             }
                             err_col = err_col.child(actions);
                             if details_open {

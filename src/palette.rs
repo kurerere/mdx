@@ -958,7 +958,7 @@ pub(crate) fn command_palette_overlay(
     let hairline = crate::ui::control_border(k);
     let active_bg = k.alpha(c.text_base, if k.dark { 0.11 } else { 0.06 });
     let badge_bg = k.alpha(c.text_base, if k.dark { 0.09 } else { 0.05 });
-    let open_badge_bg = k.alpha(c.text_accent, if k.dark { 0.18 } else { 0.11 });
+    let open_badge = crate::ui::accent_badge_palette(k);
 
     let dialog_title = match mode {
         CommandPaletteMode::Files => t.shortcut_quick_switcher,
@@ -1239,10 +1239,10 @@ pub(crate) fn command_palette_overlay(
                     }
                     left = left.child(text_col);
 
-                    let badge = row().px(6.0).py(2.0).radius(4.0).fill(open_badge_bg).child(
+                    let badge = row().px(6.0).py(2.0).radius(4.0).fill(open_badge.bg).child(
                         text(t.palette_open_badge)
                             .font(k.ty.small_medium)
-                            .color(c.text_accent)
+                            .color(open_badge.fg)
                             .a11y_hidden(),
                     );
                     let r = scaled_row_height(row().key(row_key).w_full(), k, 36.0, 4.0)
