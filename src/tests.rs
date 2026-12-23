@@ -17299,10 +17299,16 @@ let c = 3;
         rt.update(|s, _| {
             s.unsaved_confirm = None;
             let tab_id = s.active_tab().id;
-            s.open_save_conflict(SaveConflictDialogState {
+            let disk = ConflictDiskContent::Utf8 {
+                text: "# Disk\nold line\n".to_owned(),
+                truncated: false,
+            };
+            s.open_save_conflict(SaveConflictDialogState::new(
                 tab_id,
-                path: PathBuf::from("document-tab-1.md"),
-            });
+                PathBuf::from("document-tab-1.md"),
+                Some(&disk),
+                "# Editor\nnew line\n",
+            ));
         });
         rt.frame(1.0 / 60.0);
         let c_cancel = element_info(&rt, "save-conflict-cancel");
@@ -28548,17 +28554,31 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         s.doc_save_worker.flush();
         assert!(s.apply_completed_document_saves(&mut tx));
 
-        // Silent overwrite must be blocked and conflict dialog opened.
+        // Silent overwrite must be blocked and conflict dialog opened with computed diff.
         assert_eq!(
             std::fs::read_to_string(&path).expect("read disk"),
             "external-edit\n"
         );
-        assert_eq!(
-            s.save_conflict,
-            Some(SaveConflictDialogState {
-                tab_id,
-                path: path.clone(),
-            })
+        let conflict = s.save_conflict.as_ref().expect("save conflict dialog");
+        assert_eq!(conflict.tab_id, tab_id);
+        assert_eq!(conflict.path, path);
+        assert_eq!(conflict.diff.removed_lines, 1);
+        assert_eq!(conflict.diff.added_lines, 1);
+        assert!(!conflict.diff.truncated);
+        assert_eq!(conflict.diff.fallback, None);
+        assert!(
+            conflict
+                .diff
+                .rows
+                .iter()
+                .any(|r| r.kind == SaveConflictDiffRowKind::Removed && r.text == "external-edit")
+        );
+        assert!(
+            conflict
+                .diff
+                .rows
+                .iter()
+                .any(|r| r.kind == SaveConflictDiffRowKind::Added && r.text == "local-edit")
         );
         assert!(matches!(
             s.active_document().expect("doc").notice,
@@ -28710,7 +28730,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         );
         assert_eq!(
             cfg.spec(crate::shortcuts::ShortcutAction::ExportPdf),
-            "mod+shift+p"
+            "mod+alt+p"
         );
         assert!(
             cfg.chord(crate::shortcuts::ShortcutAction::ExportHtml)
@@ -29269,10 +29289,16 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                 disk_fingerprint: crate::doc_store::ContentFingerprint::of_str("# External\n"),
                 disk_metadata: None,
             });
-            s.open_save_conflict(SaveConflictDialogState {
+            let disk = ConflictDiskContent::Utf8 {
+                text: "# External\nline on disk\n".to_owned(),
+                truncated: false,
+            };
+            s.open_save_conflict(SaveConflictDialogState::new(
                 tab_id,
-                path: path.clone(),
-            });
+                path.clone(),
+                Some(&disk),
+                "# Hello\nline in editor\n",
+            ));
         });
         rt.frame(0.016);
 
@@ -29284,6 +29310,20 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         assert!(rt.find("save-conflict-save-as").is_some());
         assert!(rt.find("save-conflict-reload").is_some());
         assert!(rt.find("save-conflict-overwrite").is_some());
+        assert!(rt.find("save-conflict-diff").is_some());
+        assert!(rt.find("save-conflict-added-count").is_some());
+        assert!(rt.find("save-conflict-removed-count").is_some());
+        assert!(rt.find("save-conflict-view-unified").is_some());
+        assert!(rt.find("save-conflict-view-side-by-side").is_some());
+
+        // Toggle to side-by-side view and verify it renders cleanly too.
+        rt.update(|s, _| {
+            if let Some(c) = &mut s.save_conflict {
+                c.view_mode = SaveConflictDiffView::SideBySide;
+            }
+        });
+        rt.frame(0.016);
+        assert!(rt.find("save-conflict-diff").is_some());
 
         // Verify ReloadSkipped notice and ZH rendering as well.
         rt.update(|s, tx| {
@@ -35911,6 +35951,326 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             preview_built_block_ids(),
             vec![id_b, id_c],
             "completing K distinct images should trigger O(K) visible image memo rebuilds"
+        );
+    }
+
+    #[test]
+    fn save_conflict_diff_computes_hunks_truncation_and_non_utf8_fallback() {
+        // 1. Context collapse & side-by-side pairing.
+        let mut disk_lines = Vec::new();
+        let mut mem_lines = Vec::new();
+        for i in 1..=20 {
+            let line = format!("line {i}");
+            disk_lines.push(line.clone());
+            if i == 10 {
+                mem_lines.push("line 10 modified".to_owned());
+                mem_lines.push("line 10 extra".to_owned());
+            } else {
+                mem_lines.push(line);
+            }
+        }
+        let disk = ConflictDiskContent::Utf8 {
+            text: disk_lines.join("\n"),
+            truncated: false,
+        };
+        let mem = mem_lines.join("\n");
+        let diff = SaveConflictDiff::compute(Some(&disk), &mem);
+        assert_eq!(diff.removed_lines, 1);
+        assert_eq!(diff.added_lines, 2);
+        assert!(!diff.truncated);
+        assert_eq!(diff.fallback, None);
+        assert!(
+            diff.rows
+                .iter()
+                .any(|r| matches!(r.kind, SaveConflictDiffRowKind::Separator { .. })),
+            "distant unchanged lines should collapse into a separator"
+        );
+        let sbs = diff.side_by_side_rows();
+        assert!(
+            sbs.iter().any(|r| r.disk_removed
+                && r.memory_added
+                && r.disk_text.as_deref() == Some("line 10")),
+            "side-by-side view should pair removed and added lines"
+        );
+
+        // 2. Truncation on large files exceeding MAX_CONFLICT_DIFF_INPUT_LINES / MAX_CONFLICT_DIFF_BYTES.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let big_path = dir.path().join("big.md");
+        let big_disk = "disk line\n".repeat(MAX_CONFLICT_DIFF_BYTES / 10 + 500);
+        std::fs::write(&big_path, &big_disk).expect("write big");
+        let read_big = read_bounded_conflict_disk_content(&big_path);
+        assert!(matches!(
+            read_big,
+            ConflictDiskContent::Utf8 {
+                truncated: true,
+                ..
+            }
+        ));
+        let big_mem = "memory line\n".repeat(MAX_CONFLICT_DIFF_INPUT_LINES + 50);
+        let big_diff = SaveConflictDiff::compute(Some(&read_big), &big_mem);
+        assert!(big_diff.truncated);
+        assert!(big_diff.rows.len() <= MAX_CONFLICT_DIFF_ROWS);
+
+        // 3. Non-UTF-8 file returns clear fallback.
+        let bin_path = dir.path().join("binary.md");
+        std::fs::write(&bin_path, [0xff, 0xfe, 0x00, 0x80]).expect("write binary");
+        let read_bin = read_bounded_conflict_disk_content(&bin_path);
+        assert_eq!(read_bin, ConflictDiskContent::NonUtf8);
+        let bin_diff = SaveConflictDiff::compute(Some(&read_bin), "local\n");
+        assert_eq!(bin_diff.fallback, Some(SaveConflictDiffFallback::NonUtf8));
+        assert!(bin_diff.rows.is_empty());
+
+        // 4. Headless UI renders truncated & fallback notes cleanly.
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            let tab_id = s.active_tab().id;
+            s.open_save_conflict(SaveConflictDialogState {
+                tab_id,
+                path: big_path.clone(),
+                diff: big_diff.clone(),
+                view_mode: SaveConflictDiffView::Unified,
+            });
+        });
+        rt.frame(0.016);
+        assert!(rt.find("save-conflict-truncated-note").is_some());
+
+        rt.update(|s, _| {
+            let tab_id = s.active_tab().id;
+            s.open_save_conflict(SaveConflictDialogState {
+                tab_id,
+                path: bin_path.clone(),
+                diff: bin_diff.clone(),
+                view_mode: SaveConflictDiffView::Unified,
+            });
+        });
+        rt.frame(0.016);
+        assert!(rt.find("save-conflict-diff-fallback").is_some());
+    }
+
+    #[test]
+    fn file_watcher_detects_direct_edit_atomic_rename_self_save_and_folder_updates() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clean_path = dir.path().join("clean.md");
+        let dirty_path = dir.path().join("dirty.md");
+        std::fs::write(&clean_path, "initial clean\n").expect("seed clean");
+        std::fs::write(&dirty_path, "initial dirty\n").expect("seed dirty");
+
+        let mut s = State::default();
+        s.open_folder(dir.path());
+        s.folder_scan_worker.flush();
+        let _ = s.apply_completed_folder_scans();
+
+        load_file(&mut s, &clean_path);
+        let clean_tab_id = s.active_tab().id;
+        load_file(&mut s, &dirty_path);
+        let dirty_tab_id = s.active_tab().id;
+        {
+            let doc = s.active_document_mut().expect("dirty doc");
+            doc.switch_to_source();
+            doc.edit.text = "local dirty edit\n".to_owned();
+            doc.edit_rev += 1;
+            doc.cached_dirty = true;
+        }
+
+        assert!(
+            s.file_watcher.wait_synced(Duration::from_secs(3)),
+            "file watcher should sync watches for open tabs and folder root"
+        );
+        assert!(
+            !s.file_watcher.watched_dirs().is_empty(),
+            "parent directory should be watched"
+        );
+
+        let mut tx = Tx::default();
+
+        // 1. Direct external edit on clean tab -> auto-reloads via CheckFreshness.
+        std::fs::write(&clean_path, "externally updated clean\n").expect("direct write");
+        assert!(
+            s.file_watcher.wait_for_events(Duration::from_secs(3)),
+            "watcher should emit debounced event after direct edit"
+        );
+        assert!(s.apply_file_watcher_events(&mut tx));
+        s.doc_io_worker.flush();
+        assert!(s.apply_completed_document_io(&mut tx));
+        // Clean tab triggers reload_tab_from_disk_force_with_manual (sync in test mode).
+        let clean_doc = s
+            .tabs
+            .iter()
+            .find(|t| t.id == clean_tab_id)
+            .and_then(|t| t.as_document())
+            .expect("clean doc");
+        assert_eq!(clean_doc.markdown_text(), "externally updated clean\n");
+        assert!(!clean_doc.is_dirty());
+
+        // 2. Atomic save-via-rename on dirty tab -> shows ExternalChange notice banner.
+        let tmp_path = dir.path().join(".dirty.md.tmp");
+        std::fs::write(&tmp_path, "atomically replaced dirty\n").expect("write tmp");
+        std::fs::rename(&tmp_path, &dirty_path).expect("atomic rename");
+        assert!(
+            s.file_watcher.wait_for_events(Duration::from_secs(3)),
+            "watcher should emit debounced event after atomic rename"
+        );
+        assert!(s.apply_file_watcher_events(&mut tx));
+        s.doc_io_worker.flush();
+        assert!(s.apply_completed_document_io(&mut tx));
+        let dirty_doc = s
+            .tabs
+            .iter()
+            .find(|t| t.id == dirty_tab_id)
+            .and_then(|t| t.as_document())
+            .expect("dirty doc");
+        assert!(
+            matches!(
+                dirty_doc.notice,
+                Some(DocumentNotice::ExternalChange { .. })
+            ),
+            "dirty tab should display ExternalChange notice after external atomic rename"
+        );
+        assert_eq!(dirty_doc.edit.text, "local dirty edit\n");
+
+        // 3. Self-save suppression: overwrite dirty tab, drain watcher event, verify no spurious notice
+        //    and no redundant folder tree scan for an already-listed file.
+        let folder_jobs_before_self_save = s.folder_scan_worker.jobs_completed();
+        assert!(
+            enqueue_document_save_for_tab_with_options(
+                &mut s,
+                dirty_tab_id,
+                dirty_path.clone(),
+                true,
+            )
+            .is_some()
+        );
+        s.doc_save_worker.flush();
+        assert!(s.apply_completed_document_saves(&mut tx));
+        // Apply the manual-save folder refresh before draining watcher events so we isolate
+        // whether the debounced watcher event from the self-save triggers an extra scan.
+        s.folder_scan_worker.flush();
+        let _ = s.apply_completed_folder_scans();
+        let folder_jobs_after_manual_save = s.folder_scan_worker.jobs_completed();
+        assert!(folder_jobs_after_manual_save >= folder_jobs_before_self_save);
+        if s.file_watcher.wait_for_events(Duration::from_secs(2)) {
+            let _ = s.apply_file_watcher_events(&mut tx);
+            s.doc_io_worker.flush();
+            let _ = s.apply_completed_document_io(&mut tx);
+            s.folder_scan_worker.flush();
+            let _ = s.apply_completed_folder_scans();
+        }
+        assert_eq!(
+            s.folder_scan_worker.jobs_completed(),
+            folder_jobs_after_manual_save,
+            "watcher event from self-save of existing file must not trigger folder tree scan"
+        );
+        let saved_doc = s
+            .tabs
+            .iter()
+            .find(|t| t.id == dirty_tab_id)
+            .and_then(|t| t.as_document())
+            .expect("saved doc");
+        assert!(
+            saved_doc.notice.is_none(),
+            "self-save must not trigger ExternalChange notice"
+        );
+        assert!(!saved_doc.is_dirty());
+
+        // 4. New file created in watched folder root triggers folder tree refresh.
+        let new_file = dir.path().join("added-externally.md");
+        std::fs::write(&new_file, "# New\n").expect("create new file");
+        assert!(
+            s.file_watcher.wait_for_events(Duration::from_secs(3)),
+            "watcher should emit debounced event when a file is created in watched folder root"
+        );
+        assert!(s.apply_file_watcher_events(&mut tx));
+        s.folder_scan_worker.flush();
+        assert!(s.apply_completed_folder_scans());
+        assert!(
+            s.folder_tree
+                .flat_rows
+                .iter()
+                .any(|row| row.path == new_file),
+            "folder tree should refresh and include newly created file"
+        );
+
+        // 5. External deletion of a listed file triggers folder tree refresh.
+        std::fs::remove_file(&new_file).expect("remove externally created file");
+        assert!(
+            s.file_watcher.wait_for_events(Duration::from_secs(3)),
+            "watcher should emit debounced event when a file is removed from watched folder root"
+        );
+        assert!(s.apply_file_watcher_events(&mut tx));
+        s.folder_scan_worker.flush();
+        assert!(s.apply_completed_folder_scans());
+        assert!(
+            !s.folder_tree
+                .flat_rows
+                .iter()
+                .any(|row| row.path == new_file),
+            "folder tree should refresh and remove deleted file"
+        );
+    }
+
+    #[test]
+    fn auto_save_with_visible_files_sidebar_skips_folder_tree_scan_after_watcher_debounce() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        let doc_path = dir.path().join("notes.md");
+        std::fs::write(&doc_path, "# Notes\n").expect("seed doc");
+
+        let mut state = State::default();
+        state.apply_loaded_config(cfg_path, settings::ConfigLoadOutcome::Missing, None);
+        state.set_auto_save_enabled(true);
+        state.set_auto_save_interval_secs(30);
+        state.open_folder(dir.path());
+        state.folder_scan_worker.flush();
+        assert!(state.apply_completed_folder_scans());
+        load_file(&mut state, &doc_path);
+        state.folder_scan_worker.flush();
+        let _ = state.apply_completed_folder_scans();
+        assert!(
+            state.file_watcher.wait_synced(Duration::from_secs(3)),
+            "file watcher should sync watches before auto-save"
+        );
+
+        let baseline_jobs = state.folder_scan_worker.jobs_completed();
+        let mut tx = Tx::default();
+        state.sidebar_open = true;
+        state.sidebar_mode = crate::folder_tree::SidebarMode::Files;
+
+        if let Some(doc) = state.active_document_mut() {
+            doc.switch_to_source();
+            doc.insert_source_text("\nAuto-save edit.", true);
+            assert!(doc.is_dirty());
+        }
+        poll_app(&mut state, 10.0, &mut tx);
+        poll_app(&mut state, 41.0, &mut tx);
+        state.doc_save_worker.flush();
+        poll_app(&mut state, 41.5, &mut tx);
+        assert!(
+            !state.active_document().unwrap().is_dirty(),
+            "auto-save should complete cleanly"
+        );
+
+        // Explicitly wait for the debounced OS watcher events from the atomic auto-save
+        // (and config write) to flush, reproducing slower filesystems/CI runners.
+        assert!(
+            state.file_watcher.wait_for_events(Duration::from_secs(3)),
+            "watcher should emit debounced events after auto-save write"
+        );
+        poll_app(&mut state, 42.0, &mut tx);
+        state.doc_io_worker.flush();
+        poll_app(&mut state, 42.1, &mut tx);
+        state.folder_scan_worker.flush();
+
+        assert_eq!(
+            state.folder_scan_worker.jobs_completed(),
+            baseline_jobs,
+            "debounced watcher events from auto-save and config writes must enqueue zero folder scan jobs"
+        );
+        assert!(
+            state.active_document().unwrap().notice.is_none(),
+            "auto-save self-write must not trigger ExternalChange notice"
         );
     }
 }
