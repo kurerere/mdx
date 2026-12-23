@@ -6,8 +6,8 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rune::{
-    Align, ClipboardContent, Cx, El, Icon, Key, KeyEvent, Mark, ScrollSpec, Side, TextEdit, Tx,
-    col, el, icon, row, text, text_input,
+    Align, ClipboardContent, Cx, El, Icon, Key, KeyEvent, Mark, MarkRange, ScrollSpec, Side,
+    TextEdit, Tx, col, el, icon, row, text, text_input,
 };
 use rune_kit::{Kit, ScrollBar};
 
@@ -34,7 +34,7 @@ struct CachedLinkOpen {
     active_doc_path: Option<PathBuf>,
     workspace_root: Option<PathBuf>,
     link_index_rev: u64,
-    can_open: bool,
+    error: Option<crate::document::LinkTargetError>,
 }
 
 #[derive(Clone, Debug)]
@@ -43,6 +43,7 @@ pub(crate) struct LinkPopoverState {
     pub(crate) table_cell: Option<(usize, usize)>,
     pub(crate) range: Range<usize>,
     pub(crate) url_edit: TextEdit,
+    pub(crate) has_existing_link: bool,
     pub(crate) is_wikilink: bool,
     cached_can_open: RefCell<Option<CachedLinkOpen>>,
 }
@@ -53,6 +54,7 @@ impl LinkPopoverState {
         table_cell: Option<(usize, usize)>,
         range: Range<usize>,
         url_edit: TextEdit,
+        has_existing_link: bool,
         is_wikilink: bool,
     ) -> Self {
         Self {
@@ -60,6 +62,7 @@ impl LinkPopoverState {
             table_cell,
             range,
             url_edit,
+            has_existing_link,
             is_wikilink,
             cached_can_open: RefCell::new(None),
         }
@@ -82,14 +85,14 @@ impl LinkPopoverState {
         trimmed.to_owned()
     }
 
-    pub(crate) fn can_open_in_workspace(
+    pub(crate) fn link_error_in_workspace(
         &self,
         active_doc_path: Option<&Path>,
         workspace_root: Option<&Path>,
         workspace_root_canonical: Option<&Path>,
         workspace_notes: &[crate::wikilink::WorkspaceNote],
         link_index_rev: u64,
-    ) -> bool {
+    ) -> Option<crate::document::LinkTargetError> {
         let effective = self.effective_url();
         if let Some(cached) = self.cached_can_open.borrow().as_ref()
             && cached.raw_url == effective
@@ -97,24 +100,31 @@ impl LinkPopoverState {
             && cached.workspace_root.as_deref() == workspace_root
             && cached.link_index_rev == link_index_rev
         {
-            return cached.can_open;
+            return cached.error.clone();
         }
-        let can_open = crate::document::resolve_link_target_in_workspace(
+        let error = crate::document::resolve_link_target_in_workspace_result(
             &effective,
             active_doc_path,
             workspace_root,
             workspace_root_canonical,
             workspace_notes,
         )
-        .is_some();
+        .err();
         *self.cached_can_open.borrow_mut() = Some(CachedLinkOpen {
             raw_url: effective,
             active_doc_path: active_doc_path.map(Path::to_path_buf),
             workspace_root: workspace_root.map(Path::to_path_buf),
             link_index_rev,
-            can_open,
+            error: error.clone(),
         });
-        can_open
+        error
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn can_open(&self, active_doc_path: Option<&Path>) -> bool {
+        self.link_error_in_workspace(active_doc_path, None, None, &[], 0)
+            .is_none()
     }
 }
 
@@ -162,6 +172,226 @@ pub(crate) fn selection_range(edit: &TextEdit) -> Option<Range<usize>> {
     let lo = edit.anchor.min(edit.focus).min(edit.text.len());
     let hi = edit.anchor.max(edit.focus).min(edit.text.len());
     (lo < hi && edit.text.is_char_boundary(lo) && edit.text.is_char_boundary(hi)).then_some(lo..hi)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AutoPairOutcome {
+    NotHandled,
+    InsertedPair,
+    WrappedSelection,
+    SkippedClosing(char),
+}
+
+pub(crate) fn single_char_text(txt: &str) -> Option<char> {
+    let mut chars = txt.chars();
+    let ch = chars.next()?;
+    chars.next().is_none().then_some(ch)
+}
+
+pub(crate) fn closing_delimiter_for(open: char) -> Option<char> {
+    match open {
+        '(' => Some(')'),
+        '[' => Some(']'),
+        '{' => Some('}'),
+        '"' => Some('"'),
+        '\'' => Some('\''),
+        '*' => Some('*'),
+        '_' => Some('_'),
+        '`' => Some('`'),
+        '$' => Some('$'),
+        '~' => Some('~'),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_auto_pair_closing(ch: char) -> bool {
+    matches!(
+        ch,
+        ')' | ']' | '}' | '"' | '\'' | '*' | '_' | '`' | '$' | '~'
+    )
+}
+
+pub(crate) fn is_auto_pair_char(ch: char) -> bool {
+    closing_delimiter_for(ch).is_some() || is_auto_pair_closing(ch)
+}
+
+pub(crate) fn is_markdown_delimiter(ch: char) -> bool {
+    matches!(ch, '*' | '_' | '`' | '$' | '~')
+}
+
+fn remap_marks_for_insert(edit: &mut TextEdit, pos: usize, delta: usize) {
+    if delta == 0 || edit.marks().is_empty() {
+        return;
+    }
+    let mut marks = Vec::with_capacity(edit.marks().len());
+    for m in edit.marks() {
+        let s = if m.start >= pos {
+            m.start + delta
+        } else {
+            m.start
+        };
+        let e = if m.end > pos { m.end + delta } else { m.end };
+        if s < e {
+            marks.push(MarkRange::new(s..e, m.mark.clone()));
+        }
+    }
+    edit.set_marks(marks);
+}
+
+fn remap_marks_for_wrap(
+    edit: &mut TextEdit,
+    lo: usize,
+    hi: usize,
+    open_len: usize,
+    close_len: usize,
+) {
+    if edit.marks().is_empty() {
+        return;
+    }
+    let total = open_len + close_len;
+    let mut marks = Vec::with_capacity(edit.marks().len());
+    for m in edit.marks() {
+        let s = if m.start < lo {
+            m.start
+        } else if m.start < hi {
+            m.start + open_len
+        } else {
+            m.start + total
+        };
+        let e = if m.end <= lo {
+            m.end
+        } else if m.end <= hi {
+            m.end + open_len
+        } else {
+            m.end + total
+        };
+        if s < e {
+            marks.push(MarkRange::new(s..e, m.mark.clone()));
+        }
+    }
+    edit.set_marks(marks);
+}
+
+fn remap_marks_for_delete(edit: &mut TextEdit, del_start: usize, del_end: usize) {
+    if del_start >= del_end || edit.marks().is_empty() {
+        return;
+    }
+    let del_len = del_end - del_start;
+    let map_pos = |p: usize| -> usize {
+        if p <= del_start {
+            p
+        } else if p <= del_end {
+            del_start
+        } else {
+            p - del_len
+        }
+    };
+    let mut marks = Vec::with_capacity(edit.marks().len());
+    for m in edit.marks() {
+        let s = map_pos(m.start);
+        let e = map_pos(m.end);
+        if s < e {
+            marks.push(MarkRange::new(s..e, m.mark.clone()));
+        }
+    }
+    edit.set_marks(marks);
+}
+
+pub(crate) fn apply_auto_pair_text(edit: &mut TextEdit, ch: char) -> AutoPairOutcome {
+    if edit.is_composing() {
+        return AutoPairOutcome::NotHandled;
+    }
+    let len = edit.text.len();
+    let reversed = edit.anchor > edit.focus;
+    let lo = edit
+        .text
+        .floor_char_boundary(edit.anchor.min(edit.focus).min(len));
+    let hi = edit
+        .text
+        .ceil_char_boundary(edit.anchor.max(edit.focus).min(len));
+
+    if lo < hi {
+        let Some(close) = closing_delimiter_for(ch) else {
+            return AutoPairOutcome::NotHandled;
+        };
+        let open_len = ch.len_utf8();
+        let close_len = close.len_utf8();
+        let selected = edit.text[lo..hi].to_owned();
+        let mut replacement = String::with_capacity(open_len + selected.len() + close_len);
+        replacement.push(ch);
+        replacement.push_str(&selected);
+        replacement.push(close);
+        edit.text.replace_range(lo..hi, &replacement);
+        remap_marks_for_wrap(edit, lo, hi, open_len, close_len);
+        let new_lo = lo + open_len;
+        let new_hi = hi + open_len;
+        if reversed {
+            edit.set_selection(new_hi, new_lo);
+        } else {
+            edit.set_selection(new_lo, new_hi);
+        }
+        return AutoPairOutcome::WrappedSelection;
+    }
+
+    let pos = lo;
+    if is_auto_pair_closing(ch) && edit.text[pos..].starts_with(ch) {
+        edit.set_caret(pos + ch.len_utf8());
+        return AutoPairOutcome::SkippedClosing(ch);
+    }
+
+    let Some(close) = closing_delimiter_for(ch) else {
+        return AutoPairOutcome::NotHandled;
+    };
+
+    if matches!(ch, '\'' | '_')
+        && edit.text[..pos]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric)
+    {
+        return AutoPairOutcome::NotHandled;
+    }
+
+    let open_len = ch.len_utf8();
+    let mut pair = String::with_capacity(open_len + close.len_utf8());
+    pair.push(ch);
+    pair.push(close);
+    edit.text.replace_range(pos..pos, &pair);
+    remap_marks_for_insert(edit, pos, pair.len());
+    edit.set_caret(pos + open_len);
+    AutoPairOutcome::InsertedPair
+}
+
+pub(crate) fn apply_auto_pair_backspace(edit: &mut TextEdit) -> bool {
+    if edit.is_composing() {
+        return false;
+    }
+    let len = edit.text.len();
+    let lo = edit
+        .text
+        .floor_char_boundary(edit.anchor.min(edit.focus).min(len));
+    let hi = edit
+        .text
+        .ceil_char_boundary(edit.anchor.max(edit.focus).min(len));
+    if lo != hi || lo == 0 || lo >= len {
+        return false;
+    }
+    let pos = lo;
+    let Some(prev_ch) = edit.text[..pos].chars().next_back() else {
+        return false;
+    };
+    let Some(next_ch) = edit.text[pos..].chars().next() else {
+        return false;
+    };
+    if closing_delimiter_for(prev_ch) != Some(next_ch) {
+        return false;
+    }
+    let del_start = pos - prev_ch.len_utf8();
+    let del_end = pos + next_ch.len_utf8();
+    edit.text.replace_range(del_start..del_end, "");
+    remap_marks_for_delete(edit, del_start, del_end);
+    edit.set_caret(del_start);
+    true
 }
 
 pub(crate) fn apply_rich_format(edit: &mut TextEdit, fmt: InlineFormat) -> bool {
@@ -226,14 +456,9 @@ fn is_wrapped_inside(selected: &str, delim: &str) -> bool {
 }
 
 pub(crate) fn apply_source_format(edit: &mut TextEdit, fmt: InlineFormat) -> bool {
-    let len = edit.text.len();
     let reversed = edit.anchor > edit.focus;
-    let lo = edit
-        .text
-        .floor_char_boundary(edit.anchor.min(edit.focus).min(len));
-    let hi = edit
-        .text
-        .ceil_char_boundary(edit.anchor.max(edit.focus).min(len));
+    let lo = edit.text.floor_char_boundary(edit.anchor.min(edit.focus));
+    let hi = edit.text.ceil_char_boundary(edit.anchor.max(edit.focus));
 
     if fmt == InlineFormat::Link {
         if lo < hi {
@@ -308,14 +533,13 @@ pub(crate) fn apply_source_format(edit: &mut TextEdit, fmt: InlineFormat) -> boo
 
 pub(crate) fn indent_source_lines(edit: &mut TextEdit, outdent: bool) -> bool {
     let len = edit.text.len();
-    let anchor_pos = edit.text.floor_char_boundary(edit.anchor.min(len));
-    let focus_pos = edit.text.floor_char_boundary(edit.focus.min(len));
+    let anchor_pos = edit.text.floor_char_boundary(edit.anchor);
+    let focus_pos = edit.text.floor_char_boundary(edit.focus);
     let lo = anchor_pos.min(focus_pos);
     let hi = if anchor_pos == focus_pos {
         lo
     } else {
-        edit.text
-            .ceil_char_boundary(edit.anchor.max(edit.focus).min(len))
+        edit.text.ceil_char_boundary(edit.anchor.max(edit.focus))
     };
 
     let block_start = edit.text[..lo].rfind('\n').map_or(0, |nl| nl + 1);
@@ -766,15 +990,12 @@ pub(crate) enum SmartPasteOutcome {
         image: rune::clipboard::ClipboardImage,
         doc_path: Option<PathBuf>,
     },
-    #[allow(dead_code)]
-    RequiresSavedDocument,
 }
 
 pub(crate) fn handle_smart_paste(
     edit: &mut TextEdit,
     content: &ClipboardContent,
     doc_path: Option<&Path>,
-    _lang: Language,
 ) -> SmartPasteOutcome {
     if !content.files().is_empty() {
         let imgs: Vec<String> = content
@@ -829,7 +1050,6 @@ pub(crate) fn handle_source_smart_paste(
     edit: &mut TextEdit,
     content: &ClipboardContent,
     doc_path: Option<&Path>,
-    _lang: Language,
 ) -> SmartPasteOutcome {
     if !content.files().is_empty() {
         let imgs: Vec<String> = content
@@ -855,13 +1075,8 @@ pub(crate) fn handle_source_smart_paste(
 
     let raw = content.text();
     if !raw.is_empty() {
-        let len = edit.text.len();
-        let lo = edit
-            .text
-            .floor_char_boundary(edit.anchor.min(edit.focus).min(len));
-        let hi = edit
-            .text
-            .ceil_char_boundary(edit.anchor.max(edit.focus).min(len));
+        let lo = edit.text.floor_char_boundary(edit.anchor.min(edit.focus));
+        let hi = edit.text.ceil_char_boundary(edit.anchor.max(edit.focus));
         if lo < hi && is_http_url(raw) {
             let trimmed = raw.trim();
             let selected = &edit.text[lo..hi];
@@ -1010,7 +1225,6 @@ pub(crate) fn handle_rich_target_paste(
     content: &ClipboardContent,
     tx: &mut Tx,
 ) -> bool {
-    let lang = s.appearance.language;
     let tab_id = s.active_tab().id;
     let doc_path = s
         .active_document()
@@ -1026,7 +1240,7 @@ pub(crate) fn handle_rich_target_paste(
         };
         let insert_offset = edit.anchor.min(edit.focus).min(edit.text.len());
         (
-            handle_smart_paste(edit, content, doc_path.as_deref(), lang),
+            handle_smart_paste(edit, content, doc_path.as_deref()),
             insert_offset,
         )
     };
@@ -1070,12 +1284,6 @@ pub(crate) fn handle_rich_target_paste(
                 },
                 tx,
             );
-            true
-        }
-        SmartPasteOutcome::RequiresSavedDocument => {
-            s.push_error(crate::error::AppError::paste_image_requires_saved_doc(
-                tab_id,
-            ));
             true
         }
     }
@@ -1125,7 +1333,14 @@ const BLOCK_TYPE_CHOICES: &[(&str, &str, RichBlockKind)] = &[
             checked: false,
         },
     ),
-    ("quote", "❝", RichBlockKind::Quote { heading: None }),
+    (
+        "quote",
+        "❝",
+        RichBlockKind::Quote {
+            heading: None,
+            alert: None,
+        },
+    ),
 ];
 
 pub(crate) fn format_block_choice_key_for_kind(rich_kind: RichBlockKind) -> &'static str {
@@ -1500,6 +1715,9 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
         crate::ui::scaled_width(k, 210.0).min((win_w - reserved_w).max(160.0))
     };
 
+    let max_overlay_w = (win_w - 32.0).max(180.0);
+    let mut link_hint_visible = false;
+
     if let Some(lp) = &doc.link_popover {
         let input_bg = k.alpha(c.text_base, if k.dark { 0.08 } else { 0.04 });
         let url_field = crate::ui::scaled_row_height(
@@ -1575,13 +1793,14 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             },
         );
 
-        let can_open = lp.can_open_in_workspace(
+        let link_error = lp.link_error_in_workspace(
             doc.path(),
             s.folder_tree.root.as_deref(),
             s.folder_tree.root_canonical.as_deref(),
             &s.folder_tree.link_index.notes,
             s.folder_tree.link_index.rev,
         );
+        let can_open = link_error.is_none();
         let mut open_row = crate::ui::scaled_row_height(row().key("link-open"), k, 26.0, 3.0)
             .px(8.0)
             .center()
@@ -1610,41 +1829,73 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             },
         );
 
-        let remove_btn = crate::ui::accessible_button(
-            crate::ui::scaled_row_height(row().key("link-remove"), k, 26.0, 3.0)
-                .px(8.0)
-                .center()
-                .radius(6.0)
-                .hover(c.hover)
-                .press(c.pressed)
-                .child(
-                    text(t.remove)
-                        .font(k.ty.ui_compact)
-                        .color(c.text_muted)
-                        .a11y_hidden(),
-                ),
-            t.remove,
-            true,
-            k,
-            |s: &mut State, tx: &mut Tx| {
-                if let Some(doc) = s.active_document_mut() {
-                    doc.remove_link_popover(tx);
-                }
-            },
-        );
-
-        let pop_card = row()
-            .key("link-popover")
-            .padding(6.0)
+        let mut controls_row = row()
             .gap(6.0)
             .center_y()
+            .child(url_field)
+            .child(apply_btn)
+            .child(open_btn);
+
+        if lp.has_existing_link {
+            let remove_btn = crate::ui::accessible_button(
+                crate::ui::scaled_row_height(row().key("link-remove"), k, 26.0, 3.0)
+                    .px(8.0)
+                    .center()
+                    .radius(6.0)
+                    .hover(c.hover)
+                    .press(c.pressed)
+                    .child(
+                        text(t.remove)
+                            .font(k.ty.ui_compact)
+                            .color(c.text_muted)
+                            .a11y_hidden(),
+                    ),
+                t.remove,
+                true,
+                k,
+                |s: &mut State, tx: &mut Tx| {
+                    if let Some(doc) = s.active_document_mut() {
+                        doc.remove_link_popover(tx);
+                    }
+                },
+            );
+            controls_row = controls_row.child(remove_btn);
+        }
+
+        let mut pop_card = col()
+            .key("link-popover")
+            .max_w(max_overlay_w)
+            .padding(6.0)
+            .gap(4.0)
             .radius(9.0)
             .fill(c.bg_base)
             .border(1.0, hairline)
-            .child(url_field)
-            .child(apply_btn)
-            .child(open_btn)
-            .child(remove_btn);
+            .child(controls_row);
+
+        if let Some(err) = link_error
+            && err != crate::document::LinkTargetError::Empty
+        {
+            link_hint_visible = true;
+            let hint_msg = crate::i18n::link_target_error_message(s.appearance.language, &err);
+            let hint_max_w = (link_input_w + crate::ui::scaled_width(k, 160.0))
+                .min((max_overlay_w - 12.0).max(160.0));
+            pop_card = pop_card.child(crate::ui::status_region(
+                row()
+                    .key("link-url-hint")
+                    .label(hint_msg.clone())
+                    .max_w(hint_max_w)
+                    .px(2.0)
+                    .child(
+                        text(hint_msg)
+                            .font(crate::ui::scaled_text_style(k, 11.5, 400.0, 15.0))
+                            .color(c.warning.fg)
+                            .wrap()
+                            .max_w(hint_max_w - 4.0)
+                            .a11y_hidden(),
+                    ),
+            ));
+        }
+
         stack = stack.child(k.elevate(pop_card, &k.elevation.overlay));
     }
 
@@ -1653,7 +1904,6 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
         && caret[3] > 0.0
     {
         let bar_h = crate::ui::scaled_height(k, 26.0) + 12.0;
-        let max_overlay_w = (win_w - 32.0).max(180.0);
         let bar_w: f32 =
             crate::ui::scaled_width(k, if rich_kind.is_some() { 230.0 } else { 180.0 })
                 .min(max_overlay_w);
@@ -1665,7 +1915,12 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
         let est_h = if doc.format_block_picker && rich_kind.is_some() {
             bar_h + 6.0 + 264.0
         } else if doc.link_popover.is_some() {
-            bar_h + 6.0 + crate::ui::scaled_height(k, 26.0) + 14.0
+            let hint_h = if link_hint_visible {
+                crate::ui::scaled_height(k, 20.0) + 4.0
+            } else {
+                0.0
+            };
+            bar_h + 6.0 + crate::ui::scaled_height(k, 26.0) + 14.0 + hint_h
         } else {
             bar_h
         };
@@ -1722,7 +1977,6 @@ mod tests {
             &mut link_edit,
             &ClipboardContent::new("https://docs.rs/mdx"),
             None,
-            Language::Zh,
         );
         assert_eq!(outcome, SmartPasteOutcome::Applied);
         assert_eq!(link_edit.text, "read docs here");
@@ -1739,7 +1993,6 @@ mod tests {
             &mut img_edit,
             &ClipboardContent::new(pasted_text),
             Some(&doc_path),
-            Language::Zh,
         );
         assert_eq!(outcome, SmartPasteOutcome::Applied);
         assert_eq!(
@@ -1749,7 +2002,7 @@ mod tests {
 
         let mut html_edit = edit_with_selection("", 0..0);
         let html_clip = ClipboardContent::new("hi bold").with_html("<p>hi <b>bold</b></p>");
-        let outcome = handle_smart_paste(&mut html_edit, &html_clip, None, Language::Zh);
+        let outcome = handle_smart_paste(&mut html_edit, &html_clip, None);
         assert_eq!(outcome, SmartPasteOutcome::Applied);
         assert_eq!(serialize_inline_markdown(&html_edit), "hi **bold**");
     }
@@ -1768,7 +2021,6 @@ mod tests {
             &mut edit,
             &ClipboardContent::new("").with_image(clip_img.clone()),
             None,
-            Language::Zh,
         );
         assert_eq!(
             outcome,
@@ -1784,7 +2036,6 @@ mod tests {
             &mut edit,
             &ClipboardContent::new("").with_files([file_img]),
             Some(&doc_path),
-            Language::Zh,
         );
         assert_eq!(outcome, SmartPasteOutcome::Applied);
         assert_eq!(edit.text, "![logo](img/logo.svg)");
@@ -1806,7 +2057,6 @@ mod tests {
             &mut edit,
             &ClipboardContent::new("").with_image(clip_img.clone()),
             Some(&doc_path),
-            Language::En,
         );
         assert_eq!(
             outcome,
@@ -1981,7 +2231,6 @@ mod tests {
             &mut url_edit,
             &ClipboardContent::new("https://docs.rs/mdx"),
             None,
-            Language::En,
         );
         assert_eq!(outcome, SmartPasteOutcome::Applied);
         assert_eq!(url_edit.text, "read [docs](https://docs.rs/mdx) here");
@@ -1994,7 +2243,7 @@ mod tests {
         let mut html_edit = source_edit_with_selection("", 0, 0);
         let html_clip = ClipboardContent::new("hi bold").with_html("<p>hi <b>bold</b></p>");
         assert_eq!(
-            handle_source_smart_paste(&mut html_edit, &html_clip, None, Language::En),
+            handle_source_smart_paste(&mut html_edit, &html_clip, None),
             SmartPasteOutcome::NotHandled
         );
         assert_eq!(html_edit.text, "");
@@ -2007,10 +2256,191 @@ mod tests {
                 &mut img_edit,
                 &ClipboardContent::new("").with_files([file_img]),
                 Some(&doc_path),
-                Language::En,
             ),
             SmartPasteOutcome::Applied
         );
         assert_eq!(img_edit.text, "![logo](img/logo.svg)");
+    }
+
+    #[test]
+    fn auto_pair_inserts_pairs_skips_closing_and_deletes_empty_pairs() {
+        for (open, close) in [
+            ('(', ')'),
+            ('[', ']'),
+            ('{', '}'),
+            ('"', '"'),
+            ('\'', '\''),
+            ('*', '*'),
+            ('_', '_'),
+            ('`', '`'),
+            ('$', '$'),
+            ('~', '~'),
+        ] {
+            let mut edit = source_edit_with_selection("", 0, 0);
+            assert_eq!(
+                apply_auto_pair_text(&mut edit, open),
+                AutoPairOutcome::InsertedPair
+            );
+            assert_eq!(edit.text, format!("{open}{close}"));
+            assert_eq!((edit.anchor, edit.focus), (1, 1));
+
+            // Backspace inside empty pair deletes both characters.
+            assert!(apply_auto_pair_backspace(&mut edit));
+            assert_eq!(edit.text, "");
+            assert_eq!((edit.anchor, edit.focus), (0, 0));
+
+            // Re-insert pair, type inner text, then skip over closing delimiter.
+            assert_eq!(
+                apply_auto_pair_text(&mut edit, open),
+                AutoPairOutcome::InsertedPair
+            );
+            edit.text.insert_str(1, "abc");
+            edit.set_caret(4);
+            assert_eq!(
+                apply_auto_pair_text(&mut edit, close),
+                AutoPairOutcome::SkippedClosing(close)
+            );
+            assert_eq!(edit.text, format!("{open}abc{close}"));
+            assert_eq!((edit.anchor, edit.focus), (5, 5));
+        }
+
+        // Backspace does not delete mismatched or non-empty pairs.
+        let mut mismatched = source_edit_with_selection("(]", 1, 1);
+        assert!(!apply_auto_pair_backspace(&mut mismatched));
+        assert_eq!(mismatched.text, "(]");
+
+        let mut at_start = source_edit_with_selection("()", 0, 0);
+        assert!(!apply_auto_pair_backspace(&mut at_start));
+        let mut at_end = source_edit_with_selection("()", 2, 2);
+        assert!(!apply_auto_pair_backspace(&mut at_end));
+    }
+
+    #[test]
+    fn auto_pair_wraps_selection_and_handles_multibyte_utf8() {
+        let mut forward = source_edit_with_selection("hello world!", 6, 11);
+        assert_eq!(
+            apply_auto_pair_text(&mut forward, '('),
+            AutoPairOutcome::WrappedSelection
+        );
+        assert_eq!(forward.text, "hello (world)!");
+        assert_eq!((forward.anchor, forward.focus), (7, 12));
+        assert_eq!(&forward.text[forward.anchor..forward.focus], "world");
+
+        // Reversed selection preserves direction and works on multibyte UTF-8.
+        let mut utf8 = source_edit_with_selection("你好 世界！", 13, 7);
+        assert_eq!(
+            apply_auto_pair_text(&mut utf8, '['),
+            AutoPairOutcome::WrappedSelection
+        );
+        assert_eq!(utf8.text, "你好 [世界]！");
+        assert_eq!((utf8.anchor, utf8.focus), (14, 8));
+        assert_eq!(&utf8.text[utf8.focus..utf8.anchor], "世界");
+
+        // Non-opening character over selection is not handled.
+        let mut non_open = source_edit_with_selection("hello", 0, 5);
+        assert_eq!(
+            apply_auto_pair_text(&mut non_open, ')'),
+            AutoPairOutcome::NotHandled
+        );
+        assert_eq!(non_open.text, "hello");
+    }
+
+    #[test]
+    fn auto_pair_guards_apostrophe_and_underscore_after_alphanumeric() {
+        let mut contraction = source_edit_with_selection("don", 3, 3);
+        assert_eq!(
+            apply_auto_pair_text(&mut contraction, '\''),
+            AutoPairOutcome::NotHandled
+        );
+        assert_eq!(contraction.text, "don");
+
+        let mut snake = source_edit_with_selection("snake", 5, 5);
+        assert_eq!(
+            apply_auto_pair_text(&mut snake, '_'),
+            AutoPairOutcome::NotHandled
+        );
+        assert_eq!(snake.text, "snake");
+
+        // Closing skip-over still works after alphanumeric when closing delimiter is adjacent.
+        let mut quoted = source_edit_with_selection("'don'", 4, 4);
+        assert_eq!(
+            apply_auto_pair_text(&mut quoted, '\''),
+            AutoPairOutcome::SkippedClosing('\'')
+        );
+        assert_eq!((quoted.anchor, quoted.focus), (5, 5));
+
+        let mut italic_under = source_edit_with_selection("_word_", 5, 5);
+        assert_eq!(
+            apply_auto_pair_text(&mut italic_under, '_'),
+            AutoPairOutcome::SkippedClosing('_')
+        );
+        assert_eq!((italic_under.anchor, italic_under.focus), (6, 6));
+    }
+
+    #[test]
+    fn auto_pair_preserves_rich_marks_on_insert_wrap_and_backspace() {
+        let mut edit = TextEdit::new("aa bb cc");
+        edit.set_marks(vec![
+            MarkRange::new(0..2, Mark::Bold),
+            MarkRange::new(3..5, Mark::Italic),
+            MarkRange::new(6..8, Mark::Strike),
+        ]);
+
+        // Wrap middle marked word "bb".
+        edit.set_selection(3, 5);
+        assert_eq!(
+            apply_auto_pair_text(&mut edit, '('),
+            AutoPairOutcome::WrappedSelection
+        );
+        assert_eq!(edit.text, "aa (bb) cc");
+        assert_eq!(
+            edit.marks(),
+            &[
+                MarkRange::new(0..2, Mark::Bold),
+                MarkRange::new(4..6, Mark::Italic),
+                MarkRange::new(8..10, Mark::Strike),
+            ]
+        );
+
+        // Insert an empty pair between "aa" and "(bb)" at offset 3.
+        edit.set_caret(3);
+        assert_eq!(
+            apply_auto_pair_text(&mut edit, '['),
+            AutoPairOutcome::InsertedPair
+        );
+        assert_eq!(edit.text, "aa [](bb) cc");
+        assert_eq!(
+            edit.marks(),
+            &[
+                MarkRange::new(0..2, Mark::Bold),
+                MarkRange::new(6..8, Mark::Italic),
+                MarkRange::new(10..12, Mark::Strike),
+            ]
+        );
+
+        // Backspace deletes the empty "[]" pair and shifts marks back.
+        assert!(apply_auto_pair_backspace(&mut edit));
+        assert_eq!(edit.text, "aa (bb) cc");
+        assert_eq!(
+            edit.marks(),
+            &[
+                MarkRange::new(0..2, Mark::Bold),
+                MarkRange::new(4..6, Mark::Italic),
+                MarkRange::new(8..10, Mark::Strike),
+            ]
+        );
+    }
+
+    #[test]
+    fn auto_pair_bypasses_when_ime_preedit_is_active() {
+        let mut edit = source_edit_with_selection("()", 1, 1);
+        edit.ime(&rune::Ime::Preedit("ni".into(), None, Vec::new()));
+        assert!(edit.is_composing());
+        assert_eq!(
+            apply_auto_pair_text(&mut edit, '('),
+            AutoPairOutcome::NotHandled
+        );
+        assert!(!apply_auto_pair_backspace(&mut edit));
+        assert_eq!(edit.text, "()");
     }
 }

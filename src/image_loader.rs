@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use rune::{Image, ImageCache, ImageLimits};
 
 use crate::app::State;
+use crate::http_redirect::{self, RedirectError};
 
 pub(crate) const DEFAULT_IMAGE_BLOCK_HEIGHT: f32 = 220.0;
 pub(crate) const IMAGE_ERROR_CARD_HEIGHT: f32 = 88.0;
@@ -1005,124 +1006,27 @@ fn build_remote_agent(policy: &RemoteImagePolicy) -> ureq::Agent {
     )
 }
 
-fn is_redirect_status(status: u16) -> bool {
-    matches!(status, 301 | 302 | 303 | 307 | 308)
-}
-
-fn normalize_url_path(path: &str) -> String {
-    let trailing_slash = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
-    let mut segments: Vec<&str> = Vec::new();
-    for seg in path.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                segments.pop();
-            }
-            other => segments.push(other),
-        }
-    }
-    let mut normalized = format!("/{}", segments.join("/"));
-    if trailing_slash && !normalized.ends_with('/') {
-        normalized.push('/');
-    }
-    normalized
-}
-
-fn resolve_redirect_url(current_url: &str, location: &str) -> Result<String, ImageLoadError> {
-    let raw_location = location.trim();
-    let without_fragment = raw_location
-        .split_once('#')
-        .map_or(raw_location, |(before, _)| before)
-        .trim();
-    if without_fragment.is_empty() {
-        return Err(ImageLoadError::InvalidUrl(
-            "empty redirect Location header".to_owned(),
-        ));
-    }
-
-    let current_without_fragment = current_url
-        .trim()
-        .split_once('#')
-        .map_or(current_url.trim(), |(before, _)| before);
-    let current_uri: ureq::http::Uri = current_without_fragment
-        .parse::<ureq::http::Uri>()
-        .map_err(|e| ImageLoadError::InvalidUrl(e.to_string()))?;
-    let current_scheme = current_uri
-        .scheme_str()
-        .ok_or_else(|| ImageLoadError::InvalidUrl("missing scheme".to_owned()))?;
-    let current_authority = current_uri
-        .authority()
-        .ok_or_else(|| ImageLoadError::InvalidUrl("missing authority".to_owned()))?;
-
-    if let Some(rest) = without_fragment.strip_prefix("//") {
-        return Ok(format!("{current_scheme}://{rest}"));
-    }
-
-    if let Ok(parsed) = without_fragment.parse::<ureq::http::Uri>()
-        && parsed.scheme().is_some()
-    {
-        return Ok(without_fragment.to_owned());
-    }
-
-    if without_fragment.starts_with('/') {
-        return Ok(format!(
-            "{current_scheme}://{current_authority}{without_fragment}"
-        ));
-    }
-
-    if without_fragment.starts_with('?') {
-        return Ok(format!(
-            "{current_scheme}://{current_authority}{}{without_fragment}",
-            current_uri.path()
-        ));
-    }
-
-    let (rel_path, rel_query) = match without_fragment.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
-        None => (without_fragment, None),
-    };
-    let current_path = current_uri.path();
-    let base_dir = match current_path.rfind('/') {
-        Some(idx) => &current_path[..=idx],
-        None => "/",
-    };
-    let merged = normalize_url_path(&format!("{base_dir}{rel_path}"));
-    match rel_query {
-        Some(q) => Ok(format!(
-            "{current_scheme}://{current_authority}{merged}?{q}"
-        )),
-        None => Ok(format!("{current_scheme}://{current_authority}{merged}")),
-    }
-}
-
 fn follow_validated_image_redirects_with<T>(
     initial_url: &str,
     policy: &RemoteImagePolicy,
-    mut send: impl FnMut(&str) -> Result<(u16, Option<String>, T), ImageLoadError>,
+    send: impl FnMut(&str) -> Result<(u16, Option<String>, T), ImageLoadError>,
 ) -> Result<T, ImageLoadError> {
-    let mut current_url = initial_url.trim().to_owned();
-    validate_remote_image_url(&current_url, policy)?;
-
-    for hop in 0..=policy.max_redirects {
-        let (status, location, payload) = send(&current_url)?;
-        if !is_redirect_status(status) {
-            return Ok(payload);
-        }
-        if hop == policy.max_redirects {
-            return Err(ImageLoadError::TooManyRedirects {
-                max_redirects: policy.max_redirects,
-            });
-        }
-        let location = location.ok_or_else(|| {
+    http_redirect::follow_validated_redirects_with(
+        initial_url,
+        policy.max_redirects as usize,
+        "image",
+        |url| validate_remote_image_url(url, policy),
+        send,
+    )
+    .map_err(|err| match err {
+        RedirectError::TooManyRedirects { .. } => ImageLoadError::TooManyRedirects {
+            max_redirects: policy.max_redirects,
+        },
+        RedirectError::MissingLocation { status } => {
             ImageLoadError::InvalidUrl(format!("redirect ({status}) missing Location header"))
-        })?;
-        let next_url = resolve_redirect_url(&current_url, &location)?;
-        validate_remote_image_url(&next_url, policy)?;
-        current_url = next_url;
-    }
-
-    Err(ImageLoadError::TooManyRedirects {
-        max_redirects: policy.max_redirects,
+        }
+        RedirectError::InvalidRedirectUrl(msg) => ImageLoadError::InvalidUrl(msg),
+        RedirectError::Caller(err) => err,
     })
 }
 
@@ -1165,19 +1069,8 @@ fn fetch_remote_image_bytes(
             .call()
             .map_err(map_ureq_error)?;
         let status = response.status().as_u16();
-        let location = if is_redirect_status(status) {
-            match response.headers().get("location") {
-                Some(val) => {
-                    let s = val
-                        .to_str()
-                        .map_err(|e| ImageLoadError::InvalidUrl(e.to_string()))?;
-                    Some(s.to_owned())
-                }
-                None => None,
-            }
-        } else {
-            None
-        };
+        let location = http_redirect::extract_redirect_location(status, &response)
+            .map_err(ImageLoadError::InvalidUrl)?;
         Ok((status, location, response))
     })?;
     let mut bytes = Vec::new();
@@ -1353,7 +1246,7 @@ mod tests {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             req_buf.extend_from_slice(&chunk[..n]);
-                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            if req_buf.array_windows().any(|w| w == b"\r\n\r\n") {
                                 break;
                             }
                         }
@@ -1435,7 +1328,7 @@ mod tests {
                 }
                 Ok(n) => {
                     req_buf.extend_from_slice(&chunk[..n]);
-                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    if req_buf.array_windows().any(|w| w == b"\r\n\r\n") {
                         break;
                     }
                 }
