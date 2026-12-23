@@ -3562,6 +3562,8 @@ pub(crate) fn render_block_with_gutter(
             tx.live_only();
             return;
         }
+        let viewport_h = s.window_size.map_or(DEFAULT_WINDOW_SIZE.1, |(_, h)| h);
+        let preview_text_scale = s.effective_text_scale();
         let mut active_height_grew = false;
         let changed = s.active_document_mut().is_some_and(|doc| {
             let prev_rect = doc.block_rects.get(&block_id).copied();
@@ -3582,7 +3584,10 @@ pub(crate) fn render_block_with_gutter(
             if doc_y_changed {
                 doc.block_doc_y.insert(block_id, doc_y);
             }
-            is_heading && doc_y_changed && doc.update_active_heading_from_scroll()
+            let table_window_changed = doc_y_changed
+                && doc.sync_table_window_for_block(block_id, viewport_h, preview_text_scale);
+            (is_heading && doc_y_changed && doc.update_active_heading_from_scroll())
+                || table_window_changed
         });
         if active_height_grew && s.typewriter_mode {
             s.force_typewriter_recenter(tx);
@@ -3736,6 +3741,12 @@ pub(crate) fn markdown_document_with_options(
     let text_scale = k.text_scale();
     let text_scale_bits = text_scale.to_bits();
     let line_height_bits = line_height.to_bits();
+    let viewport_h = layout.viewport_h;
+    let vertical_pad = if layout.typewriter_mode {
+        (layout.viewport_h * 0.5).max(48.0).round()
+    } else {
+        48.0
+    };
 
     col()
         .key("markdown-preview")
@@ -3966,6 +3977,40 @@ pub(crate) fn markdown_document_with_options(
                                     .and_then(|sel| sel.blocks_sel())
                                     .is_some_and(|sel| sel.covers_non_rich(&doc.blocks, idx));
                         let find_sig = doc.find_replace.block_find_sig(block_id);
+                        let (table_viewport, table_window) = match block {
+                            EditorBlock::Table { table, .. }
+                                if table.rows.len() > table::TABLE_VIRTUALIZE_MIN_BODY_ROWS =>
+                            {
+                                let table_top_doc_y =
+                                    doc.block_doc_y.get(&block_id).copied().unwrap_or_else(|| {
+                                        vertical_pad
+                                            + doc
+                                                .cached_row_offsets
+                                                .get(idx)
+                                                .copied()
+                                                .unwrap_or(0.0)
+                                            + top_gap
+                                    });
+                                let mounted_window = doc.table_body_windows.get(&block_id).copied();
+                                let win = table::compute_table_body_window(
+                                    table,
+                                    doc.canvas_y + table_top_doc_y,
+                                    viewport_h,
+                                    text_scale,
+                                    crate::ui::quantize_preview_width(prose_w).min(760.0),
+                                    mounted_window,
+                                );
+                                let vp = table::TableViewport {
+                                    canvas_y: doc.canvas_y,
+                                    viewport_h,
+                                    table_top_doc_y,
+                                    scale: text_scale,
+                                    mounted_window: Some((win.start_r, win.end_r)),
+                                };
+                                (Some(vp), Some((win.start_r, win.end_r)))
+                            }
+                            _ => (None, None),
+                        };
                         #[derive(Hash)]
                         struct RowVersion<E> {
                             block_rev: u64,
@@ -3976,6 +4021,7 @@ pub(crate) fn markdown_document_with_options(
                             edit_sig: E,
                             sel_range: Option<(usize, usize)>,
                             table_sel: selection::TableVisualSelection,
+                            table_window: Option<(usize, usize)>,
                             block_selected: bool,
                             find_sig: u64,
                             prose_key: u32,
@@ -4042,6 +4088,7 @@ pub(crate) fn markdown_document_with_options(
                             edit_sig,
                             sel_range,
                             table_sel,
+                            table_window,
                             block_selected,
                             find_sig,
                             prose_key: row_prose_key,
@@ -4175,7 +4222,15 @@ pub(crate) fn markdown_document_with_options(
                                     )
                                 }
                                 EditorBlock::Table { table, .. } => {
-                                    let find_table = doc.find_replace.table_ranges_for(block_id);
+                                    let find_table = if let Some((start_r, end_r)) = table_window {
+                                        let extra_r = (focused_here && table.active_cell.0 > 0)
+                                            .then_some(table.active_cell.0);
+                                        doc.find_replace.table_ranges_for_rows(
+                                            block_id, start_r, end_r, extra_r,
+                                        )
+                                    } else {
+                                        doc.find_replace.table_ranges_for(block_id)
+                                    };
                                     render_table_block(
                                         doc_tab_id,
                                         block_id,
@@ -4186,6 +4241,7 @@ pub(crate) fn markdown_document_with_options(
                                         table_sel,
                                         &find_table,
                                         prose_w,
+                                        table_viewport,
                                         lang,
                                         &row_kit,
                                     )
@@ -4945,7 +5001,13 @@ pub(crate) fn preview_content_with_options(
                                     }
                                 }
                                 if scale_changed || y_changed {
-                                    doc.update_active_heading_from_scroll() || scale_changed
+                                    let table_window_changed = doc.sync_table_windows_from_scroll(
+                                        viewport_h,
+                                        preview_text_scale,
+                                    );
+                                    doc.update_active_heading_from_scroll()
+                                        || scale_changed
+                                        || table_window_changed
                                 } else {
                                     false
                                 }
