@@ -440,6 +440,14 @@ pub struct Strings {
     pub save_conflict_overwrite: &'static str,
     pub save_conflict_reload: &'static str,
     pub save_conflict_save_as: &'static str,
+    pub save_conflict_diff_unified: &'static str,
+    pub save_conflict_diff_side_by_side: &'static str,
+    pub save_conflict_diff_disk: &'static str,
+    pub save_conflict_diff_memory: &'static str,
+    pub save_conflict_diff_truncated: &'static str,
+    pub save_conflict_diff_non_utf8: &'static str,
+    pub save_conflict_diff_unreadable: &'static str,
+    pub save_conflict_diff_identical: &'static str,
     pub external_change_notice: &'static str,
     pub reload_skipped_notice: &'static str,
     pub reload_retry_action: &'static str,
@@ -448,6 +456,8 @@ pub struct Strings {
     pub shortcuts_group_search: &'static str,
     pub shortcuts_group_file: &'static str,
     pub shortcuts_group_view: &'static str,
+    pub shortcut_quick_switcher: &'static str,
+    pub shortcut_command_palette: &'static str,
     pub shortcut_find: &'static str,
     pub shortcut_find_in_folder: &'static str,
     pub shortcut_replace: &'static str,
@@ -469,6 +479,19 @@ pub struct Strings {
     pub shortcut_reset_all: &'static str,
     pub shortcut_conflict_replace: &'static str,
     pub shortcut_conflict_swap: &'static str,
+
+    pub palette_files_mode: &'static str,
+    pub palette_commands_mode: &'static str,
+    pub palette_files_placeholder: &'static str,
+    pub palette_commands_placeholder: &'static str,
+    pub palette_open_badge: &'static str,
+    pub palette_recent_badge: &'static str,
+    pub palette_folder_badge: &'static str,
+    pub palette_no_files: &'static str,
+    pub palette_no_commands: &'static str,
+    pub palette_indexing: &'static str,
+    pub palette_hint_tab: &'static str,
+    pub palette_hint_nav: &'static str,
 }
 
 pub static ZH: Strings = Strings {
@@ -737,6 +760,14 @@ pub static ZH: Strings = Strings {
     save_conflict_overwrite: "覆盖磁盘文件",
     save_conflict_reload: "从磁盘重新加载",
     save_conflict_save_as: "另存为…",
+    save_conflict_diff_unified: "合并视图",
+    save_conflict_diff_side_by_side: "并排对比",
+    save_conflict_diff_disk: "磁盘版本",
+    save_conflict_diff_memory: "当前编辑",
+    save_conflict_diff_truncated: "文件较大，仅展示部分差异",
+    save_conflict_diff_non_utf8: "磁盘文件包含非 UTF-8 内容，无法显示文本差异预览。",
+    save_conflict_diff_unreadable: "无法读取磁盘文件内容以生成差异预览。",
+    save_conflict_diff_identical: "磁盘版本与当前编辑内容无文本行差异。",
     external_change_notice: "该文件已在外部被修改，保存前请选择如何处理。",
     reload_skipped_notice: "重新加载未应用，因为加载期间发生了本地编辑或模式切换。",
     reload_retry_action: "重试重新加载",
@@ -745,6 +776,8 @@ pub static ZH: Strings = Strings {
     shortcuts_group_search: "查找与刷新",
     shortcuts_group_file: "文件与标签页",
     shortcuts_group_view: "视图与应用",
+    shortcut_quick_switcher: "快速切换文件",
+    shortcut_command_palette: "命令面板",
     shortcut_find: "查找",
     shortcut_find_in_folder: "在文件夹中查找",
     shortcut_replace: "替换",
@@ -766,6 +799,19 @@ pub static ZH: Strings = Strings {
     shortcut_reset_all: "恢复默认",
     shortcut_conflict_replace: "替换",
     shortcut_conflict_swap: "交换",
+
+    palette_files_mode: "文件",
+    palette_commands_mode: "命令",
+    palette_files_placeholder: "搜索文件，或输入 > 运行命令…",
+    palette_commands_placeholder: "输入命令名称…",
+    palette_open_badge: "已打开",
+    palette_recent_badge: "最近",
+    palette_folder_badge: "文件夹",
+    palette_no_files: "没有匹配的文件",
+    palette_no_commands: "没有匹配的命令",
+    palette_indexing: "正在索引文件夹…",
+    palette_hint_tab: "Tab 切换模式",
+    palette_hint_nav: "↑↓ 选择 · Enter 打开 · Esc 关闭",
 };
 
 pub static EN: Strings = Strings {
@@ -1034,6 +1080,14 @@ pub static EN: Strings = Strings {
     save_conflict_overwrite: "Overwrite",
     save_conflict_reload: "Reload from disk",
     save_conflict_save_as: "Save As…",
+    save_conflict_diff_unified: "Unified",
+    save_conflict_diff_side_by_side: "Side by side",
+    save_conflict_diff_disk: "On disk",
+    save_conflict_diff_memory: "In editor",
+    save_conflict_diff_truncated: "Preview truncated for large file",
+    save_conflict_diff_non_utf8: "Disk file is not valid UTF-8; text diff preview is unavailable.",
+    save_conflict_diff_unreadable: "Unable to read disk file for diff preview.",
+    save_conflict_diff_identical: "No line differences between disk and editor content.",
     external_change_notice: "This file changed on disk outside mdx.",
     reload_skipped_notice: "Reload was skipped because local edits or a mode switch occurred.",
     reload_retry_action: "Retry reload",
@@ -1042,6 +1096,8 @@ pub static EN: Strings = Strings {
     shortcuts_group_search: "Search & Refresh",
     shortcuts_group_file: "File & Tabs",
     shortcuts_group_view: "View & App",
+    shortcut_quick_switcher: "Quick Switcher",
+    shortcut_command_palette: "Command Palette",
     shortcut_find: "Find",
     shortcut_find_in_folder: "Find in Folder",
     shortcut_replace: "Replace",
@@ -1063,7 +1119,27 @@ pub static EN: Strings = Strings {
     shortcut_reset_all: "Reset All",
     shortcut_conflict_replace: "Replace",
     shortcut_conflict_swap: "Swap",
+
+    palette_files_mode: "Files",
+    palette_commands_mode: "Commands",
+    palette_files_placeholder: "Search files, or type > for commands…",
+    palette_commands_placeholder: "Type a command…",
+    palette_open_badge: "Open",
+    palette_recent_badge: "Recent",
+    palette_folder_badge: "Folder",
+    palette_no_files: "No matching files",
+    palette_no_commands: "No matching commands",
+    palette_indexing: "Indexing folder…",
+    palette_hint_tab: "Tab switch mode",
+    palette_hint_nav: "↑↓ select · Enter open · Esc close",
 };
+
+pub fn palette_truncated_notice(lang: Language, max_files: usize) -> String {
+    match lang {
+        Language::Zh => format!("文件夹文件过多，仅索引前 {max_files} 个文件"),
+        Language::En => format!("Folder index capped at {max_files} files"),
+    }
+}
 
 pub const fn strings(lang: Language) -> &'static Strings {
     match lang {
@@ -1683,6 +1759,13 @@ pub fn save_conflict_description(lang: Language, name: &str) -> String {
         Language::En => format!(
             "\"{name}\" has been modified on disk by another program. Overwriting will replace those changes. Choose to overwrite, reload from disk, or save to a different file."
         ),
+    }
+}
+
+pub fn save_conflict_diff_skipped_lines(lang: Language, count: usize) -> String {
+    match lang {
+        Language::Zh => format!("··· 省略 {count} 行未更改内容 ···"),
+        Language::En => format!("··· {count} unchanged lines ···"),
     }
 }
 

@@ -188,6 +188,128 @@ pub(crate) fn create_new_markdown_file(root: &Path) -> std::io::Result<PathBuf> 
     ))
 }
 
+pub(crate) const MAX_INDEXED_FILES: usize = 10_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IndexedFile {
+    pub(crate) path: PathBuf,
+    pub(crate) canonical_path: Option<PathBuf>,
+    pub(crate) relative_path: String,
+    pub(crate) file_name: String,
+    pub(crate) is_markdown: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RecursiveIndexOutcome {
+    pub(crate) files: Vec<IndexedFile>,
+    pub(crate) truncated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RecursiveFileIndex {
+    pub(crate) root: PathBuf,
+    pub(crate) show_all_files: bool,
+    pub(crate) scan_gen: u64,
+    pub(crate) loading: bool,
+    pub(crate) files: Vec<IndexedFile>,
+    pub(crate) truncated: bool,
+}
+
+fn normalized_relative_path(root: &Path, path: &Path) -> String {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        let s = comp.as_os_str().to_string_lossy();
+        if !s.is_empty() && s != "." {
+            parts.push(s.into_owned());
+        }
+    }
+    if parts.is_empty() {
+        rel.to_string_lossy().into_owned()
+    } else {
+        parts.join("/")
+    }
+}
+
+/// Recursively indexes files under `root`, reusing `scan_directory_with` for symlink-cycle
+/// detection. Always skips `.git`, skips hidden directories/files and non-Markdown files
+/// unless `show_all_files` is enabled, and caps results at `max_files`.
+pub(crate) fn scan_recursive_files(
+    root: &Path,
+    show_all_files: bool,
+    max_files: usize,
+) -> std::io::Result<RecursiveIndexOutcome> {
+    let root_canon = std::fs::canonicalize(root).ok();
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+    visited_dirs.insert(root_canon.clone().unwrap_or_else(|| root.to_path_buf()));
+
+    let initial_ancestors: Vec<PathBuf> = root_canon.iter().cloned().collect();
+    let mut queue: VecDeque<(PathBuf, Option<PathBuf>, Vec<PathBuf>, bool)> = VecDeque::new();
+    queue.push_back((root.to_path_buf(), root_canon, initial_ancestors, true));
+
+    let mut files = Vec::new();
+    let mut truncated = false;
+
+    'walk: while let Some((dir, dir_canon, ancestors, is_root)) = queue.pop_front() {
+        let entries = match scan_directory_with(&dir, dir_canon.as_deref(), &ancestors, |p| {
+            std::fs::canonicalize(p)
+        }) {
+            Ok(entries) => entries,
+            Err(err) if is_root => return Err(err),
+            Err(_) => continue,
+        };
+
+        for entry in entries {
+            if entry.is_dir {
+                if entry.name == ".git" {
+                    continue;
+                }
+                if !show_all_files && entry.is_hidden {
+                    continue;
+                }
+                if entry.is_symlink_cycle {
+                    continue;
+                }
+                let visit_key = entry
+                    .canonical_path
+                    .clone()
+                    .unwrap_or_else(|| entry.path.clone());
+                if !visited_dirs.insert(visit_key) {
+                    continue;
+                }
+                let mut next_ancestors = ancestors.clone();
+                if let Some(canon) = &entry.canonical_path
+                    && !next_ancestors.contains(canon)
+                {
+                    next_ancestors.push(canon.clone());
+                }
+                queue.push_back((entry.path, entry.canonical_path, next_ancestors, false));
+            } else {
+                if !show_all_files && (entry.is_hidden || !entry.is_markdown) {
+                    continue;
+                }
+                if files.len() >= max_files {
+                    truncated = true;
+                    break 'walk;
+                }
+                let relative_path = normalized_relative_path(root, &entry.path);
+                let canonical_path = entry
+                    .canonical_path
+                    .or_else(|| dir_canon.as_ref().map(|parent| parent.join(&entry.name)));
+                files.push(IndexedFile {
+                    path: entry.path,
+                    canonical_path,
+                    relative_path,
+                    file_name: entry.name,
+                    is_markdown: entry.is_markdown,
+                });
+            }
+        }
+    }
+
+    Ok(RecursiveIndexOutcome { files, truncated })
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FolderTreeState {
     pub(crate) root: Option<PathBuf>,
@@ -196,6 +318,7 @@ pub(crate) struct FolderTreeState {
     pub(crate) show_all_files: bool,
     pub(crate) expanded: BTreeSet<PathBuf>,
     pub(crate) entries: BTreeMap<PathBuf, DirScanState>,
+    pub(crate) file_index: Option<RecursiveFileIndex>,
     pub(crate) scan_gen: u64,
     pub(crate) tree_rev: u64,
     pub(crate) flat_rows: Vec<FlatTreeRow>,
@@ -209,6 +332,7 @@ impl FolderTreeState {
         self.pinned = pinned;
         self.expanded.clear();
         self.entries.clear();
+        self.file_index = None;
         self.entries.insert(root, DirScanState::Loading);
         self.status_error = None;
         self.scan_gen = self.scan_gen.wrapping_add(1);
@@ -221,6 +345,7 @@ impl FolderTreeState {
         self.pinned = false;
         self.expanded.clear();
         self.entries.clear();
+        self.file_index = None;
         self.status_error = None;
         self.scan_gen = self.scan_gen.wrapping_add(1);
         self.flat_rows.clear();
@@ -229,7 +354,97 @@ impl FolderTreeState {
 
     pub(crate) fn toggle_show_all_files(&mut self) {
         self.show_all_files = !self.show_all_files;
+        self.file_index = None;
         self.rebuild_flat_rows();
+    }
+
+    pub(crate) fn invalidate_file_index(&mut self) {
+        self.file_index = None;
+    }
+
+    pub(crate) fn needs_recursive_index(&self) -> bool {
+        let Some(root) = &self.root else {
+            return false;
+        };
+        match &self.file_index {
+            Some(idx) => {
+                idx.root != *root
+                    || idx.show_all_files != self.show_all_files
+                    || idx.scan_gen != self.scan_gen
+            }
+            None => true,
+        }
+    }
+
+    pub(crate) fn mark_recursive_index_loading(&mut self) {
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        self.file_index = Some(RecursiveFileIndex {
+            root,
+            show_all_files: self.show_all_files,
+            scan_gen: self.scan_gen,
+            loading: true,
+            files: Vec::new(),
+            truncated: false,
+        });
+    }
+
+    pub(crate) fn apply_recursive_index_result(
+        &mut self,
+        root: PathBuf,
+        show_all_files: bool,
+        scan_gen: u64,
+        outcome: Result<RecursiveIndexOutcome, String>,
+    ) -> bool {
+        if scan_gen != self.scan_gen
+            || self.root.as_deref() != Some(root.as_path())
+            || show_all_files != self.show_all_files
+        {
+            return false;
+        }
+        let (files, truncated) = match outcome {
+            Ok(res) => (res.files, res.truncated),
+            Err(_) => (Vec::new(), false),
+        };
+        self.file_index = Some(RecursiveFileIndex {
+            root,
+            show_all_files,
+            scan_gen,
+            loading: false,
+            files,
+            truncated,
+        });
+        true
+    }
+
+    pub(crate) fn indexed_files(&self) -> &[IndexedFile] {
+        self.file_index
+            .as_ref()
+            .filter(|idx| {
+                self.root.as_deref() == Some(idx.root.as_path())
+                    && idx.show_all_files == self.show_all_files
+                    && idx.scan_gen == self.scan_gen
+            })
+            .map_or(&[], |idx| idx.files.as_slice())
+    }
+
+    pub(crate) fn is_file_index_loading(&self) -> bool {
+        self.file_index.as_ref().is_some_and(|idx| {
+            idx.loading
+                && self.root.as_deref() == Some(idx.root.as_path())
+                && idx.show_all_files == self.show_all_files
+                && idx.scan_gen == self.scan_gen
+        })
+    }
+
+    pub(crate) fn is_file_index_truncated(&self) -> bool {
+        self.file_index.as_ref().is_some_and(|idx| {
+            idx.truncated
+                && self.root.as_deref() == Some(idx.root.as_path())
+                && idx.show_all_files == self.show_all_files
+                && idx.scan_gen == self.scan_gen
+        })
     }
 
     /// Toggles expansion of `dir`. Returns `true` if the directory was just expanded and
@@ -455,6 +670,15 @@ pub(crate) struct FolderScanJob {
     pub(crate) wake_handle: Option<rune::AppHandle<State>>,
 }
 
+pub(crate) struct RecursiveIndexJob {
+    pub(crate) window_key: String,
+    pub(crate) root: PathBuf,
+    pub(crate) show_all_files: bool,
+    pub(crate) max_files: usize,
+    pub(crate) scan_gen: u64,
+    pub(crate) wake_handle: Option<rune::AppHandle<State>>,
+}
+
 pub(crate) struct FolderScanResult {
     pub(crate) window_key: String,
     pub(crate) dir: PathBuf,
@@ -463,9 +687,28 @@ pub(crate) struct FolderScanResult {
     pub(crate) outcome: Result<Vec<DirEntry>, String>,
 }
 
+pub(crate) struct RecursiveIndexResult {
+    pub(crate) window_key: String,
+    pub(crate) root: PathBuf,
+    pub(crate) show_all_files: bool,
+    pub(crate) scan_gen: u64,
+    pub(crate) outcome: Result<RecursiveIndexOutcome, String>,
+}
+
+enum WorkerJob {
+    SingleDir(FolderScanJob),
+    RecursiveIndex(RecursiveIndexJob),
+}
+
+enum WorkerResult {
+    SingleDir(FolderScanResult),
+    RecursiveIndex(RecursiveIndexResult),
+}
+
 struct FolderScanWorkerInner {
-    pending: VecDeque<FolderScanJob>,
+    pending: VecDeque<WorkerJob>,
     completed: VecDeque<FolderScanResult>,
+    completed_indices: VecDeque<RecursiveIndexResult>,
     in_flight: bool,
     shutdown: bool,
     #[cfg(test)]
@@ -492,6 +735,7 @@ impl FolderScanWorker {
                 Mutex::new(FolderScanWorkerInner {
                     pending: VecDeque::new(),
                     completed: VecDeque::new(),
+                    completed_indices: VecDeque::new(),
                     in_flight: false,
                     shutdown: false,
                     #[cfg(test)]
@@ -506,16 +750,44 @@ impl FolderScanWorker {
     }
 
     pub(crate) fn enqueue(&mut self, job: FolderScanJob) {
+        self.enqueue_worker_job(WorkerJob::SingleDir(job));
+    }
+
+    pub(crate) fn enqueue_recursive_index(&mut self, job: RecursiveIndexJob) {
+        self.enqueue_worker_job(WorkerJob::RecursiveIndex(job));
+    }
+
+    fn enqueue_worker_job(&mut self, job: WorkerJob) {
         let mut fallback = None;
         {
             let (lock, cvar) = &*self.shared;
             let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            // Deduplicate identical pending scan jobs for the same window/dir/gen.
-            inner.pending.retain(|existing| {
-                !(existing.window_key == job.window_key
-                    && existing.dir == job.dir
-                    && existing.scan_gen == job.scan_gen)
-            });
+            // Deduplicate identical pending scan jobs.
+            match &job {
+                WorkerJob::SingleDir(dir_job) => {
+                    inner.pending.retain(|existing| {
+                        !matches!(
+                            existing,
+                            WorkerJob::SingleDir(other)
+                                if other.window_key == dir_job.window_key
+                                    && other.dir == dir_job.dir
+                                    && other.scan_gen == dir_job.scan_gen
+                        )
+                    });
+                }
+                WorkerJob::RecursiveIndex(idx_job) => {
+                    inner.pending.retain(|existing| {
+                        !matches!(
+                            existing,
+                            WorkerJob::RecursiveIndex(other)
+                                if other.window_key == idx_job.window_key
+                                    && other.root == idx_job.root
+                                    && other.show_all_files == idx_job.show_all_files
+                                    && other.scan_gen == idx_job.scan_gen
+                        )
+                    });
+                }
+            }
             inner.pending.push_back(job);
             if self.worker.is_none() {
                 let shared = Arc::clone(&self.shared);
@@ -534,11 +806,14 @@ impl FolderScanWorker {
             cvar.notify_all();
         }
         if let Some(job) = fallback {
-            let (result, wake_handle) = execute_folder_scan_job(job);
+            let (result, wake_handle) = execute_worker_job(job);
             {
                 let (lock, cvar) = &*self.shared;
                 let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-                inner.completed.push_back(result);
+                match result {
+                    WorkerResult::SingleDir(r) => inner.completed.push_back(r),
+                    WorkerResult::RecursiveIndex(r) => inner.completed_indices.push_back(r),
+                }
                 #[cfg(test)]
                 {
                     inner.jobs_completed += 1;
@@ -556,6 +831,12 @@ impl FolderScanWorker {
         let (lock, _) = &*self.shared;
         let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
         inner.completed.drain(..).collect()
+    }
+
+    pub(crate) fn drain_completed_indices(&self) -> Vec<RecursiveIndexResult> {
+        let (lock, _) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        inner.completed_indices.drain(..).collect()
     }
 
     pub(crate) fn has_pending_or_in_flight(&self) -> bool {
@@ -616,6 +897,30 @@ fn execute_folder_scan_job(
     )
 }
 
+fn execute_worker_job(job: WorkerJob) -> (WorkerResult, Option<rune::AppHandle<State>>) {
+    match job {
+        WorkerJob::SingleDir(dir_job) => {
+            let (res, wake) = execute_folder_scan_job(dir_job);
+            (WorkerResult::SingleDir(res), wake)
+        }
+        WorkerJob::RecursiveIndex(idx_job) => {
+            let outcome =
+                scan_recursive_files(&idx_job.root, idx_job.show_all_files, idx_job.max_files)
+                    .map_err(|e| e.to_string());
+            (
+                WorkerResult::RecursiveIndex(RecursiveIndexResult {
+                    window_key: idx_job.window_key,
+                    root: idx_job.root,
+                    show_all_files: idx_job.show_all_files,
+                    scan_gen: idx_job.scan_gen,
+                    outcome,
+                }),
+                idx_job.wake_handle,
+            )
+        }
+    }
+}
+
 fn folder_scan_worker_loop(shared: Arc<(Mutex<FolderScanWorkerInner>, Condvar)>) {
     let (lock, cvar) = &*shared;
     loop {
@@ -632,12 +937,15 @@ fn folder_scan_worker_loop(shared: Arc<(Mutex<FolderScanWorkerInner>, Condvar)>)
             job
         };
 
-        let (result, wake_handle) = execute_folder_scan_job(job);
+        let (result, wake_handle) = execute_worker_job(job);
 
         {
             let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
             inner.in_flight = false;
-            inner.completed.push_back(result);
+            match result {
+                WorkerResult::SingleDir(r) => inner.completed.push_back(r),
+                WorkerResult::RecursiveIndex(r) => inner.completed_indices.push_back(r),
+            }
             #[cfg(test)]
             {
                 inner.jobs_completed += 1;
@@ -946,5 +1254,74 @@ mod tests {
                 "symlink pointing to regular ancestor subdirectory must be flagged as a cycle"
             );
         }
+    }
+
+    #[test]
+    fn scan_recursive_files_skips_git_hidden_symlinks_and_respects_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join(".hidden")).unwrap();
+        std::fs::create_dir_all(root.join("notes/sub")).unwrap();
+        std::fs::write(root.join(".git/ignored.md"), "# Git\n").unwrap();
+        std::fs::write(root.join(".hidden/secret.md"), "# Secret\n").unwrap();
+        std::fs::write(root.join("notes/a.md"), "# A\n").unwrap();
+        std::fs::write(root.join("notes/sub/b.mdx"), "# B\n").unwrap();
+        std::fs::write(root.join("notes/plain.txt"), "plain").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root, root.join("notes/loop")).unwrap();
+
+        let default_res = scan_recursive_files(root, false, MAX_INDEXED_FILES).unwrap();
+        assert!(!default_res.truncated);
+        let rels: Vec<&str> = default_res
+            .files
+            .iter()
+            .map(|f| f.relative_path.as_str())
+            .collect();
+        assert_eq!(rels, vec!["notes/a.md", "notes/sub/b.mdx"]);
+
+        let all_res = scan_recursive_files(root, true, MAX_INDEXED_FILES).unwrap();
+        assert!(!all_res.truncated);
+        let all_rels: Vec<&str> = all_res
+            .files
+            .iter()
+            .map(|f| f.relative_path.as_str())
+            .collect();
+        assert!(all_rels.contains(&".hidden/secret.md"));
+        assert!(all_rels.contains(&"notes/plain.txt"));
+        assert!(
+            !all_rels.iter().any(|p| p.starts_with(".git/")),
+            ".git must always be skipped"
+        );
+
+        let capped = scan_recursive_files(root, false, 1).unwrap();
+        assert!(capped.truncated);
+        assert_eq!(capped.files.len(), 1);
+    }
+
+    #[test]
+    fn folder_scan_worker_runs_recursive_index_off_ui_thread() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("docs")).unwrap();
+        std::fs::write(tmp.path().join("docs/guide.md"), "# Guide\n").unwrap();
+
+        let main_tid = std::thread::current().id();
+        let mut worker = FolderScanWorker::new();
+        worker.enqueue_recursive_index(RecursiveIndexJob {
+            window_key: "main".to_owned(),
+            root: tmp.path().to_path_buf(),
+            show_all_files: false,
+            max_files: MAX_INDEXED_FILES,
+            scan_gen: 1,
+            wake_handle: None,
+        });
+        worker.flush();
+
+        assert_ne!(worker.last_worker_thread_id(), Some(main_tid));
+        let results = worker.drain_completed_indices();
+        assert_eq!(results.len(), 1);
+        let outcome = results[0].outcome.as_ref().unwrap();
+        assert_eq!(outcome.files.len(), 1);
+        assert_eq!(outcome.files[0].relative_path, "docs/guide.md");
     }
 }

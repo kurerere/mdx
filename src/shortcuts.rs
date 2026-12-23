@@ -24,6 +24,8 @@ impl ShortcutGroup {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ShortcutAction {
+    QuickSwitcher,
+    CommandPalette,
     Find,
     FindInFolder,
     Replace,
@@ -50,6 +52,8 @@ pub enum ShortcutAction {
 
 impl ShortcutAction {
     pub const ALL: &'static [ShortcutAction] = &[
+        Self::QuickSwitcher,
+        Self::CommandPalette,
         Self::Find,
         Self::FindInFolder,
         Self::Replace,
@@ -78,6 +82,8 @@ impl ShortcutAction {
         (
             ShortcutGroup::Search,
             &[
+                Self::QuickSwitcher,
+                Self::CommandPalette,
                 Self::Find,
                 Self::FindInFolder,
                 Self::Replace,
@@ -114,8 +120,39 @@ impl ShortcutAction {
         ),
     ];
 
+    pub const fn group(self) -> ShortcutGroup {
+        match self {
+            Self::QuickSwitcher
+            | Self::CommandPalette
+            | Self::Find
+            | Self::FindInFolder
+            | Self::Replace
+            | Self::Reload
+            | Self::FindNext
+            | Self::FindPrev => ShortcutGroup::Search,
+            Self::OpenFile
+            | Self::OpenFolder
+            | Self::NewDocument
+            | Self::NewTab
+            | Self::CloseTab
+            | Self::Save
+            | Self::SaveAs
+            | Self::ExportHtml
+            | Self::ExportPdf => ShortcutGroup::File,
+            Self::ToggleMode
+            | Self::ToggleOutline
+            | Self::ToggleSidebar
+            | Self::ZoomIn
+            | Self::ZoomOut
+            | Self::ZoomReset
+            | Self::OpenSettings => ShortcutGroup::View,
+        }
+    }
+
     pub const fn id(self) -> &'static str {
         match self {
+            Self::QuickSwitcher => "quick-switcher",
+            Self::CommandPalette => "command-palette",
             Self::Find => "find",
             Self::FindInFolder => "find-in-folder",
             Self::Replace => "replace",
@@ -143,6 +180,8 @@ impl ShortcutAction {
 
     pub const fn default_spec(self) -> &'static str {
         match self {
+            Self::QuickSwitcher => "mod+p",
+            Self::CommandPalette => "mod+shift+p",
             Self::Find => "mod+f",
             Self::FindInFolder => "mod+shift+f",
             Self::Replace => "mod+h",
@@ -157,7 +196,7 @@ impl ShortcutAction {
             Self::Save => "mod+s",
             Self::SaveAs => "mod+shift+s",
             Self::ExportHtml => "mod+shift+e",
-            Self::ExportPdf => "mod+shift+p",
+            Self::ExportPdf => "mod+alt+p",
             Self::ToggleMode => "mod+/",
             Self::ToggleOutline => "mod+shift+o",
             Self::ToggleSidebar => "mod+shift+b",
@@ -175,6 +214,8 @@ impl ShortcutAction {
     pub fn label(self, lang: Language) -> &'static str {
         let t = strings(lang);
         match self {
+            Self::QuickSwitcher => t.shortcut_quick_switcher,
+            Self::CommandPalette => t.shortcut_command_palette,
             Self::Find => t.shortcut_find,
             Self::FindInFolder => t.shortcut_find_in_folder,
             Self::Replace => t.shortcut_replace,
@@ -204,6 +245,8 @@ impl ShortcutAction {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShortcutConfig {
+    pub quick_switcher: String,
+    pub command_palette: String,
     pub find: String,
     pub find_in_folder: String,
     pub replace: String,
@@ -231,6 +274,8 @@ pub struct ShortcutConfig {
 impl Default for ShortcutConfig {
     fn default() -> Self {
         Self {
+            quick_switcher: ShortcutAction::QuickSwitcher.default_spec().to_owned(),
+            command_palette: ShortcutAction::CommandPalette.default_spec().to_owned(),
             find: ShortcutAction::Find.default_spec().to_owned(),
             find_in_folder: ShortcutAction::FindInFolder.default_spec().to_owned(),
             replace: ShortcutAction::Replace.default_spec().to_owned(),
@@ -260,6 +305,8 @@ impl Default for ShortcutConfig {
 impl ShortcutConfig {
     pub fn spec(&self, action: ShortcutAction) -> &str {
         match action {
+            ShortcutAction::QuickSwitcher => &self.quick_switcher,
+            ShortcutAction::CommandPalette => &self.command_palette,
             ShortcutAction::Find => &self.find,
             ShortcutAction::FindInFolder => &self.find_in_folder,
             ShortcutAction::Replace => &self.replace,
@@ -287,6 +334,8 @@ impl ShortcutConfig {
 
     fn spec_mut(&mut self, action: ShortcutAction) -> &mut String {
         match action {
+            ShortcutAction::QuickSwitcher => &mut self.quick_switcher,
+            ShortcutAction::CommandPalette => &mut self.command_palette,
             ShortcutAction::Find => &mut self.find,
             ShortcutAction::FindInFolder => &mut self.find_in_folder,
             ShortcutAction::Replace => &mut self.replace,
@@ -601,5 +650,37 @@ mod tests {
             cfg.chord(ShortcutAction::FindInFolder),
             Some(ShortcutAction::FindInFolder.default_chord())
         );
+    }
+
+    #[test]
+    fn quick_switcher_command_palette_and_export_pdf_defaults_have_no_conflicts_and_preserve_legacy_json()
+     {
+        let cfg = ShortcutConfig::default();
+        assert_eq!(cfg.spec(ShortcutAction::QuickSwitcher), "mod+p");
+        assert_eq!(cfg.spec(ShortcutAction::CommandPalette), "mod+shift+p");
+        assert_eq!(cfg.spec(ShortcutAction::ExportPdf), "mod+alt+p");
+
+        for platform in [KeyPlatform::Windows, KeyPlatform::Linux, KeyPlatform::Mac] {
+            for &action in ShortcutAction::ALL {
+                let chord = cfg
+                    .chord(action)
+                    .expect("every default action must have a valid chord");
+                assert_eq!(
+                    cfg.find_conflict_on(action, chord, platform),
+                    None,
+                    "default shortcut conflict for {:?} on {:?}",
+                    action,
+                    platform
+                );
+            }
+        }
+
+        // Legacy config without quick_switcher/command_palette preserves custom export_pdf.
+        let legacy: ShortcutConfig =
+            serde_json::from_str(r#"{"export_pdf":"mod+shift+p","find":"mod+k"}"#).unwrap();
+        assert_eq!(legacy.spec(ShortcutAction::ExportPdf), "mod+shift+p");
+        assert_eq!(legacy.spec(ShortcutAction::Find), "mod+k");
+        assert_eq!(legacy.spec(ShortcutAction::QuickSwitcher), "mod+p");
+        assert_eq!(legacy.spec(ShortcutAction::CommandPalette), "mod+shift+p");
     }
 }

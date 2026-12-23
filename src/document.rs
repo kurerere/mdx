@@ -2958,9 +2958,7 @@ impl OpenDocument {
         let history::HistoryOp::ModeSwitch {
             from_mode,
             to_mode,
-            start,
-            removed,
-            inserted,
+            diff,
             preview_block_ids,
         } = &entry.op
         else {
@@ -2973,29 +2971,15 @@ impl OpenDocument {
         if self.mode == target_mode {
             return;
         }
-        let preview_was_touched = self.mode == DocumentMode::Preview && self.blocks.is_touched();
-        let mut markdown = match self.mode {
+        let markdown = match self.mode {
             DocumentMode::Source => std::mem::take(&mut self.edit.text),
-            DocumentMode::Preview => self.blocks.to_markdown(),
+            DocumentMode::Preview => match diff {
+                history::ModeSwitchDiff::Deferred(raw_source) => raw_source.as_ref().to_owned(),
+                history::ModeSwitchDiff::None | history::ModeSwitchDiff::Touched => {
+                    self.blocks.to_markdown()
+                }
+            },
         };
-        let should_apply_diff = match (self.mode, target_mode) {
-            (DocumentMode::Preview, DocumentMode::Source) => preview_was_touched,
-            (DocumentMode::Source, DocumentMode::Preview) => false,
-            _ => false,
-        };
-        let (remove_len, insert) = match dir {
-            HistoryDirection::Undo => (inserted.len(), removed.as_str()),
-            HistoryDirection::Redo => (removed.len(), inserted.as_str()),
-        };
-        if should_apply_diff && (remove_len > 0 || !insert.is_empty()) {
-            let end = start.saturating_add(remove_len);
-            if end <= markdown.len()
-                && markdown.is_char_boundary(*start)
-                && markdown.is_char_boundary(end)
-            {
-                markdown.replace_range(*start..end, insert);
-            }
-        }
         self.selection = None;
         self.selection_drag = None;
         self.clear_editor_focus();
@@ -3376,7 +3360,13 @@ impl OpenDocument {
         }
         self.commit_image_editor();
         let before_focus = self.current_focus_anchor();
-        let preview_block_ids = self.blocks.all_ids();
+        let preview_was_touched = self.blocks.is_touched();
+        let record_history = self.history.has_any_entries();
+        let preview_block_ids = if record_history {
+            self.blocks.all_ids()
+        } else {
+            Vec::new()
+        };
         let target_idx = match before_focus {
             Some(
                 history::FocusAnchor::Rich { block_id, .. }
@@ -3427,46 +3417,49 @@ impl OpenDocument {
         self.mode = DocumentMode::Source;
         self.refresh_source_headings();
 
-        let after_focus = Some(history::FocusAnchor::Source {
-            anchor: self.edit.anchor.min(self.edit.text.len()),
-            caret: self.edit.focus.min(self.edit.text.len()),
-        });
-        let rev = self.edit_rev;
-        let ts = now_ms();
-        self.history.record_mode_switch(
-            history::HistoryEntry {
-                before_rev: rev,
-                after_rev: rev,
-                op: history::HistoryOp::ModeSwitch {
-                    from_mode: DocumentMode::Preview,
-                    to_mode: DocumentMode::Source,
-                    start: 0,
-                    removed: String::new(),
-                    inserted: String::new(),
-                    preview_block_ids: preview_block_ids.clone(),
+        if record_history {
+            let after_focus = Some(history::FocusAnchor::Source {
+                anchor: self.edit.anchor.min(self.edit.text.len()),
+                caret: self.edit.focus.min(self.edit.text.len()),
+            });
+            let diff = if preview_was_touched {
+                history::ModeSwitchDiff::Touched
+            } else {
+                history::ModeSwitchDiff::None
+            };
+            let rev = self.edit_rev;
+            let ts = now_ms();
+            self.history.record_mode_switch(
+                history::HistoryEntry {
+                    before_rev: rev,
+                    after_rev: rev,
+                    op: history::HistoryOp::ModeSwitch {
+                        from_mode: DocumentMode::Preview,
+                        to_mode: DocumentMode::Source,
+                        diff: diff.clone(),
+                        preview_block_ids: preview_block_ids.clone(),
+                    },
+                    before_focus,
+                    after_focus,
+                    coalesce_key: None,
+                    timestamp_ms: ts,
                 },
-                before_focus,
-                after_focus,
-                coalesce_key: None,
-                timestamp_ms: ts,
-            },
-            history::HistoryEntry {
-                before_rev: rev,
-                after_rev: rev,
-                op: history::HistoryOp::ModeSwitch {
-                    from_mode: DocumentMode::Source,
-                    to_mode: DocumentMode::Preview,
-                    start: 0,
-                    removed: String::new(),
-                    inserted: String::new(),
-                    preview_block_ids,
+                history::HistoryEntry {
+                    before_rev: rev,
+                    after_rev: rev,
+                    op: history::HistoryOp::ModeSwitch {
+                        from_mode: DocumentMode::Source,
+                        to_mode: DocumentMode::Preview,
+                        diff,
+                        preview_block_ids,
+                    },
+                    before_focus: after_focus,
+                    after_focus: before_focus,
+                    coalesce_key: None,
+                    timestamp_ms: ts,
                 },
-                before_focus: after_focus,
-                after_focus: before_focus,
-                coalesce_key: None,
-                timestamp_ms: ts,
-            },
-        );
+            );
+        }
 
         self.update_dirty_flag();
         self.sync_find_matches();
@@ -3511,11 +3504,7 @@ impl OpenDocument {
         self.cached_preview_snapshot = None;
         let text = std::mem::take(&mut self.edit.text);
         self.edit = TextEdit::new("");
-        self.blocks = BlockStore::from_markdown(text.clone(), &mut self.next_block_id);
-        let canonical_md = self.blocks.to_canonical_markdown();
-        let (diff_start, diff_removed, diff_inserted) =
-            history::diff_source_text(&text, &canonical_md);
-        let preview_block_ids = self.blocks.all_ids();
+        self.blocks = BlockStore::from_markdown(text, &mut self.next_block_id);
         self.mode = DocumentMode::Preview;
         self.refresh_block_metadata();
 
@@ -3528,42 +3517,42 @@ impl OpenDocument {
         let focus_key = self.apply_focus_anchor_state(mapped_anchor);
         let after_focus = self.current_focus_anchor();
 
-        let rev = self.edit_rev;
-        let ts = now_ms();
-        self.history.record_mode_switch(
-            history::HistoryEntry {
-                before_rev: rev,
-                after_rev: rev,
-                op: history::HistoryOp::ModeSwitch {
-                    from_mode: DocumentMode::Source,
-                    to_mode: DocumentMode::Preview,
-                    start: diff_start,
-                    removed: diff_removed.clone(),
-                    inserted: diff_inserted.clone(),
-                    preview_block_ids: preview_block_ids.clone(),
+        if self.history.has_any_entries() {
+            let raw_source = self.blocks.raw_source_arc();
+            let preview_block_ids = self.blocks.all_ids();
+            let rev = self.edit_rev;
+            let ts = now_ms();
+            self.history.record_mode_switch(
+                history::HistoryEntry {
+                    before_rev: rev,
+                    after_rev: rev,
+                    op: history::HistoryOp::ModeSwitch {
+                        from_mode: DocumentMode::Source,
+                        to_mode: DocumentMode::Preview,
+                        diff: history::ModeSwitchDiff::Deferred(Arc::clone(&raw_source)),
+                        preview_block_ids: preview_block_ids.clone(),
+                    },
+                    before_focus,
+                    after_focus,
+                    coalesce_key: None,
+                    timestamp_ms: ts,
                 },
-                before_focus,
-                after_focus,
-                coalesce_key: None,
-                timestamp_ms: ts,
-            },
-            history::HistoryEntry {
-                before_rev: rev,
-                after_rev: rev,
-                op: history::HistoryOp::ModeSwitch {
-                    from_mode: DocumentMode::Preview,
-                    to_mode: DocumentMode::Source,
-                    start: diff_start,
-                    removed: diff_inserted,
-                    inserted: diff_removed,
-                    preview_block_ids,
+                history::HistoryEntry {
+                    before_rev: rev,
+                    after_rev: rev,
+                    op: history::HistoryOp::ModeSwitch {
+                        from_mode: DocumentMode::Preview,
+                        to_mode: DocumentMode::Source,
+                        diff: history::ModeSwitchDiff::Deferred(raw_source),
+                        preview_block_ids,
+                    },
+                    before_focus: after_focus,
+                    after_focus: before_focus,
+                    coalesce_key: None,
+                    timestamp_ms: ts,
                 },
-                before_focus: after_focus,
-                after_focus: before_focus,
-                coalesce_key: None,
-                timestamp_ms: ts,
-            },
-        );
+            );
+        }
 
         self.update_dirty_flag();
         self.sync_find_matches();
