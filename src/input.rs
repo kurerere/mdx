@@ -2,11 +2,215 @@ use crate::app::*;
 use crate::document::*;
 use crate::folder_tree::SidebarMode;
 use crate::format::{self};
+use crate::palette::CommandPaletteMode;
 use crate::rich_md::{EditorBlock, RichBlockKind, split_rich_edit};
 use crate::selection;
 use crate::settings::ShortcutRecordingError;
 use crate::shortcuts::{ShortcutAction, chord_from_event};
-use rune::{Key, KeyEvent, Tx};
+use rune::{Chord, Key, KeyEvent, Tx};
+
+pub(crate) fn is_shortcut_action_available(s: &State, action: ShortcutAction) -> bool {
+    match action {
+        ShortcutAction::Find
+        | ShortcutAction::Replace
+        | ShortcutAction::Save
+        | ShortcutAction::SaveAs
+        | ShortcutAction::ExportHtml
+        | ShortcutAction::ExportPdf
+        | ShortcutAction::ToggleMode
+        | ShortcutAction::ToggleSplit
+        | ShortcutAction::ToggleOutline => s.active_document().is_some(),
+        ShortcutAction::Reload => s.active_document().is_some_and(|d| d.path().is_some()),
+        ShortcutAction::FindNext | ShortcutAction::FindPrev => s
+            .active_document()
+            .is_some_and(OpenDocument::find_replace_open),
+        ShortcutAction::QuickSwitcher
+        | ShortcutAction::CommandPalette
+        | ShortcutAction::OpenFile
+        | ShortcutAction::OpenFolder
+        | ShortcutAction::NewDocument
+        | ShortcutAction::NewTab
+        | ShortcutAction::CloseTab
+        | ShortcutAction::ToggleSidebar
+        | ShortcutAction::ZoomIn
+        | ShortcutAction::ZoomOut
+        | ShortcutAction::ZoomReset
+        | ShortcutAction::OpenSettings => true,
+    }
+}
+
+pub(crate) fn dispatch_shortcut_action(s: &mut State, action: ShortcutAction, tx: &mut Tx) -> bool {
+    match action {
+        ShortcutAction::QuickSwitcher => {
+            s.open_command_palette(CommandPaletteMode::Files, tx);
+            true
+        }
+        ShortcutAction::CommandPalette => {
+            s.open_command_palette(CommandPaletteMode::Commands, tx);
+            true
+        }
+        ShortcutAction::OpenSettings => {
+            s.tab_context_menu = None;
+            if s.settings.is_some() {
+                s.close_settings(tx);
+            } else {
+                s.open_settings();
+            }
+            true
+        }
+        ShortcutAction::Find => {
+            if s.active_document().is_some() {
+                s.open_find_replace(false, None, tx);
+                true
+            } else {
+                false
+            }
+        }
+        ShortcutAction::Replace => {
+            if s.active_document().is_some() {
+                s.open_find_replace(true, None, tx);
+                true
+            } else {
+                false
+            }
+        }
+        ShortcutAction::Reload => request_reload_active_document(s, tx),
+        ShortcutAction::FindNext => {
+            if s.active_document()
+                .is_some_and(OpenDocument::find_replace_open)
+            {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.find_next(tx);
+                }
+                true
+            } else {
+                false
+            }
+        }
+        ShortcutAction::FindPrev => {
+            if s.active_document()
+                .is_some_and(OpenDocument::find_replace_open)
+            {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.find_prev(tx);
+                }
+                true
+            } else {
+                false
+            }
+        }
+        ShortcutAction::SaveAs => {
+            if s.active_document().is_some() {
+                request_save_as(s, tx);
+                true
+            } else {
+                false
+            }
+        }
+        ShortcutAction::ExportHtml => {
+            if s.active_document().is_some() {
+                request_export_active_document(s, crate::export::ExportFormat::Html, tx);
+                true
+            } else {
+                false
+            }
+        }
+        ShortcutAction::ExportPdf => {
+            if s.active_document().is_some() {
+                request_export_active_document(s, crate::export::ExportFormat::Pdf, tx);
+                true
+            } else {
+                false
+            }
+        }
+        ShortcutAction::Save => {
+            if s.active_document().is_some() {
+                save_active_document(s, tx);
+                true
+            } else {
+                false
+            }
+        }
+        ShortcutAction::OpenFile => {
+            request_open_file(s, tx);
+            true
+        }
+        ShortcutAction::OpenFolder => {
+            request_open_folder(s, tx);
+            true
+        }
+        ShortcutAction::NewDocument => {
+            open_blank_document(s);
+            true
+        }
+        ShortcutAction::NewTab => {
+            s.new_empty_tab();
+            true
+        }
+        ShortcutAction::CloseTab => s.request_close_active_tab(),
+        ShortcutAction::ToggleMode => {
+            if s.active_document().is_some() {
+                toggle_document_mode(s, tx);
+                true
+            } else {
+                false
+            }
+        }
+        ShortcutAction::ToggleSplit => {
+            if s.active_document().is_some() {
+                toggle_split_mode(s, tx);
+                true
+            } else {
+                false
+            }
+        }
+        ShortcutAction::ToggleSidebar => {
+            s.toggle_sidebar(tx);
+            true
+        }
+        ShortcutAction::ToggleOutline => {
+            if s.active_document().is_some() {
+                toggle_outline(s, tx);
+                true
+            } else {
+                false
+            }
+        }
+        ShortcutAction::ZoomIn => {
+            s.zoom_in();
+            true
+        }
+        ShortcutAction::ZoomOut => {
+            s.zoom_out();
+            true
+        }
+        ShortcutAction::ZoomReset => {
+            s.zoom_reset();
+            true
+        }
+    }
+}
+
+fn is_inline_link_editor_focused(s: &State, tx: &Tx) -> bool {
+    let Some(doc) = s.active_document() else {
+        return false;
+    };
+    if doc.find_replace_input_focused()
+        || doc.link_popover.is_some()
+        || doc.code_lang_picker.is_some()
+    {
+        return true;
+    }
+    if let Some(focused) = tx.focused()
+        && (focused == "source-editor"
+            || focused.starts_with("rich-block-")
+            || (focused.starts_with("table-") && focused.contains("-cell-"))
+            || focused.ends_with("/input"))
+    {
+        return true;
+    }
+    false
+}
 
 pub(crate) fn toggle_document_mode(s: &mut State, tx: &mut Tx) {
     s.outline_drag = None;
@@ -126,19 +330,45 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     if s.shortcuts.matches(ShortcutAction::OpenSettings, ev, tx) {
-        s.tab_context_menu = None;
-        if s.settings.is_some() {
-            s.close_settings(tx);
-        } else {
-            s.open_settings();
-        }
-        return true;
+        return dispatch_shortcut_action(s, ShortcutAction::OpenSettings, tx);
     }
     if s.settings.is_some() {
         return false;
     }
     if ev.key == Key::Escape && s.dismiss_top_overlay_on_escape(tx) {
         return true;
+    }
+    if s.shortcuts.matches(ShortcutAction::CommandPalette, ev, tx) {
+        if let Some(palette) = &mut s.command_palette {
+            if palette.mode() == CommandPaletteMode::Commands {
+                s.dismiss_command_palette(tx);
+            } else {
+                palette.set_mode(CommandPaletteMode::Commands);
+                palette.query.focused = true;
+                tx.focus("command-palette-input", false);
+            }
+        } else {
+            dispatch_shortcut_action(s, ShortcutAction::CommandPalette, tx);
+        }
+        return true;
+    }
+    if s.shortcuts.matches(ShortcutAction::QuickSwitcher, ev, tx) {
+        if let Some(palette) = &mut s.command_palette {
+            if palette.mode() == CommandPaletteMode::Files {
+                s.dismiss_command_palette(tx);
+            } else {
+                palette.set_mode(CommandPaletteMode::Files);
+                palette.query.focused = true;
+                s.ensure_recursive_file_index();
+                tx.focus("command-palette-input", false);
+            }
+        } else {
+            dispatch_shortcut_action(s, ShortcutAction::QuickSwitcher, tx);
+        }
+        return true;
+    }
+    if s.command_palette.is_some() {
+        return false;
     }
     if ev.key == Key::Escape
         && s.active_document()
@@ -161,30 +391,22 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     if s.shortcuts.matches(ShortcutAction::Find, ev, tx) && s.active_document().is_some() {
-        s.open_find_replace(false, None, tx);
-        return true;
+        return dispatch_shortcut_action(s, ShortcutAction::Find, tx);
     }
     if s.shortcuts.matches(ShortcutAction::Replace, ev, tx) && s.active_document().is_some() {
-        s.open_find_replace(true, None, tx);
-        return true;
+        return dispatch_shortcut_action(s, ShortcutAction::Replace, tx);
     }
     if s.shortcuts.matches(ShortcutAction::Reload, ev, tx) {
-        return request_reload_active_document(s, tx);
+        return dispatch_shortcut_action(s, ShortcutAction::Reload, tx);
     }
     if s.active_document()
         .is_some_and(OpenDocument::find_replace_open)
     {
         if s.shortcuts.matches(ShortcutAction::FindNext, ev, tx) {
-            if let Some(doc) = s.active_document_mut() {
-                doc.find_next(tx);
-            }
-            return true;
+            return dispatch_shortcut_action(s, ShortcutAction::FindNext, tx);
         }
         if s.shortcuts.matches(ShortcutAction::FindPrev, ev, tx) {
-            if let Some(doc) = s.active_document_mut() {
-                doc.find_prev(tx);
-            }
-            return true;
+            return dispatch_shortcut_action(s, ShortcutAction::FindPrev, tx);
         }
         if ev.key == Key::Function(3) && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
             if let Some(doc) = s.active_document_mut() {
@@ -389,89 +611,41 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
-    if s.shortcuts.matches(ShortcutAction::SaveAs, ev, tx) {
-        if s.active_document().is_some() {
-            request_save_as(s, tx);
-            return true;
+    for &action in &[
+        ShortcutAction::SaveAs,
+        ShortcutAction::ExportHtml,
+        ShortcutAction::ExportPdf,
+        ShortcutAction::Save,
+        ShortcutAction::OpenFile,
+        ShortcutAction::OpenFolder,
+        ShortcutAction::NewDocument,
+        ShortcutAction::NewTab,
+        ShortcutAction::CloseTab,
+        ShortcutAction::ToggleMode,
+        ShortcutAction::ToggleSplit,
+        ShortcutAction::ToggleSidebar,
+        ShortcutAction::ToggleOutline,
+        ShortcutAction::ZoomIn,
+        ShortcutAction::ZoomOut,
+        ShortcutAction::ZoomReset,
+    ] {
+        if s.shortcuts.matches(action, ev, tx) {
+            return dispatch_shortcut_action(s, action, tx);
         }
-        return false;
     }
-    if s.shortcuts.matches(ShortcutAction::ExportHtml, ev, tx) {
-        if s.active_document().is_some() {
-            request_export_active_document(s, crate::export::ExportFormat::Html, tx);
-            return true;
-        }
-        return false;
-    }
-    if s.shortcuts.matches(ShortcutAction::ExportPdf, ev, tx) {
-        if s.active_document().is_some() {
-            request_export_active_document(s, crate::export::ExportFormat::Pdf, tx);
-            return true;
-        }
-        return false;
-    }
-    if s.shortcuts.matches(ShortcutAction::Save, ev, tx) {
-        if s.active_document().is_some() {
-            save_active_document(s, tx);
-            return true;
-        }
-        return false;
-    }
-    if s.shortcuts.matches(ShortcutAction::OpenFile, ev, tx) {
-        request_open_file(s, tx);
-        return true;
-    }
-    if s.shortcuts.matches(ShortcutAction::OpenFolder, ev, tx) {
-        request_open_folder(s, tx);
-        return true;
-    }
-    if s.shortcuts.matches(ShortcutAction::NewDocument, ev, tx) {
-        open_blank_document(s);
-        return true;
-    }
-    if s.shortcuts.matches(ShortcutAction::NewTab, ev, tx) {
-        s.new_empty_tab();
-        return true;
-    }
-    if s.shortcuts.matches(ShortcutAction::CloseTab, ev, tx) {
-        return s.request_close_active_tab();
-    }
-    if s.shortcuts.matches(ShortcutAction::ToggleMode, ev, tx) {
-        if s.active_document().is_some() {
-            toggle_document_mode(s, tx);
-            return true;
-        }
-        return false;
-    }
-    if s.shortcuts.matches(ShortcutAction::ToggleSplit, ev, tx) {
-        if s.active_document().is_some() {
-            toggle_split_mode(s, tx);
-            return true;
-        }
-        return false;
-    }
-    if s.shortcuts.matches(ShortcutAction::ToggleSidebar, ev, tx) {
-        s.toggle_sidebar(tx);
-        return true;
-    }
-    if s.shortcuts.matches(ShortcutAction::ToggleOutline, ev, tx) {
-        if s.active_document().is_some() {
-            toggle_outline(s, tx);
-            return true;
-        }
-        return false;
-    }
-    if s.shortcuts.matches(ShortcutAction::ZoomIn, ev, tx) {
-        s.zoom_in();
-        return true;
-    }
-    if s.shortcuts.matches(ShortcutAction::ZoomOut, ev, tx) {
-        s.zoom_out();
-        return true;
-    }
-    if s.shortcuts.matches(ShortcutAction::ZoomReset, ev, tx) {
-        s.zoom_reset();
-        return true;
+
+    if ev.mods.cmd
+        && !ev.mods.alt
+        && !ev.mods.shift
+        && cmd_ch == Some('k')
+        && !is_inline_link_editor_focused(s, tx)
+        && Chord::parse("mod+k").is_ok_and(|chord| {
+            s.shortcuts
+                .find_conflict(ShortcutAction::QuickSwitcher, chord)
+                .is_none()
+        })
+    {
+        return dispatch_shortcut_action(s, ShortcutAction::QuickSwitcher, tx);
     }
 
     if !ev.mods.cmd || ev.mods.alt || ev.mods.shift {

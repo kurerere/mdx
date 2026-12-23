@@ -17,7 +17,7 @@ use rune_kit::shell::{
 };
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit, Loader, Menu,
-    MenuItem, glyphs,
+    MenuItem, ScrollBar, glyphs,
 };
 
 fn scaled_dialog_width(k: &Kit, base_w: f32, viewport: [f32; 2]) -> f32 {
@@ -165,6 +165,375 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
         .unwrap_or_else(|| file_name(&conflict.path));
     let desc = i18n::save_conflict_description(lang, &name);
 
+    let view_mode = conflict.view_mode;
+    let diff = &conflict.diff;
+    let added_fg = if k.dark {
+        rune::color::hex("#4ade80").expect("valid hex color")
+    } else {
+        rune::color::hex("#15803d").expect("valid hex color")
+    };
+    let added_bg = k.alpha(added_fg, if k.dark { 0.16 } else { 0.12 });
+    let removed_fg = k.c.danger.fg;
+    let removed_bg = k.alpha(k.c.danger.fg, if k.dark { 0.16 } else { 0.11 });
+    let surface_bg = if k.dark { k.c.layer_01 } else { k.c.bg_base };
+    let header_bg = if k.dark { k.c.layer_02 } else { k.c.layer_01 };
+    let mono_style = rune::TextStyle {
+        size: k.text_size(12.0),
+        line_height: k.text_size(18.0),
+        ..k.ty.mono
+    };
+    let gutter_style = rune::TextStyle {
+        size: k.text_size(11.0),
+        line_height: k.text_size(18.0),
+        ..k.ty.mono
+    };
+    let meta_style = scaled_text_style(k, 12.0, 500.0, 16.0);
+
+    let mut summary_left = row().gap(8.0).center_y();
+    if diff.fallback.is_none() {
+        summary_left = summary_left
+            .child(
+                text(format!("+{}", diff.added_lines))
+                    .font(rune::TextStyle {
+                        weight: 600.0,
+                        ..mono_style
+                    })
+                    .color(added_fg)
+                    .key("save-conflict-added-count"),
+            )
+            .child(
+                text(format!("-{}", diff.removed_lines))
+                    .font(rune::TextStyle {
+                        weight: 600.0,
+                        ..mono_style
+                    })
+                    .color(removed_fg)
+                    .key("save-conflict-removed-count"),
+            );
+        if diff.truncated {
+            summary_left = summary_left.child(
+                text(t.save_conflict_diff_truncated)
+                    .font(meta_style)
+                    .color(k.c.text_muted)
+                    .key("save-conflict-truncated-note"),
+            );
+        }
+    }
+
+    let mode_toggle = row()
+        .gap(4.0)
+        .center_y()
+        .child(
+            Button::new(t.save_conflict_diff_unified)
+                .variant(if view_mode == SaveConflictDiffView::Unified {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State, _tx: &mut Tx| {
+                    if let Some(c) = &mut s.save_conflict {
+                        c.view_mode = SaveConflictDiffView::Unified;
+                    }
+                })
+                .build(k)
+                .key("save-conflict-view-unified"),
+        )
+        .child(
+            Button::new(t.save_conflict_diff_side_by_side)
+                .variant(if view_mode == SaveConflictDiffView::SideBySide {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State, _tx: &mut Tx| {
+                    if let Some(c) = &mut s.save_conflict {
+                        c.view_mode = SaveConflictDiffView::SideBySide;
+                    }
+                })
+                .build(k)
+                .key("save-conflict-view-side-by-side"),
+        );
+
+    let toolbar = row()
+        .w_full()
+        .center_y()
+        .child(summary_left.grow(1.0))
+        .child(mode_toggle);
+
+    let gutter_w = k.text_size(32.0);
+    let sign_w = k.text_size(12.0);
+    let format_line_no = |n: Option<usize>| -> String {
+        match n {
+            Some(v) => format!("{v:>4}"),
+            None => String::new(),
+        }
+    };
+
+    let mut diff_list = col().w_full();
+    if let Some(fallback) = diff.fallback {
+        let note = match fallback {
+            SaveConflictDiffFallback::NonUtf8 => t.save_conflict_diff_non_utf8,
+            SaveConflictDiffFallback::Unreadable => t.save_conflict_diff_unreadable,
+        };
+        diff_list = diff_list.child(
+            row().w_full().px(12.0).py(18.0).center().child(
+                text(note)
+                    .font(meta_style)
+                    .color(k.c.text_muted)
+                    .key("save-conflict-diff-fallback"),
+            ),
+        );
+    } else if diff.rows.is_empty() {
+        diff_list = diff_list.child(
+            row().w_full().px(12.0).py(18.0).center().child(
+                text(t.save_conflict_diff_identical)
+                    .font(meta_style)
+                    .color(k.c.text_muted)
+                    .key("save-conflict-diff-identical"),
+            ),
+        );
+    } else if view_mode == SaveConflictDiffView::Unified {
+        for diff_row in &diff.rows {
+            match diff_row.kind {
+                SaveConflictDiffRowKind::Separator { skipped_lines } => {
+                    diff_list = diff_list.child(
+                        row()
+                            .w_full()
+                            .px(10.0)
+                            .py(3.0)
+                            .fill(header_bg)
+                            .center()
+                            .child(
+                                text(i18n::save_conflict_diff_skipped_lines(lang, skipped_lines))
+                                    .font(gutter_style)
+                                    .color(k.c.text_muted),
+                            ),
+                    );
+                }
+                SaveConflictDiffRowKind::Context
+                | SaveConflictDiffRowKind::Removed
+                | SaveConflictDiffRowKind::Added => {
+                    let (prefix, bg, sign_color) = match diff_row.kind {
+                        SaveConflictDiffRowKind::Removed => ("-", Some(removed_bg), removed_fg),
+                        SaveConflictDiffRowKind::Added => ("+", Some(added_bg), added_fg),
+                        SaveConflictDiffRowKind::Context => (" ", None, k.c.text_muted),
+                        SaveConflictDiffRowKind::Separator { .. } => unreachable!(),
+                    };
+                    let mut line_el = row()
+                        .w_full()
+                        .px(8.0)
+                        .py(1.5)
+                        .gap(6.0)
+                        .child(
+                            text(format_line_no(diff_row.disk_line))
+                                .font(gutter_style)
+                                .color(k.c.text_muted)
+                                .w(gutter_w)
+                                .nowrap(),
+                        )
+                        .child(
+                            text(format_line_no(diff_row.memory_line))
+                                .font(gutter_style)
+                                .color(k.c.text_muted)
+                                .w(gutter_w)
+                                .nowrap(),
+                        )
+                        .child(
+                            text(prefix)
+                                .font(rune::TextStyle {
+                                    weight: 600.0,
+                                    ..mono_style
+                                })
+                                .color(sign_color)
+                                .w(sign_w)
+                                .nowrap(),
+                        )
+                        .child(
+                            text(if diff_row.text.is_empty() {
+                                " "
+                            } else {
+                                diff_row.text.as_str()
+                            })
+                            .font(mono_style)
+                            .color(k.c.text_base)
+                            .wrap()
+                            .grow(1.0)
+                            .min_w(0.0),
+                        );
+                    if let Some(fill) = bg {
+                        line_el = line_el.fill(fill);
+                    }
+                    diff_list = diff_list.child(line_el);
+                }
+            }
+        }
+    } else {
+        for pair in diff.side_by_side_rows() {
+            if let Some(skipped) = pair.separator_skipped {
+                diff_list = diff_list.child(
+                    row()
+                        .w_full()
+                        .px(10.0)
+                        .py(3.0)
+                        .fill(header_bg)
+                        .center()
+                        .child(
+                            text(i18n::save_conflict_diff_skipped_lines(lang, skipped))
+                                .font(gutter_style)
+                                .color(k.c.text_muted),
+                        ),
+                );
+                continue;
+            }
+            let mut left = row()
+                .grow(1.0)
+                .min_w(0.0)
+                .px(8.0)
+                .py(1.5)
+                .gap(6.0)
+                .child(
+                    text(format_line_no(pair.disk_line))
+                        .font(gutter_style)
+                        .color(k.c.text_muted)
+                        .w(gutter_w)
+                        .nowrap(),
+                )
+                .child(
+                    text(
+                        pair.disk_text
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(" "),
+                    )
+                    .font(mono_style)
+                    .color(if pair.disk_removed {
+                        removed_fg
+                    } else {
+                        k.c.text_base
+                    })
+                    .wrap()
+                    .grow(1.0)
+                    .min_w(0.0),
+                );
+            if pair.disk_removed {
+                left = left.fill(removed_bg);
+            }
+
+            let mut right = row()
+                .grow(1.0)
+                .min_w(0.0)
+                .px(8.0)
+                .py(1.5)
+                .gap(6.0)
+                .child(
+                    text(format_line_no(pair.memory_line))
+                        .font(gutter_style)
+                        .color(k.c.text_muted)
+                        .w(gutter_w)
+                        .nowrap(),
+                )
+                .child(
+                    text(
+                        pair.memory_text
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(" "),
+                    )
+                    .font(mono_style)
+                    .color(if pair.memory_added {
+                        added_fg
+                    } else {
+                        k.c.text_base
+                    })
+                    .wrap()
+                    .grow(1.0)
+                    .min_w(0.0),
+                );
+            if pair.memory_added {
+                right = right.fill(added_bg);
+            }
+
+            diff_list = diff_list.child(
+                row()
+                    .w_full()
+                    .child(left)
+                    .child(vertical_rule(k))
+                    .child(right),
+            );
+        }
+    }
+
+    let diff_height = (viewport[1] * 0.42).clamp(160.0, 340.0);
+    let mut diff_frame = col()
+        .w_full()
+        .fill(surface_bg)
+        .radius(8.0)
+        .clip_rounded(8.0)
+        .border(1.0, k.c.border_muted);
+
+    if view_mode == SaveConflictDiffView::SideBySide && diff.fallback.is_none() {
+        diff_frame = diff_frame
+            .child(
+                row()
+                    .w_full()
+                    .fill(header_bg)
+                    .child(
+                        row().grow(1.0).min_w(0.0).px(10.0).py(5.0).child(
+                            text(t.save_conflict_diff_disk)
+                                .font(meta_style)
+                                .color(k.c.text_muted),
+                        ),
+                    )
+                    .child(vertical_rule(k))
+                    .child(
+                        row().grow(1.0).min_w(0.0).px(10.0).py(5.0).child(
+                            text(t.save_conflict_diff_memory)
+                                .font(meta_style)
+                                .color(k.c.text_muted),
+                        ),
+                    ),
+            )
+            .child(horizontal_rule(k));
+    } else if diff.fallback.is_none() {
+        diff_frame = diff_frame
+            .child(
+                row()
+                    .w_full()
+                    .fill(header_bg)
+                    .px(10.0)
+                    .py(5.0)
+                    .gap(12.0)
+                    .child(
+                        text(format!("- {}", t.save_conflict_diff_disk))
+                            .font(meta_style)
+                            .color(removed_fg),
+                    )
+                    .child(
+                        text(format!("+ {}", t.save_conflict_diff_memory))
+                            .font(meta_style)
+                            .color(added_fg),
+                    ),
+            )
+            .child(horizontal_rule(k));
+    }
+
+    diff_frame = diff_frame.child(
+        diff_list
+            .h(diff_height)
+            .min_h(0.0)
+            .scroll_bar(k)
+            .key("save-conflict-diff"),
+    );
+
+    let body = col()
+        .w_full()
+        .px(20.0)
+        .gap(8.0)
+        .child(toolbar)
+        .child(diff_frame);
+
     let footer = row()
         .gap(8.0)
         .center_y()
@@ -209,15 +578,21 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
                 .key("save-conflict-overwrite"),
         );
 
+    let base_width = match view_mode {
+        SaveConflictDiffView::Unified => 740.0,
+        SaveConflictDiffView::SideBySide => 880.0,
+    };
+
     Dialog::new("save-conflict", t.save_conflict_title)
         .open(true)
-        .width(scaled_dialog_width(k, 520.0, viewport))
+        .width(scaled_dialog_width(k, base_width, viewport))
         .fit()
         .description(desc)
         .close_label(t.unsaved_cancel)
         .on_close_tx(|s: &mut State, tx: &mut Tx| {
             s.close_save_conflict(tx);
         })
+        .child(body)
         .footer(footer)
         .build(k, overlays);
 }
