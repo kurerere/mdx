@@ -45753,4 +45753,302 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         doc.commit_edit_snapshot(u64::MAX, None, false);
         assert!(doc.pending_edit_snapshot.is_none());
     }
+
+    #[test]
+    fn save_conflict_dialog_exposes_pressed_states_diff_signs_and_focusable_scroll() {
+        let mut rt = runtime();
+        let path = PathBuf::from("conflict-a11y.md");
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file("# Hello\nline in editor\n".to_owned(), path.clone()),
+            )];
+            s.active = 0;
+            let disk = ConflictDiskContent::Utf8 {
+                text: "# External\nline on disk\n".to_owned(),
+                truncated: false,
+            };
+            s.open_save_conflict(SaveConflictDialogState::new(
+                1,
+                path.clone(),
+                Some(&disk),
+                "# Hello\nline in editor\n",
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Unified view starts pressed; Side-by-side starts unpressed; scroll region is focusable.
+        let diff_info = element_info(&rt, "save-conflict-diff");
+        assert!(
+            diff_info.focusable,
+            "save-conflict-diff must be keyboard-focusable"
+        );
+        let unified_tree = rt.accessibility_json();
+        let diff_node = find_a11y_node(&unified_tree, "save-conflict-diff")
+            .expect("save-conflict-diff a11y node");
+        assert_eq!(diff_node["name"], crate::i18n::EN.save_conflict_diff_label);
+        let unified_btn = find_a11y_node(&unified_tree, "save-conflict-view-unified")
+            .expect("save-conflict-view-unified");
+        let side_btn = find_a11y_node(&unified_tree, "save-conflict-view-side-by-side")
+            .expect("save-conflict-view-side-by-side");
+        assert!(a11y_states(unified_btn).contains(&"checked"));
+        assert!(a11y_states(side_btn).contains(&"unchecked"));
+
+        // Switch to side-by-side view and verify pressed states flip and `-`/`+` prefixes render.
+        click(&mut rt, "save-conflict-view-side-by-side");
+        let sbs_tree = rt.accessibility_json();
+        let unified_btn2 = find_a11y_node(&sbs_tree, "save-conflict-view-unified")
+            .expect("save-conflict-view-unified after toggle");
+        let side_btn2 = find_a11y_node(&sbs_tree, "save-conflict-view-side-by-side")
+            .expect("save-conflict-view-side-by-side after toggle");
+        assert!(a11y_states(unified_btn2).contains(&"unchecked"));
+        assert!(a11y_states(side_btn2).contains(&"checked"));
+
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(
+            texts.iter().any(|t| t == "-"),
+            "side-by-side diff must render explicit '-' sign for removed lines"
+        );
+        assert!(
+            texts.iter().any(|t| t == "+"),
+            "side-by-side diff must render explicit '+' sign for added lines"
+        );
+    }
+
+    #[test]
+    fn recovery_prompt_exposes_focusable_list_alert_warning_and_discard_focus_transfer() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                10,
+                OpenDocument::file("# Draft\n".to_owned(), PathBuf::from("draft.md")),
+            )];
+            s.active = 0;
+            s.recovery_prompt = Some(RecoveryPromptState {
+                recovered_tabs: vec![RecoveredTabRef {
+                    window_key: crate::windows::PRIMARY_WINDOW_KEY.to_owned(),
+                    tab_id: 10,
+                    draft_id: "draft-1".to_owned(),
+                    is_untitled: false,
+                }],
+                conflicts: vec![],
+                confirming_discard: false,
+            });
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Draft list is focusable and labeled.
+        assert!(
+            element_info(&rt, "recovery-prompt-draft-list").focusable,
+            "recovery-prompt-draft-list must be keyboard-focusable"
+        );
+        let initial_tree = rt.accessibility_json();
+        let list_node = find_a11y_node(&initial_tree, "recovery-prompt-draft-list")
+            .expect("recovery-prompt-draft-list a11y node");
+        assert_eq!(
+            list_node["name"],
+            crate::i18n::EN.recovery_prompt_draft_list_label
+        );
+
+        // Activating Discard shows alert-role warning and shifts focus to cancel-discard.
+        click(&mut rt, "recovery-prompt-discard");
+        let confirm_tree = rt.accessibility_json();
+        let warning_node = find_a11y_node(&confirm_tree, "recovery-prompt-discard-warning")
+            .expect("recovery-prompt-discard-warning a11y node");
+        assert_eq!(warning_node["role"], "alert");
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some("recovery-prompt-cancel-discard"),
+            "entering discard confirmation must move focus to cancel-discard"
+        );
+
+        // Canceling discard returns focus to recovery-prompt-discard.
+        click(&mut rt, "recovery-prompt-cancel-discard");
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some("recovery-prompt-discard"),
+            "canceling discard confirmation must return focus to discard"
+        );
+    }
+
+    #[test]
+    fn find_replace_compact_layout_controls_and_tab_order() {
+        let mut rt = Runtime::new(
+            State::default(),
+            view,
+            MIN_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.update(|s, tx| {
+            s.appearance.language = Language::En;
+            s.sidebar_open = true;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file("Alpha beta Alpha\n".to_owned(), PathBuf::from("compact.md")),
+            )];
+            s.active = 0;
+            if let Some(doc) = s.active_document_mut() {
+                doc.open_find_replace(true, tx);
+                doc.find_replace.query = rune::TextEdit::new("Alpha");
+                doc.find_replace.query.focused = true;
+                doc.find_replace.replacement.focused = false;
+                doc.refresh_find_matches();
+                tx.focus("find-input", false);
+            }
+        });
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert!(
+            rt.find("find-controls-row").is_some(),
+            "expected compact layout at MIN_WINDOW_SIZE"
+        );
+        let a11y = rt.accessibility_json();
+        let toggle =
+            find_a11y_node(&a11y, "find-toggle-replace").expect("find-toggle-replace node");
+        assert_eq!(toggle["controls"], serde_json::json!(["replace-row"]));
+        assert!(a11y_states(toggle).contains(&"expanded"));
+
+        assert_eq!(focused_key(&rt).as_deref(), Some("find-input"));
+        let expected_order = [
+            "find-case-toggle",
+            "find-word-toggle",
+            "find-regex-toggle",
+            "find-prev",
+            "find-next",
+            "find-close",
+            "replace-input",
+        ];
+        for expected in expected_order {
+            rt.key(KeyEvent {
+                key: Key::Tab,
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(
+                focused_key(&rt).as_deref(),
+                Some(expected),
+                "compact Tab order should visit {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn copy_error_details_surfaces_render_status_without_moving_focus() {
+        let mut rt = runtime();
+        let io_err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "access denied");
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.errors.push(crate::error::AppError::save_file(
+                PathBuf::from("missing.md"),
+                &io_err,
+                1,
+            ));
+            s.config_alert = Some(ConfigAlert::SaveFailed {
+                error: "permission denied writing config".into(),
+            });
+            s.config_alert_details_expanded = true;
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        // 1. Error banner copy details.
+        click(&mut rt, "error-bar-details");
+        assert!(
+            rt.state.errors.items()[0].details_expanded,
+            "clicking error-bar-details should expand error details"
+        );
+        rt.update(|_, tx| tx.focus("error-bar-copy-details", true));
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "error-bar-copy-details");
+        let err_tree = rt.accessibility_json();
+        let err_status = find_a11y_node(&err_tree, "error-bar-copy-details-status")
+            .expect("error-bar copy status");
+        assert_eq!(err_status["role"], "status");
+        assert_eq!(err_status["name"], crate::i18n::EN.copied);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some("error-bar-copy-details"),
+            "copying error banner details must keep focus on the button"
+        );
+
+        // 2. Config alert copy details.
+        rt.update(|_, tx| tx.focus("config-alert-copy-details", true));
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "config-alert-copy-details");
+        let cfg_tree = rt.accessibility_json();
+        let cfg_status = find_a11y_node(&cfg_tree, "config-alert-copy-details-status")
+            .expect("config-alert copy status");
+        assert_eq!(cfg_status["role"], "status");
+        assert_eq!(cfg_status["name"], crate::i18n::EN.copied);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some("config-alert-copy-details"),
+            "copying config alert details must keep focus on the button"
+        );
+
+        // 3. Settings dialog default-md-editor copy details.
+        click(&mut rt, "settings-button");
+        click(&mut rt, "settings-nav-general");
+        rt.update(|s, _| {
+            if let Some(dialog) = &mut s.settings {
+                dialog.default_editor.feedback =
+                    Some(crate::settings::DefaultEditorFeedback::Failed(
+                        crate::default_editor::DefaultEditorError::RegistryWrite {
+                            detail: "registry access denied".into(),
+                        },
+                    ));
+                dialog.default_editor.error_details_open = true;
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        rt.update(|_, tx| tx.focus("default-md-editor-copy-details", true));
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "default-md-editor-copy-details");
+        let settings_tree = rt.accessibility_json();
+        let settings_status =
+            find_a11y_node(&settings_tree, "default-md-editor-copy-details-status")
+                .expect("settings copy status");
+        assert_eq!(settings_status["role"], "status");
+        assert_eq!(settings_status["name"], crate::i18n::EN.copied);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some("default-md-editor-copy-details"),
+            "copying settings error details must keep focus on the button"
+        );
+
+        // 4. Updater dialog error copy details.
+        rt.update(|s, _| {
+            s.settings = None;
+            s.updater.phase = crate::updater::UpdatePhase::Failed {
+                release: crate::scenes::scene_release_info(),
+                error: crate::updater::UpdateError::Other {
+                    detail: "tls handshake failed".into(),
+                },
+            };
+            s.updater.dialog = Some(crate::updater::UpdateDialogKind::Error);
+            s.updater.error_details_open = true;
+        });
+        rt.frame(1.0 / 60.0);
+        rt.update(|_, tx| tx.focus("update-error-copy-details", true));
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "update-error-copy-details");
+        let upd_tree = rt.accessibility_json();
+        let upd_status = find_a11y_node(&upd_tree, "update-error-copy-details-status")
+            .expect("updater copy status");
+        assert_eq!(upd_status["role"], "status");
+        assert_eq!(upd_status["name"], crate::i18n::EN.copied);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some("update-error-copy-details"),
+            "copying updater error details must keep focus on the button"
+        );
+    }
 }
