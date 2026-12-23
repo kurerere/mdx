@@ -877,6 +877,7 @@ pub(crate) struct State {
     pub(crate) export_worker: ExportWorker,
     pub(crate) image_save_worker: ImageSaveWorker,
     pub(crate) image_loader: crate::image_loader::ImageLoader,
+    pub(crate) mermaid_worker: crate::mermaid::MermaidWorker,
     pub(crate) session_worker: SessionRecoveryWorker,
     pub(crate) startup_restore_worker: StartupRestoreWorker,
     pub(crate) startup_restore: Option<StartupRestoreState>,
@@ -2333,6 +2334,7 @@ impl Default for State {
             export_worker: ExportWorker::new(),
             image_save_worker: ImageSaveWorker::new(),
             image_loader: crate::image_loader::ImageLoader::new(),
+            mermaid_worker: crate::mermaid::MermaidWorker::new(),
             session_worker: SessionRecoveryWorker::new(),
             startup_restore_worker: StartupRestoreWorker::new(),
             startup_restore: None,
@@ -5570,6 +5572,10 @@ impl State {
         true
     }
 
+    pub(crate) fn apply_completed_mermaid_renders(&mut self) -> bool {
+        !self.mermaid_worker.apply_completed().is_empty()
+    }
+
     pub(crate) fn apply_completed_dirty_reconciles(&mut self) -> bool {
         let results = self.dirty_worker.drain_completed();
         if results.is_empty() {
@@ -8614,6 +8620,10 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.primary_handle.is_none() && s.image_loader.has_pending_or_in_flight() {
         tx.wake_after(Duration::from_millis(16));
     }
+    let mermaid_render_changed = s.apply_completed_mermaid_renders();
+    if s.primary_handle.is_none() && s.mermaid_worker.has_pending_or_in_flight() {
+        tx.wake_after(Duration::from_millis(16));
+    }
     let folder_scan_changed = s.apply_completed_folder_scans();
     if s.primary_handle.is_none() && s.folder_scan_worker.has_pending_or_in_flight() {
         tx.wake_after(Duration::from_millis(16));
@@ -8644,6 +8654,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         || export_changed
         || image_save_changed
         || image_load_changed
+        || mermaid_render_changed
         || folder_scan_changed
         || workspace_search_changed
         || link_index_changed

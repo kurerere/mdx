@@ -426,6 +426,72 @@ pub(crate) fn app_scenes() -> &'static [SceneEntry] {
             s.active = 0;
             s.next_tab_id = 2;
         }),
+        ("mermaid", |s| {
+            let md = concat!(
+                "# Mermaid Architecture Diagrams\n\n",
+                "Diagrams are laid out on a background worker with stale-while-revalidate caching.\n\n",
+                "```mermaid\n",
+                "flowchart LR\n",
+                "    A[Markdown Input] --> B{Mermaid Worker}\n",
+                "    B -->|Cache Hit| C[Instant Render]\n",
+                "    B -->|Background Job| D[Vector Layout]\n",
+                "    D --> E[UI Wake & Swap]\n",
+                "```\n\n",
+                "```mermaid\n",
+                "sequenceDiagram\n",
+                "    participant UI as UI Thread\n",
+                "    participant W as MermaidWorker\n",
+                "    UI->>W: Enqueue(block_id, key)\n",
+                "    W-->>UI: Stale or Placeholder\n",
+                "    W->>UI: Wake + Arc<MermaidVectorDiagram>\n",
+                "```\n\n",
+                "```mermaid\n",
+                "not a valid diagram\n",
+                "    A --> B\n",
+                "```\n",
+            );
+            s.appearance.language = Language::En;
+            s.appearance.theme = Theme::Light;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.to_owned(), PathBuf::from("architecture.md")),
+            )];
+            s.active = 0;
+            s.next_tab_id = 2;
+        }),
+        ("mermaid-dark", |s| {
+            let md = concat!(
+                "# Mermaid Architecture Diagrams\n\n",
+                "Diagrams are laid out on a background worker with stale-while-revalidate caching.\n\n",
+                "```mermaid\n",
+                "flowchart LR\n",
+                "    A[Markdown Input] --> B{Mermaid Worker}\n",
+                "    B -->|Cache Hit| C[Instant Render]\n",
+                "    B -->|Background Job| D[Vector Layout]\n",
+                "    D --> E[UI Wake & Swap]\n",
+                "```\n\n",
+                "```mermaid\n",
+                "sequenceDiagram\n",
+                "    participant UI as UI Thread\n",
+                "    participant W as MermaidWorker\n",
+                "    UI->>W: Enqueue(block_id, key)\n",
+                "    W-->>UI: Stale or Placeholder\n",
+                "    W->>UI: Wake + Arc<MermaidVectorDiagram>\n",
+                "```\n\n",
+                "```mermaid\n",
+                "not a valid diagram\n",
+                "    A --> B\n",
+                "```\n",
+            );
+            s.appearance.language = Language::En;
+            s.appearance.theme = Theme::Dark;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.to_owned(), PathBuf::from("architecture.md")),
+            )];
+            s.active = 0;
+            s.next_tab_id = 2;
+        }),
         ("update-available", |s| {
             s.reset_to_empty();
             s.updater.set_available(scene_release_info());

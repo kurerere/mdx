@@ -3664,6 +3664,14 @@ pub(crate) fn markdown_document_with_options(
                             }
                             _ => 0,
                         };
+                        let mermaid_rev = match block {
+                            EditorBlock::Code { language, .. }
+                                if crate::mermaid::is_mermaid_language(language.as_deref()) =>
+                            {
+                                s.mermaid_worker.revision_for(block_id)
+                            }
+                            _ => 0,
+                        };
                         let image_editing_here = doc
                             .image_editor
                             .as_ref()
@@ -3707,6 +3715,7 @@ pub(crate) fn markdown_document_with_options(
                             lang: Language,
                             text_scale_bits: u32,
                             image_loader_rev: u64,
+                            mermaid_rev: u64,
                             image_editing_here: bool,
                             footnote_rev: u64,
                         }
@@ -3778,6 +3787,7 @@ pub(crate) fn markdown_document_with_options(
                             lang,
                             text_scale_bits,
                             image_loader_rev,
+                            mermaid_rev,
                             image_editing_here,
                             footnote_rev,
                         };
@@ -3829,6 +3839,9 @@ pub(crate) fn markdown_document_with_options(
                                             copied_here,
                                             lang_picker_here,
                                             lang,
+                                            &s.mermaid_worker,
+                                            mermaid_rev,
+                                            s.primary_handle.clone(),
                                         )
                                     } else {
                                         let find_linear =
@@ -3850,6 +3863,9 @@ pub(crate) fn markdown_document_with_options(
                                                 find_ranges: &find_linear,
                                                 prose_width,
                                                 lang,
+                                                mermaid_worker: &s.mermaid_worker,
+                                                mermaid_rev,
+                                                wake_handle: s.primary_handle.clone(),
                                             },
                                             prose_w,
                                             &row_kit,
