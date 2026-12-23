@@ -8,18 +8,17 @@ use std::io;
 use std::ops::Range;
 use std::sync::Arc;
 
-use pulldown_cmark::{CodeBlockKind, Event, MetadataBlockKind, Parser, Tag, TagEnd};
+use pulldown_cmark::{CowStr, Tag, TagEnd};
 use rune::{MAX_LIST_LEVEL, TextEdit};
 
 use crate::blocks::{code_block_body, detect_fence_with_kind, extract_link_ref_defs};
 use crate::math::estimate_math_block_height;
 use crate::mermaid::{estimate_mermaid_height_lines, is_mermaid_language};
 use crate::rich_md::{
-    BlockKindTag, EditedBlockSnapshot, EditorBlock, LinkRefMap, RichBlockKind,
+    BlockKindTag, EditedBlockSnapshot, EditorBlock, LinkRefMap, MarkdownBlockSink, RichBlockKind,
     collapsed_gap_for_tags, extract_display_math_body, extract_footnote_def_body,
-    extract_frontmatter_body, line_start_at, markdown_options, new_rich_edit,
-    parse_inline_markdown_with_refs, parse_link_ref_defs, trim_trailing_line_breaks,
-    write_editor_block_markdown,
+    extract_frontmatter_body, new_rich_edit, parse_inline_markdown_with_refs, parse_link_ref_defs,
+    parse_markdown_blocks, trim_trailing_line_breaks, write_editor_block_markdown,
 };
 use crate::table::{TableEditState, parse_gfm_table, scan_gfm_table_metrics};
 use crate::{COLLAPSE_LINE_COUNT, COLLAPSED_CODE_HEIGHT};
@@ -1602,6 +1601,412 @@ pub(crate) struct BlockStore {
     focus_clear_visits: Cell<usize>,
 }
 
+struct LazySlotSink<'a> {
+    src: &'a str,
+    next_id: &'a mut u64,
+    slots: Vec<BlockSlot>,
+    heading_range: Option<Range<usize>>,
+    heading_buf: String,
+    heading_img_stack: Vec<(usize, String)>,
+    inline_span: Option<(usize, usize)>,
+    para_display_math_range: Option<Range<usize>>,
+    para_has_non_display_math: bool,
+}
+
+impl<'a> LazySlotSink<'a> {
+    fn new(src: &'a str, next_id: &'a mut u64) -> Self {
+        Self {
+            src,
+            next_id,
+            slots: Vec::new(),
+            heading_range: None,
+            heading_buf: String::new(),
+            heading_img_stack: Vec::new(),
+            inline_span: None,
+            para_display_math_range: None,
+            para_has_non_display_math: false,
+        }
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = *self.next_id;
+        *self.next_id += 1;
+        id
+    }
+
+    fn record_inline(&mut self, range: &Range<usize>) {
+        match &mut self.inline_span {
+            Some((s, e)) => {
+                *s = (*s).min(range.start);
+                *e = (*e).max(range.end);
+            }
+            None => {
+                self.inline_span = Some((range.start, range.end));
+            }
+        }
+    }
+}
+
+impl MarkdownBlockSink for LazySlotSink<'_> {
+    fn has_pending_rich_content(&self) -> bool {
+        self.inline_span.is_some()
+    }
+
+    fn flush_rich(&mut self, kind: RichBlockKind, block_start: usize, end_hint: usize) {
+        let h_range = self.heading_range.take();
+        let span = self.inline_span.take();
+        let block_end = trim_trailing_line_breaks(self.src, block_start, end_hint);
+        let block_range = block_start..block_end;
+
+        let (source_range, heading_text) = if kind.heading_level().is_some() {
+            let hr = h_range.unwrap_or_else(|| block_range.clone());
+            let h_end = trim_trailing_line_breaks(self.src, hr.start, hr.end);
+            let h_text = std::mem::take(&mut self.heading_buf);
+            (hr.start..h_end, Some(h_text))
+        } else {
+            self.heading_buf.clear();
+            let sr = span
+                .map(|(s, e)| {
+                    let e = trim_trailing_line_breaks(self.src, s, e);
+                    s..e.max(s)
+                })
+                .unwrap_or(block_end..block_end);
+            (sr, None)
+        };
+
+        let measure_str = heading_text
+            .as_deref()
+            .unwrap_or_else(|| self.src.get(source_range.clone()).unwrap_or(""));
+        let content_height = estimate_rich_content_height(kind, measure_str, 760.0, 1.0);
+
+        let id = self.alloc_id();
+        self.slots.push(BlockSlot::Raw(RawBlockMeta {
+            id,
+            summary: RawBlockSummary::Rich { kind, heading_text },
+            source_range,
+            block_range,
+            content_height,
+        }));
+    }
+
+    fn on_heading_start(&mut self, range: Range<usize>) {
+        self.heading_buf.clear();
+        self.heading_img_stack.clear();
+        self.inline_span = None;
+        self.heading_range = Some(range);
+    }
+
+    fn on_paragraph_start(&mut self) {
+        self.heading_buf.clear();
+        self.inline_span = None;
+        self.heading_range = None;
+        self.para_display_math_range = None;
+        self.para_has_non_display_math = false;
+    }
+
+    fn try_finish_display_math(&mut self, block_start: usize, block_end: usize) -> bool {
+        let math_range = if !self.para_has_non_display_math
+            && let Some(r) = self.para_display_math_range.take()
+        {
+            Some(r)
+        } else {
+            self.para_display_math_range = None;
+            let raw_para = self.src.get(block_start..block_end).unwrap_or("").trim();
+            (raw_para.starts_with("$$")
+                && raw_para.ends_with("$$")
+                && raw_para.len() >= 4
+                && raw_para.contains('\n'))
+            .then_some(block_start..block_end)
+        };
+
+        let Some(math_range) = math_range else {
+            return false;
+        };
+
+        self.inline_span = None;
+        self.heading_range = None;
+        self.heading_buf.clear();
+        let raw_math = self.src.get(math_range.clone()).unwrap_or("");
+        let body = extract_display_math_body(raw_math);
+        let line_count = body.lines().count().max(1);
+        let content_height = estimate_math_block_height(line_count, 1.0);
+        let id = self.alloc_id();
+        self.slots.push(BlockSlot::Raw(RawBlockMeta {
+            id,
+            summary: RawBlockSummary::MathBlock { line_count },
+            source_range: math_range,
+            block_range: block_start..block_end,
+            content_height,
+        }));
+        true
+    }
+
+    fn emit_standalone_image(
+        &mut self,
+        alt: String,
+        url: String,
+        title: Option<String>,
+        block_start: usize,
+        block_end: usize,
+    ) {
+        self.para_display_math_range = None;
+        self.heading_range = None;
+        self.heading_buf.clear();
+        self.inline_span = None;
+        let id = self.alloc_id();
+        self.slots.push(BlockSlot::Raw(RawBlockMeta {
+            id,
+            summary: RawBlockSummary::Image { alt, url, title },
+            source_range: block_start..block_end,
+            block_range: block_start..block_end,
+            content_height: crate::image_loader::DEFAULT_IMAGE_BLOCK_HEIGHT,
+        }));
+    }
+
+    fn clear_paragraph_math(&mut self) {
+        self.para_display_math_range = None;
+    }
+
+    fn on_frontmatter(&mut self, range: Range<usize>) {
+        let raw = self.src.get(range.clone()).unwrap_or("");
+        let body = extract_frontmatter_body(raw);
+        let line_count = body.lines().count().max(1);
+        let content_height = estimate_frontmatter_content_height(line_count, 1.0);
+        let id = self.alloc_id();
+        self.slots.push(BlockSlot::Raw(RawBlockMeta {
+            id,
+            summary: RawBlockSummary::Frontmatter { line_count },
+            source_range: range.clone(),
+            block_range: range,
+            content_height,
+        }));
+    }
+
+    fn on_footnote_def(&mut self, label: CowStr<'_>, range: Range<usize>) {
+        let raw = self.src.get(range.clone()).unwrap_or("");
+        let label_str = label.into_string();
+        let body = extract_footnote_def_body(raw, &label_str);
+        let content_height =
+            estimate_rich_content_height(RichBlockKind::Paragraph, &body, 716.0, 1.0) + 12.0;
+        let id = self.alloc_id();
+        self.slots.push(BlockSlot::Raw(RawBlockMeta {
+            id,
+            summary: RawBlockSummary::FootnoteDef { label: label_str },
+            source_range: range.clone(),
+            block_range: range,
+            content_height,
+        }));
+    }
+
+    fn on_code_block(&mut self, is_fenced: bool, range: Range<usize>) {
+        let ls = range.start;
+        let raw = self.src.get(range.clone()).unwrap_or("");
+        let (fence, language) = detect_fence_with_kind(self.src, ls, is_fenced);
+        let is_mermaid = is_mermaid_language(language.as_deref());
+        let (body_lines, wrapped_lines) =
+            code_block_line_metrics(raw, &fence, CODE_VIEW_AVAIL_W, 1.0);
+        let content_height =
+            estimate_code_content_height(is_mermaid, body_lines, wrapped_lines, false, 1.0);
+        let id = self.alloc_id();
+        self.slots.push(BlockSlot::Raw(RawBlockMeta {
+            id,
+            summary: RawBlockSummary::Code {
+                is_mermaid,
+                is_fenced,
+                line_count: body_lines,
+                wrapped_lines,
+            },
+            source_range: range.clone(),
+            block_range: range,
+            content_height,
+        }));
+    }
+
+    fn on_table(&mut self, range: Range<usize>) {
+        let raw = self.src.get(range.clone()).unwrap_or("");
+        if let Some((_cols, _rows, content_height)) =
+            scan_gfm_table_metrics(raw, 1.0, estimate_wrapped_lines)
+        {
+            let id = self.alloc_id();
+            self.slots.push(BlockSlot::Raw(RawBlockMeta {
+                id,
+                summary: RawBlockSummary::Table,
+                source_range: range.clone(),
+                block_range: range,
+                content_height,
+            }));
+        } else {
+            let content_height =
+                estimate_rich_content_height(RichBlockKind::Paragraph, raw, 760.0, 1.0);
+            let id = self.alloc_id();
+            self.slots.push(BlockSlot::Raw(RawBlockMeta {
+                id,
+                summary: RawBlockSummary::Rich {
+                    kind: RichBlockKind::Paragraph,
+                    heading_text: None,
+                },
+                source_range: range.clone(),
+                block_range: range,
+                content_height,
+            }));
+        }
+    }
+
+    fn on_inline_tag_start(&mut self, _tag: Tag<'_>, range: &Range<usize>) {
+        self.record_inline(range);
+    }
+
+    fn on_inline_tag_end(&mut self, _tag_end: TagEnd, range: &Range<usize>) {
+        self.record_inline(range);
+    }
+
+    fn on_image_start(&mut self, dest_url: CowStr<'_>, range: &Range<usize>) {
+        if self.heading_range.is_some() {
+            self.heading_img_stack
+                .push((self.heading_buf.len(), dest_url.into_string()));
+        }
+        self.record_inline(range);
+    }
+
+    fn on_image_end(&mut self, range: &Range<usize>) {
+        if self.heading_range.is_some()
+            && let Some((s, url)) = self.heading_img_stack.pop()
+        {
+            let alt = self.heading_buf[s..].to_owned();
+            self.heading_buf.truncate(s);
+            self.heading_buf.push_str(&format!("![{alt}]({url})"));
+        }
+        self.record_inline(range);
+    }
+
+    fn on_text(&mut self, text: &str, range: &Range<usize>) {
+        if !text.trim().is_empty() {
+            self.para_has_non_display_math = true;
+        }
+        if self.heading_range.is_some() {
+            self.heading_buf.push_str(text);
+        }
+        self.record_inline(range);
+    }
+
+    fn on_inline_math(&mut self, tex: &str, range: &Range<usize>) {
+        self.para_has_non_display_math = true;
+        if self.heading_range.is_some() {
+            self.heading_buf.push('$');
+            self.heading_buf.push_str(tex);
+            self.heading_buf.push('$');
+        }
+        self.record_inline(range);
+    }
+
+    fn on_display_math(&mut self, tex: &str, in_plain_paragraph: bool, range: &Range<usize>) {
+        if in_plain_paragraph
+            && !self.para_has_non_display_math
+            && self.para_display_math_range.is_none()
+        {
+            self.para_display_math_range = Some(range.clone());
+        } else {
+            self.para_has_non_display_math = true;
+            self.para_display_math_range = None;
+        }
+        if self.heading_range.is_some() {
+            self.heading_buf.push_str("$$");
+            self.heading_buf.push_str(tex);
+            self.heading_buf.push_str("$$");
+        }
+        self.record_inline(range);
+    }
+
+    fn on_footnote_ref(&mut self, label: &str, range: &Range<usize>) {
+        self.para_has_non_display_math = true;
+        if self.heading_range.is_some() {
+            self.heading_buf.push_str("[^");
+            self.heading_buf.push_str(label);
+            self.heading_buf.push(']');
+        }
+        self.record_inline(range);
+    }
+
+    fn on_code(&mut self, code: &str, _in_image: bool, range: &Range<usize>) {
+        if self.heading_range.is_some() {
+            self.heading_buf.push_str(code);
+        }
+        self.record_inline(range);
+    }
+
+    fn on_inline_html(&mut self, html: &str, range: &Range<usize>) {
+        if self.heading_range.is_some() {
+            if crate::rich_md::is_html_br(html) {
+                if !self.heading_buf.is_empty() {
+                    self.heading_buf.push('\n');
+                }
+            } else {
+                self.heading_buf.push_str(html);
+            }
+        }
+        self.record_inline(range);
+    }
+
+    fn on_break(&mut self, range: &Range<usize>) {
+        if self.heading_range.is_some() && !self.heading_buf.is_empty() {
+            self.heading_buf.push('\n');
+        }
+        if self.inline_span.is_some() {
+            self.record_inline(range);
+        }
+    }
+
+    fn on_rule(&mut self, range: Range<usize>) {
+        let id = self.alloc_id();
+        self.slots.push(BlockSlot::Raw(RawBlockMeta {
+            id,
+            summary: RawBlockSummary::Rule,
+            source_range: range.clone(),
+            block_range: range,
+            content_height: 21.0,
+        }));
+    }
+
+    fn last_is_html(&self) -> bool {
+        matches!(
+            self.slots.last(),
+            Some(BlockSlot::Raw(RawBlockMeta {
+                summary: RawBlockSummary::Html,
+                ..
+            }))
+        )
+    }
+
+    fn extend_last_html(&mut self, range: Range<usize>) {
+        if let Some(BlockSlot::Raw(RawBlockMeta {
+            summary: RawBlockSummary::Html,
+            source_range,
+            block_range,
+            content_height,
+            ..
+        })) = self.slots.last_mut()
+        {
+            *source_range = range.clone();
+            *block_range = range.clone();
+            let raw_chunk = self.src.get(range).unwrap_or("");
+            *content_height = raw_chunk.lines().count().max(1) as f32 * 22.0 + 12.0;
+        }
+    }
+
+    fn on_html(&mut self, range: Range<usize>) {
+        let raw_chunk = self.src.get(range.clone()).unwrap_or("");
+        let content_height = raw_chunk.lines().count().max(1) as f32 * 22.0 + 12.0;
+        let id = self.alloc_id();
+        self.slots.push(BlockSlot::Raw(RawBlockMeta {
+            id,
+            summary: RawBlockSummary::Html,
+            source_range: range.clone(),
+            block_range: range,
+            content_height,
+        }));
+    }
+}
+
 impl BlockStore {
     pub(crate) fn empty() -> Self {
         Self {
@@ -1633,899 +2038,10 @@ impl BlockStore {
 
         let raw_source: Arc<str> = Arc::from(source);
         let src: &str = &raw_source;
-        let mut alloc_id = || {
-            let id = *next_id;
-            *next_id += 1;
-            id
-        };
 
-        let mut slots: Vec<BlockSlot> = Vec::new();
-        let mut covered_ranges: Vec<Range<usize>> = Vec::new();
-
-        let mut depth = 0usize;
-        let mut top_start: Option<usize> = None;
-        let mut quote_depth = 0usize;
-        let mut list_stack: Vec<(bool, u8)> = Vec::new();
-
-        let mut in_text_container: Option<RichBlockKind> = None;
-        let mut container_block_start: Option<usize> = None;
-        let mut heading_range: Option<Range<usize>> = None;
-        let mut heading_buf = String::new();
-        let mut heading_img_stack: Vec<(usize, String)> = Vec::new();
-        let mut item_line_start: Option<usize> = None;
-        let mut item_emitted_primary: Vec<bool> = Vec::new();
-        let mut inline_span: Option<(usize, usize)> = None;
-        let mut task_for_item: Option<bool> = None;
-        let mut skip_code_depth = 0usize;
-        let mut skip_table_depth = 0usize;
-        let mut skip_meta_depth = 0usize;
-        let mut skip_footnote_depth = 0usize;
-        let mut para_display_math_range: Option<Range<usize>> = None;
-        let mut para_has_non_display_math = false;
-        let mut img_depth = 0usize;
-        let mut standalone_img = crate::rich_md::StandaloneImageState::Inactive;
-
-        let record_inline = |span: &mut Option<(usize, usize)>, r: &Range<usize>| match span {
-            Some((s, e)) => {
-                *s = (*s).min(r.start);
-                *e = (*e).max(r.end);
-            }
-            None => {
-                *span = Some((r.start, r.end));
-            }
-        };
-
-        let flush_rich_slot = |slots: &mut Vec<BlockSlot>,
-                               kind: RichBlockKind,
-                               block_start: usize,
-                               end_hint: usize,
-                               heading_range: &mut Option<Range<usize>>,
-                               heading_buf: &mut String,
-                               inline_span: &mut Option<(usize, usize)>,
-                               alloc: &mut dyn FnMut() -> u64| {
-            let h_range = heading_range.take();
-            let span = inline_span.take();
-            let block_end = trim_trailing_line_breaks(src, block_start, end_hint);
-            let block_range = block_start..block_end;
-
-            let (source_range, heading_text) = if kind.heading_level().is_some() {
-                let hr = h_range.unwrap_or_else(|| block_range.clone());
-                let h_end = trim_trailing_line_breaks(src, hr.start, hr.end);
-                let h_text = std::mem::take(heading_buf);
-                (hr.start..h_end, Some(h_text))
-            } else {
-                heading_buf.clear();
-                let sr = span
-                    .map(|(s, e)| {
-                        let e = trim_trailing_line_breaks(src, s, e);
-                        s..e.max(s)
-                    })
-                    .unwrap_or(block_end..block_end);
-                (sr, None)
-            };
-
-            let measure_str = heading_text
-                .as_deref()
-                .unwrap_or_else(|| src.get(source_range.clone()).unwrap_or(""));
-            let content_height = estimate_rich_content_height(kind, measure_str, 760.0, 1.0);
-
-            slots.push(BlockSlot::Raw(RawBlockMeta {
-                id: alloc(),
-                summary: RawBlockSummary::Rich { kind, heading_text },
-                source_range,
-                block_range,
-                content_height,
-            }));
-        };
-
-        let flush_pending_rich_slot = |in_text_container: &mut Option<RichBlockKind>,
-                                       container_block_start: &mut Option<usize>,
-                                       slots: &mut Vec<BlockSlot>,
-                                       heading_range: &mut Option<Range<usize>>,
-                                       heading_buf: &mut String,
-                                       inline_span: &mut Option<(usize, usize)>,
-                                       alloc: &mut dyn FnMut() -> u64,
-                                       range_start: usize| {
-            if let Some(pending_kind) = in_text_container.take()
-                && inline_span.is_some()
-            {
-                let bs = container_block_start
-                    .take()
-                    .unwrap_or_else(|| line_start_at(src, range_start));
-                flush_rich_slot(
-                    slots,
-                    pending_kind,
-                    bs,
-                    range_start,
-                    heading_range,
-                    heading_buf,
-                    inline_span,
-                    alloc,
-                );
-            }
-        };
-
-        let ensure_list_slot_container =
-            |in_text_container: &mut Option<RichBlockKind>,
-             container_block_start: &mut Option<usize>,
-             item_line_start: &mut Option<usize>,
-             list_stack: &[(bool, u8)],
-             task_for_item: &mut Option<bool>,
-             item_emitted_primary: &mut [bool],
-             range_start: usize| {
-                if in_text_container.is_none()
-                    && let Some(&(ordered, lvl)) = list_stack.last()
-                {
-                    let kind = if let Some(checked) = task_for_item.take() {
-                        RichBlockKind::Task {
-                            level: lvl,
-                            checked,
-                        }
-                    } else if ordered {
-                        RichBlockKind::Numbered {
-                            level: lvl,
-                            heading: None,
-                        }
-                    } else {
-                        RichBlockKind::Bullet {
-                            level: lvl,
-                            heading: None,
-                        }
-                    };
-                    if let Some(emitted) = item_emitted_primary.last_mut() {
-                        *emitted = true;
-                    }
-                    *container_block_start = Some(
-                        item_line_start
-                            .take()
-                            .unwrap_or_else(|| line_start_at(src, range_start)),
-                    );
-                    *in_text_container = Some(kind);
-                }
-            };
-
-        for (event, range) in Parser::new_ext(src, markdown_options()).into_offset_iter() {
-            if skip_code_depth > 0 {
-                match event {
-                    Event::Start(_) => skip_code_depth += 1,
-                    Event::End(_) => {
-                        skip_code_depth -= 1;
-                        if skip_code_depth == 0 {
-                            depth = depth.saturating_sub(1);
-                            if depth == 0
-                                && let Some(start) = top_start.take()
-                            {
-                                covered_ranges
-                                    .push(start..trim_trailing_line_breaks(src, start, range.end));
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-            if skip_table_depth > 0 {
-                match event {
-                    Event::Start(_) => skip_table_depth += 1,
-                    Event::End(_) => {
-                        skip_table_depth -= 1;
-                        if skip_table_depth == 0 {
-                            depth = depth.saturating_sub(1);
-                            if depth == 0
-                                && let Some(start) = top_start.take()
-                            {
-                                covered_ranges
-                                    .push(start..trim_trailing_line_breaks(src, start, range.end));
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-            if skip_meta_depth > 0 {
-                match event {
-                    Event::Start(_) => skip_meta_depth += 1,
-                    Event::End(_) => {
-                        skip_meta_depth -= 1;
-                        if skip_meta_depth == 0 {
-                            depth = depth.saturating_sub(1);
-                            if depth == 0
-                                && let Some(start) = top_start.take()
-                            {
-                                covered_ranges
-                                    .push(start..trim_trailing_line_breaks(src, start, range.end));
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-            if skip_footnote_depth > 0 {
-                match event {
-                    Event::Start(_) => skip_footnote_depth += 1,
-                    Event::End(_) => {
-                        skip_footnote_depth -= 1;
-                        if skip_footnote_depth == 0 {
-                            depth = depth.saturating_sub(1);
-                            if depth == 0
-                                && let Some(start) = top_start.take()
-                            {
-                                covered_ranges
-                                    .push(start..trim_trailing_line_breaks(src, start, range.end));
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-
-            match event {
-                Event::Start(tag) => {
-                    if depth == 0 {
-                        let ls = line_start_at(src, range.start);
-                        let start = if src[ls..range.start].chars().all(|c| c == ' ' || c == '\t') {
-                            ls
-                        } else {
-                            range.start
-                        };
-                        top_start = Some(start);
-                    }
-                    depth += 1;
-
-                    match tag {
-                        Tag::BlockQuote(_) => {
-                            flush_pending_rich_slot(
-                                &mut in_text_container,
-                                &mut container_block_start,
-                                &mut slots,
-                                &mut heading_range,
-                                &mut heading_buf,
-                                &mut inline_span,
-                                &mut alloc_id,
-                                range.start,
-                            );
-                            quote_depth += 1;
-                        }
-                        Tag::List(first_num) => {
-                            flush_pending_rich_slot(
-                                &mut in_text_container,
-                                &mut container_block_start,
-                                &mut slots,
-                                &mut heading_range,
-                                &mut heading_buf,
-                                &mut inline_span,
-                                &mut alloc_id,
-                                range.start,
-                            );
-                            let lvl = (list_stack.len() as u8).min(MAX_LIST_LEVEL);
-                            list_stack.push((first_num.is_some(), lvl));
-                        }
-                        Tag::Item => {
-                            task_for_item = None;
-                            item_line_start = Some(line_start_at(src, range.start));
-                            item_emitted_primary.push(false);
-                        }
-                        Tag::Heading { level, .. } => {
-                            heading_buf.clear();
-                            heading_img_stack.clear();
-                            inline_span = None;
-                            heading_range = Some(range.clone());
-                            let h = (level as u8).clamp(1, 6);
-                            let (kind, bs) = if let Some(&(ordered, lvl)) = list_stack.last()
-                                && item_emitted_primary.last() != Some(&true)
-                            {
-                                if let Some(emitted) = item_emitted_primary.last_mut() {
-                                    *emitted = true;
-                                }
-                                let kind = if ordered {
-                                    RichBlockKind::Numbered {
-                                        level: lvl,
-                                        heading: Some(h),
-                                    }
-                                } else {
-                                    RichBlockKind::Bullet {
-                                        level: lvl,
-                                        heading: Some(h),
-                                    }
-                                };
-                                let bs = item_line_start
-                                    .take()
-                                    .unwrap_or_else(|| line_start_at(src, range.start));
-                                (kind, bs)
-                            } else if quote_depth > 0 {
-                                (
-                                    RichBlockKind::Quote { heading: Some(h) },
-                                    line_start_at(src, range.start),
-                                )
-                            } else {
-                                (RichBlockKind::Heading(h), line_start_at(src, range.start))
-                            };
-                            container_block_start = Some(bs);
-                            in_text_container = Some(kind);
-                        }
-                        Tag::Paragraph => {
-                            heading_buf.clear();
-                            inline_span = None;
-                            heading_range = None;
-                            para_display_math_range = None;
-                            para_has_non_display_math = false;
-                            let is_primary_list_para = !list_stack.is_empty()
-                                && item_emitted_primary.last() != Some(&true);
-                            let kind = if is_primary_list_para
-                                && let Some(&(ordered, lvl)) = list_stack.last()
-                            {
-                                if let Some(emitted) = item_emitted_primary.last_mut() {
-                                    *emitted = true;
-                                }
-                                if let Some(checked) = task_for_item.take() {
-                                    RichBlockKind::Task {
-                                        level: lvl,
-                                        checked,
-                                    }
-                                } else if ordered {
-                                    RichBlockKind::Numbered {
-                                        level: lvl,
-                                        heading: None,
-                                    }
-                                } else {
-                                    RichBlockKind::Bullet {
-                                        level: lvl,
-                                        heading: None,
-                                    }
-                                }
-                            } else if quote_depth > 0 {
-                                RichBlockKind::Quote { heading: None }
-                            } else {
-                                RichBlockKind::Paragraph
-                            };
-                            let bs = if is_primary_list_para {
-                                item_line_start
-                                    .take()
-                                    .unwrap_or_else(|| line_start_at(src, range.start))
-                            } else {
-                                line_start_at(src, range.start)
-                            };
-                            container_block_start = Some(bs);
-                            in_text_container = Some(kind);
-                            standalone_img.begin_paragraph(kind == RichBlockKind::Paragraph);
-                        }
-                        Tag::MetadataBlock(MetadataBlockKind::YamlStyle) => {
-                            let ls = line_start_at(src, range.start);
-                            let end = trim_trailing_line_breaks(src, ls, range.end);
-                            let raw = src.get(ls..end).unwrap_or("");
-                            let body = extract_frontmatter_body(raw);
-                            let line_count = body.lines().count().max(1);
-                            let content_height =
-                                estimate_frontmatter_content_height(line_count, 1.0);
-                            slots.push(BlockSlot::Raw(RawBlockMeta {
-                                id: alloc_id(),
-                                summary: RawBlockSummary::Frontmatter { line_count },
-                                source_range: ls..end,
-                                block_range: ls..end,
-                                content_height,
-                            }));
-                            skip_meta_depth = 1;
-                        }
-                        Tag::FootnoteDefinition(label) => {
-                            let ls = line_start_at(src, range.start);
-                            let end = trim_trailing_line_breaks(src, ls, range.end);
-                            let raw = src.get(ls..end).unwrap_or("");
-                            let label_str = label.into_string();
-                            let body = extract_footnote_def_body(raw, &label_str);
-                            let content_height = estimate_rich_content_height(
-                                RichBlockKind::Paragraph,
-                                &body,
-                                716.0,
-                                1.0,
-                            ) + 12.0;
-                            slots.push(BlockSlot::Raw(RawBlockMeta {
-                                id: alloc_id(),
-                                summary: RawBlockSummary::FootnoteDef { label: label_str },
-                                source_range: ls..end,
-                                block_range: ls..end,
-                                content_height,
-                            }));
-                            skip_footnote_depth = 1;
-                        }
-                        Tag::CodeBlock(cb_kind) => {
-                            flush_pending_rich_slot(
-                                &mut in_text_container,
-                                &mut container_block_start,
-                                &mut slots,
-                                &mut heading_range,
-                                &mut heading_buf,
-                                &mut inline_span,
-                                &mut alloc_id,
-                                range.start,
-                            );
-                            if let Some(emitted) = item_emitted_primary.last_mut() {
-                                *emitted = true;
-                            }
-                            let ls = line_start_at(src, range.start);
-                            let end = trim_trailing_line_breaks(src, ls, range.end);
-                            let raw = src.get(ls..end).unwrap_or("");
-                            let is_fenced = matches!(cb_kind, CodeBlockKind::Fenced(_));
-                            let (fence, language) = detect_fence_with_kind(src, ls, is_fenced);
-                            let is_mermaid = is_mermaid_language(language.as_deref());
-                            let (body_lines, wrapped_lines) =
-                                code_block_line_metrics(raw, &fence, CODE_VIEW_AVAIL_W, 1.0);
-                            let content_height = estimate_code_content_height(
-                                is_mermaid,
-                                body_lines,
-                                wrapped_lines,
-                                false,
-                                1.0,
-                            );
-                            slots.push(BlockSlot::Raw(RawBlockMeta {
-                                id: alloc_id(),
-                                summary: RawBlockSummary::Code {
-                                    is_mermaid,
-                                    is_fenced,
-                                    line_count: body_lines,
-                                    wrapped_lines,
-                                },
-                                source_range: ls..end,
-                                block_range: ls..end,
-                                content_height,
-                            }));
-                            skip_code_depth = 1;
-                        }
-                        Tag::Table(_) => {
-                            flush_pending_rich_slot(
-                                &mut in_text_container,
-                                &mut container_block_start,
-                                &mut slots,
-                                &mut heading_range,
-                                &mut heading_buf,
-                                &mut inline_span,
-                                &mut alloc_id,
-                                range.start,
-                            );
-                            if let Some(emitted) = item_emitted_primary.last_mut() {
-                                *emitted = true;
-                            }
-                            let ls = line_start_at(src, range.start);
-                            let end = trim_trailing_line_breaks(src, ls, range.end);
-                            let raw = src.get(ls..end).unwrap_or("");
-                            if let Some((_cols, _rows, content_height)) =
-                                scan_gfm_table_metrics(raw, 1.0, estimate_wrapped_lines)
-                            {
-                                slots.push(BlockSlot::Raw(RawBlockMeta {
-                                    id: alloc_id(),
-                                    summary: RawBlockSummary::Table,
-                                    source_range: ls..end,
-                                    block_range: ls..end,
-                                    content_height,
-                                }));
-                            } else {
-                                let content_height = estimate_rich_content_height(
-                                    RichBlockKind::Paragraph,
-                                    raw,
-                                    760.0,
-                                    1.0,
-                                );
-                                slots.push(BlockSlot::Raw(RawBlockMeta {
-                                    id: alloc_id(),
-                                    summary: RawBlockSummary::Rich {
-                                        kind: RichBlockKind::Paragraph,
-                                        heading_text: None,
-                                    },
-                                    source_range: ls..end,
-                                    block_range: ls..end,
-                                    content_height,
-                                }));
-                            }
-                            skip_table_depth = 1;
-                        }
-                        Tag::Strong | Tag::Emphasis | Tag::Strikethrough | Tag::Link { .. } => {
-                            ensure_list_slot_container(
-                                &mut in_text_container,
-                                &mut container_block_start,
-                                &mut item_line_start,
-                                &list_stack,
-                                &mut task_for_item,
-                                &mut item_emitted_primary,
-                                range.start,
-                            );
-                            standalone_img.on_other_inline_tag();
-                            record_inline(&mut inline_span, &range);
-                        }
-                        Tag::Image {
-                            dest_url, title, ..
-                        } => {
-                            ensure_list_slot_container(
-                                &mut in_text_container,
-                                &mut container_block_start,
-                                &mut item_line_start,
-                                &list_stack,
-                                &mut task_for_item,
-                                &mut item_emitted_primary,
-                                range.start,
-                            );
-                            standalone_img.on_image_start(dest_url.as_ref(), title.as_ref());
-                            img_depth += 1;
-                            if heading_range.is_some() {
-                                heading_img_stack.push((heading_buf.len(), dest_url.into_string()));
-                            }
-                            record_inline(&mut inline_span, &range);
-                        }
-                        _ => {}
-                    }
-                }
-                Event::End(tag_end) => {
-                    match tag_end {
-                        TagEnd::Strong
-                        | TagEnd::Emphasis
-                        | TagEnd::Strikethrough
-                        | TagEnd::Link => {
-                            record_inline(&mut inline_span, &range);
-                        }
-                        TagEnd::Image => {
-                            img_depth = img_depth.saturating_sub(1);
-                            standalone_img.on_image_end(img_depth);
-                            if heading_range.is_some()
-                                && let Some((s, url)) = heading_img_stack.pop()
-                            {
-                                let alt = heading_buf[s..].to_owned();
-                                heading_buf.truncate(s);
-                                heading_buf.push_str(&format!("![{alt}]({url})"));
-                            }
-                            record_inline(&mut inline_span, &range);
-                        }
-                        TagEnd::Heading(_) | TagEnd::Paragraph => {
-                            if let Some(kind) = in_text_container.take() {
-                                let bs = container_block_start
-                                    .take()
-                                    .unwrap_or_else(|| line_start_at(src, range.start));
-                                let block_end = trim_trailing_line_breaks(src, bs, range.end);
-                                let math_range = if kind == RichBlockKind::Paragraph {
-                                    if !para_has_non_display_math
-                                        && let Some(r) = para_display_math_range.take()
-                                    {
-                                        Some(r)
-                                    } else {
-                                        para_display_math_range = None;
-                                        let raw_para = src.get(bs..block_end).unwrap_or("").trim();
-                                        (raw_para.starts_with("$$")
-                                            && raw_para.ends_with("$$")
-                                            && raw_para.len() >= 4
-                                            && raw_para.contains('\n'))
-                                        .then_some(bs..block_end)
-                                    }
-                                } else {
-                                    para_display_math_range = None;
-                                    None
-                                };
-                                if let Some(math_range) = math_range {
-                                    standalone_img.reset();
-                                    inline_span = None;
-                                    heading_range = None;
-                                    heading_buf.clear();
-                                    let raw_math = src.get(math_range.clone()).unwrap_or("");
-                                    let body = extract_display_math_body(raw_math);
-                                    let line_count = body.lines().count().max(1);
-                                    let content_height =
-                                        estimate_math_block_height(line_count, 1.0);
-                                    slots.push(BlockSlot::Raw(RawBlockMeta {
-                                        id: alloc_id(),
-                                        summary: RawBlockSummary::MathBlock { line_count },
-                                        source_range: math_range,
-                                        block_range: bs..block_end,
-                                        content_height,
-                                    }));
-                                } else if kind == RichBlockKind::Paragraph
-                                    && let Some((alt, url, title)) = standalone_img.take_complete()
-                                {
-                                    para_display_math_range = None;
-                                    heading_range = None;
-                                    heading_buf.clear();
-                                    inline_span = None;
-                                    slots.push(BlockSlot::Raw(RawBlockMeta {
-                                        id: alloc_id(),
-                                        summary: RawBlockSummary::Image { alt, url, title },
-                                        source_range: bs..block_end,
-                                        block_range: bs..block_end,
-                                        content_height:
-                                            crate::image_loader::DEFAULT_IMAGE_BLOCK_HEIGHT,
-                                    }));
-                                } else {
-                                    para_display_math_range = None;
-                                    standalone_img.reset();
-                                    flush_rich_slot(
-                                        &mut slots,
-                                        kind,
-                                        bs,
-                                        range.end,
-                                        &mut heading_range,
-                                        &mut heading_buf,
-                                        &mut inline_span,
-                                        &mut alloc_id,
-                                    );
-                                }
-                            } else {
-                                para_display_math_range = None;
-                                standalone_img.reset();
-                            }
-                        }
-                        TagEnd::Item => {
-                            if let Some(kind) = in_text_container.take() {
-                                let bs = container_block_start
-                                    .take()
-                                    .or_else(|| item_line_start.take())
-                                    .unwrap_or_else(|| line_start_at(src, range.start));
-                                flush_rich_slot(
-                                    &mut slots,
-                                    kind,
-                                    bs,
-                                    range.end,
-                                    &mut heading_range,
-                                    &mut heading_buf,
-                                    &mut inline_span,
-                                    &mut alloc_id,
-                                );
-                            } else if inline_span.is_some()
-                                && let Some(&(ordered, lvl)) = list_stack.last()
-                            {
-                                let kind = if let Some(checked) = task_for_item.take() {
-                                    RichBlockKind::Task {
-                                        level: lvl,
-                                        checked,
-                                    }
-                                } else if ordered {
-                                    RichBlockKind::Numbered {
-                                        level: lvl,
-                                        heading: None,
-                                    }
-                                } else {
-                                    RichBlockKind::Bullet {
-                                        level: lvl,
-                                        heading: None,
-                                    }
-                                };
-                                let bs = item_line_start
-                                    .take()
-                                    .unwrap_or_else(|| line_start_at(src, range.start));
-                                flush_rich_slot(
-                                    &mut slots,
-                                    kind,
-                                    bs,
-                                    range.end,
-                                    &mut heading_range,
-                                    &mut heading_buf,
-                                    &mut inline_span,
-                                    &mut alloc_id,
-                                );
-                            }
-                            item_emitted_primary.pop();
-                            item_line_start = None;
-                            task_for_item = None;
-                        }
-                        TagEnd::List(_) => {
-                            list_stack.pop();
-                        }
-                        TagEnd::BlockQuote(_) => {
-                            quote_depth = quote_depth.saturating_sub(1);
-                        }
-                        _ => {}
-                    }
-
-                    depth = depth.saturating_sub(1);
-                    if depth == 0
-                        && let Some(start) = top_start.take()
-                    {
-                        let end = trim_trailing_line_breaks(src, start, range.end);
-                        covered_ranges.push(start..end);
-                    }
-                }
-                Event::TaskListMarker(checked) => {
-                    task_for_item = Some(checked);
-                }
-                Event::Text(t) => {
-                    ensure_list_slot_container(
-                        &mut in_text_container,
-                        &mut container_block_start,
-                        &mut item_line_start,
-                        &list_stack,
-                        &mut task_for_item,
-                        &mut item_emitted_primary,
-                        range.start,
-                    );
-                    if !t.trim().is_empty() {
-                        para_has_non_display_math = true;
-                    }
-                    standalone_img.on_text(&t);
-                    if heading_range.is_some() {
-                        heading_buf.push_str(&t);
-                    }
-                    record_inline(&mut inline_span, &range);
-                }
-                Event::InlineMath(tex) => {
-                    ensure_list_slot_container(
-                        &mut in_text_container,
-                        &mut container_block_start,
-                        &mut item_line_start,
-                        &list_stack,
-                        &mut task_for_item,
-                        &mut item_emitted_primary,
-                        range.start,
-                    );
-                    para_has_non_display_math = true;
-                    standalone_img.on_other_inline_tag();
-                    if heading_range.is_some() {
-                        heading_buf.push('$');
-                        heading_buf.push_str(&tex);
-                        heading_buf.push('$');
-                    }
-                    record_inline(&mut inline_span, &range);
-                }
-                Event::DisplayMath(tex) => {
-                    ensure_list_slot_container(
-                        &mut in_text_container,
-                        &mut container_block_start,
-                        &mut item_line_start,
-                        &list_stack,
-                        &mut task_for_item,
-                        &mut item_emitted_primary,
-                        range.start,
-                    );
-                    standalone_img.on_other_inline_tag();
-                    if in_text_container == Some(RichBlockKind::Paragraph)
-                        && !para_has_non_display_math
-                        && para_display_math_range.is_none()
-                    {
-                        para_display_math_range = Some(range.clone());
-                    } else {
-                        para_has_non_display_math = true;
-                        para_display_math_range = None;
-                    }
-                    if heading_range.is_some() {
-                        heading_buf.push_str("$$");
-                        heading_buf.push_str(&tex);
-                        heading_buf.push_str("$$");
-                    }
-                    record_inline(&mut inline_span, &range);
-                }
-                Event::FootnoteReference(label) => {
-                    ensure_list_slot_container(
-                        &mut in_text_container,
-                        &mut container_block_start,
-                        &mut item_line_start,
-                        &list_stack,
-                        &mut task_for_item,
-                        &mut item_emitted_primary,
-                        range.start,
-                    );
-                    para_has_non_display_math = true;
-                    standalone_img.on_other_inline_tag();
-                    if heading_range.is_some() {
-                        heading_buf.push_str("[^");
-                        heading_buf.push_str(&label);
-                        heading_buf.push(']');
-                    }
-                    record_inline(&mut inline_span, &range);
-                }
-                Event::Code(code) => {
-                    ensure_list_slot_container(
-                        &mut in_text_container,
-                        &mut container_block_start,
-                        &mut item_line_start,
-                        &list_stack,
-                        &mut task_for_item,
-                        &mut item_emitted_primary,
-                        range.start,
-                    );
-                    standalone_img.on_code(&code);
-                    if heading_range.is_some() {
-                        heading_buf.push_str(&code);
-                    }
-                    record_inline(&mut inline_span, &range);
-                }
-                Event::InlineHtml(html) => {
-                    ensure_list_slot_container(
-                        &mut in_text_container,
-                        &mut container_block_start,
-                        &mut item_line_start,
-                        &list_stack,
-                        &mut task_for_item,
-                        &mut item_emitted_primary,
-                        range.start,
-                    );
-                    standalone_img.on_inline_html();
-                    if heading_range.is_some() {
-                        if crate::rich_md::is_html_br(&html) {
-                            if !heading_buf.is_empty() {
-                                heading_buf.push('\n');
-                            }
-                        } else {
-                            heading_buf.push_str(&html);
-                        }
-                    }
-                    record_inline(&mut inline_span, &range);
-                }
-                Event::SoftBreak | Event::HardBreak => {
-                    standalone_img.on_break();
-                    if heading_range.is_some() && !heading_buf.is_empty() {
-                        heading_buf.push('\n');
-                    }
-                    if inline_span.is_some() {
-                        record_inline(&mut inline_span, &range);
-                    }
-                }
-                Event::Rule => {
-                    flush_pending_rich_slot(
-                        &mut in_text_container,
-                        &mut container_block_start,
-                        &mut slots,
-                        &mut heading_range,
-                        &mut heading_buf,
-                        &mut inline_span,
-                        &mut alloc_id,
-                        range.start,
-                    );
-                    let start = line_start_at(src, range.start);
-                    let end = trim_trailing_line_breaks(src, start, range.end);
-                    if depth == 0 {
-                        covered_ranges.push(start..end);
-                    }
-                    slots.push(BlockSlot::Raw(RawBlockMeta {
-                        id: alloc_id(),
-                        summary: RawBlockSummary::Rule,
-                        source_range: start..end,
-                        block_range: start..end,
-                        content_height: 21.0,
-                    }));
-                }
-                Event::Html(_) => {
-                    flush_pending_rich_slot(
-                        &mut in_text_container,
-                        &mut container_block_start,
-                        &mut slots,
-                        &mut heading_range,
-                        &mut heading_buf,
-                        &mut inline_span,
-                        &mut alloc_id,
-                        range.start,
-                    );
-                    let start = line_start_at(src, range.start);
-                    let end = trim_trailing_line_breaks(src, start, range.end);
-                    if depth == 0
-                        && let Some(prev_range) = covered_ranges.last_mut()
-                        && let Some(BlockSlot::Raw(RawBlockMeta {
-                            summary: RawBlockSummary::Html,
-                            source_range,
-                            block_range,
-                            content_height,
-                            ..
-                        })) = slots.last_mut()
-                    {
-                        let gap = src.get(prev_range.end..start).unwrap_or("");
-                        if gap.lines().filter(|l| l.trim().is_empty()).count() == 0 {
-                            prev_range.end = end;
-                            *source_range = prev_range.clone();
-                            *block_range = prev_range.clone();
-                            let raw_chunk = src.get(prev_range.clone()).unwrap_or("");
-                            *content_height = raw_chunk.lines().count().max(1) as f32 * 22.0 + 12.0;
-                            continue;
-                        }
-                    }
-                    if depth == 0 {
-                        covered_ranges.push(start..end);
-                    }
-                    let raw_chunk = src.get(start..end).unwrap_or("");
-                    let content_height = raw_chunk.lines().count().max(1) as f32 * 22.0 + 12.0;
-                    slots.push(BlockSlot::Raw(RawBlockMeta {
-                        id: alloc_id(),
-                        summary: RawBlockSummary::Html,
-                        source_range: start..end,
-                        block_range: start..end,
-                        content_height,
-                    }));
-                }
-            }
-        }
+        let mut sink = LazySlotSink::new(src, next_id);
+        let covered_ranges = parse_markdown_blocks(src, &mut sink);
+        let slots = sink.slots;
 
         let ref_defs = extract_link_ref_defs(src, &covered_ranges);
         let ref_map = parse_link_ref_defs(&ref_defs);
