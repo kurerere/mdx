@@ -54,6 +54,7 @@ std::thread_local! {
     static PREVIEW_ROW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PREVIEW_BUILT_BLOCK_IDS: std::cell::RefCell<Vec<u64>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static HTML_VIEW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -70,6 +71,16 @@ pub(crate) fn preview_row_build_count() -> usize {
 #[cfg(test)]
 pub(crate) fn preview_built_block_ids() -> Vec<u64> {
     PREVIEW_BUILT_BLOCK_IDS.with(|ids| ids.borrow().clone())
+}
+
+#[cfg(test)]
+pub(crate) fn reset_html_view_build_counter() {
+    HTML_VIEW_BUILDS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn html_view_build_count() -> usize {
+    HTML_VIEW_BUILDS.with(std::cell::Cell::get)
 }
 
 fn record_rich_field_layout(
@@ -3992,11 +4003,6 @@ pub(crate) fn markdown_document_with_options(
                                     prose_key
                                 } else if crate::mermaid::is_mermaid_language(language.as_deref()) {
                                     mermaid_prose_key
-                                } else if language
-                                    .as_deref()
-                                    .is_some_and(|l| l.eq_ignore_ascii_case("diff"))
-                                {
-                                    quantized_prose_key
                                 } else {
                                     0
                                 }
@@ -4198,10 +4204,32 @@ pub(crate) fn markdown_document_with_options(
                                     })
                                     .child(horizontal_rule(&row_kit)),
                                 EditorBlock::Html { raw, .. } => {
-                                    let html_prose_w = prose_width.max_width().unwrap_or(prose_w);
-                                    let style =
-                                        markdown_style_fluid_for_width(&row_kit, html_prose_w)
+                                    let html_view = memo(
+                                        format!("html-view-{doc_tab_id}-{block_id}"),
+                                        (
+                                            doc.reload_gen,
+                                            block_rev,
+                                            row_kit.dark,
+                                            row_kit.text_scale().to_bits(),
+                                            prose_width,
+                                        ),
+                                        || {
+                                            #[cfg(test)]
+                                            HTML_VIEW_BUILDS.with(|c| c.set(c.get() + 1));
+                                            let html_prose_w =
+                                                prose_width.max_width().unwrap_or(prose_w);
+                                            let style = markdown_style_fluid_for_width(
+                                                &row_kit,
+                                                html_prose_w,
+                                            )
                                             .prose_center(false);
+                                            Markdown::new(raw.clone())
+                                                .scroll_wide(true)
+                                                .wrap_anywhere(true)
+                                                .style(style)
+                                                .build(&row_kit)
+                                        },
+                                    );
                                     let mut html_box = col()
                                         .key(format!("rich-html-{block_id}"))
                                         .w_full()
@@ -4212,13 +4240,7 @@ pub(crate) fn markdown_document_with_options(
                                                 tx.live_only();
                                             }
                                         })
-                                        .child(
-                                            Markdown::new(raw.clone())
-                                                .scroll_wide(true)
-                                                .wrap_anywhere(true)
-                                                .style(style)
-                                                .build(&row_kit),
-                                        );
+                                        .child(html_view);
                                     if doc.find_replace.html_is_active_match(block_id) {
                                         let active_fill = rune::oklch(0.76, 0.17, 65.0).alpha(0.14);
                                         let active_border =
