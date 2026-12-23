@@ -43356,6 +43356,136 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn settings_theme_cards_and_system_badge_scale_to_200_percent_and_align_rows() {
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(State::default(), view, DEFAULT_WINDOW_SIZE, env);
+        rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
+        rt.frame(0.0);
+
+        click(&mut rt, "settings-button");
+        click(&mut rt, "theme-system");
+
+        let badge_1x = element_info(&rt, "theme-card-light-system-active");
+        let heading_1x = element_info(&rt, "theme-card-light-preview-heading");
+
+        while rt.state.appearance.text_scale < settings::TEXT_SCALE_MAX - 1e-4 {
+            click(&mut rt, "text-scale-increase");
+        }
+        assert!((rt.state.appearance.text_scale - settings::TEXT_SCALE_MAX).abs() < 1e-4);
+
+        let light_card = element_info(&rt, "theme-card-light");
+        let sepia_card = element_info(&rt, "theme-card-sepia");
+        let solarized_card = element_info(&rt, "theme-card-solarized-light");
+        let badge_2x = element_info(&rt, "theme-card-light-system-active");
+        let heading_2x = element_info(&rt, "theme-card-light-preview-heading");
+
+        assert!(
+            heading_2x.rect[3] >= heading_1x.rect[3] * 1.75,
+            "preview heading height should scale near 200% (1x={:?}, 2x={:?})",
+            heading_1x.rect,
+            heading_2x.rect
+        );
+        assert!(
+            badge_2x.rect[3] >= badge_1x.rect[3] * 1.5,
+            "system active badge should scale without 133% clamp (1x={:?}, 2x={:?})",
+            badge_1x.rect,
+            badge_2x.rect
+        );
+        let card_right = light_card.rect[0] + light_card.rect[2];
+        assert!(
+            badge_2x.rect[0] >= light_card.rect[0] - 0.5
+                && badge_2x.rect[0] + badge_2x.rect[2] <= card_right + 0.5,
+            "system active badge {:?} must stay within theme card {:?} horizontal bounds at 200%",
+            badge_2x.rect,
+            light_card.rect
+        );
+        assert!(
+            (light_card.rect[3] - sepia_card.rect[3]).abs() < 1.0
+                && (light_card.rect[3] - solarized_card.rect[3]).abs() < 1.0,
+            "cards in the same row must stay vertically aligned (light={:?}, sepia={:?}, solarized={:?})",
+            light_card.rect,
+            sepia_card.rect,
+            solarized_card.rect
+        );
+    }
+
+    #[test]
+    fn preview_gutter_badge_and_source_exit_hint_scale_at_200_percent_without_overlap() {
+        let md = "# Heading\n\n```rust\nfn main() {}\n```\n\nParagraph.\n";
+        let mut rt = Runtime::new(
+            State::default(),
+            view,
+            DEFAULT_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
+        rt.update(|s, _| {
+            s.open_document_in_tab(OpenDocument::file(
+                md.to_owned(),
+                PathBuf::from("scale-200.md"),
+            ));
+        });
+        rt.frame(0.0);
+
+        let drag0_1x = element_info(&rt, &block_drag_key(&rt.state, 0));
+
+        // Switch to source mode and focus input to measure source-editor-exit-hint at 1x.
+        click(&mut rt, "mode-toggle");
+        click(&mut rt, "input");
+        let hint_1x = element_info(&rt, "source-editor-exit-hint");
+
+        // Scale to 200%.
+        rt.update(|s, _| {
+            s.appearance.text_scale = settings::TEXT_SCALE_MAX;
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let hint_2x = element_info(&rt, "source-editor-exit-hint");
+        assert!(
+            hint_2x.rect[3] >= hint_1x.rect[3] * 1.75,
+            "source-editor-exit-hint should scale to 200% (1x={:?}, 2x={:?})",
+            hint_1x.rect,
+            hint_2x.rect
+        );
+
+        // Switch back to preview mode and verify gutter drag badge scales and does not overlap prose.
+        click(&mut rt, "mode-toggle");
+        let tab_id = rt.state.active_tab().id;
+        let drag0_2x = element_info(&rt, &block_drag_key(&rt.state, 0));
+        assert!(
+            drag0_2x.rect[2] > drag0_1x.rect[2] + 8.0 && drag0_2x.rect[3] >= 24.0,
+            "block gutter drag badge should grow at 200% (1x={:?}, 2x={:?})",
+            drag0_1x.rect,
+            drag0_2x.rect
+        );
+        for idx in 0..3 {
+            let block_id = block_id_at(&rt.state, idx);
+            let add = element_info(&rt, &block_add_key(&rt.state, idx));
+            let drag = element_info(&rt, &block_drag_key(&rt.state, idx));
+            let center = element_info(&rt, &format!("center-{tab_id}-{block_id}"));
+            assert!(
+                add.rect[0] + add.rect[2] <= drag.rect[0] + 0.1,
+                "block-add-{idx} {:?} must not overlap block-drag-{idx} {:?} at 200%",
+                add.rect,
+                drag.rect
+            );
+            assert!(
+                drag.rect[0] + drag.rect[2] <= center.rect[0] + 0.1,
+                "block-drag-{idx} {:?} must not overlap prose {:?} at 200%",
+                drag.rect,
+                center.rect
+            );
+        }
+    }
+
+    #[test]
     fn settings_appearance_shows_font_loading_indicator_until_loaded() {
         struct OverrideGuard;
         impl Drop for OverrideGuard {
