@@ -370,6 +370,16 @@ pub struct Strings {
     pub slash_ordered_list: &'static str,
     pub slash_task_list: &'static str,
     pub slash_quote: &'static str,
+    pub slash_alert_note: &'static str,
+    pub slash_alert_tip: &'static str,
+    pub slash_alert_important: &'static str,
+    pub slash_alert_warning: &'static str,
+    pub slash_alert_caution: &'static str,
+    pub alert_note: &'static str,
+    pub alert_tip: &'static str,
+    pub alert_important: &'static str,
+    pub alert_warning: &'static str,
+    pub alert_caution: &'static str,
     pub slash_code_block: &'static str,
     pub slash_mermaid: &'static str,
     pub slash_table: &'static str,
@@ -404,7 +414,6 @@ pub struct Strings {
     pub open_link: &'static str,
     pub apply: &'static str,
     pub remove: &'static str,
-    pub paste_image_save_first: &'static str,
     pub paste_image_target_gone: &'static str,
     pub image_generic: &'static str,
     pub image_loading: &'static str,
@@ -792,6 +801,16 @@ pub static ZH: Strings = Strings {
     slash_ordered_list: "有序列表",
     slash_task_list: "待办清单",
     slash_quote: "引用块",
+    slash_alert_note: "注意提示块",
+    slash_alert_tip: "提示块",
+    slash_alert_important: "重要提示块",
+    slash_alert_warning: "警告提示块",
+    slash_alert_caution: "小心提示块",
+    alert_note: "注意",
+    alert_tip: "提示",
+    alert_important: "重要",
+    alert_warning: "警告",
+    alert_caution: "小心",
     slash_code_block: "代码块",
     slash_mermaid: "Mermaid 图表",
     slash_table: "表格",
@@ -826,7 +845,6 @@ pub static ZH: Strings = Strings {
     open_link: "打开",
     apply: "应用",
     remove: "移除",
-    paste_image_save_first: "请先保存文档后再粘贴剪贴板图片",
     paste_image_target_gone: "剪贴板图片粘贴未完成：目标标签页或内容块已不存在",
     image_generic: "图片",
     image_loading: "正在加载图片…",
@@ -1216,6 +1234,16 @@ pub static EN: Strings = Strings {
     slash_ordered_list: "Ordered List",
     slash_task_list: "To-do List",
     slash_quote: "Quote",
+    slash_alert_note: "Note Alert",
+    slash_alert_tip: "Tip Alert",
+    slash_alert_important: "Important Alert",
+    slash_alert_warning: "Warning Alert",
+    slash_alert_caution: "Caution Alert",
+    alert_note: "Note",
+    alert_tip: "Tip",
+    alert_important: "Important",
+    alert_warning: "Warning",
+    alert_caution: "Caution",
     slash_code_block: "Code Block",
     slash_mermaid: "Mermaid Diagram",
     slash_table: "Table",
@@ -1250,7 +1278,6 @@ pub static EN: Strings = Strings {
     open_link: "Open",
     apply: "Apply",
     remove: "Remove",
-    paste_image_save_first: "Save the document before pasting clipboard images",
     paste_image_target_gone: "Clipboard image paste did not complete because the target tab or block no longer exists",
     image_generic: "Image",
     image_loading: "Loading image…",
@@ -1737,9 +1764,6 @@ pub fn app_error_message(lang: Language, error: &AppError) -> String {
             Language::Zh => "无法打开保存对话框。".to_owned(),
             Language::En => "Could not open the save dialog.".to_owned(),
         },
-        AppError::PasteImageRequiresSavedDoc { .. } => {
-            strings(lang).paste_image_save_first.to_owned()
-        }
         AppError::SaveClipboardImage { kind, .. } => match (lang, kind) {
             (Language::Zh, ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem) => {
                 "无法保存剪贴板图片，文档所在文件夹没有写入权限。".to_owned()
@@ -2107,12 +2131,6 @@ pub fn default_editor_error_message(lang: Language, error: &DefaultEditorError) 
         (Language::En, DefaultEditorError::LaunchServices { .. }) => {
             "Could not set as default editor: macOS could not update Markdown file associations."
                 .to_owned()
-        }
-        (Language::Zh, DefaultEditorError::Other { .. }) => {
-            "无法设为默认编辑器，请稍后重试。".to_owned()
-        }
-        (Language::En, DefaultEditorError::Other { .. }) => {
-            "Could not set as default editor. Please try again.".to_owned()
         }
     }
 }

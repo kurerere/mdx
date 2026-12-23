@@ -6796,7 +6796,30 @@ impl OpenDocument {
                         level: 0,
                         checked: false,
                     },
-                    SlashCommand::Quote => RichBlockKind::Quote { heading: None },
+                    SlashCommand::Quote => RichBlockKind::Quote {
+                        heading: None,
+                        alert: None,
+                    },
+                    SlashCommand::AlertNote => RichBlockKind::Quote {
+                        heading: None,
+                        alert: Some(crate::rich_md::AlertKind::Note),
+                    },
+                    SlashCommand::AlertTip => RichBlockKind::Quote {
+                        heading: None,
+                        alert: Some(crate::rich_md::AlertKind::Tip),
+                    },
+                    SlashCommand::AlertImportant => RichBlockKind::Quote {
+                        heading: None,
+                        alert: Some(crate::rich_md::AlertKind::Important),
+                    },
+                    SlashCommand::AlertWarning => RichBlockKind::Quote {
+                        heading: None,
+                        alert: Some(crate::rich_md::AlertKind::Warning),
+                    },
+                    SlashCommand::AlertCaution => RichBlockKind::Quote {
+                        heading: None,
+                        alert: Some(crate::rich_md::AlertKind::Caution),
+                    },
                     SlashCommand::CodeBlock
                     | SlashCommand::Mermaid
                     | SlashCommand::MathBlock
@@ -8501,16 +8524,6 @@ pub(crate) fn replace_ranges_linear_with<'a>(
     Some((out, applied))
 }
 
-#[allow(dead_code)]
-pub(crate) fn replace_ranges_linear(
-    text: &str,
-    ranges: &[Range<usize>],
-    replacement: &str,
-) -> Option<(String, Vec<Range<usize>>)> {
-    replace_ranges_linear_with(text, ranges, |_, _| std::borrow::Cow::Borrowed(replacement))
-        .map(|(out, applied)| (out, applied.into_iter().map(|(r, _)| r).collect()))
-}
-
 pub(crate) fn replace_text_edit_ranges_linear_with<'a>(
     edit: &mut TextEdit,
     ranges: &[Range<usize>],
@@ -8569,7 +8582,7 @@ pub(crate) fn replace_text_edit_ranges_linear_with<'a>(
     true
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn replace_text_edit_ranges_linear(
     edit: &mut TextEdit,
     ranges: &[Range<usize>],
