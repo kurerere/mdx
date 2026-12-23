@@ -9,6 +9,19 @@ pub(crate) fn alert_banner(el: El) -> El {
     el.role("alert")
 }
 
+pub(crate) fn accessible_tabpanel(el: El, key: impl Into<String>, label: impl Into<String>) -> El {
+    el.key(key.into()).role("tabpanel").label(label)
+}
+
+pub(crate) fn accessible_input_shell(el: El, k: &Kit) -> El {
+    k.focus_ring(el, 2.0, 2.0).focus_ring_always()
+}
+
+pub(crate) fn accessible_input_shell_for(el: El, input_key: impl Into<String>, k: &Kit) -> El {
+    el.focus_ring_for(input_key, 2.0, 2.0, k.c.border_focus)
+        .focus_ring_always()
+}
+
 pub(crate) fn accessible_button<M>(
     el: El,
     label: impl Into<String>,
@@ -146,6 +159,11 @@ pub(crate) struct TreeRowA11y {
     pub loading: bool,
     pub selected: bool,
     pub enabled: bool,
+    /// When `enabled` is `false` and `focusable_when_disabled` is `true`, the row uses
+    /// `aria_disabled(true)` + `focusable(true)` + `k.focus_ring(...)` while omitting
+    /// primary activation (`press_on_return` / `on_press`) so keyboard users can still
+    /// focus the row and invoke secondary actions such as `Shift+F10` context menus.
+    pub focusable_when_disabled: bool,
 }
 
 pub(crate) fn accessible_tree_row<M>(
@@ -170,6 +188,9 @@ pub(crate) fn accessible_tree_row<M>(
         row = row.current(Current::Location);
     }
     if !state.enabled {
+        if state.focusable_when_disabled {
+            return k.focus_ring(row.aria_disabled(true).focusable(true), 2.0, 2.0);
+        }
         return row.disabled(true);
     }
     let row = row
@@ -385,7 +406,11 @@ mod tests {
                             |_: &mut TestState| {},
                         )),
                 )
-                .child(col().key("panel-files").child(text("Panel")))
+                .child(accessible_tabpanel(
+                    col().child(text("Panel")),
+                    "panel-files",
+                    "Files",
+                ))
                 .child(
                     col()
                         .key("tree")
@@ -399,6 +424,7 @@ mod tests {
                                 loading: true,
                                 selected: false,
                                 enabled: true,
+                                focusable_when_disabled: false,
                             },
                             &k,
                             |_: &mut TestState| {},
@@ -412,12 +438,13 @@ mod tests {
                                 loading: false,
                                 selected: true,
                                 enabled: true,
+                                focusable_when_disabled: false,
                             },
                             &k,
                             |_: &mut TestState| {},
                         ))
                         .child(accessible_tree_row(
-                            row().key("tree-symlink-cycle"),
+                            row().key("tree-symlink-cycle").size(120.0, 24.0),
                             "loop (Symlink loop skipped)",
                             TreeRowA11y {
                                 depth: 1,
@@ -425,6 +452,21 @@ mod tests {
                                 loading: false,
                                 selected: false,
                                 enabled: false,
+                                focusable_when_disabled: true,
+                            },
+                            &k,
+                            |_: &mut TestState| {},
+                        ))
+                        .child(accessible_tree_row(
+                            row().key("tree-disabled-static").size(120.0, 24.0),
+                            "Disabled item",
+                            TreeRowA11y {
+                                depth: 1,
+                                expanded: None,
+                                loading: false,
+                                selected: false,
+                                enabled: false,
+                                focusable_when_disabled: false,
                             },
                             &k,
                             |_: &mut TestState| {},
@@ -478,6 +520,10 @@ mod tests {
         assert_eq!(tab_sel["name"], "Files");
         assert!(node_states(tab_sel).contains(&"selected"));
 
+        let panel = find_node(&tree, "panel-files").expect("tabpanel node");
+        assert_eq!(panel["role"], "tab-panel");
+        assert_eq!(panel["name"], "Files");
+
         let tab_unsel = find_node(&tree, "tab-unselected").expect("unselected tab");
         assert_eq!(tab_unsel["role"], "tab");
         assert!(node_states(tab_unsel).contains(&"unselected"));
@@ -510,6 +556,25 @@ mod tests {
         let cycle_states = node_states(cycle);
         assert!(cycle_states.contains(&"collapsed"));
         assert!(cycle_states.contains(&"disabled"));
+
+        let static_dis =
+            find_node(&tree, "tree-disabled-static").expect("static disabled treeitem");
+        assert_eq!(static_dis["role"], "tree-item");
+        assert!(node_states(static_dis).contains(&"disabled"));
+
+        // Focusable-when-disabled row accepts keyboard focus while static disabled row does not.
+        let focused_key = |rt: &Runtime<TestState>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.focused)
+                .and_then(|e| e.key)
+        };
+        rt.update(|_, tx| tx.focus("tree-symlink-cycle", true));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("tree-symlink-cycle"));
+        rt.update(|_, tx| tx.focus("tree-disabled-static", true));
+        rt.frame(1.0 / 60.0);
+        assert_ne!(focused_key(&rt).as_deref(), Some("tree-disabled-static"));
 
         let disc_open = find_node(&tree, "disclosure-open").expect("open disclosure");
         assert!(node_states(disc_open).contains(&"expanded"));

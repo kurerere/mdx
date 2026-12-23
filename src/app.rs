@@ -7276,6 +7276,16 @@ impl State {
         self.reconcile_file_watcher();
     }
 
+    pub(crate) fn open_recent_folder_from_menu(&mut self, path: &Path, tx: &mut Tx) -> bool {
+        let entry = self.remove_overlay_focus(OverlayKind::FilesMenu);
+        let ok = self.open_recent_folder(path);
+        if let Some(entry) = entry {
+            self.push_overlay_focus(OverlayKind::FilesMenu, entry.trigger_key, entry.keyboard);
+        }
+        self.restore_overlay_focus(OverlayKind::FilesMenu, Some("files-folder-switcher"), tx);
+        ok
+    }
+
     pub(crate) fn open_recent_folder(&mut self, path: &Path) -> bool {
         self.files_menu = None;
         self.clear_overlay_focus(OverlayKind::FilesMenu);
@@ -7978,9 +7988,15 @@ impl State {
         self.refresh_folder_tree();
     }
 
-    pub(crate) fn request_duplicate_entry(&mut self, path: PathBuf) {
-        self.file_tree_context_menu = None;
-        self.clear_overlay_focus(OverlayKind::FileTreeContextMenu);
+    pub(crate) fn request_duplicate_entry(
+        &mut self,
+        path: PathBuf,
+        trigger_key: Option<&str>,
+        tx: &mut Tx,
+    ) {
+        let menu_row_key = self.file_tree_context_menu.take().map(|m| m.row_key);
+        let fallback = trigger_key.or(menu_row_key.as_deref());
+        self.restore_overlay_focus(OverlayKind::FileTreeContextMenu, fallback, tx);
         if self.folder_tree.is_symlink_cycle_path(&path)
             || !self.folder_tree.is_path_within_root(&path)
         {
@@ -7999,9 +8015,15 @@ impl State {
         });
     }
 
-    pub(crate) fn request_reveal_entry(&mut self, path: PathBuf) {
-        self.file_tree_context_menu = None;
-        self.clear_overlay_focus(OverlayKind::FileTreeContextMenu);
+    pub(crate) fn request_reveal_entry(
+        &mut self,
+        path: PathBuf,
+        trigger_key: Option<&str>,
+        tx: &mut Tx,
+    ) {
+        let menu_row_key = self.file_tree_context_menu.take().map(|m| m.row_key);
+        let fallback = trigger_key.or(menu_row_key.as_deref());
+        self.restore_overlay_focus(OverlayKind::FileTreeContextMenu, fallback, tx);
         self.file_tree_op_worker.enqueue(FileTreeOpJob {
             window_key: self.loaded_window.clone(),
             request: FileTreeOpRequest::Reveal { path },
@@ -8065,7 +8087,8 @@ impl State {
         keyboard: bool,
     ) {
         self.file_tree_context_menu = None;
-        self.clear_overlay_focus(OverlayKind::FileTreeContextMenu);
+        let ctx_focus = self.remove_overlay_focus(OverlayKind::FileTreeContextMenu);
+        let inherited_keyboard = keyboard || ctx_focus.is_some_and(|e| e.keyboard);
         if self.folder_tree.is_symlink_cycle_path(&path)
             || !self.folder_tree.is_path_within_root(&path)
         {
@@ -8082,7 +8105,7 @@ impl State {
         self.push_overlay_focus(
             OverlayKind::FileDeleteConfirm,
             trigger_key.clone(),
-            keyboard,
+            inherited_keyboard,
         );
         self.file_delete_confirm = Some(FileDeleteConfirmState {
             path,

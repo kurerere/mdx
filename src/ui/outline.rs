@@ -193,10 +193,11 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
         true,
         k,
         |s: &mut State, tx: &mut Tx| {
+            let keyboard = tx.by_keys() || tx.focus_visible();
             s.open_files_menu_for_anchor(
                 FilesMenuKind::RecentFolders,
                 "files-folder-switcher",
-                false,
+                keyboard,
                 tx,
             );
         },
@@ -299,14 +300,16 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                         .help(t.new_from_template)
                         .disabled(!has_root)
                         .on_press(|s: &mut State, tx: &mut Tx| {
+                            let keyboard = tx.by_keys() || tx.focus_visible();
                             s.open_files_menu_for_anchor(
                                 FilesMenuKind::NewTemplate,
                                 "files-new-template",
-                                false,
+                                keyboard,
                                 tx,
                             );
                         })
                         .build(k)
+                        .press_on_return()
                         .expanded(template_menu_open)
                         .key("files-new-template"),
                 ),
@@ -657,6 +660,7 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                                     loading,
                                     selected: false,
                                     enabled: !symlink_cycle,
+                                    focusable_when_disabled: symlink_cycle,
                                 },
                                 &panel_kit,
                                 move |s: &mut State| s.toggle_folder_expand(&dir_path_press),
@@ -813,6 +817,7 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                                     loading: false,
                                     selected: is_active,
                                     enabled: true,
+                                    focusable_when_disabled: false,
                                 },
                                 &panel_kit,
                                 move |s: &mut State| load_file(s, &file_path_press),
@@ -900,17 +905,21 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
     if let Some(err_bar) = inline_error_banner {
         panel = panel.child(err_bar).child(crate::ui::horizontal_rule(k));
     }
-    panel.child(
-        col()
-            .key("files-scroll")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .child(list)
-            .scroll_bar(k),
+    crate::ui::accessible_tabpanel(
+        panel.child(
+            col()
+                .key("files-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(list)
+                .scroll_bar(k),
+        ),
+        "files-panel",
+        t.files,
     )
 }
 
@@ -923,7 +932,7 @@ fn files_inline_edit_input(inline: &FileTreeInlineEditState, label: &'static str
         crate::ui::focus_border_color(inline.edit.focused, hairline, k)
     };
     let bg = k.alpha(c.text_base, if k.dark { 0.08 } else { 0.05 });
-    text_input(&inline.edit, k.ty.ui_compact)
+    let input = text_input(&inline.edit, k.ty.ui_compact)
         .single_line()
         .key("files-inline-edit")
         .label(label)
@@ -979,7 +988,8 @@ fn files_inline_edit_input(inline: &FileTreeInlineEditState, label: &'static str
                 return true;
             }
             false
-        })
+        });
+    crate::ui::accessible_input_shell(input, k)
 }
 
 pub(crate) fn file_tree_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
@@ -1030,9 +1040,11 @@ pub(crate) fn file_tree_context_menu_overlay(s: &State, k: &Kit, overlays: &mut 
     let p_rename = path.clone();
     let rk_rename = row_key.clone();
     let p_dup = path.clone();
+    let rk_dup = row_key.clone();
     let p_copy = path.clone();
     let rk_copy = row_key.clone();
     let p_reveal = path.clone();
+    let rk_reveal = row_key.clone();
     let p_delete = path;
     let rk_delete = row_key;
 
@@ -1049,8 +1061,8 @@ pub(crate) fn file_tree_context_menu_overlay(s: &State, k: &Kit, overlays: &mut 
             MenuItem::new(t.ctx_duplicate)
                 .key("file-ctx-duplicate")
                 .disabled(symlink_cycle)
-                .on_select(move |s: &mut State| {
-                    s.request_duplicate_entry(p_dup.clone());
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.request_duplicate_entry(p_dup.clone(), Some(&rk_dup), tx);
                 }),
         )
         .separator()
@@ -1064,8 +1076,8 @@ pub(crate) fn file_tree_context_menu_overlay(s: &State, k: &Kit, overlays: &mut 
         .item(
             MenuItem::new(t.ctx_reveal_in_file_manager)
                 .key("file-ctx-reveal")
-                .on_select(move |s: &mut State| {
-                    s.request_reveal_entry(p_reveal.clone());
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.request_reveal_entry(p_reveal.clone(), Some(&rk_reveal), tx);
                 }),
         )
         .separator()
@@ -1073,8 +1085,9 @@ pub(crate) fn file_tree_context_menu_overlay(s: &State, k: &Kit, overlays: &mut 
             MenuItem::new(t.ctx_move_to_trash)
                 .key("file-ctx-delete")
                 .disabled(symlink_cycle)
-                .on_select(move |s: &mut State| {
-                    s.request_delete_entry(p_delete.clone(), is_dir, rk_delete.clone(), false);
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    let keyboard = tx.by_keys() || tx.focus_visible();
+                    s.request_delete_entry(p_delete.clone(), is_dir, rk_delete.clone(), keyboard);
                 }),
         )
         .build(k, overlays);
@@ -1155,23 +1168,29 @@ fn search_panel_body(s: &State, lang: Language, k: &Kit) -> El {
     let has_root = s.folder_tree.root.is_some();
 
     if !has_root {
-        return col()
-            .key("search-no-root")
-            .w_full()
-            .grow(1.0)
-            .gap(10.0)
-            .padding(14.0)
-            .child(crate::ui::status_region(row().w_full().child(
-                text(t.no_folder_open).font(k.ty.small).color(c.text_faint),
-            )))
-            .child(
-                Button::new(t.open_folder)
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Small)
-                    .on_press(request_open_folder)
-                    .build(k)
-                    .key("search-empty-open-folder"),
-            );
+        return crate::ui::accessible_tabpanel(
+            col().w_full().grow(1.0).min_h(0.0).child(
+                col()
+                    .key("search-no-root")
+                    .w_full()
+                    .grow(1.0)
+                    .gap(10.0)
+                    .padding(14.0)
+                    .child(crate::ui::status_region(row().w_full().child(
+                        text(t.no_folder_open).font(k.ty.small).color(c.text_faint),
+                    )))
+                    .child(
+                        Button::new(t.open_folder)
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press(request_open_folder)
+                            .build(k)
+                            .key("search-empty-open-folder"),
+                    ),
+            ),
+            "search-panel",
+            t.search,
+        );
     }
 
     let ws = &s.workspace_search;
@@ -1189,6 +1208,7 @@ fn search_panel_body(s: &State, lang: Language, k: &Kit) -> El {
         .single_line()
         .key("workspace-search-input")
         .label(t.search_in_folder_placeholder)
+        .no_focus_ring()
         .grow(1.0)
         .min_w(0.0)
         .color(c.text_base)
@@ -1234,6 +1254,8 @@ fn search_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                 .key("workspace-search-clear"),
         );
     }
+    let input_shell =
+        crate::ui::accessible_input_shell_for(input_shell, "workspace-search-input", k);
 
     let case_btn = option_toggle_button(
         "workspace-search-case-toggle",
@@ -1492,6 +1514,7 @@ fn search_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                                     loading: false,
                                     selected: false,
                                     enabled: true,
+                                    focusable_when_disabled: false,
                                 },
                                 &panel_kit,
                                 move |s: &mut State| s.toggle_workspace_search_file(&file_path),
@@ -1529,7 +1552,7 @@ fn search_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                             let line_str = m.line_number.to_string();
                             let label =
                                 format!("{}:{} {}", group.display_path, m.line_number, m.snippet);
-                            crate::ui::accessible_option_button(
+                            crate::ui::accessible_tree_row(
                                 row()
                                     .key(item.key.clone())
                                     .w_full()
@@ -1551,8 +1574,14 @@ fn search_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                                     )
                                     .child(snippet_el),
                                 label,
-                                false,
-                                true,
+                                crate::ui::TreeRowA11y {
+                                    depth: 1,
+                                    expanded: None,
+                                    loading: false,
+                                    selected: false,
+                                    enabled: true,
+                                    focusable_when_disabled: false,
+                                },
                                 &panel_kit,
                                 move |s: &mut State, tx: &mut Tx| {
                                     s.open_workspace_search_match(group_idx, match_idx, tx);
@@ -1564,24 +1593,28 @@ fn search_panel_body(s: &State, lang: Language, k: &Kit) -> El {
             )
     };
 
-    col()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .child(header)
-        .child(crate::ui::horizontal_rule(k))
-        .child(
-            col()
-                .key("search-scroll")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(list)
-                .scroll_bar(k),
-        )
+    crate::ui::accessible_tabpanel(
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(header)
+            .child(crate::ui::horizontal_rule(k))
+            .child(
+                col()
+                    .key("search-scroll")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(list)
+                    .scroll_bar(k),
+            ),
+        "search-panel",
+        t.search,
+    )
 }
 
 fn backlinks_panel_body(s: &State, lang: Language, k: &Kit) -> El {
@@ -1634,8 +1667,8 @@ fn backlinks_panel_body(s: &State, lang: Language, k: &Kit) -> El {
             IconButton::new(&crate::ui::REFRESH_ICON)
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Regular)
-                .label(t.refresh_folder)
-                .help(t.refresh_folder)
+                .label(t.refresh_backlinks)
+                .help(t.refresh_backlinks)
                 .on_press(State::enqueue_link_index_full_scan)
                 .build(k)
                 .key("backlinks-refresh"),
@@ -1644,7 +1677,7 @@ fn backlinks_panel_body(s: &State, lang: Language, k: &Kit) -> El {
 
     let mut list = col().w_full().gap(4.0).padding(8.0).pb(48.0);
     if !has_target {
-        list = list.child(
+        list = list.child(crate::ui::status_region(
             row()
                 .key("backlinks-empty-folder")
                 .w_full()
@@ -1655,9 +1688,9 @@ fn backlinks_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                         .font(k.ty.small)
                         .color(c.text_faint),
                 ),
-        );
+        ));
     } else if index.loading && !index.loaded {
-        list = list.child(
+        list = list.child(crate::ui::status_region(
             row()
                 .key("backlinks-loading")
                 .w_full()
@@ -1668,16 +1701,16 @@ fn backlinks_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                         .font(k.ty.small)
                         .color(c.text_faint),
                 ),
-        );
+        ));
     } else if entries.is_empty() {
-        list = list.child(
+        list = list.child(crate::ui::status_region(
             row()
                 .key("backlinks-empty")
                 .w_full()
                 .px(8.0)
                 .py(6.0)
                 .child(text(t.no_backlinks).font(k.ty.small).color(c.text_faint)),
-        );
+        ));
     } else {
         for (idx, entry) in entries.iter().enumerate() {
             let source_path = entry.source_path.clone();
@@ -1741,24 +1774,28 @@ fn backlinks_panel_body(s: &State, lang: Language, k: &Kit) -> El {
         }
     }
 
-    col()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .child(toolbar)
-        .child(crate::ui::horizontal_rule(k))
-        .child(
-            col()
-                .key("backlinks-scroll")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(list)
-                .scroll_bar(k),
-        )
+    crate::ui::accessible_tabpanel(
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(toolbar)
+            .child(crate::ui::horizontal_rule(k))
+            .child(
+                col()
+                    .key("backlinks-scroll")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(list)
+                    .scroll_bar(k),
+            ),
+        "backlinks-panel",
+        t.backlinks,
+    )
 }
 
 pub(crate) fn outline_panel(s: &State, width: f32, body_w: f32, lang: Language, k: &Kit) -> El {
@@ -1782,7 +1819,7 @@ pub(crate) fn outline_panel(s: &State, width: f32, body_w: f32, lang: Language, 
             "sidebar-tab-files",
             t.files,
             mode == SidebarMode::Files,
-            Some("files-scroll"),
+            Some("files-panel"),
             SidebarMode::Files,
             k,
         ))
@@ -1790,7 +1827,7 @@ pub(crate) fn outline_panel(s: &State, width: f32, body_w: f32, lang: Language, 
             "sidebar-tab-outline",
             t.outline,
             mode == SidebarMode::Outline,
-            Some("outline-scroll"),
+            Some("outline-tabpanel"),
             SidebarMode::Outline,
             k,
         ))
@@ -1798,7 +1835,7 @@ pub(crate) fn outline_panel(s: &State, width: f32, body_w: f32, lang: Language, 
             "sidebar-tab-search",
             t.search,
             mode == SidebarMode::Search,
-            Some("search-scroll"),
+            Some("search-panel"),
             SidebarMode::Search,
             k,
         ))
@@ -1806,7 +1843,7 @@ pub(crate) fn outline_panel(s: &State, width: f32, body_w: f32, lang: Language, 
             "sidebar-tab-backlinks",
             t.backlinks,
             mode == SidebarMode::Backlinks,
-            Some("backlinks-scroll"),
+            Some("backlinks-panel"),
             SidebarMode::Backlinks,
             k,
         ));
@@ -1989,16 +2026,22 @@ pub(crate) fn outline_panel(s: &State, width: f32, body_w: f32, lang: Language, 
                             ),
                     ),
             };
-            col()
-                .key("outline-scroll")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(list)
-                .scroll_bar(k)
+            crate::ui::accessible_tabpanel(
+                col().w_full().grow(1.0).min_h(0.0).child(
+                    col()
+                        .key("outline-scroll")
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(list)
+                        .scroll_bar(k),
+                ),
+                "outline-tabpanel",
+                t.outline,
+            )
         }
     };
 
@@ -2546,8 +2589,8 @@ pub(crate) fn files_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                 m = m.item(
                     MenuItem::new(label)
                         .key(format!("files-recent-folder-{index}"))
-                        .on_select(move |s: &mut State| {
-                            s.open_recent_folder(&target);
+                        .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                            s.open_recent_folder_from_menu(&target, tx);
                         }),
                 );
             }
@@ -2559,7 +2602,11 @@ pub(crate) fn files_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                     .key("files-menu-open-folder")
                     .on_select_tx(|s: &mut State, tx: &mut Tx| {
                         s.files_menu = None;
-                        s.clear_overlay_focus(OverlayKind::FilesMenu);
+                        s.restore_overlay_focus(
+                            OverlayKind::FilesMenu,
+                            Some("files-folder-switcher"),
+                            tx,
+                        );
                         request_open_folder(s, tx);
                     }),
             );
@@ -2578,14 +2625,508 @@ pub(crate) fn files_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                 m = m.item(
                     MenuItem::new(tmpl.title(lang))
                         .key(format!("files-template-{}", tmpl.id()))
-                        .on_select(move |s: &mut State| {
+                        .on_select_tx(move |s: &mut State, tx: &mut Tx| {
                             s.files_menu = None;
-                            s.clear_overlay_focus(OverlayKind::FilesMenu);
                             s.create_file_in_root_from_template(tmpl);
+                            s.restore_overlay_focus(
+                                OverlayKind::FilesMenu,
+                                Some("files-new-template"),
+                                tx,
+                            );
                         }),
                 );
             }
             let _ = m.build(k, overlays);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::folder_tree::{
+        FileNameValidationError, FileTreeInlineEditKind, FileTreeInlineEditState, FlatRowKind,
+        FlatTreeRow,
+    };
+    use crate::workspace_search::{
+        FlatSearchRow, FlatSearchRowKind, WorkspaceSearchFileGroup, WorkspaceSearchMatch,
+    };
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+    fn test_runtime() -> Runtime<State> {
+        crate::settings::register_bundled_fonts();
+        let mut state = State::default();
+        state.appearance.language = Language::En;
+        state.sidebar_open = true;
+        let mut rt = Runtime::new(
+            state,
+            crate::view,
+            DEFAULT_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.set_font_families(
+            crate::settings::DEFAULT_BASE_FONT,
+            crate::settings::DEFAULT_CODE_FONT,
+        );
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt
+    }
+
+    fn find_a11y<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+        if node.get("key").and_then(|v| v.as_str()) == Some(key) {
+            return Some(node);
+        }
+        node.get("children")
+            .and_then(|v| v.as_array())
+            .and_then(|children| children.iter().find_map(|child| find_a11y(child, key)))
+    }
+
+    fn a11y_states(node: &serde_json::Value) -> Vec<&str> {
+        node.get("states")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default()
+    }
+
+    fn focus_key(rt: &mut Runtime<State>, key: &str) {
+        let key = key.to_owned();
+        rt.update(move |_, tx| tx.focus(key, true));
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn focused_key(rt: &Runtime<State>) -> Option<String> {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.focused)
+            .and_then(|e| e.key)
+    }
+
+    fn click_key(rt: &mut Runtime<State>, key: &str) {
+        let (cx, cy) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("expected element {key}"));
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn sidebar_tabs_control_mounted_tabpanels_across_all_modes_and_no_root() {
+        let mut rt = test_runtime();
+        let cases = [
+            (SidebarMode::Files, "sidebar-tab-files", "files-panel"),
+            (
+                SidebarMode::Outline,
+                "sidebar-tab-outline",
+                "outline-tabpanel",
+            ),
+            (SidebarMode::Search, "sidebar-tab-search", "search-panel"),
+            (
+                SidebarMode::Backlinks,
+                "sidebar-tab-backlinks",
+                "backlinks-panel",
+            ),
+        ];
+
+        for (mode, tab_key, panel_key) in cases {
+            rt.update(|s, _| {
+                s.sidebar_mode = mode;
+            });
+            rt.frame(1.0 / 60.0);
+            let a11y = rt.accessibility_json();
+            let tab = find_a11y(&a11y, tab_key).unwrap_or_else(|| panic!("missing {tab_key}"));
+            assert_eq!(tab["role"], "tab");
+            assert_eq!(tab["controls"], serde_json::json!([panel_key]));
+            let panel = find_a11y(&a11y, panel_key)
+                .unwrap_or_else(|| panic!("missing mounted panel {panel_key} for {mode:?}"));
+            assert_eq!(panel["role"], "tab-panel");
+        }
+
+        // Verify Files toolbar is inside files-panel.
+        rt.update(|s, _| {
+            s.sidebar_mode = SidebarMode::Files;
+        });
+        rt.frame(1.0 / 60.0);
+        let a11y = rt.accessibility_json();
+        let files_panel = find_a11y(&a11y, "files-panel").expect("files-panel");
+        assert!(find_a11y(files_panel, "files-folder-switcher").is_some());
+
+        // Verify Search panel still mounts search-panel when !has_root.
+        rt.update(|s, _| {
+            s.folder_tree.root = None;
+            s.sidebar_mode = SidebarMode::Search;
+        });
+        rt.frame(1.0 / 60.0);
+        let a11y = rt.accessibility_json();
+        let search_panel = find_a11y(&a11y, "search-panel").expect("search-panel without root");
+        assert_eq!(search_panel["role"], "tab-panel");
+        assert!(find_a11y(search_panel, "search-empty-open-folder").is_some());
+    }
+
+    #[test]
+    fn search_match_rows_expose_level_two_treeitem_semantics() {
+        let mut rt = test_runtime();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file_path = tmp.path().join("notes.md");
+        rt.update(|s, _| {
+            s.folder_tree.root = Some(tmp.path().to_path_buf());
+            s.sidebar_mode = SidebarMode::Search;
+            s.workspace_search.query.text = "alpha".to_owned();
+            s.workspace_search.groups = vec![WorkspaceSearchFileGroup {
+                path: file_path.clone(),
+                canonical_path: None,
+                display_path: "notes.md".to_owned(),
+                matches: vec![WorkspaceSearchMatch {
+                    line_number: 3,
+                    byte_offset: 12,
+                    byte_end: 17,
+                    snippet: "hello alpha world".to_owned(),
+                    snippet_match_range: 6..11,
+                }],
+            }];
+            s.workspace_search.flat_rows = vec![
+                FlatSearchRow {
+                    key: "ws-file-0".to_owned(),
+                    kind: FlatSearchRowKind::FileHeader { group_idx: 0 },
+                },
+                FlatSearchRow {
+                    key: "ws-match-0-0".to_owned(),
+                    kind: FlatSearchRowKind::Match {
+                        group_idx: 0,
+                        match_idx: 0,
+                    },
+                },
+            ];
+            s.workspace_search.results_rev = 1;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let a11y = rt.accessibility_json();
+        let tree = find_a11y(&a11y, "search-results-list").expect("search-results-list");
+        assert_eq!(tree["role"], "tree");
+
+        let file_row = find_a11y(tree, "ws-file-0").expect("file header treeitem");
+        assert_eq!(file_row["role"], "tree-item");
+        assert_eq!(file_row["level"], 1);
+        assert!(a11y_states(file_row).contains(&"expanded"));
+
+        let match_row = find_a11y(tree, "ws-match-0-0").expect("match treeitem");
+        assert_eq!(match_row["role"], "tree-item");
+        assert_eq!(match_row["level"], 2);
+        let match_states = a11y_states(match_row);
+        assert!(!match_states.contains(&"expanded"));
+        assert!(!match_states.contains(&"collapsed"));
+    }
+
+    #[test]
+    fn backlinks_states_emit_status_roles_and_localized_refresh_label() {
+        let mut rt = test_runtime();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let doc_path = tmp.path().join("target.md");
+
+        // 1. No folder/document open -> backlinks-empty-folder has role="status".
+        rt.update(|s, _| {
+            s.sidebar_mode = SidebarMode::Backlinks;
+        });
+        rt.frame(1.0 / 60.0);
+        let a11y = rt.accessibility_json();
+        let empty_folder = find_a11y(&a11y, "backlinks-empty-folder").expect("empty folder");
+        assert_eq!(empty_folder["role"], "status");
+
+        // 2. Folder + file open, index loading -> backlinks-loading has role="status"
+        //    and backlinks-refresh uses localized refresh_backlinks.
+        rt.update(|s, _| {
+            s.folder_tree.root = Some(tmp.path().to_path_buf());
+            s.open_document_in_tab(OpenDocument::file(
+                "# Target\n".to_owned(),
+                doc_path.clone(),
+            ));
+            s.folder_tree.link_index.loading = true;
+            s.folder_tree.link_index.loaded = false;
+        });
+        rt.frame(1.0 / 60.0);
+        let a11y = rt.accessibility_json();
+        let loading = find_a11y(&a11y, "backlinks-loading").expect("backlinks-loading");
+        assert_eq!(loading["role"], "status");
+        let refresh_en = find_a11y(&a11y, "backlinks-refresh").expect("backlinks-refresh EN");
+        assert_eq!(refresh_en["name"], crate::i18n::EN.refresh_backlinks);
+        assert_ne!(refresh_en["name"], crate::i18n::EN.refresh_folder);
+
+        // 3. Index loaded with no backlinks -> backlinks-empty has role="status" and ZH label.
+        rt.update(|s, _| {
+            s.appearance.language = Language::Zh;
+            s.folder_tree.link_index.loading = false;
+            s.folder_tree.link_index.loaded = true;
+        });
+        rt.frame(1.0 / 60.0);
+        let a11y = rt.accessibility_json();
+        let empty = find_a11y(&a11y, "backlinks-empty").expect("backlinks-empty");
+        assert_eq!(empty["role"], "status");
+        let refresh_zh = find_a11y(&a11y, "backlinks-refresh").expect("backlinks-refresh ZH");
+        assert_eq!(refresh_zh["name"], crate::i18n::ZH.refresh_backlinks);
+        assert_ne!(refresh_zh["name"], crate::i18n::ZH.refresh_folder);
+    }
+
+    #[test]
+    fn symlink_cycle_row_is_focusable_blocks_expand_and_opens_context_menu_via_shift_f10() {
+        let mut rt = test_runtime();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cycle_path = tmp.path().join("loop");
+        let row_key = format!("tree-dir-{}", cycle_path.display());
+
+        rt.update(|s, _| {
+            s.folder_tree.root = Some(tmp.path().to_path_buf());
+            s.sidebar_mode = SidebarMode::Files;
+            s.folder_tree.flat_rows = vec![FlatTreeRow {
+                key: row_key.clone(),
+                path: cycle_path.clone(),
+                canonical_path: None,
+                name: "loop".to_owned(),
+                depth: 0,
+                kind: FlatRowKind::Dir {
+                    expanded: false,
+                    loading: false,
+                    symlink_cycle: true,
+                },
+            }];
+            s.folder_tree.tree_rev = 1;
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Symlink-cycle row is focusable and reports disabled + collapsed.
+        focus_key(&mut rt, &row_key);
+        assert_eq!(focused_key(&rt).as_deref(), Some(row_key.as_str()));
+
+        let a11y = rt.accessibility_json();
+        let row_node = find_a11y(&a11y, &row_key).expect("symlink cycle row");
+        assert_eq!(row_node["role"], "tree-item");
+        let states = a11y_states(row_node);
+        assert!(states.contains(&"disabled"));
+        assert!(states.contains(&"collapsed"));
+
+        // Enter does not expand the symlink-cycle folder.
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.folder_tree.expanded.contains(&cycle_path));
+
+        // Shift+F10 opens the context menu with enabled Copy Path and Reveal actions.
+        rt.key(KeyEvent {
+            key: Key::Function(10),
+            mods: Mods {
+                shift: true,
+                ..Default::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        let menu = rt
+            .state
+            .file_tree_context_menu
+            .as_ref()
+            .expect("context menu opened via Shift+F10");
+        assert!(menu.symlink_cycle);
+        assert!(
+            rt.state
+                .overlay_focus_stack
+                .iter()
+                .any(|e| e.kind == OverlayKind::FileTreeContextMenu && e.keyboard)
+        );
+
+        let a11y = rt.accessibility_json();
+        let copy_path = find_a11y(&a11y, "file-ctx-copy-path").expect("file-ctx-copy-path");
+        let reveal = find_a11y(&a11y, "file-ctx-reveal").expect("file-ctx-reveal");
+        let rename = find_a11y(&a11y, "file-ctx-rename").expect("file-ctx-rename");
+        assert!(!a11y_states(copy_path).contains(&"disabled"));
+        assert!(!a11y_states(reveal).contains(&"disabled"));
+        assert!(a11y_states(rename).contains(&"disabled"));
+    }
+
+    #[test]
+    fn sidebar_menus_propagate_keyboard_origin_and_restore_overlay_focus() {
+        let mut rt = test_runtime();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let recent_dir = tmp.path().join("recent-ws");
+        std::fs::create_dir_all(&recent_dir).expect("create recent_dir");
+        let file_path = tmp.path().join("note.md");
+        std::fs::write(&file_path, "# Note\n").expect("write note.md");
+        let file_row_key = format!("tree-file-{}", file_path.display());
+
+        rt.update(|s, _| {
+            s.folder_tree.root = Some(tmp.path().to_path_buf());
+            s.sidebar_mode = SidebarMode::Files;
+            s.recent_folders = vec![recent_dir.clone()];
+            s.folder_tree.flat_rows = vec![FlatTreeRow {
+                key: file_row_key.clone(),
+                path: file_path.clone(),
+                canonical_path: None,
+                name: "note.md".to_owned(),
+                depth: 0,
+                kind: FlatRowKind::File { is_markdown: true },
+            }];
+            s.folder_tree.tree_rev = 1;
+        });
+        rt.frame(1.0 / 60.0);
+
+        // 1. Open files-folder-switcher by keyboard -> keyboard == true in overlay_focus_stack.
+        focus_key(&mut rt, "files-folder-switcher");
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state
+                .overlay_focus_stack
+                .iter()
+                .any(|e| e.kind == OverlayKind::FilesMenu && e.keyboard),
+            "files-folder-switcher opened by keyboard must record keyboard = true"
+        );
+        // Select recent folder -> restores focus to files-folder-switcher instead of dropping it.
+        click_key(&mut rt, "files-recent-folder-0");
+        assert_eq!(focused_key(&rt).as_deref(), Some("files-folder-switcher"));
+
+        // Restore root for template test.
+        rt.update(|s, _| {
+            s.folder_tree.root = Some(tmp.path().to_path_buf());
+            s.folder_tree.flat_rows = vec![FlatTreeRow {
+                key: file_row_key.clone(),
+                path: file_path.clone(),
+                canonical_path: None,
+                name: "note.md".to_owned(),
+                depth: 0,
+                kind: FlatRowKind::File { is_markdown: true },
+            }];
+            s.folder_tree.tree_rev = s.folder_tree.tree_rev.wrapping_add(1);
+        });
+        rt.frame(1.0 / 60.0);
+
+        // 2. Open files-new-template by keyboard -> keyboard == true; selecting a template restores focus.
+        focus_key(&mut rt, "files-new-template");
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state
+                .overlay_focus_stack
+                .iter()
+                .any(|e| e.kind == OverlayKind::FilesMenu && e.keyboard),
+            "files-new-template opened by keyboard must record keyboard = true"
+        );
+        let first_tmpl_key = format!("files-template-{}", StarterTemplate::ALL[0].id());
+        click_key(&mut rt, &first_tmpl_key);
+        assert_eq!(focused_key(&rt).as_deref(), Some("files-new-template"));
+
+        // 3. Open file context menu via Shift+F10 -> file-ctx-duplicate and file-ctx-reveal restore focus.
+        focus_key(&mut rt, &file_row_key);
+        rt.key(KeyEvent {
+            key: Key::Function(10),
+            mods: Mods {
+                shift: true,
+                ..Default::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        click_key(&mut rt, "file-ctx-duplicate");
+        assert_eq!(focused_key(&rt).as_deref(), Some(file_row_key.as_str()));
+
+        focus_key(&mut rt, &file_row_key);
+        rt.key(KeyEvent {
+            key: Key::Function(10),
+            mods: Mods {
+                shift: true,
+                ..Default::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        click_key(&mut rt, "file-ctx-reveal");
+        assert_eq!(focused_key(&rt).as_deref(), Some(file_row_key.as_str()));
+
+        // 4. Open file context menu via Shift+F10 -> file-ctx-delete inherits keyboard = true.
+        focus_key(&mut rt, &file_row_key);
+        rt.key(KeyEvent {
+            key: Key::Function(10),
+            mods: Mods {
+                shift: true,
+                ..Default::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        click_key(&mut rt, "file-ctx-delete");
+        assert!(rt.state.file_delete_confirm.is_some());
+        assert!(
+            rt.state
+                .overlay_focus_stack
+                .iter()
+                .any(|e| e.kind == OverlayKind::FileDeleteConfirm && e.keyboard),
+            "file-ctx-delete must inherit keyboard = true from FileTreeContextMenu"
+        );
+        click_key(&mut rt, "file-delete-confirm-cancel");
+        assert_eq!(focused_key(&rt).as_deref(), Some(file_row_key.as_str()));
+    }
+
+    #[test]
+    fn inline_edit_and_workspace_search_input_stay_focusable_with_errors() {
+        let mut rt = test_runtime();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file_path = tmp.path().join("note.md");
+        let row_key = format!("tree-file-{}", file_path.display());
+
+        // 1. files-inline-edit with validation error stays mounted and focusable.
+        rt.update(|s, _| {
+            s.folder_tree.root = Some(tmp.path().to_path_buf());
+            s.sidebar_mode = SidebarMode::Files;
+            s.folder_tree.flat_rows = vec![FlatTreeRow {
+                key: row_key.clone(),
+                path: file_path.clone(),
+                canonical_path: None,
+                name: "note.md".to_owned(),
+                depth: 0,
+                kind: FlatRowKind::File { is_markdown: true },
+            }];
+            s.folder_tree.tree_rev = 1;
+            let mut edit = rune::TextEdit::new("bad/name".to_owned());
+            edit.focused = true;
+            s.file_tree_inline_edit = Some(FileTreeInlineEditState {
+                kind: FileTreeInlineEditKind::Rename {
+                    path: file_path.clone(),
+                    is_dir: false,
+                    original_name: "note.md".to_owned(),
+                },
+                edit,
+                error: Some(FileNameValidationError::PathSeparator),
+                rev: 1,
+                has_focused: true,
+                trigger_key: row_key.clone(),
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        focus_key(&mut rt, "files-inline-edit");
+        assert_eq!(focused_key(&rt).as_deref(), Some("files-inline-edit"));
+        assert!(rt.find("files-inline-error").is_some());
+
+        // 2. workspace-search-input with regex error stays mounted and focusable.
+        rt.update(|s, _| {
+            s.sidebar_mode = SidebarMode::Search;
+            s.workspace_search.query.text = "[unclosed".to_owned();
+            s.workspace_search.query.focused = true;
+            s.workspace_search.use_regex = true;
+            s.workspace_search.regex_error = Some(crate::find_replace::RegexError {
+                kind: crate::find_replace::RegexErrorKind::UnclosedClass,
+                column: Some(1),
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        focus_key(&mut rt, "workspace-search-input");
+        assert_eq!(focused_key(&rt).as_deref(), Some("workspace-search-input"));
+        assert!(rt.find("workspace-search-regex-error").is_some());
     }
 }
