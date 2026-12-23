@@ -52,18 +52,31 @@ impl WindowSlot {
     }
 
     pub(crate) fn with_tabs(tabs: Vec<Tab>, active: usize) -> Self {
+        Self::with_tabs_and_sidebar(tabs, active, false, None)
+    }
+
+    pub(crate) fn with_tabs_and_sidebar(
+        tabs: Vec<Tab>,
+        active: usize,
+        sidebar_open: bool,
+        pinned_folder_root: Option<PathBuf>,
+    ) -> Self {
         let active = if tabs.is_empty() {
             0
         } else {
             active.min(tabs.len() - 1)
         };
+        let mut folder_tree = FolderTreeState::default();
+        if let Some(root) = pinned_folder_root {
+            folder_tree.set_root(root, true);
+        }
         Self {
             tabs,
             active,
             tab_drag: TabDragState::default(),
             tab_context_menu: None,
-            sidebar_open: false,
-            folder_tree: FolderTreeState::default(),
+            sidebar_open,
+            folder_tree,
             outline_drag: None,
             outline_minimap_open: false,
             outline_minimap_hovered: false,

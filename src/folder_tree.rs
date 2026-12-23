@@ -561,6 +561,22 @@ impl FolderTreeState {
             .is_some_and(|r| matches!(self.entries.get(r), Some(DirScanState::Loading)))
     }
 
+    pub(crate) fn has_hidden_root_entries(&self) -> bool {
+        if self.show_all_files {
+            return false;
+        }
+        let Some(root) = self.root.as_deref() else {
+            return false;
+        };
+        matches!(
+            self.entries.get(root),
+            Some(DirScanState::Loaded(entries))
+                if entries
+                    .iter()
+                    .any(|e| e.is_hidden || (!e.is_dir && !e.is_markdown))
+        )
+    }
+
     pub(crate) fn rebuild_flat_rows(&mut self) {
         let mut rows = std::mem::take(&mut self.flat_rows);
         rows.clear();
