@@ -38739,6 +38739,213 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn fingerprint_snapshot_markdown_text_matches_document_markdown_text() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. UntouchedRaw variant (Preview mode, untouched BlockStore).
+        let raw_path = dir.path().join("untouched.md");
+        let raw_content = "# Title\r\n\r\nParagraph one\r\n\r\n- item a\r\n- item b\r\n";
+        let mut raw_doc = OpenDocument::file(raw_content.to_owned(), raw_path);
+        let raw_snap = raw_doc.fingerprint_snapshot();
+        assert!(matches!(
+            *raw_snap,
+            crate::doc_store::FingerprintSnapshot::UntouchedRaw { .. }
+        ));
+        assert_eq!(raw_snap.markdown_text().as_ref(), raw_doc.markdown_text());
+
+        // 2. Blocks variant (Preview mode, edited BlockStore).
+        let blocks_path = dir.path().join("blocks.md");
+        let mut blocks_doc = OpenDocument::file(
+            "# Heading\n\nFirst paragraph\n\nSecond paragraph\n".to_owned(),
+            blocks_path,
+        );
+        blocks_doc.line_ending = crate::doc_store::LineEnding::CrLf;
+        blocks_doc.blocks.insert_block(
+            1,
+            EditorBlock::Rich {
+                id: 999_001,
+                kind: RichBlockKind::Paragraph,
+                edit: rune::TextEdit::new("Inserted local block"),
+            },
+        );
+        blocks_doc.edit_rev += 1;
+        let blocks_snap = blocks_doc.fingerprint_snapshot();
+        assert!(matches!(
+            *blocks_snap,
+            crate::doc_store::FingerprintSnapshot::Blocks { .. }
+        ));
+        assert_eq!(
+            blocks_snap.markdown_text().as_ref(),
+            blocks_doc.markdown_text()
+        );
+
+        // 3. Source variant (Source mode).
+        let source_path = dir.path().join("source.md");
+        let mut source_doc = OpenDocument::file("line 1\nline 2\n".to_owned(), source_path);
+        source_doc.switch_to_source();
+        source_doc.line_ending = crate::doc_store::LineEnding::CrLf;
+        source_doc.edit.text = "line 1\nline 2 edited\n".to_owned();
+        source_doc.edit_rev += 1;
+        let source_snap = source_doc.fingerprint_snapshot();
+        assert!(matches!(
+            *source_snap,
+            crate::doc_store::FingerprintSnapshot::Source { .. }
+        ));
+        assert_eq!(
+            source_snap.markdown_text().as_ref(),
+            source_doc.markdown_text()
+        );
+    }
+
+    #[test]
+    fn save_conflict_diff_precomputed_on_save_worker_not_ui_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. 2,000-line Source mode conflict: verify worker-thread diff computation,
+        // zero UI-thread diff computation, and exact parity with SaveConflictDiff::compute.
+        let path = dir.path().join("large_conflict.md");
+        let mut initial_lines = Vec::with_capacity(2_000);
+        let mut local_lines = Vec::with_capacity(2_000);
+        let mut disk_lines = Vec::with_capacity(2_000);
+        for i in 1..=2_000 {
+            let base = format!("line {i:04} content payload for conflict test");
+            initial_lines.push(base.clone());
+            if i == 750 || i == 1_249 {
+                local_lines.push(format!("line {i:04} local edit"));
+                disk_lines.push(format!("line {i:04} external disk edit"));
+            } else {
+                local_lines.push(base.clone());
+                disk_lines.push(base);
+            }
+        }
+        let initial_text = initial_lines.join("\n");
+        let local_text = local_lines.join("\n");
+        let disk_text = disk_lines.join("\n");
+        std::fs::write(&path, &initial_text).expect("seed large file");
+
+        let mut s = State::default();
+        load_file(&mut s, &path);
+        {
+            let doc = s.active_document_mut().expect("doc");
+            doc.switch_to_source();
+            doc.edit.text = local_text.clone();
+            doc.edit_rev += 1;
+            doc.cached_dirty = true;
+        }
+        std::fs::write(&path, &disk_text).expect("external large write");
+
+        let mut tx = Tx::default();
+        let ui_before = save_conflict_diff_compute_count_on_current_thread();
+        let worker_before = save_conflict_diff_worker_compute_count();
+        save_active_document(&mut s, &mut tx);
+        s.doc_save_worker.flush();
+        assert!(
+            save_conflict_diff_worker_compute_count() > worker_before,
+            "SaveConflictDiff::compute must run on the mdx-doc-save worker thread"
+        );
+        assert_eq!(
+            save_conflict_diff_compute_count_on_current_thread(),
+            ui_before,
+            "save dispatch must not compute conflict diff on the UI thread"
+        );
+
+        assert!(s.apply_completed_document_saves(&mut tx));
+        assert_eq!(
+            save_conflict_diff_compute_count_on_current_thread(),
+            ui_before,
+            "apply_completed_document_saves must not compute conflict diff on the UI thread"
+        );
+
+        let dialog = s.save_conflict.as_ref().expect("save conflict dialog");
+        let expected_disk = read_bounded_conflict_disk_content(&path);
+        let expected_diff = SaveConflictDiff::compute(Some(&expected_disk), &local_text);
+        assert!(!dialog.diff.truncated);
+        assert_eq!(dialog.diff, expected_diff);
+        assert_eq!(dialog.view_mode, SaveConflictDiffView::Unified);
+
+        // 2. Preview (Blocks) mode conflict also precomputes exact diff on the save worker.
+        let blocks_path = dir.path().join("blocks_conflict.md");
+        std::fs::write(&blocks_path, "# Title\n\nInitial paragraph\n").expect("seed blocks");
+        let mut s2 = State::default();
+        load_file(&mut s2, &blocks_path);
+        let local_blocks_md = {
+            let doc = s2.active_document_mut().expect("blocks doc");
+            doc.blocks.insert_block(
+                1,
+                EditorBlock::Rich {
+                    id: 999_002,
+                    kind: RichBlockKind::Paragraph,
+                    edit: rune::TextEdit::new("Local preview edit"),
+                },
+            );
+            doc.edit_rev += 1;
+            doc.cached_dirty = true;
+            doc.markdown_text()
+        };
+        std::fs::write(&blocks_path, "# Title\n\nExternal disk paragraph\n")
+            .expect("external blocks write");
+
+        let mut tx2 = Tx::default();
+        let ui_before_blocks = save_conflict_diff_compute_count_on_current_thread();
+        let worker_before_blocks = save_conflict_diff_worker_compute_count();
+        save_active_document(&mut s2, &mut tx2);
+        s2.doc_save_worker.flush();
+        assert!(save_conflict_diff_worker_compute_count() > worker_before_blocks);
+        assert!(s2.apply_completed_document_saves(&mut tx2));
+        assert_eq!(
+            save_conflict_diff_compute_count_on_current_thread(),
+            ui_before_blocks,
+            "Preview mode conflict must not compute diff on the UI thread"
+        );
+
+        let blocks_dialog = s2
+            .save_conflict
+            .as_ref()
+            .expect("blocks save conflict dialog");
+        let blocks_disk = read_bounded_conflict_disk_content(&blocks_path);
+        let expected_blocks_diff = SaveConflictDiff::compute(Some(&blocks_disk), &local_blocks_md);
+        assert_eq!(blocks_dialog.diff, expected_blocks_diff);
+    }
+
+    #[test]
+    fn auto_save_conflict_skips_diff_computation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("autosave_conflict.md");
+        std::fs::write(&path, "initial\n").expect("seed");
+        let initial_fp = crate::doc_store::ContentFingerprint::of_str("initial\n");
+        let initial_meta = DiskMetadata::read_path(&path);
+
+        std::fs::write(&path, "external change\n").expect("external write");
+        let mut doc = OpenDocument::file("local change\n".to_owned(), path.clone());
+        let before = save_conflict_diff_compute_count_on_current_thread();
+        let (res, _) = execute_document_save_job(
+            DocumentSaveJob {
+                job_id: 1,
+                tab_id: 1,
+                edit_rev: 2,
+                path,
+                snapshot: doc.fingerprint_snapshot(),
+                staged_dirs: Vec::new(),
+                expected_disk_fingerprint: Some(initial_fp),
+                expected_disk_metadata: initial_meta,
+                force_overwrite: false,
+                is_auto_save: true,
+                wake_handle: None,
+            },
+            None,
+        );
+        assert_eq!(
+            save_conflict_diff_compute_count_on_current_thread(),
+            before,
+            "auto-save conflict must not compute a SaveConflictDiff"
+        );
+        assert!(matches!(
+            res.outcome,
+            DocumentSaveOutcome::Conflict { diff: None, .. }
+        ));
+    }
+
+    #[test]
     fn file_watcher_detects_direct_edit_atomic_rename_self_save_and_folder_updates() {
         use std::time::Duration;
         let dir = tempfile::tempdir().expect("tempdir");

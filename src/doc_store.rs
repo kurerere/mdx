@@ -4042,6 +4042,23 @@ const _: fn() = || {
 };
 
 impl FingerprintSnapshot {
+    pub(crate) fn markdown_text(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::Source { text, .. } => std::borrow::Cow::Borrowed(text.as_ref()),
+            Self::UntouchedRaw { raw_source } => std::borrow::Cow::Borrowed(raw_source.as_ref()),
+            Self::Blocks {
+                raw_source,
+                ref_defs,
+                slots,
+                ..
+            } => {
+                let mut out = String::with_capacity(raw_source.len());
+                let _ = write_slots_markdown(&mut out, raw_source, ref_defs, slots);
+                std::borrow::Cow::Owned(out)
+            }
+        }
+    }
+
     pub(crate) fn compute(&self) -> ContentFingerprint {
         match self {
             Self::Source { text, line_ending } => fingerprint_str_with_ending(text, *line_ending),
