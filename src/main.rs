@@ -22,6 +22,7 @@ mod math;
 mod mermaid;
 mod palette;
 mod rich_md;
+mod rich_paste;
 #[cfg(any(debug_assertions, test, feature = "dev-scenes"))]
 mod scenes;
 mod selection;

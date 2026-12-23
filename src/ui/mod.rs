@@ -1125,18 +1125,9 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
             }
         });
     }
-    let base = base
-        .on_drop_files(|s: &mut State, files, _| {
-            handle_drop_files(s, files);
-        })
-        .on_paste(|s: &mut State, text, tx| {
-            if let Some(doc) = s.active_document_mut()
-                && doc.mode == DocumentMode::Preview
-                && doc.selection.is_some()
-            {
-                doc.replace_selection_with_text(text, tx);
-            }
-        });
+    let base = base.on_drop_files(|s: &mut State, files, _| {
+        handle_drop_files(s, files);
+    });
     format_toolbar_overlay(s, &k, cx, &mut overlays);
     table_toolbar_overlay(s, &k, &mut overlays);
     slash_menu_overlay(s, &k, &mut overlays);
@@ -1162,5 +1153,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         updater::update_dialog(s, &k, viewport, &mut overlays);
     }
     drop_indicator_overlay(s, &k, &mut overlays);
-    rune_kit::root(base, overlays)
+    rune_kit::root(base, overlays).on_paste_content(|s: &mut State, content, tx| {
+        s.paste_into_preview_selection(content, tx);
+    })
 }

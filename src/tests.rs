@@ -36273,4 +36273,660 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             "auto-save self-write must not trigger ExternalChange notice"
         );
     }
+
+    #[test]
+    fn preview_rich_paste_internal_multi_block_round_trip_and_single_step_undo() {
+        let initial = "# Heading One\n\n- Bullet **bold** item\n- Second `code` item\n\n> Quoted *note*\n\n```rust\nlet x = 1;\n```\n\nTarget alpha\n\nTarget beta\n";
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.open_document_in_tab(OpenDocument::file(
+                initial.to_owned(),
+                PathBuf::from("roundtrip.md"),
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let clipboard = {
+            let doc = open_document(&rt.state);
+            let start_id = doc.blocks.id_at(0).unwrap();
+            let end_id = doc.blocks.id_at(4).unwrap();
+            let sel = selection::PreviewSelection::Blocks(selection::MultiBlockSelection {
+                anchor: selection::DocPoint {
+                    block_id: start_id,
+                    offset: 0,
+                },
+                focus: selection::DocPoint {
+                    block_id: end_id,
+                    offset: 1,
+                },
+            });
+            selection::extract_preview_selection_clipboard(&doc.blocks, sel)
+                .expect("clipboard content for multi-block selection")
+        };
+
+        let before_md = open_document(&rt.state).markdown_text();
+        let before_len = open_document(&rt.state).blocks.len();
+        assert_eq!(before_len, 7);
+
+        // Select the last two target paragraphs (`Target alpha` and `Target beta`).
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            let t0 = doc.blocks.id_at(5).unwrap();
+            let t1 = doc.blocks.id_at(6).unwrap();
+            doc.selection = Some(selection::PreviewSelection::Blocks(
+                selection::MultiBlockSelection {
+                    anchor: selection::DocPoint {
+                        block_id: t0,
+                        offset: 0,
+                    },
+                    focus: selection::DocPoint {
+                        block_id: t1,
+                        offset: "Target beta".len(),
+                    },
+                },
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Paste through the root `.on_paste_content` handler.
+        rt.paste_content(clipboard);
+        rt.frame(1.0 / 60.0);
+
+        let doc = open_document(&rt.state);
+        // 5 original source blocks + 5 pasted blocks = 10 blocks (zero extra blank paragraphs).
+        assert_eq!(doc.blocks.len(), 10);
+        assert!(doc.selection.is_none());
+
+        // Verify pasted block kinds and inline marks at indices 5..10.
+        doc.blocks.with_block(5, doc.focused_block, |b| {
+            assert!(matches!(
+                b,
+                EditorBlock::Rich {
+                    kind: RichBlockKind::Heading(1),
+                    edit,
+                    ..
+                } if edit.text == "Heading One"
+            ));
+        });
+        doc.blocks.with_block(6, doc.focused_block, |b| match b {
+            EditorBlock::Rich {
+                kind: RichBlockKind::Bullet { level: 0, .. },
+                edit,
+                ..
+            } => {
+                assert_eq!(edit.text, "Bullet bold item");
+                assert!(edit.marks().iter().any(|m| m.mark == rune::Mark::Bold));
+            }
+            other => panic!("expected bullet block with bold mark, got {other:?}"),
+        });
+        doc.blocks.with_block(7, doc.focused_block, |b| match b {
+            EditorBlock::Rich {
+                kind: RichBlockKind::Bullet { level: 0, .. },
+                edit,
+                ..
+            } => {
+                assert_eq!(edit.text, "Second code item");
+                assert!(edit.marks().iter().any(|m| m.mark == rune::Mark::Code));
+            }
+            other => panic!("expected bullet block with code mark, got {other:?}"),
+        });
+        doc.blocks.with_block(8, doc.focused_block, |b| match b {
+            EditorBlock::Rich {
+                kind: RichBlockKind::Quote { heading: None },
+                edit,
+                ..
+            } => {
+                assert_eq!(edit.text, "Quoted note");
+                assert!(edit.marks().iter().any(|m| m.mark == rune::Mark::Italic));
+            }
+            other => panic!("expected quote block with italic mark, got {other:?}"),
+        });
+        doc.blocks.with_block(9, doc.focused_block, |b| {
+            assert!(matches!(
+                b,
+                EditorBlock::Code {
+                    language: Some(lang),
+                    edit,
+                    ..
+                } if lang == "rust" && edit.text == "let x = 1;"
+            ));
+        });
+
+        // Single undo restores the exact prior document.
+        let mut tx = Tx::default();
+        rt.update(|s, _| {
+            assert!(s.active_document_mut().unwrap().apply_undo(&mut tx));
+        });
+        let restored = open_document(&rt.state);
+        assert_eq!(restored.blocks.len(), before_len);
+        assert_eq!(restored.markdown_text(), before_md);
+    }
+
+    #[test]
+    fn preview_rich_paste_mid_paragraph_merges_inline_runs_and_splices_blocks() {
+        let mut doc = OpenDocument::file(
+            "Hello [replace] world\n".to_owned(),
+            PathBuf::from("mid-para.md"),
+        );
+        let p0 = doc.blocks.id_at(0).unwrap();
+        let mut tx = Tx::default();
+
+        // 1. Single rich inline paste merges prefix + bold + suffix in one paragraph.
+        doc.selection = Some(selection::PreviewSelection::Blocks(
+            selection::MultiBlockSelection {
+                anchor: selection::DocPoint {
+                    block_id: p0,
+                    offset: "Hello ".len(),
+                },
+                focus: selection::DocPoint {
+                    block_id: p0,
+                    offset: "Hello [replace]".len(),
+                },
+            },
+        ));
+        let single_rich = rune::ClipboardContent::new("**bold**");
+        assert!(matches!(
+            doc.replace_selection_with_clipboard(&single_rich, None, &mut tx),
+            crate::document::PreviewPasteOutcome::Applied
+        ));
+        assert_eq!(doc.blocks.len(), 1);
+        doc.blocks.with_block(0, doc.focused_block, |b| match b {
+            EditorBlock::Rich {
+                kind: RichBlockKind::Paragraph,
+                edit,
+                ..
+            } => {
+                assert_eq!(edit.text, "Hello bold world");
+                assert!(
+                    edit.marks()
+                        .iter()
+                        .any(|m| m.mark == rune::Mark::Bold && m.range() == (6..10))
+                );
+                assert_eq!((edit.anchor, edit.focus), (10, 10));
+            }
+            other => panic!("expected merged paragraph, got {other:?}"),
+        });
+
+        // Single undo restores original paragraph.
+        assert!(doc.apply_undo(&mut tx));
+        doc.blocks.with_block(0, doc.focused_block, |b| {
+            assert_eq!(b.rich_edit().unwrap().text, "Hello [replace] world");
+        });
+
+        // 2. Multi-block paste mid-paragraph merges prefix into first block and suffix into last.
+        let p0 = doc.blocks.id_at(0).unwrap();
+        doc.selection = Some(selection::PreviewSelection::Blocks(
+            selection::MultiBlockSelection {
+                anchor: selection::DocPoint {
+                    block_id: p0,
+                    offset: "Hello ".len(),
+                },
+                focus: selection::DocPoint {
+                    block_id: p0,
+                    offset: "Hello [replace]".len(),
+                },
+            },
+        ));
+        let multi = rune::ClipboardContent::new("first *part*\n\n- second **part**");
+        assert!(matches!(
+            doc.replace_selection_with_clipboard(&multi, None, &mut tx),
+            crate::document::PreviewPasteOutcome::Applied
+        ));
+        assert_eq!(doc.blocks.len(), 2);
+        doc.blocks.with_block(0, doc.focused_block, |b| match b {
+            EditorBlock::Rich {
+                kind: RichBlockKind::Paragraph,
+                edit,
+                ..
+            } => {
+                assert_eq!(edit.text, "Hello first part");
+                assert!(edit.marks().iter().any(|m| m.mark == rune::Mark::Italic));
+            }
+            other => panic!("expected merged first paragraph, got {other:?}"),
+        });
+        doc.blocks.with_block(1, doc.focused_block, |b| match b {
+            EditorBlock::Rich {
+                kind: RichBlockKind::Bullet { .. },
+                edit,
+                ..
+            } => {
+                assert_eq!(edit.text, "second part world");
+                assert!(edit.marks().iter().any(|m| m.mark == rune::Mark::Bold));
+                assert_eq!(
+                    (edit.anchor, edit.focus),
+                    ("second part".len(), "second part".len())
+                );
+            }
+            other => panic!("expected merged last bullet, got {other:?}"),
+        });
+    }
+
+    #[test]
+    fn preview_rich_paste_table_cells_gfm_html_tsv_and_growth_with_undo() {
+        let initial = "| H1 | H2 |\n| --- | --- |\n| A1 | A2 |\n| B1 | B2 |\n";
+        let mut doc = OpenDocument::file(initial.to_owned(), PathBuf::from("tables.md"));
+        let table_id = doc.blocks.id_at(0).unwrap();
+        let initial_md = doc.markdown_text();
+        let mut tx = Tx::default();
+
+        // 1. Copy 2x2 GFM slice (with inline marks) and paste into partial TableCells selection.
+        let src_table =
+            table::parse_gfm_table("| **X1** | `X2` |\n| --- | --- |\n| *Y1* | Y2 |\n").unwrap();
+        let gfm_clip = selection::table_slice_clipboard(&src_table, 0, 1, 0, 1);
+
+        doc.selection = Some(selection::PreviewSelection::TableCells(
+            selection::TableCellSelection {
+                block_id: table_id,
+                anchor: (1, 0),
+                focus: (2, 1),
+            },
+        ));
+        assert!(matches!(
+            doc.replace_selection_with_clipboard(&gfm_clip, None, &mut tx),
+            crate::document::PreviewPasteOutcome::Applied
+        ));
+
+        doc.blocks.with_block(0, doc.focused_block, |b| match b {
+            EditorBlock::Table { table, .. } => {
+                assert_eq!(table.total_rows(), 3);
+                assert_eq!(table.col_count(), 2);
+                let c10 = table.cell(1, 0).unwrap();
+                assert_eq!(c10.text, "X1");
+                assert!(c10.marks().iter().any(|m| m.mark == rune::Mark::Bold));
+                let c11 = table.cell(1, 1).unwrap();
+                assert_eq!(c11.text, "X2");
+                assert!(c11.marks().iter().any(|m| m.mark == rune::Mark::Code));
+                let c20 = table.cell(2, 0).unwrap();
+                assert_eq!(c20.text, "Y1");
+                assert!(c20.marks().iter().any(|m| m.mark == rune::Mark::Italic));
+                assert_eq!(table.cell(2, 1).unwrap().text, "Y2");
+            }
+            other => panic!("expected table block, got {other:?}"),
+        });
+
+        // Single undo restores the original table.
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.markdown_text(), initial_md);
+
+        // 2. Paste HTML <table> with formatting and links starting at (1, 1), expanding rows & cols.
+        let html_table = rune::ClipboardContent::new("P1 P2\nQ1 Q2").with_html(
+            "<table><tr><td><strong>P1</strong></td><td><a href=\"https://example.com\">P2</a></td></tr><tr><td><em>Q1</em></td><td><code>Q2</code></td></tr></table>",
+        );
+        doc.selection = Some(selection::PreviewSelection::TableCells(
+            selection::TableCellSelection {
+                block_id: table_id,
+                anchor: (1, 1),
+                focus: (1, 1),
+            },
+        ));
+        assert!(matches!(
+            doc.replace_selection_with_clipboard(&html_table, None, &mut tx),
+            crate::document::PreviewPasteOutcome::Applied
+        ));
+        doc.blocks.with_block(0, doc.focused_block, |b| match b {
+            EditorBlock::Table { table, .. } => {
+                assert_eq!(table.total_rows(), 3);
+                assert_eq!(table.col_count(), 3);
+                assert_eq!(table.cell(1, 1).unwrap().text, "P1");
+                assert!(
+                    table
+                        .cell(1, 1)
+                        .unwrap()
+                        .marks()
+                        .iter()
+                        .any(|m| m.mark == rune::Mark::Bold)
+                );
+                assert_eq!(table.cell(1, 2).unwrap().text, "P2");
+                assert!(table.cell(1, 2).unwrap().marks().iter().any(|m| matches!(
+                    &m.mark,
+                    rune::Mark::Link(u) if u == "https://example.com"
+                )));
+                assert_eq!(table.cell(2, 1).unwrap().text, "Q1");
+                assert!(
+                    table
+                        .cell(2, 1)
+                        .unwrap()
+                        .marks()
+                        .iter()
+                        .any(|m| m.mark == rune::Mark::Italic)
+                );
+                assert_eq!(table.cell(2, 2).unwrap().text, "Q2");
+                assert!(
+                    table
+                        .cell(2, 2)
+                        .unwrap()
+                        .marks()
+                        .iter()
+                        .any(|m| m.mark == rune::Mark::Code)
+                );
+            }
+            other => panic!("expected expanded table block, got {other:?}"),
+        });
+
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.markdown_text(), initial_md);
+
+        // 3. Paste tab-separated spreadsheet grid larger than the table -> grows rows & columns.
+        let tsv = rune::ClipboardContent::new("R1C1\tR1C2\tR1C3\nR2C1\tR2C2\tR2C3\n");
+        doc.selection = Some(selection::PreviewSelection::TableCells(
+            selection::TableCellSelection {
+                block_id: table_id,
+                anchor: (2, 1),
+                focus: (2, 1),
+            },
+        ));
+        assert!(matches!(
+            doc.replace_selection_with_clipboard(&tsv, None, &mut tx),
+            crate::document::PreviewPasteOutcome::Applied
+        ));
+        doc.blocks.with_block(0, doc.focused_block, |b| match b {
+            EditorBlock::Table { table, .. } => {
+                assert_eq!(table.total_rows(), 4);
+                assert_eq!(table.col_count(), 4);
+                assert_eq!(table.cell(2, 1).unwrap().text, "R1C1");
+                assert_eq!(table.cell(2, 3).unwrap().text, "R1C3");
+                assert_eq!(table.cell(3, 1).unwrap().text, "R2C1");
+                assert_eq!(table.cell(3, 3).unwrap().text, "R2C3");
+            }
+            other => panic!("expected expanded TSV table block, got {other:?}"),
+        });
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.markdown_text(), initial_md);
+
+        // 4. Whole-table TableCells selection replaces the table block with parsed blocks.
+        doc.selection = Some(selection::PreviewSelection::TableCells(
+            selection::TableCellSelection {
+                block_id: table_id,
+                anchor: (0, 0),
+                focus: (2, 1),
+            },
+        ));
+        let replacement = rune::ClipboardContent::new("## Replaced Table\n\nNew paragraph.");
+        assert!(matches!(
+            doc.replace_selection_with_clipboard(&replacement, None, &mut tx),
+            crate::document::PreviewPasteOutcome::Applied
+        ));
+        assert_eq!(doc.blocks.len(), 2);
+        doc.blocks.with_block(0, doc.focused_block, |b| {
+            assert!(matches!(
+                b,
+                EditorBlock::Rich {
+                    kind: RichBlockKind::Heading(2),
+                    edit,
+                    ..
+                } if edit.text == "Replaced Table"
+            ));
+        });
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.markdown_text(), initial_md);
+    }
+
+    #[test]
+    fn preview_rich_paste_external_html_blocks_and_link_sanitization() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.open_document_in_tab(OpenDocument::file(
+                "Alpha\n\nBeta\n".to_owned(),
+                PathBuf::from("html-paste.md"),
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            let b0 = doc.blocks.id_at(0).unwrap();
+            let b1 = doc.blocks.id_at(1).unwrap();
+            doc.selection = Some(selection::PreviewSelection::Blocks(
+                selection::MultiBlockSelection {
+                    anchor: selection::DocPoint {
+                        block_id: b0,
+                        offset: 0,
+                    },
+                    focus: selection::DocPoint {
+                        block_id: b1,
+                        offset: "Beta".len(),
+                    },
+                },
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let external_html = concat!(
+            "<!--StartFragment-->",
+            "<h1>Web Title</h1>",
+            "<ul><li>Item <strong>one</strong></li><li>Item <em>two</em></li></ul>",
+            "<ol><li>Step <code>1</code></li></ol>",
+            "<blockquote><p>Visit <a href=\"https://example.com\">Docs</a> and <a href=\"javascript:alert(1)\">Bad</a></p></blockquote>",
+            "<pre><code class=\"language-rust\">fn main() {}</code></pre>",
+            "<!--EndFragment-->"
+        );
+        let content = rune::ClipboardContent::new(
+            "Web Title\nItem one\nItem two\nStep 1\nVisit Docs and Bad\nfn main() {}",
+        )
+        .with_html(external_html);
+
+        rt.paste_content(content);
+        rt.frame(1.0 / 60.0);
+
+        let doc = open_document(&rt.state);
+        assert_eq!(doc.blocks.len(), 6);
+        doc.blocks.with_block(0, doc.focused_block, |b| {
+            assert!(matches!(
+                b,
+                EditorBlock::Rich {
+                    kind: RichBlockKind::Heading(1),
+                    edit,
+                    ..
+                } if edit.text == "Web Title"
+            ));
+        });
+        doc.blocks.with_block(1, doc.focused_block, |b| match b {
+            EditorBlock::Rich {
+                kind: RichBlockKind::Bullet { level: 0, .. },
+                edit,
+                ..
+            } => {
+                assert_eq!(edit.text, "Item one");
+                assert!(edit.marks().iter().any(|m| m.mark == rune::Mark::Bold));
+            }
+            other => panic!("expected bullet 1, got {other:?}"),
+        });
+        doc.blocks.with_block(3, doc.focused_block, |b| match b {
+            EditorBlock::Rich {
+                kind: RichBlockKind::Numbered { level: 0, .. },
+                edit,
+                ..
+            } => {
+                assert_eq!(edit.text, "Step 1");
+                assert!(edit.marks().iter().any(|m| m.mark == rune::Mark::Code));
+            }
+            other => panic!("expected numbered item, got {other:?}"),
+        });
+        doc.blocks.with_block(4, doc.focused_block, |b| match b {
+            EditorBlock::Rich {
+                kind: RichBlockKind::Quote { heading: None },
+                edit,
+                ..
+            } => {
+                assert_eq!(edit.text, "Visit Docs and Bad");
+                assert!(edit.marks().iter().any(|m| matches!(
+                    &m.mark,
+                    rune::Mark::Link(u) if u == "https://example.com"
+                )));
+                assert!(!edit.marks().iter().any(|m| matches!(
+                    &m.mark,
+                    rune::Mark::Link(u) if u.starts_with("javascript:")
+                )));
+            }
+            other => panic!("expected quote with sanitized links, got {other:?}"),
+        });
+        doc.blocks.with_block(5, doc.focused_block, |b| {
+            assert!(matches!(
+                b,
+                EditorBlock::Code {
+                    language: Some(lang),
+                    edit,
+                    ..
+                } if lang == "rust" && edit.text == "fn main() {}"
+            ));
+        });
+    }
+
+    #[test]
+    fn preview_rich_paste_clipboard_images_and_files_over_blocks_and_table_cells() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc_path = dir.path().join("doc.md");
+        let img_path = dir.path().join("photo.png");
+        std::fs::write(&img_path, [0x89, b'P', b'N', b'G']).unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.open_document_in_tab(OpenDocument::file(
+                "First\n\nSecond\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n".to_owned(),
+                doc_path.clone(),
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        // 1. Paste clipboard image file over multi-block selection -> inserts EditorBlock::Image.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            let b0 = doc.blocks.id_at(0).unwrap();
+            let b1 = doc.blocks.id_at(1).unwrap();
+            doc.selection = Some(selection::PreviewSelection::Blocks(
+                selection::MultiBlockSelection {
+                    anchor: selection::DocPoint {
+                        block_id: b0,
+                        offset: 0,
+                    },
+                    focus: selection::DocPoint {
+                        block_id: b1,
+                        offset: "Second".len(),
+                    },
+                },
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+        rt.paste_content(rune::ClipboardContent::new("").with_files([img_path.clone()]));
+        rt.frame(1.0 / 60.0);
+
+        {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.blocks.len(), 2);
+            doc.blocks.with_block(0, doc.focused_block, |b| {
+                assert!(matches!(
+                    b,
+                    EditorBlock::Image { alt, url, .. } if alt == "photo" && url == "photo.png"
+                ));
+            });
+        }
+
+        // Single undo restores the two original paragraphs.
+        let mut tx = Tx::default();
+        rt.update(|s, _| {
+            assert!(s.active_document_mut().unwrap().apply_undo(&mut tx));
+        });
+        assert_eq!(open_document(&rt.state).blocks.len(), 3);
+
+        // 2. Paste raw clipboard PNG over multi-block selection -> routes through ImageSaveWorker.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            let b0 = doc.blocks.id_at(0).unwrap();
+            let b1 = doc.blocks.id_at(1).unwrap();
+            doc.selection = Some(selection::PreviewSelection::Blocks(
+                selection::MultiBlockSelection {
+                    anchor: selection::DocPoint {
+                        block_id: b0,
+                        offset: 0,
+                    },
+                    focus: selection::DocPoint {
+                        block_id: b1,
+                        offset: "Second".len(),
+                    },
+                },
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+        rt.paste_content(rune::ClipboardContent::new("").with_image(synthetic_clipboard_png(128)));
+        rt.frame(1.0 / 60.0);
+        rt.state.image_save_worker.flush();
+        assert!(rt.state.apply_completed_image_saves());
+
+        {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.blocks.len(), 2);
+            doc.blocks.with_block(0, doc.focused_block, |b| {
+                assert!(matches!(
+                    b,
+                    EditorBlock::Image { url, .. } if url.starts_with("assets/") && url.ends_with(".png")
+                ));
+            });
+        }
+
+        // 3. Paste raw clipboard PNG over partial TableCells selection -> inserts image markdown into (min_r, min_c).
+        let table_id = open_document(&rt.state).blocks.id_at(1).unwrap();
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.selection = Some(selection::PreviewSelection::TableCells(
+                selection::TableCellSelection {
+                    block_id: table_id,
+                    anchor: (1, 0),
+                    focus: (1, 1),
+                },
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+        rt.paste_content(rune::ClipboardContent::new("").with_image(synthetic_clipboard_png(128)));
+        rt.frame(1.0 / 60.0);
+        rt.state.image_save_worker.flush();
+        assert!(rt.state.apply_completed_image_saves());
+
+        {
+            let doc = open_document(&rt.state);
+            doc.blocks.with_block(1, doc.focused_block, |b| match b {
+                EditorBlock::Table { table, .. } => {
+                    let c10 = &table.cell(1, 0).unwrap().text;
+                    assert!(
+                        c10.starts_with("![")
+                            && c10.contains("](assets/")
+                            && c10.ends_with(".png)"),
+                        "expected saved image markdown in top-left cell, got {c10:?}"
+                    );
+                    assert_eq!(table.cell(1, 1).unwrap().text, "");
+                }
+                other => panic!("expected table block, got {other:?}"),
+            });
+        }
+    }
+
+    #[test]
+    fn preview_literal_typing_over_selection_preserves_plain_text() {
+        let mut doc = OpenDocument::file("Hello world\n".to_owned(), PathBuf::from("typing.md"));
+        let b0 = doc.blocks.id_at(0).unwrap();
+        let mut tx = Tx::default();
+
+        doc.selection = Some(selection::PreviewSelection::Blocks(
+            selection::MultiBlockSelection {
+                anchor: selection::DocPoint {
+                    block_id: b0,
+                    offset: 0,
+                },
+                focus: selection::DocPoint {
+                    block_id: b0,
+                    offset: "Hello".len(),
+                },
+            },
+        ));
+        assert!(doc.replace_selection_with_text("# ", &mut tx));
+        doc.blocks.with_block(0, doc.focused_block, |b| {
+            assert!(matches!(
+                b,
+                EditorBlock::Rich {
+                    kind: RichBlockKind::Paragraph,
+                    edit,
+                    ..
+                } if edit.text == "#  world"
+            ));
+        });
+    }
 }
