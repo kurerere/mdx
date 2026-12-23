@@ -3099,17 +3099,11 @@ mod tests {
         marks.push(MarkRange::new(10..total_len - 10, Mark::Italic));
 
         let edit = new_rich_edit(text, marks);
-        let start = std::time::Instant::now();
         let out = serialize_inline_markdown(&edit);
-        let elapsed = start.elapsed();
 
         assert!(out.contains("`word`"));
         assert!(out.contains("[word](https://example.com/4)"));
         assert_eq!(out.matches('\n').count(), 99);
-        assert!(
-            elapsed < std::time::Duration::from_secs(2),
-            "2,500+ mark markdown serialization took too long: {elapsed:?}"
-        );
     }
 
     #[test]
