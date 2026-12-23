@@ -18,37 +18,36 @@ pub enum SetDefaultOutcome {
     Unsupported,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DefaultEditorError {
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
     ResolveExecutable {
-        kind: Option<std::io::ErrorKind>,
         detail: String,
     },
     InvalidExecutablePath {
         detail: String,
     },
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     DesktopDirectoryUnavailable,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     WriteDesktopEntry {
         kind: std::io::ErrorKind,
         detail: String,
     },
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     CommandFailed {
-        program: &'static str,
         detail: String,
     },
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
     RegistryWrite {
         detail: String,
     },
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     OpenSystemSettings {
         detail: String,
     },
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     LaunchServices {
-        code: Option<i32>,
-        detail: String,
-    },
-    #[cfg_attr(not(test), allow(dead_code))]
-    Other {
         detail: String,
     },
 }
@@ -56,14 +55,13 @@ pub enum DefaultEditorError {
 impl DefaultEditorError {
     pub fn detail(&self) -> Option<&str> {
         match self {
-            Self::ResolveExecutable { detail, .. }
+            Self::ResolveExecutable { detail }
             | Self::InvalidExecutablePath { detail }
             | Self::WriteDesktopEntry { detail, .. }
-            | Self::CommandFailed { detail, .. }
+            | Self::CommandFailed { detail }
             | Self::RegistryWrite { detail }
             | Self::OpenSystemSettings { detail }
-            | Self::LaunchServices { detail, .. }
-            | Self::Other { detail } => {
+            | Self::LaunchServices { detail } => {
                 let trimmed = detail.trim();
                 (!trimmed.is_empty()).then_some(trimmed)
             }
@@ -705,7 +703,6 @@ mod windows_impl {
     pub fn set_as_default() -> Result<SetDefaultOutcome, super::DefaultEditorError> {
         let exe =
             std::env::current_exe().map_err(|e| super::DefaultEditorError::ResolveExecutable {
-                kind: Some(e.kind()),
                 detail: format!("current_exe: {e}"),
             })?;
         register_windows_hkcu(&exe)?;
@@ -775,7 +772,6 @@ mod linux_impl {
     pub fn set_as_default() -> Result<SetDefaultOutcome, super::DefaultEditorError> {
         let exe =
             std::env::current_exe().map_err(|e| super::DefaultEditorError::ResolveExecutable {
-                kind: Some(e.kind()),
                 detail: format!("current_exe: {e}"),
             })?;
         let desktop_entry = linux_desktop_entry(&exe)?;
@@ -810,14 +806,12 @@ mod linux_impl {
                 }
                 Err(err) => {
                     return Err(super::DefaultEditorError::CommandFailed {
-                        program: "xdg-mime",
                         detail: format!("xdg-mime: {err}"),
                     });
                 }
             };
             if !status.success() {
                 return Err(super::DefaultEditorError::CommandFailed {
-                    program: "xdg-mime",
                     detail: format!("xdg-mime exited with status {status}"),
                 });
             }
@@ -906,7 +900,6 @@ mod macos_impl {
         // or a valid `NSError` pointer for the duration of the callback.
         let err = unsafe { &*error };
         Some(super::DefaultEditorError::LaunchServices {
-            code: i32::try_from(err.code()).ok(),
             detail: err.localizedDescription().to_string(),
         })
     }
@@ -938,14 +931,12 @@ mod macos_impl {
             Ok(result) => result,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 Err(super::DefaultEditorError::LaunchServices {
-                    code: None,
                     detail: "timed out waiting for NSWorkspace default application update"
                         .to_owned(),
                 })
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 Err(super::DefaultEditorError::LaunchServices {
-                    code: None,
                     detail: "NSWorkspace completion handler dropped without result".to_owned(),
                 })
             }
@@ -1008,7 +999,6 @@ mod macos_impl {
         }
         if targets.is_empty() {
             return Err(super::DefaultEditorError::LaunchServices {
-                code: None,
                 detail: "failed to resolve Markdown content type".to_owned(),
             });
         }

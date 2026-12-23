@@ -16,12 +16,17 @@ use crate::export::{
 use crate::file_watcher::FileWatcher;
 use crate::find_replace::MatchLocation;
 use crate::folder_tree::{
-    FolderScanJob, FolderScanWorker, FolderTreeState, MAX_INDEXED_FILES, RecursiveIndexJob,
-    SidebarMode, create_new_markdown_file,
+    FileDeleteConfirmState, FileNameValidationError, FileTreeContextMenuState,
+    FileTreeInlineEditKind, FileTreeInlineEditState, FileTreeOpJob, FileTreeOpKind,
+    FileTreeOpOutcome, FileTreeOpRequest, FileTreeOpWorker, FolderScanJob, FolderScanWorker,
+    FolderTreeState, MAX_INDEXED_FILES, RecursiveIndexJob, SidebarMode, create_named_file,
+    create_named_subfolder, create_new_markdown_file, default_new_file_name,
+    default_new_folder_name, filename_stem_byte_len, is_markdown_file, path_matches_or_descends,
+    remap_renamed_path, rename_entry, validate_entry_name,
 };
 use crate::i18n::{
-    Language, export_in_progress_message, export_pdf_fallback_message, export_succeeded_message,
-    print_ready_message, strings,
+    Language, export_css_fallback_notice, export_in_progress_message, export_pdf_fallback_message,
+    export_succeeded_message, print_ready_message, strings,
 };
 use crate::palette::{CommandPaletteMode, CommandPaletteState};
 use crate::session::{
@@ -192,6 +197,8 @@ pub(crate) struct SplitDragState {
 pub(crate) enum OverlayKind {
     CommandPalette,
     TabContextMenu,
+    FileTreeContextMenu,
+    FileDeleteConfirm,
     FilesMenu,
     CodeLangPicker,
     BlockMenu,
@@ -820,6 +827,9 @@ pub(crate) struct State {
     pub(crate) sidebar_open: bool,
     pub(crate) sidebar_mode: SidebarMode,
     pub(crate) folder_tree: FolderTreeState,
+    pub(crate) file_tree_context_menu: Option<FileTreeContextMenuState>,
+    pub(crate) file_tree_inline_edit: Option<FileTreeInlineEditState>,
+    pub(crate) file_delete_confirm: Option<FileDeleteConfirmState>,
     pub(crate) workspace_search: WorkspaceSearchState,
     pub(crate) outline_width: f32,
     pub(crate) outline_drag: Option<OutlineDragState>,
@@ -851,6 +861,7 @@ pub(crate) struct State {
     pub(crate) auto_save_enabled: bool,
     pub(crate) auto_save_interval_secs: u64,
     pub(crate) restore_session_on_startup: bool,
+    pub(crate) auto_pair_enabled: bool,
     pub(crate) last_system_text_scale: AtomicU32,
     pub(crate) last_system_dark: AtomicBool,
     pub(crate) shortcuts: ShortcutConfig,
@@ -886,6 +897,7 @@ pub(crate) struct State {
     pub(crate) last_closed_session: Option<SessionManifest>,
     pub(crate) recovery_prompt: Option<RecoveryPromptState>,
     pub(crate) folder_scan_worker: FolderScanWorker,
+    pub(crate) file_tree_op_worker: FileTreeOpWorker,
     pub(crate) workspace_search_worker: WorkspaceSearchWorker,
     pub(crate) link_index_worker: crate::wikilink::LinkIndexWorker,
     pub(crate) file_watcher: FileWatcher,
@@ -2276,6 +2288,9 @@ impl Default for State {
             sidebar_open: false,
             sidebar_mode: SidebarMode::default(),
             folder_tree: FolderTreeState::default(),
+            file_tree_context_menu: None,
+            file_tree_inline_edit: None,
+            file_delete_confirm: None,
             workspace_search: WorkspaceSearchState::default(),
             outline_width: OUTLINE_PANEL_WIDTH,
             outline_drag: None,
@@ -2307,6 +2322,7 @@ impl Default for State {
             auto_save_enabled: false,
             auto_save_interval_secs: settings::AUTO_SAVE_INTERVAL_DEFAULT_SECS,
             restore_session_on_startup: true,
+            auto_pair_enabled: true,
             last_system_text_scale: AtomicU32::new(1.0_f32.to_bits()),
             last_system_dark: AtomicBool::new(false),
             shortcuts: ShortcutConfig::default(),
@@ -2342,6 +2358,7 @@ impl Default for State {
             last_closed_session: None,
             recovery_prompt: None,
             folder_scan_worker: FolderScanWorker::new(),
+            file_tree_op_worker: FileTreeOpWorker::new(),
             workspace_search_worker: WorkspaceSearchWorker::new(),
             link_index_worker: crate::wikilink::LinkIndexWorker::new(),
             file_watcher: FileWatcher::new(),
@@ -2373,10 +2390,9 @@ impl State {
         self.last_system_dark.store(dark, Ordering::Relaxed);
     }
 
-    pub(crate) fn is_effective_dark(&self) -> bool {
+    pub(crate) fn active_theme_preset(&self) -> settings::ThemePreset {
         self.appearance
-            .theme
-            .is_dark(self.last_system_dark.load(Ordering::Relaxed))
+            .active_preset(self.last_system_dark.load(Ordering::Relaxed))
     }
 
     pub(crate) fn effective_text_scale(&self) -> f32 {
@@ -2421,10 +2437,13 @@ impl State {
     fn snapshot_config(&self) -> settings::PersistedConfig {
         settings::PersistedConfig {
             theme: self.appearance.theme,
+            light_preset: self.appearance.light_preset.sanitize_light(),
+            dark_preset: self.appearance.dark_preset.sanitize_dark(),
             language: self.appearance.language,
             base_font: self.appearance.base_font.clone(),
             code_font: self.appearance.code_font.clone(),
             text_scale: self.appearance.text_scale,
+            export_css_path: self.appearance.export_css_path.clone(),
             prose_width: self.appearance.prose_width,
             line_height: settings::sanitize_line_height(self.appearance.line_height),
             focus_mode: self.focus_mode,
@@ -2445,6 +2464,7 @@ impl State {
                 self.auto_save_interval_secs,
             ),
             restore_session_on_startup: self.restore_session_on_startup,
+            auto_pair_enabled: self.auto_pair_enabled,
         }
     }
 
@@ -2472,6 +2492,14 @@ impl State {
             return;
         }
         self.restore_session_on_startup = enabled;
+        self.persist_config();
+    }
+
+    pub(crate) fn set_auto_pair_enabled(&mut self, enabled: bool) {
+        if self.auto_pair_enabled == enabled {
+            return;
+        }
+        self.auto_pair_enabled = enabled;
         self.persist_config();
     }
 
@@ -2808,10 +2836,13 @@ impl State {
             }
         };
         self.appearance.theme = cfg.theme;
+        self.appearance.light_preset = cfg.light_preset.sanitize_light();
+        self.appearance.dark_preset = cfg.dark_preset.sanitize_dark();
         self.appearance.language = cfg.language;
         self.appearance.base_font = cfg.base_font;
         self.appearance.code_font = cfg.code_font;
         self.appearance.text_scale = settings::sanitize_text_scale(cfg.text_scale);
+        self.appearance.export_css_path = cfg.export_css_path;
         self.appearance.prose_width = cfg.prose_width;
         self.appearance.line_height = settings::sanitize_line_height(cfg.line_height);
         self.focus_mode = cfg.focus_mode;
@@ -2837,6 +2868,7 @@ impl State {
         self.auto_save_interval_secs =
             settings::sanitize_auto_save_interval_secs(cfg.auto_save_interval_secs);
         self.restore_session_on_startup = cfg.restore_session_on_startup;
+        self.auto_pair_enabled = cfg.auto_pair_enabled;
         self.last_persisted_config = Some(self.snapshot_config());
         if let Some(tx) = tx {
             settings::apply_fonts(&self.appearance, tx);
@@ -3001,6 +3033,7 @@ impl State {
 
     fn is_text_input_focus_key(key: &str) -> bool {
         key == "source-editor"
+            || key == "files-inline-edit"
             || key.starts_with("rich-block-")
             || key.starts_with("footnote-block-")
             || key.ends_with("/input")
@@ -3013,6 +3046,21 @@ impl State {
         }
         if key == "settings-button" {
             return true;
+        }
+        if key == "files-new-folder" || key == "files-new-file" {
+            return self.sidebar_open
+                && self.sidebar_mode == SidebarMode::Files
+                && self.folder_tree.root.is_some();
+        }
+        if key == "files-inline-edit" {
+            return self.sidebar_open
+                && self.sidebar_mode == SidebarMode::Files
+                && self.file_tree_inline_edit.is_some();
+        }
+        if key.starts_with("tree-dir-") || key.starts_with("tree-file-") {
+            return self.sidebar_open
+                && self.sidebar_mode == SidebarMode::Files
+                && self.folder_tree.flat_rows.iter().any(|r| r.key == key);
         }
         if key == "action-find" {
             return self.active_document().is_some();
@@ -3511,7 +3559,16 @@ impl State {
         if mode == CommandPaletteMode::Files {
             self.ensure_recursive_file_index();
         }
+        self.refresh_command_palette_cache();
         tx.focus("command-palette-input", false);
+    }
+
+    pub(crate) fn refresh_command_palette_cache(&mut self) {
+        crate::palette::refresh_palette_cache(self);
+    }
+
+    pub(crate) fn ensure_command_palette_cache_valid(&mut self) {
+        crate::palette::refresh_palette_cache(self);
     }
 
     pub(crate) fn dismiss_command_palette(&mut self, tx: &mut Tx) -> bool {
@@ -3525,6 +3582,12 @@ impl State {
 
     pub(crate) fn dismiss_top_overlay_on_escape(&mut self, tx: &mut Tx) -> bool {
         if self.dismiss_command_palette(tx) {
+            return true;
+        }
+        if self.dismiss_file_tree_context_menu(tx) {
+            return true;
+        }
+        if self.cancel_file_tree_inline_edit(tx) {
             return true;
         }
         if self.dismiss_tab_context_menu(tx) {
@@ -4151,8 +4214,7 @@ impl State {
             AppError::SaveDialog { tab_id, .. } => {
                 request_save_as_for_tab(self, tab_id, tx);
             }
-            AppError::PasteImageRequiresSavedDoc { tab_id }
-            | AppError::SaveClipboardImage { tab_id, .. } => {
+            AppError::SaveClipboardImage { tab_id, .. } => {
                 request_save_as_for_tab(self, tab_id, tx);
             }
             AppError::CreateFile { .. } => {
@@ -4161,7 +4223,8 @@ impl State {
             AppError::OpenFolder { .. }
             | AppError::DropImageRequiresOpenDoc
             | AppError::DropMixedImagesSkipped
-            | AppError::PasteImageTargetGone { .. } => {}
+            | AppError::PasteImageTargetGone { .. }
+            | AppError::FileTreeOp { .. } => {}
             AppError::ExportDocument {
                 path,
                 format,
@@ -4913,17 +4976,25 @@ impl State {
             let apply_to = |s: &mut State| match &res.outcome {
                 ExportOutcome::Exported { path, .. } => {
                     s.errors.clear_for_export(res.tab_id);
-                    s.export_notice = Some(ExportNotice::completed(
-                        export_succeeded_message(lang, &file_name(path)),
-                        Some(path.clone()),
-                    ));
+                    let base = export_succeeded_message(lang, &file_name(path));
+                    let message = match &res.css_fallback {
+                        Some(fallback) => {
+                            format!("{base} {}", export_css_fallback_notice(lang, fallback))
+                        }
+                        None => base,
+                    };
+                    s.export_notice = Some(ExportNotice::completed(message, Some(path.clone())));
                 }
                 ExportOutcome::PdfFallbackReady { html_path } => {
                     s.errors.clear_for_export(res.tab_id);
-                    s.export_notice = Some(ExportNotice::pdf_fallback(
-                        export_pdf_fallback_message(lang, &file_name(html_path)),
-                        html_path.clone(),
-                    ));
+                    let base = export_pdf_fallback_message(lang, &file_name(html_path));
+                    let message = match &res.css_fallback {
+                        Some(fallback) => {
+                            format!("{base} {}", export_css_fallback_notice(lang, fallback))
+                        }
+                        None => base,
+                    };
+                    s.export_notice = Some(ExportNotice::pdf_fallback(message, html_path.clone()));
                 }
                 ExportOutcome::PrintReady { html_path } => {
                     s.errors.clear_for_export(res.tab_id);
@@ -5297,6 +5368,51 @@ impl State {
         }
 
         changed
+    }
+
+    pub(crate) fn paste_into_preview_selection(
+        &mut self,
+        content: &rune::ClipboardContent,
+        tx: &mut Tx,
+    ) -> bool {
+        let tab_id = self.active_tab().id;
+        let doc_path = self
+            .active_document()
+            .and_then(|d| d.path().map(ToOwned::to_owned));
+        let outcome = {
+            let Some(doc) = self.active_document_mut() else {
+                return false;
+            };
+            if doc.mode != DocumentMode::Preview || doc.selection.is_none() {
+                return false;
+            }
+            doc.replace_selection_with_clipboard(content, doc_path.as_deref(), tx)
+        };
+        match outcome {
+            crate::document::PreviewPasteOutcome::NotHandled => false,
+            crate::document::PreviewPasteOutcome::Applied => {
+                self.errors.clear_for_clipboard_image(tab_id);
+                true
+            }
+            crate::document::PreviewPasteOutcome::DeferredImageSave {
+                target,
+                insert_offset,
+                doc_path,
+                image,
+            } => {
+                self.enqueue_pasted_image_save(
+                    PendingImageSave {
+                        tab_id,
+                        target,
+                        insert_offset,
+                        doc_path,
+                        image,
+                    },
+                    tx,
+                );
+                true
+            }
+        }
     }
 
     pub(crate) fn enqueue_pasted_image_save(&mut self, req: PendingImageSave, tx: &mut Tx) {
@@ -7093,6 +7209,7 @@ impl State {
             .is_some_and(|p| p.mode() == CommandPaletteMode::Files)
         {
             self.ensure_recursive_file_index();
+            self.refresh_command_palette_cache();
         }
         if !self.sidebar_open || self.sidebar_mode != SidebarMode::Files {
             return;
@@ -7289,18 +7406,741 @@ impl State {
                 continue;
             }
             let applied = self.with_window_slot(&res.window_key, |s| {
-                s.folder_tree.apply_recursive_index_result(
+                let applied = s.folder_tree.apply_recursive_index_result(
                     res.root,
                     res.show_all_files,
                     res.scan_gen,
                     res.outcome,
-                )
+                );
+                if applied {
+                    s.refresh_command_palette_cache();
+                }
+                applied
             });
             if applied {
                 index_applied = true;
             }
         }
         !dirty_windows.is_empty() || index_applied
+    }
+
+    pub(crate) fn open_file_tree_context_menu_at(
+        &mut self,
+        path: PathBuf,
+        is_dir: bool,
+        symlink_cycle: bool,
+        row_key: String,
+        x: f32,
+        y: f32,
+    ) {
+        self.tab_context_menu = None;
+        self.push_overlay_focus(OverlayKind::FileTreeContextMenu, row_key.clone(), false);
+        self.file_tree_context_menu = Some(FileTreeContextMenuState {
+            path,
+            is_dir,
+            symlink_cycle,
+            row_key,
+            x,
+            y,
+        });
+    }
+
+    pub(crate) fn open_file_tree_context_menu_for_anchor(
+        &mut self,
+        path: PathBuf,
+        is_dir: bool,
+        symlink_cycle: bool,
+        row_key: String,
+        keyboard: bool,
+        tx: &mut Tx,
+    ) {
+        self.tab_context_menu = None;
+        self.push_overlay_focus(OverlayKind::FileTreeContextMenu, row_key.clone(), keyboard);
+        let anchor_key = row_key.clone();
+        let target_path = path.clone();
+        self.file_tree_context_menu = Some(FileTreeContextMenuState {
+            path,
+            is_dir,
+            symlink_cycle,
+            row_key,
+            x: 24.0,
+            y: 120.0,
+        });
+        tx.read_layout(anchor_key, move |s: &mut State, rect, _| {
+            if let Some([x, y, _, h]) = rect
+                && let Some(menu) = &mut s.file_tree_context_menu
+                && menu.path == target_path
+            {
+                menu.x = x + 16.0;
+                menu.y = y + h;
+            }
+        });
+    }
+
+    pub(crate) fn dismiss_file_tree_context_menu(&mut self, tx: &mut Tx) -> bool {
+        let Some(menu) = self.file_tree_context_menu.take() else {
+            return false;
+        };
+        self.restore_overlay_focus(OverlayKind::FileTreeContextMenu, Some(&menu.row_key), tx);
+        true
+    }
+
+    fn make_inline_text_edit(initial: String, is_dir: bool) -> rune::TextEdit {
+        let stem_len = filename_stem_byte_len(&initial, is_dir);
+        let mut edit = rune::TextEdit::new(initial);
+        edit.anchor = 0;
+        edit.focus = stem_len;
+        edit
+    }
+
+    pub(crate) fn start_inline_create_file(
+        &mut self,
+        parent_dir: PathBuf,
+        trigger_key: String,
+        tx: &mut Tx,
+    ) {
+        self.file_tree_context_menu = None;
+        self.clear_overlay_focus(OverlayKind::FileTreeContextMenu);
+        if self.folder_tree.is_symlink_cycle_path(&parent_dir)
+            || !self.folder_tree.is_path_within_root(&parent_dir)
+        {
+            self.push_error(AppError::file_tree_op(
+                FileTreeOpKind::CreateFile,
+                parent_dir,
+                std::io::ErrorKind::PermissionDenied,
+                "cannot create file in cyclic or out-of-root directory",
+            ));
+            return;
+        }
+        if self.folder_tree.ensure_expanded(&parent_dir) {
+            let ancestors = self.folder_tree.ancestor_canonicals_for(&parent_dir);
+            self.enqueue_folder_scan_job(parent_dir.clone(), ancestors);
+        }
+        let initial = default_new_file_name(&parent_dir);
+        let edit = Self::make_inline_text_edit(initial, false);
+        self.file_tree_inline_edit = Some(FileTreeInlineEditState {
+            kind: FileTreeInlineEditKind::CreateFile {
+                parent_dir: parent_dir.clone(),
+            },
+            edit,
+            error: None,
+            has_focused: false,
+            trigger_key,
+            rev: 1,
+        });
+        self.folder_tree
+            .set_pending_inline_create(Some((parent_dir, false)));
+        tx.focus_when_shown("files-inline-edit", false);
+    }
+
+    pub(crate) fn start_inline_create_folder(
+        &mut self,
+        parent_dir: PathBuf,
+        trigger_key: String,
+        tx: &mut Tx,
+    ) {
+        self.file_tree_context_menu = None;
+        self.clear_overlay_focus(OverlayKind::FileTreeContextMenu);
+        if self.folder_tree.is_symlink_cycle_path(&parent_dir)
+            || !self.folder_tree.is_path_within_root(&parent_dir)
+        {
+            self.push_error(AppError::file_tree_op(
+                FileTreeOpKind::CreateFolder,
+                parent_dir,
+                std::io::ErrorKind::PermissionDenied,
+                "cannot create subfolder in cyclic or out-of-root directory",
+            ));
+            return;
+        }
+        if self.folder_tree.ensure_expanded(&parent_dir) {
+            let ancestors = self.folder_tree.ancestor_canonicals_for(&parent_dir);
+            self.enqueue_folder_scan_job(parent_dir.clone(), ancestors);
+        }
+        let initial = default_new_folder_name(&parent_dir);
+        let edit = Self::make_inline_text_edit(initial, true);
+        self.file_tree_inline_edit = Some(FileTreeInlineEditState {
+            kind: FileTreeInlineEditKind::CreateFolder {
+                parent_dir: parent_dir.clone(),
+            },
+            edit,
+            error: None,
+            has_focused: false,
+            trigger_key,
+            rev: 1,
+        });
+        self.folder_tree
+            .set_pending_inline_create(Some((parent_dir, true)));
+        tx.focus_when_shown("files-inline-edit", false);
+    }
+
+    pub(crate) fn start_inline_create_folder_in_root(&mut self, tx: &mut Tx) {
+        let Some(root) = self.folder_tree.root.clone() else {
+            return;
+        };
+        self.start_inline_create_folder(root, "files-new-folder".to_owned(), tx);
+    }
+
+    pub(crate) fn start_inline_rename(
+        &mut self,
+        path: PathBuf,
+        is_dir: bool,
+        trigger_key: String,
+        tx: &mut Tx,
+    ) {
+        self.file_tree_context_menu = None;
+        self.clear_overlay_focus(OverlayKind::FileTreeContextMenu);
+        if self.folder_tree.is_symlink_cycle_path(&path)
+            || !self.folder_tree.is_path_within_root(&path)
+        {
+            self.push_error(AppError::file_tree_op(
+                FileTreeOpKind::Rename,
+                path,
+                std::io::ErrorKind::PermissionDenied,
+                "cannot rename cyclic or out-of-root entry",
+            ));
+            return;
+        }
+        let original_name = file_name(&path);
+        let edit = Self::make_inline_text_edit(original_name.clone(), is_dir);
+        self.folder_tree.set_pending_inline_create(None);
+        self.file_tree_inline_edit = Some(FileTreeInlineEditState {
+            kind: FileTreeInlineEditKind::Rename {
+                path,
+                is_dir,
+                original_name,
+            },
+            edit,
+            error: None,
+            has_focused: false,
+            trigger_key,
+            rev: 1,
+        });
+        tx.focus_when_shown("files-inline-edit", false);
+    }
+
+    pub(crate) fn cancel_file_tree_inline_edit(&mut self, tx: &mut Tx) -> bool {
+        let Some(inline) = self.file_tree_inline_edit.take() else {
+            return false;
+        };
+        self.folder_tree.set_pending_inline_create(None);
+        self.focus_validated_target(inline.trigger_key, true, tx);
+        true
+    }
+
+    pub(crate) fn commit_file_tree_inline_edit(&mut self, tx: &mut Tx) -> bool {
+        let Some(root) = self.folder_tree.root.clone() else {
+            self.file_tree_inline_edit = None;
+            self.folder_tree.set_pending_inline_create(None);
+            return false;
+        };
+        let root_canon = self.folder_tree.root_canonical.clone();
+        let Some(inline) = self.file_tree_inline_edit.as_ref() else {
+            return false;
+        };
+        let raw_name = inline.edit.text.clone();
+        let kind = inline.kind.clone();
+        let trigger_key = inline.trigger_key.clone();
+
+        match kind {
+            FileTreeInlineEditKind::CreateFile { parent_dir } => {
+                match validate_entry_name(
+                    &root,
+                    root_canon.as_deref(),
+                    &parent_dir,
+                    &raw_name,
+                    None,
+                ) {
+                    Ok(valid_name) => match create_named_file(&parent_dir, &valid_name) {
+                        Ok(created_path) => {
+                            self.file_tree_inline_edit = None;
+                            self.folder_tree.set_pending_inline_create(None);
+                            self.refresh_directory_and_tree(&parent_dir);
+                            if is_markdown_file(&created_path) {
+                                load_file(self, &created_path);
+                            }
+                            let focus_key = format!("tree-file-{}", created_path.to_string_lossy());
+                            self.focus_validated_target(focus_key, true, tx);
+                            true
+                        }
+                        Err(e) => {
+                            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                                if let Some(st) = &mut self.file_tree_inline_edit {
+                                    st.error = Some(FileNameValidationError::AlreadyExists);
+                                    st.rev = st.rev.wrapping_add(1);
+                                }
+                                tx.focus("files-inline-edit", false);
+                            } else {
+                                self.file_tree_inline_edit = None;
+                                self.folder_tree.set_pending_inline_create(None);
+                                self.push_error(AppError::file_tree_op(
+                                    FileTreeOpKind::CreateFile,
+                                    parent_dir.join(&valid_name),
+                                    e.kind(),
+                                    e.to_string(),
+                                ));
+                            }
+                            false
+                        }
+                    },
+                    Err(err) => {
+                        if let Some(st) = &mut self.file_tree_inline_edit {
+                            st.error = Some(err);
+                            st.rev = st.rev.wrapping_add(1);
+                        }
+                        tx.focus("files-inline-edit", false);
+                        false
+                    }
+                }
+            }
+            FileTreeInlineEditKind::CreateFolder { parent_dir } => {
+                match validate_entry_name(
+                    &root,
+                    root_canon.as_deref(),
+                    &parent_dir,
+                    &raw_name,
+                    None,
+                ) {
+                    Ok(valid_name) => match create_named_subfolder(&parent_dir, &valid_name) {
+                        Ok(created_path) => {
+                            self.file_tree_inline_edit = None;
+                            self.folder_tree.set_pending_inline_create(None);
+                            self.refresh_directory_and_tree(&parent_dir);
+                            let focus_key = format!("tree-dir-{}", created_path.to_string_lossy());
+                            self.focus_validated_target(focus_key, true, tx);
+                            true
+                        }
+                        Err(e) => {
+                            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                                if let Some(st) = &mut self.file_tree_inline_edit {
+                                    st.error = Some(FileNameValidationError::AlreadyExists);
+                                    st.rev = st.rev.wrapping_add(1);
+                                }
+                                tx.focus("files-inline-edit", false);
+                            } else {
+                                self.file_tree_inline_edit = None;
+                                self.folder_tree.set_pending_inline_create(None);
+                                self.push_error(AppError::file_tree_op(
+                                    FileTreeOpKind::CreateFolder,
+                                    parent_dir.join(&valid_name),
+                                    e.kind(),
+                                    e.to_string(),
+                                ));
+                            }
+                            false
+                        }
+                    },
+                    Err(err) => {
+                        if let Some(st) = &mut self.file_tree_inline_edit {
+                            st.error = Some(err);
+                            st.rev = st.rev.wrapping_add(1);
+                        }
+                        tx.focus("files-inline-edit", false);
+                        false
+                    }
+                }
+            }
+            FileTreeInlineEditKind::Rename {
+                path,
+                is_dir,
+                original_name,
+            } => {
+                let Some(parent_dir) = path.parent().map(Path::to_path_buf) else {
+                    self.file_tree_inline_edit = None;
+                    return false;
+                };
+                if raw_name.trim() == original_name {
+                    self.file_tree_inline_edit = None;
+                    self.focus_validated_target(trigger_key, true, tx);
+                    return true;
+                }
+                match validate_entry_name(
+                    &root,
+                    root_canon.as_deref(),
+                    &parent_dir,
+                    &raw_name,
+                    Some(&path),
+                ) {
+                    Ok(valid_name) => {
+                        let new_path = parent_dir.join(&valid_name);
+                        let old_canon = std::fs::canonicalize(&path).ok();
+                        match rename_entry(&path, &new_path) {
+                            Ok(()) => {
+                                let new_canon = std::fs::canonicalize(&new_path).ok();
+                                self.file_tree_inline_edit = None;
+                                self.sync_open_tabs_for_rename(
+                                    &path,
+                                    &new_path,
+                                    old_canon.as_deref(),
+                                    new_canon.as_deref(),
+                                );
+                                self.folder_tree.update_paths_for_rename(&path, &new_path);
+                                self.refresh_directory_and_tree(&parent_dir);
+                                let new_key = if is_dir {
+                                    format!("tree-dir-{}", new_path.to_string_lossy())
+                                } else {
+                                    format!("tree-file-{}", new_path.to_string_lossy())
+                                };
+                                self.focus_validated_target(new_key, true, tx);
+                                true
+                            }
+                            Err(e) => {
+                                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                                    if let Some(st) = &mut self.file_tree_inline_edit {
+                                        st.error = Some(FileNameValidationError::AlreadyExists);
+                                        st.rev = st.rev.wrapping_add(1);
+                                    }
+                                    tx.focus("files-inline-edit", false);
+                                } else {
+                                    self.file_tree_inline_edit = None;
+                                    self.push_error(AppError::file_tree_op(
+                                        FileTreeOpKind::Rename,
+                                        path,
+                                        e.kind(),
+                                        e.to_string(),
+                                    ));
+                                }
+                                false
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(st) = &mut self.file_tree_inline_edit {
+                            st.error = Some(err);
+                            st.rev = st.rev.wrapping_add(1);
+                        }
+                        tx.focus("files-inline-edit", false);
+                        false
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn refresh_directory_and_tree(&mut self, dir: &Path) {
+        let ancestors = self.folder_tree.ancestor_canonicals_for(dir);
+        self.enqueue_folder_scan_job(dir.to_path_buf(), ancestors);
+        self.refresh_folder_tree();
+    }
+
+    pub(crate) fn request_duplicate_entry(&mut self, path: PathBuf) {
+        self.file_tree_context_menu = None;
+        self.clear_overlay_focus(OverlayKind::FileTreeContextMenu);
+        if self.folder_tree.is_symlink_cycle_path(&path)
+            || !self.folder_tree.is_path_within_root(&path)
+        {
+            self.push_error(AppError::file_tree_op(
+                FileTreeOpKind::Duplicate,
+                path,
+                std::io::ErrorKind::PermissionDenied,
+                "cannot duplicate cyclic or out-of-root entry",
+            ));
+            return;
+        }
+        self.file_tree_op_worker.enqueue(FileTreeOpJob {
+            window_key: self.loaded_window.clone(),
+            request: FileTreeOpRequest::Duplicate { source: path },
+            wake_handle: self.primary_handle.clone(),
+        });
+    }
+
+    pub(crate) fn request_reveal_entry(&mut self, path: PathBuf) {
+        self.file_tree_context_menu = None;
+        self.clear_overlay_focus(OverlayKind::FileTreeContextMenu);
+        self.file_tree_op_worker.enqueue(FileTreeOpJob {
+            window_key: self.loaded_window.clone(),
+            request: FileTreeOpRequest::Reveal { path },
+            wake_handle: self.primary_handle.clone(),
+        });
+    }
+
+    pub(crate) fn copy_entry_path(&mut self, path: &Path, trigger_key: &str, tx: &mut Tx) {
+        self.file_tree_context_menu = None;
+        tx.copy(path.to_string_lossy().into_owned());
+        self.restore_overlay_focus(OverlayKind::FileTreeContextMenu, Some(trigger_key), tx);
+    }
+
+    pub(crate) fn collect_dirty_tab_names_for_path(
+        &self,
+        target: &Path,
+        target_canon: Option<&Path>,
+    ) -> Vec<String> {
+        let lang = self.appearance.language;
+        let mut names = Vec::new();
+        let mut check_tabs = |tabs: &[Tab]| {
+            for tab in tabs {
+                if let Some(doc) = tab.as_document()
+                    && doc.is_dirty()
+                    && Self::doc_matches_or_descends(doc, target, target_canon)
+                {
+                    names.push(tab.title(lang));
+                }
+            }
+        };
+        check_tabs(&self.tabs);
+        for slot in self.other_windows.values() {
+            check_tabs(&slot.tabs);
+        }
+        names
+    }
+
+    fn doc_matches_or_descends(
+        doc: &OpenDocument,
+        target: &Path,
+        target_canon: Option<&Path>,
+    ) -> bool {
+        if let Some(p) = doc.path()
+            && path_matches_or_descends(p, target)
+        {
+            return true;
+        }
+        if let (Some(dc), Some(tc)) = (doc.canonical_path(), target_canon)
+            && path_matches_or_descends(dc, tc)
+        {
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn request_delete_entry(
+        &mut self,
+        path: PathBuf,
+        is_dir: bool,
+        trigger_key: String,
+        keyboard: bool,
+    ) {
+        self.file_tree_context_menu = None;
+        self.clear_overlay_focus(OverlayKind::FileTreeContextMenu);
+        if self.folder_tree.is_symlink_cycle_path(&path)
+            || !self.folder_tree.is_path_within_root(&path)
+        {
+            self.push_error(AppError::file_tree_op(
+                FileTreeOpKind::Trash,
+                path,
+                std::io::ErrorKind::PermissionDenied,
+                "cannot delete cyclic or out-of-root entry",
+            ));
+            return;
+        }
+        let target_canon = std::fs::canonicalize(&path).ok();
+        let dirty_tab_names = self.collect_dirty_tab_names_for_path(&path, target_canon.as_deref());
+        self.push_overlay_focus(
+            OverlayKind::FileDeleteConfirm,
+            trigger_key.clone(),
+            keyboard,
+        );
+        self.file_delete_confirm = Some(FileDeleteConfirmState {
+            path,
+            is_dir,
+            permanent_fallback: false,
+            dirty_tab_names,
+            fallback_reason: None,
+            trigger_key,
+        });
+    }
+
+    pub(crate) fn dismiss_file_delete_confirm(&mut self, tx: &mut Tx) -> bool {
+        let Some(confirm) = self.file_delete_confirm.take() else {
+            return false;
+        };
+        self.restore_overlay_focus(
+            OverlayKind::FileDeleteConfirm,
+            Some(&confirm.trigger_key),
+            tx,
+        );
+        true
+    }
+
+    pub(crate) fn confirm_delete_entry(&mut self, tx: &mut Tx) {
+        let Some(confirm) = self.file_delete_confirm.take() else {
+            return;
+        };
+        let canonical = std::fs::canonicalize(&confirm.path).ok();
+        let request = if confirm.permanent_fallback {
+            FileTreeOpRequest::PermanentDelete {
+                path: confirm.path,
+                canonical,
+            }
+        } else {
+            FileTreeOpRequest::Trash {
+                path: confirm.path,
+                is_dir: confirm.is_dir,
+                canonical,
+                trigger_key: confirm.trigger_key.clone(),
+            }
+        };
+        self.restore_overlay_focus(
+            OverlayKind::FileDeleteConfirm,
+            Some(&confirm.trigger_key),
+            tx,
+        );
+        self.file_tree_op_worker.enqueue(FileTreeOpJob {
+            window_key: self.loaded_window.clone(),
+            request,
+            wake_handle: self.primary_handle.clone(),
+        });
+    }
+
+    pub(crate) fn sync_open_tabs_for_rename(
+        &mut self,
+        old_path: &Path,
+        new_path: &Path,
+        old_canon: Option<&Path>,
+        new_canon: Option<&Path>,
+    ) {
+        let remap_tabs = |tabs: &mut [Tab]| {
+            for tab in tabs {
+                if let Some(doc) = tab.as_document_mut() {
+                    let new_raw = doc
+                        .path()
+                        .and_then(|p| remap_renamed_path(p, old_path, new_path));
+                    let new_c = doc
+                        .canonical_path()
+                        .and_then(|cp| {
+                            old_canon
+                                .zip(new_canon)
+                                .and_then(|(oc, nc)| remap_renamed_path(cp, oc, nc))
+                        })
+                        .or_else(|| {
+                            new_raw
+                                .as_deref()
+                                .and_then(|p| std::fs::canonicalize(p).ok())
+                        });
+                    if let Some(updated_raw) = new_raw {
+                        doc.set_file_path(updated_raw, new_c);
+                    } else if let (Some(oc), Some(nc), Some(dc)) =
+                        (old_canon, new_canon, doc.canonical_path())
+                        && let Some(mapped_c) = remap_renamed_path(dc, oc, nc)
+                    {
+                        doc.set_file_path(mapped_c.clone(), Some(mapped_c));
+                    }
+                }
+            }
+        };
+        remap_tabs(&mut self.tabs);
+        for slot in self.other_windows.values_mut() {
+            remap_tabs(&mut slot.tabs);
+            slot.folder_tree.update_paths_for_rename(old_path, new_path);
+        }
+        for recent_path in &mut self.recent {
+            if let Some(mapped) = remap_renamed_path(recent_path, old_path, new_path) {
+                *recent_path = mapped;
+            }
+        }
+        self.mark_session_manifest_dirty();
+    }
+
+    pub(crate) fn sync_open_tabs_for_delete(
+        &mut self,
+        deleted_path: &Path,
+        deleted_canon: Option<&Path>,
+    ) {
+        let window_keys: Vec<String> = std::iter::once(self.loaded_window.clone())
+            .chain(self.other_windows.keys().cloned())
+            .collect();
+        for window_key in window_keys {
+            self.with_window_slot(&window_key, |s| {
+                let mut clean_ids_to_close = Vec::new();
+                for tab in &mut s.tabs {
+                    if let Some(doc) = tab.as_document_mut()
+                        && Self::doc_matches_or_descends(doc, deleted_path, deleted_canon)
+                    {
+                        if doc.is_dirty() {
+                            let orig = doc
+                                .path()
+                                .map(Path::to_path_buf)
+                                .unwrap_or_else(|| deleted_path.to_path_buf());
+                            doc.detach_as_untitled_duplicate(orig);
+                        } else {
+                            clean_ids_to_close.push(tab.key_id());
+                        }
+                    }
+                }
+                for key_id in clean_ids_to_close {
+                    s.close_tab_by_id(&key_id);
+                }
+                s.folder_tree.prune_deleted_path(deleted_path);
+            });
+        }
+        self.recent
+            .retain(|p| !path_matches_or_descends(p, deleted_path));
+        self.mark_session_manifest_dirty();
+    }
+
+    pub(crate) fn apply_completed_file_tree_ops(&mut self) -> bool {
+        let results = self.file_tree_op_worker.drain_completed();
+        if results.is_empty() {
+            return false;
+        }
+        for res in results {
+            let target_window = if self.is_window_open(&res.window_key) {
+                res.window_key
+            } else {
+                self.loaded_window.clone()
+            };
+            match res.outcome {
+                FileTreeOpOutcome::Duplicated { source, created } => {
+                    let parent = created
+                        .parent()
+                        .or_else(|| source.parent())
+                        .map(Path::to_path_buf);
+                    self.with_window_slot(&target_window, |s| {
+                        if let Some(dir) = parent.as_deref() {
+                            s.refresh_directory_and_tree(dir);
+                        } else {
+                            s.refresh_folder_tree();
+                        }
+                    });
+                }
+                FileTreeOpOutcome::Deleted { path, canonical } => {
+                    let parent = path.parent().map(Path::to_path_buf);
+                    self.sync_open_tabs_for_delete(&path, canonical.as_deref());
+                    self.with_window_slot(&target_window, |s| {
+                        if let Some(dir) = parent.as_deref() {
+                            s.refresh_directory_and_tree(dir);
+                        } else {
+                            s.refresh_folder_tree();
+                        }
+                    });
+                }
+                FileTreeOpOutcome::TrashUnavailable {
+                    path,
+                    is_dir,
+                    reason,
+                    trigger_key,
+                } => {
+                    let target_canon = std::fs::canonicalize(&path).ok();
+                    let dirty_tab_names =
+                        self.collect_dirty_tab_names_for_path(&path, target_canon.as_deref());
+                    self.with_window_slot(&target_window, |s| {
+                        s.push_overlay_focus(
+                            OverlayKind::FileDeleteConfirm,
+                            trigger_key.clone(),
+                            true,
+                        );
+                        s.file_delete_confirm = Some(FileDeleteConfirmState {
+                            path,
+                            is_dir,
+                            permanent_fallback: true,
+                            dirty_tab_names,
+                            fallback_reason: Some(reason),
+                            trigger_key,
+                        });
+                    });
+                }
+                FileTreeOpOutcome::Revealed => {}
+                FileTreeOpOutcome::Failed {
+                    op,
+                    path,
+                    kind,
+                    detail,
+                } => {
+                    self.with_window_slot(&target_window, |s| {
+                        s.push_error(AppError::file_tree_op(op, path, kind, detail));
+                    });
+                }
+            }
+        }
+        true
     }
 
     pub(crate) fn open_workspace_search(&mut self, tx: &mut Tx) {
@@ -7872,6 +8712,43 @@ pub(crate) fn request_open_folder(s: &mut State, tx: &mut Tx) {
     });
 }
 
+pub(crate) fn pick_export_css_dialog_result(s: &mut State, result: FileDialogResult) {
+    match result {
+        Ok(Some(path)) => {
+            s.appearance.export_css_path = Some(path);
+            s.persist_config();
+        }
+        Ok(None) => {}
+        Err(e) => {
+            s.push_error(AppError::open_dialog(&e));
+        }
+    }
+}
+
+pub(crate) fn request_pick_export_css(s: &mut State, tx: &mut Tx) {
+    s.errors.clear_open_dialog();
+    let t = strings(s.appearance.language);
+    let directory = s
+        .appearance
+        .export_css_path
+        .as_deref()
+        .and_then(|p| p.parent())
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(Path::to_path_buf);
+    let options = FileDialogOptions {
+        title: t.export_css_dialog_title.into(),
+        directory,
+        filters: vec![
+            ("CSS".into(), vec!["css".into()]),
+            (t.all_files_filter.into(), vec!["*".into()]),
+        ],
+        ..Default::default()
+    };
+    tx.open_file(options, |s: &mut State, result, _| {
+        pick_export_css_dialog_result(s, result);
+    });
+}
+
 pub(crate) fn open_blank_document(s: &mut State) {
     s.open_document_in_tab(OpenDocument::blank());
     s.errors.clear();
@@ -8032,9 +8909,11 @@ pub(crate) fn enqueue_export_for_tab(
         return false;
     }
     let lang = s.appearance.language;
-    let dark = s.is_effective_dark();
+    let preset = s.active_theme_preset();
+    let dark = preset.is_dark();
     let base_font = s.appearance.base_font.clone();
     let code_font = s.appearance.code_font.clone();
+    let export_css_path = s.appearance.export_css_path.clone();
     let wake_handle = s.primary_handle.clone();
     let window_key = s
         .find_window_for_tab(tab_id)
@@ -8062,7 +8941,9 @@ pub(crate) fn enqueue_export_for_tab(
         lang,
         base_font.as_deref(),
         code_font.as_deref(),
-    );
+    )
+    .with_preset(preset)
+    .with_custom_css_path(export_css_path);
     options.base_dir = base_dir;
     let in_progress_notice =
         ExportNotice::in_progress(export_in_progress_message(lang, format, &file_name(&path)));
@@ -8096,9 +8977,11 @@ pub(crate) fn enqueue_print_for_tab(
     path_override: Option<PathBuf>,
 ) -> bool {
     let lang = s.appearance.language;
-    let dark = s.is_effective_dark();
+    let preset = s.active_theme_preset();
+    let dark = preset.is_dark();
     let base_font = s.appearance.base_font.clone();
     let code_font = s.appearance.code_font.clone();
+    let export_css_path = s.appearance.export_css_path.clone();
     let wake_handle = s.primary_handle.clone();
     let window_key = s
         .find_window_for_tab(tab_id)
@@ -8127,7 +9010,9 @@ pub(crate) fn enqueue_print_for_tab(
         lang,
         base_font.as_deref(),
         code_font.as_deref(),
-    );
+    )
+    .with_preset(preset)
+    .with_custom_css_path(export_css_path);
     options.auto_print = true;
     options.base_dir = base_dir;
     s.export_worker.enqueue(ExportJob {
@@ -8618,6 +9503,10 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.primary_handle.is_none() && s.folder_scan_worker.has_pending_or_in_flight() {
         tx.wake_after(Duration::from_millis(16));
     }
+    let file_tree_op_changed = s.apply_completed_file_tree_ops();
+    if s.primary_handle.is_none() && s.file_tree_op_worker.has_pending_or_in_flight() {
+        tx.wake_after(Duration::from_millis(16));
+    }
     let workspace_search_changed = s.poll_workspace_search(now, tx);
     let link_index_changed = s.apply_completed_link_index();
     if s.primary_handle.is_none() && s.link_index_worker.has_pending_or_in_flight() {
@@ -8645,6 +9534,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         || image_save_changed
         || image_load_changed
         || folder_scan_changed
+        || file_tree_op_changed
         || workspace_search_changed
         || link_index_changed
         || watcher_changed

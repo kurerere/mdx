@@ -22,7 +22,7 @@ use rune_kit::{
     MenuItem, ScrollBar, glyphs,
 };
 
-fn scaled_dialog_width(k: &Kit, base_w: f32, viewport: [f32; 2]) -> f32 {
+pub(crate) fn scaled_dialog_width(k: &Kit, base_w: f32, viewport: [f32; 2]) -> f32 {
     crate::ui::scaled_width(k, base_w).min((viewport[0] - 40.0).max(320.0))
 }
 

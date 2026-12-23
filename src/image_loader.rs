@@ -1353,7 +1353,7 @@ mod tests {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             req_buf.extend_from_slice(&chunk[..n]);
-                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            if req_buf.array_windows().any(|w| w == b"\r\n\r\n") {
                                 break;
                             }
                         }
@@ -1435,7 +1435,7 @@ mod tests {
                 }
                 Ok(n) => {
                     req_buf.extend_from_slice(&chunk[..n]);
-                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    if req_buf.array_windows().any(|w| w == b"\r\n\r\n") {
                         break;
                     }
                 }
