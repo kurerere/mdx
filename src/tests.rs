@@ -31795,7 +31795,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         let err1 = crate::error::AppError::read_file(PathBuf::from("/tmp/a.md"), &io1, None, false);
         let err2 = crate::error::AppError::save_file(PathBuf::from("/tmp/b.md"), &io2, tab_id);
         let err3 = crate::error::AppError::open_dialog(&"dialog failed");
-        let err4 = crate::error::AppError::paste_image_requires_saved_doc(tab_id);
+        let err4 = crate::error::AppError::save_dialog(tab_id, &"save dialog failed");
 
         rt.update(|s, _| {
             s.push_error(err1.clone());
