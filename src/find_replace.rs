@@ -511,6 +511,13 @@ impl FindReplaceState {
     }
 }
 
+pub(crate) fn find_highlight_colors(k: &Kit) -> (rune::Color, rune::Color, rune::Color) {
+    let inactive_bg = rune::oklch(0.84, 0.14, 85.0).alpha(if k.dark { 0.28 } else { 0.34 });
+    let active_bg = rune::oklch(0.76, 0.17, 65.0).alpha(if k.dark { 0.50 } else { 0.48 });
+    let active_ring = rune::oklch(if k.dark { 0.78 } else { 0.62 }, 0.18, 60.0).alpha(0.85);
+    (inactive_bg, active_bg, active_ring)
+}
+
 pub(crate) fn highlights_for_ranges(
     ranges: &[(usize, usize, bool)],
     text: &str,
@@ -520,9 +527,7 @@ pub(crate) fn highlights_for_ranges(
         return Vec::new();
     }
     let len = text.len();
-    let inactive_bg = rune::oklch(0.84, 0.14, 85.0).alpha(if k.dark { 0.28 } else { 0.34 });
-    let active_bg = rune::oklch(0.76, 0.17, 65.0).alpha(if k.dark { 0.50 } else { 0.48 });
-    let active_ring = rune::oklch(if k.dark { 0.78 } else { 0.62 }, 0.18, 60.0).alpha(0.85);
+    let (inactive_bg, active_bg, active_ring) = find_highlight_colors(k);
 
     let mut out = Vec::with_capacity(ranges.len());
     for &(a, b, active) in ranges {

@@ -1146,6 +1146,41 @@ pub fn footnote_backref_label(lang: Language, label: &str) -> String {
     format!("{base} {label}")
 }
 
+pub fn footnote_ref_label(lang: Language, label: &str) -> String {
+    match lang {
+        Language::Zh => format!("脚注 {label}"),
+        Language::En => format!("Footnote {label}"),
+    }
+}
+
+pub fn footnote_missing_def_tooltip(lang: Language, label: &str) -> String {
+    match lang {
+        Language::Zh => format!("缺少脚注定义 [^{label}]"),
+        Language::En => format!("Missing footnote definition [^{label}]"),
+    }
+}
+
+pub fn footnote_unreferenced_label(lang: Language, label: &str) -> String {
+    match lang {
+        Language::Zh => format!("正文中未引用脚注 [^{label}]"),
+        Language::En => format!("Footnote [^{label}] has no inline reference"),
+    }
+}
+
+pub fn footnote_def_not_found_notice(lang: Language, label: &str) -> String {
+    match lang {
+        Language::Zh => format!("未找到脚注 [^{label}] 的定义。"),
+        Language::En => format!("Footnote definition [^{label}] was not found."),
+    }
+}
+
+pub fn footnote_ref_not_found_notice(lang: Language, label: &str) -> String {
+    match lang {
+        Language::Zh => format!("正文中未找到脚注 [^{label}] 的引用。"),
+        Language::En => format!("No inline reference to footnote [^{label}] was found."),
+    }
+}
+
 pub fn table_label(lang: Language, rows: usize, cols: usize) -> String {
     match lang {
         Language::Zh => format!("表格，{rows}行{cols}列"),

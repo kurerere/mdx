@@ -693,6 +693,34 @@ pub(crate) fn document_notice_bar(
                 );
             (msg, actions)
         }
+        DocumentNotice::FootnoteDefNotFound { label }
+        | DocumentNotice::FootnoteRefNotFound { label } => {
+            let msg = match notice {
+                DocumentNotice::FootnoteDefNotFound { .. } => {
+                    crate::i18n::footnote_def_not_found_notice(lang, label)
+                }
+                DocumentNotice::FootnoteRefNotFound { .. } => {
+                    crate::i18n::footnote_ref_not_found_notice(lang, label)
+                }
+                _ => unreachable!(),
+            };
+            let actions = row().gap(6.0).center_y().child(
+                IconButton::new(k.glyph.close)
+                    .variant(IconButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .label(t.dismiss_notice)
+                    .on_press(move |s: &mut State| {
+                        if let Some(tab) = s.tabs.iter_mut().find(|tab| tab.id == tab_id)
+                            && let Some(doc) = tab.as_document_mut()
+                        {
+                            doc.notice = None;
+                        }
+                    })
+                    .build(k)
+                    .key("notice-dismiss"),
+            );
+            (msg, actions)
+        }
     };
     Some(alert_banner(
         row()

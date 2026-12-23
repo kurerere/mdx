@@ -2130,6 +2130,7 @@ pub(crate) fn execute_document_save_job_at(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ImageSaveTarget {
     RichBlock { block_id: u64 },
+    FootnoteDef { block_id: u64 },
     TableCell { block_id: u64, cell: (usize, usize) },
     Source,
 }
@@ -2796,6 +2797,7 @@ impl State {
     fn is_text_input_focus_key(key: &str) -> bool {
         key == "source-editor"
             || key.starts_with("rich-block-")
+            || key.starts_with("footnote-block-")
             || key.ends_with("/input")
             || (key.starts_with("table-") && key.contains("-cell-"))
     }
@@ -2885,6 +2887,13 @@ impl State {
                 })
             });
         }
+        if let Some(rest) = key.strip_prefix("footnote-block-") {
+            return rest.parse::<u64>().ok().is_some_and(|block_id| {
+                self.active_document().is_some_and(|doc| {
+                    doc.mode == DocumentMode::Preview && doc.blocks.is_footnote_def_id(block_id)
+                })
+            });
+        }
         if let Some(rest) = key.strip_prefix("table-")
             && let Some((id_part, cell_part)) = rest.split_once("-cell-")
             && let Some((r_part, c_part)) = cell_part.split_once('-')
@@ -2926,6 +2935,9 @@ impl State {
                             .with_block_by_id(fid, doc.focused_block, |b| match b {
                                 crate::rich_md::EditorBlock::Rich { .. } => {
                                     Some(format!("rich-block-{fid}"))
+                                }
+                                crate::rich_md::EditorBlock::FootnoteDef { .. } => {
+                                    Some(format!("footnote-block-{fid}"))
                                 }
                                 crate::rich_md::EditorBlock::Table { table, .. } => {
                                     let (r, c) = table.active_cell;
@@ -2975,6 +2987,15 @@ impl State {
         {
             edit.focused = true;
             doc.focused_block = Some(block_id);
+        } else if let Some(rest) = target.strip_prefix("footnote-block-")
+            && let Ok(block_id) = rest.parse::<u64>()
+            && let Some(doc) = self.active_document_mut()
+            && let Some(crate::rich_md::EditorBlock::FootnoteDef { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(block_id)
+        {
+            edit.focused = true;
+            doc.focused_block = Some(block_id);
+            doc.bump_block_rev(block_id);
         }
         tx.focus(target, kb);
     }
@@ -3012,6 +3033,9 @@ impl State {
                     .with_block_by_id(fid, doc.focused_block, |b| match b {
                         crate::rich_md::EditorBlock::Rich { .. } => {
                             Some((format!("rich-block-{fid}"), false))
+                        }
+                        crate::rich_md::EditorBlock::FootnoteDef { .. } => {
+                            Some((format!("footnote-block-{fid}"), false))
                         }
                         crate::rich_md::EditorBlock::Code { .. } => {
                             Some((format!("code-editor-{fid}/input"), false))
@@ -3161,13 +3185,17 @@ impl State {
     }
 
     pub(crate) fn dismiss_link_popover(&mut self, tx: &mut Tx) -> bool {
-        let lp = self
-            .active_document_mut()
-            .and_then(|doc| doc.link_popover.take());
-        let Some(lp) = lp else {
+        let fallback = self.active_document_mut().and_then(|doc| {
+            let lp = doc.link_popover.take()?;
+            Some(crate::format::target_widget_key(
+                &doc.blocks,
+                lp.block_id,
+                lp.table_cell,
+            ))
+        });
+        let Some(fallback) = fallback else {
             return false;
         };
-        let fallback = crate::format::target_widget_key(lp.block_id, lp.table_cell);
         self.restore_overlay_focus(OverlayKind::LinkPopover, Some(&fallback), tx);
         true
     }
@@ -5114,6 +5142,33 @@ impl State {
                                 self.errors.clear_for_clipboard_image(res.tab_id);
                                 changed = true;
                             }
+                        }
+                        ImageSaveTarget::FootnoteDef { block_id } => {
+                            let footnote_exists = matches!(
+                                doc.blocks.materialize_by_id_mut(block_id),
+                                Some(crate::rich_md::EditorBlock::FootnoteDef { .. })
+                            );
+                            if !footnote_exists {
+                                self.discard_orphaned_image_save(&saved_path, res.tab_id);
+                                changed = true;
+                                continue;
+                            }
+                            doc.ensure_edit_snapshot(block_id, None);
+                            if let Some(crate::rich_md::EditorBlock::FootnoteDef { edit, .. }) =
+                                doc.blocks.materialize_by_id_mut(block_id)
+                            {
+                                let clamped = edit
+                                    .text
+                                    .floor_char_boundary(res.insert_offset.min(edit.text.len()));
+                                edit.set_caret(clamped);
+                                edit.insert(&md);
+                            }
+                            doc.bump_block_rev(block_id);
+                            doc.refresh_single_block_metadata(block_id);
+                            doc.mark_block_modified(block_id);
+                            doc.commit_edit_snapshot(block_id, None, false);
+                            self.errors.clear_for_clipboard_image(res.tab_id);
+                            changed = true;
                         }
                         ImageSaveTarget::Source => {
                             if doc.mode != DocumentMode::Source {

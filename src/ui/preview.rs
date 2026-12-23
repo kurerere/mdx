@@ -6,9 +6,10 @@ use crate::app::*;
 use crate::blocks::FenceKind;
 use crate::doc_store::BlockStore;
 use crate::document::*;
-use crate::find_replace::highlights_for_ranges;
+use crate::find_replace::{find_highlight_colors, highlights_for_ranges};
 use crate::format::{
-    self, SmartPasteOutcome, apply_rich_format, format_shortcut_for_key, handle_smart_paste,
+    self, SmartPasteOutcome, copy_rich_target, format_shortcut_for_key,
+    handle_rich_format_shortcut, handle_rich_target_paste,
 };
 use crate::hit_test::*;
 use crate::i18n::{Language, strings};
@@ -78,6 +79,7 @@ fn rich_unfocused_field(
     block_id: u64,
     kind: RichBlockKind,
     edit: &TextEdit,
+    blocks: &BlockStore,
     font_style: TextStyle,
     text_color: Color,
     rich_style: RichStyle,
@@ -221,14 +223,20 @@ fn rich_unfocused_field(
     }
     hls.extend(highlights_for_ranges(find_ranges, &edit.text, k));
     if !edit.text.is_empty() {
-        let inline_tokens = if hls.is_empty() {
-            math::scan_rich_inline_tokens(&edit.text, edit.marks())
-        } else {
-            None
-        };
+        let inline_tokens = math::scan_rich_inline_tokens(&edit.text, edit.marks());
         if let Some(tokens) = inline_tokens {
             box_el = box_el.child(render_inline_rich_flow(
-                block_id, edit, &tokens, font_style, text_color, rich_style, lang, k,
+                block_id,
+                edit,
+                &tokens,
+                blocks,
+                font_style,
+                text_color,
+                rich_style,
+                selection,
+                find_ranges,
+                lang,
+                k,
             ));
         } else {
             let mut display = if edit.is_plain() {
@@ -351,15 +359,7 @@ fn rich_focused_field(
                 }
             }
         })
-        .on_input_copy(move |s: &mut State, _, _| {
-            let doc = s.active_document()?;
-            doc.blocks
-                .with_block_by_id(block_id, doc.focused_block, |b| {
-                    let edit = b.rich_edit()?;
-                    selection::rich_selection_clipboard(edit, edit.anchor, edit.focus)
-                })
-                .flatten()
-        })
+        .on_input_copy(move |s: &mut State, _, _| copy_rich_target(s, block_id, None))
         .on_input_change(move |s: &mut State, _| {
             if let Some(doc) = s.active_document_mut() {
                 doc.format_block_picker = false;
@@ -401,65 +401,7 @@ fn rich_focused_field(
             }
         })
         .on_input_paste(move |s: &mut State, content, tx| {
-            let lang = s.appearance.language;
-            let tab_id = s.active_tab().id;
-            let doc_path = s
-                .active_document()
-                .and_then(|d| d.path().map(ToOwned::to_owned));
-            let Some(doc) = s.active_document_mut() else {
-                return false;
-            };
-            doc.ensure_edit_snapshot(block_id, None);
-            let (outcome, insert_offset) = {
-                let Some((_, _, edit)) = find_rich_block_mut(&mut doc.blocks, block_id) else {
-                    return false;
-                };
-                let insert_offset = edit.anchor.min(edit.focus).min(edit.text.len());
-                (
-                    handle_smart_paste(edit, content, doc_path.as_deref(), lang),
-                    insert_offset,
-                )
-            };
-            match outcome {
-                SmartPasteOutcome::NotHandled => false,
-                SmartPasteOutcome::Applied => {
-                    let mut full_refresh = false;
-                    if let Some((_, kind, edit)) = find_rich_block_mut(&mut doc.blocks, block_id) {
-                        let prev_kind = *kind;
-                        apply_block_input_rule(kind, edit);
-                        full_refresh = *kind != prev_kind;
-                    }
-                    doc.bump_block_rev(block_id);
-                    if full_refresh {
-                        doc.refresh_block_metadata();
-                    } else {
-                        doc.refresh_single_block_metadata(block_id);
-                    }
-                    doc.mark_block_modified(block_id);
-                    doc.commit_edit_snapshot(block_id, None, false);
-                    s.errors.clear_for_clipboard_image(tab_id);
-                    true
-                }
-                SmartPasteOutcome::DeferredImageSave { image, doc_path } => {
-                    s.enqueue_pasted_image_save(
-                        crate::app::PendingImageSave {
-                            tab_id,
-                            target: crate::app::ImageSaveTarget::RichBlock { block_id },
-                            insert_offset,
-                            doc_path,
-                            image,
-                        },
-                        tx,
-                    );
-                    true
-                }
-                SmartPasteOutcome::RequiresSavedDocument => {
-                    s.push_error(crate::error::AppError::paste_image_requires_saved_doc(
-                        tab_id,
-                    ));
-                    true
-                }
-            }
+            handle_rich_target_paste(s, block_id, None, content, tx)
         })
         .on_input_key(move |s: &mut State, ev, tx| handle_rich_input_key(s, block_id, ev, tx))
         .on_submit(move |s: &mut State, tx| handle_rich_submit(s, block_id, tx))
@@ -594,21 +536,8 @@ fn handle_rich_input_key(s: &mut State, block_id: u64, ev: &KeyEvent, tx: &mut T
         }
     }
 
-    if let Some(fmt) = format_shortcut_for_key(ev) {
-        if matches!(fmt, format::InlineFormat::Link) {
-            doc.open_link_popover(block_id, None, tx);
-            return true;
-        }
-        let snap = doc.snapshot_block_for_history(block_id);
-        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(idx)
-            && apply_rich_format(edit, fmt)
-        {
-            doc.bump_block_rev(block_id);
-            doc.refresh_single_block_metadata(block_id);
-            doc.mark_blocks_modified();
-            doc.record_block_history(snap, false);
-            return true;
-        }
+    if handle_rich_format_shortcut(doc, block_id, None, ev, tx) {
+        return true;
     }
 
     if ev.key == Key::Tab
@@ -1029,6 +958,7 @@ pub(crate) fn rich_block_widget(
     block_id: u64,
     kind: RichBlockKind,
     edit: &TextEdit,
+    blocks: &BlockStore,
     ordered_num: Option<usize>,
     rich_style: RichStyle,
     focused_here: bool,
@@ -1050,6 +980,7 @@ pub(crate) fn rich_block_widget(
             block_id,
             kind,
             edit,
+            blocks,
             font_style,
             text_color,
             rich_style,
@@ -1304,21 +1235,114 @@ fn build_inline_segment_spans(
     (spans, strikes)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChipHighlight {
+    None,
+    Selection,
+    FindInactive,
+    FindActive,
+}
+
+pub(crate) fn chip_highlight_for_range(
+    token_start: usize,
+    token_end: usize,
+    selection: Option<(usize, usize)>,
+    find_ranges: &[(usize, usize, bool)],
+) -> ChipHighlight {
+    let mut state = ChipHighlight::None;
+    if let Some((sa, sb)) = selection
+        && sa < sb
+        && sa < token_end
+        && sb > token_start
+    {
+        state = ChipHighlight::Selection;
+    }
+    for &(a, b, active) in find_ranges {
+        if a < b && a < token_end && b > token_start {
+            if active {
+                return ChipHighlight::FindActive;
+            }
+            state = ChipHighlight::FindInactive;
+        }
+    }
+    state
+}
+
+pub(crate) fn slice_segment_highlights(
+    seg: &str,
+    abs_start: usize,
+    selection: Option<(usize, usize)>,
+    find_ranges: &[(usize, usize, bool)],
+    active_key_emitted: &mut bool,
+    k: &Kit,
+) -> Vec<TextHighlight> {
+    if seg.is_empty() || (selection.is_none() && find_ranges.is_empty()) {
+        return Vec::new();
+    }
+    let abs_end = abs_start + seg.len();
+    let mut out = Vec::new();
+    if let Some((sa, sb)) = selection {
+        let ov_start = sa.max(abs_start);
+        let ov_end = sb.min(abs_end);
+        if ov_start < ov_end {
+            let lo = seg.floor_char_boundary(ov_start - abs_start);
+            let hi = seg.ceil_char_boundary((ov_end - abs_start).min(seg.len()));
+            if lo < hi {
+                out.push(TextHighlight::new(lo..hi, k.selection()));
+            }
+        }
+    }
+    if !find_ranges.is_empty() {
+        let (inactive_bg, active_bg, active_ring) = find_highlight_colors(k);
+        for &(a, b, active) in find_ranges {
+            if a >= b {
+                continue;
+            }
+            let ov_start = a.max(abs_start);
+            let ov_end = b.min(abs_end);
+            if ov_start < ov_end {
+                let lo = seg.floor_char_boundary(ov_start - abs_start);
+                let hi = seg.ceil_char_boundary((ov_end - abs_start).min(seg.len()));
+                if lo < hi {
+                    let mut hl = if active {
+                        let mut h = TextHighlight::new(lo..hi, active_bg).ring(active_ring, 1.0);
+                        if !*active_key_emitted {
+                            h = h.key("find-active-match");
+                            *active_key_emitted = true;
+                        }
+                        h
+                    } else {
+                        TextHighlight::new(lo..hi, inactive_bg)
+                    };
+                    hl = hl.pad(1.0).radius(3.0);
+                    out.push(hl);
+                }
+            }
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_inline_rich_flow(
     block_id: u64,
     edit: &TextEdit,
     tokens: &[RichInlineToken],
+    blocks: &BlockStore,
     font_style: TextStyle,
     text_color: Color,
     rich_style: RichStyle,
+    selection: Option<(usize, usize)>,
+    find_ranges: &[(usize, usize, bool)],
     lang: Language,
     k: &Kit,
 ) -> El {
     let t = strings(lang);
     let c = &k.c;
+    let (inactive_bg, active_bg, active_ring) = find_highlight_colors(k);
     let mut flow = row().w_full().flex_wrap().center_y();
     let mut mark_cursor = InlineMarkCursor::new(edit.marks());
+    let mut active_key_emitted = false;
 
     let mut token_idx = 0usize;
     while token_idx < tokens.len() {
@@ -1351,6 +1375,14 @@ fn render_inline_rich_flow(
                                 i += 1;
                             }
                             let seg = &slice[chunk_start..i];
+                            let seg_hls = slice_segment_highlights(
+                                seg,
+                                run_start + chunk_start,
+                                selection,
+                                find_ranges,
+                                &mut active_key_emitted,
+                                k,
+                            );
                             flow = flow.child(render_inline_text_segment(
                                 seg,
                                 run_start + chunk_start,
@@ -1358,6 +1390,7 @@ fn render_inline_rich_flow(
                                 font_style,
                                 text_color,
                                 rich_style,
+                                seg_hls,
                             ));
                             chunk_start = i;
                         } else {
@@ -1366,6 +1399,14 @@ fn render_inline_rich_flow(
                     }
                     if chunk_start < slice.len() {
                         let seg = &slice[chunk_start..];
+                        let seg_hls = slice_segment_highlights(
+                            seg,
+                            run_start + chunk_start,
+                            selection,
+                            find_ranges,
+                            &mut active_key_emitted,
+                            k,
+                        );
                         flow = flow.child(render_inline_text_segment(
                             seg,
                             run_start + chunk_start,
@@ -1373,52 +1414,123 @@ fn render_inline_rich_flow(
                             font_style,
                             text_color,
                             rich_style,
+                            seg_hls,
                         ));
                     }
                 }
             }
-            RichInlineToken::InlineMath { start, tex, .. } => {
-                flow = flow.child(math::render_inline_math_memo(
+            RichInlineToken::InlineMath { start, end, tex } => {
+                let chip = math::render_inline_math_memo(
                     format!("inline-math-{block_id}-{start}"),
                     tex,
                     font_style.size,
                     text_color,
                     k,
-                ));
-            }
-            RichInlineToken::FootnoteRef { label, .. } => {
-                let jump_label = label.clone();
-                let badge_bg = k.alpha(c.border_focus, if k.dark { 0.18 } else { 0.10 });
-                let badge_hover = k.alpha(c.border_focus, if k.dark { 0.30 } else { 0.18 });
-                let sup_size = (font_style.size * 0.72).max(10.0);
-                let badge = accessible_button(
-                    row()
-                        .px(4.0)
-                        .py(1.0)
-                        .mx(1.0)
-                        .mb((font_style.size * 0.32).round())
+                );
+                let chip_hl = chip_highlight_for_range(*start, *end, selection, find_ranges);
+                let el = match chip_hl {
+                    ChipHighlight::None => chip,
+                    ChipHighlight::Selection => row()
                         .radius(4.0)
-                        .fill(badge_bg)
-                        .hover(badge_hover)
-                        .help(t.footnote_jump_def)
-                        .child(
-                            text(label.clone())
-                                .font(TextStyle {
-                                    size: sup_size,
-                                    weight: 600.0,
-                                    line_height: (sup_size * 1.2).ceil(),
-                                    ..font_style
-                                })
-                                .color(c.border_focus)
-                                .pixel_snap(false)
-                                .a11y_hidden(),
-                        ),
-                    format!("Footnote {label}"),
+                        .px(2.0)
+                        .center_y()
+                        .fill(k.selection())
+                        .child(chip),
+                    ChipHighlight::FindInactive => row()
+                        .radius(4.0)
+                        .px(2.0)
+                        .center_y()
+                        .fill(inactive_bg)
+                        .child(chip),
+                    ChipHighlight::FindActive => {
+                        let mut wrapped = row()
+                            .radius(4.0)
+                            .px(2.0)
+                            .center_y()
+                            .fill(active_bg)
+                            .border(1.0, active_ring)
+                            .child(chip);
+                        if !active_key_emitted {
+                            wrapped = wrapped.key("find-active-match");
+                            active_key_emitted = true;
+                        }
+                        wrapped
+                    }
+                };
+                flow = flow.child(el);
+            }
+            RichInlineToken::FootnoteRef { start, end, label } => {
+                let jump_label = label.clone();
+                let is_defined = blocks.has_footnote_def(label);
+                let chip_hl = chip_highlight_for_range(*start, *end, selection, find_ranges);
+                let (base_bg, badge_hover, fg_color, base_border, tooltip, a11y_label) =
+                    if is_defined {
+                        (
+                            k.alpha(c.border_focus, if k.dark { 0.18 } else { 0.10 }),
+                            k.alpha(c.border_focus, if k.dark { 0.30 } else { 0.18 }),
+                            c.border_focus,
+                            None,
+                            t.footnote_jump_def.to_owned(),
+                            crate::i18n::footnote_ref_label(lang, label),
+                        )
+                    } else {
+                        let missing_msg = crate::i18n::footnote_missing_def_tooltip(lang, label);
+                        (
+                            c.warning.bg,
+                            k.alpha(c.warning.fg, if k.dark { 0.24 } else { 0.16 }),
+                            c.warning.fg,
+                            Some((0.75, c.warning.border)),
+                            missing_msg.clone(),
+                            missing_msg,
+                        )
+                    };
+                let (badge_bg, badge_border, attach_active_key) = match chip_hl {
+                    ChipHighlight::None => (base_bg, base_border, false),
+                    ChipHighlight::Selection => (k.selection(), base_border, false),
+                    ChipHighlight::FindInactive => (inactive_bg, base_border, false),
+                    ChipHighlight::FindActive => {
+                        let attach = !active_key_emitted;
+                        if attach {
+                            active_key_emitted = true;
+                        }
+                        (active_bg, Some((1.0, active_ring)), attach)
+                    }
+                };
+                let sup_size = (font_style.size * 0.72).max(10.0);
+                let mut badge_row = row()
+                    .px(4.0)
+                    .py(1.0)
+                    .mx(1.0)
+                    .mb((font_style.size * 0.32).round())
+                    .radius(4.0)
+                    .fill(badge_bg)
+                    .hover(badge_hover)
+                    .help(tooltip);
+                if let Some((bw, bc)) = badge_border {
+                    badge_row = badge_row.border(bw, bc);
+                }
+                if attach_active_key {
+                    badge_row = badge_row.key("find-active-match");
+                }
+                let badge = accessible_button(
+                    badge_row.child(
+                        text(label.clone())
+                            .font(TextStyle {
+                                size: sup_size,
+                                weight: 600.0,
+                                line_height: (sup_size * 1.2).ceil(),
+                                ..font_style
+                            })
+                            .color(fg_color)
+                            .pixel_snap(false)
+                            .a11y_hidden(),
+                    ),
+                    a11y_label,
                     true,
                     k,
                     move |s: &mut State, tx: &mut Tx| {
                         if let Some(doc) = s.active_document_mut() {
-                            doc.jump_to_footnote_def(&jump_label, tx);
+                            let _ = doc.jump_to_footnote_def(&jump_label, tx);
                         }
                     },
                 );
@@ -1437,30 +1549,37 @@ fn render_inline_text_segment(
     font_style: TextStyle,
     text_color: Color,
     rich_style: RichStyle,
+    highlights: Vec<TextHighlight>,
 ) -> El {
     let abs_end = abs_start + seg.len();
     let (marks, active) = mark_cursor.advance_to(abs_start, abs_end);
-    if active.is_empty() {
-        return text(seg.to_owned())
+    let mut el = if active.is_empty() {
+        text(seg.to_owned())
             .font(font_style)
             .color(text_color)
-            .pixel_snap(false);
-    }
-    let (spans, strikes) =
-        build_inline_segment_spans(abs_start, abs_end, marks, active, font_style, rich_style);
-    if spans.is_empty() && strikes.is_empty() {
-        return text(seg.to_owned())
-            .font(font_style)
-            .color(text_color)
-            .pixel_snap(false);
-    }
-    let mut el = rich(seg.to_owned(), spans)
-        .font(font_style)
-        .color(text_color)
-        .rich_style(rich_style)
-        .pixel_snap(false);
-    if !strikes.is_empty() {
-        el = el.strikes(strikes);
+            .pixel_snap(false)
+    } else {
+        let (spans, strikes) =
+            build_inline_segment_spans(abs_start, abs_end, marks, active, font_style, rich_style);
+        if spans.is_empty() && strikes.is_empty() {
+            text(seg.to_owned())
+                .font(font_style)
+                .color(text_color)
+                .pixel_snap(false)
+        } else {
+            let mut rich_el = rich(seg.to_owned(), spans)
+                .font(font_style)
+                .color(text_color)
+                .rich_style(rich_style)
+                .pixel_snap(false);
+            if !strikes.is_empty() {
+                rich_el = rich_el.strikes(strikes);
+            }
+            rich_el
+        }
+    };
+    if !highlights.is_empty() {
+        el = el.text_highlights(highlights);
     }
     el
 }
@@ -2049,6 +2168,7 @@ fn render_footnote_def_block(
     block_id: u64,
     label: &str,
     edit: &TextEdit,
+    blocks: &BlockStore,
     rich_style: RichStyle,
     focused_here: bool,
     find_ranges: &[(usize, usize, bool)],
@@ -2067,7 +2187,7 @@ fn render_footnote_def_block(
     let field = if focused_here {
         let mut input = text_input(edit, font_style)
             .key(format!("footnote-block-{block_id}"))
-            .label(format!("Footnote {label}"))
+            .label(crate::i18n::footnote_ref_label(lang, label))
             .w_full()
             .wrap_anywhere()
             .color(c.text_base)
@@ -2096,6 +2216,8 @@ fn render_footnote_def_block(
                     doc.active_math_block = None;
                 }
             })
+            .on_input_selection(|_: &mut State, _| {})
+            .on_input_copy(move |s: &mut State, _, _| copy_rich_target(s, block_id, None))
             .on_input_change(move |s: &mut State, _| {
                 if let Some(doc) = s.active_document_mut() {
                     doc.bump_block_rev(block_id);
@@ -2104,12 +2226,20 @@ fn render_footnote_def_block(
                     doc.commit_edit_snapshot(block_id, None, true);
                 }
             })
+            .on_input_paste(move |s: &mut State, content, tx| {
+                handle_rich_target_paste(s, block_id, None, content, tx)
+            })
             .on_input_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
                 if ev.key == Key::Escape {
                     if let Some(doc) = s.active_document_mut() {
                         doc.clear_editor_focus();
                     }
                     tx.blur();
+                    return true;
+                }
+                if let Some(doc) = s.active_document_mut()
+                    && handle_rich_format_shortcut(doc, block_id, None, ev, tx)
+                {
                     return true;
                 }
                 false
@@ -2122,16 +2252,17 @@ fn render_footnote_def_block(
     } else {
         let hls = highlights_for_ranges(find_ranges, &edit.text, k);
         let content = if !edit.text.is_empty() {
-            if hls.is_empty()
-                && let Some(tokens) = math::scan_rich_inline_tokens(&edit.text, edit.marks())
-            {
+            if let Some(tokens) = math::scan_rich_inline_tokens(&edit.text, edit.marks()) {
                 render_inline_rich_flow(
                     block_id,
                     edit,
                     &tokens,
+                    blocks,
                     font_style,
                     c.text_muted,
                     rich_style,
+                    None,
+                    find_ranges,
                     lang,
                     k,
                 )
@@ -2201,35 +2332,49 @@ fn render_footnote_def_block(
         )
     };
 
-    let backref_label = crate::i18n::footnote_backref_label(lang, label);
+    let is_referenced = blocks.has_footnote_ref(label);
+    let backref_label = if is_referenced {
+        crate::i18n::footnote_backref_label(lang, label)
+    } else {
+        crate::i18n::footnote_unreferenced_label(lang, label)
+    };
+    let mut backref_row = row()
+        .key(format!("footnote-backref-{block_id}"))
+        .center()
+        .px(5.0)
+        .py(2.0)
+        .radius(4.0)
+        .hover(c.hover)
+        .press(c.pressed)
+        .help(backref_label.clone());
+    if !is_referenced {
+        backref_row = backref_row
+            .fill(c.warning.bg)
+            .border(0.75, c.warning.border);
+    }
     let backref_btn = accessible_button(
         ensure_min_target(
-            row()
-                .key(format!("footnote-backref-{block_id}"))
-                .center()
-                .px(5.0)
-                .py(2.0)
-                .radius(4.0)
-                .hover(c.hover)
-                .press(c.pressed)
-                .help(backref_label.clone())
-                .child(
-                    text("↩")
-                        .font(TextStyle {
-                            size: k.text_size(12.0),
-                            line_height: k.text_size(16.0),
-                            ..k.ty.ui_compact
-                        })
-                        .color(c.border_focus)
-                        .a11y_hidden(),
-                ),
+            backref_row.child(
+                text("↩")
+                    .font(TextStyle {
+                        size: k.text_size(12.0),
+                        line_height: k.text_size(16.0),
+                        ..k.ty.ui_compact
+                    })
+                    .color(if is_referenced {
+                        c.border_focus
+                    } else {
+                        c.warning.fg
+                    })
+                    .a11y_hidden(),
+            ),
         ),
         backref_label,
         true,
         k,
         move |s: &mut State, tx: &mut Tx| {
             if let Some(doc) = s.active_document_mut() {
-                doc.jump_to_footnote_ref(&back_label, tx);
+                let _ = doc.jump_to_footnote_ref(&back_label, tx);
             }
         },
     );
@@ -3260,6 +3405,7 @@ pub(crate) fn markdown_document(
                             text_scale_bits: u32,
                             image_loader_rev: u64,
                             image_editing_here: bool,
+                            footnote_rev: u64,
                         }
                         let is_heading = matches!(
                             block,
@@ -3304,6 +3450,12 @@ pub(crate) fn markdown_document(
                             | (u16::from(active_frontmatter_here) << 12)
                             | (u16::from(collapsed_frontmatter_here) << 13)
                             | (u16::from(active_math_here) << 14);
+                        let footnote_rev = match block {
+                            EditorBlock::Rich { .. } | EditorBlock::FootnoteDef { .. } => {
+                                doc.blocks.footnote_index_rev()
+                            }
+                            _ => 0,
+                        };
                         let version = RowVersion {
                             block_rev,
                             top_gap_bits: top_gap.to_bits(),
@@ -3320,6 +3472,7 @@ pub(crate) fn markdown_document(
                             text_scale_bits,
                             image_loader_rev,
                             image_editing_here,
+                            footnote_rev,
                         };
                         let row_key = format!("doc-row-{doc_tab_id}-{block_id}");
                         let build_row = || {
@@ -3337,6 +3490,7 @@ pub(crate) fn markdown_document(
                                         block_id,
                                         *kind,
                                         edit,
+                                        &doc.blocks,
                                         ordered_num,
                                         rich_style,
                                         focused_here,
@@ -3425,6 +3579,7 @@ pub(crate) fn markdown_document(
                                         block_id,
                                         label,
                                         edit,
+                                        &doc.blocks,
                                         rich_style,
                                         focused_here,
                                         &find_linear,
