@@ -1177,6 +1177,10 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         recovery_prompt_dialog(s, &k, viewport, &mut overlays);
     } else if s.settings.is_some() {
         settings_dialog(s, &k, cx.system_dark(), viewport, &mut overlays);
+    } else if s.updater.has_open_dialog() {
+        updater::update_dialog(s, &k, viewport, &mut overlays);
+    } else if s.command_palette.is_some() {
+        crate::palette::command_palette_overlay(s, &k, viewport, &mut overlays);
     } else {
         updater::update_dialog(s, &k, viewport, &mut overlays);
     }

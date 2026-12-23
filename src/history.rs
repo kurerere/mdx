@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use rune::{MarkRange, TextEdit};
 
@@ -40,6 +41,22 @@ pub(crate) enum FocusAnchor {
         anchor: usize,
         caret: usize,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ModeSwitchDiff {
+    /// Untouched `Preview -> Source` boundary requiring no canonicalization restore.
+    None,
+    /// Deferred `Source -> Preview` boundary sharing the pre-switch `Arc<str>` from `BlockStore`.
+    Deferred(Arc<str>),
+    /// `Preview -> Source` boundary after Preview was touched; must not cancel as a no-op.
+    Touched,
+}
+
+impl ModeSwitchDiff {
+    fn is_noop_cancellable(&self) -> bool {
+        matches!(self, Self::None | Self::Deferred(_))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -86,9 +103,7 @@ pub(crate) enum HistoryOp {
     ModeSwitch {
         from_mode: DocumentMode,
         to_mode: DocumentMode,
-        start: usize,
-        removed: String,
-        inserted: String,
+        diff: ModeSwitchDiff,
         preview_block_ids: Vec<u64>,
     },
 }
@@ -105,23 +120,16 @@ impl HistoryOp {
                 Self::ModeSwitch {
                     from_mode: f1,
                     to_mode: t1,
-                    removed: r1,
-                    inserted: i1,
+                    diff: d1,
                     ..
                 },
                 Self::ModeSwitch {
                     from_mode: f2,
                     to_mode: t2,
-                    removed: r2,
-                    inserted: i2,
+                    diff: d2,
                     ..
                 },
-            ) if f1 == t2
-                && t1 == f2
-                && r1.is_empty()
-                && i1.is_empty()
-                && r2.is_empty()
-                && i2.is_empty()
+            ) if f1 == t2 && t1 == f2 && d1.is_noop_cancellable() && d2.is_noop_cancellable()
         )
     }
 }
@@ -464,6 +472,10 @@ impl DocumentHistory {
         }
     }
 
+    pub(crate) fn has_any_entries(&self) -> bool {
+        !self.undo_stack.is_empty() || !self.redo_stack.is_empty()
+    }
+
     pub(crate) fn has_undo(&self) -> bool {
         self.undo_stack.iter().any(|e| !e.op.is_mode_switch())
     }
@@ -642,14 +654,15 @@ impl DocumentHistory {
                         })
                 }
                 HistoryOp::ModeSwitch {
-                    removed,
-                    inserted,
+                    diff,
                     preview_block_ids,
                     ..
                 } => {
-                    removed.len()
-                        + inserted.len()
-                        + preview_block_ids.len() * std::mem::size_of::<u64>()
+                    let diff_bytes = match diff {
+                        ModeSwitchDiff::None | ModeSwitchDiff::Touched => 0,
+                        ModeSwitchDiff::Deferred(raw_source) => raw_source.len(),
+                    };
+                    diff_bytes + preview_block_ids.len() * std::mem::size_of::<u64>()
                 }
             })
             .sum()
@@ -1191,15 +1204,13 @@ mod tests {
         assert_eq!(h.undo_len(), 1);
         assert_eq!(h.redo_len(), 1);
 
-        let mk_ms = |from_mode, to_mode| HistoryEntry {
+        let mk_ms = |from_mode, to_mode, diff| HistoryEntry {
             before_rev: 1,
             after_rev: 1,
             op: HistoryOp::ModeSwitch {
                 from_mode,
                 to_mode,
-                start: 0,
-                removed: String::new(),
-                inserted: String::new(),
+                diff,
                 preview_block_ids: vec![1],
             },
             before_focus: None,
@@ -1208,22 +1219,73 @@ mod tests {
             timestamp_ms: 3000,
         };
 
-        // Switch Source -> Preview: neither stack is cleared.
+        let raw: Arc<str> = Arc::from("*   non-canonical\n");
+        let base_bytes = h.history_heap_bytes();
+
+        // Switch Source -> Preview: neither stack is cleared, deferred Arc<str> is accounted for.
         h.record_mode_switch(
-            mk_ms(DocumentMode::Source, DocumentMode::Preview),
-            mk_ms(DocumentMode::Preview, DocumentMode::Source),
+            mk_ms(
+                DocumentMode::Source,
+                DocumentMode::Preview,
+                ModeSwitchDiff::Deferred(Arc::clone(&raw)),
+            ),
+            mk_ms(
+                DocumentMode::Preview,
+                DocumentMode::Source,
+                ModeSwitchDiff::Deferred(Arc::clone(&raw)),
+            ),
         );
         assert_eq!(h.undo_len(), 2);
         assert_eq!(h.redo_len(), 2);
         assert!(h.has_undo());
         assert!(h.has_redo());
+        assert_eq!(Arc::strong_count(&raw), 3);
+        assert!(h.history_heap_bytes() > base_bytes);
 
-        // Switch Preview -> Source: inverse no-op boundaries cancel out cleanly.
+        // Switch Preview -> Source (untouched): inverse no-op boundaries cancel and drop Arc<str>.
         h.record_mode_switch(
-            mk_ms(DocumentMode::Preview, DocumentMode::Source),
-            mk_ms(DocumentMode::Source, DocumentMode::Preview),
+            mk_ms(
+                DocumentMode::Preview,
+                DocumentMode::Source,
+                ModeSwitchDiff::None,
+            ),
+            mk_ms(
+                DocumentMode::Source,
+                DocumentMode::Preview,
+                ModeSwitchDiff::None,
+            ),
         );
         assert_eq!(h.undo_len(), 1);
         assert_eq!(h.redo_len(), 1);
+        assert_eq!(Arc::strong_count(&raw), 1);
+        assert_eq!(h.history_heap_bytes(), base_bytes);
+
+        // Touched Preview -> Source does not cancel a preceding Deferred Source -> Preview.
+        h.record_mode_switch(
+            mk_ms(
+                DocumentMode::Source,
+                DocumentMode::Preview,
+                ModeSwitchDiff::Deferred(Arc::clone(&raw)),
+            ),
+            mk_ms(
+                DocumentMode::Preview,
+                DocumentMode::Source,
+                ModeSwitchDiff::Deferred(Arc::clone(&raw)),
+            ),
+        );
+        h.record_mode_switch(
+            mk_ms(
+                DocumentMode::Preview,
+                DocumentMode::Source,
+                ModeSwitchDiff::Touched,
+            ),
+            mk_ms(
+                DocumentMode::Source,
+                DocumentMode::Preview,
+                ModeSwitchDiff::Touched,
+            ),
+        );
+        assert_eq!(h.undo_len(), 3);
+        assert_eq!(h.redo_len(), 3);
     }
 }
