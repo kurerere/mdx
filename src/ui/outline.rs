@@ -338,6 +338,27 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                     .fill(k.c.danger.bg)
                     .child(text(msg).font(k.ty.small).color(k.c.danger.fg)),
             ))
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .child(
+                        Button::new(t.retry_folder)
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press(State::refresh_folder_tree)
+                            .build(k)
+                            .key("files-root-error-retry"),
+                    )
+                    .child(
+                        Button::new(t.open_folder)
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press(request_open_folder)
+                            .build(k)
+                            .key("files-root-error-open-folder"),
+                    ),
+            )
     } else if tree.is_root_loading() && tree.flat_rows.is_empty() {
         col()
             .key("files-loading")
@@ -347,13 +368,56 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                 text(t.loading_folder).font(k.ty.small).color(c.text_faint),
             )))
     } else if tree.flat_rows.is_empty() {
-        col()
+        let has_hidden = tree.has_hidden_root_entries();
+        let mut empty_col = col()
             .key("files-empty")
             .w_full()
-            .padding(12.0)
-            .child(crate::ui::status_region(row().w_full().px(4.0).child(
-                text(t.empty_folder).font(k.ty.small).color(c.text_faint),
-            )))
+            .gap(10.0)
+            .padding(14.0)
+            .child(crate::ui::status_region(
+                row().w_full().child(
+                    text(if has_hidden {
+                        t.filtered_empty_folder
+                    } else {
+                        t.empty_folder
+                    })
+                    .font(k.ty.small)
+                    .color(c.text_faint),
+                ),
+            ));
+        if has_hidden {
+            empty_col = empty_col.child(
+                col()
+                    .w_full()
+                    .gap(6.0)
+                    .child(
+                        Button::new(t.show_all_files)
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press(State::toggle_folder_show_all)
+                            .build(k)
+                            .key("files-empty-show-all"),
+                    )
+                    .child(
+                        Button::new(t.new_file_in_folder)
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press(State::create_file_in_root)
+                            .build(k)
+                            .key("files-empty-new-file"),
+                    ),
+            );
+        } else {
+            empty_col = empty_col.child(
+                Button::new(t.new_file_in_folder)
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(State::create_file_in_root)
+                    .build(k)
+                    .key("files-empty-new-file"),
+            );
+        }
+        empty_col
     } else {
         let panel_kit = k.clone();
         let row_height = k.text_size(28.0).round();
@@ -1712,7 +1776,7 @@ pub(crate) fn outline_panel(s: &State, width: f32, body_w: f32, lang: Language, 
             "sidebar-tab-outline",
             t.outline,
             mode == SidebarMode::Outline,
-            None,
+            Some("outline-scroll"),
             SidebarMode::Outline,
             k,
         ))
@@ -1875,7 +1939,7 @@ pub(crate) fn outline_panel(s: &State, width: f32, body_w: f32, lang: Language, 
                             },
                         )
                 }
-                _ => col()
+                Some(_) => col()
                     .key(format!("outline-list-empty-{tab_id}"))
                     .w_full()
                     .gap(2.0)
@@ -1889,6 +1953,25 @@ pub(crate) fn outline_panel(s: &State, width: f32, body_w: f32, lang: Language, 
                             .py(4.0)
                             .center_y()
                             .child(text(t.no_headings).font(k.ty.small).color(c.text_faint)),
+                    ),
+                None => col()
+                    .key(format!("outline-list-empty-{tab_id}"))
+                    .w_full()
+                    .gap(2.0)
+                    .padding(8.0)
+                    .pb(48.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .min_h(k.text_size(32.0).round())
+                            .px(10.0)
+                            .py(4.0)
+                            .center_y()
+                            .child(
+                                text(t.outline_no_document)
+                                    .font(k.ty.small)
+                                    .color(c.text_faint),
+                            ),
                     ),
             };
             col()

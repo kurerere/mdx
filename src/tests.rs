@@ -25555,6 +25555,8 @@ Tail paragraph
                             base_fingerprint: None,
                         },
                     ],
+                    sidebar_open: false,
+                    pinned_folder_root: None,
                 },
                 crate::session::PersistedWindow {
                     key: "win-2".to_owned(),
@@ -25577,6 +25579,8 @@ Tail paragraph
                             base_fingerprint: None,
                         },
                     ],
+                    sidebar_open: false,
+                    pinned_folder_root: None,
                 },
             ],
         };
@@ -25744,6 +25748,8 @@ Tail paragraph
                         base_fingerprint: None,
                     },
                 ],
+                sidebar_open: false,
+                pinned_folder_root: None,
             }],
         };
         crate::session::save_session_manifest(&manifest_path, &original_manifest)
@@ -25973,6 +25979,8 @@ Tail paragraph
                         base_fingerprint: None,
                     },
                 ],
+                sidebar_open: false,
+                pinned_folder_root: None,
             }],
         };
         crate::session::save_session_manifest(
@@ -26060,6 +26068,8 @@ Tail paragraph
                     recovery_id: None,
                     base_fingerprint: None,
                 }],
+                sidebar_open: false,
+                pinned_folder_root: None,
             }],
         };
         crate::session::save_session_manifest(&manifest_path, &manifest).expect("save manifest");
@@ -26116,11 +26126,15 @@ Tail paragraph
                     key: windows::PRIMARY_WINDOW_KEY.to_owned(),
                     active: 4,
                     tabs: win1_tabs,
+                    sidebar_open: false,
+                    pinned_folder_root: None,
                 },
                 crate::session::PersistedWindow {
                     key: "win-2".to_owned(),
                     active: 3,
                     tabs: win2_tabs,
+                    sidebar_open: false,
+                    pinned_folder_root: None,
                 },
             ],
         };
@@ -39565,6 +39579,88 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn sidebar_filtered_empty_and_truly_empty_states_render_inline_recovery_actions() {
+        let filtered_dir = tempfile::tempdir().expect("filtered tempdir");
+        std::fs::write(filtered_dir.path().join("notes.txt"), "plain text").expect("write txt");
+        std::fs::write(filtered_dir.path().join(".secret.md"), "# hidden").expect("write hidden");
+
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            s.appearance.language = crate::i18n::Language::En;
+            s.open_folder(filtered_dir.path());
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            assert!(s.apply_completed_folder_scans());
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert!(rt.state.folder_tree.flat_rows.is_empty());
+        assert!(rt.state.folder_tree.has_hidden_root_entries());
+        assert!(rt.find("files-empty").is_some());
+        assert!(rt.find("files-empty-show-all").is_some());
+        assert!(rt.find("files-empty-new-file").is_some());
+        let tree_en = rt.accessibility_json().to_string();
+        assert!(tree_en.contains(crate::i18n::EN.filtered_empty_folder));
+        assert!(!tree_en.contains(crate::i18n::EN.empty_folder));
+
+        // Verify Chinese localization as well.
+        rt.update(|s, _| {
+            s.appearance.language = crate::i18n::Language::Zh;
+        });
+        rt.frame(1.0 / 60.0);
+        let tree_zh = rt.accessibility_json().to_string();
+        assert!(tree_zh.contains(crate::i18n::ZH.filtered_empty_folder));
+
+        // Clicking Show All & Hidden Files reveals the filtered entries.
+        rt.update(|s, _| {
+            s.appearance.language = crate::i18n::Language::En;
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "files-empty-show-all");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.folder_tree.show_all_files);
+        assert_eq!(rt.state.folder_tree.flat_rows.len(), 2);
+        assert!(rt.find("files-tree-list").is_some());
+
+        // Truly empty folder shows empty_folder with New Markdown File button only.
+        let truly_empty_dir = tempfile::tempdir().expect("empty tempdir");
+        rt.update(|s, _| {
+            s.folder_tree.show_all_files = false;
+            s.open_folder(truly_empty_dir.path());
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            assert!(s.apply_completed_folder_scans());
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.state.folder_tree.flat_rows.is_empty());
+        assert!(!rt.state.folder_tree.has_hidden_root_entries());
+        assert!(rt.find("files-empty").is_some());
+        assert!(rt.find("files-empty-show-all").is_none());
+        assert!(rt.find("files-empty-new-file").is_some());
+        let empty_tree = rt.accessibility_json().to_string();
+        assert!(empty_tree.contains(crate::i18n::EN.empty_folder));
+
+        // Clicking New Markdown File creates untitled.md and opens it.
+        click(&mut rt, "files-empty-new-file");
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            let _ = s.apply_completed_folder_scans();
+        });
+        rt.frame(1.0 / 60.0);
+        let created = truly_empty_dir.path().join("untitled.md");
+        assert!(created.exists());
+        assert_eq!(
+            rt.state.active_document().and_then(OpenDocument::path),
+            Some(created.as_path())
+        );
+    }
+
+    #[test]
     fn source_mode_auto_pair_wrap_skip_over_backspace_and_undo() {
         let mut rt = runtime_with_markdown("hello world");
         click(&mut rt, "mode-toggle");
@@ -41612,6 +41708,271 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             rt.state.active_document().and_then(OpenDocument::path),
             Some(created_path.as_path())
         );
+    }
+
+    #[test]
+    fn sidebar_root_error_renders_retry_and_open_folder_buttons_and_recovers() {
+        let parent = tempfile::tempdir().expect("parent tempdir");
+        let target = parent.path().join("recoverable-workspace");
+
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            s.appearance.language = crate::i18n::Language::En;
+            s.open_folder(&target);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            assert!(s.apply_completed_folder_scans());
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert!(rt.state.folder_tree.status_error.is_some());
+        assert!(rt.find("files-root-error").is_some());
+        assert!(rt.find("files-root-error-retry").is_some());
+        assert!(rt.find("files-root-error-open-folder").is_some());
+
+        // Create the missing folder and click Retry to recover inline.
+        std::fs::create_dir_all(&target).expect("create target");
+        std::fs::write(target.join("recovered.md"), "# Recovered\n").expect("write md");
+        click(&mut rt, "files-root-error-retry");
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            assert!(s.apply_completed_folder_scans());
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.state.folder_tree.status_error.is_none());
+        assert!(rt.find("files-root-error").is_none());
+        assert!(rt.find("files-tree-list").is_some());
+        assert_eq!(rt.state.folder_tree.flat_rows.len(), 1);
+        assert_eq!(rt.state.folder_tree.flat_rows[0].name, "recovered.md");
+    }
+
+    #[test]
+    fn outline_welcome_tab_shows_no_document_copy_and_links_tab_controls() {
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            s.appearance.language = crate::i18n::Language::En;
+            s.sidebar_mode = crate::folder_tree::SidebarMode::Outline;
+            s.sidebar_open = true;
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert!(rt.state.active_document().is_none());
+        let a11y = rt.accessibility_json();
+        let tree_en = a11y.to_string();
+        assert!(tree_en.contains(crate::i18n::EN.outline_no_document));
+        assert!(!tree_en.contains(crate::i18n::EN.no_headings));
+
+        let outline_tab =
+            find_a11y_node(&a11y, "sidebar-tab-outline").expect("sidebar-tab-outline");
+        assert_eq!(
+            outline_tab["controls"],
+            serde_json::json!(["outline-scroll"])
+        );
+
+        // Chinese Welcome tab shows ZH outline_no_document.
+        rt.update(|s, _| {
+            s.appearance.language = crate::i18n::Language::Zh;
+        });
+        rt.frame(1.0 / 60.0);
+        let tree_zh = rt.accessibility_json().to_string();
+        assert!(tree_zh.contains(crate::i18n::ZH.outline_no_document));
+        assert!(!tree_zh.contains(crate::i18n::ZH.no_headings));
+
+        // Document without headings still shows no_headings.
+        rt.update(|s, _| {
+            s.appearance.language = crate::i18n::Language::En;
+            let doc = OpenDocument::new(
+                "Just a paragraph without headings.\n".to_owned(),
+                DocumentOrigin::Untitled,
+            );
+            s.open_document_in_tab(doc);
+        });
+        rt.frame(1.0 / 60.0);
+        let tree_doc = rt.accessibility_json().to_string();
+        assert!(tree_doc.contains(crate::i18n::EN.no_headings));
+        assert!(!tree_doc.contains(crate::i18n::EN.outline_no_document));
+    }
+
+    #[test]
+    fn session_manifest_persists_and_restores_per_window_sidebar_state_sync_and_async() {
+        // 1. Legacy session.json without sidebar_open / pinned_folder_root deserializes cleanly.
+        let legacy_json = r#"{
+            "version": 1,
+            "clean_shutdown": true,
+            "windows": [
+                {
+                    "key": "main",
+                    "active": 0,
+                    "tabs": [{ "kind": "empty" }]
+                }
+            ]
+        }"#;
+        let legacy: crate::session::SessionManifest =
+            serde_json::from_str(legacy_json).expect("legacy manifest should deserialize");
+        assert_eq!(legacy.windows.len(), 1);
+        assert!(!legacy.windows[0].sidebar_open);
+        assert!(legacy.windows[0].pinned_folder_root.is_none());
+
+        // 2. Multi-window save & restore (both sync and async).
+        let base = tempfile::tempdir().expect("base tempdir");
+        let cfg_path = base.path().join("config.json");
+        let dir_a = base.path().join("workspace-a");
+        let dir_c = base.path().join("workspace-c");
+        let missing_dir = base.path().join("missing-workspace-b");
+        std::fs::create_dir_all(&dir_a).expect("create dir_a");
+        std::fs::create_dir_all(&dir_c).expect("create dir_c");
+        let doc_a = dir_a.join("a.md");
+        let doc_b = base.path().join("b.md");
+        let doc_c = dir_c.join("c.md");
+        std::fs::write(&doc_a, "# A\n").expect("write a");
+        std::fs::write(&doc_b, "# B\n").expect("write b");
+        std::fs::write(&doc_c, "# C\n").expect("write c");
+
+        // Seed 3 windows:
+        // - main: sidebar_open = true, pinned_folder_root = Some(dir_a)
+        // - win-2: sidebar_open = false, pinned_folder_root = Some(missing_dir)
+        // - win-3: sidebar_open = true, unpinned auto-synced root (must persist as None)
+        {
+            let mut seed = State::default();
+            seed.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            load_file(&mut seed, &doc_a);
+            seed.open_folder(&dir_a);
+            assert!(seed.sidebar_open);
+            assert!(seed.folder_tree.pinned);
+
+            let win2_tab = Tab::document(
+                seed.alloc_tab_id(),
+                OpenDocument::file("# B\n".to_owned(), doc_b.clone()),
+            );
+            seed.other_windows.insert(
+                "win-2".to_owned(),
+                crate::windows::WindowSlot::with_tabs_and_sidebar(
+                    vec![win2_tab],
+                    0,
+                    false,
+                    Some(missing_dir.clone()),
+                ),
+            );
+            seed.window_meta.insert(
+                "win-2".to_owned(),
+                crate::windows::WindowMeta {
+                    open: true,
+                    focus_seq: 2,
+                    ..Default::default()
+                },
+            );
+
+            let win3_tab = Tab::document(
+                seed.alloc_tab_id(),
+                OpenDocument::file("# C\n".to_owned(), doc_c.clone()),
+            );
+            let mut win3_slot =
+                crate::windows::WindowSlot::with_tabs_and_sidebar(vec![win3_tab], 0, true, None);
+            win3_slot.folder_tree.set_root(dir_c.clone(), false); // unpinned!
+            seed.other_windows.insert("win-3".to_owned(), win3_slot);
+            seed.window_meta.insert(
+                "win-3".to_owned(),
+                crate::windows::WindowMeta {
+                    open: true,
+                    focus_seq: 3,
+                    ..Default::default()
+                },
+            );
+
+            let manifest = seed.snapshot_session_manifest(true);
+            assert_eq!(manifest.windows.len(), 3);
+            assert!(manifest.windows[0].sidebar_open);
+            assert_eq!(manifest.windows[0].pinned_folder_root, Some(dir_a.clone()));
+            assert!(!manifest.windows[1].sidebar_open);
+            assert_eq!(
+                manifest.windows[1].pinned_folder_root,
+                Some(missing_dir.clone())
+            );
+            assert!(manifest.windows[2].sidebar_open);
+            assert!(
+                manifest.windows[2].pinned_folder_root.is_none(),
+                "unpinned auto-synced folder root must not be persisted"
+            );
+
+            seed.flush_clean_shutdown_session_sync();
+            seed.flush_config_sync();
+        }
+
+        let manifest_path = crate::session::session_manifest_path(&cfg_path);
+        let saved_manifest =
+            crate::session::load_session_manifest(&manifest_path).expect("saved manifest");
+
+        // 2a. Synchronous restore path.
+        {
+            let mut state = State::default();
+            state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            let mut tx = Tx::default();
+            state.restore_startup_session(&mut tx);
+            state.folder_scan_worker.flush();
+            assert!(state.apply_completed_folder_scans());
+
+            assert!(state.sidebar_open);
+            assert!(state.folder_tree.pinned);
+            assert_eq!(state.folder_tree.root, Some(dir_a.clone()));
+            assert!(state.folder_tree.status_error.is_none());
+            assert_eq!(state.folder_tree.flat_rows.len(), 1);
+            assert_eq!(state.folder_tree.flat_rows[0].name, "a.md");
+
+            let win2 = state.other_windows.get("win-2").expect("win-2 restored");
+            assert!(!win2.sidebar_open);
+            assert!(win2.folder_tree.pinned);
+            assert_eq!(win2.folder_tree.root, Some(missing_dir.clone()));
+            assert!(
+                win2.folder_tree.status_error.is_some(),
+                "missing pinned root must surface error instead of crashing"
+            );
+
+            let win3 = state.other_windows.get("win-3").expect("win-3 restored");
+            assert!(win3.sidebar_open);
+            assert!(!win3.folder_tree.pinned);
+        }
+
+        // Restore saved clean manifest before async test.
+        crate::session::save_session_manifest(&manifest_path, &saved_manifest)
+            .expect("rewrite saved manifest");
+
+        // 2b. Asynchronous restore path.
+        {
+            let mut state = State {
+                force_async_doc_io: true,
+                ..Default::default()
+            };
+            state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            let mut tx = Tx::default();
+            state.restore_startup_session(&mut tx);
+            state.startup_restore_worker.flush();
+            assert!(state.apply_completed_startup_restore(&mut tx));
+            state.folder_scan_worker.flush();
+            assert!(state.apply_completed_folder_scans());
+
+            assert!(state.sidebar_open);
+            assert!(state.folder_tree.pinned);
+            assert_eq!(state.folder_tree.root, Some(dir_a.clone()));
+            assert!(state.folder_tree.status_error.is_none());
+            assert_eq!(state.folder_tree.flat_rows.len(), 1);
+            assert_eq!(state.folder_tree.flat_rows[0].name, "a.md");
+
+            let win2 = state.other_windows.get("win-2").expect("win-2 restored");
+            assert!(!win2.sidebar_open);
+            assert!(win2.folder_tree.pinned);
+            assert_eq!(win2.folder_tree.root, Some(missing_dir.clone()));
+            assert!(win2.folder_tree.status_error.is_some());
+
+            let win3 = state.other_windows.get("win-3").expect("win-3 restored");
+            assert!(win3.sidebar_open);
+            assert!(!win3.folder_tree.pinned);
+        }
     }
 
     #[test]
