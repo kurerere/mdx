@@ -31,6 +31,8 @@ pub(crate) enum InlineFormat {
 struct CachedLinkOpen {
     raw_url: String,
     active_doc_path: Option<PathBuf>,
+    workspace_root: Option<PathBuf>,
+    link_index_rev: u64,
     error: Option<crate::document::LinkTargetError>,
 }
 
@@ -41,16 +43,18 @@ pub(crate) struct LinkPopoverState {
     pub(crate) range: Range<usize>,
     pub(crate) url_edit: TextEdit,
     pub(crate) has_existing_link: bool,
+    pub(crate) is_wikilink: bool,
     cached_can_open: RefCell<Option<CachedLinkOpen>>,
 }
 
 impl LinkPopoverState {
-    pub(crate) fn new(
+    pub(crate) fn new_with_wikilink(
         block_id: u64,
         table_cell: Option<(usize, usize)>,
         range: Range<usize>,
         url_edit: TextEdit,
         has_existing_link: bool,
+        is_wikilink: bool,
     ) -> Self {
         Self {
             block_id,
@@ -58,25 +62,58 @@ impl LinkPopoverState {
             range,
             url_edit,
             has_existing_link,
+            is_wikilink,
             cached_can_open: RefCell::new(None),
         }
     }
 
-    pub(crate) fn link_error(
+    pub(crate) fn effective_url(&self) -> String {
+        let trimmed = self.url_edit.text.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        if let Some(inner) = trimmed
+            .strip_prefix("[[")
+            .and_then(|s| s.strip_suffix("]]"))
+        {
+            return crate::rich_md::encode_wikilink_url(inner.trim());
+        }
+        if self.is_wikilink && !crate::wikilink::has_uri_scheme(trimmed) {
+            return crate::rich_md::encode_wikilink_url(trimmed);
+        }
+        trimmed.to_owned()
+    }
+
+    pub(crate) fn link_error_in_workspace(
         &self,
         active_doc_path: Option<&Path>,
+        workspace_root: Option<&Path>,
+        workspace_root_canonical: Option<&Path>,
+        workspace_notes: &[crate::wikilink::WorkspaceNote],
+        link_index_rev: u64,
     ) -> Option<crate::document::LinkTargetError> {
+        let effective = self.effective_url();
         if let Some(cached) = self.cached_can_open.borrow().as_ref()
-            && cached.raw_url == self.url_edit.text
+            && cached.raw_url == effective
             && cached.active_doc_path.as_deref() == active_doc_path
+            && cached.workspace_root.as_deref() == workspace_root
+            && cached.link_index_rev == link_index_rev
         {
             return cached.error.clone();
         }
-        let error =
-            crate::document::resolve_link_target_result(&self.url_edit.text, active_doc_path).err();
+        let error = crate::document::resolve_link_target_in_workspace_result(
+            &effective,
+            active_doc_path,
+            workspace_root,
+            workspace_root_canonical,
+            workspace_notes,
+        )
+        .err();
         *self.cached_can_open.borrow_mut() = Some(CachedLinkOpen {
-            raw_url: self.url_edit.text.clone(),
+            raw_url: effective,
             active_doc_path: active_doc_path.map(Path::to_path_buf),
+            workspace_root: workspace_root.map(Path::to_path_buf),
+            link_index_rev,
             error: error.clone(),
         });
         error
@@ -85,7 +122,8 @@ impl LinkPopoverState {
     #[cfg(test)]
     #[allow(dead_code)]
     pub(crate) fn can_open(&self, active_doc_path: Option<&Path>) -> bool {
-        self.link_error(active_doc_path).is_none()
+        self.link_error_in_workspace(active_doc_path, None, None, &[], 0)
+            .is_none()
     }
 }
 
@@ -1402,7 +1440,13 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             },
         );
 
-        let link_error = lp.link_error(doc.path());
+        let link_error = lp.link_error_in_workspace(
+            doc.path(),
+            s.folder_tree.root.as_deref(),
+            s.folder_tree.root_canonical.as_deref(),
+            &s.folder_tree.link_index.notes,
+            s.folder_tree.link_index.rev,
+        );
         let can_open = link_error.is_none();
         let mut open_row = crate::ui::scaled_row_height(row().key("link-open"), k, 26.0, 3.0)
             .px(8.0)
@@ -1425,7 +1469,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                 let url = s
                     .active_document()
                     .and_then(|doc| doc.link_popover.as_ref())
-                    .map(|lp| lp.url_edit.text.trim().to_owned());
+                    .map(LinkPopoverState::effective_url);
                 if let Some(url) = url {
                     let _ = crate::document::open_link(s, &url, tx);
                 }
