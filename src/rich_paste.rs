@@ -765,6 +765,7 @@ pub(crate) fn parse_html_to_blocks(html: &str, next_id: &mut u64) -> Vec<EditorB
         if quote_depth > 0 {
             return RichBlockKind::Quote {
                 heading: active_heading,
+                alert: None,
             };
         }
         if let Some(h) = active_heading {

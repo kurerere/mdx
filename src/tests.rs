@@ -18185,7 +18185,11 @@ let c = 3;
             assert_eq!(RichBlockKind::Heading(5).a11y_label(lang), t.heading5);
             assert_eq!(RichBlockKind::Heading(6).a11y_label(lang), t.heading6);
 
-            let quote_h2 = RichBlockKind::Quote { heading: Some(2) }.a11y_label(lang);
+            let quote_h2 = RichBlockKind::Quote {
+                heading: Some(2),
+                alert: None,
+            }
+            .a11y_label(lang);
             assert!(quote_h2.contains(t.slash_quote));
             assert!(quote_h2.contains(t.slash_heading2));
 
@@ -37672,6 +37676,62 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn gfm_alert_palette_meets_wcag_aa_contrast_in_light_and_dark_themes() {
+        let srgb_to_linear = |c: f32| -> f32 {
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let lum = |c: rune::Color| -> f32 {
+            0.2126 * srgb_to_linear(c.r)
+                + 0.7152 * srgb_to_linear(c.g)
+                + 0.0722 * srgb_to_linear(c.b)
+        };
+        let blend_over = |fg: rune::Color, bg: rune::Color| -> rune::Color {
+            let a = fg.a;
+            rune::Color {
+                r: fg.r * a + bg.r * (1.0 - a),
+                g: fg.g * a + bg.g * (1.0 - a),
+                b: fg.b * a + bg.b * (1.0 - a),
+                a: 1.0,
+            }
+        };
+        let contrast = |a: rune::Color, b: rune::Color| -> f32 {
+            let la = lum(a);
+            let lb = lum(b);
+            let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+            (hi + 0.05) / (lo + 0.05)
+        };
+
+        for dark in [false, true] {
+            let k = crate::ui::kit(dark);
+            let canvas = k.c.page;
+            for alert in [
+                crate::rich_md::AlertKind::Note,
+                crate::rich_md::AlertKind::Tip,
+                crate::rich_md::AlertKind::Important,
+                crate::rich_md::AlertKind::Warning,
+                crate::rich_md::AlertKind::Caution,
+            ] {
+                let (_accent, bg, title_fg) = crate::ui::preview::alert_palette(alert, &k);
+                let effective_bg = blend_over(bg, canvas);
+                let title_ratio = contrast(title_fg, effective_bg);
+                assert!(
+                    title_ratio >= 4.5,
+                    "alert {alert:?} (dark={dark}) title contrast {title_ratio:.2}:1 must be >= 4.5:1"
+                );
+                let body_ratio = contrast(k.c.text_base, effective_bg);
+                assert!(
+                    body_ratio >= 4.5,
+                    "alert {alert:?} (dark={dark}) body contrast {body_ratio:.2}:1 must be >= 4.5:1"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn sidebar_mode_serialization_backward_compatible() {
         use crate::folder_tree::SidebarMode;
         assert_eq!(
@@ -38063,6 +38123,64 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             assert!(!doc.split_preview_dirty);
             assert!(doc.split_preview_debounce_at.is_none());
             assert!(doc.blocks.to_markdown().contains("Debounced Heading"));
+        }
+    }
+
+    #[test]
+    fn apply_slash_command_converts_paragraph_to_gfm_alert_and_focuses_body() {
+        for (cmd, expected_alert, expected_marker) in [
+            (
+                crate::slash::SlashCommand::AlertNote,
+                crate::rich_md::AlertKind::Note,
+                "> [!NOTE]",
+            ),
+            (
+                crate::slash::SlashCommand::AlertTip,
+                crate::rich_md::AlertKind::Tip,
+                "> [!TIP]",
+            ),
+            (
+                crate::slash::SlashCommand::AlertImportant,
+                crate::rich_md::AlertKind::Important,
+                "> [!IMPORTANT]",
+            ),
+            (
+                crate::slash::SlashCommand::AlertWarning,
+                crate::rich_md::AlertKind::Warning,
+                "> [!WARNING]",
+            ),
+            (
+                crate::slash::SlashCommand::AlertCaution,
+                crate::rich_md::AlertKind::Caution,
+                "> [!CAUTION]",
+            ),
+        ] {
+            let mut rt = runtime_with_markdown("/alert");
+            let first_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+            rt.update(|s, tx| {
+                let doc = s.active_document_mut().unwrap();
+                doc.apply_slash_command(first_id, cmd, Language::En, tx);
+            });
+            rt.frame(0.001);
+
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.focused_block, Some(first_id));
+            let kind = doc.blocks.with_block(0, doc.focused_block, |b| match b {
+                EditorBlock::Rich { kind, .. } => *kind,
+                other => panic!("expected rich block, got {other:?}"),
+            });
+            assert_eq!(
+                kind,
+                Some(RichBlockKind::Quote {
+                    heading: None,
+                    alert: Some(expected_alert),
+                })
+            );
+            assert!(
+                doc.markdown_text().starts_with(expected_marker),
+                "expected markdown to start with {expected_marker}, got {:?}",
+                doc.markdown_text()
+            );
         }
     }
 
@@ -40530,7 +40648,11 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         });
         doc.blocks.with_block(8, doc.focused_block, |b| match b {
             EditorBlock::Rich {
-                kind: RichBlockKind::Quote { heading: None },
+                kind:
+                    RichBlockKind::Quote {
+                        heading: None,
+                        alert: None,
+                    },
                 edit,
                 ..
             } => {
@@ -40902,7 +41024,11 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         });
         doc.blocks.with_block(4, doc.focused_block, |b| match b {
             EditorBlock::Rich {
-                kind: RichBlockKind::Quote { heading: None },
+                kind:
+                    RichBlockKind::Quote {
+                        heading: None,
+                        alert: None,
+                    },
                 edit,
                 ..
             } => {

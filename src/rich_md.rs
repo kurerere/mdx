@@ -3,7 +3,9 @@ use std::collections::{BTreeMap, HashMap};
 #[cfg(test)]
 use std::ops::Range;
 
-use pulldown_cmark::{BrokenLink, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    BlockQuoteKind, BrokenLink, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd,
+};
 #[cfg(test)]
 use pulldown_cmark::{CodeBlockKind, MetadataBlockKind};
 use rune::{Block, MAX_LIST_LEVEL, Mark, MarkRange, TextEdit};
@@ -19,20 +21,96 @@ use crate::table::parse_gfm_table;
 use crate::table::{TableEditState, serialize_gfm_table};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AlertKind {
+    Note,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+}
+
+impl AlertKind {
+    pub(crate) fn from_cmark(kind: BlockQuoteKind) -> Self {
+        match kind {
+            BlockQuoteKind::Note => Self::Note,
+            BlockQuoteKind::Tip => Self::Tip,
+            BlockQuoteKind::Important => Self::Important,
+            BlockQuoteKind::Warning => Self::Warning,
+            BlockQuoteKind::Caution => Self::Caution,
+        }
+    }
+
+    pub(crate) fn marker(self) -> &'static str {
+        match self {
+            Self::Note => "NOTE",
+            Self::Tip => "TIP",
+            Self::Important => "IMPORTANT",
+            Self::Warning => "WARNING",
+            Self::Caution => "CAUTION",
+        }
+    }
+
+    pub(crate) fn css_slug(self) -> &'static str {
+        match self {
+            Self::Note => "note",
+            Self::Tip => "tip",
+            Self::Important => "important",
+            Self::Warning => "warning",
+            Self::Caution => "caution",
+        }
+    }
+
+    pub(crate) fn label(self, lang: Language) -> &'static str {
+        let t = strings(lang);
+        match self {
+            Self::Note => t.alert_note,
+            Self::Tip => t.alert_tip,
+            Self::Important => t.alert_important,
+            Self::Warning => t.alert_warning,
+            Self::Caution => t.alert_caution,
+        }
+    }
+
+    pub(crate) fn badge(self) -> &'static str {
+        match self {
+            Self::Note => "i",
+            Self::Tip => "✦",
+            Self::Important => "!",
+            Self::Warning => "△",
+            Self::Caution => "⊘",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RichBlockKind {
     Paragraph,
     Heading(u8),
-    Quote { heading: Option<u8> },
-    Bullet { level: u8, heading: Option<u8> },
-    Numbered { level: u8, heading: Option<u8> },
-    Task { level: u8, checked: bool },
+    Quote {
+        heading: Option<u8>,
+        alert: Option<AlertKind>,
+    },
+    Bullet {
+        level: u8,
+        heading: Option<u8>,
+    },
+    Numbered {
+        level: u8,
+        heading: Option<u8>,
+    },
+    Task {
+        level: u8,
+        checked: bool,
+    },
 }
 
 impl RichBlockKind {
     pub(crate) fn heading_level(self) -> Option<u8> {
         match self {
             Self::Heading(h)
-            | Self::Quote { heading: Some(h) }
+            | Self::Quote {
+                heading: Some(h), ..
+            }
             | Self::Bullet {
                 heading: Some(h), ..
             }
@@ -47,11 +125,21 @@ impl RichBlockKind {
         matches!(self, Self::Quote { .. })
     }
 
+    pub(crate) fn alert_kind(self) -> Option<AlertKind> {
+        match self {
+            Self::Quote { alert, .. } => alert,
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_numbered(self) -> bool {
         matches!(self, Self::Numbered { .. })
     }
 
     pub(crate) fn badge(self) -> &'static str {
+        if let Some(alert) = self.alert_kind() {
+            return alert.badge();
+        }
         if let Some(h) = self.heading_level() {
             return match h {
                 1 => "H1",
@@ -77,10 +165,28 @@ impl RichBlockKind {
         match self {
             Self::Paragraph => Cow::Borrowed(t.slash_paragraph),
             Self::Heading(h) => Cow::Borrowed(heading_level_label(lang, h.clamp(1, 6))),
-            Self::Quote { heading: None } => Cow::Borrowed(t.slash_quote),
-            Self::Quote { heading: Some(h) } => Cow::Owned(nested_block_heading(
+            Self::Quote {
+                heading: None,
+                alert: None,
+            } => Cow::Borrowed(t.slash_quote),
+            Self::Quote {
+                heading: Some(h),
+                alert: None,
+            } => Cow::Owned(nested_block_heading(
                 lang,
                 t.slash_quote,
+                heading_level_label(lang, h.clamp(1, 6)),
+            )),
+            Self::Quote {
+                heading: None,
+                alert: Some(alert),
+            } => Cow::Borrowed(alert.label(lang)),
+            Self::Quote {
+                heading: Some(h),
+                alert: Some(alert),
+            } => Cow::Owned(nested_block_heading(
+                lang,
+                alert.label(lang),
                 heading_level_label(lang, h.clamp(1, 6)),
             )),
             Self::Bullet {
@@ -195,7 +301,7 @@ impl RichBlockKind {
                 Some(h) => Self::Heading(h),
                 None => Self::Paragraph,
             },
-            Self::Quote { .. } => Self::Quote { heading },
+            Self::Quote { alert, .. } => Self::Quote { heading, alert },
             Self::Bullet { level, .. } => Self::Bullet { level, heading },
             Self::Numbered { level, .. } => Self::Numbered { level, heading },
             Self::Task { .. } => self,
@@ -204,7 +310,9 @@ impl RichBlockKind {
 
     pub(crate) fn strip_container(self) -> Self {
         match self {
-            Self::Quote { heading: Some(h) }
+            Self::Quote {
+                heading: Some(h), ..
+            }
             | Self::Bullet {
                 heading: Some(h), ..
             }
@@ -219,12 +327,14 @@ impl RichBlockKind {
         match (self, target) {
             (Self::Paragraph, Self::Paragraph) => true,
             (Self::Heading(a), Self::Heading(b)) => a == b,
-            (Self::Quote { .. }, Self::Quote { .. }) => true,
+            (Self::Quote { alert: a, .. }, Self::Quote { alert: b, .. }) => a == b,
             (Self::Bullet { .. }, Self::Bullet { .. }) => true,
             (Self::Numbered { .. }, Self::Numbered { .. }) => true,
             (Self::Task { .. }, Self::Task { .. }) => true,
             (
-                Self::Quote { heading: Some(h) }
+                Self::Quote {
+                    heading: Some(h), ..
+                }
                 | Self::Bullet {
                     heading: Some(h), ..
                 }
@@ -246,8 +356,9 @@ impl RichBlockKind {
                 }
                 _ => Self::Heading(h),
             },
-            Self::Quote { .. } => Self::Quote {
+            Self::Quote { alert, .. } => Self::Quote {
                 heading: self.heading_level(),
+                alert,
             },
             Self::Bullet { .. } => Self::Bullet {
                 level: self.list_level().unwrap_or(0),
@@ -270,8 +381,15 @@ impl RichBlockKind {
             Self::Heading(2) => (26.0, 10.0),
             Self::Heading(_) => (18.0, 8.0),
             Self::Paragraph => (0.0, 10.0),
-            Self::Quote { heading: None } => (10.0, 12.0),
-            Self::Quote { heading: Some(_) } => (12.0, 12.0),
+            Self::Quote { alert: Some(_), .. } => (12.0, 14.0),
+            Self::Quote {
+                heading: None,
+                alert: None,
+            } => (10.0, 12.0),
+            Self::Quote {
+                heading: Some(_),
+                alert: None,
+            } => (12.0, 12.0),
             Self::Bullet { heading: None, .. }
             | Self::Numbered { heading: None, .. }
             | Self::Task { .. } => (3.0, 4.0),
@@ -661,6 +779,7 @@ pub(crate) fn markdown_options() -> Options {
         | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
         | Options::ENABLE_MATH
         | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_GFM
         | Options::ENABLE_WIKILINKS
 }
 
@@ -1373,7 +1492,7 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
 
     let mut depth = 0usize;
     let mut top_start: Option<usize> = None;
-    let mut quote_depth = 0usize;
+    let mut quote_stack: Vec<(Option<AlertKind>, bool)> = Vec::new();
     let mut list_stack: Vec<ListLevelCtx> = Vec::new();
 
     let mut in_text_container: Option<RichBlockKind> = None;
@@ -1533,7 +1652,7 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                 depth += 1;
 
                 match tag {
-                    Tag::BlockQuote(_) => {
+                    Tag::BlockQuote(bq_kind) => {
                         if let Some(pending_kind) = in_text_container.take()
                             && !cur_text.is_empty()
                         {
@@ -1546,7 +1665,7 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                                 &mut alloc_id,
                             );
                         }
-                        quote_depth += 1;
+                        quote_stack.push((bq_kind.map(AlertKind::from_cmark), false));
                     }
                     Tag::List(first_num) => {
                         if let Some(pending_kind) = in_text_container.take()
@@ -1593,8 +1712,12 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                                     heading: Some(h),
                                 }
                             }
-                        } else if quote_depth > 0 {
-                            RichBlockKind::Quote { heading: Some(h) }
+                        } else if let Some((alert, emitted)) = quote_stack.last_mut() {
+                            *emitted = true;
+                            RichBlockKind::Quote {
+                                heading: Some(h),
+                                alert: *alert,
+                            }
                         } else {
                             RichBlockKind::Heading(h)
                         };
@@ -1628,8 +1751,12 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                                     heading: None,
                                 }
                             }
-                        } else if quote_depth > 0 {
-                            RichBlockKind::Quote { heading: None }
+                        } else if let Some((alert, emitted)) = quote_stack.last_mut() {
+                            *emitted = true;
+                            RichBlockKind::Quote {
+                                heading: None,
+                                alert: *alert,
+                            }
                         } else {
                             RichBlockKind::Paragraph
                         };
@@ -1932,7 +2059,16 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                         list_stack.pop();
                     }
                     TagEnd::BlockQuote(_) => {
-                        quote_depth = quote_depth.saturating_sub(1);
+                        if let Some((Some(alert), false)) = quote_stack.pop() {
+                            blocks.push(EditorBlock::Rich {
+                                id: alloc_id(),
+                                kind: RichBlockKind::Quote {
+                                    heading: None,
+                                    alert: Some(alert),
+                                },
+                                edit: new_rich_edit("", Vec::new()),
+                            });
+                        }
                     }
                     _ => {}
                 }
@@ -2250,7 +2386,10 @@ fn write_rich_block_markdown<W: std::fmt::Write>(
             write_heading_hashes(out, Some(lvl))?;
             out.write_str(&inline)
         }
-        RichBlockKind::Quote { heading } => {
+        RichBlockKind::Quote { heading, alert } => {
+            if let Some(alert_kind) = alert {
+                writeln!(out, "> [!{}]", alert_kind.marker())?;
+            }
             for (line_idx, line) in inline.split('\n').enumerate() {
                 if line_idx > 0 {
                     out.write_char('\n')?;
@@ -2526,7 +2665,7 @@ fn apply_block_input_rule_once(kind: &mut RichBlockKind, edit: &mut TextEdit) ->
             *kind,
             RichBlockKind::Bullet { heading: None, .. }
                 | RichBlockKind::Numbered { heading: None, .. }
-                | RichBlockKind::Quote { heading: None }
+                | RichBlockKind::Quote { heading: None, .. }
         )
     {
         let hashes = text.bytes().take_while(|&b| b == b'#').count();
@@ -2540,7 +2679,10 @@ fn apply_block_input_rule_once(kind: &mut RichBlockKind, edit: &mut TextEdit) ->
     if matches!(*kind, RichBlockKind::Paragraph | RichBlockKind::Heading(_)) {
         let heading = kind.heading_level();
         if text.starts_with("> ") {
-            *kind = RichBlockKind::Quote { heading };
+            *kind = RichBlockKind::Quote {
+                heading,
+                alert: None,
+            };
             shift_edit_prefix(edit, 2);
             return true;
         }
@@ -2716,7 +2858,10 @@ mod tests {
         assert!(blocks.iter().any(|b| matches!(
             b,
             EditorBlock::Rich {
-                kind: RichBlockKind::Quote { heading: None },
+                kind: RichBlockKind::Quote {
+                    heading: None,
+                    alert: None,
+                },
                 ..
             }
         )));
@@ -2814,7 +2959,13 @@ mod tests {
         let mut quote_kind = RichBlockKind::Heading(2);
         let mut quote_edit = new_rich_edit("> Quoted", Vec::new());
         assert!(apply_block_input_rule(&mut quote_kind, &mut quote_edit));
-        assert_eq!(quote_kind, RichBlockKind::Quote { heading: Some(2) });
+        assert_eq!(
+            quote_kind,
+            RichBlockKind::Quote {
+                heading: Some(2),
+                alert: None,
+            }
+        );
 
         // `[ ] ` inside heading or numbered list must NOT overwrite the block into a Task.
         let mut guarded_kind = RichBlockKind::Heading(2);
@@ -3566,5 +3717,83 @@ mod tests {
             "BENCH GFM table 200x10 cells: slow_cells={slow_cells_elapsed:?} fast_cells={fast_cells_elapsed:?} speedup={:.1}x parse_gfm_table={table_elapsed:?}",
             slow_cells_elapsed.as_secs_f64() / fast_cells_elapsed.as_secs_f64().max(1e-9)
         );
+    }
+
+    #[test]
+    fn markdown_options_enables_gfm() {
+        assert!(markdown_options().contains(Options::ENABLE_GFM));
+    }
+
+    #[test]
+    fn gfm_alerts_parse_and_roundtrip_all_five_types() {
+        let md = concat!(
+            "> [!NOTE]\n> Useful information.\n\n",
+            "> [!TIP]\n> Helpful advice.\n\n",
+            "> [!IMPORTANT]\n> Key information.\n\n",
+            "> [!WARNING]\n> Urgent info.\n> Second line.\n\n",
+            "> [!CAUTION]\n> Advises about risks.\n\n",
+            "> Plain quote stays plain.\n",
+        );
+
+        let mut next_id = 1u64;
+        let (blocks, ref_defs) = markdown_to_blocks(md, &mut next_id);
+        assert_eq!(blocks.len(), 6);
+
+        let expected = [
+            (Some(AlertKind::Note), "Useful information."),
+            (Some(AlertKind::Tip), "Helpful advice."),
+            (Some(AlertKind::Important), "Key information."),
+            (Some(AlertKind::Warning), "Urgent info.\nSecond line."),
+            (Some(AlertKind::Caution), "Advises about risks."),
+            (None, "Plain quote stays plain."),
+        ];
+
+        for (block, (expected_alert, expected_text)) in blocks.iter().zip(expected) {
+            match block {
+                EditorBlock::Rich { kind, edit, .. } => {
+                    assert_eq!(
+                        *kind,
+                        RichBlockKind::Quote {
+                            heading: None,
+                            alert: expected_alert,
+                        }
+                    );
+                    assert_eq!(edit.text, expected_text);
+                    if let Some(alert) = expected_alert {
+                        assert_eq!(kind.a11y_label(Language::En), alert.label(Language::En));
+                        assert_eq!(kind.a11y_label(Language::Zh), alert.label(Language::Zh));
+                    }
+                }
+                other => panic!("expected rich quote block, got {other:?}"),
+            }
+        }
+
+        let serialized = blocks_to_markdown(&blocks, &ref_defs);
+        assert!(serialized.contains("> [!NOTE]\n> Useful information."));
+        assert!(serialized.contains("> [!TIP]\n> Helpful advice."));
+        assert!(serialized.contains("> [!IMPORTANT]\n> Key information."));
+        assert!(serialized.contains("> [!WARNING]\n> Urgent info.\n> Second line."));
+        assert!(serialized.contains("> [!CAUTION]\n> Advises about risks."));
+        assert!(serialized.contains("> Plain quote stays plain."));
+
+        let mut next_id_2 = 100u64;
+        let (reparsed, _) = markdown_to_blocks(&serialized, &mut next_id_2);
+        assert_eq!(reparsed.len(), blocks.len());
+        for (orig, again) in blocks.iter().zip(reparsed.iter()) {
+            match (orig, again) {
+                (
+                    EditorBlock::Rich {
+                        kind: k1, edit: e1, ..
+                    },
+                    EditorBlock::Rich {
+                        kind: k2, edit: e2, ..
+                    },
+                ) => {
+                    assert_eq!(k1, k2);
+                    assert_eq!(e1.text, e2.text);
+                }
+                _ => panic!("mismatched block kinds after roundtrip"),
+            }
+        }
     }
 }

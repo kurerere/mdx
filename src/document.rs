@@ -6796,7 +6796,30 @@ impl OpenDocument {
                         level: 0,
                         checked: false,
                     },
-                    SlashCommand::Quote => RichBlockKind::Quote { heading: None },
+                    SlashCommand::Quote => RichBlockKind::Quote {
+                        heading: None,
+                        alert: None,
+                    },
+                    SlashCommand::AlertNote => RichBlockKind::Quote {
+                        heading: None,
+                        alert: Some(crate::rich_md::AlertKind::Note),
+                    },
+                    SlashCommand::AlertTip => RichBlockKind::Quote {
+                        heading: None,
+                        alert: Some(crate::rich_md::AlertKind::Tip),
+                    },
+                    SlashCommand::AlertImportant => RichBlockKind::Quote {
+                        heading: None,
+                        alert: Some(crate::rich_md::AlertKind::Important),
+                    },
+                    SlashCommand::AlertWarning => RichBlockKind::Quote {
+                        heading: None,
+                        alert: Some(crate::rich_md::AlertKind::Warning),
+                    },
+                    SlashCommand::AlertCaution => RichBlockKind::Quote {
+                        heading: None,
+                        alert: Some(crate::rich_md::AlertKind::Caution),
+                    },
                     SlashCommand::CodeBlock
                     | SlashCommand::Mermaid
                     | SlashCommand::MathBlock

@@ -1355,7 +1355,14 @@ const BLOCK_TYPE_CHOICES: &[(&str, &str, RichBlockKind)] = &[
             checked: false,
         },
     ),
-    ("quote", "❝", RichBlockKind::Quote { heading: None }),
+    (
+        "quote",
+        "❝",
+        RichBlockKind::Quote {
+            heading: None,
+            alert: None,
+        },
+    ),
 ];
 
 pub(crate) fn format_block_choice_key_for_kind(rich_kind: RichBlockKind) -> &'static str {
