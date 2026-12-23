@@ -79,6 +79,8 @@ jobs:
         run: cargo fmt --check
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Clippy (release)
+        run: cargo clippy --release --locked --bins -- -D warnings
       - name: Test
         run: cargo test --locked
 
@@ -100,6 +102,8 @@ jobs:
           cache-on-failure: false
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Clippy (release)
+        run: cargo clippy --release --locked --bins -- -D warnings
       - name: Test
         run: cargo test --locked
 
@@ -121,5 +125,7 @@ jobs:
           cache-on-failure: false
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Clippy (release)
+        run: cargo clippy --release --locked --bins -- -D warnings
       - name: Test
         run: cargo test --locked

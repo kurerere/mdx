@@ -13944,7 +13944,8 @@ let c = 3;
                 .errors
                 .items()
                 .last()
-                .and_then(|item| item.error.detail()),
+                .and_then(|item| item.error.detail())
+                .as_deref(),
             Some("Document load failed")
         );
         assert_eq!(rt.state.last_persisted_config, initial_persisted);
@@ -14018,7 +14019,8 @@ let c = 3;
                 .errors
                 .items()
                 .last()
-                .and_then(|item| item.error.detail()),
+                .and_then(|item| item.error.detail())
+                .as_deref(),
             Some("Document load failed")
         );
         let saved = settings::load_config_from(&cfg_path)
@@ -14197,6 +14199,218 @@ let c = 3;
             "expected En unreadable warning, got {:?}",
             bar_en.label
         );
+    }
+
+    #[test]
+    fn export_error_headlines_omit_raw_diagnostics_and_english_leaks() {
+        let path = PathBuf::from("/tmp/report.pdf");
+        let io_err = crate::error::AppError::export_document(
+            path.clone(),
+            crate::export::ExportFormat::Pdf,
+            crate::export::ExportError::Io("Permission denied (os error 13)".to_owned()),
+            None,
+            1,
+        );
+        let launch_err = crate::error::AppError::export_document(
+            path.clone(),
+            crate::export::ExportFormat::Pdf,
+            crate::export::ExportError::BrowserLaunch("No such file or directory".to_owned()),
+            None,
+            1,
+        );
+        let failed_stderr_err = crate::error::AppError::export_document(
+            path.clone(),
+            crate::export::ExportFormat::Pdf,
+            crate::export::ExportError::BrowserFailed {
+                code: Some(1),
+                stderr: "ERROR:gpu_process_host.cc(991) crash".to_owned(),
+            },
+            None,
+            1,
+        );
+        let failed_code_only_err = crate::error::AppError::export_document(
+            path.clone(),
+            crate::export::ExportFormat::Pdf,
+            crate::export::ExportError::BrowserFailed {
+                code: Some(42),
+                stderr: String::new(),
+            },
+            None,
+            1,
+        );
+        let failed_unknown_err = crate::error::AppError::export_document(
+            path,
+            crate::export::ExportFormat::Pdf,
+            crate::export::ExportError::BrowserFailed {
+                code: None,
+                stderr: String::new(),
+            },
+            None,
+            1,
+        );
+
+        for lang in [Language::Zh, Language::En] {
+            let io_msg = crate::i18n::app_error_message(lang, &io_err);
+            assert!(io_msg.contains("report.pdf"), "got {io_msg:?}");
+            assert!(!io_msg.contains("Permission denied"), "got {io_msg:?}");
+            assert!(!io_msg.contains("os error"), "got {io_msg:?}");
+
+            let launch_msg = crate::i18n::app_error_message(lang, &launch_err);
+            assert!(!launch_msg.contains("No such file"), "got {launch_msg:?}");
+
+            for err in [
+                &failed_stderr_err,
+                &failed_code_only_err,
+                &failed_unknown_err,
+            ] {
+                let msg = crate::i18n::app_error_message(lang, err);
+                assert!(!msg.contains("gpu_process_host"), "got {msg:?}");
+                assert!(!msg.contains("exit code"), "got {msg:?}");
+                assert!(!msg.contains("unknown error"), "got {msg:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn export_browser_failed_detail_falls_back_to_exit_code_or_none() {
+        let path = PathBuf::from("/tmp/report.pdf");
+
+        let with_stderr = crate::error::AppError::export_document(
+            path.clone(),
+            crate::export::ExportFormat::Pdf,
+            crate::export::ExportError::BrowserFailed {
+                code: Some(1),
+                stderr: "  headless chrome stderr  \n".to_owned(),
+            },
+            None,
+            1,
+        );
+        assert_eq!(
+            with_stderr.detail().as_deref(),
+            Some("headless chrome stderr")
+        );
+
+        let code_only = crate::error::AppError::export_document(
+            path.clone(),
+            crate::export::ExportFormat::Pdf,
+            crate::export::ExportError::BrowserFailed {
+                code: Some(7),
+                stderr: "   ".to_owned(),
+            },
+            None,
+            1,
+        );
+        assert_eq!(code_only.detail().as_deref(), Some("exit code 7"));
+
+        let empty_and_no_code = crate::error::AppError::export_document(
+            path,
+            crate::export::ExportFormat::Pdf,
+            crate::export::ExportError::BrowserFailed {
+                code: None,
+                stderr: " \n\t ".to_owned(),
+            },
+            None,
+            1,
+        );
+        assert_eq!(empty_and_no_code.detail().as_deref(), None);
+    }
+
+    #[test]
+    fn config_alert_bar_moves_raw_error_into_expandable_details_with_copy_and_reset() {
+        let mut rt = runtime();
+        let cb = rune::clipboard::memory();
+        rt.use_clipboard(&cb);
+
+        let raw_save_err = "Permission denied (os error 13)";
+        rt.update(|s, _| {
+            s.appearance.language = Language::Zh;
+            s.set_config_alert(Some(ConfigAlert::SaveFailed {
+                error: raw_save_err.to_owned(),
+            }));
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let bar_zh = element_info(&rt, "config-alert-bar");
+        let headline_zh = bar_zh.label.as_deref().unwrap_or("");
+        assert!(headline_zh.contains("无法保存设置"), "got {headline_zh:?}");
+        assert!(
+            !headline_zh.contains("Permission denied") && !headline_zh.contains("os error"),
+            "raw error must not appear in primary headline: {headline_zh:?}"
+        );
+        assert!(rt.find("config-alert-retry").is_some());
+        assert!(rt.find("config-alert-dismiss").is_some());
+        assert!(rt.find("config-alert-details").is_some());
+        assert!(rt.find("config-alert-copy-details").is_none());
+        assert!(rt.find("config-alert-detail-text").is_none());
+
+        // Expanding details shows the monospace detail text and Copy Details button.
+        click(&mut rt, "config-alert-details");
+        assert!(rt.state.config_alert_details_expanded);
+        assert!(rt.find("config-alert-detail-text").is_some());
+        assert!(rt.find("config-alert-copy-details").is_some());
+
+        // Clicking Copy Details copies the raw diagnostic string.
+        click(&mut rt, "config-alert-copy-details");
+        assert_eq!(cb.text().as_deref().map(String::as_str), Some(raw_save_err));
+
+        // Replacing config_alert resets details_expanded back to false and keeps backup_path.
+        let backup = PathBuf::from("/tmp/config.corrupt-123.json");
+        let raw_parse_err = "expected value at line 1 column 2";
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.set_config_alert(Some(ConfigAlert::StartupLoadFailed {
+                issue: ConfigLoadIssue::Corrupt,
+                error: raw_parse_err.to_owned(),
+                backup_path: Some(backup.clone()),
+            }));
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(!rt.state.config_alert_details_expanded);
+        assert!(rt.find("config-alert-detail-text").is_none());
+        assert!(rt.find("config-alert-copy-details").is_none());
+        assert!(rt.find("config-alert-details").is_some());
+        assert!(rt.find("config-alert-retry").is_none());
+
+        let bar_en = element_info(&rt, "config-alert-bar");
+        let headline_en = bar_en.label.as_deref().unwrap_or("");
+        assert!(
+            headline_en.contains("Settings file was corrupted")
+                && headline_en.contains(&backup.display().to_string()),
+            "expected En corrupt warning with backup path, got {headline_en:?}"
+        );
+        assert!(
+            !headline_en.contains("expected value"),
+            "raw JSON error must not appear in primary headline: {headline_en:?}"
+        );
+
+        // Expand then dismiss resets details_expanded.
+        click(&mut rt, "config-alert-details");
+        assert!(rt.state.config_alert_details_expanded);
+        click(&mut rt, "config-alert-dismiss");
+        assert!(rt.state.config_alert.is_none());
+        assert!(!rt.state.config_alert_details_expanded);
+    }
+
+    #[test]
+    fn config_alert_bar_omits_details_button_when_error_is_blank() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.set_config_alert(Some(ConfigAlert::SaveFailed {
+                error: "   \n\t  ".to_owned(),
+            }));
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.find("config-alert-bar").is_some());
+        assert!(rt.find("config-alert-retry").is_some());
+        assert!(rt.find("config-alert-dismiss").is_some());
+        assert!(rt.find("config-alert-details").is_none());
+        assert!(rt.find("config-alert-copy-details").is_none());
+        assert!(rt.find("config-alert-detail-text").is_none());
     }
 
     #[test]
@@ -15416,7 +15630,9 @@ let c = 3;
                 PreparedReloadBody::Preview { text_scale, .. } => {
                     assert!((text_scale - 1.0).abs() < 1e-6);
                 }
-                PreparedReloadBody::Source { .. } => panic!("expected preview reload"),
+                PreparedReloadBody::Source { .. } | PreparedReloadBody::Split { .. } => {
+                    panic!("expected preview reload")
+                }
             }
         }
 
@@ -17469,10 +17685,10 @@ let c = 3;
             });
             s.tabs = vec![Tab::document(1, doc)];
             s.active = 0;
-            s.export_notice = Some(crate::export::ExportNotice {
-                message: "Exported HTML document to /Users/example/Documents/projects/quarterly-accessibility-report.html successfully.".to_owned(),
-                open_path: None,
-            });
+            s.export_notice = Some(crate::export::ExportNotice::completed(
+                "Exported HTML document to /Users/example/Documents/projects/quarterly-accessibility-report.html successfully.".to_owned(),
+                None,
+            ));
             s.config_alert = Some(ConfigAlert::SaveFailed {
                 error: "Permission denied while persisting configuration file to disk path".to_owned(),
             });
@@ -29086,9 +29302,10 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             .as_ref()
             .expect("export notice shown after HTML export");
         assert!(notice.message.contains("sample.html"));
-        assert!(notice.open_path.is_none());
+        assert_eq!(notice.open_path.as_deref(), Some(html_out.as_path()));
         assert!(rt.find("export-notice-bar").is_some());
-        assert!(rt.find("export-notice-open-browser").is_none());
+        assert!(rt.find("export-notice-open").is_some());
+        assert!(rt.find("export-notice-reveal-folder").is_some());
 
         let written_html = std::fs::read_to_string(&html_out).unwrap();
         assert!(written_html.contains("data-theme=\"dark\""));
@@ -29128,6 +29345,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             .expect("fallback notice provides printable HTML path");
         assert!(fallback_path.is_file());
         assert!(rt.find("export-notice-open-browser").is_some());
+        assert!(rt.find("export-notice-reveal-folder").is_some());
 
         // Exporting to an unwritable/non-existent directory fails cleanly with s.errors.
         let bad_out = dir.join("nonexistent-subdir").join("out.html");
@@ -29172,6 +29390,220 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_busy_state_disables_duplicate_triggers_and_shows_progress_banner() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src_path = dir.path().join("busy.md");
+        std::fs::write(&src_path, "# Busy Export\n\nBody.\n").unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            load_file(s, &src_path);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let tab_id = rt.state.active_tab().id;
+        let html_out = dir.path().join("busy.html");
+
+        rt.update(|s, _| {
+            assert!(enqueue_export_for_tab(
+                s,
+                tab_id,
+                crate::export::ExportFormat::Html,
+                html_out.clone(),
+                None,
+            ));
+            // Duplicate enqueue for the same tab and format is rejected while in flight.
+            assert!(!enqueue_export_for_tab(
+                s,
+                tab_id,
+                crate::export::ExportFormat::Html,
+                html_out.clone(),
+                None,
+            ));
+        });
+        assert!(
+            rt.state
+                .is_tab_exporting(tab_id, crate::export::ExportFormat::Html)
+        );
+        assert!(rt.state.is_tab_busy(tab_id));
+        assert!(
+            !rt.state
+                .is_tab_exporting(tab_id, crate::export::ExportFormat::Pdf)
+        );
+
+        rt.frame(1.0 / 60.0);
+
+        let notice = rt
+            .state
+            .export_notice
+            .as_ref()
+            .expect("in-progress export notice shown while exporting");
+        assert_eq!(notice.kind, crate::export::ExportNoticeKind::InProgress);
+        assert!(notice.message.contains("busy.html"));
+        assert!(notice.open_path.is_none());
+        assert!(rt.find("export-notice-bar").is_some());
+        assert!(rt.find("export-notice-loader").is_some());
+        assert!(rt.find("export-notice-open").is_none());
+        assert!(rt.find("export-notice-reveal-folder").is_none());
+
+        // Verify accessibility tree marks action-export-html busy/disabled.
+        let a11y_str = rt.accessibility_json().to_string();
+        assert!(
+            a11y_str.contains("Exporting HTML"),
+            "rail button label should indicate exporting HTML: {a11y_str}"
+        );
+
+        // Open tab context menu while exporting to verify HTML item is disabled while PDF stays enabled.
+        rt.update(|s, _| {
+            s.tab_context_menu = Some(TabContextMenuState {
+                tab_id,
+                x: 40.0,
+                y: 20.0,
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        let menu_a11y = rt.accessibility_json().to_string();
+        assert!(
+            menu_a11y.contains("\"key\":\"tab-ctx-export-html\",\"name\":\"Export HTML\",\"role\":\"menu-item\",\"states\":[\"disabled\"]"),
+            "tab context menu Export HTML should be disabled while exporting: {menu_a11y}"
+        );
+
+        // Flush worker and apply completion.
+        rt.state.export_worker.flush();
+        rt.update(|s, tx| {
+            s.tab_context_menu = None;
+            assert!(s.apply_completed_exports(tx));
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(
+            !rt.state
+                .is_tab_exporting(tab_id, crate::export::ExportFormat::Html)
+        );
+        assert!(!rt.state.is_tab_busy(tab_id));
+        let done_notice = rt
+            .state
+            .export_notice
+            .as_ref()
+            .expect("completed export notice shown");
+        assert_eq!(done_notice.kind, crate::export::ExportNoticeKind::Completed);
+        assert_eq!(done_notice.open_path.as_deref(), Some(html_out.as_path()));
+        assert!(rt.find("export-notice-open").is_some());
+        assert!(rt.find("export-notice-reveal-folder").is_some());
+    }
+
+    #[test]
+    fn pdf_browser_failure_writes_fallback_html_and_supports_retry_and_open_fallback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src_path = dir.path().join("report.md");
+        std::fs::write(&src_path, "# Quarterly Report\n\nContent.\n").unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            load_file(s, &src_path);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let tab_id = rt.state.active_tab().id;
+        let pdf_out = dir.path().join("report.pdf");
+        let missing_browser = dir.path().join("missing-headless-browser");
+
+        rt.update(|s, _| {
+            assert!(enqueue_export_for_tab(
+                s,
+                tab_id,
+                crate::export::ExportFormat::Pdf,
+                pdf_out.clone(),
+                Some(Some(missing_browser)),
+            ));
+        });
+        rt.state.export_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_exports(tx));
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert!(
+            !rt.state
+                .is_tab_exporting(tab_id, crate::export::ExportFormat::Pdf)
+        );
+        assert!(rt.state.export_notice.is_none());
+        assert_eq!(rt.state.errors.items().len(), 1);
+        let err = &rt.state.errors.items()[0].error;
+        assert!(err.can_retry(), "ExportDocument error should be retryable");
+        let fallback_path = err
+            .export_fallback_path()
+            .expect("browser failure should provide print-ready HTML fallback path")
+            .to_path_buf();
+        assert!(fallback_path.is_file());
+        assert!(
+            crate::i18n::app_error_message(Language::En, err).contains("report.print.html"),
+            "error message should mention fallback HTML file"
+        );
+        assert!(rt.find("error-bar-retry").is_some());
+        assert!(rt.find("error-bar-open-fallback").is_some());
+
+        // Clicking Retry dismisses the error and re-enqueues the PDF export.
+        click(&mut rt, "error-bar-retry");
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.state.errors.is_empty());
+        assert!(
+            rt.state
+                .is_tab_exporting(tab_id, crate::export::ExportFormat::Pdf)
+        );
+        let retry_notice = rt
+            .state
+            .export_notice
+            .as_ref()
+            .expect("retrying export shows in-progress notice");
+        assert_eq!(
+            retry_notice.kind,
+            crate::export::ExportNoticeKind::InProgress
+        );
+        assert!(retry_notice.message.contains("report.pdf"));
+
+        // Drain the retried worker job cleanly before tempdir drops.
+        rt.state.export_worker.flush();
+        rt.update(|s, tx| {
+            let _ = s.apply_completed_exports(tx);
+        });
+    }
+
+    #[test]
+    fn export_notice_bar_renders_independently_when_unrelated_errors_are_visible() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let html_out = dir.path().join("notes.html");
+        std::fs::write(&html_out, "<h1>Notes</h1>").unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.push_error(crate::error::AppError::DropImageRequiresOpenDoc);
+            s.export_notice = Some(crate::export::ExportNotice::completed(
+                crate::i18n::export_succeeded_message(Language::En, "notes.html"),
+                Some(html_out.clone()),
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let err_stack = element_info(&rt, "error-bar-stack");
+        let notice_bar = element_info(&rt, "export-notice-bar");
+        assert!(
+            notice_bar.rect[1] >= err_stack.rect[1] + err_stack.rect[3],
+            "export-notice-bar should render below error-bar-stack: notice_y={}, stack_bottom={}",
+            notice_bar.rect[1],
+            err_stack.rect[1] + err_stack.rect[3]
+        );
+        assert!(rt.find("export-notice-open").is_some());
+        assert!(rt.find("export-notice-reveal-folder").is_some());
     }
 
     #[test]
@@ -30701,10 +31133,10 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         click(&mut rt, "input");
         rt.frame(1.0 / 60.0);
         rt.update(|s, _| {
-            s.export_notice = Some(crate::export::ExportNotice {
-                message: "Exported".to_owned(),
-                open_path: None,
-            });
+            s.export_notice = Some(crate::export::ExportNotice::completed(
+                "Exported".to_owned(),
+                None,
+            ));
         });
         rt.frame(1.0 / 60.0);
         assert!(rt.state.export_notice.is_some());
@@ -36980,6 +37412,541 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn split_mode_toggle_button_and_shortcut_round_trip() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(
+                    "# Title\n\nHello **split** world.\n".to_owned(),
+                    PathBuf::from("split-test.md"),
+                ),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.active_document().unwrap().mode,
+            DocumentMode::Preview
+        );
+
+        // Click split-toggle to enter Split mode.
+        click(&mut rt, "split-toggle");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.active_document().unwrap().mode,
+            DocumentMode::Split
+        );
+
+        let split_pane = element_info(&rt, "split-pane");
+        let source_pane = element_info(&rt, "split-source-pane");
+        let divider = element_info(&rt, "split-divider");
+        let preview_pane = element_info(&rt, "split-preview-pane");
+        assert!(rt.find("split-preview-readonly-shield").is_some());
+        assert!(split_pane.rect[2] > 0.0);
+        assert!(source_pane.rect[2] >= crate::ui::SPLIT_MIN_PANE_WIDTH - 1.0);
+        assert!(preview_pane.rect[2] >= crate::ui::SPLIT_MIN_PANE_WIDTH - 1.0);
+        assert!(source_pane.rect[0] + source_pane.rect[2] <= divider.rect[0] + 1.0);
+        assert!(divider.rect[0] + divider.rect[2] <= preview_pane.rect[0] + 1.0);
+
+        let tree = rt.accessibility_json();
+        let split_btn_node = find_a11y_node(&tree, "split-toggle").expect("split-toggle a11y node");
+        assert!(a11y_states(split_btn_node).contains(&"checked"));
+
+        // Press ToggleSplit shortcut (mod+\) to exit back to Preview.
+        let mod_mods = Mods {
+            cmd: cfg!(target_os = "macos"),
+            ctrl: !cfg!(target_os = "macos"),
+            ..Mods::default()
+        };
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("\\".into()),
+                mods: mod_mods,
+            },
+        ));
+        assert_eq!(
+            rt.state.active_document().unwrap().mode,
+            DocumentMode::Preview
+        );
+
+        // Switch to Source, then press ToggleSplit to enter Split from Source.
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("/".into()),
+                mods: mod_mods,
+            },
+        ));
+        assert_eq!(
+            rt.state.active_document().unwrap().mode,
+            DocumentMode::Source
+        );
+
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("\\".into()),
+                mods: mod_mods,
+            },
+        ));
+        assert_eq!(
+            rt.state.active_document().unwrap().mode,
+            DocumentMode::Split
+        );
+        assert!(rt.state.active_document().unwrap().blocks.len() >= 2);
+
+        // Clicking mode-toggle from Split exits to Preview.
+        click(&mut rt, "mode-toggle");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.active_document().unwrap().mode,
+            DocumentMode::Preview
+        );
+    }
+
+    #[test]
+    fn split_mode_live_preview_inline_and_debounced_updates_keep_source_focus() {
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new(
+                    "# Hello\n\nBody text.\n".to_owned(),
+                    DocumentOrigin::Untitled,
+                ),
+            )];
+            s.active = 0;
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split_with_tx(tx);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("input"));
+
+        // Small document: edits update preview inline immediately without losing source focus.
+        let initial_len = rt.state.active_document().unwrap().edit.text.len();
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.edit.set_caret(initial_len);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        for ch in "\n## Second".chars() {
+            let key = if ch == '\n' {
+                Key::Enter
+            } else {
+                Key::Text(ch.to_string())
+            };
+            rt.key(KeyEvent {
+                key,
+                mods: Mods::default(),
+            });
+        }
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(focused_key(&rt).as_deref(), Some("input"));
+        {
+            let doc = rt.state.active_document().unwrap();
+            assert!(doc.edit.text.contains("## Second"));
+            assert!(!doc.split_preview_dirty);
+            assert!(doc.blocks.to_markdown().contains("## Second"));
+            assert!(doc.is_dirty());
+            assert!(doc.history.has_undo());
+        }
+
+        // Undo updates both source buffer and preview blocks via handle_key's primary modifier.
+        let undo_mods = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("z".into()),
+                mods: undo_mods,
+            },
+        ));
+        rt.frame(1.0 / 60.0);
+        {
+            let doc = rt.state.active_document().unwrap();
+            assert!(!doc.edit.text.contains("## Second"));
+            assert!(!doc.blocks.to_markdown().contains("## Second"));
+        }
+
+        // Large document (> INLINE_FINGERPRINT_MAX_BYTES): uses 200ms debounce.
+        let mut large_md = String::from("# Large Doc\n\n");
+        while large_md.len() <= crate::document::INLINE_FINGERPRINT_MAX_BYTES + 1024 {
+            large_md.push_str("Paragraph line for large document split debounce test.\n\n");
+        }
+        rt.update(|s, tx| {
+            s.tabs = vec![Tab::document(
+                2,
+                OpenDocument::new(large_md, DocumentOrigin::Untitled),
+            )];
+            s.active = 0;
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split_with_tx(tx);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            doc.edit.text.push_str("\n## Debounced Heading\n");
+            doc.schedule_split_preview_sync(Some(tx));
+        });
+        {
+            let doc = rt.state.active_document().unwrap();
+            assert!(doc.split_preview_dirty);
+            assert!(doc.split_preview_debounce_at.is_some());
+            assert!(!doc.blocks.to_markdown().contains("Debounced Heading"));
+        }
+
+        // Advance less than 200ms: still pending.
+        rt.frame(0.05);
+        rt.update(|s, tx| {
+            let _ = s.poll_split_preview_debounces(tx.clock());
+        });
+        assert!(rt.state.active_document().unwrap().split_preview_dirty);
+
+        // Advance past 200ms debounce: preview syncs cleanly.
+        rt.frame(0.25);
+        rt.update(|s, tx| {
+            let _ = s.poll_split_preview_debounces(tx.clock());
+        });
+        {
+            let doc = rt.state.active_document().unwrap();
+            assert!(!doc.split_preview_dirty);
+            assert!(doc.split_preview_debounce_at.is_none());
+            assert!(doc.blocks.to_markdown().contains("Debounced Heading"));
+        }
+    }
+
+    #[test]
+    fn split_mode_divider_resize_keyboard_double_click_narrow_fallback_and_persistence() {
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new(
+                    "# Split Resize\n\nContent.\n".to_owned(),
+                    DocumentOrigin::Untitled,
+                ),
+            )];
+            s.active = 0;
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split_with_tx(tx);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        assert!((rt.state.split_ratio - crate::settings::SPLIT_RATIO_DEFAULT).abs() < 1e-4);
+
+        // Separator a11y role (Rune maps interactive "separator" to AccessKit "splitter") and keyboard resizing.
+        let tree = rt.accessibility_json();
+        let sep =
+            find_a11y_node(&tree, "split-resize-handle").expect("split-resize-handle a11y node");
+        assert_eq!(sep["role"], "splitter");
+
+        rt.update(|_, tx| tx.focus("split-resize-handle", true));
+        rt.frame(1.0 / 60.0);
+
+        rt.key(KeyEvent {
+            key: Key::Right,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        let ratio_after_right = rt.state.split_ratio;
+        assert!(ratio_after_right > 0.5);
+
+        rt.key(KeyEvent {
+            key: Key::Left,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!((rt.state.split_ratio - 0.5).abs() < 0.02);
+
+        rt.key(KeyEvent {
+            key: Key::Home,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        let source_min = element_info(&rt, "split-source-pane");
+        let preview_max = element_info(&rt, "split-preview-pane");
+        assert!(source_min.rect[2] >= crate::ui::SPLIT_MIN_PANE_WIDTH - 1.0);
+        assert!(preview_max.rect[2] >= crate::ui::SPLIT_MIN_PANE_WIDTH - 1.0);
+
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        let source_max = element_info(&rt, "split-source-pane");
+        let preview_min = element_info(&rt, "split-preview-pane");
+        assert!(source_max.rect[2] >= crate::ui::SPLIT_MIN_PANE_WIDTH - 1.0);
+        assert!(preview_min.rect[2] >= crate::ui::SPLIT_MIN_PANE_WIDTH - 1.0);
+
+        // Enter resets split ratio to 0.5.
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!((rt.state.split_ratio - 0.5).abs() < 1e-4);
+
+        // Pointer drag and double-click reset.
+        let div = element_info(&rt, "split-resize-handle");
+        let cx = div.rect[0] + div.rect[2] * 0.5;
+        let cy = div.rect[1] + div.rect[3] * 0.5;
+        rt.pointer_down(cx, cy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(cx + 120.0, cy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(cx + 120.0, cy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.split_ratio > 0.55);
+
+        let div_moved = element_info(&rt, "split-resize-handle");
+        let mx = div_moved.rect[0] + div_moved.rect[2] * 0.5;
+        let my = div_moved.rect[1] + div_moved.rect[3] * 0.5;
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        rt.frame(1.0 / 60.0);
+        assert!((rt.state.split_ratio - 0.5).abs() < 1e-4);
+
+        // Narrow viewport (< 560px) falls back to Source-only while preserving DocumentMode::Split.
+        let mut narrow_state = State::default();
+        narrow_state.appearance.language = Language::En;
+        narrow_state.open_document_in_tab(OpenDocument::new(
+            TEST_SAMPLE.to_owned(),
+            DocumentOrigin::Untitled,
+        ));
+        let mut narrow_rt = Runtime::new(
+            narrow_state,
+            view,
+            (520.0, 600.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        narrow_rt.update(|s, tx| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split_with_tx(tx);
+            }
+        });
+        narrow_rt.frame(1.0 / 60.0);
+        assert_eq!(
+            narrow_rt.state.active_document().unwrap().mode,
+            DocumentMode::Split
+        );
+        assert!(narrow_rt.find("split-divider").is_none());
+        assert!(narrow_rt.find("split-preview-pane").is_none());
+        assert!(narrow_rt.find("input").is_some());
+
+        // Sanitization & PersistedConfig default.
+        assert_eq!(
+            crate::settings::sanitize_split_ratio(f32::NAN),
+            crate::settings::SPLIT_RATIO_DEFAULT
+        );
+        assert_eq!(
+            crate::settings::sanitize_split_ratio(0.01),
+            crate::settings::SPLIT_RATIO_MIN
+        );
+        assert_eq!(
+            crate::settings::sanitize_split_ratio(0.99),
+            crate::settings::SPLIT_RATIO_MAX
+        );
+    }
+
+    #[test]
+    fn split_mode_preview_is_read_only_and_does_not_steal_source_focus() {
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new(
+                    "# Read Only\n\nParagraph text.\n".to_owned(),
+                    DocumentOrigin::Untitled,
+                ),
+            )];
+            s.active = 0;
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split_with_tx(tx);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.find("append-block-area").is_none());
+        assert!(rt.find("split-preview-readonly-shield").is_some());
+        assert_eq!(focused_key(&rt).as_deref(), Some("input"));
+
+        let before_text = rt.state.active_document().unwrap().edit.text.clone();
+        let shield = element_info(&rt, "split-preview-readonly-shield");
+        rt.pointer_down(shield.rect[0] + shield.rect[2] * 0.5, shield.rect[1] + 40.0);
+        rt.pointer_up(shield.rect[0] + shield.rect[2] * 0.5, shield.rect[1] + 40.0);
+        rt.frame(1.0 / 60.0);
+
+        let doc = rt.state.active_document().unwrap();
+        assert_eq!(doc.focused_block, None);
+        assert_eq!(doc.edit.text, before_text);
+        assert!(!doc.is_dirty());
+    }
+
+    #[test]
+    fn split_mode_bidirectional_scroll_sync_and_origin_lock_prevent_oscillation() {
+        let mut md = String::new();
+        for i in 1..=40 {
+            md.push_str(&format!(
+                "# Section {i}\n\nParagraph content for section {i} with enough lines.\n\n"
+            ));
+        }
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new(md, DocumentOrigin::Untitled),
+            )];
+            s.active = 0;
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split_with_tx(tx);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Source -> Preview sync maps a deep source scroll to preview and sets Source lock.
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            assert!(doc.sync_preview_scroll_from_source(400.0, 10.0, tx));
+            assert!(doc.is_split_scroll_locked_by(ScrollOrigin::Source, 10.05));
+            // While locked by Source (within 150ms), Preview -> Source must NOT fire.
+            assert!(!doc.sync_source_scroll_from_preview(10.05, tx));
+
+            // After lock expires (> 150ms), Preview -> Source maps back and locks Preview.
+            doc.canvas_y = -500.0;
+            assert!(doc.sync_source_scroll_from_preview(10.30, tx));
+            assert!(doc.source_scroll_y > 0.0);
+            assert!(doc.is_split_scroll_locked_by(ScrollOrigin::Preview, 10.35));
+
+            // While locked by Preview, Source -> Preview must NOT fire.
+            assert!(!doc.sync_preview_scroll_from_source(100.0, 10.35, tx));
+        });
+    }
+
+    #[test]
+    fn split_mode_outline_jump_find_replace_reload_and_session_restore() {
+        let mut md = String::from("# Intro\n\nAlpha beta alpha.\n\n");
+        for i in 1..=25 {
+            md.push_str(&format!("Paragraph {i} filler text.\n\n"));
+        }
+        md.push_str("## Target Heading\n\nTail alpha text.\n\n");
+        for i in 1..=25 {
+            md.push_str(&format!("Trailing paragraph {i} filler text.\n\n"));
+        }
+
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.appearance.language = Language::En;
+            s.sidebar_open = true;
+            s.sidebar_mode = crate::folder_tree::SidebarMode::Outline;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new(md.clone(), DocumentOrigin::Untitled),
+            )];
+            s.active = 0;
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split_with_tx(tx);
+            }
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        // 1. Outline heading jump moves source caret to target heading offset and updates active_heading.
+        let target_heading = rt
+            .state
+            .active_document()
+            .unwrap()
+            .cached_headings
+            .iter()
+            .find(|h| h.text == "Target Heading")
+            .cloned()
+            .expect("Target Heading in outline");
+        assert!(target_heading.offset > 0);
+        click(&mut rt, &format!("outline-row-{}", target_heading.key));
+        rt.frame(1.0 / 60.0);
+        {
+            let doc = rt.state.active_document().unwrap();
+            assert_eq!(
+                doc.active_heading.as_deref(),
+                Some(target_heading.key.as_str())
+            );
+            assert_eq!(doc.edit.focus, target_heading.offset);
+        }
+
+        // 2. Find & Replace updates both source buffer and preview blocks.
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            doc.open_find_replace(true, tx);
+            doc.find_replace.query.text = "alpha".to_owned();
+            doc.find_replace.replacement.text = "omega".to_owned();
+            doc.refresh_find_matches();
+            doc.replace_all_matches(tx);
+        });
+        rt.frame(1.0 / 60.0);
+        {
+            let doc = rt.state.active_document().unwrap();
+            assert!(doc.edit.text.contains("omega"));
+            assert!(!doc.edit.text.contains("alpha"));
+            assert!(doc.blocks.to_markdown().contains("omega"));
+            assert!(!doc.blocks.to_markdown().contains("alpha"));
+        }
+
+        // 3. Reload in Split mode updates both edit.text and blocks.
+        let prepared = PreparedReload::from_contents(
+            "# Reloaded\n\nFresh content.\n".to_owned(),
+            DocumentMode::Split,
+            1,
+            1.0,
+        );
+        assert!(matches!(prepared.body, PreparedReloadBody::Split { .. }));
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.apply_prepared_reload_for_scale(prepared, 1.0);
+        });
+        {
+            let doc = rt.state.active_document().unwrap();
+            assert_eq!(doc.mode, DocumentMode::Split);
+            assert!(doc.edit.text.contains("# Reloaded"));
+            assert!(doc.blocks.to_markdown().contains("# Reloaded"));
+            assert!(!doc.is_dirty());
+        }
+
+        // 4. Session persistence & restore preserves DocumentMode::Split.
+        let persisted: crate::session::PersistedDocumentMode = DocumentMode::Split.into();
+        assert_eq!(persisted, crate::session::PersistedDocumentMode::Split);
+        let restored_mode: DocumentMode = persisted.into();
+        assert_eq!(restored_mode, DocumentMode::Split);
+
+        let mut restored_doc = OpenDocument::new(
+            "# Restored\n\nSplit tab.\n".to_owned(),
+            DocumentOrigin::Untitled,
+        );
+        restored_doc.set_mode_for_restore(restored_mode);
+        assert_eq!(restored_doc.mode, DocumentMode::Split);
+        assert!(restored_doc.edit.text.contains("# Restored"));
+        assert!(restored_doc.blocks.to_markdown().contains("# Restored"));
+    }
+
+    #[test]
     fn focus_mode_f8_toggles_and_only_rebuilds_affected_rows_on_focus_move() {
         let md = "First paragraph.\n\nSecond paragraph.\n\nThird paragraph.\n\nFourth paragraph.\n";
         let mut rt = runtime();
@@ -37563,6 +38530,193 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn settings_theme_system_shows_active_indicator_on_matching_card() {
+        for system_dark in [true, false] {
+            let env = Env {
+                system_dark,
+                scale: 2.0,
+            };
+            let mut rt = Runtime::new(State::default(), view, DEFAULT_WINDOW_SIZE, env);
+            rt.frame(0.0);
+
+            click(&mut rt, "settings-button");
+            click(&mut rt, "theme-system");
+
+            assert_eq!(rt.state.appearance.theme, Theme::System);
+            assert!(rt.find("theme-card-light-check").is_none());
+            assert!(rt.find("theme-card-dark-check").is_none());
+            if system_dark {
+                assert!(rt.find("theme-card-dark-system-active").is_some());
+                assert!(rt.find("theme-card-light-system-active").is_none());
+            } else {
+                assert!(rt.find("theme-card-light-system-active").is_some());
+                assert!(rt.find("theme-card-dark-system-active").is_none());
+            }
+            let tree = rt.accessibility_json();
+            assert!(
+                a11y_states(find_a11y_node(&tree, "theme-system").unwrap()).contains(&"checked")
+            );
+        }
+    }
+
+    #[test]
+    fn settings_appearance_preview_scales_typography_and_stays_in_card_bounds() {
+        let mut rt = runtime();
+        click(&mut rt, "settings-button");
+
+        let heading_1x = element_info(&rt, "theme-card-light-preview-heading");
+        let body_1x = element_info(&rt, "theme-card-light-preview-body");
+        let code_1x = element_info(&rt, "theme-card-light-preview-code");
+        assert!(heading_1x.rect[3] > 0.0);
+        assert!(body_1x.rect[3] > 0.0);
+        assert!(code_1x.rect[3] > 0.0);
+
+        while rt.state.appearance.text_scale < settings::TEXT_SCALE_MAX - 1e-4 {
+            click(&mut rt, "text-scale-increase");
+        }
+        assert!((rt.state.appearance.text_scale - settings::TEXT_SCALE_MAX).abs() < 1e-4);
+
+        let card_2x = element_info(&rt, "theme-card-light");
+        let heading_2x = element_info(&rt, "theme-card-light-preview-heading");
+        let body_2x = element_info(&rt, "theme-card-light-preview-body");
+        let code_2x = element_info(&rt, "theme-card-light-preview-code");
+
+        assert!(
+            heading_2x.rect[3] > heading_1x.rect[3],
+            "preview heading should scale up with text_scale"
+        );
+        assert!(
+            body_2x.rect[3] > body_1x.rect[3],
+            "preview body should scale up with text_scale"
+        );
+        assert!(
+            code_2x.rect[3] > code_1x.rect[3],
+            "preview code block should scale up with text_scale"
+        );
+
+        let card_right = card_2x.rect[0] + card_2x.rect[2];
+        for (name, el) in [
+            ("heading", &heading_2x),
+            ("body", &body_2x),
+            ("code", &code_2x),
+        ] {
+            assert!(
+                el.rect[0] >= card_2x.rect[0] - 0.5 && el.rect[0] + el.rect[2] <= card_right + 0.5,
+                "preview {name} must stay within theme card horizontal bounds at 200% text_scale"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_appearance_shows_font_loading_indicator_until_loaded() {
+        struct OverrideGuard;
+        impl Drop for OverrideGuard {
+            fn drop(&mut self) {
+                settings::set_system_fonts_loaded_override(None);
+            }
+        }
+        let _guard = OverrideGuard;
+
+        settings::set_system_fonts_loaded_override(Some(false));
+        let mut rt = runtime();
+        click(&mut rt, "settings-button");
+        click(&mut rt, "lang-en");
+
+        assert!(
+            rt.find("font-loading-indicator").is_some(),
+            "loading indicator must appear while system fonts are loading"
+        );
+        let en_tree = rt.accessibility_json();
+        let en_node =
+            find_a11y_node(&en_tree, "font-loading-indicator").expect("en loading status node");
+        assert_eq!(
+            en_node["name"].as_str(),
+            Some(crate::i18n::strings(Language::En).loading_system_fonts)
+        );
+
+        click(&mut rt, "lang-zh");
+        let zh_tree = rt.accessibility_json();
+        let zh_node =
+            find_a11y_node(&zh_tree, "font-loading-indicator").expect("zh loading status node");
+        assert_eq!(
+            zh_node["name"].as_str(),
+            Some(crate::i18n::strings(Language::Zh).loading_system_fonts)
+        );
+
+        settings::set_system_fonts_loaded_override(Some(true));
+        click(&mut rt, "lang-en");
+        assert!(
+            rt.find("font-loading-indicator").is_none(),
+            "loading indicator must disappear once system fonts finish loading"
+        );
+    }
+
+    #[test]
+    fn settings_general_wraps_auto_save_intervals_at_max_scale_and_shows_helper_text() {
+        let mut state = State::default();
+        state.appearance.language = Language::En;
+        state.appearance.text_scale = settings::TEXT_SCALE_MAX;
+        state.auto_save_enabled = true;
+        state.open_settings();
+        if let Some(dialog) = &mut state.settings {
+            dialog.section = settings::SettingsSection::General;
+        }
+
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(state, view, (400.0, 560.0), env);
+        rt.frame(0.0);
+
+        let panel = element_info(&rt, "settings-panel");
+        let panel_right = panel.rect[0] + panel.rect[2];
+
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for &secs in settings::AUTO_SAVE_INTERVAL_OPTIONS_SECS {
+            let key = format!("auto-save-interval-{secs}");
+            let btn = element_info(&rt, &key);
+            assert!(btn.rect[2] > 0.0 && btn.rect[3] > 0.0);
+            assert!(
+                btn.rect[0] >= panel.rect[0] - 0.5
+                    && btn.rect[0] + btn.rect[2] <= panel_right + 0.5,
+                "interval button {key} must stay inside settings panel width at 200% text_scale"
+            );
+            min_y = min_y.min(btn.rect[1]);
+            max_y = max_y.max(btn.rect[1]);
+        }
+        assert!(
+            max_y > min_y + 1.0,
+            "interval buttons should wrap onto multiple rows at minimum modal width and 200% scale"
+        );
+
+        // Scroll the General content pane down so the wrapped interval buttons are inside the viewport.
+        rt.update(|_, tx| tx.focus("settings-content", true));
+        rt.frame(1.0 / 60.0);
+        for _ in 0..3 {
+            rt.key(KeyEvent {
+                key: Key::PageDown,
+                mods: Mods::default(),
+            });
+            for _ in 0..10 {
+                rt.frame(1.0 / 60.0);
+            }
+        }
+
+        click(&mut rt, "auto-save-interval-600");
+        assert_eq!(rt.state.auto_save_interval_secs, 600);
+
+        assert!(rt.find("auto-save-description").is_some());
+        assert!(rt.find("restore-session-description").is_some());
+
+        rt.update(|s, _| s.appearance.language = Language::Zh);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("auto-save-description").is_some());
+        assert!(rt.find("restore-session-description").is_some());
+    }
+
+    #[test]
     fn legacy_config_without_recent_folders_deserializes_cleanly() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg_path = dir.path().join("config.json");
@@ -38061,5 +39215,133 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             new_tab.rect,
             tab_actions.rect
         );
+    }
+
+    #[test]
+    fn wikilink_backlinks_sidebar_tab_and_click_to_open_and_create() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target = tmp.path().join("Target.md");
+        let referrer = tmp.path().join("Referrer.md");
+        std::fs::write(&target, "# Target\n\nBody text.\n").unwrap();
+        std::fs::write(&referrer, "# Referrer\n\nLinks to [[Target]] here.\n").unwrap();
+
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            open_initial_paths(s, &[tmp.path().to_path_buf(), target.clone()]);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.state.link_index_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+            s.apply_completed_link_index();
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        // Sidebar displays Files, Outline, and Backlinks tabs.
+        assert!(rt.find("sidebar-tab-files").is_some());
+        assert!(rt.find("sidebar-tab-outline").is_some());
+        assert!(rt.find("sidebar-tab-backlinks").is_some());
+
+        // Switch to Backlinks tab and verify incoming reference to Target.md.
+        click(&mut rt, "sidebar-tab-backlinks");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.sidebar_mode,
+            crate::folder_tree::SidebarMode::Backlinks
+        );
+        assert!(rt.find("backlink-row-0").is_some());
+
+        // Clicking the backlink opens Referrer.md.
+        click(&mut rt, "backlink-row-0");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state).path().and_then(|p| p.file_name()),
+            Some(std::ffi::OsStr::new("Referrer.md"))
+        );
+
+        // Opening an unresolved wiki-link creates and opens CreatedNote.md in the active folder.
+        rt.update(|s, tx| {
+            let url = crate::rich_md::encode_wikilink_url("CreatedNote");
+            assert!(crate::document::open_link(s, &url, tx));
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(tmp.path().join("CreatedNote.md").is_file());
+        assert_eq!(
+            open_document(&rt.state).path().and_then(|p| p.file_name()),
+            Some(std::ffi::OsStr::new("CreatedNote.md"))
+        );
+    }
+
+    #[test]
+    fn wikilink_autocomplete_popover_works_in_preview_and_source_modes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let index_path = tmp.path().join("Index.md");
+        let alpha_path = tmp.path().join("Alpha.md");
+        let plan_path = tmp.path().join("Project Plan.md");
+        std::fs::write(&index_path, "Start\n").unwrap();
+        std::fs::write(&alpha_path, "# Alpha\n").unwrap();
+        std::fs::write(&plan_path, "# Project Plan\n").unwrap();
+
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            open_initial_paths(s, &[tmp.path().to_path_buf(), index_path.clone()]);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.state.link_index_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+            s.apply_completed_link_index();
+        });
+        rt.frame(1.0 / 60.0);
+
+        // 1. Preview mode: typing `[[Pro` opens wikilink-menu and selecting inserts a valid wiki-link.
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().expect("active doc");
+            let bid = doc.blocks.id_at(0).expect("first block");
+            doc.focus_rich_block(bid, None);
+            if let Some(crate::rich_md::EditorBlock::Rich { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(bid)
+            {
+                edit.text = "See [[Pro".to_owned();
+                let len = edit.text.len();
+                edit.set_caret(len);
+                edit.focused = true;
+            }
+            doc.bump_block_rev(bid);
+            tx.focus(format!("rich-block-{bid}"), false);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("wikilink-menu").is_some());
+        assert!(rt.find("wikilink-item-0").is_some());
+
+        click(&mut rt, "wikilink-item-0");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("wikilink-menu").is_none());
+        assert_eq!(
+            open_document(&rt.state).markdown_text().trim(),
+            "See [[Project Plan]]"
+        );
+
+        // 2. Source mode: typing `[[Al` opens wikilink-menu and selecting inserts `[[Alpha]]`.
+        click(&mut rt, "mode-toggle");
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().expect("active doc");
+            doc.edit.text = "Ref [[Al".to_owned();
+            let len = doc.edit.text.len();
+            doc.edit.set_caret(len);
+            doc.edit.focused = true;
+            tx.focus("source-editor", false);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("wikilink-menu").is_some());
+
+        // Click suggestion to insert `[[Alpha]]` in Source mode.
+        click(&mut rt, "wikilink-item-0");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("wikilink-menu").is_none());
+        assert_eq!(open_document(&rt.state).edit.text, "Ref [[Alpha]]");
     }
 }
