@@ -30,7 +30,7 @@ use rune::{
     icon, row, text,
 };
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, DialogMetrics, IconButton, IconButtonVariant, Kit,
+    Button, ButtonVariant, ControlSize, DialogMetrics, IconButton, IconButtonVariant, Kit, Loader,
     MarkdownStyle, TextAreaMetrics, glyphs,
 };
 use std::path::PathBuf;
@@ -434,6 +434,11 @@ pub(crate) fn error_banner_item(
     } else {
         format!("error-bar-retry-{index}")
     };
+    let open_fallback_key = if index == 0 {
+        "error-bar-open-fallback".to_owned()
+    } else {
+        format!("error-bar-open-fallback-{index}")
+    };
     let save_as_key = if index == 0 {
         "error-bar-save-as".to_owned()
     } else {
@@ -472,6 +477,20 @@ pub(crate) fn error_banner_item(
                 .on_press(move |s: &mut State, tx: &mut Tx| s.retry_error_banner(id, tx))
                 .build(k)
                 .key(retry_key),
+        );
+    }
+    if let Some(fallback_path) = item.error.export_fallback_path() {
+        has_actions = true;
+        let uri = crate::export::file_path_to_uri(fallback_path);
+        actions = actions.child(
+            Button::new(t.open_print_html)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(move |_s: &mut State, tx: &mut Tx| {
+                    let _ = tx.open_url(&uri);
+                })
+                .build(k)
+                .key(open_fallback_key),
         );
     }
     if item.error.save_as_tab_id().is_some() {
@@ -755,9 +774,71 @@ pub(crate) fn export_notice_bar(
     notice: &crate::export::ExportNotice,
     lang: Language,
     k: &Kit,
+    reduced_motion: bool,
 ) -> El {
     let t = strings(lang);
-    let mut bar = row()
+    let mut lead = row().gap(8.0).center_y().grow(1.0).min_w(0.0);
+    if notice.kind == crate::export::ExportNoticeKind::InProgress {
+        lead = lead.child(
+            Loader::new()
+                .size(13.0)
+                .color(k.c.icon_muted)
+                .paused(reduced_motion)
+                .build(k)
+                .key("export-notice-loader")
+                .a11y_hidden(),
+        );
+    }
+    lead = lead.child(
+        text(notice.message.clone())
+            .font(k.ty.small)
+            .color(k.c.text_base)
+            .wrap()
+            .grow(1.0)
+            .min_w(0.0),
+    );
+    let mut actions = row().gap(6.0).center_y();
+    if let Some(open_path) = notice.open_path.clone() {
+        let file_uri = crate::export::file_path_to_uri(&open_path);
+        let (open_label, open_key) = if notice.kind == crate::export::ExportNoticeKind::PdfFallback
+        {
+            (t.open_in_browser, "export-notice-open-browser")
+        } else {
+            (t.export_open_file, "export-notice-open")
+        };
+        actions = actions.child(
+            Button::new(open_label)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(move |_s: &mut State, tx: &mut rune::Tx| {
+                    let _ = tx.open_url(&file_uri);
+                })
+                .build(k)
+                .key(open_key),
+        );
+        let folder_uri =
+            crate::export::file_path_to_uri(&crate::export::reveal_folder_path(&open_path));
+        actions = actions.child(
+            Button::new(t.export_reveal_folder)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(move |_s: &mut State, tx: &mut rune::Tx| {
+                    let _ = tx.open_url(&folder_uri);
+                })
+                .build(k)
+                .key("export-notice-reveal-folder"),
+        );
+    }
+    actions = actions.child(
+        IconButton::new(k.glyph.close)
+            .variant(IconButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .label(t.dismiss_notice)
+            .on_press(|s: &mut State| s.export_notice = None)
+            .build(k)
+            .key("export-notice-close"),
+    );
+    let bar = row()
         .key("export-notice-bar")
         .label(notice.message.clone())
         .w_full()
@@ -769,36 +850,8 @@ pub(crate) fn export_notice_bar(
         .center_y()
         .justify_between()
         .fill(k.c.layer_02)
-        .child(
-            text(notice.message.clone())
-                .font(k.ty.small)
-                .color(k.c.text_base)
-                .wrap()
-                .grow(1.0)
-                .min_w(0.0),
-        );
-    if let Some(open_path) = notice.open_path.clone() {
-        let uri = crate::export::file_path_to_uri(&open_path);
-        bar = bar.child(
-            Button::new(t.open_in_browser)
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press(move |_s: &mut State, tx: &mut rune::Tx| {
-                    let _ = tx.open_url(&uri);
-                })
-                .build(k)
-                .key("export-notice-open-browser"),
-        );
-    }
-    bar = bar.child(
-        IconButton::new(k.glyph.close)
-            .variant(IconButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
-            .label(t.dismiss_notice)
-            .on_press(|s: &mut State| s.export_notice = None)
-            .build(k)
-            .key("export-notice-close"),
-    );
+        .child(lead)
+        .child(actions);
     status_region(bar)
 }
 
@@ -1194,9 +1247,15 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root
             .child(error_bar_stack(s.errors.items(), s.appearance.language, &k))
             .child(horizontal_rule(&k));
-    } else if let Some(notice) = &s.export_notice {
+    }
+    if let Some(notice) = &s.export_notice {
         root = root
-            .child(export_notice_bar(notice, s.appearance.language, &k))
+            .child(export_notice_bar(
+                notice,
+                s.appearance.language,
+                &k,
+                cx.is_reduced_motion(),
+            ))
             .child(horizontal_rule(&k));
     }
     if let Some(alert) = &s.config_alert {

@@ -110,7 +110,10 @@ pub(crate) fn dispatch_shortcut_action(s: &mut State, action: ShortcutAction, tx
         }
         ShortcutAction::ExportHtml => {
             if s.active_document().is_some() {
-                request_export_active_document(s, crate::export::ExportFormat::Html, tx);
+                let tab_id = s.active_tab().id;
+                if !s.is_tab_exporting(tab_id, crate::export::ExportFormat::Html) {
+                    request_export_active_document(s, crate::export::ExportFormat::Html, tx);
+                }
                 true
             } else {
                 false
@@ -118,7 +121,10 @@ pub(crate) fn dispatch_shortcut_action(s: &mut State, action: ShortcutAction, tx
         }
         ShortcutAction::ExportPdf => {
             if s.active_document().is_some() {
-                request_export_active_document(s, crate::export::ExportFormat::Pdf, tx);
+                let tab_id = s.active_tab().id;
+                if !s.is_tab_exporting(tab_id, crate::export::ExportFormat::Pdf) {
+                    request_export_active_document(s, crate::export::ExportFormat::Pdf, tx);
+                }
                 true
             } else {
                 false

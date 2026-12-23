@@ -9,15 +9,18 @@ use crate::doc_store::{ContentFingerprint, FingerprintSnapshot};
 use crate::document::*;
 use crate::error::{AppError, ErrorQueue};
 use crate::export::{
-    ExportFormat, ExportJob, ExportNotice, ExportOutcome, ExportWorker, HtmlExportOptions,
-    default_export_file_name,
+    ExportFormat, ExportJob, ExportNotice, ExportNoticeKind, ExportOutcome, ExportWorker,
+    HtmlExportOptions, default_export_file_name,
 };
 use crate::file_watcher::FileWatcher;
 use crate::folder_tree::{
     FolderScanJob, FolderScanWorker, FolderTreeState, MAX_INDEXED_FILES, RecursiveIndexJob,
     SidebarMode, create_new_markdown_file,
 };
-use crate::i18n::{Language, export_pdf_fallback_message, export_succeeded_message, strings};
+use crate::i18n::{
+    Language, export_in_progress_message, export_pdf_fallback_message, export_succeeded_message,
+    strings,
+};
 use crate::palette::{CommandPaletteMode, CommandPaletteState};
 use crate::session::{
     self, PersistedDocumentMode, PersistedFingerprint, PersistedTab, PersistedTabKind,
@@ -713,6 +716,7 @@ pub(crate) struct IoActivityState {
     pub(crate) reload_by_tab: BTreeMap<u64, usize>,
     pub(crate) save_by_tab: BTreeMap<u64, usize>,
     pub(crate) image_save_by_tab: BTreeMap<u64, usize>,
+    pub(crate) export_by_tab: BTreeMap<(u64, ExportFormat), usize>,
     pub(crate) saved_badge_by_tab: BTreeMap<u64, SavedBadgeState>,
 }
 
@@ -4105,8 +4109,18 @@ impl State {
             AppError::OpenFolder { .. }
             | AppError::DropImageRequiresOpenDoc
             | AppError::DropMixedImagesSkipped
-            | AppError::PasteImageTargetGone { .. }
-            | AppError::ExportDocument { .. } => {}
+            | AppError::PasteImageTargetGone { .. } => {}
+            AppError::ExportDocument {
+                path,
+                format,
+                tab_id,
+                ..
+            } => {
+                #[cfg(test)]
+                let _ = enqueue_export_for_tab(self, tab_id, format, path, None);
+                #[cfg(not(test))]
+                let _ = enqueue_export_for_tab(self, tab_id, format, path);
+            }
             AppError::AutoSaveConflict { tab_id, .. } => {
                 request_save_as_for_tab(self, tab_id, tx);
             }
@@ -4451,10 +4465,23 @@ impl State {
             .is_some_and(|&n| n > 0)
     }
 
+    pub(crate) fn is_tab_exporting(&self, tab_id: u64, format: ExportFormat) -> bool {
+        self.io_activity
+            .export_by_tab
+            .get(&(tab_id, format))
+            .is_some_and(|&n| n > 0)
+    }
+
+    pub(crate) fn is_tab_exporting_any(&self, tab_id: u64) -> bool {
+        self.is_tab_exporting(tab_id, ExportFormat::Html)
+            || self.is_tab_exporting(tab_id, ExportFormat::Pdf)
+    }
+
     pub(crate) fn is_tab_busy(&self, tab_id: u64) -> bool {
         self.is_tab_reloading(tab_id)
             || self.is_tab_saving(tab_id)
             || self.is_tab_image_saving(tab_id)
+            || self.is_tab_exporting_any(tab_id)
     }
 
     pub(crate) fn is_tab_saved_recently(&self, tab_id: u64, edit_rev: u64) -> bool {
@@ -4490,10 +4517,36 @@ impl State {
         IoActivityState::dec_tab(&mut self.io_activity.image_save_by_tab, tab_id)
     }
 
+    pub(crate) fn start_export_job(&mut self, tab_id: u64, format: ExportFormat) {
+        *self
+            .io_activity
+            .export_by_tab
+            .entry((tab_id, format))
+            .or_insert(0) += 1;
+    }
+
+    pub(crate) fn finish_export_job(&mut self, tab_id: u64, format: ExportFormat) -> bool {
+        let Some(count) = self.io_activity.export_by_tab.get_mut(&(tab_id, format)) else {
+            return false;
+        };
+        if *count <= 1 {
+            self.io_activity.export_by_tab.remove(&(tab_id, format));
+        } else {
+            *count -= 1;
+        }
+        true
+    }
+
     pub(crate) fn clear_tab_io_activity(&mut self, tab_id: u64) {
         self.io_activity.reload_by_tab.remove(&tab_id);
         self.io_activity.save_by_tab.remove(&tab_id);
         self.io_activity.image_save_by_tab.remove(&tab_id);
+        self.io_activity
+            .export_by_tab
+            .remove(&(tab_id, ExportFormat::Html));
+        self.io_activity
+            .export_by_tab
+            .remove(&(tab_id, ExportFormat::Pdf));
         self.io_activity.saved_badge_by_tab.remove(&tab_id);
     }
 
@@ -4783,29 +4836,40 @@ impl State {
         }
         let lang = self.appearance.language;
         for res in results {
+            let _ = self.finish_export_job(res.tab_id, res.format);
             let target_window = self
                 .find_window_for_tab(res.tab_id)
                 .unwrap_or_else(|| res.window_key.clone());
             let apply_to = |s: &mut State| match &res.outcome {
                 ExportOutcome::Exported { path, .. } => {
                     s.errors.clear_for_export(res.tab_id);
-                    s.export_notice = Some(ExportNotice {
-                        message: export_succeeded_message(lang, &file_name(path)),
-                        open_path: None,
-                    });
+                    s.export_notice = Some(ExportNotice::completed(
+                        export_succeeded_message(lang, &file_name(path)),
+                        Some(path.clone()),
+                    ));
                 }
                 ExportOutcome::PdfFallbackReady { html_path } => {
                     s.errors.clear_for_export(res.tab_id);
-                    s.export_notice = Some(ExportNotice {
-                        message: export_pdf_fallback_message(lang, &file_name(html_path)),
-                        open_path: Some(html_path.clone()),
-                    });
+                    s.export_notice = Some(ExportNotice::pdf_fallback(
+                        export_pdf_fallback_message(lang, &file_name(html_path)),
+                        html_path.clone(),
+                    ));
                 }
-                ExportOutcome::Failed(err) => {
-                    s.export_notice = None;
+                ExportOutcome::Failed {
+                    error,
+                    fallback_html_path,
+                } => {
+                    if s.export_notice
+                        .as_ref()
+                        .is_some_and(|n| n.kind == ExportNoticeKind::InProgress)
+                    {
+                        s.export_notice = None;
+                    }
                     s.push_error(AppError::export_document(
                         res.path.clone(),
-                        err.clone(),
+                        res.format,
+                        error.clone(),
+                        fallback_html_path.clone(),
                         res.tab_id,
                     ));
                 }
@@ -7488,6 +7552,9 @@ pub(crate) fn enqueue_export_for_tab(
     path: PathBuf,
     #[cfg(test)] browser_override: Option<Option<PathBuf>>,
 ) -> bool {
+    if s.is_tab_exporting(tab_id, format) {
+        return false;
+    }
     let lang = s.appearance.language;
     let dark = s.is_effective_dark();
     let base_font = s.appearance.base_font.clone();
@@ -7521,6 +7588,18 @@ pub(crate) fn enqueue_export_for_tab(
         code_font.as_deref(),
     );
     options.base_dir = base_dir;
+    let in_progress_notice =
+        ExportNotice::in_progress(export_in_progress_message(lang, format, &file_name(&path)));
+    s.start_export_job(tab_id, format);
+    let apply_notice = |win: &mut State| {
+        win.errors.clear_for_export(tab_id);
+        win.export_notice = Some(in_progress_notice.clone());
+    };
+    if window_key == s.loaded_window || s.other_windows.contains_key(&window_key) {
+        s.with_window_slot(&window_key, apply_notice);
+    } else {
+        apply_notice(s);
+    }
     s.export_worker.enqueue(ExportJob {
         tab_id,
         window_key,
@@ -7561,8 +7640,13 @@ pub(crate) fn request_export_for_tab(
     format: ExportFormat,
     tx: &mut Tx,
 ) {
+    if s.is_tab_exporting(tab_id, format) {
+        return;
+    }
     s.errors.clear_for_export(tab_id);
-    s.export_notice = None;
+    if !s.is_tab_exporting_any(tab_id) {
+        s.export_notice = None;
+    }
     let lang = s.appearance.language;
     let t = strings(lang);
     let Some(doc_ref) = s.find_tab_any_window(tab_id).and_then(Tab::as_document) else {

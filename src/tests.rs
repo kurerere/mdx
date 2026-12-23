@@ -17667,10 +17667,10 @@ let c = 3;
             });
             s.tabs = vec![Tab::document(1, doc)];
             s.active = 0;
-            s.export_notice = Some(crate::export::ExportNotice {
-                message: "Exported HTML document to /Users/example/Documents/projects/quarterly-accessibility-report.html successfully.".to_owned(),
-                open_path: None,
-            });
+            s.export_notice = Some(crate::export::ExportNotice::completed(
+                "Exported HTML document to /Users/example/Documents/projects/quarterly-accessibility-report.html successfully.".to_owned(),
+                None,
+            ));
             s.config_alert = Some(ConfigAlert::SaveFailed {
                 error: "Permission denied while persisting configuration file to disk path".to_owned(),
             });
@@ -29284,9 +29284,10 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             .as_ref()
             .expect("export notice shown after HTML export");
         assert!(notice.message.contains("sample.html"));
-        assert!(notice.open_path.is_none());
+        assert_eq!(notice.open_path.as_deref(), Some(html_out.as_path()));
         assert!(rt.find("export-notice-bar").is_some());
-        assert!(rt.find("export-notice-open-browser").is_none());
+        assert!(rt.find("export-notice-open").is_some());
+        assert!(rt.find("export-notice-reveal-folder").is_some());
 
         let written_html = std::fs::read_to_string(&html_out).unwrap();
         assert!(written_html.contains("data-theme=\"dark\""));
@@ -29326,6 +29327,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             .expect("fallback notice provides printable HTML path");
         assert!(fallback_path.is_file());
         assert!(rt.find("export-notice-open-browser").is_some());
+        assert!(rt.find("export-notice-reveal-folder").is_some());
 
         // Exporting to an unwritable/non-existent directory fails cleanly with s.errors.
         let bad_out = dir.join("nonexistent-subdir").join("out.html");
@@ -29370,6 +29372,220 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_busy_state_disables_duplicate_triggers_and_shows_progress_banner() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src_path = dir.path().join("busy.md");
+        std::fs::write(&src_path, "# Busy Export\n\nBody.\n").unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            load_file(s, &src_path);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let tab_id = rt.state.active_tab().id;
+        let html_out = dir.path().join("busy.html");
+
+        rt.update(|s, _| {
+            assert!(enqueue_export_for_tab(
+                s,
+                tab_id,
+                crate::export::ExportFormat::Html,
+                html_out.clone(),
+                None,
+            ));
+            // Duplicate enqueue for the same tab and format is rejected while in flight.
+            assert!(!enqueue_export_for_tab(
+                s,
+                tab_id,
+                crate::export::ExportFormat::Html,
+                html_out.clone(),
+                None,
+            ));
+        });
+        assert!(
+            rt.state
+                .is_tab_exporting(tab_id, crate::export::ExportFormat::Html)
+        );
+        assert!(rt.state.is_tab_busy(tab_id));
+        assert!(
+            !rt.state
+                .is_tab_exporting(tab_id, crate::export::ExportFormat::Pdf)
+        );
+
+        rt.frame(1.0 / 60.0);
+
+        let notice = rt
+            .state
+            .export_notice
+            .as_ref()
+            .expect("in-progress export notice shown while exporting");
+        assert_eq!(notice.kind, crate::export::ExportNoticeKind::InProgress);
+        assert!(notice.message.contains("busy.html"));
+        assert!(notice.open_path.is_none());
+        assert!(rt.find("export-notice-bar").is_some());
+        assert!(rt.find("export-notice-loader").is_some());
+        assert!(rt.find("export-notice-open").is_none());
+        assert!(rt.find("export-notice-reveal-folder").is_none());
+
+        // Verify accessibility tree marks action-export-html busy/disabled.
+        let a11y_str = rt.accessibility_json().to_string();
+        assert!(
+            a11y_str.contains("Exporting HTML"),
+            "rail button label should indicate exporting HTML: {a11y_str}"
+        );
+
+        // Open tab context menu while exporting to verify HTML item is disabled while PDF stays enabled.
+        rt.update(|s, _| {
+            s.tab_context_menu = Some(TabContextMenuState {
+                tab_id,
+                x: 40.0,
+                y: 20.0,
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        let menu_a11y = rt.accessibility_json().to_string();
+        assert!(
+            menu_a11y.contains("\"key\":\"tab-ctx-export-html\",\"name\":\"Export HTML\",\"role\":\"menu-item\",\"states\":[\"disabled\"]"),
+            "tab context menu Export HTML should be disabled while exporting: {menu_a11y}"
+        );
+
+        // Flush worker and apply completion.
+        rt.state.export_worker.flush();
+        rt.update(|s, tx| {
+            s.tab_context_menu = None;
+            assert!(s.apply_completed_exports(tx));
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(
+            !rt.state
+                .is_tab_exporting(tab_id, crate::export::ExportFormat::Html)
+        );
+        assert!(!rt.state.is_tab_busy(tab_id));
+        let done_notice = rt
+            .state
+            .export_notice
+            .as_ref()
+            .expect("completed export notice shown");
+        assert_eq!(done_notice.kind, crate::export::ExportNoticeKind::Completed);
+        assert_eq!(done_notice.open_path.as_deref(), Some(html_out.as_path()));
+        assert!(rt.find("export-notice-open").is_some());
+        assert!(rt.find("export-notice-reveal-folder").is_some());
+    }
+
+    #[test]
+    fn pdf_browser_failure_writes_fallback_html_and_supports_retry_and_open_fallback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src_path = dir.path().join("report.md");
+        std::fs::write(&src_path, "# Quarterly Report\n\nContent.\n").unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            load_file(s, &src_path);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let tab_id = rt.state.active_tab().id;
+        let pdf_out = dir.path().join("report.pdf");
+        let missing_browser = dir.path().join("missing-headless-browser");
+
+        rt.update(|s, _| {
+            assert!(enqueue_export_for_tab(
+                s,
+                tab_id,
+                crate::export::ExportFormat::Pdf,
+                pdf_out.clone(),
+                Some(Some(missing_browser)),
+            ));
+        });
+        rt.state.export_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_exports(tx));
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert!(
+            !rt.state
+                .is_tab_exporting(tab_id, crate::export::ExportFormat::Pdf)
+        );
+        assert!(rt.state.export_notice.is_none());
+        assert_eq!(rt.state.errors.items().len(), 1);
+        let err = &rt.state.errors.items()[0].error;
+        assert!(err.can_retry(), "ExportDocument error should be retryable");
+        let fallback_path = err
+            .export_fallback_path()
+            .expect("browser failure should provide print-ready HTML fallback path")
+            .to_path_buf();
+        assert!(fallback_path.is_file());
+        assert!(
+            crate::i18n::app_error_message(Language::En, err).contains("report.print.html"),
+            "error message should mention fallback HTML file"
+        );
+        assert!(rt.find("error-bar-retry").is_some());
+        assert!(rt.find("error-bar-open-fallback").is_some());
+
+        // Clicking Retry dismisses the error and re-enqueues the PDF export.
+        click(&mut rt, "error-bar-retry");
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.state.errors.is_empty());
+        assert!(
+            rt.state
+                .is_tab_exporting(tab_id, crate::export::ExportFormat::Pdf)
+        );
+        let retry_notice = rt
+            .state
+            .export_notice
+            .as_ref()
+            .expect("retrying export shows in-progress notice");
+        assert_eq!(
+            retry_notice.kind,
+            crate::export::ExportNoticeKind::InProgress
+        );
+        assert!(retry_notice.message.contains("report.pdf"));
+
+        // Drain the retried worker job cleanly before tempdir drops.
+        rt.state.export_worker.flush();
+        rt.update(|s, tx| {
+            let _ = s.apply_completed_exports(tx);
+        });
+    }
+
+    #[test]
+    fn export_notice_bar_renders_independently_when_unrelated_errors_are_visible() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let html_out = dir.path().join("notes.html");
+        std::fs::write(&html_out, "<h1>Notes</h1>").unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.push_error(crate::error::AppError::DropImageRequiresOpenDoc);
+            s.export_notice = Some(crate::export::ExportNotice::completed(
+                crate::i18n::export_succeeded_message(Language::En, "notes.html"),
+                Some(html_out.clone()),
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let err_stack = element_info(&rt, "error-bar-stack");
+        let notice_bar = element_info(&rt, "export-notice-bar");
+        assert!(
+            notice_bar.rect[1] >= err_stack.rect[1] + err_stack.rect[3],
+            "export-notice-bar should render below error-bar-stack: notice_y={}, stack_bottom={}",
+            notice_bar.rect[1],
+            err_stack.rect[1] + err_stack.rect[3]
+        );
+        assert!(rt.find("export-notice-open").is_some());
+        assert!(rt.find("export-notice-reveal-folder").is_some());
     }
 
     #[test]
@@ -30899,10 +31115,10 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         click(&mut rt, "input");
         rt.frame(1.0 / 60.0);
         rt.update(|s, _| {
-            s.export_notice = Some(crate::export::ExportNotice {
-                message: "Exported".to_owned(),
-                open_path: None,
-            });
+            s.export_notice = Some(crate::export::ExportNotice::completed(
+                "Exported".to_owned(),
+                None,
+            ));
         });
         rt.frame(1.0 / 60.0);
         assert!(rt.state.export_notice.is_some());

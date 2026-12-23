@@ -256,6 +256,11 @@ pub struct Strings {
     pub export_pdf_title: &'static str,
     pub export_html: &'static str,
     pub export_pdf: &'static str,
+    pub exporting_html: &'static str,
+    pub exporting_pdf: &'static str,
+    pub export_open_file: &'static str,
+    pub export_reveal_folder: &'static str,
+    pub open_print_html: &'static str,
     pub open_in_browser: &'static str,
     pub dismiss_notice: &'static str,
     pub all_files_filter: &'static str,
@@ -604,6 +609,11 @@ pub static ZH: Strings = Strings {
     export_pdf_title: "导出 PDF",
     export_html: "导出 HTML",
     export_pdf: "导出 PDF",
+    exporting_html: "正在导出 HTML…",
+    exporting_pdf: "正在导出 PDF…",
+    export_open_file: "打开",
+    export_reveal_folder: "打开所在文件夹",
+    open_print_html: "打开可打印 HTML",
     open_in_browser: "在浏览器中打开",
     dismiss_notice: "关闭提示",
     all_files_filter: "所有文件",
@@ -952,6 +962,11 @@ pub static EN: Strings = Strings {
     export_pdf_title: "Export PDF",
     export_html: "Export HTML",
     export_pdf: "Export PDF",
+    exporting_html: "Exporting HTML…",
+    exporting_pdf: "Exporting PDF…",
+    export_open_file: "Open",
+    export_reveal_folder: "Reveal Folder",
+    open_print_html: "Open Print HTML",
     open_in_browser: "Open in Browser",
     dismiss_notice: "Dismiss notice",
     all_files_filter: "All Files",
@@ -1471,7 +1486,32 @@ pub fn app_error_message(lang: Language, error: &AppError) -> String {
         AppError::DropImageRequiresOpenDoc => strings(lang).drop_image_open_doc_first.to_owned(),
         AppError::DropMixedImagesSkipped => strings(lang).drop_mixed_images_skipped.to_owned(),
         AppError::PasteImageTargetGone { .. } => strings(lang).paste_image_target_gone.to_owned(),
-        AppError::ExportDocument { path, error, .. } => error.localized_message(lang, path),
+        AppError::ExportDocument {
+            path,
+            error,
+            fallback_html_path,
+            ..
+        } => {
+            let base = error.localized_message(lang, path);
+            match fallback_html_path {
+                Some(fallback_path) => {
+                    let fb_name = display_file_name(fallback_path);
+                    match lang {
+                        Language::Zh => {
+                            format!(
+                                "{base}。已生成可打印 HTML（{fb_name}），可重试导出 PDF 或打开可打印 HTML。"
+                            )
+                        }
+                        Language::En => {
+                            format!(
+                                "{base}. Saved print-ready HTML ({fb_name}) — retry PDF export or open the print-ready HTML."
+                            )
+                        }
+                    }
+                }
+                None => base,
+            }
+        }
         AppError::AutoSaveConflict { path, .. } => {
             error_auto_save_conflict(lang, &display_file_name(path))
         }
@@ -1617,6 +1657,19 @@ pub fn error_export_empty_output(lang: Language, name: &str) -> String {
     match lang {
         Language::Zh => format!("PDF 导出失败：未能生成有效的 {name}"),
         Language::En => format!("PDF export failed: did not produce a valid {name}"),
+    }
+}
+
+pub(crate) fn export_in_progress_message(
+    lang: Language,
+    format: crate::export::ExportFormat,
+    name: &str,
+) -> String {
+    match (lang, format) {
+        (Language::Zh, crate::export::ExportFormat::Html) => format!("正在导出 HTML 至 {name}…"),
+        (Language::Zh, crate::export::ExportFormat::Pdf) => format!("正在导出 PDF 至 {name}…"),
+        (Language::En, crate::export::ExportFormat::Html) => format!("Exporting HTML to {name}…"),
+        (Language::En, crate::export::ExportFormat::Pdf) => format!("Exporting PDF to {name}…"),
     }
 }
 
