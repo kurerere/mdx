@@ -26,8 +26,8 @@ use crate::ui::preview::*;
 use crate::ui::titlebar::*;
 use crate::updater;
 use rune::{
-    Color, Cursor, Cx, Edge, El, Icon, Spring, SpringPair, TextStyle, Transition, Tx, col, el,
-    icon, row, text,
+    Color, Cursor, Curve, Cx, Easing, Edge, El, Icon, Key, Orientation, Phase, Spring, SpringPair,
+    TextStyle, Transition, Tx, col, el, icon, row, text,
 };
 use rune_kit::{
     Button, ButtonVariant, ControlSize, DialogMetrics, IconButton, IconButtonVariant, Kit, Loader,
@@ -105,6 +105,167 @@ pub(crate) static PREVIEW_EYE_ICON: Icon = Icon {
         r#"<circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="1.8"/>"#,
     ),
 };
+
+pub(crate) static SPLIT_VIEW_ICON: Icon = Icon {
+    name: "mdx-split-view",
+    view: 24.0,
+    body: concat!(
+        r#"<rect x="3" y="4.5" width="18" height="15" rx="2.5" stroke="currentColor" stroke-width="1.8"/>"#,
+        r#"<path d="M12 4.5V19.5" stroke="currentColor" stroke-width="1.8"/>"#,
+    ),
+};
+
+pub(crate) const SPLIT_MIN_PANE_WIDTH: f32 = 260.0;
+pub(crate) const SPLIT_MIN_TOTAL_WIDTH: f32 = 560.0;
+pub(crate) const SPLIT_DIVIDER_WIDTH: f32 = 1.0;
+pub(crate) const SPLIT_HANDLE_WIDTH: f32 = 10.0;
+pub(crate) const SPLIT_DIVIDER_ACTIVE_WIDTH: f32 = 2.0;
+pub(crate) const SPLIT_KEY_STEP_PX: f32 = 24.0;
+pub(crate) const SPLIT_KEY_STEP_LARGE_PX: f32 = 64.0;
+
+pub(crate) fn clamp_split_pane_widths(ratio: f32, pane_w: f32) -> (f32, f32) {
+    let available = (pane_w - SPLIT_DIVIDER_WIDTH).max(0.0);
+    let min_w = SPLIT_MIN_PANE_WIDTH.min(available * 0.5);
+    let max_source = (available - min_w).max(min_w);
+    let desired = available * crate::settings::sanitize_split_ratio(ratio);
+    let source_w = desired.clamp(min_w, max_source).round();
+    let preview_w = (available - source_w).max(min_w);
+    (source_w, preview_w)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn split_resize_handle(
+    slot_w: f32,
+    source_w: f32,
+    pane_w: f32,
+    dragging: bool,
+    motion_spring: Spring,
+    reduced_motion: bool,
+    lang: Language,
+    k: &Kit,
+) -> El {
+    let overhang = (SPLIT_HANDLE_WIDTH - SPLIT_DIVIDER_WIDTH) * 0.5;
+    let inset = (SPLIT_HANDLE_WIDTH - SPLIT_DIVIDER_ACTIVE_WIDTH) * 0.5;
+    let available = (pane_w - SPLIT_DIVIDER_WIDTH).max(1.0);
+    let min_w = SPLIT_MIN_PANE_WIDTH.min(available * 0.5);
+    let max_source = (available - min_w).max(min_w);
+
+    let mut indicator = el()
+        .key("split-resize-indicator")
+        .pin(Some(inset), Some(0.0), None, Some(0.0))
+        .w(SPLIT_DIVIDER_ACTIVE_WIDTH)
+        .fill(k.c.border_focus)
+        .a11y_hidden()
+        .transition(Transition::none());
+    if !dragging {
+        indicator = indicator.group_opacity(0.0, 1.0);
+        if !reduced_motion {
+            indicator = indicator.group_motion(
+                Curve::tween(0.10, Easing::EASE_OUT),
+                Curve::tween(0.14, Easing::EASE_IN_OUT),
+            );
+        }
+    }
+
+    let handle = el()
+        .key("split-resize-handle")
+        .role("separator")
+        .orientation(Orientation::Vertical)
+        .label(strings(lang).resize_split)
+        .focusable(true)
+        .cursor(Cursor::ResizeColumn)
+        .pin(
+            Some(slot_w + source_w - overhang),
+            Some(0.0),
+            None,
+            Some(0.0),
+        )
+        .w(SPLIT_HANDLE_WIDTH)
+        .fill(Color::TRANSPARENT)
+        .hover_group_pointer()
+        .motion(motion_spring)
+        .transition(Transition::none())
+        .on_key(move |s: &mut State, ev, tx| {
+            if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
+                return false;
+            }
+            let (cur_w, _) = clamp_split_pane_widths(s.split_ratio, pane_w);
+            let next_ratio = match &ev.key {
+                Key::Left => {
+                    let step = if ev.mods.shift {
+                        SPLIT_KEY_STEP_LARGE_PX
+                    } else {
+                        SPLIT_KEY_STEP_PX
+                    };
+                    Some(((cur_w - step).clamp(min_w, max_source)) / available)
+                }
+                Key::Right => {
+                    let step = if ev.mods.shift {
+                        SPLIT_KEY_STEP_LARGE_PX
+                    } else {
+                        SPLIT_KEY_STEP_PX
+                    };
+                    Some(((cur_w + step).clamp(min_w, max_source)) / available)
+                }
+                Key::Home if !ev.mods.shift => Some(min_w / available),
+                Key::End if !ev.mods.shift => Some(max_source / available),
+                Key::Enter if !ev.mods.shift => Some(crate::settings::SPLIT_RATIO_DEFAULT),
+                Key::Text(t) if !ev.mods.shift && t == " " => {
+                    Some(crate::settings::SPLIT_RATIO_DEFAULT)
+                }
+                _ => None,
+            };
+            let Some(next_ratio) = next_ratio else {
+                return false;
+            };
+            s.split_drag = None;
+            s.split_ratio = crate::settings::sanitize_split_ratio(next_ratio);
+            s.persist_config();
+            tx.instant();
+            true
+        })
+        .on_drag(move |s: &mut State, d, tx| match d.phase {
+            Phase::Down => {
+                let (start_source_w, _) = clamp_split_pane_widths(s.split_ratio, pane_w);
+                s.split_drag = Some(SplitDragState {
+                    start_ratio: s.split_ratio,
+                    start_source_w,
+                });
+            }
+            Phase::Move => {
+                let Some(drag) = s.split_drag else {
+                    tx.live_only();
+                    return;
+                };
+                let next_w = (drag.start_source_w + d.dx).clamp(min_w, max_source);
+                let next_ratio = crate::settings::sanitize_split_ratio(next_w / available);
+                if (next_ratio - s.split_ratio).abs() > 0.001 {
+                    s.split_ratio = next_ratio;
+                    tx.instant();
+                } else {
+                    tx.live_only();
+                }
+            }
+            Phase::Up => {
+                let Some(drag) = s.split_drag.take() else {
+                    return;
+                };
+                if d.cancelled() {
+                    s.split_ratio = drag.start_ratio;
+                    tx.instant();
+                } else {
+                    s.persist_config();
+                }
+            }
+        })
+        .on_double_press(|s: &mut State| {
+            s.split_drag = None;
+            s.split_ratio = crate::settings::SPLIT_RATIO_DEFAULT;
+            s.persist_config();
+        })
+        .child(indicator);
+    k.focus_ring(handle, 2.0, 2.0)
+}
 
 pub(crate) static GRIP_ICON: Icon = Icon {
     name: "mdx-grip-dots",
@@ -260,7 +421,8 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
     ]);
     let outline_w = clamp_outline_width(s.outline_width, body_w);
     let dragging_outline = s.outline_drag.is_some();
-    let drawer_spring = if dragging_outline || cx.is_reduced_motion() {
+    let dragging_split = s.split_drag.is_some();
+    let drawer_spring = if dragging_outline || dragging_split || cx.is_reduced_motion() {
         Spring::NONE
     } else {
         OUTLINE_DRAWER_SPRING
@@ -272,6 +434,15 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
     };
     let pane_w = (body_w - slot_w).max(OUTLINE_MIN_CONTENT_WIDTH);
     let height = (body_h - 66.0).max(160.0);
+    let split_active = s
+        .active_document()
+        .is_some_and(|d| d.mode == DocumentMode::Split)
+        && pane_w >= SPLIT_MIN_TOTAL_WIDTH;
+    let (split_source_w, split_preview_w) = if split_active {
+        clamp_split_pane_widths(s.split_ratio, pane_w)
+    } else {
+        (0.0, 0.0)
+    };
 
     let mut outline_slot = el()
         .key("outline-slot")
@@ -331,6 +502,56 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
                 drawer_spring,
                 cx.is_reduced_motion(),
             ),
+            DocumentMode::Split if split_active => row()
+                .key("split-pane")
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .child(
+                    col()
+                        .key("split-source-pane-wrap")
+                        .w(split_source_w)
+                        .h_full()
+                        .min_w(0.0)
+                        .child(source_content_with_key(
+                            document,
+                            lang,
+                            k,
+                            height,
+                            s.typewriter_mode,
+                            drawer_spring,
+                            cx.is_reduced_motion(),
+                            "split-source-pane",
+                        )),
+                )
+                .child(vertical_rule(k).key("split-divider"))
+                .child(
+                    col()
+                        .key("split-preview-pane-wrap")
+                        .w(split_preview_w)
+                        .h_full()
+                        .min_w(0.0)
+                        .child(preview_content_with_options(
+                            document,
+                            tab_id,
+                            lang,
+                            k,
+                            split_preview_w,
+                            layout_spec,
+                            drawer_spring,
+                            "split-preview-pane",
+                            true,
+                        )),
+                ),
+            DocumentMode::Split => source_content(
+                document,
+                lang,
+                k,
+                height,
+                s.typewriter_mode,
+                drawer_spring,
+                cx.is_reduced_motion(),
+            ),
         }
     } else {
         empty_state(s, k, cx.is_reduced_motion())
@@ -370,6 +591,18 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
             k,
         ));
     }
+    if split_active {
+        body = body.child(split_resize_handle(
+            slot_w,
+            split_source_w,
+            pane_w,
+            dragging_split,
+            drawer_spring,
+            cx.is_reduced_motion(),
+            lang,
+            k,
+        ));
+    }
     body = body.child(outline_toggle(s, lang, k));
     if let Some(document) = s.active_document() {
         body = body
@@ -388,15 +621,19 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
             ));
         }
     }
-    if dragging_outline {
+    if dragging_outline || dragging_split {
         body = body.child(
-            el().key("outline-drag-shield")
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .hit()
-                .cursor(Cursor::ResizeColumn)
-                .fill(Color::TRANSPARENT)
-                .a11y_hidden()
-                .transition(Transition::none()),
+            el().key(if dragging_split {
+                "split-drag-shield"
+            } else {
+                "outline-drag-shield"
+            })
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .hit()
+            .cursor(Cursor::ResizeColumn)
+            .fill(Color::TRANSPARENT)
+            .a11y_hidden()
+            .transition(Transition::none()),
         );
     }
     body
@@ -1041,8 +1278,11 @@ fn insert_dropped_images(s: &mut State, images: &[PathBuf]) {
         .collect::<Vec<_>>()
         .join("\n");
     if let Some(doc) = s.active_document_mut() {
-        if doc.mode == DocumentMode::Source {
+        if doc.mode.uses_source_buffer() {
             doc.insert_source_text(&md, true);
+            if doc.mode == DocumentMode::Split {
+                doc.schedule_split_preview_sync(None);
+            }
         } else if let Some(fid) = doc.focused_block {
             let snap = doc.snapshot_block_for_history(fid);
             let mut insert_after_pos = None;

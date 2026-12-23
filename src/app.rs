@@ -176,6 +176,12 @@ pub(crate) struct OutlineDragState {
     pub(crate) start_width: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SplitDragState {
+    pub(crate) start_ratio: f32,
+    pub(crate) start_source_w: f32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OverlayKind {
     CommandPalette,
@@ -810,6 +816,8 @@ pub(crate) struct State {
     pub(crate) folder_tree: FolderTreeState,
     pub(crate) outline_width: f32,
     pub(crate) outline_drag: Option<OutlineDragState>,
+    pub(crate) split_ratio: f32,
+    pub(crate) split_drag: Option<SplitDragState>,
     pub(crate) outline_minimap_open: bool,
     pub(crate) outline_minimap_hovered: bool,
     pub(crate) outline_minimap_dismissed_while_hovered: bool,
@@ -2261,6 +2269,8 @@ impl Default for State {
             folder_tree: FolderTreeState::default(),
             outline_width: OUTLINE_PANEL_WIDTH,
             outline_drag: None,
+            split_ratio: settings::SPLIT_RATIO_DEFAULT,
+            split_drag: None,
             outline_minimap_open: false,
             outline_minimap_hovered: false,
             outline_minimap_dismissed_while_hovered: false,
@@ -2410,6 +2420,7 @@ impl State {
             typewriter_mode: self.typewriter_mode,
             shortcuts: self.shortcuts.clone(),
             outline_width: self.outline_width,
+            split_ratio: settings::sanitize_split_ratio(self.split_ratio),
             sidebar_mode: self.sidebar_mode,
             window_width: self.window_size.map(|(w, _)| w),
             window_height: self.window_size.map(|(_, h)| h),
@@ -2547,7 +2558,7 @@ impl State {
                     tx.scroll_center_in("document-scroll", row_key);
                 }
             }
-            DocumentMode::Source => {
+            DocumentMode::Source | DocumentMode::Split => {
                 doc.typewriter_last_target = None;
                 let line = doc.source_caret_line();
                 if doc.typewriter_last_source_line == Some(line) {
@@ -2801,6 +2812,7 @@ impl State {
                 .outline_width
                 .clamp(OUTLINE_MIN_WIDTH, OUTLINE_MAX_WIDTH);
         }
+        self.split_ratio = settings::sanitize_split_ratio(cfg.split_ratio);
         self.sidebar_mode = cfg.sidebar_mode;
         self.window_size = sanitize_window_size(cfg.window_width, cfg.window_height);
         self.window_maximized = cfg.window_maximized;
@@ -3096,7 +3108,9 @@ impl State {
     pub(crate) fn fallback_focus_target(&self) -> Option<(String, bool)> {
         if let Some(doc) = self.active_document() {
             match doc.mode {
-                DocumentMode::Source => return Some(("source-editor".to_owned(), false)),
+                DocumentMode::Source | DocumentMode::Split => {
+                    return Some(("source-editor".to_owned(), false));
+                }
                 DocumentMode::Preview => {
                     if let Some(code_id) = doc.active_code_block
                         && doc.blocks.position_by_id(code_id).is_some()
@@ -3183,7 +3197,7 @@ impl State {
     fn current_find_replace_editor_focus(&self) -> Option<(String, bool)> {
         let doc = self.active_document()?;
         match doc.mode {
-            DocumentMode::Source => Some(("source-editor".to_owned(), false)),
+            DocumentMode::Source | DocumentMode::Split => Some(("source-editor".to_owned(), false)),
             DocumentMode::Preview => {
                 if let Some(code_id) = doc.active_code_block
                     && doc.blocks.position_by_id(code_id).is_some()
@@ -5518,6 +5532,26 @@ impl State {
         changed
     }
 
+    pub(crate) fn poll_split_preview_debounces(&mut self, now: f64) -> bool {
+        let mut changed = false;
+        for tab in &mut self.tabs {
+            if let Some(doc) = tab.as_document_mut() {
+                changed |= doc.poll_split_preview_debounce(now);
+            }
+        }
+        for (key, slot) in &mut self.other_windows {
+            if !self.window_meta.get(key).is_some_and(|m| m.open) {
+                continue;
+            }
+            for tab in &mut slot.tabs {
+                if let Some(doc) = tab.as_document_mut() {
+                    changed |= doc.poll_split_preview_debounce(now);
+                }
+            }
+        }
+        changed
+    }
+
     pub(crate) fn poll_source_metadata_debounces(&mut self, now: f64) -> bool {
         let mut changed = false;
         let primary_outline_visible =
@@ -6796,7 +6830,7 @@ impl State {
             self.sync_auto_folder_root();
             self.ensure_link_index();
         } else if let Some(document) = self.active_document_mut()
-            && document.mode == DocumentMode::Source
+            && document.mode.uses_source_buffer()
         {
             document.refresh_source_headings_if_dirty();
         }
@@ -6818,7 +6852,7 @@ impl State {
             self.sync_auto_folder_root();
             self.ensure_link_index();
         } else if let Some(document) = self.active_document_mut()
-            && document.mode == DocumentMode::Source
+            && document.mode.uses_source_buffer()
         {
             document.refresh_source_headings_if_dirty();
         }
@@ -7422,8 +7456,11 @@ pub(crate) fn enqueue_document_save_for_tab_with_options(
         let doc = s
             .find_tab_any_window_mut(tab_id)
             .and_then(Tab::as_document_mut)?;
-        if doc.mode == DocumentMode::Source {
+        if doc.mode.uses_source_buffer() {
             doc.flush_source_metadata(true);
+            if doc.mode == DocumentMode::Split && doc.split_preview_dirty {
+                doc.sync_split_preview_now();
+            }
         }
         let saving_same_file = doc.path().is_some_and(|p| {
             p == path.as_path() || doc.canonical_path().is_some_and(|cp| cp == path.as_path())
@@ -7798,6 +7835,8 @@ pub(crate) fn reload_tab_from_disk_force_with_manual(
                 doc.apply_prepared_reload_for_scale(prepared, text_scale);
                 if doc.mode == DocumentMode::Source {
                     doc.flush_source_metadata(true);
+                } else if doc.mode == DocumentMode::Split && doc.split_preview_dirty {
+                    doc.sync_split_preview_now();
                 }
                 doc.canonical_path = crate::windows::canonicalize_path(&path);
                 if doc.find_replace_open() {
@@ -7995,6 +8034,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let auto_save_changed = s.poll_auto_save_and_recovery(now, tx);
     let mermaid_changed = s.poll_mermaid_preview_debounces(now);
     let source_metadata_changed = s.poll_source_metadata_debounces(now);
+    let split_preview_changed = s.poll_split_preview_debounces(now);
     s.poll_stale_tab_tear();
     let default_editor_changed = s.poll_default_editor(tx);
     let updater_changed = updater::poll_updater(s, now, tx);
@@ -8014,6 +8054,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         || auto_save_changed
         || mermaid_changed
         || source_metadata_changed
+        || split_preview_changed
         || default_editor_changed
         || updater_changed
 }

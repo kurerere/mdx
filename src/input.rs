@@ -18,6 +18,7 @@ pub(crate) fn is_shortcut_action_available(s: &State, action: ShortcutAction) ->
         | ShortcutAction::ExportHtml
         | ShortcutAction::ExportPdf
         | ShortcutAction::ToggleMode
+        | ShortcutAction::ToggleSplit
         | ShortcutAction::ToggleOutline => s.active_document().is_some(),
         ShortcutAction::Reload => s.active_document().is_some_and(|d| d.path().is_some()),
         ShortcutAction::FindNext | ShortcutAction::FindPrev => s
@@ -163,6 +164,14 @@ pub(crate) fn dispatch_shortcut_action(s: &mut State, action: ShortcutAction, tx
                 false
             }
         }
+        ShortcutAction::ToggleSplit => {
+            if s.active_document().is_some() {
+                toggle_split_mode(s, tx);
+                true
+            } else {
+                false
+            }
+        }
         ShortcutAction::ToggleSidebar => {
             s.toggle_sidebar(tx);
             true
@@ -221,11 +230,25 @@ fn is_inline_link_editor_focused(s: &State, tx: &Tx) -> bool {
 
 pub(crate) fn toggle_document_mode(s: &mut State, tx: &mut Tx) {
     s.outline_drag = None;
+    s.split_drag = None;
     s.reset_outline_minimap_state();
     if let Some(document) = s.active_document_mut() {
         match document.mode {
             DocumentMode::Preview => document.switch_to_source_with_tx(tx),
-            DocumentMode::Source => document.switch_to_preview_with_tx(tx),
+            DocumentMode::Source | DocumentMode::Split => document.switch_to_preview_with_tx(tx),
+        }
+        s.mark_session_manifest_dirty();
+    }
+}
+
+pub(crate) fn toggle_split_mode(s: &mut State, tx: &mut Tx) {
+    s.outline_drag = None;
+    s.split_drag = None;
+    s.reset_outline_minimap_state();
+    if let Some(document) = s.active_document_mut() {
+        match document.mode {
+            DocumentMode::Split => document.switch_to_preview_with_tx(tx),
+            DocumentMode::Preview | DocumentMode::Source => document.switch_to_split_with_tx(tx),
         }
         s.mark_session_manifest_dirty();
     }
@@ -233,6 +256,7 @@ pub(crate) fn toggle_document_mode(s: &mut State, tx: &mut Tx) {
 
 pub(crate) fn toggle_outline(s: &mut State, _tx: &mut Tx) {
     s.outline_drag = None;
+    s.split_drag = None;
     s.reset_outline_minimap_state();
     if s.active_document().is_none() {
         return;
@@ -243,7 +267,7 @@ pub(crate) fn toggle_outline(s: &mut State, _tx: &mut Tx) {
         s.sidebar_mode = SidebarMode::Outline;
         s.sidebar_open = true;
         if let Some(document) = s.active_document_mut()
-            && document.mode == DocumentMode::Source
+            && document.mode.uses_source_buffer()
         {
             document.refresh_source_headings_if_dirty();
         }
@@ -614,6 +638,7 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         ShortcutAction::NewTab,
         ShortcutAction::CloseTab,
         ShortcutAction::ToggleMode,
+        ShortcutAction::ToggleSplit,
         ShortcutAction::ToggleSidebar,
         ShortcutAction::ToggleOutline,
         ShortcutAction::ToggleFocusMode,

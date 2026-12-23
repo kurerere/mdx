@@ -3147,13 +3147,14 @@ pub(crate) fn edit_visual_sig(edit: &TextEdit) -> EditVisualSig {
     }
 }
 
-pub(crate) fn markdown_document(
+pub(crate) fn markdown_document_with_options(
     document: &OpenDocument,
     tab_id: u64,
     lang: Language,
     k: &Kit,
     prose_w: f32,
     layout: PreviewLayoutSpec,
+    read_only: bool,
 ) -> El {
     let t = strings(lang);
     let prose_width = layout.prose_width;
@@ -3162,6 +3163,26 @@ pub(crate) fn markdown_document(
     let column_max_w = prose_width.max_width().map(|w| w + GUTTER_WIDTH);
     let total_blocks = document.blocks.len();
     if total_blocks == 0 {
+        if read_only {
+            return col()
+                .key("markdown-preview")
+                .w_full()
+                .instant_changes()
+                .child(apply_optional_max_w(
+                    col()
+                        .key("empty-doc-block-readonly")
+                        .w_full()
+                        .self_center()
+                        .min_h(220.0)
+                        .py(8.0)
+                        .child(
+                            text(t.block_placeholder)
+                                .font(k.ty.body)
+                                .color(k.c.text_faint),
+                        ),
+                    prose_width.max_width(),
+                ));
+        }
         return col()
             .key("markdown-preview")
             .w_full()
@@ -3253,7 +3274,11 @@ pub(crate) fn markdown_document(
             }
         })
         .virtual_rows(
-            total_blocks + 1,
+            if read_only {
+                total_blocks
+            } else {
+                total_blocks + 1
+            },
             48.0,
             |s: &State, i: usize| -> Cow<'_, str> {
                 let Some(doc) = s.active_document() else {
@@ -3496,7 +3521,8 @@ pub(crate) fn markdown_document(
                             | (u32::from(active_frontmatter_here) << 12)
                             | (u32::from(collapsed_frontmatter_here) << 13)
                             | (u32::from(active_math_here) << 14)
-                            | (u32::from(focus_dimmed) << 15);
+                            | (u32::from(focus_dimmed) << 15)
+                            | (u32::from(read_only) << 16);
                         let version = RowVersion {
                             block_rev,
                             top_gap_bits: top_gap.to_bits(),
@@ -3737,26 +3763,60 @@ pub(crate) fn markdown_document(
                                 );
                             }
 
-                            render_block_with_gutter(
-                                GutterBlockSpec {
-                                    doc_tab_id,
-                                    block_id,
-                                    is_heading,
-                                    badge: block.badge(),
-                                    top_gap,
-                                    handle_top_offset: block_handle_top_offset(block),
-                                    always_show_handles,
-                                    menu_open: menu_open_here,
-                                    dragging_this,
-                                    dragging_moved,
-                                    drop_here,
-                                    focus_dimmed,
-                                    prose_width,
-                                },
-                                content,
-                                lang,
-                                &row_kit,
-                            )
+                            if read_only {
+                                col().w_full().pt(top_gap).child(apply_optional_max_w(
+                                    col()
+                                        .key(format!("center-{doc_tab_id}-{block_id}"))
+                                        .w_full()
+                                        .self_center()
+                                        .on_layout_tx(move |s: &mut State, rect, tx| {
+                                            if s.active_tab().id != doc_tab_id {
+                                                tx.live_only();
+                                                return;
+                                            }
+                                            let changed =
+                                                s.active_document_mut().is_some_and(|doc| {
+                                                    let doc_y = rect[1] - doc.canvas_y;
+                                                    let doc_y_changed =
+                                                        doc.block_doc_y.get(&block_id).is_none_or(
+                                                            |prev| (*prev - doc_y).abs() > 0.5,
+                                                        );
+                                                    if doc_y_changed {
+                                                        doc.block_doc_y.insert(block_id, doc_y);
+                                                    }
+                                                    is_heading
+                                                        && doc_y_changed
+                                                        && doc.update_active_heading_from_scroll()
+                                                });
+                                            if !changed {
+                                                tx.live_only();
+                                            }
+                                        })
+                                        .child(content),
+                                    prose_width.max_width(),
+                                ))
+                            } else {
+                                render_block_with_gutter(
+                                    GutterBlockSpec {
+                                        doc_tab_id,
+                                        block_id,
+                                        is_heading,
+                                        badge: block.badge(),
+                                        top_gap,
+                                        handle_top_offset: block_handle_top_offset(block),
+                                        always_show_handles,
+                                        menu_open: menu_open_here,
+                                        dragging_this,
+                                        dragging_moved,
+                                        drop_here,
+                                        focus_dimmed,
+                                        prose_width,
+                                    },
+                                    content,
+                                    lang,
+                                    &row_kit,
+                                )
+                            }
                         };
                         memo(row_key, version, build_row)
                     })
@@ -3774,30 +3834,68 @@ pub(crate) fn preview_content(
     layout: PreviewLayoutSpec,
     drawer_spring: Spring,
 ) -> El {
+    preview_content_with_options(
+        document,
+        tab_id,
+        lang,
+        k,
+        pane_w,
+        layout,
+        drawer_spring,
+        "content-pane",
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn preview_content_with_options(
+    document: &OpenDocument,
+    tab_id: u64,
+    lang: Language,
+    k: &Kit,
+    pane_w: f32,
+    layout: PreviewLayoutSpec,
+    drawer_spring: Spring,
+    pane_key: &'static str,
+    read_only: bool,
+) -> El {
     let prose_width = layout.prose_width;
-    let (extra_right, prose_w) = match prose_width.max_width() {
-        Some(max_w) => {
-            let extra = (pane_w - (max_w + 48.0 + GUTTER_WIDTH))
-                .clamp(0.0, GUTTER_WIDTH)
-                .floor();
-            let prose = (pane_w - 48.0 - extra - GUTTER_WIDTH)
-                .clamp(200.0, max_w)
-                .floor();
-            (extra, prose)
+    let (extra_right, prose_w) = if read_only {
+        let extra = 36.0;
+        let prose = match prose_width.max_width() {
+            Some(max_w) => (pane_w - 48.0 - extra).clamp(180.0, max_w).floor(),
+            None => (pane_w - 48.0 - extra).max(180.0).floor(),
+        };
+        (extra, prose)
+    } else {
+        match prose_width.max_width() {
+            Some(max_w) => {
+                let extra = (pane_w - (max_w + 48.0 + GUTTER_WIDTH))
+                    .clamp(0.0, GUTTER_WIDTH)
+                    .floor();
+                let prose = (pane_w - 48.0 - extra - GUTTER_WIDTH)
+                    .clamp(200.0, max_w)
+                    .floor();
+                (extra, prose)
+            }
+            None => (0.0, (pane_w - 48.0 - GUTTER_WIDTH).max(200.0).floor()),
         }
-        None => (0.0, (pane_w - 48.0 - GUTTER_WIDTH).max(200.0).floor()),
     };
     let vertical_pad = if layout.typewriter_mode {
         (layout.viewport_h * 0.5).max(48.0).round()
     } else {
         48.0
     };
-    let column_max_w = prose_width.max_width().map(|w| w + GUTTER_WIDTH);
+    let column_max_w = if read_only {
+        prose_width.max_width()
+    } else {
+        prose_width.max_width().map(|w| w + GUTTER_WIDTH)
+    };
     let hit_kit = k.clone();
     let press_hit_kit = k.clone();
     let hit_rich_style = rich_style_for_kit(k);
     col()
-        .key("content-pane")
+        .key(pane_key)
         .motion(drawer_spring)
         .grow(1.0)
         .min_w(0.0)
@@ -4295,6 +4393,8 @@ pub(crate) fn preview_content(
                             let viewport_h =
                                 s.window_size.map_or(DEFAULT_WINDOW_SIZE.1, |(_, h)| h);
                             let preview_text_scale = s.effective_text_scale();
+                            let now = tx.clock();
+                            let mut synced_split = false;
                             let active_prose_width = s.appearance.prose_width;
                             let active_line_height = s.appearance.line_height;
                             let changed = s.active_document_mut().is_some_and(|doc| {
@@ -4307,6 +4407,9 @@ pub(crate) fn preview_content(
                                 if y_changed {
                                     doc.canvas_y = rect[1];
                                     doc.prune_offscreen_layout_caches(viewport_h);
+                                    if doc.mode == DocumentMode::Split {
+                                        synced_split = doc.sync_source_scroll_from_preview(now, tx);
+                                    }
                                 }
                                 if scale_changed || y_changed {
                                     doc.update_active_heading_from_scroll() || scale_changed
@@ -4314,21 +4417,33 @@ pub(crate) fn preview_content(
                                     false
                                 }
                             });
-                            if !changed {
+                            if !changed && !synced_split {
                                 tx.live_only();
                             }
                         })
-                        .child(apply_optional_max_w(
-                            col()
-                                .key("markdown-column")
-                                .w_full()
-                                .self_center()
-                                .motion(drawer_spring)
-                                .child(markdown_document(
-                                    document, tab_id, lang, k, prose_w, layout,
-                                )),
-                            column_max_w,
-                        )),
+                        .child({
+                            let mut col_el = apply_optional_max_w(
+                                col()
+                                    .key("markdown-column")
+                                    .w_full()
+                                    .self_center()
+                                    .motion(drawer_spring)
+                                    .child(markdown_document_with_options(
+                                        document, tab_id, lang, k, prose_w, layout, read_only,
+                                    )),
+                                column_max_w,
+                            );
+                            if read_only {
+                                col_el = col_el.child(
+                                    el().key("split-preview-readonly-shield")
+                                        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                                        .hit()
+                                        .fill(Color::TRANSPARENT)
+                                        .a11y_hidden(),
+                                );
+                            }
+                            col_el
+                        }),
                 )
                 .scroll_bar(k),
         )
@@ -4342,6 +4457,29 @@ pub(crate) fn source_content(
     typewriter_mode: bool,
     drawer_spring: Spring,
     reduced_motion: bool,
+) -> El {
+    source_content_with_key(
+        document,
+        lang,
+        k,
+        height,
+        typewriter_mode,
+        drawer_spring,
+        reduced_motion,
+        "content-pane",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn source_content_with_key(
+    document: &OpenDocument,
+    lang: Language,
+    k: &Kit,
+    height: f32,
+    typewriter_mode: bool,
+    drawer_spring: Spring,
+    reduced_motion: bool,
+    pane_key: &'static str,
 ) -> El {
     let t = strings(lang);
     let c = &k.c;
@@ -4404,6 +4542,22 @@ pub(crate) fn source_content(
     if !reduced_motion {
         field = field.animate_edit_layout();
     }
+    field = field.on_layout_tx(|s: &mut State, rect, tx| {
+        let now = tx.clock();
+        let synced = s.active_document_mut().is_some_and(|doc| {
+            if doc.mode != DocumentMode::Split {
+                return false;
+            }
+            let Some(origin_y) = doc.source_scroll_origin_y else {
+                return false;
+            };
+            let scroll_y = (origin_y - rect[1]).max(0.0);
+            doc.sync_preview_scroll_from_source(scroll_y, now, tx)
+        });
+        if !synced {
+            tx.live_only();
+        }
+    });
     let source_pad = if typewriter_mode {
         (max_inner * 0.5).max(0.0).round()
     } else {
@@ -4422,6 +4576,17 @@ pub(crate) fn source_content(
         .max_h(max_inner)
         .scroll(ScrollSpec {
             stick_bottom: false,
+        })
+        .on_layout_tx(|s: &mut State, rect, tx| {
+            if let Some(doc) = s.active_document_mut()
+                && doc.mode == DocumentMode::Split
+                && doc
+                    .source_scroll_origin_y
+                    .is_none_or(|prev| (prev - rect[1]).abs() > 0.5)
+            {
+                doc.source_scroll_origin_y = Some(rect[1]);
+            }
+            tx.live_only();
         })
         .child(scroll_child);
     let scrolled = ScrollBar::scroll_bar(viewport, k);
@@ -4446,7 +4611,7 @@ pub(crate) fn source_content(
         k.elevate(shell, k.elevation.input())
     };
     let mut pane = col()
-        .key("content-pane")
+        .key(pane_key)
         .motion(drawer_spring)
         .grow(1.0)
         .min_w(0.0)

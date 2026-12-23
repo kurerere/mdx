@@ -41,6 +41,7 @@ pub enum ShortcutAction {
     ExportHtml,
     ExportPdf,
     ToggleMode,
+    ToggleSplit,
     ToggleOutline,
     ToggleSidebar,
     ToggleFocusMode,
@@ -70,6 +71,7 @@ impl ShortcutAction {
         Self::ExportHtml,
         Self::ExportPdf,
         Self::ToggleMode,
+        Self::ToggleSplit,
         Self::ToggleOutline,
         Self::ToggleSidebar,
         Self::ToggleFocusMode,
@@ -111,6 +113,7 @@ impl ShortcutAction {
             ShortcutGroup::View,
             &[
                 Self::ToggleMode,
+                Self::ToggleSplit,
                 Self::ToggleOutline,
                 Self::ToggleSidebar,
                 Self::ToggleFocusMode,
@@ -142,6 +145,7 @@ impl ShortcutAction {
             | Self::ExportHtml
             | Self::ExportPdf => ShortcutGroup::File,
             Self::ToggleMode
+            | Self::ToggleSplit
             | Self::ToggleOutline
             | Self::ToggleSidebar
             | Self::ToggleFocusMode
@@ -172,6 +176,7 @@ impl ShortcutAction {
             Self::ExportHtml => "export-html",
             Self::ExportPdf => "export-pdf",
             Self::ToggleMode => "toggle-mode",
+            Self::ToggleSplit => "toggle-split",
             Self::ToggleOutline => "toggle-outline",
             Self::ToggleSidebar => "toggle-sidebar",
             Self::ToggleFocusMode => "toggle-focus-mode",
@@ -202,6 +207,7 @@ impl ShortcutAction {
             Self::ExportHtml => "mod+shift+e",
             Self::ExportPdf => "mod+alt+p",
             Self::ToggleMode => "mod+/",
+            Self::ToggleSplit => "mod+\\",
             Self::ToggleOutline => "mod+shift+o",
             Self::ToggleSidebar => "mod+shift+b",
             Self::ToggleFocusMode => "f8",
@@ -237,6 +243,7 @@ impl ShortcutAction {
             Self::ExportHtml => t.export_html,
             Self::ExportPdf => t.export_pdf,
             Self::ToggleMode => t.shortcut_toggle_mode,
+            Self::ToggleSplit => t.shortcut_toggle_split,
             Self::ToggleOutline => t.shortcut_toggle_outline,
             Self::ToggleSidebar => t.shortcut_toggle_sidebar,
             Self::ToggleFocusMode => t.shortcut_toggle_focus_mode,
@@ -269,6 +276,7 @@ pub struct ShortcutConfig {
     pub export_html: String,
     pub export_pdf: String,
     pub toggle_mode: String,
+    pub toggle_split: String,
     pub toggle_outline: String,
     pub toggle_sidebar: String,
     pub toggle_focus_mode: String,
@@ -299,6 +307,7 @@ impl Default for ShortcutConfig {
             export_html: ShortcutAction::ExportHtml.default_spec().to_owned(),
             export_pdf: ShortcutAction::ExportPdf.default_spec().to_owned(),
             toggle_mode: ShortcutAction::ToggleMode.default_spec().to_owned(),
+            toggle_split: ShortcutAction::ToggleSplit.default_spec().to_owned(),
             toggle_outline: ShortcutAction::ToggleOutline.default_spec().to_owned(),
             toggle_sidebar: ShortcutAction::ToggleSidebar.default_spec().to_owned(),
             toggle_focus_mode: ShortcutAction::ToggleFocusMode.default_spec().to_owned(),
@@ -333,6 +342,7 @@ impl ShortcutConfig {
             ShortcutAction::ExportHtml => &self.export_html,
             ShortcutAction::ExportPdf => &self.export_pdf,
             ShortcutAction::ToggleMode => &self.toggle_mode,
+            ShortcutAction::ToggleSplit => &self.toggle_split,
             ShortcutAction::ToggleOutline => &self.toggle_outline,
             ShortcutAction::ToggleSidebar => &self.toggle_sidebar,
             ShortcutAction::ToggleFocusMode => &self.toggle_focus_mode,
@@ -363,6 +373,7 @@ impl ShortcutConfig {
             ShortcutAction::ExportHtml => &mut self.export_html,
             ShortcutAction::ExportPdf => &mut self.export_pdf,
             ShortcutAction::ToggleMode => &mut self.toggle_mode,
+            ShortcutAction::ToggleSplit => &mut self.toggle_split,
             ShortcutAction::ToggleOutline => &mut self.toggle_outline,
             ShortcutAction::ToggleSidebar => &mut self.toggle_sidebar,
             ShortcutAction::ToggleFocusMode => &mut self.toggle_focus_mode,
