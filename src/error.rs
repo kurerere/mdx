@@ -41,6 +41,11 @@ pub enum AppError {
         kind: ErrorKind,
         detail: String,
     },
+    OpenFolder {
+        path: PathBuf,
+        kind: ErrorKind,
+        detail: String,
+    },
     DropImageRequiresOpenDoc,
     DropMixedImagesSkipped,
     PasteImageTargetGone {
@@ -83,6 +88,10 @@ enum ErrorDedupKey {
     },
     CreateFile {
         dir: PathBuf,
+        kind: ErrorKind,
+    },
+    OpenFolder {
+        path: PathBuf,
         kind: ErrorKind,
     },
     DropImageRequiresOpenDoc,
@@ -159,6 +168,14 @@ impl AppError {
         }
     }
 
+    pub fn open_folder(path: PathBuf, err: &std::io::Error) -> Self {
+        Self::OpenFolder {
+            path,
+            kind: err.kind(),
+            detail: err.to_string(),
+        }
+    }
+
     pub fn export_document(path: PathBuf, error: ExportError, tab_id: u64) -> Self {
         Self::ExportDocument {
             path,
@@ -178,7 +195,8 @@ impl AppError {
             | Self::OpenDialog { detail }
             | Self::SaveDialog { detail, .. }
             | Self::SaveClipboardImage { detail, .. }
-            | Self::CreateFile { detail, .. } => {
+            | Self::CreateFile { detail, .. }
+            | Self::OpenFolder { detail, .. } => {
                 let trimmed = detail.trim();
                 (!trimmed.is_empty()).then_some(trimmed)
             }
@@ -220,6 +238,7 @@ impl AppError {
             | Self::OpenDialog { .. }
             | Self::SaveDialog { .. }
             | Self::CreateFile { .. }
+            | Self::OpenFolder { .. }
             | Self::DropImageRequiresOpenDoc
             | Self::DropMixedImagesSkipped
             | Self::PasteImageTargetGone { .. }
@@ -267,6 +286,10 @@ impl AppError {
             },
             Self::CreateFile { dir, kind, .. } => ErrorDedupKey::CreateFile {
                 dir: dir.clone(),
+                kind: *kind,
+            },
+            Self::OpenFolder { path, kind, .. } => ErrorDedupKey::OpenFolder {
+                path: path.clone(),
                 kind: *kind,
             },
             Self::DropImageRequiresOpenDoc => ErrorDedupKey::DropImageRequiresOpenDoc,
@@ -400,6 +423,13 @@ impl ErrorQueue {
     pub fn clear_create_file(&mut self, dir: &Path) {
         self.items.retain(|item| match &item.error {
             AppError::CreateFile { dir: err_dir, .. } => err_dir != dir,
+            _ => true,
+        });
+    }
+
+    pub fn clear_open_folder(&mut self, path: &Path) {
+        self.items.retain(|item| match &item.error {
+            AppError::OpenFolder { path: err_path, .. } => err_path != path,
             _ => true,
         });
     }

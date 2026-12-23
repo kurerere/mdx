@@ -150,6 +150,87 @@ struct BlockMatchIndex {
     base_sig: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RegexErrorKind {
+    CompiledTooBig,
+    UnclosedGroup,
+    UnopenedGroup,
+    UnclosedClass,
+    InvalidEscape,
+    InvalidRepetition,
+    UnsupportedFeature,
+    Syntax(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RegexError {
+    pub(crate) kind: RegexErrorKind,
+    pub(crate) column: Option<usize>,
+}
+
+impl RegexError {
+    pub(crate) fn from_regex_error(err: &regex::Error) -> Self {
+        match err {
+            regex::Error::CompiledTooBig(_) => Self {
+                kind: RegexErrorKind::CompiledTooBig,
+                column: None,
+            },
+            regex::Error::Syntax(raw) => Self::parse_syntax_error(raw),
+            _ => Self {
+                kind: RegexErrorKind::Syntax(collapse_whitespace(&err.to_string())),
+                column: None,
+            },
+        }
+    }
+
+    fn parse_syntax_error(raw: &str) -> Self {
+        let mut column = None;
+        let mut detail: Option<&str> = None;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("error:") {
+                let msg = rest.trim();
+                if !msg.is_empty() {
+                    detail = Some(msg);
+                }
+            } else if column.is_none()
+                && let Some(indented) = line.strip_prefix("    ")
+            {
+                let caret_part = indented.trim_start_matches(' ');
+                if !caret_part.is_empty() && caret_part.bytes().all(|b| b == b'^') {
+                    let spaces = indented.len() - caret_part.len();
+                    column = Some(spaces + 1);
+                }
+            }
+        }
+        let message = detail
+            .map(collapse_whitespace)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| collapse_whitespace(raw));
+        let lower = message.to_ascii_lowercase();
+        let kind = if lower.contains("unclosed group") {
+            RegexErrorKind::UnclosedGroup
+        } else if lower.contains("unopened group") {
+            RegexErrorKind::UnopenedGroup
+        } else if lower.contains("unclosed character class") {
+            RegexErrorKind::UnclosedClass
+        } else if lower.contains("escape") {
+            RegexErrorKind::InvalidEscape
+        } else if lower.contains("repetition") || lower.contains("quantifier") {
+            RegexErrorKind::InvalidRepetition
+        } else if lower.contains("not supported") {
+            RegexErrorKind::UnsupportedFeature
+        } else {
+            RegexErrorKind::Syntax(message)
+        };
+        Self { kind, column }
+    }
+}
+
+fn collapse_whitespace(input: &str) -> String {
+    input.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FindReplaceState {
     pub(crate) open: bool,
@@ -159,7 +240,8 @@ pub(crate) struct FindReplaceState {
     pub(crate) case_sensitive: bool,
     pub(crate) whole_word: bool,
     pub(crate) use_regex: bool,
-    pub(crate) regex_error: Option<String>,
+    pub(crate) regex_error: Option<RegexError>,
+    pub(crate) last_replaced_count: Option<usize>,
     pub(crate) matches: Vec<MatchLocation>,
     block_index: HashMap<u64, BlockMatchIndex>,
     cached_query: Option<PreparedQuery>,
@@ -198,7 +280,7 @@ impl FindReplaceState {
                 self.whole_word,
                 self.use_regex,
             );
-            self.regex_error = prepared.regex_error().map(str::to_owned);
+            self.regex_error = prepared.regex_error().cloned();
             self.cached_query = Some(prepared);
         }
         self.cached_query
@@ -402,11 +484,20 @@ impl FindReplaceState {
         };
     }
 
+    pub(crate) fn set_replace_feedback(&mut self, count: usize) {
+        self.last_replaced_count = (count > 0).then_some(count);
+    }
+
+    pub(crate) fn clear_replace_feedback(&mut self) {
+        self.last_replaced_count = None;
+    }
+
     pub(crate) fn clear_matches(&mut self) {
         self.matches.clear();
         self.block_index.clear();
         self.cached_query = None;
         self.current = 0;
+        self.last_replaced_count = None;
     }
 
     pub(crate) fn block_find_sig(&self, block_id: u64) -> u64 {
@@ -1555,7 +1646,7 @@ pub(crate) struct PreparedQuery {
     whole_word: bool,
     use_regex: bool,
     regex: Option<regex::Regex>,
-    regex_error: Option<String>,
+    regex_error: Option<RegexError>,
     regex_can_match_newline: bool,
     regex_has_whole_doc_anchor: bool,
     regex_has_any_anchor: bool,
@@ -1580,7 +1671,7 @@ impl PreparedQuery {
                     .build()
                 {
                     Ok(re) => (Some(re), None),
-                    Err(err) => (None, Some(err.to_string())),
+                    Err(err) => (None, Some(RegexError::from_regex_error(&err))),
                 }
             };
             let analysis = if regex.is_some() {
@@ -1713,8 +1804,8 @@ impl PreparedQuery {
             && self.query == query
     }
 
-    pub(crate) fn regex_error(&self) -> Option<&str> {
-        self.regex_error.as_deref()
+    pub(crate) fn regex_error(&self) -> Option<&RegexError> {
+        self.regex_error.as_ref()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -2253,15 +2344,22 @@ pub(crate) fn find_replace_bar(
     let has_regex_error = fr.regex_error.is_some();
     let match_count = fr.matches.len();
     let has_matches = match_count > 0;
+    let replace_feedback = (!has_regex_error)
+        .then_some(fr.last_replaced_count)
+        .flatten()
+        .map(|count| crate::i18n::find_replace_feedback(lang, count));
 
-    let count_text = if !has_query || has_regex_error {
+    let count_text = if let Some(ref feedback) = replace_feedback {
+        feedback.clone()
+    } else if !has_query || has_regex_error {
         String::new()
     } else if has_matches {
         format!("{}/{}", fr.current + 1, match_count)
     } else {
         "0/0".to_owned()
     };
-    let count_color = if has_query && !has_matches && !has_regex_error {
+    let count_color = if replace_feedback.is_none() && has_query && !has_matches && !has_regex_error
+    {
         c.danger.fg
     } else {
         c.text_muted
@@ -2323,6 +2421,7 @@ pub(crate) fn find_replace_bar(
         })
         .on_input_change(|s: &mut State, tx| {
             if let Some(doc) = s.active_document_mut() {
+                doc.find_replace.clear_replace_feedback();
                 doc.refresh_find_matches();
                 doc.scroll_to_current_find_match(tx);
             }
@@ -2361,6 +2460,7 @@ pub(crate) fn find_replace_bar(
         k,
         |s, tx| {
             if let Some(doc) = s.active_document_mut() {
+                doc.find_replace.clear_replace_feedback();
                 doc.find_replace.case_sensitive = !doc.find_replace.case_sensitive;
                 doc.refresh_find_matches();
                 doc.scroll_to_current_find_match(tx);
@@ -2382,6 +2482,7 @@ pub(crate) fn find_replace_bar(
         k,
         |s, tx| {
             if let Some(doc) = s.active_document_mut() {
+                doc.find_replace.clear_replace_feedback();
                 doc.find_replace.whole_word = !doc.find_replace.whole_word;
                 doc.refresh_find_matches();
                 doc.scroll_to_current_find_match(tx);
@@ -2404,6 +2505,7 @@ pub(crate) fn find_replace_bar(
         k,
         |s, tx| {
             if let Some(doc) = s.active_document_mut() {
+                doc.find_replace.clear_replace_feedback();
                 doc.find_replace.use_regex = !doc.find_replace.use_regex;
                 doc.refresh_find_matches();
                 doc.scroll_to_current_find_match(tx);
@@ -2414,9 +2516,18 @@ pub(crate) fn find_replace_bar(
     let row_min_h = k.text_size(28.0).round();
     let toggle_spacer_w = (24.0 + (k.text_size(14.0).min(24.0) - 14.0).max(0.0)).round();
     let count_min_w = k.text_size(38.0).min(44.0).round();
+    let count_chrome_w = if replace_feedback.is_some() {
+        k.text_size(116.0).round().max(count_min_w)
+    } else {
+        count_min_w
+    };
     let max_bar_w = (pane_w - 54.0 - 12.0).max(0.0);
+    let inner_w = (max_bar_w - 18.0).max(0.0);
     let base_shell_w = (244.0 * k.text_scale().clamp(1.0, 1.25)).round();
-    let find_chrome_w = toggle_spacer_w * 4.0 + count_min_w + 20.0 + 18.0;
+    let min_input_w = (120.0 * k.text_scale().clamp(1.0, 1.25)).round();
+    let inline_toggles_w = toggle_spacer_w * 3.0 + 22.0;
+    let min_single_row_shell_w = min_input_w + inline_toggles_w;
+    let find_chrome_w = toggle_spacer_w * 4.0 + count_chrome_w + 20.0 + 18.0;
     let replace_chrome_w = toggle_spacer_w + k.text_size(98.0).round() + 12.0 + 18.0;
     let row_chrome_w = if fr.replace_open {
         find_chrome_w.max(replace_chrome_w)
@@ -2424,31 +2535,34 @@ pub(crate) fn find_replace_bar(
         find_chrome_w
     };
     let available_shell_w = (max_bar_w - row_chrome_w).max(0.0);
+    let compact_layout = available_shell_w < min_single_row_shell_w;
     let shell_w = base_shell_w.min(available_shell_w);
 
-    let find_shell = row()
-        .w(shell_w)
-        .min_h(row_min_h)
-        .pl(8.0)
-        .pr(3.0)
-        .py(2.0)
-        .gap(3.0)
-        .center_y()
-        .radius(6.0)
-        .fill(input_bg)
-        .border(1.0, find_border)
-        .child(find_input)
-        .child(case_btn)
-        .child(word_btn)
-        .child(regex_btn);
-
-    let mut count_row = row()
-        .key("find-count")
-        .min_w(count_min_w)
-        .px(4.0)
-        .center()
-        .child(text(count_text).font(k.ty.small_medium).color(count_color));
-    if has_query && !has_regex_error {
+    let mut count_row = if compact_layout {
+        row()
+            .key("find-count")
+            .grow(1.0)
+            .min_w(0.0)
+            .px(4.0)
+            .center_y()
+            .justify_end()
+            .child(
+                text(count_text)
+                    .font(k.ty.small_medium)
+                    .color(count_color)
+                    .wrap(),
+            )
+    } else {
+        row()
+            .key("find-count")
+            .min_w(count_min_w)
+            .px(4.0)
+            .center()
+            .child(text(count_text).font(k.ty.small_medium).color(count_color))
+    };
+    if let Some(feedback) = replace_feedback {
+        count_row = count_row.label(feedback);
+    } else if has_query && !has_regex_error {
         let current = if has_matches { fr.current + 1 } else { 0 };
         count_row = count_row.label(crate::i18n::find_match_status(lang, current, match_count));
     }
@@ -2494,18 +2608,78 @@ pub(crate) fn find_replace_bar(
         },
     );
 
-    let find_row = row()
-        .min_h(row_min_h)
-        .gap(4.0)
-        .center_y()
-        .child(toggle_replace_btn)
-        .child(find_shell)
-        .child(count_label)
-        .child(prev_btn)
-        .child(next_btn)
-        .child(close_btn);
+    let mut card_col = if compact_layout {
+        let find_shell = row()
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(row_min_h)
+            .px(8.0)
+            .py(2.0)
+            .center_y()
+            .radius(6.0)
+            .fill(input_bg)
+            .border(1.0, find_border)
+            .child(find_input);
 
-    let mut card_col = col().gap(6.0).child(find_row);
+        let find_row = row()
+            .key("find-row")
+            .w_full()
+            .min_h(row_min_h)
+            .gap(4.0)
+            .center_y()
+            .child(toggle_replace_btn)
+            .child(find_shell)
+            .child(close_btn);
+
+        let controls_row = row()
+            .key("find-controls-row")
+            .w_full()
+            .min_h(row_min_h)
+            .gap(3.0)
+            .center_y()
+            .child(case_btn)
+            .child(word_btn)
+            .child(regex_btn)
+            .child(count_label)
+            .child(prev_btn)
+            .child(next_btn);
+
+        col()
+            .w(inner_w)
+            .gap(6.0)
+            .child(find_row)
+            .child(controls_row)
+    } else {
+        let find_shell = row()
+            .w(shell_w)
+            .min_h(row_min_h)
+            .pl(8.0)
+            .pr(3.0)
+            .py(2.0)
+            .gap(3.0)
+            .center_y()
+            .radius(6.0)
+            .fill(input_bg)
+            .border(1.0, find_border)
+            .child(find_input)
+            .child(case_btn)
+            .child(word_btn)
+            .child(regex_btn);
+
+        let find_row = row()
+            .key("find-row")
+            .min_h(row_min_h)
+            .gap(4.0)
+            .center_y()
+            .child(toggle_replace_btn)
+            .child(find_shell)
+            .child(count_label)
+            .child(prev_btn)
+            .child(next_btn)
+            .child(close_btn);
+
+        col().gap(6.0).child(find_row)
+    };
 
     if fr.replace_open {
         let replace_input = text_input(&fr.replacement, k.ty.ui_compact)
@@ -2538,7 +2712,8 @@ pub(crate) fn find_replace_bar(
                     return false;
                 };
                 if ev.key == Key::Enter && ev.mods.cmd && !ev.mods.alt && !ev.mods.shift {
-                    doc.replace_all_matches(tx);
+                    let count = doc.replace_all_matches(tx);
+                    doc.find_replace.set_replace_feedback(count);
                     return true;
                 }
                 if ev.key == Key::Enter
@@ -2547,22 +2722,12 @@ pub(crate) fn find_replace_bar(
                     && !ev.mods.alt
                     && !ev.mods.shift
                 {
-                    doc.replace_current_match(tx);
+                    let replaced = doc.replace_current_match(tx);
+                    doc.find_replace.set_replace_feedback(usize::from(replaced));
                     return true;
                 }
                 false
             });
-
-        let replace_shell = row()
-            .w(shell_w)
-            .min_h(row_min_h)
-            .px(8.0)
-            .py(2.0)
-            .center_y()
-            .radius(6.0)
-            .fill(input_bg)
-            .border(1.0, replace_border)
-            .child(replace_input);
 
         let replace_one_btn = action_pill_button(
             "find-replace-one",
@@ -2572,7 +2737,8 @@ pub(crate) fn find_replace_bar(
             k,
             |s, tx| {
                 if let Some(doc) = s.active_document_mut() {
-                    doc.replace_current_match(tx);
+                    let replaced = doc.replace_current_match(tx);
+                    doc.find_replace.set_replace_feedback(usize::from(replaced));
                 }
             },
         );
@@ -2585,25 +2751,71 @@ pub(crate) fn find_replace_bar(
             k,
             |s, tx| {
                 if let Some(doc) = s.active_document_mut() {
-                    doc.replace_all_matches(tx);
+                    let count = doc.replace_all_matches(tx);
+                    doc.find_replace.set_replace_feedback(count);
                 }
             },
         );
 
-        let replace_row = row()
-            .min_h(row_min_h)
-            .gap(4.0)
-            .center_y()
-            .child(el().w(toggle_spacer_w).h(1.0))
-            .child(replace_shell)
-            .child(replace_one_btn)
-            .child(replace_all_btn);
+        if compact_layout {
+            let replace_shell = row()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(row_min_h)
+                .px(8.0)
+                .py(2.0)
+                .center_y()
+                .radius(6.0)
+                .fill(input_bg)
+                .border(1.0, replace_border)
+                .child(replace_input);
 
-        card_col = card_col.child(replace_row);
+            let replace_input_row = row()
+                .key("replace-row")
+                .w_full()
+                .min_h(row_min_h)
+                .center_y()
+                .child(replace_shell);
+
+            let replace_actions_row = row()
+                .key("replace-actions-row")
+                .w_full()
+                .min_h(row_min_h)
+                .gap(4.0)
+                .center_y()
+                .justify_end()
+                .child(replace_one_btn)
+                .child(replace_all_btn);
+
+            card_col = card_col.child(replace_input_row).child(replace_actions_row);
+        } else {
+            let replace_shell = row()
+                .w(shell_w)
+                .min_h(row_min_h)
+                .px(8.0)
+                .py(2.0)
+                .center_y()
+                .radius(6.0)
+                .fill(input_bg)
+                .border(1.0, replace_border)
+                .child(replace_input);
+
+            let replace_row = row()
+                .key("replace-row")
+                .min_h(row_min_h)
+                .gap(4.0)
+                .center_y()
+                .child(el().w(toggle_spacer_w).h(1.0))
+                .child(replace_shell)
+                .child(replace_one_btn)
+                .child(replace_all_btn);
+
+            card_col = card_col.child(replace_row);
+        }
     }
 
-    if let Some(err) = fr.regex_error.as_deref() {
-        let err_msg = crate::i18n::find_regex_error(lang, err.trim());
+    if let Some(err) = fr.regex_error.as_ref() {
+        let err_msg = crate::i18n::find_regex_error(lang, err);
         let err_border = k.alpha(c.danger.icon, if k.dark { 0.35 } else { 0.25 });
         let error_row = crate::ui::alert_banner(
             row()
@@ -3964,5 +4176,85 @@ mod tests {
         let expanded_cow = q.expand_replacement(haystack, ranges[0].clone(), "$1:$2");
         assert_eq!(expanded_cow.as_ref(), "item:42");
         assert_eq!(q.regex_capture_expand_count(), 1);
+    }
+
+    #[test]
+    fn regex_error_classification_and_localization_omits_multiline_caret_art() {
+        let cases = [
+            (
+                "(unclosed",
+                RegexErrorKind::UnclosedGroup,
+                Some(1),
+                "unclosed group",
+                "未闭合的分组",
+            ),
+            (
+                "abc)",
+                RegexErrorKind::UnopenedGroup,
+                Some(4),
+                "unmatched closing parenthesis",
+                "多余的右括号",
+            ),
+            (
+                "abc[def",
+                RegexErrorKind::UnclosedClass,
+                Some(4),
+                "unclosed character class",
+                "未闭合的字符类",
+            ),
+            (
+                r"foo\",
+                RegexErrorKind::InvalidEscape,
+                None,
+                "invalid escape sequence",
+                "无效的转义序列",
+            ),
+            (
+                "*foo",
+                RegexErrorKind::InvalidRepetition,
+                Some(1),
+                "invalid repetition quantifier",
+                "无效的重复量词",
+            ),
+            (
+                "(?=foo)",
+                RegexErrorKind::UnsupportedFeature,
+                None,
+                "unsupported regex feature",
+                "不支持的正则语法",
+            ),
+        ];
+
+        for (pattern, expected_kind, expected_col, en_sub, zh_sub) in cases {
+            let q = PreparedQuery::new(pattern, false, false, true);
+            let err = q
+                .regex_error()
+                .unwrap_or_else(|| panic!("expected regex error for {pattern:?}"));
+            assert_eq!(err.kind, expected_kind, "pattern={pattern:?}");
+            if let Some(col) = expected_col {
+                assert_eq!(err.column, Some(col), "pattern={pattern:?}");
+            }
+
+            let en = crate::i18n::find_regex_error(Language::En, err);
+            let zh = crate::i18n::find_regex_error(Language::Zh, err);
+            assert!(en.starts_with("Regex error: "), "en={en:?}");
+            assert!(en.contains(en_sub), "en={en:?}");
+            assert!(!en.contains('\n') && !en.contains('^'), "en={en:?}");
+            assert!(zh.starts_with("正则表达式错误："), "zh={zh:?}");
+            assert!(zh.contains(zh_sub), "zh={zh:?}");
+            assert!(!zh.contains('\n') && !zh.contains('^'), "zh={zh:?}");
+        }
+
+        let too_big = RegexError::from_regex_error(&regex::Error::CompiledTooBig(1024));
+        assert_eq!(too_big.kind, RegexErrorKind::CompiledTooBig);
+        assert_eq!(too_big.column, None);
+        assert_eq!(
+            crate::i18n::find_regex_error(Language::En, &too_big),
+            "Regex error: pattern is too large"
+        );
+        assert_eq!(
+            crate::i18n::find_regex_error(Language::Zh, &too_big),
+            "正则表达式错误：表达式过大"
+        );
     }
 }
