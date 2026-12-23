@@ -5436,6 +5436,230 @@ mod suite {
     }
 
     #[test]
+    fn math_live_preview_debounces_typing_and_flushes_on_exit_and_blur() {
+        let md = concat!(
+            "# Math Debounce\n\n",
+            "$$\n",
+            "E = mc^2\n",
+            "$$\n\n",
+            "Trailing paragraph.\n",
+        );
+        let path = temp_markdown("math-debounce", md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let block_id = open_document(&rt.state)
+            .blocks
+            .id_at(1)
+            .expect("math block");
+        let math_card_key = format!("math-card-{block_id}");
+        let math_done_key = format!("math-done-{block_id}");
+        let math_drawing_key = format!("math-drawing-{block_id}");
+
+        crate::math::reset_math_draw_count();
+        click(&mut rt, &math_card_key);
+        assert_eq!(
+            open_document(&rt.state).active_math_block,
+            Some(block_id),
+            "clicking math card should enter edit mode"
+        );
+        assert_eq!(
+            crate::math::math_draw_count(),
+            1,
+            "entering math edit mode should render the live preview once"
+        );
+
+        // Caret moves inside the active math editor rebuild the row via edit_visual_sig
+        // but must not invalidate render_math_memo.
+        for key in [Key::Left, Key::Left, Key::Right, Key::End] {
+            rt.key(KeyEvent {
+                key,
+                mods: Mods::default(),
+            });
+            rt.frame(0.016);
+        }
+        assert_eq!(
+            crate::math::math_draw_count(),
+            1,
+            "caret moves must not trigger math preview redraws"
+        );
+
+        // Type a 20-character burst across consecutive 16ms frames.
+        let burst = " + \\frac{a^2 + b}{2}";
+        assert_eq!(burst.len(), 20);
+        for ch in burst.chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.016);
+            rt.update(|s, tx| {
+                poll_app(s, tx.clock(), tx);
+            });
+        }
+        assert_eq!(
+            crate::math::math_draw_count(),
+            1,
+            "typing 20 characters across consecutive 16ms frames must keep math_draw_count constant"
+        );
+        assert!(
+            open_document(&rt.state)
+                .math_preview_debounce
+                .contains_key(&block_id),
+            "pending math debounce entry should exist during typing burst"
+        );
+
+        // Advance past the 200ms debounce window and poll.
+        rt.frame(MATH_PREVIEW_DEBOUNCE_SECS + 0.02);
+        rt.update(|s, tx| {
+            assert!(
+                poll_app(s, tx.clock(), tx),
+                "poll_app should fire once the math preview debounce deadline expires"
+            );
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            open_document(&rt.state).math_preview_debounce.is_empty(),
+            "expired math preview debounce entry must be cleared"
+        );
+        assert_eq!(
+            crate::math::math_draw_count(),
+            2,
+            "live math preview must redraw exactly once after the 200ms debounce window expires"
+        );
+
+        // Theme switch during an active debounce window must bypass edit debounce on the next frame.
+        rt.key(KeyEvent {
+            key: Key::Text(" ".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+        assert_eq!(crate::math::math_draw_count(), 2);
+        rt.update(|s, _| s.appearance.theme = Theme::Dark);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::math::math_draw_count(),
+            3,
+            "theme switch must bypass math edit debounce and update on the next frame"
+        );
+        rt.update(|s, _| s.appearance.theme = Theme::Light);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(crate::math::math_draw_count(), 4);
+
+        // Language switch during an active debounce window must also bypass edit debounce.
+        rt.key(KeyEvent {
+            key: Key::Text(" ".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+        assert_eq!(crate::math::math_draw_count(), 4);
+        rt.update(|s, _| s.appearance.language = Language::En);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::math::math_draw_count(),
+            5,
+            "UI language switch must bypass math edit debounce and update on the next frame"
+        );
+
+        // Pressing Escape before 200ms immediately flushes and updates the view-mode math card.
+        for ch in " + 1".chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.016);
+        }
+        assert!(
+            open_document(&rt.state)
+                .math_preview_debounce
+                .contains_key(&block_id)
+        );
+        let draws_before_esc = crate::math::math_draw_count();
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            open_document(&rt.state).active_math_block.is_none(),
+            "Escape should exit math editor"
+        );
+        assert!(
+            open_document(&rt.state).math_preview_debounce.is_empty(),
+            "Escape must flush pending math preview debounce immediately"
+        );
+        assert!(
+            crate::math::math_draw_count() > draws_before_esc,
+            "exiting via Escape must immediately render the updated view-mode math card"
+        );
+        assert!(rt.find(&math_drawing_key).is_some());
+
+        // Clicking Done before 200ms immediately flushes and updates the view-mode math card.
+        click(&mut rt, &math_card_key);
+        for ch in " + 2".chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.016);
+        }
+        assert!(
+            open_document(&rt.state)
+                .math_preview_debounce
+                .contains_key(&block_id)
+        );
+        let draws_before_done = crate::math::math_draw_count();
+        click(&mut rt, &math_done_key);
+        assert!(
+            open_document(&rt.state).active_math_block.is_none(),
+            "Done button should exit math editor"
+        );
+        assert!(
+            open_document(&rt.state).math_preview_debounce.is_empty(),
+            "Done button must flush pending math preview debounce immediately"
+        );
+        assert!(
+            crate::math::math_draw_count() > draws_before_done,
+            "exiting via Done must immediately render the updated view-mode math card"
+        );
+
+        // Blurring before 200ms immediately flushes and updates the view-mode math card.
+        click(&mut rt, &math_card_key);
+        for ch in " + 3".chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.016);
+        }
+        assert!(
+            open_document(&rt.state)
+                .math_preview_debounce
+                .contains_key(&block_id)
+        );
+        let draws_before_blur = crate::math::math_draw_count();
+        rt.update(|_, tx| tx.blur());
+        rt.frame(1.0 / 60.0);
+        assert!(
+            open_document(&rt.state).active_math_block.is_none(),
+            "blur should exit math editor"
+        );
+        assert!(
+            open_document(&rt.state).math_preview_debounce.is_empty(),
+            "blur must flush pending math preview debounce immediately"
+        );
+        assert!(
+            crate::math::math_draw_count() > draws_before_blur,
+            "exiting via blur must immediately render the updated view-mode math card"
+        );
+        assert!(rt.find(&math_drawing_key).is_some());
+    }
+
+    #[test]
     fn mermaid_narrow_resize_quantizes_width_into_32px_buckets() {
         // Verify quantize_mermaid_width floors downward and clamps to [240.0, 758.0].
         assert_eq!(crate::mermaid::quantize_mermaid_width(180.0), 240.0);
@@ -14529,7 +14753,7 @@ let c = 3;
             })
             .collect();
         // Verify our mixed test fixture is monotonically ordered.
-        assert!(resolved_ys.windows(2).all(|w| w[0] < w[1]));
+        assert!(resolved_ys.is_sorted_by(|a, b| a < b));
 
         let set_reading_y = |doc: &mut OpenDocument, reading_doc_y: f32| {
             doc.canvas_y =
@@ -17978,10 +18202,15 @@ let c = 3;
                 "format-block-* rows must not overlap vertically"
             );
 
-            // Open link popover from format toolbar.
+            // Open link popover on an existing link so all controls (including Remove) are tested at 200% scale.
             rt.update(|s, tx| {
                 let doc = s.active_document_mut().unwrap();
                 doc.format_block_picker = false;
+                if let Some(EditorBlock::Rich { edit, .. }) =
+                    doc.blocks.materialize_by_id_mut(para_id)
+                {
+                    edit.set_link(Some("https://example.com"));
+                }
                 doc.open_link_popover(para_id, None, tx);
             });
             rt.frame(1.0 / 60.0);
@@ -18180,7 +18409,11 @@ let c = 3;
             assert_eq!(RichBlockKind::Heading(5).a11y_label(lang), t.heading5);
             assert_eq!(RichBlockKind::Heading(6).a11y_label(lang), t.heading6);
 
-            let quote_h2 = RichBlockKind::Quote { heading: Some(2) }.a11y_label(lang);
+            let quote_h2 = RichBlockKind::Quote {
+                heading: Some(2),
+                alert: None,
+            }
+            .a11y_label(lang);
             assert!(quote_h2.contains(t.slash_quote));
             assert!(quote_h2.contains(t.slash_heading2));
 
@@ -24988,6 +25221,345 @@ Tail paragraph
     }
 
     #[test]
+    fn sparse_preview_replace_all_and_patch_blocks_undo_redo_avoid_full_scans() {
+        let mut md = String::from("# Start\n\nFirst SPARSE_NEEDLE paragraph.\n\n");
+        for i in 0..500 {
+            md.push_str(&format!(
+                "## Section {i}\n\nUntouched body paragraph {i} with regular prose.\n\n"
+            ));
+        }
+        md.push_str("Last SPARSE_NEEDLE paragraph.\n");
+
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            let mut doc = OpenDocument::file(md, PathBuf::from("sparse-replace-all.md"));
+            assert!(doc.blocks.len() >= 1000);
+            assert!(doc.sync_text_scale(1.25));
+            assert_doc_metadata_matches_full_rebuild(&doc, "sparse initial");
+
+            doc.find_replace.open = true;
+            doc.find_replace.query = rune::TextEdit::new("SPARSE_NEEDLE");
+            doc.find_replace.replacement = rune::TextEdit::new("SPARSE_REPLACED");
+            doc.refresh_find_matches();
+            assert_eq!(doc.find_replace.matches.len(), 2);
+
+            // 1. Sparse Preview Replace All
+            doc.reset_find_scan_counts();
+            doc.blocks.reset_searchable_block_visit_count();
+            doc.blocks.reset_raw_height_scan_count();
+
+            let replaced = doc.replace_all_matches(tx);
+            assert_eq!(replaced, 2);
+            assert_eq!(
+                doc.full_find_scan_count(),
+                0,
+                "sparse Preview Replace All must not trigger a full find scan"
+            );
+            assert_eq!(
+                doc.blocks.searchable_block_visit_count(),
+                2,
+                "sparse Preview Replace All must only rescan the 2 modified blocks"
+            );
+            assert!(
+                doc.blocks.raw_height_scan_count() <= 2,
+                "sparse Preview Replace All rescanned {} Raw blocks (expected <= 2)",
+                doc.blocks.raw_height_scan_count()
+            );
+            assert!(doc.find_replace.matches.is_empty());
+            assert_doc_metadata_matches_full_rebuild(&doc, "after sparse replace all");
+            let expected_after_replace =
+                crate::document::compute_block_metadata(&doc.blocks, doc.cached_text_scale);
+            assert_eq!(doc.cached_heading_keys, expected_after_replace.heading_keys);
+
+            // 2. Undo multi-block HistoryOp::PatchBlocks
+            doc.reset_find_scan_counts();
+            doc.blocks.reset_searchable_block_visit_count();
+            doc.blocks.reset_raw_height_scan_count();
+
+            assert!(doc.apply_undo(tx));
+            assert_eq!(
+                doc.full_find_scan_count(),
+                0,
+                "PatchBlocks Undo must not trigger a full find scan"
+            );
+            assert_eq!(
+                doc.blocks.searchable_block_visit_count(),
+                2,
+                "PatchBlocks Undo must only rescan the 2 patched blocks"
+            );
+            assert!(
+                doc.blocks.raw_height_scan_count() <= 2,
+                "PatchBlocks Undo rescanned {} Raw blocks (expected <= 2)",
+                doc.blocks.raw_height_scan_count()
+            );
+            assert_eq!(doc.find_replace.matches.len(), 2);
+            assert_doc_metadata_matches_full_rebuild(&doc, "after sparse replace all undo");
+            let expected_after_undo =
+                crate::document::compute_block_metadata(&doc.blocks, doc.cached_text_scale);
+            assert_eq!(doc.cached_heading_keys, expected_after_undo.heading_keys);
+
+            let matches_after_undo = doc.find_replace.matches.clone();
+            doc.refresh_find_matches();
+            assert_eq!(matches_after_undo, doc.find_replace.matches);
+
+            // 3. Redo multi-block HistoryOp::PatchBlocks
+            doc.reset_find_scan_counts();
+            doc.blocks.reset_searchable_block_visit_count();
+            doc.blocks.reset_raw_height_scan_count();
+
+            assert!(doc.apply_redo(tx));
+            assert_eq!(
+                doc.full_find_scan_count(),
+                0,
+                "PatchBlocks Redo must not trigger a full find scan"
+            );
+            assert_eq!(
+                doc.blocks.searchable_block_visit_count(),
+                2,
+                "PatchBlocks Redo must only rescan the 2 patched blocks"
+            );
+            assert!(
+                doc.blocks.raw_height_scan_count() <= 2,
+                "PatchBlocks Redo rescanned {} Raw blocks (expected <= 2)",
+                doc.blocks.raw_height_scan_count()
+            );
+            assert!(doc.find_replace.matches.is_empty());
+            assert_doc_metadata_matches_full_rebuild(&doc, "after sparse replace all redo");
+            let expected_after_redo =
+                crate::document::compute_block_metadata(&doc.blocks, doc.cached_text_scale);
+            assert_eq!(doc.cached_heading_keys, expected_after_redo.heading_keys);
+
+            let _ = s;
+        });
+    }
+
+    #[test]
+    fn sparse_metadata_delta_promotes_to_splice_on_structural_edit() {
+        let md = "# Heading 0\n\nPara 1\n\n1. Item A\n2. Item B\n\n```rs\nlet x = 1;\n```\n\nPara 5\n\n## Heading 6\n";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("sparse-promote.md"));
+        assert_doc_metadata_matches_full_rebuild(&doc, "promote initial");
+
+        // Two disjoint in-place edits stay Sparse.
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(1) {
+            edit.text.push_str(" edited");
+        }
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(5) {
+            edit.text.push_str(" edited");
+        }
+        let delta = doc.blocks.take_pending_metadata_delta();
+        assert!(
+            matches!(delta, crate::doc_store::PendingMetadataDelta::Sparse(ref s) if s.indices == vec![1, 5]),
+            "expected Sparse([1, 5]), got {delta:?}"
+        );
+
+        // Re-record sparse edits and then mix in a structural insertion -> promotes to Splice.
+        let mut doc2 = OpenDocument::file(md.to_owned(), PathBuf::from("sparse-promote-2.md"));
+        if let Some(EditorBlock::Rich { edit, .. }) = doc2.blocks.materialize_mut(1) {
+            edit.text.push_str(" edited");
+        }
+        if let Some(EditorBlock::Rich { edit, .. }) = doc2.blocks.materialize_mut(5) {
+            edit.text.push_str(" edited");
+        }
+        let new_id = doc2.alloc_block_id();
+        doc2.blocks.insert_block(
+            3,
+            EditorBlock::Rich {
+                id: new_id,
+                kind: RichBlockKind::Numbered {
+                    level: 0,
+                    heading: None,
+                },
+                edit: rune::TextEdit::new("Inserted Item"),
+            },
+        );
+        doc2.refresh_block_metadata();
+        assert_doc_metadata_matches_full_rebuild(&doc2, "after sparse promoted to splice insert");
+        let expected =
+            crate::document::compute_block_metadata(&doc2.blocks, doc2.cached_text_scale);
+        assert_eq!(doc2.cached_heading_keys, expected.heading_keys);
+
+        // Also verify sparse edits followed by structural deletion.
+        if let Some(EditorBlock::Rich { edit, .. }) = doc2.blocks.materialize_mut(0) {
+            edit.text = "Renamed Heading 0".to_owned();
+        }
+        if let Some(EditorBlock::Rich { edit, .. }) = doc2.blocks.materialize_mut(6) {
+            edit.text.push_str(" tail");
+        }
+        doc2.blocks.remove_block(3);
+        doc2.refresh_block_metadata();
+        assert_doc_metadata_matches_full_rebuild(&doc2, "after sparse promoted to splice delete");
+        let expected =
+            crate::document::compute_block_metadata(&doc2.blocks, doc2.cached_text_scale);
+        assert_eq!(doc2.cached_heading_keys, expected.heading_keys);
+    }
+
+    #[test]
+    fn sparse_preview_replace_all_heading_collisions_match_full_rebuild() {
+        let md = "## Topic Old\n\nBody 1\n\n## Topic New\n\nBody 2\n\n## Topic Old\n\nBody 3\n";
+        let mut rt = runtime();
+        rt.update(|_, tx| {
+            let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("heading-collisions.md"));
+            assert_doc_metadata_matches_full_rebuild(&doc, "heading collisions initial");
+            let rev_before = doc.structure_rev;
+
+            doc.find_replace.open = true;
+            doc.find_replace.query = rune::TextEdit::new("Old");
+            doc.find_replace.replacement = rune::TextEdit::new("New");
+            doc.refresh_find_matches();
+            assert_eq!(doc.find_replace.matches.len(), 2);
+            doc.reset_find_scan_counts();
+
+            // Replace All turns both "## Topic Old" into "## Topic New", colliding with the middle heading.
+            assert_eq!(doc.replace_all_matches(tx), 2);
+            assert_eq!(doc.full_find_scan_count(), 0);
+            assert_ne!(
+                doc.structure_rev, rev_before,
+                "heading text edits must bump structure_rev"
+            );
+            assert_doc_metadata_matches_full_rebuild(&doc, "heading collisions after replace all");
+            let expected =
+                crate::document::compute_block_metadata(&doc.blocks, doc.cached_text_scale);
+            assert_eq!(doc.cached_heading_keys, expected.heading_keys);
+            assert_eq!(doc.cached_headings.len(), 3);
+            assert!(doc.cached_headings[0].key.ends_with("-0"));
+            assert!(doc.cached_headings[1].key.ends_with("-1"));
+            assert!(doc.cached_headings[2].key.ends_with("-2"));
+
+            // Undo restores the original collision state.
+            let rev_before_undo = doc.structure_rev;
+            doc.reset_find_scan_counts();
+            assert!(doc.apply_undo(tx));
+            assert_eq!(doc.full_find_scan_count(), 0);
+            assert_ne!(doc.structure_rev, rev_before_undo);
+            assert_doc_metadata_matches_full_rebuild(&doc, "heading collisions after undo");
+            let expected =
+                crate::document::compute_block_metadata(&doc.blocks, doc.cached_text_scale);
+            assert_eq!(doc.cached_heading_keys, expected.heading_keys);
+
+            // Redo re-applies the collision state.
+            let rev_before_redo = doc.structure_rev;
+            doc.reset_find_scan_counts();
+            assert!(doc.apply_redo(tx));
+            assert_eq!(doc.full_find_scan_count(), 0);
+            assert_ne!(doc.structure_rev, rev_before_redo);
+            assert_doc_metadata_matches_full_rebuild(&doc, "heading collisions after redo");
+            let expected =
+                crate::document::compute_block_metadata(&doc.blocks, doc.cached_text_scale);
+            assert_eq!(doc.cached_heading_keys, expected.heading_keys);
+        });
+    }
+
+    #[test]
+    fn batched_find_sync_falls_back_safely_when_cache_invalid_or_non_preview() {
+        let md = "# Title\n\nalpha one\n\nalpha two\n";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("batch-find-fallback.md"));
+        doc.find_replace.open = true;
+        doc.find_replace.query = rune::TextEdit::new("alpha");
+        doc.refresh_find_matches();
+        assert_eq!(doc.find_replace.matches.len(), 2);
+
+        // 1. Query changed without rebuilding cached_query -> falls back to full scan.
+        doc.find_replace.query = rune::TextEdit::new("one");
+        doc.reset_find_scan_counts();
+        doc.refresh_find_matches_for_blocks(&[1]);
+        assert_eq!(doc.full_find_scan_count(), 1);
+        assert_eq!(doc.find_replace.matches.len(), 1);
+
+        // 2. Non-Preview matches in find_replace.matches -> falls back to full scan.
+        doc.find_replace.query = rune::TextEdit::new("alpha");
+        doc.refresh_find_matches();
+        doc.find_replace
+            .set_matches(vec![crate::find_replace::MatchLocation::Source {
+                range: 0..5,
+            }]);
+        doc.reset_find_scan_counts();
+        doc.refresh_find_matches_for_blocks(&[1]);
+        assert_eq!(doc.full_find_scan_count(), 1);
+        assert_eq!(doc.find_replace.matches.len(), 2);
+
+        // 3. Source mode -> falls back to full scan.
+        doc.switch_to_source();
+        doc.reset_find_scan_counts();
+        doc.refresh_find_matches_for_blocks(&[0]);
+        assert_eq!(doc.full_find_scan_count(), 1);
+        assert_eq!(doc.find_replace.matches.len(), 2);
+    }
+
+    #[test]
+    #[ignore = "run in release mode with -- --ignored --nocapture"]
+    fn benchmark_sparse_and_dense_preview_replace_all_and_undo_redo() {
+        let mut sparse_md = String::from("# Start\n\nFirst SPARSE_TOKEN paragraph.\n\n");
+        let mut dense_md = String::from("# Start\n\n");
+        for i in 0..998 {
+            sparse_md.push_str(&format!(
+                "## Section {i}\n\nRegular untouched paragraph {i} with filler prose.\n\n"
+            ));
+            if i % 4 == 0 {
+                dense_md.push_str(&format!(
+                    "## Section {i}\n\nParagraph {i} contains DENSE_TOKEN here.\n\n"
+                ));
+            } else {
+                dense_md.push_str(&format!(
+                    "## Section {i}\n\nRegular untouched paragraph {i} with filler prose.\n\n"
+                ));
+            }
+        }
+        sparse_md.push_str("Last SPARSE_TOKEN paragraph.\n");
+
+        let mut rt = runtime();
+        rt.update(|_, tx| {
+            // Sparse benchmark (2 matches across ~2000 blocks)
+            let mut doc = OpenDocument::file(sparse_md, PathBuf::from("bench-sparse.md"));
+            doc.sync_text_scale(1.25);
+            doc.find_replace.open = true;
+            doc.find_replace.query = rune::TextEdit::new("SPARSE_TOKEN");
+            doc.find_replace.replacement = rune::TextEdit::new("SPARSE_DONE");
+            doc.refresh_find_matches();
+            assert_eq!(doc.find_replace.matches.len(), 2);
+
+            let t0 = std::time::Instant::now();
+            assert_eq!(doc.replace_all_matches(tx), 2);
+            let replace_sparse = t0.elapsed();
+
+            let t1 = std::time::Instant::now();
+            assert!(doc.apply_undo(tx));
+            let undo_sparse = t1.elapsed();
+
+            let t2 = std::time::Instant::now();
+            assert!(doc.apply_redo(tx));
+            let redo_sparse = t2.elapsed();
+
+            // Dense benchmark (~250 matches across ~2000 blocks)
+            let mut dense_doc = OpenDocument::file(dense_md, PathBuf::from("bench-dense.md"));
+            dense_doc.sync_text_scale(1.25);
+            dense_doc.find_replace.open = true;
+            dense_doc.find_replace.query = rune::TextEdit::new("DENSE_TOKEN");
+            dense_doc.find_replace.replacement = rune::TextEdit::new("DENSE_DONE");
+            dense_doc.refresh_find_matches();
+            let dense_count = dense_doc.find_replace.matches.len();
+            assert!(dense_count >= 200);
+
+            let t3 = std::time::Instant::now();
+            assert_eq!(dense_doc.replace_all_matches(tx), dense_count);
+            let replace_dense = t3.elapsed();
+
+            let t4 = std::time::Instant::now();
+            assert!(dense_doc.apply_undo(tx));
+            let undo_dense = t4.elapsed();
+
+            let t5 = std::time::Instant::now();
+            assert!(dense_doc.apply_redo(tx));
+            let redo_dense = t5.elapsed();
+
+            eprintln!(
+                "Preview Replace All benchmark (2000 blocks, scale=1.25):\n\
+                 - Sparse (2 blocks): replace_all={replace_sparse:?}, undo={undo_sparse:?}, redo={redo_sparse:?}\n\
+                 - Dense ({dense_count} blocks): replace_all={replace_dense:?}, undo={undo_dense:?}, redo={redo_dense:?}"
+            );
+        });
+    }
+
+    #[test]
     fn dropping_multiple_markdown_files_opens_all_tabs_in_one_batch() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg_path = dir.path().join("config.json");
@@ -25546,6 +26118,8 @@ Tail paragraph
                             base_fingerprint: None,
                         },
                     ],
+                    sidebar_open: false,
+                    pinned_folder_root: None,
                 },
                 crate::session::PersistedWindow {
                     key: "win-2".to_owned(),
@@ -25568,6 +26142,8 @@ Tail paragraph
                             base_fingerprint: None,
                         },
                     ],
+                    sidebar_open: false,
+                    pinned_folder_root: None,
                 },
             ],
         };
@@ -25735,6 +26311,8 @@ Tail paragraph
                         base_fingerprint: None,
                     },
                 ],
+                sidebar_open: false,
+                pinned_folder_root: None,
             }],
         };
         crate::session::save_session_manifest(&manifest_path, &original_manifest)
@@ -25964,6 +26542,8 @@ Tail paragraph
                         base_fingerprint: None,
                     },
                 ],
+                sidebar_open: false,
+                pinned_folder_root: None,
             }],
         };
         crate::session::save_session_manifest(
@@ -26051,6 +26631,8 @@ Tail paragraph
                     recovery_id: None,
                     base_fingerprint: None,
                 }],
+                sidebar_open: false,
+                pinned_folder_root: None,
             }],
         };
         crate::session::save_session_manifest(&manifest_path, &manifest).expect("save manifest");
@@ -26107,11 +26689,15 @@ Tail paragraph
                     key: windows::PRIMARY_WINDOW_KEY.to_owned(),
                     active: 4,
                     tabs: win1_tabs,
+                    sidebar_open: false,
+                    pinned_folder_root: None,
                 },
                 crate::session::PersistedWindow {
                     key: "win-2".to_owned(),
                     active: 3,
                     tabs: win2_tabs,
+                    sidebar_open: false,
+                    pinned_folder_root: None,
                 },
             ],
         };
@@ -27894,7 +28480,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             req_buf.extend_from_slice(&chunk[..n]);
-                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            if req_buf.array_windows().any(|w| w == b"\r\n\r\n") {
                                 break;
                             }
                         }
@@ -31795,7 +32381,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         let err1 = crate::error::AppError::read_file(PathBuf::from("/tmp/a.md"), &io1, None, false);
         let err2 = crate::error::AppError::save_file(PathBuf::from("/tmp/b.md"), &io2, tab_id);
         let err3 = crate::error::AppError::open_dialog(&"dialog failed");
-        let err4 = crate::error::AppError::paste_image_requires_saved_doc(tab_id);
+        let err4 = crate::error::AppError::save_dialog(tab_id, &"save dialog failed");
 
         rt.update(|s, _| {
             s.push_error(err1.clone());
@@ -32296,6 +32882,414 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             code_source_view_build_count(),
             1,
             "find matches change must rebuild CodeView"
+        );
+    }
+
+    #[test]
+    fn diff_card_inner_memo_skips_markdown_on_ui_flags_and_invalidates_on_content_or_style() {
+        use crate::ui::code_block::{
+            code_source_view_build_count, diff_view_build_count,
+            reset_code_source_view_build_counter, reset_diff_view_build_counter,
+        };
+        use crate::ui::preview::{preview_built_block_ids, reset_preview_row_build_counter};
+
+        let mut diff_body = String::new();
+        for i in 1..=20 {
+            diff_body.push_str(&format!(
+                "-old_line_{i} = {i};\n+new_line_{i} = {};\n",
+                i + 1
+            ));
+        }
+        let md = format!("Before paragraph\n\n```diff\n{diff_body}```\n\nAfter paragraph\n");
+
+        let mut rt = runtime();
+        reset_diff_view_build_counter();
+        reset_code_source_view_build_counter();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.clone(), PathBuf::from("diff-inner-memo.md")),
+            )];
+            s.active = 0;
+        });
+        rt.frame(0.0);
+
+        let before_id = block_id_at(&rt.state, 0);
+        let diff_id = block_id_at(&rt.state, 1);
+        let after_id = block_id_at(&rt.state, 2);
+        assert_eq!(
+            diff_view_build_count(),
+            1,
+            "initial render should build diff Markdown view once"
+        );
+        assert_eq!(
+            code_source_view_build_count(),
+            0,
+            "initial diff render without find matches should not build standard CodeView"
+        );
+
+        let assert_ui_flag_hits_inner_memo = |label: &str| {
+            assert!(
+                preview_built_block_ids().contains(&diff_id),
+                "{label}: expected outer doc-row memo to rebuild"
+            );
+            assert_eq!(
+                diff_view_build_count(),
+                0,
+                "{label}: toggling UI flag must not re-parse diff Markdown"
+            );
+        };
+
+        // 1. copied_here
+        reset_preview_row_build_counter();
+        reset_diff_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).copied_block = Some(diff_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("copied_here");
+
+        // 2. lang_picker_here open & close
+        reset_preview_row_build_counter();
+        reset_diff_view_build_counter();
+        click(&mut rt, &format!("code-lang-{diff_id}"));
+        assert_ui_flag_hits_inner_memo("lang_picker_here open");
+        reset_preview_row_build_counter();
+        reset_diff_view_build_counter();
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("lang_picker_here close");
+
+        // 3. menu_open_here
+        reset_preview_row_build_counter();
+        reset_diff_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).block_menu = Some(1);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("menu_open_here");
+        rt.update(|s, _| {
+            open_document_mut(s).block_menu = None;
+        });
+        rt.frame(1.0 / 60.0);
+
+        // 4. gutter_focused_here
+        reset_preview_row_build_counter();
+        reset_diff_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).focused_gutter_block = Some(diff_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("gutter_focused_here");
+
+        // 5. focused_here
+        reset_preview_row_build_counter();
+        reset_diff_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).focused_block = Some(diff_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("focused_here");
+
+        // 6. block_selected
+        reset_preview_row_build_counter();
+        reset_diff_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).selection = Some(selection::PreviewSelection::Blocks(
+                selection::MultiBlockSelection {
+                    anchor: selection::DocPoint {
+                        block_id: before_id,
+                        offset: 0,
+                    },
+                    focus: selection::DocPoint {
+                        block_id: after_id,
+                        offset: 5,
+                    },
+                },
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("block_selected");
+
+        // 7. Narrow viewport resize keeps diff cached and bounded within its container.
+        reset_preview_row_build_counter();
+        reset_diff_view_build_counter();
+        rt.set_viewport((420.0, 800.0), 2.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            diff_view_build_count(),
+            0,
+            "narrow viewport resize must keep diff Markdown cached"
+        );
+        let center_key = format!("center-1-{diff_id}");
+        let card_key = format!("code-block-{diff_id}");
+        let center_el = element_info(&rt, &center_key);
+        let card_el = element_info(&rt, &card_key);
+        assert!(
+            card_el.rect[2] <= center_el.rect[2] + 1.0,
+            "narrow diff card must stay bounded inside its prose container (card_w={}, center_w={})",
+            card_el.rect[2],
+            center_el.rect[2]
+        );
+
+        // A. Block text change invalidates diff inner memo.
+        reset_diff_view_build_counter();
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            if let Some(edit) = find_code_block_mut(&mut doc.blocks, diff_id) {
+                edit.text.push_str("\n+new_line_21 = 22;");
+            }
+            doc.bump_block_rev(diff_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            diff_view_build_count(),
+            1,
+            "block text change must rebuild diff Markdown view"
+        );
+
+        // B. Expand state change invalidates diff inner memo.
+        reset_diff_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).expanded_code.push(diff_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            diff_view_build_count(),
+            1,
+            "expand state change must rebuild diff Markdown view"
+        );
+
+        // C. Theme change (k.dark) invalidates diff inner memo.
+        reset_diff_view_build_counter();
+        rt.update(|s, _| {
+            s.appearance.theme = Theme::Dark;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            diff_view_build_count(),
+            1,
+            "theme change must rebuild diff Markdown view"
+        );
+
+        // D. Text scale change invalidates diff inner memo.
+        reset_diff_view_build_counter();
+        rt.update(|s, _| {
+            s.appearance.text_scale = 1.5;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            diff_view_build_count(),
+            1,
+            "text scale change must rebuild diff Markdown view"
+        );
+
+        // E. ProseWidth preset change invalidates diff inner memo.
+        reset_diff_view_build_counter();
+        rt.update(|s, _| {
+            s.appearance.prose_width = crate::settings::ProseWidth::Wide;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            diff_view_build_count(),
+            1,
+            "prose width preset change must rebuild diff Markdown view"
+        );
+
+        // F. Non-empty find ranges on diff fall through to standard CodeView for highlighting.
+        reset_diff_view_build_counter();
+        reset_code_source_view_build_counter();
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.find_replace.open = true;
+            doc.find_replace.query = rune::TextEdit::new("new_line_1");
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            diff_view_build_count(),
+            0,
+            "diff block with active find ranges must fall through to standard CodeView"
+        );
+        assert_eq!(
+            code_source_view_build_count(),
+            1,
+            "diff block with active find ranges must build standard CodeView once"
+        );
+    }
+
+    #[test]
+    fn html_block_inner_memo_skips_markdown_on_ui_flags_and_find_nav_and_invalidates_on_content_or_style()
+     {
+        use crate::ui::preview::{
+            html_view_build_count, preview_built_block_ids, reset_html_view_build_counter,
+            reset_preview_row_build_counter,
+        };
+
+        let md = concat!(
+            "Before needle paragraph\n\n",
+            "<div class=\"callout\"><p>Embedded HTML needle content.</p></div>\n\n",
+            "After needle paragraph\n",
+        );
+
+        let mut rt = runtime();
+        reset_html_view_build_counter();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.to_owned(), PathBuf::from("html-inner-memo.md")),
+            )];
+            s.active = 0;
+        });
+        rt.frame(0.0);
+
+        let before_id = block_id_at(&rt.state, 0);
+        let html_id = block_id_at(&rt.state, 1);
+        let after_id = block_id_at(&rt.state, 2);
+        assert_eq!(
+            html_view_build_count(),
+            1,
+            "initial render should build HTML Markdown view once"
+        );
+
+        let assert_ui_flag_hits_inner_memo = |label: &str| {
+            assert!(
+                preview_built_block_ids().contains(&html_id),
+                "{label}: expected outer doc-row memo to rebuild"
+            );
+            assert_eq!(
+                html_view_build_count(),
+                0,
+                "{label}: toggling UI flag must not clone raw or re-parse HTML Markdown"
+            );
+        };
+
+        // 1. menu_open_here
+        reset_preview_row_build_counter();
+        reset_html_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).block_menu = Some(1);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("menu_open_here");
+        rt.update(|s, _| {
+            open_document_mut(s).block_menu = None;
+        });
+        rt.frame(1.0 / 60.0);
+
+        // 2. gutter_focused_here
+        reset_preview_row_build_counter();
+        reset_html_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).focused_gutter_block = Some(html_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("gutter_focused_here");
+
+        // 3. focused_here
+        reset_preview_row_build_counter();
+        reset_html_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).focused_block = Some(html_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("focused_here");
+
+        // 4. block_selected
+        reset_preview_row_build_counter();
+        reset_html_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).selection = Some(selection::PreviewSelection::Blocks(
+                selection::MultiBlockSelection {
+                    anchor: selection::DocPoint {
+                        block_id: before_id,
+                        offset: 0,
+                    },
+                    focus: selection::DocPoint {
+                        block_id: after_id,
+                        offset: 5,
+                    },
+                },
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("block_selected");
+
+        // 5. Find navigation onto and off the HTML block toggles active match border without re-parsing.
+        reset_preview_row_build_counter();
+        reset_html_view_build_counter();
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.find_replace.open = true;
+            doc.find_replace.query = rune::TextEdit::new("needle");
+            doc.refresh_find_matches();
+            // Advance from match 0 (before paragraph) to match 1 (HTML block).
+            doc.find_next(tx);
+            assert!(doc.find_replace.html_is_active_match(html_id));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("find match enters html block");
+
+        reset_preview_row_build_counter();
+        reset_html_view_build_counter();
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            // Advance from match 1 (HTML block) to match 2 (after paragraph).
+            doc.find_next(tx);
+            assert!(!doc.find_replace.html_is_active_match(html_id));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("find match leaves html block");
+
+        // A. Block revision / reload invalidation rebuilds HTML view.
+        reset_html_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).bump_block_rev(html_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            html_view_build_count(),
+            1,
+            "block revision bump must rebuild HTML Markdown view"
+        );
+
+        // B. Theme change (k.dark) invalidates HTML inner memo.
+        reset_html_view_build_counter();
+        rt.update(|s, _| {
+            s.appearance.theme = Theme::Dark;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            html_view_build_count(),
+            1,
+            "theme change must rebuild HTML Markdown view"
+        );
+
+        // C. Text scale change invalidates HTML inner memo.
+        reset_html_view_build_counter();
+        rt.update(|s, _| {
+            s.appearance.text_scale = 1.5;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            html_view_build_count(),
+            1,
+            "text scale change must rebuild HTML Markdown view"
+        );
+
+        // D. ProseWidth preset change invalidates HTML inner memo.
+        reset_html_view_build_counter();
+        rt.update(|s, _| {
+            s.appearance.prose_width = crate::settings::ProseWidth::Wide;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            html_view_build_count(),
+            1,
+            "prose width preset change must rebuild HTML Markdown view"
         );
     }
 
@@ -33301,7 +34295,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             if let Some(dialog) = &mut s.settings {
                 dialog.default_editor.feedback =
                     Some(crate::settings::DefaultEditorFeedback::Failed(
-                        crate::default_editor::DefaultEditorError::Other {
+                        crate::default_editor::DefaultEditorError::RegistryWrite {
                             detail: "registry access denied".into(),
                         },
                     ));
@@ -34181,13 +35175,13 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                 panel.rect
             );
         }
-        for pair in infos.windows(2) {
-            let gap = pair[1].rect[0] - (pair[0].rect[0] + pair[0].rect[2]);
+        for [prev, next] in infos.array_windows() {
+            let gap = next.rect[0] - (prev.rect[0] + prev.rect[2]);
             assert!(
                 gap >= 3.9,
                 "adjacent files toolbar buttons must have >= 4px gap without overlap, got {gap:.2} ({:?} vs {:?})",
-                pair[0].rect,
-                pair[1].rect
+                prev.rect,
+                next.rect
             );
         }
     }
@@ -35864,7 +36858,9 @@ See ![inline icon](icons/star.png) inside a prose sentence.
 
         // 2. Resize across a 20px range within a single 32px bucket [520, 552): zero rebuilds.
         crate::ui::preview::reset_preview_row_build_counter();
+        crate::ui::preview::reset_html_view_build_counter();
         crate::ui::code_block::reset_code_source_view_build_counter();
+        crate::ui::code_block::reset_diff_view_build_counter();
         crate::math::reset_math_draw_count();
         for pw in 521..=540 {
             rt.set_viewport((viewport_for_prose(pw as f32), 2600.0), 2.0);
@@ -35880,6 +36876,16 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             crate::ui::code_block::code_source_view_build_count(),
             0,
             "resizing 20px within a single 32px bucket must trigger 0 CodeView rebuilds"
+        );
+        assert_eq!(
+            crate::ui::code_block::diff_view_build_count(),
+            0,
+            "resizing 20px within a single 32px bucket must trigger 0 diff view rebuilds"
+        );
+        assert_eq!(
+            crate::ui::preview::html_view_build_count(),
+            0,
+            "resizing 20px within a single 32px bucket must trigger 0 HTML view rebuilds"
         );
         assert_eq!(
             crate::math::math_draw_count(),
@@ -35938,7 +36944,9 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             .rect[2];
 
         crate::ui::preview::reset_preview_row_build_counter();
+        crate::ui::preview::reset_html_view_build_counter();
         crate::ui::code_block::reset_code_source_view_build_counter();
+        crate::ui::code_block::reset_diff_view_build_counter();
         crate::math::reset_math_draw_count();
         for pw in (421..620).rev() {
             rt.set_viewport((viewport_for_prose(pw as f32), 2600.0), 2.0);
@@ -35977,13 +36985,23 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             html_builds, 0,
             "Html block must trigger 0 row rebuilds across 200px sweep"
         );
+        assert_eq!(
+            crate::ui::preview::html_view_build_count(),
+            0,
+            "Html inner Markdown view must trigger 0 rebuilds across 200px sweep"
+        );
         assert!(
             (5..=7).contains(&table_builds),
             "Table block must rebuild once per 32px bucket across 200px (expected 5..=7, got {table_builds})"
         );
-        assert!(
-            (5..=7).contains(&diff_builds),
-            "diff Code block must rebuild once per 32px bucket across 200px (expected 5..=7, got {diff_builds})"
+        assert_eq!(
+            diff_builds, 0,
+            "diff Code block must trigger 0 row rebuilds across 200px sweep"
+        );
+        assert_eq!(
+            crate::ui::code_block::diff_view_build_count(),
+            0,
+            "diff inner Markdown view must trigger 0 rebuilds across 200px sweep"
         );
 
         let total_heavy_builds = built_ids.len();
@@ -37671,6 +38689,62 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn gfm_alert_palette_meets_wcag_aa_contrast_in_light_and_dark_themes() {
+        let srgb_to_linear = |c: f32| -> f32 {
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let lum = |c: rune::Color| -> f32 {
+            0.2126 * srgb_to_linear(c.r)
+                + 0.7152 * srgb_to_linear(c.g)
+                + 0.0722 * srgb_to_linear(c.b)
+        };
+        let blend_over = |fg: rune::Color, bg: rune::Color| -> rune::Color {
+            let a = fg.a;
+            rune::Color {
+                r: fg.r * a + bg.r * (1.0 - a),
+                g: fg.g * a + bg.g * (1.0 - a),
+                b: fg.b * a + bg.b * (1.0 - a),
+                a: 1.0,
+            }
+        };
+        let contrast = |a: rune::Color, b: rune::Color| -> f32 {
+            let la = lum(a);
+            let lb = lum(b);
+            let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+            (hi + 0.05) / (lo + 0.05)
+        };
+
+        for dark in [false, true] {
+            let k = crate::ui::kit(dark);
+            let canvas = k.c.page;
+            for alert in [
+                crate::rich_md::AlertKind::Note,
+                crate::rich_md::AlertKind::Tip,
+                crate::rich_md::AlertKind::Important,
+                crate::rich_md::AlertKind::Warning,
+                crate::rich_md::AlertKind::Caution,
+            ] {
+                let (_accent, bg, title_fg) = crate::ui::preview::alert_palette(alert, &k);
+                let effective_bg = blend_over(bg, canvas);
+                let title_ratio = contrast(title_fg, effective_bg);
+                assert!(
+                    title_ratio >= 4.5,
+                    "alert {alert:?} (dark={dark}) title contrast {title_ratio:.2}:1 must be >= 4.5:1"
+                );
+                let body_ratio = contrast(k.c.text_base, effective_bg);
+                assert!(
+                    body_ratio >= 4.5,
+                    "alert {alert:?} (dark={dark}) body contrast {body_ratio:.2}:1 must be >= 4.5:1"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn sidebar_mode_serialization_backward_compatible() {
         use crate::folder_tree::SidebarMode;
         assert_eq!(
@@ -38066,6 +39140,64 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn apply_slash_command_converts_paragraph_to_gfm_alert_and_focuses_body() {
+        for (cmd, expected_alert, expected_marker) in [
+            (
+                crate::slash::SlashCommand::AlertNote,
+                crate::rich_md::AlertKind::Note,
+                "> [!NOTE]",
+            ),
+            (
+                crate::slash::SlashCommand::AlertTip,
+                crate::rich_md::AlertKind::Tip,
+                "> [!TIP]",
+            ),
+            (
+                crate::slash::SlashCommand::AlertImportant,
+                crate::rich_md::AlertKind::Important,
+                "> [!IMPORTANT]",
+            ),
+            (
+                crate::slash::SlashCommand::AlertWarning,
+                crate::rich_md::AlertKind::Warning,
+                "> [!WARNING]",
+            ),
+            (
+                crate::slash::SlashCommand::AlertCaution,
+                crate::rich_md::AlertKind::Caution,
+                "> [!CAUTION]",
+            ),
+        ] {
+            let mut rt = runtime_with_markdown("/alert");
+            let first_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+            rt.update(|s, tx| {
+                let doc = s.active_document_mut().unwrap();
+                doc.apply_slash_command(first_id, cmd, Language::En, tx);
+            });
+            rt.frame(0.001);
+
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.focused_block, Some(first_id));
+            let kind = doc.blocks.with_block(0, doc.focused_block, |b| match b {
+                EditorBlock::Rich { kind, .. } => *kind,
+                other => panic!("expected rich block, got {other:?}"),
+            });
+            assert_eq!(
+                kind,
+                Some(RichBlockKind::Quote {
+                    heading: None,
+                    alert: Some(expected_alert),
+                })
+            );
+            assert!(
+                doc.markdown_text().starts_with(expected_marker),
+                "expected markdown to start with {expected_marker}, got {:?}",
+                doc.markdown_text()
+            );
+        }
+    }
+
+    #[test]
     fn split_mode_divider_resize_keyboard_double_click_narrow_fallback_and_persistence() {
         let mut rt = runtime();
         rt.update(|s, tx| {
@@ -38383,6 +39515,483 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         assert_eq!(restored_doc.mode, DocumentMode::Split);
         assert!(restored_doc.edit.text.contains("# Restored"));
         assert!(restored_doc.blocks.to_markdown().contains("# Restored"));
+    }
+
+    #[test]
+    fn files_sidebar_context_menu_secondary_click_shift_f10_escape_and_copy_path() {
+        let dir = make_temp_test_dir("sidebar-ctx-menu");
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        let guide_path = dir.join("docs/guide.md");
+        let notes_path = dir.join("notes.md");
+        std::fs::write(&guide_path, "# Guide\n").unwrap();
+        std::fs::write(&notes_path, "# Notes\n").unwrap();
+
+        let mut rt = runtime();
+        let cb = rune::clipboard::memory();
+        rt.use_clipboard(&cb);
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_folder(&dir);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let docs_key = format!("tree-dir-{}", dir.join("docs").display());
+        let notes_key = format!("tree-file-{}", notes_path.display());
+
+        // Secondary-click on directory row opens directory context menu.
+        let (dx, dy) = rt.find(&docs_key).expect("docs row mounted");
+        rt.secondary_down(dx, dy);
+        rt.secondary_up(dx, dy);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.file_tree_context_menu.is_some());
+        assert!(rt.find("file-ctx-new-file").is_some());
+        assert!(rt.find("file-ctx-new-folder").is_some());
+        assert!(rt.find("file-ctx-rename").is_some());
+        assert!(rt.find("file-ctx-duplicate").is_some());
+        assert!(rt.find("file-ctx-copy-path").is_some());
+        assert!(rt.find("file-ctx-reveal").is_some());
+        assert!(rt.find("file-ctx-delete").is_some());
+
+        // Escape dismisses context menu and restores focus to trigger row.
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        ));
+        assert!(rt.state.file_tree_context_menu.is_none());
+        assert_eq!(focused_key(&rt).as_deref(), Some(docs_key.as_str()));
+
+        // Focus file row and press Shift+F10 -> opens file context menu (without New File/Subfolder).
+        rt.update(|_, tx| tx.focus(&notes_key, true));
+        rt.frame(1.0 / 60.0);
+        assert!(!dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Function(10),
+                mods: Mods {
+                    shift: true,
+                    ..Mods::default()
+                },
+            },
+        ));
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.file_tree_context_menu.is_some());
+        assert!(rt.find("file-ctx-new-file").is_none());
+        assert!(rt.find("file-ctx-new-folder").is_none());
+        assert!(rt.find("file-ctx-copy-path").is_some());
+
+        // Copy Path writes full path to clipboard and closes menu.
+        click(&mut rt, "file-ctx-copy-path");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.file_tree_context_menu.is_none());
+        let expected_path = notes_path.to_string_lossy().into_owned();
+        assert_eq!(
+            cb.text().as_deref().map(String::as_str),
+            Some(expected_path.as_str())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn files_sidebar_inline_create_folder_nested_file_validation_and_cancel() {
+        let dir = make_temp_test_dir("sidebar-inline-create");
+        std::fs::write(dir.join("hello.md"), "# Hello\n").unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_folder(&dir);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        // Toolbar New Subfolder button opens inline editor in root.
+        click(&mut rt, "files-new-folder");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.file_tree_inline_edit.is_some());
+        assert!(rt.find("files-inline-edit").is_some());
+
+        // Submitting an invalid folder name shows inline validation error and keeps editor open.
+        rt.update(|s, tx| {
+            if let Some(edit) = &mut s.file_tree_inline_edit {
+                edit.edit = rune::TextEdit::new("bad/name");
+            }
+            s.commit_file_tree_inline_edit(tx);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.file_tree_inline_edit.is_some());
+        assert!(rt.find("files-inline-error").is_some());
+
+        // Submitting a valid folder name creates the folder on disk and refreshes the tree.
+        rt.update(|s, tx| {
+            if let Some(edit) = &mut s.file_tree_inline_edit {
+                edit.edit = rune::TextEdit::new("guides");
+            }
+            s.commit_file_tree_inline_edit(tx);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.file_tree_inline_edit.is_none());
+        let guides_dir = dir.join("guides");
+        assert!(guides_dir.is_dir());
+
+        // Open context menu on guides folder and click New File -> stem preselected.
+        let guides_key = format!("tree-dir-{}", guides_dir.display());
+        rt.update(|s, tx| {
+            s.open_file_tree_context_menu_for_anchor(
+                guides_dir.clone(),
+                true,
+                false,
+                guides_key.clone(),
+                true,
+                tx,
+            );
+        });
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        click(&mut rt, "file-ctx-new-file");
+        rt.frame(1.0 / 60.0);
+        {
+            let edit = rt
+                .state
+                .file_tree_inline_edit
+                .as_ref()
+                .expect("inline new file edit should be active");
+            assert_eq!(edit.edit.anchor, 0);
+            assert_eq!(
+                edit.edit.focus,
+                crate::folder_tree::filename_stem_byte_len(&edit.edit.text, false)
+            );
+        }
+
+        // Escape cancels inline creation without creating a file.
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        ));
+        assert!(rt.state.file_tree_inline_edit.is_none());
+        assert!(!guides_dir.join("untitled.md").exists());
+
+        // Start New File again, enter intro.md, commit -> creates file and opens tab.
+        rt.update(|s, tx| {
+            s.start_inline_create_file(guides_dir.clone(), guides_key.clone(), tx);
+        });
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, tx| {
+            if let Some(edit) = &mut s.file_tree_inline_edit {
+                edit.edit = rune::TextEdit::new("intro.md");
+            }
+            s.commit_file_tree_inline_edit(tx);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        rt.frame(1.0 / 60.0);
+        let intro_path = guides_dir.join("intro.md");
+        assert!(intro_path.is_file());
+        assert_eq!(open_document(&rt.state).path(), Some(intro_path.as_path()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn files_sidebar_f2_rename_syncs_tabs_across_windows_and_preserves_dirty_edits() {
+        let dir = make_temp_test_dir("sidebar-rename-mw");
+        let docs_dir = dir.join("docs");
+        std::fs::create_dir_all(&docs_dir).unwrap();
+        let alpha_path = docs_dir.join("alpha.md");
+        let beta_path = docs_dir.join("beta.md");
+        std::fs::write(&alpha_path, "# Alpha\n").unwrap();
+        std::fs::write(&beta_path, "# Beta\n").unwrap();
+
+        let mut rt = multi_window_runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_folder(&dir);
+            load_file(s, &alpha_path);
+            load_file(s, &beta_path);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+            s.folder_tree.ensure_expanded(&docs_dir);
+            s.refresh_directory_and_tree(&docs_dir);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Tear beta.md out to secondary window win-2 and make unsaved edits in both windows.
+        let beta_tab_key = active_tab_key(&rt.state);
+        tear_tab_to_desktop(&mut rt, &beta_tab_key, 120.0);
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.switch_to_source();
+            doc.edit.insert("\nUnsaved alpha edit");
+            doc.update_dirty_flag();
+        });
+        rt.with_window("win-2", |w| {
+            w.update(|s, _| {
+                let doc = open_document_mut(s);
+                doc.switch_to_source();
+                doc.edit.insert("\nUnsaved beta edit");
+                doc.update_dirty_flag();
+            });
+        })
+        .expect("win-2 edit");
+        rt.frame(1.0 / 60.0);
+
+        // Focus alpha.md row and press F2 -> stem preselected ("alpha"), rename to alpha-renamed.md.
+        let alpha_key = format!("tree-file-{}", alpha_path.display());
+        rt.update(|_, tx| tx.focus(&alpha_key, true));
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Function(2),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        {
+            let edit = rt
+                .state
+                .file_tree_inline_edit
+                .as_ref()
+                .expect("F2 should start inline rename");
+            assert_eq!(edit.edit.text, "alpha.md");
+            assert_eq!(edit.edit.anchor, 0);
+            assert_eq!(edit.edit.focus, "alpha".len());
+        }
+        rt.update(|s, tx| {
+            if let Some(edit) = &mut s.file_tree_inline_edit {
+                edit.edit = rune::TextEdit::new("alpha-renamed.md");
+            }
+            s.commit_file_tree_inline_edit(tx);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        let alpha_renamed = docs_dir.join("alpha-renamed.md");
+        assert!(alpha_renamed.is_file());
+        assert!(!alpha_path.exists());
+        assert_eq!(
+            open_document(&rt.state).path(),
+            Some(alpha_renamed.as_path())
+        );
+        assert!(open_document(&rt.state).cached_dirty);
+        assert!(
+            open_document(&rt.state)
+                .edit
+                .text
+                .contains("Unsaved alpha edit")
+        );
+
+        // Rename ancestor folder docs -> handbook via F2; verify both primary and win-2 sync.
+        let docs_key = format!("tree-dir-{}", docs_dir.display());
+        rt.update(|_, tx| tx.focus(&docs_key, true));
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Function(2),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, tx| {
+            if let Some(edit) = &mut s.file_tree_inline_edit {
+                edit.edit = rune::TextEdit::new("handbook");
+            }
+            s.commit_file_tree_inline_edit(tx);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        let handbook_dir = dir.join("handbook");
+        assert!(handbook_dir.is_dir());
+        assert!(rt.state.folder_tree.expanded.contains(&handbook_dir));
+        assert!(!rt.state.folder_tree.expanded.contains(&docs_dir));
+        assert_eq!(
+            open_document(&rt.state).path(),
+            Some(handbook_dir.join("alpha-renamed.md").as_path())
+        );
+        assert!(open_document(&rt.state).cached_dirty);
+
+        let mut win2_info = None;
+        rt.with_window("win-2", |w| {
+            w.update(|s, _| {
+                let doc = open_document(s);
+                win2_info = Some((
+                    doc.path().map(std::path::Path::to_path_buf),
+                    doc.cached_dirty,
+                    doc.edit.text.clone(),
+                ));
+            });
+        })
+        .expect("win-2 state");
+        let (win2_path, win2_dirty, win2_text) = win2_info.expect("win-2 info");
+        assert_eq!(win2_path, Some(handbook_dir.join("beta.md")));
+        assert!(win2_dirty);
+        assert!(win2_text.contains("Unsaved beta edit"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn files_sidebar_delete_confirmation_keyboard_gating_dirty_detach_and_duplicate() {
+        let dir = make_temp_test_dir("sidebar-delete-dup");
+        let clean_path = dir.join("clean.md");
+        let dirty_path = dir.join("dirty.md");
+        let sub_dir = dir.join("sub");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(&clean_path, "# Clean\n").unwrap();
+        std::fs::write(&dirty_path, "# Dirty\n").unwrap();
+        std::fs::write(sub_dir.join("item.md"), "# Item\n").unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_folder(&dir);
+            load_file(s, &clean_path);
+            load_file(s, &dirty_path);
+            let doc = open_document_mut(s);
+            doc.switch_to_source();
+            doc.edit.insert("\nKeep my unsaved text");
+            doc.update_dirty_flag();
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Pressing Delete while editor is focused must NOT open file delete confirmation.
+        rt.update(|_, tx| tx.focus("source-editor", true));
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Delete,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.file_delete_confirm.is_none());
+
+        // Focus dirty.md row and press Delete -> opens confirmation dialog warning about dirty tab.
+        let dirty_key = format!("tree-file-{}", dirty_path.display());
+        rt.update(|_, tx| tx.focus(&dirty_key, true));
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Delete,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        {
+            let confirm = rt
+                .state
+                .file_delete_confirm
+                .as_ref()
+                .expect("Delete on focused tree row should open confirmation dialog");
+            assert_eq!(confirm.path, dirty_path);
+            assert!(!confirm.dirty_tab_names.is_empty());
+            assert!(!confirm.permanent_fallback);
+        }
+
+        // Cancel keeps file intact and restores focus.
+        click(&mut rt, "file-delete-confirm-cancel");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.file_delete_confirm.is_none());
+        assert!(dirty_path.exists());
+
+        // Confirm permanent deletion of dirty.md -> file removed, dirty tab detached as untitled.
+        rt.update(|s, _| {
+            s.request_delete_entry(dirty_path.clone(), false, dirty_key.clone(), true);
+            if let Some(c) = &mut s.file_delete_confirm {
+                c.permanent_fallback = true;
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "file-delete-confirm-accept");
+        rt.state.file_tree_op_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_file_tree_ops();
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        assert!(!dirty_path.exists());
+        let detached_doc = rt
+            .state
+            .tabs
+            .iter()
+            .filter_map(Tab::as_document)
+            .find(|d| d.edit.text.contains("Keep my unsaved text"))
+            .expect("dirty tab must be preserved as detached untitled duplicate");
+        assert!(detached_doc.path().is_none());
+        assert!(detached_doc.cached_dirty);
+
+        // Confirm permanent deletion of clean.md -> clean tab is closed cleanly.
+        let clean_key = format!("tree-file-{}", clean_path.display());
+        rt.update(|s, _| {
+            s.request_delete_entry(clean_path.clone(), false, clean_key.clone(), true);
+            if let Some(c) = &mut s.file_delete_confirm {
+                c.permanent_fallback = true;
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "file-delete-confirm-accept");
+        rt.state.file_tree_op_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_file_tree_ops();
+        });
+        assert!(!clean_path.exists());
+        assert!(
+            !rt.state
+                .tabs
+                .iter()
+                .filter_map(Tab::as_document)
+                .any(|d| d.path() == Some(clean_path.as_path()))
+        );
+
+        // Duplicate sub directory -> creates sub-copy/item.md via worker.
+        rt.update(|s, _| {
+            s.request_duplicate_entry(sub_dir.clone());
+        });
+        rt.state.file_tree_op_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_file_tree_ops();
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        assert!(dir.join("sub-copy/item.md").is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -38743,6 +40352,213 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn fingerprint_snapshot_markdown_text_matches_document_markdown_text() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. UntouchedRaw variant (Preview mode, untouched BlockStore).
+        let raw_path = dir.path().join("untouched.md");
+        let raw_content = "# Title\r\n\r\nParagraph one\r\n\r\n- item a\r\n- item b\r\n";
+        let mut raw_doc = OpenDocument::file(raw_content.to_owned(), raw_path);
+        let raw_snap = raw_doc.fingerprint_snapshot();
+        assert!(matches!(
+            *raw_snap,
+            crate::doc_store::FingerprintSnapshot::UntouchedRaw { .. }
+        ));
+        assert_eq!(raw_snap.markdown_text().as_ref(), raw_doc.markdown_text());
+
+        // 2. Blocks variant (Preview mode, edited BlockStore).
+        let blocks_path = dir.path().join("blocks.md");
+        let mut blocks_doc = OpenDocument::file(
+            "# Heading\n\nFirst paragraph\n\nSecond paragraph\n".to_owned(),
+            blocks_path,
+        );
+        blocks_doc.line_ending = crate::doc_store::LineEnding::CrLf;
+        blocks_doc.blocks.insert_block(
+            1,
+            EditorBlock::Rich {
+                id: 999_001,
+                kind: RichBlockKind::Paragraph,
+                edit: rune::TextEdit::new("Inserted local block"),
+            },
+        );
+        blocks_doc.edit_rev += 1;
+        let blocks_snap = blocks_doc.fingerprint_snapshot();
+        assert!(matches!(
+            *blocks_snap,
+            crate::doc_store::FingerprintSnapshot::Blocks { .. }
+        ));
+        assert_eq!(
+            blocks_snap.markdown_text().as_ref(),
+            blocks_doc.markdown_text()
+        );
+
+        // 3. Source variant (Source mode).
+        let source_path = dir.path().join("source.md");
+        let mut source_doc = OpenDocument::file("line 1\nline 2\n".to_owned(), source_path);
+        source_doc.switch_to_source();
+        source_doc.line_ending = crate::doc_store::LineEnding::CrLf;
+        source_doc.edit.text = "line 1\nline 2 edited\n".to_owned();
+        source_doc.edit_rev += 1;
+        let source_snap = source_doc.fingerprint_snapshot();
+        assert!(matches!(
+            *source_snap,
+            crate::doc_store::FingerprintSnapshot::Source { .. }
+        ));
+        assert_eq!(
+            source_snap.markdown_text().as_ref(),
+            source_doc.markdown_text()
+        );
+    }
+
+    #[test]
+    fn save_conflict_diff_precomputed_on_save_worker_not_ui_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. 2,000-line Source mode conflict: verify worker-thread diff computation,
+        // zero UI-thread diff computation, and exact parity with SaveConflictDiff::compute.
+        let path = dir.path().join("large_conflict.md");
+        let mut initial_lines = Vec::with_capacity(2_000);
+        let mut local_lines = Vec::with_capacity(2_000);
+        let mut disk_lines = Vec::with_capacity(2_000);
+        for i in 1..=2_000 {
+            let base = format!("line {i:04} content payload for conflict test");
+            initial_lines.push(base.clone());
+            if i == 750 || i == 1_249 {
+                local_lines.push(format!("line {i:04} local edit"));
+                disk_lines.push(format!("line {i:04} external disk edit"));
+            } else {
+                local_lines.push(base.clone());
+                disk_lines.push(base);
+            }
+        }
+        let initial_text = initial_lines.join("\n");
+        let local_text = local_lines.join("\n");
+        let disk_text = disk_lines.join("\n");
+        std::fs::write(&path, &initial_text).expect("seed large file");
+
+        let mut s = State::default();
+        load_file(&mut s, &path);
+        {
+            let doc = s.active_document_mut().expect("doc");
+            doc.switch_to_source();
+            doc.edit.text = local_text.clone();
+            doc.edit_rev += 1;
+            doc.cached_dirty = true;
+        }
+        std::fs::write(&path, &disk_text).expect("external large write");
+
+        let mut tx = Tx::default();
+        let ui_before = save_conflict_diff_compute_count_on_current_thread();
+        let worker_before = save_conflict_diff_worker_compute_count();
+        save_active_document(&mut s, &mut tx);
+        s.doc_save_worker.flush();
+        assert!(
+            save_conflict_diff_worker_compute_count() > worker_before,
+            "SaveConflictDiff::compute must run on the mdx-doc-save worker thread"
+        );
+        assert_eq!(
+            save_conflict_diff_compute_count_on_current_thread(),
+            ui_before,
+            "save dispatch must not compute conflict diff on the UI thread"
+        );
+
+        assert!(s.apply_completed_document_saves(&mut tx));
+        assert_eq!(
+            save_conflict_diff_compute_count_on_current_thread(),
+            ui_before,
+            "apply_completed_document_saves must not compute conflict diff on the UI thread"
+        );
+
+        let dialog = s.save_conflict.as_ref().expect("save conflict dialog");
+        let expected_disk = read_bounded_conflict_disk_content(&path);
+        let expected_diff = SaveConflictDiff::compute(Some(&expected_disk), &local_text);
+        assert!(!dialog.diff.truncated);
+        assert_eq!(dialog.diff, expected_diff);
+        assert_eq!(dialog.view_mode, SaveConflictDiffView::Unified);
+
+        // 2. Preview (Blocks) mode conflict also precomputes exact diff on the save worker.
+        let blocks_path = dir.path().join("blocks_conflict.md");
+        std::fs::write(&blocks_path, "# Title\n\nInitial paragraph\n").expect("seed blocks");
+        let mut s2 = State::default();
+        load_file(&mut s2, &blocks_path);
+        let local_blocks_md = {
+            let doc = s2.active_document_mut().expect("blocks doc");
+            doc.blocks.insert_block(
+                1,
+                EditorBlock::Rich {
+                    id: 999_002,
+                    kind: RichBlockKind::Paragraph,
+                    edit: rune::TextEdit::new("Local preview edit"),
+                },
+            );
+            doc.edit_rev += 1;
+            doc.cached_dirty = true;
+            doc.markdown_text()
+        };
+        std::fs::write(&blocks_path, "# Title\n\nExternal disk paragraph\n")
+            .expect("external blocks write");
+
+        let mut tx2 = Tx::default();
+        let ui_before_blocks = save_conflict_diff_compute_count_on_current_thread();
+        let worker_before_blocks = save_conflict_diff_worker_compute_count();
+        save_active_document(&mut s2, &mut tx2);
+        s2.doc_save_worker.flush();
+        assert!(save_conflict_diff_worker_compute_count() > worker_before_blocks);
+        assert!(s2.apply_completed_document_saves(&mut tx2));
+        assert_eq!(
+            save_conflict_diff_compute_count_on_current_thread(),
+            ui_before_blocks,
+            "Preview mode conflict must not compute diff on the UI thread"
+        );
+
+        let blocks_dialog = s2
+            .save_conflict
+            .as_ref()
+            .expect("blocks save conflict dialog");
+        let blocks_disk = read_bounded_conflict_disk_content(&blocks_path);
+        let expected_blocks_diff = SaveConflictDiff::compute(Some(&blocks_disk), &local_blocks_md);
+        assert_eq!(blocks_dialog.diff, expected_blocks_diff);
+    }
+
+    #[test]
+    fn auto_save_conflict_skips_diff_computation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("autosave_conflict.md");
+        std::fs::write(&path, "initial\n").expect("seed");
+        let initial_fp = crate::doc_store::ContentFingerprint::of_str("initial\n");
+        let initial_meta = DiskMetadata::read_path(&path);
+
+        std::fs::write(&path, "external change\n").expect("external write");
+        let mut doc = OpenDocument::file("local change\n".to_owned(), path.clone());
+        let before = save_conflict_diff_compute_count_on_current_thread();
+        let (res, _) = execute_document_save_job(
+            DocumentSaveJob {
+                job_id: 1,
+                tab_id: 1,
+                edit_rev: 2,
+                path,
+                snapshot: doc.fingerprint_snapshot(),
+                staged_dirs: Vec::new(),
+                expected_disk_fingerprint: Some(initial_fp),
+                expected_disk_metadata: initial_meta,
+                force_overwrite: false,
+                is_auto_save: true,
+                wake_handle: None,
+            },
+            None,
+        );
+        assert_eq!(
+            save_conflict_diff_compute_count_on_current_thread(),
+            before,
+            "auto-save conflict must not compute a SaveConflictDiff"
+        );
+        assert!(matches!(
+            res.outcome,
+            DocumentSaveOutcome::Conflict { diff: None, .. }
+        ));
+    }
+
+    #[test]
     fn file_watcher_detects_direct_edit_atomic_rename_self_save_and_folder_updates() {
         use std::time::Duration;
         let dir = tempfile::tempdir().expect("tempdir");
@@ -38966,6 +40782,507 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             state.active_document().unwrap().notice.is_none(),
             "auto-save self-write must not trigger ExternalChange notice"
         );
+    }
+
+    #[test]
+    fn sidebar_filtered_empty_and_truly_empty_states_render_inline_recovery_actions() {
+        let filtered_dir = tempfile::tempdir().expect("filtered tempdir");
+        std::fs::write(filtered_dir.path().join("notes.txt"), "plain text").expect("write txt");
+        std::fs::write(filtered_dir.path().join(".secret.md"), "# hidden").expect("write hidden");
+
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            s.appearance.language = crate::i18n::Language::En;
+            s.open_folder(filtered_dir.path());
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            assert!(s.apply_completed_folder_scans());
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert!(rt.state.folder_tree.flat_rows.is_empty());
+        assert!(rt.state.folder_tree.has_hidden_root_entries());
+        assert!(rt.find("files-empty").is_some());
+        assert!(rt.find("files-empty-show-all").is_some());
+        assert!(rt.find("files-empty-new-file").is_some());
+        let tree_en = rt.accessibility_json().to_string();
+        assert!(tree_en.contains(crate::i18n::EN.filtered_empty_folder));
+        assert!(!tree_en.contains(crate::i18n::EN.empty_folder));
+
+        // Verify Chinese localization as well.
+        rt.update(|s, _| {
+            s.appearance.language = crate::i18n::Language::Zh;
+        });
+        rt.frame(1.0 / 60.0);
+        let tree_zh = rt.accessibility_json().to_string();
+        assert!(tree_zh.contains(crate::i18n::ZH.filtered_empty_folder));
+
+        // Clicking Show All & Hidden Files reveals the filtered entries.
+        rt.update(|s, _| {
+            s.appearance.language = crate::i18n::Language::En;
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "files-empty-show-all");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.folder_tree.show_all_files);
+        assert_eq!(rt.state.folder_tree.flat_rows.len(), 2);
+        assert!(rt.find("files-tree-list").is_some());
+
+        // Truly empty folder shows empty_folder with New Markdown File button only.
+        let truly_empty_dir = tempfile::tempdir().expect("empty tempdir");
+        rt.update(|s, _| {
+            s.folder_tree.show_all_files = false;
+            s.open_folder(truly_empty_dir.path());
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            assert!(s.apply_completed_folder_scans());
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.state.folder_tree.flat_rows.is_empty());
+        assert!(!rt.state.folder_tree.has_hidden_root_entries());
+        assert!(rt.find("files-empty").is_some());
+        assert!(rt.find("files-empty-show-all").is_none());
+        assert!(rt.find("files-empty-new-file").is_some());
+        let empty_tree = rt.accessibility_json().to_string();
+        assert!(empty_tree.contains(crate::i18n::EN.empty_folder));
+
+        // Clicking New Markdown File creates untitled.md and opens it.
+        click(&mut rt, "files-empty-new-file");
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            let _ = s.apply_completed_folder_scans();
+        });
+        rt.frame(1.0 / 60.0);
+        let created = truly_empty_dir.path().join("untitled.md");
+        assert!(created.exists());
+        assert_eq!(
+            rt.state.active_document().and_then(OpenDocument::path),
+            Some(created.as_path())
+        );
+    }
+
+    #[test]
+    fn source_mode_auto_pair_wrap_skip_over_backspace_and_undo() {
+        let mut rt = runtime_with_markdown("hello world");
+        click(&mut rt, "mode-toggle");
+        assert!(rt.find("source-editor").is_some());
+
+        // Focus source editor at end of text.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.edit.focused = true;
+            let len = doc.edit.text.len();
+            doc.edit.set_caret(len);
+        });
+        rt.frame(0.0);
+
+        // Insert pair "()" and skip over closing ')'.
+        rt.key(KeyEvent {
+            key: Key::Text("(".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(open_document(&rt.state).edit.text, "hello world()");
+        assert_eq!(open_document(&rt.state).edit.focus, 12);
+
+        rt.key(KeyEvent {
+            key: Key::Text(")".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(open_document(&rt.state).edit.text, "hello world()");
+        assert_eq!(open_document(&rt.state).edit.focus, 13);
+
+        // Empty pair Backspace deletes both delimiters.
+        rt.update(|s, _| {
+            open_document_mut(s).edit.set_caret(12);
+        });
+        rt.key(KeyEvent {
+            key: Key::Backspace,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(open_document(&rt.state).edit.text, "hello world");
+        assert_eq!(open_document(&rt.state).edit.focus, 11);
+
+        // Selection wrapping preserves inner selection and records undo history.
+        rt.update(|s, _| {
+            open_document_mut(s).edit.set_selection(6, 11);
+        });
+        rt.key(KeyEvent {
+            key: Key::Text("[".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(open_document(&rt.state).edit.text, "hello [world]");
+        assert_eq!(
+            (
+                open_document(&rt.state).edit.anchor,
+                open_document(&rt.state).edit.focus
+            ),
+            (7, 12)
+        );
+
+        // Undo reverts the selection wrap.
+        rt.update(|s, tx| {
+            assert!(handle_key(
+                s,
+                &KeyEvent {
+                    key: Key::Command('z'),
+                    mods: Mods {
+                        cmd: true,
+                        ..Mods::default()
+                    },
+                },
+                tx,
+            ));
+        });
+        rt.frame(0.0);
+        assert_eq!(open_document(&rt.state).edit.text, "hello world");
+
+        // Disabling auto_pair_enabled bypasses pairing.
+        rt.update(|s, _| {
+            s.set_auto_pair_enabled(false);
+            let doc = open_document_mut(s);
+            let len = doc.edit.text.len();
+            doc.edit.set_caret(len);
+        });
+        rt.key(KeyEvent {
+            key: Key::Text("(".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(open_document(&rt.state).edit.text, "hello world(");
+    }
+
+    #[test]
+    fn preview_rich_block_auto_pair_inline_rule_and_selection_wrapping() {
+        let mut rt = runtime_with_markdown("first paragraph\n\nsecond paragraph\n");
+        let first_id = open_document(&rt.state)
+            .blocks
+            .id_at(0)
+            .expect("first block");
+        let second_id = open_document(&rt.state)
+            .blocks
+            .id_at(1)
+            .expect("second block");
+
+        // Single-block PreviewSelection::Blocks wraps selected text instead of deleting it.
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.clear_editor_focus();
+            tx.blur();
+            doc.selection = Some(selection::PreviewSelection::Blocks(
+                selection::MultiBlockSelection {
+                    anchor: selection::DocPoint {
+                        block_id: first_id,
+                        offset: 6,
+                    },
+                    focus: selection::DocPoint {
+                        block_id: first_id,
+                        offset: 15,
+                    },
+                },
+            ));
+        });
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            assert!(handle_key(
+                s,
+                &KeyEvent {
+                    key: Key::Text("(".into()),
+                    mods: Mods::default(),
+                },
+                tx,
+            ));
+        });
+        rt.frame(0.0);
+
+        let (first_text, anchor, focus) = open_document(&rt.state)
+            .blocks
+            .with_block_by_id(first_id, open_document(&rt.state).focused_block, |b| {
+                let e = b.rich_edit()?;
+                Some((e.text.clone(), e.anchor, e.focus))
+            })
+            .flatten()
+            .expect("first rich block");
+        assert_eq!(first_text, "first (paragraph)");
+        assert_eq!((anchor, focus), (7, 16));
+        assert!(open_document(&rt.state).selection.is_none());
+
+        // Closing skip-over on Markdown delimiter triggers apply_inline_input_rule (`code`).
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.focus_rich_block(first_id, Some(usize::MAX));
+            tx.focus(format!("rich-block-{first_id}"), false);
+        });
+        rt.frame(0.0);
+        for ch in [" ", "`", "x", "`"] {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+        }
+        let (code_text, has_code_mark) = open_document(&rt.state)
+            .blocks
+            .with_block_by_id(first_id, open_document(&rt.state).focused_block, |b| {
+                let e = b.rich_edit()?;
+                let has_code = e
+                    .marks()
+                    .iter()
+                    .any(|m| m.mark == rune::Mark::Code && &e.text[m.range()] == "x");
+                Some((e.text.clone(), has_code))
+            })
+            .flatten()
+            .expect("rich block after inline code");
+        assert_eq!(code_text, "first (paragraph) x");
+        assert!(
+            has_code_mark,
+            "closing backtick skip-over should apply Code mark"
+        );
+
+        // Empty-pair Backspace in rich block deletes both delimiters without merging blocks.
+        rt.key(KeyEvent {
+            key: Key::Text("[".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Backspace,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        let after_bs = open_document(&rt.state)
+            .blocks
+            .with_block_by_id(first_id, open_document(&rt.state).focused_block, |b| {
+                b.rich_edit().map(|e| e.text.clone())
+            })
+            .flatten()
+            .expect("rich block after empty-pair backspace");
+        assert_eq!(after_bs, "first (paragraph) x");
+
+        // Multi-block PreviewSelection::Blocks falls back to replace_selection_with_text.
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.clear_editor_focus();
+            tx.blur();
+            doc.selection = Some(selection::PreviewSelection::Blocks(
+                selection::MultiBlockSelection {
+                    anchor: selection::DocPoint {
+                        block_id: first_id,
+                        offset: 0,
+                    },
+                    focus: selection::DocPoint {
+                        block_id: second_id,
+                        offset: 6,
+                    },
+                },
+            ));
+        });
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            assert!(handle_key(
+                s,
+                &KeyEvent {
+                    key: Key::Text("(".into()),
+                    mods: Mods::default(),
+                },
+                tx,
+            ));
+        });
+        rt.frame(0.0);
+        assert_eq!(open_document(&rt.state).blocks.len(), 1);
+        let merged = open_document(&rt.state)
+            .blocks
+            .with_block(0, open_document(&rt.state).focused_block, |b| {
+                b.rich_edit().map(|e| e.text.clone())
+            })
+            .flatten()
+            .expect("merged block");
+        assert_eq!(merged, "( paragraph");
+    }
+
+    #[test]
+    fn general_settings_auto_pair_toggle_updates_state_and_persists() {
+        let dir = make_temp_test_dir("auto-pair-setting");
+        let cfg_path = dir.join("config.json");
+
+        let mut state = State::default();
+        state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+        assert!(state.auto_pair_enabled);
+
+        state.open_settings();
+        if let Some(dialog) = &mut state.settings {
+            dialog.section = settings::SettingsSection::General;
+        }
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(state, view, DEFAULT_WINDOW_SIZE, env);
+        rt.frame(0.0);
+
+        assert!(rt.find("setting-auto-pair").is_some());
+        assert!(rt.find("auto-pair-toggle").is_some());
+
+        rt.click("auto-pair-toggle");
+        rt.frame(0.1);
+        assert!(!rt.state.auto_pair_enabled);
+
+        rt.state.flush_config_sync();
+        let persisted = settings::load_config_from(&cfg_path);
+        let persisted = persisted.as_loaded().expect("persisted config");
+        assert!(!persisted.auto_pair_enabled);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_switches_builtin_reading_presets_and_system_follows_chosen_presets() {
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(State::default(), view, DEFAULT_WINDOW_SIZE, env);
+        rt.frame(0.0);
+
+        click(&mut rt, "settings-button");
+
+        click(&mut rt, "theme-card-sepia");
+        assert_eq!(rt.state.appearance.theme, Theme::Light);
+        assert_eq!(
+            rt.state.appearance.active_preset(false),
+            crate::settings::ThemePreset::Sepia
+        );
+        assert!(rt.find("theme-card-sepia-check").is_some());
+        assert!(rt.find("theme-card-light-check").is_none());
+        let sepia_kit = crate::ui::kit_for_preset(crate::settings::ThemePreset::Sepia);
+        assert!(colors_close(
+            element_info(&rt, "app").fill,
+            sepia_kit.c.page
+        ));
+
+        click(&mut rt, "theme-card-nord");
+        assert_eq!(rt.state.appearance.theme, Theme::Dark);
+        assert_eq!(
+            rt.state.appearance.active_preset(false),
+            crate::settings::ThemePreset::Nord
+        );
+        assert!(rt.find("theme-card-nord-check").is_some());
+        assert!(rt.find("theme-card-sepia-check").is_none());
+        let nord_kit = crate::ui::kit_for_preset(crate::settings::ThemePreset::Nord);
+        assert!(colors_close(element_info(&rt, "app").fill, nord_kit.c.page));
+
+        click(&mut rt, "theme-system");
+        assert_eq!(rt.state.appearance.theme, Theme::System);
+        assert_eq!(
+            rt.state.appearance.active_preset(false),
+            crate::settings::ThemePreset::Sepia
+        );
+        assert_eq!(
+            rt.state.appearance.active_preset(true),
+            crate::settings::ThemePreset::Nord
+        );
+        // Because env.system_dark is false, the active native page matches Sepia.
+        assert!(colors_close(
+            element_info(&rt, "app").fill,
+            sepia_kit.c.page
+        ));
+    }
+
+    #[test]
+    fn settings_pick_and_clear_export_css_path_updates_appearance() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let css_path = dir.path().join("company.css");
+        std::fs::write(&css_path, "body { line-height: 1.9; }").expect("write css");
+
+        let mut rt = runtime();
+        rt.frame(0.0);
+
+        click(&mut rt, "settings-button");
+        assert!(rt.state.appearance.export_css_path.is_none());
+
+        rt.update(|_, tx| tx.scroll_into_view_in("settings-content", "setting-export-css"));
+        rt.frame(0.0);
+
+        click(&mut rt, "export-css-choose");
+        assert!(rt.file_dialog().is_some());
+        rt.resolve_file_dialog(Some(css_path.clone())).unwrap();
+        rt.frame(0.0);
+        assert_eq!(rt.state.appearance.export_css_path, Some(css_path));
+
+        click(&mut rt, "export-css-clear");
+        assert!(rt.state.appearance.export_css_path.is_none());
+    }
+
+    #[test]
+    fn export_html_applies_active_preset_and_custom_css_with_missing_file_fallback_notice() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let css_path = dir.path().join("brand.css");
+        std::fs::write(&css_path, "body { letter-spacing: 0.02em; }").expect("write css");
+        let out_valid = dir.path().join("valid.html");
+        let out_missing = dir.path().join("missing-css.html");
+
+        let mut state = State::default();
+        state.appearance.language = Language::En;
+        state
+            .appearance
+            .select_preset(crate::settings::ThemePreset::Sepia);
+        state.appearance.export_css_path = Some(css_path.clone());
+        state.open_document_in_tab(OpenDocument::file(
+            "# Branded\n\nHello.\n".to_owned(),
+            dir.path().join("branded.md"),
+        ));
+        let tab_id = state.active_tab().id;
+
+        assert!(enqueue_export_for_tab(
+            &mut state,
+            tab_id,
+            crate::export::ExportFormat::Html,
+            out_valid.clone(),
+            None,
+        ));
+        state.export_worker.flush();
+        let mut tx = Tx::default();
+        assert!(state.apply_completed_exports(&mut tx));
+
+        let html_valid = std::fs::read_to_string(&out_valid).expect("read exported html");
+        assert!(html_valid.contains("data-theme=\"sepia\""));
+        assert!(html_valid.contains("--mdx-bg: #f6f0e4;"));
+        assert!(html_valid.contains("letter-spacing: 0.02em;"));
+        let valid_notice = state
+            .export_notice
+            .as_ref()
+            .expect("export notice expected");
+        assert!(!valid_notice.message.contains("Custom CSS"));
+
+        std::fs::remove_file(&css_path).expect("remove css file");
+        assert!(enqueue_export_for_tab(
+            &mut state,
+            tab_id,
+            crate::export::ExportFormat::Html,
+            out_missing.clone(),
+            None,
+        ));
+        state.export_worker.flush();
+        assert!(state.apply_completed_exports(&mut tx));
+
+        let html_fallback = std::fs::read_to_string(&out_missing).expect("read fallback html");
+        assert!(html_fallback.contains("data-theme=\"sepia\""));
+        assert!(html_fallback.contains("--mdx-bg: #f6f0e4;"));
+        assert!(!html_fallback.contains("letter-spacing: 0.02em;"));
+        let fallback_notice = state
+            .export_notice
+            .as_ref()
+            .expect("fallback notice expected");
+        assert!(fallback_notice.message.contains("brand.css"));
+        assert!(fallback_notice.message.contains("fell back"));
     }
 
     #[test]
@@ -39536,6 +41853,670 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn preview_rich_paste_internal_multi_block_round_trip_and_single_step_undo() {
+        let initial = "# Heading One\n\n- Bullet **bold** item\n- Second `code` item\n\n> Quoted *note*\n\n```rust\nlet x = 1;\n```\n\nTarget alpha\n\nTarget beta\n";
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.open_document_in_tab(OpenDocument::file(
+                initial.to_owned(),
+                PathBuf::from("roundtrip.md"),
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let clipboard = {
+            let doc = open_document(&rt.state);
+            let start_id = doc.blocks.id_at(0).unwrap();
+            let end_id = doc.blocks.id_at(4).unwrap();
+            let sel = selection::PreviewSelection::Blocks(selection::MultiBlockSelection {
+                anchor: selection::DocPoint {
+                    block_id: start_id,
+                    offset: 0,
+                },
+                focus: selection::DocPoint {
+                    block_id: end_id,
+                    offset: 1,
+                },
+            });
+            selection::extract_preview_selection_clipboard(&doc.blocks, sel)
+                .expect("clipboard content for multi-block selection")
+        };
+
+        let before_md = open_document(&rt.state).markdown_text();
+        let before_len = open_document(&rt.state).blocks.len();
+        assert_eq!(before_len, 7);
+
+        // Select the last two target paragraphs (`Target alpha` and `Target beta`).
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            let t0 = doc.blocks.id_at(5).unwrap();
+            let t1 = doc.blocks.id_at(6).unwrap();
+            doc.selection = Some(selection::PreviewSelection::Blocks(
+                selection::MultiBlockSelection {
+                    anchor: selection::DocPoint {
+                        block_id: t0,
+                        offset: 0,
+                    },
+                    focus: selection::DocPoint {
+                        block_id: t1,
+                        offset: "Target beta".len(),
+                    },
+                },
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Paste through the root `.on_paste_content` handler.
+        rt.paste_content(clipboard);
+        rt.frame(1.0 / 60.0);
+
+        let doc = open_document(&rt.state);
+        // 5 original source blocks + 5 pasted blocks = 10 blocks (zero extra blank paragraphs).
+        assert_eq!(doc.blocks.len(), 10);
+        assert!(doc.selection.is_none());
+
+        // Verify pasted block kinds and inline marks at indices 5..10.
+        doc.blocks.with_block(5, doc.focused_block, |b| {
+            assert!(matches!(
+                b,
+                EditorBlock::Rich {
+                    kind: RichBlockKind::Heading(1),
+                    edit,
+                    ..
+                } if edit.text == "Heading One"
+            ));
+        });
+        doc.blocks.with_block(6, doc.focused_block, |b| match b {
+            EditorBlock::Rich {
+                kind: RichBlockKind::Bullet { level: 0, .. },
+                edit,
+                ..
+            } => {
+                assert_eq!(edit.text, "Bullet bold item");
+                assert!(edit.marks().iter().any(|m| m.mark == rune::Mark::Bold));
+            }
+            other => panic!("expected bullet block with bold mark, got {other:?}"),
+        });
+        doc.blocks.with_block(7, doc.focused_block, |b| match b {
+            EditorBlock::Rich {
+                kind: RichBlockKind::Bullet { level: 0, .. },
+                edit,
+                ..
+            } => {
+                assert_eq!(edit.text, "Second code item");
+                assert!(edit.marks().iter().any(|m| m.mark == rune::Mark::Code));
+            }
+            other => panic!("expected bullet block with code mark, got {other:?}"),
+        });
+        doc.blocks.with_block(8, doc.focused_block, |b| match b {
+            EditorBlock::Rich {
+                kind:
+                    RichBlockKind::Quote {
+                        heading: None,
+                        alert: None,
+                    },
+                edit,
+                ..
+            } => {
+                assert_eq!(edit.text, "Quoted note");
+                assert!(edit.marks().iter().any(|m| m.mark == rune::Mark::Italic));
+            }
+            other => panic!("expected quote block with italic mark, got {other:?}"),
+        });
+        doc.blocks.with_block(9, doc.focused_block, |b| {
+            assert!(matches!(
+                b,
+                EditorBlock::Code {
+                    language: Some(lang),
+                    edit,
+                    ..
+                } if lang == "rust" && edit.text == "let x = 1;"
+            ));
+        });
+
+        // Single undo restores the exact prior document.
+        let mut tx = Tx::default();
+        rt.update(|s, _| {
+            assert!(s.active_document_mut().unwrap().apply_undo(&mut tx));
+        });
+        let restored = open_document(&rt.state);
+        assert_eq!(restored.blocks.len(), before_len);
+        assert_eq!(restored.markdown_text(), before_md);
+    }
+
+    #[test]
+    fn preview_rich_paste_mid_paragraph_merges_inline_runs_and_splices_blocks() {
+        let mut doc = OpenDocument::file(
+            "Hello [replace] world\n".to_owned(),
+            PathBuf::from("mid-para.md"),
+        );
+        let p0 = doc.blocks.id_at(0).unwrap();
+        let mut tx = Tx::default();
+
+        // 1. Single rich inline paste merges prefix + bold + suffix in one paragraph.
+        doc.selection = Some(selection::PreviewSelection::Blocks(
+            selection::MultiBlockSelection {
+                anchor: selection::DocPoint {
+                    block_id: p0,
+                    offset: "Hello ".len(),
+                },
+                focus: selection::DocPoint {
+                    block_id: p0,
+                    offset: "Hello [replace]".len(),
+                },
+            },
+        ));
+        let single_rich = rune::ClipboardContent::new("**bold**");
+        assert!(matches!(
+            doc.replace_selection_with_clipboard(&single_rich, None, &mut tx),
+            crate::document::PreviewPasteOutcome::Applied
+        ));
+        assert_eq!(doc.blocks.len(), 1);
+        doc.blocks.with_block(0, doc.focused_block, |b| match b {
+            EditorBlock::Rich {
+                kind: RichBlockKind::Paragraph,
+                edit,
+                ..
+            } => {
+                assert_eq!(edit.text, "Hello bold world");
+                assert!(
+                    edit.marks()
+                        .iter()
+                        .any(|m| m.mark == rune::Mark::Bold && m.range() == (6..10))
+                );
+                assert_eq!((edit.anchor, edit.focus), (10, 10));
+            }
+            other => panic!("expected merged paragraph, got {other:?}"),
+        });
+
+        // Single undo restores original paragraph.
+        assert!(doc.apply_undo(&mut tx));
+        doc.blocks.with_block(0, doc.focused_block, |b| {
+            assert_eq!(b.rich_edit().unwrap().text, "Hello [replace] world");
+        });
+
+        // 2. Multi-block paste mid-paragraph merges prefix into first block and suffix into last.
+        let p0 = doc.blocks.id_at(0).unwrap();
+        doc.selection = Some(selection::PreviewSelection::Blocks(
+            selection::MultiBlockSelection {
+                anchor: selection::DocPoint {
+                    block_id: p0,
+                    offset: "Hello ".len(),
+                },
+                focus: selection::DocPoint {
+                    block_id: p0,
+                    offset: "Hello [replace]".len(),
+                },
+            },
+        ));
+        let multi = rune::ClipboardContent::new("first *part*\n\n- second **part**");
+        assert!(matches!(
+            doc.replace_selection_with_clipboard(&multi, None, &mut tx),
+            crate::document::PreviewPasteOutcome::Applied
+        ));
+        assert_eq!(doc.blocks.len(), 2);
+        doc.blocks.with_block(0, doc.focused_block, |b| match b {
+            EditorBlock::Rich {
+                kind: RichBlockKind::Paragraph,
+                edit,
+                ..
+            } => {
+                assert_eq!(edit.text, "Hello first part");
+                assert!(edit.marks().iter().any(|m| m.mark == rune::Mark::Italic));
+            }
+            other => panic!("expected merged first paragraph, got {other:?}"),
+        });
+        doc.blocks.with_block(1, doc.focused_block, |b| match b {
+            EditorBlock::Rich {
+                kind: RichBlockKind::Bullet { .. },
+                edit,
+                ..
+            } => {
+                assert_eq!(edit.text, "second part world");
+                assert!(edit.marks().iter().any(|m| m.mark == rune::Mark::Bold));
+                assert_eq!(
+                    (edit.anchor, edit.focus),
+                    ("second part".len(), "second part".len())
+                );
+            }
+            other => panic!("expected merged last bullet, got {other:?}"),
+        });
+    }
+
+    #[test]
+    fn preview_rich_paste_table_cells_gfm_html_tsv_and_growth_with_undo() {
+        let initial = "| H1 | H2 |\n| --- | --- |\n| A1 | A2 |\n| B1 | B2 |\n";
+        let mut doc = OpenDocument::file(initial.to_owned(), PathBuf::from("tables.md"));
+        let table_id = doc.blocks.id_at(0).unwrap();
+        let initial_md = doc.markdown_text();
+        let mut tx = Tx::default();
+
+        // 1. Copy 2x2 GFM slice (with inline marks) and paste into partial TableCells selection.
+        let src_table =
+            table::parse_gfm_table("| **X1** | `X2` |\n| --- | --- |\n| *Y1* | Y2 |\n").unwrap();
+        let gfm_clip = selection::table_slice_clipboard(&src_table, 0, 1, 0, 1);
+
+        doc.selection = Some(selection::PreviewSelection::TableCells(
+            selection::TableCellSelection {
+                block_id: table_id,
+                anchor: (1, 0),
+                focus: (2, 1),
+            },
+        ));
+        assert!(matches!(
+            doc.replace_selection_with_clipboard(&gfm_clip, None, &mut tx),
+            crate::document::PreviewPasteOutcome::Applied
+        ));
+
+        doc.blocks.with_block(0, doc.focused_block, |b| match b {
+            EditorBlock::Table { table, .. } => {
+                assert_eq!(table.total_rows(), 3);
+                assert_eq!(table.col_count(), 2);
+                let c10 = table.cell(1, 0).unwrap();
+                assert_eq!(c10.text, "X1");
+                assert!(c10.marks().iter().any(|m| m.mark == rune::Mark::Bold));
+                let c11 = table.cell(1, 1).unwrap();
+                assert_eq!(c11.text, "X2");
+                assert!(c11.marks().iter().any(|m| m.mark == rune::Mark::Code));
+                let c20 = table.cell(2, 0).unwrap();
+                assert_eq!(c20.text, "Y1");
+                assert!(c20.marks().iter().any(|m| m.mark == rune::Mark::Italic));
+                assert_eq!(table.cell(2, 1).unwrap().text, "Y2");
+            }
+            other => panic!("expected table block, got {other:?}"),
+        });
+
+        // Single undo restores the original table.
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.markdown_text(), initial_md);
+
+        // 2. Paste HTML <table> with formatting and links starting at (1, 1), expanding rows & cols.
+        let html_table = rune::ClipboardContent::new("P1 P2\nQ1 Q2").with_html(
+            "<table><tr><td><strong>P1</strong></td><td><a href=\"https://example.com\">P2</a></td></tr><tr><td><em>Q1</em></td><td><code>Q2</code></td></tr></table>",
+        );
+        doc.selection = Some(selection::PreviewSelection::TableCells(
+            selection::TableCellSelection {
+                block_id: table_id,
+                anchor: (1, 1),
+                focus: (1, 1),
+            },
+        ));
+        assert!(matches!(
+            doc.replace_selection_with_clipboard(&html_table, None, &mut tx),
+            crate::document::PreviewPasteOutcome::Applied
+        ));
+        doc.blocks.with_block(0, doc.focused_block, |b| match b {
+            EditorBlock::Table { table, .. } => {
+                assert_eq!(table.total_rows(), 3);
+                assert_eq!(table.col_count(), 3);
+                assert_eq!(table.cell(1, 1).unwrap().text, "P1");
+                assert!(
+                    table
+                        .cell(1, 1)
+                        .unwrap()
+                        .marks()
+                        .iter()
+                        .any(|m| m.mark == rune::Mark::Bold)
+                );
+                assert_eq!(table.cell(1, 2).unwrap().text, "P2");
+                assert!(table.cell(1, 2).unwrap().marks().iter().any(|m| matches!(
+                    &m.mark,
+                    rune::Mark::Link(u) if u == "https://example.com"
+                )));
+                assert_eq!(table.cell(2, 1).unwrap().text, "Q1");
+                assert!(
+                    table
+                        .cell(2, 1)
+                        .unwrap()
+                        .marks()
+                        .iter()
+                        .any(|m| m.mark == rune::Mark::Italic)
+                );
+                assert_eq!(table.cell(2, 2).unwrap().text, "Q2");
+                assert!(
+                    table
+                        .cell(2, 2)
+                        .unwrap()
+                        .marks()
+                        .iter()
+                        .any(|m| m.mark == rune::Mark::Code)
+                );
+            }
+            other => panic!("expected expanded table block, got {other:?}"),
+        });
+
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.markdown_text(), initial_md);
+
+        // 3. Paste tab-separated spreadsheet grid larger than the table -> grows rows & columns.
+        let tsv = rune::ClipboardContent::new("R1C1\tR1C2\tR1C3\nR2C1\tR2C2\tR2C3\n");
+        doc.selection = Some(selection::PreviewSelection::TableCells(
+            selection::TableCellSelection {
+                block_id: table_id,
+                anchor: (2, 1),
+                focus: (2, 1),
+            },
+        ));
+        assert!(matches!(
+            doc.replace_selection_with_clipboard(&tsv, None, &mut tx),
+            crate::document::PreviewPasteOutcome::Applied
+        ));
+        doc.blocks.with_block(0, doc.focused_block, |b| match b {
+            EditorBlock::Table { table, .. } => {
+                assert_eq!(table.total_rows(), 4);
+                assert_eq!(table.col_count(), 4);
+                assert_eq!(table.cell(2, 1).unwrap().text, "R1C1");
+                assert_eq!(table.cell(2, 3).unwrap().text, "R1C3");
+                assert_eq!(table.cell(3, 1).unwrap().text, "R2C1");
+                assert_eq!(table.cell(3, 3).unwrap().text, "R2C3");
+            }
+            other => panic!("expected expanded TSV table block, got {other:?}"),
+        });
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.markdown_text(), initial_md);
+
+        // 4. Whole-table TableCells selection replaces the table block with parsed blocks.
+        doc.selection = Some(selection::PreviewSelection::TableCells(
+            selection::TableCellSelection {
+                block_id: table_id,
+                anchor: (0, 0),
+                focus: (2, 1),
+            },
+        ));
+        let replacement = rune::ClipboardContent::new("## Replaced Table\n\nNew paragraph.");
+        assert!(matches!(
+            doc.replace_selection_with_clipboard(&replacement, None, &mut tx),
+            crate::document::PreviewPasteOutcome::Applied
+        ));
+        assert_eq!(doc.blocks.len(), 2);
+        doc.blocks.with_block(0, doc.focused_block, |b| {
+            assert!(matches!(
+                b,
+                EditorBlock::Rich {
+                    kind: RichBlockKind::Heading(2),
+                    edit,
+                    ..
+                } if edit.text == "Replaced Table"
+            ));
+        });
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.markdown_text(), initial_md);
+    }
+
+    #[test]
+    fn preview_rich_paste_external_html_blocks_and_link_sanitization() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.open_document_in_tab(OpenDocument::file(
+                "Alpha\n\nBeta\n".to_owned(),
+                PathBuf::from("html-paste.md"),
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            let b0 = doc.blocks.id_at(0).unwrap();
+            let b1 = doc.blocks.id_at(1).unwrap();
+            doc.selection = Some(selection::PreviewSelection::Blocks(
+                selection::MultiBlockSelection {
+                    anchor: selection::DocPoint {
+                        block_id: b0,
+                        offset: 0,
+                    },
+                    focus: selection::DocPoint {
+                        block_id: b1,
+                        offset: "Beta".len(),
+                    },
+                },
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let external_html = concat!(
+            "<!--StartFragment-->",
+            "<h1>Web Title</h1>",
+            "<ul><li>Item <strong>one</strong></li><li>Item <em>two</em></li></ul>",
+            "<ol><li>Step <code>1</code></li></ol>",
+            "<blockquote><p>Visit <a href=\"https://example.com\">Docs</a> and <a href=\"javascript:alert(1)\">Bad</a></p></blockquote>",
+            "<pre><code class=\"language-rust\">fn main() {}</code></pre>",
+            "<!--EndFragment-->"
+        );
+        let content = rune::ClipboardContent::new(
+            "Web Title\nItem one\nItem two\nStep 1\nVisit Docs and Bad\nfn main() {}",
+        )
+        .with_html(external_html);
+
+        rt.paste_content(content);
+        rt.frame(1.0 / 60.0);
+
+        let doc = open_document(&rt.state);
+        assert_eq!(doc.blocks.len(), 6);
+        doc.blocks.with_block(0, doc.focused_block, |b| {
+            assert!(matches!(
+                b,
+                EditorBlock::Rich {
+                    kind: RichBlockKind::Heading(1),
+                    edit,
+                    ..
+                } if edit.text == "Web Title"
+            ));
+        });
+        doc.blocks.with_block(1, doc.focused_block, |b| match b {
+            EditorBlock::Rich {
+                kind: RichBlockKind::Bullet { level: 0, .. },
+                edit,
+                ..
+            } => {
+                assert_eq!(edit.text, "Item one");
+                assert!(edit.marks().iter().any(|m| m.mark == rune::Mark::Bold));
+            }
+            other => panic!("expected bullet 1, got {other:?}"),
+        });
+        doc.blocks.with_block(3, doc.focused_block, |b| match b {
+            EditorBlock::Rich {
+                kind: RichBlockKind::Numbered { level: 0, .. },
+                edit,
+                ..
+            } => {
+                assert_eq!(edit.text, "Step 1");
+                assert!(edit.marks().iter().any(|m| m.mark == rune::Mark::Code));
+            }
+            other => panic!("expected numbered item, got {other:?}"),
+        });
+        doc.blocks.with_block(4, doc.focused_block, |b| match b {
+            EditorBlock::Rich {
+                kind:
+                    RichBlockKind::Quote {
+                        heading: None,
+                        alert: None,
+                    },
+                edit,
+                ..
+            } => {
+                assert_eq!(edit.text, "Visit Docs and Bad");
+                assert!(edit.marks().iter().any(|m| matches!(
+                    &m.mark,
+                    rune::Mark::Link(u) if u == "https://example.com"
+                )));
+                assert!(!edit.marks().iter().any(|m| matches!(
+                    &m.mark,
+                    rune::Mark::Link(u) if u.starts_with("javascript:")
+                )));
+            }
+            other => panic!("expected quote with sanitized links, got {other:?}"),
+        });
+        doc.blocks.with_block(5, doc.focused_block, |b| {
+            assert!(matches!(
+                b,
+                EditorBlock::Code {
+                    language: Some(lang),
+                    edit,
+                    ..
+                } if lang == "rust" && edit.text == "fn main() {}"
+            ));
+        });
+    }
+
+    #[test]
+    fn preview_rich_paste_clipboard_images_and_files_over_blocks_and_table_cells() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc_path = dir.path().join("doc.md");
+        let img_path = dir.path().join("photo.png");
+        std::fs::write(&img_path, [0x89, b'P', b'N', b'G']).unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.open_document_in_tab(OpenDocument::file(
+                "First\n\nSecond\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n".to_owned(),
+                doc_path.clone(),
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        // 1. Paste clipboard image file over multi-block selection -> inserts EditorBlock::Image.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            let b0 = doc.blocks.id_at(0).unwrap();
+            let b1 = doc.blocks.id_at(1).unwrap();
+            doc.selection = Some(selection::PreviewSelection::Blocks(
+                selection::MultiBlockSelection {
+                    anchor: selection::DocPoint {
+                        block_id: b0,
+                        offset: 0,
+                    },
+                    focus: selection::DocPoint {
+                        block_id: b1,
+                        offset: "Second".len(),
+                    },
+                },
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+        rt.paste_content(rune::ClipboardContent::new("").with_files([img_path.clone()]));
+        rt.frame(1.0 / 60.0);
+
+        {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.blocks.len(), 2);
+            doc.blocks.with_block(0, doc.focused_block, |b| {
+                assert!(matches!(
+                    b,
+                    EditorBlock::Image { alt, url, .. } if alt == "photo" && url == "photo.png"
+                ));
+            });
+        }
+
+        // Single undo restores the two original paragraphs.
+        let mut tx = Tx::default();
+        rt.update(|s, _| {
+            assert!(s.active_document_mut().unwrap().apply_undo(&mut tx));
+        });
+        assert_eq!(open_document(&rt.state).blocks.len(), 3);
+
+        // 2. Paste raw clipboard PNG over multi-block selection -> routes through ImageSaveWorker.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            let b0 = doc.blocks.id_at(0).unwrap();
+            let b1 = doc.blocks.id_at(1).unwrap();
+            doc.selection = Some(selection::PreviewSelection::Blocks(
+                selection::MultiBlockSelection {
+                    anchor: selection::DocPoint {
+                        block_id: b0,
+                        offset: 0,
+                    },
+                    focus: selection::DocPoint {
+                        block_id: b1,
+                        offset: "Second".len(),
+                    },
+                },
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+        rt.paste_content(rune::ClipboardContent::new("").with_image(synthetic_clipboard_png(128)));
+        rt.frame(1.0 / 60.0);
+        rt.state.image_save_worker.flush();
+        assert!(rt.state.apply_completed_image_saves());
+
+        {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.blocks.len(), 2);
+            doc.blocks.with_block(0, doc.focused_block, |b| {
+                assert!(matches!(
+                    b,
+                    EditorBlock::Image { url, .. } if url.starts_with("assets/") && url.ends_with(".png")
+                ));
+            });
+        }
+
+        // 3. Paste raw clipboard PNG over partial TableCells selection -> inserts image markdown into (min_r, min_c).
+        let table_id = open_document(&rt.state).blocks.id_at(1).unwrap();
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.selection = Some(selection::PreviewSelection::TableCells(
+                selection::TableCellSelection {
+                    block_id: table_id,
+                    anchor: (1, 0),
+                    focus: (1, 1),
+                },
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+        rt.paste_content(rune::ClipboardContent::new("").with_image(synthetic_clipboard_png(128)));
+        rt.frame(1.0 / 60.0);
+        rt.state.image_save_worker.flush();
+        assert!(rt.state.apply_completed_image_saves());
+
+        {
+            let doc = open_document(&rt.state);
+            doc.blocks.with_block(1, doc.focused_block, |b| match b {
+                EditorBlock::Table { table, .. } => {
+                    let c10 = &table.cell(1, 0).unwrap().text;
+                    assert!(
+                        c10.starts_with("![")
+                            && c10.contains("](assets/")
+                            && c10.ends_with(".png)"),
+                        "expected saved image markdown in top-left cell, got {c10:?}"
+                    );
+                    assert_eq!(table.cell(1, 1).unwrap().text, "");
+                }
+                other => panic!("expected table block, got {other:?}"),
+            });
+        }
+    }
+
+    #[test]
+    fn preview_literal_typing_over_selection_preserves_plain_text() {
+        let mut doc = OpenDocument::file("Hello world\n".to_owned(), PathBuf::from("typing.md"));
+        let b0 = doc.blocks.id_at(0).unwrap();
+        let mut tx = Tx::default();
+
+        doc.selection = Some(selection::PreviewSelection::Blocks(
+            selection::MultiBlockSelection {
+                anchor: selection::DocPoint {
+                    block_id: b0,
+                    offset: 0,
+                },
+                focus: selection::DocPoint {
+                    block_id: b0,
+                    offset: "Hello".len(),
+                },
+            },
+        ));
+        assert!(doc.replace_selection_with_text("# ", &mut tx));
+        doc.blocks.with_block(0, doc.focused_block, |b| {
+            assert!(matches!(
+                b,
+                EditorBlock::Rich {
+                    kind: RichBlockKind::Paragraph,
+                    edit,
+                    ..
+                } if edit.text == "#  world"
+            ));
+        });
+    }
+
+    #[test]
     fn settings_theme_system_shows_active_indicator_on_matching_card() {
         for system_dark in [true, false] {
             let env = Env {
@@ -39697,17 +42678,10 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             "interval buttons should wrap onto multiple rows at minimum modal width and 200% scale"
         );
 
-        // Scroll the General content pane down so the wrapped interval buttons are inside the viewport.
-        rt.update(|_, tx| tx.focus("settings-content", true));
-        rt.frame(1.0 / 60.0);
-        for _ in 0..3 {
-            rt.key(KeyEvent {
-                key: Key::PageDown,
-                mods: Mods::default(),
-            });
-            for _ in 0..10 {
-                rt.frame(1.0 / 60.0);
-            }
+        // Scroll the General content pane so the wrapped interval button is inside the viewport.
+        rt.update(|_, tx| tx.scroll_into_view_in("settings-content", "auto-save-interval-600"));
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
         }
 
         click(&mut rt, "auto-save-interval-600");
@@ -39940,6 +42914,271 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             rt.state.active_document().and_then(OpenDocument::path),
             Some(created_path.as_path())
         );
+    }
+
+    #[test]
+    fn sidebar_root_error_renders_retry_and_open_folder_buttons_and_recovers() {
+        let parent = tempfile::tempdir().expect("parent tempdir");
+        let target = parent.path().join("recoverable-workspace");
+
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            s.appearance.language = crate::i18n::Language::En;
+            s.open_folder(&target);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            assert!(s.apply_completed_folder_scans());
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert!(rt.state.folder_tree.status_error.is_some());
+        assert!(rt.find("files-root-error").is_some());
+        assert!(rt.find("files-root-error-retry").is_some());
+        assert!(rt.find("files-root-error-open-folder").is_some());
+
+        // Create the missing folder and click Retry to recover inline.
+        std::fs::create_dir_all(&target).expect("create target");
+        std::fs::write(target.join("recovered.md"), "# Recovered\n").expect("write md");
+        click(&mut rt, "files-root-error-retry");
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            assert!(s.apply_completed_folder_scans());
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.state.folder_tree.status_error.is_none());
+        assert!(rt.find("files-root-error").is_none());
+        assert!(rt.find("files-tree-list").is_some());
+        assert_eq!(rt.state.folder_tree.flat_rows.len(), 1);
+        assert_eq!(rt.state.folder_tree.flat_rows[0].name, "recovered.md");
+    }
+
+    #[test]
+    fn outline_welcome_tab_shows_no_document_copy_and_links_tab_controls() {
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            s.appearance.language = crate::i18n::Language::En;
+            s.sidebar_mode = crate::folder_tree::SidebarMode::Outline;
+            s.sidebar_open = true;
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert!(rt.state.active_document().is_none());
+        let a11y = rt.accessibility_json();
+        let tree_en = a11y.to_string();
+        assert!(tree_en.contains(crate::i18n::EN.outline_no_document));
+        assert!(!tree_en.contains(crate::i18n::EN.no_headings));
+
+        let outline_tab =
+            find_a11y_node(&a11y, "sidebar-tab-outline").expect("sidebar-tab-outline");
+        assert_eq!(
+            outline_tab["controls"],
+            serde_json::json!(["outline-scroll"])
+        );
+
+        // Chinese Welcome tab shows ZH outline_no_document.
+        rt.update(|s, _| {
+            s.appearance.language = crate::i18n::Language::Zh;
+        });
+        rt.frame(1.0 / 60.0);
+        let tree_zh = rt.accessibility_json().to_string();
+        assert!(tree_zh.contains(crate::i18n::ZH.outline_no_document));
+        assert!(!tree_zh.contains(crate::i18n::ZH.no_headings));
+
+        // Document without headings still shows no_headings.
+        rt.update(|s, _| {
+            s.appearance.language = crate::i18n::Language::En;
+            let doc = OpenDocument::new(
+                "Just a paragraph without headings.\n".to_owned(),
+                DocumentOrigin::Untitled,
+            );
+            s.open_document_in_tab(doc);
+        });
+        rt.frame(1.0 / 60.0);
+        let tree_doc = rt.accessibility_json().to_string();
+        assert!(tree_doc.contains(crate::i18n::EN.no_headings));
+        assert!(!tree_doc.contains(crate::i18n::EN.outline_no_document));
+    }
+
+    #[test]
+    fn session_manifest_persists_and_restores_per_window_sidebar_state_sync_and_async() {
+        // 1. Legacy session.json without sidebar_open / pinned_folder_root deserializes cleanly.
+        let legacy_json = r#"{
+            "version": 1,
+            "clean_shutdown": true,
+            "windows": [
+                {
+                    "key": "main",
+                    "active": 0,
+                    "tabs": [{ "kind": "empty" }]
+                }
+            ]
+        }"#;
+        let legacy: crate::session::SessionManifest =
+            serde_json::from_str(legacy_json).expect("legacy manifest should deserialize");
+        assert_eq!(legacy.windows.len(), 1);
+        assert!(!legacy.windows[0].sidebar_open);
+        assert!(legacy.windows[0].pinned_folder_root.is_none());
+
+        // 2. Multi-window save & restore (both sync and async).
+        let base = tempfile::tempdir().expect("base tempdir");
+        let cfg_path = base.path().join("config.json");
+        let dir_a = base.path().join("workspace-a");
+        let dir_c = base.path().join("workspace-c");
+        let missing_dir = base.path().join("missing-workspace-b");
+        std::fs::create_dir_all(&dir_a).expect("create dir_a");
+        std::fs::create_dir_all(&dir_c).expect("create dir_c");
+        let doc_a = dir_a.join("a.md");
+        let doc_b = base.path().join("b.md");
+        let doc_c = dir_c.join("c.md");
+        std::fs::write(&doc_a, "# A\n").expect("write a");
+        std::fs::write(&doc_b, "# B\n").expect("write b");
+        std::fs::write(&doc_c, "# C\n").expect("write c");
+
+        // Seed 3 windows:
+        // - main: sidebar_open = true, pinned_folder_root = Some(dir_a)
+        // - win-2: sidebar_open = false, pinned_folder_root = Some(missing_dir)
+        // - win-3: sidebar_open = true, unpinned auto-synced root (must persist as None)
+        {
+            let mut seed = State::default();
+            seed.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            load_file(&mut seed, &doc_a);
+            seed.open_folder(&dir_a);
+            assert!(seed.sidebar_open);
+            assert!(seed.folder_tree.pinned);
+
+            let win2_tab = Tab::document(
+                seed.alloc_tab_id(),
+                OpenDocument::file("# B\n".to_owned(), doc_b.clone()),
+            );
+            seed.other_windows.insert(
+                "win-2".to_owned(),
+                crate::windows::WindowSlot::with_tabs_and_sidebar(
+                    vec![win2_tab],
+                    0,
+                    false,
+                    Some(missing_dir.clone()),
+                ),
+            );
+            seed.window_meta.insert(
+                "win-2".to_owned(),
+                crate::windows::WindowMeta {
+                    open: true,
+                    focus_seq: 2,
+                    ..Default::default()
+                },
+            );
+
+            let win3_tab = Tab::document(
+                seed.alloc_tab_id(),
+                OpenDocument::file("# C\n".to_owned(), doc_c.clone()),
+            );
+            let mut win3_slot =
+                crate::windows::WindowSlot::with_tabs_and_sidebar(vec![win3_tab], 0, true, None);
+            win3_slot.folder_tree.set_root(dir_c.clone(), false); // unpinned!
+            seed.other_windows.insert("win-3".to_owned(), win3_slot);
+            seed.window_meta.insert(
+                "win-3".to_owned(),
+                crate::windows::WindowMeta {
+                    open: true,
+                    focus_seq: 3,
+                    ..Default::default()
+                },
+            );
+
+            let manifest = seed.snapshot_session_manifest(true);
+            assert_eq!(manifest.windows.len(), 3);
+            assert!(manifest.windows[0].sidebar_open);
+            assert_eq!(manifest.windows[0].pinned_folder_root, Some(dir_a.clone()));
+            assert!(!manifest.windows[1].sidebar_open);
+            assert_eq!(
+                manifest.windows[1].pinned_folder_root,
+                Some(missing_dir.clone())
+            );
+            assert!(manifest.windows[2].sidebar_open);
+            assert!(
+                manifest.windows[2].pinned_folder_root.is_none(),
+                "unpinned auto-synced folder root must not be persisted"
+            );
+
+            seed.flush_clean_shutdown_session_sync();
+            seed.flush_config_sync();
+        }
+
+        let manifest_path = crate::session::session_manifest_path(&cfg_path);
+        let saved_manifest =
+            crate::session::load_session_manifest(&manifest_path).expect("saved manifest");
+
+        // 2a. Synchronous restore path.
+        {
+            let mut state = State::default();
+            state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            let mut tx = Tx::default();
+            state.restore_startup_session(&mut tx);
+            state.folder_scan_worker.flush();
+            assert!(state.apply_completed_folder_scans());
+
+            assert!(state.sidebar_open);
+            assert!(state.folder_tree.pinned);
+            assert_eq!(state.folder_tree.root, Some(dir_a.clone()));
+            assert!(state.folder_tree.status_error.is_none());
+            assert_eq!(state.folder_tree.flat_rows.len(), 1);
+            assert_eq!(state.folder_tree.flat_rows[0].name, "a.md");
+
+            let win2 = state.other_windows.get("win-2").expect("win-2 restored");
+            assert!(!win2.sidebar_open);
+            assert!(win2.folder_tree.pinned);
+            assert_eq!(win2.folder_tree.root, Some(missing_dir.clone()));
+            assert!(
+                win2.folder_tree.status_error.is_some(),
+                "missing pinned root must surface error instead of crashing"
+            );
+
+            let win3 = state.other_windows.get("win-3").expect("win-3 restored");
+            assert!(win3.sidebar_open);
+            assert!(!win3.folder_tree.pinned);
+        }
+
+        // Restore saved clean manifest before async test.
+        crate::session::save_session_manifest(&manifest_path, &saved_manifest)
+            .expect("rewrite saved manifest");
+
+        // 2b. Asynchronous restore path.
+        {
+            let mut state = State {
+                force_async_doc_io: true,
+                ..Default::default()
+            };
+            state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            let mut tx = Tx::default();
+            state.restore_startup_session(&mut tx);
+            state.startup_restore_worker.flush();
+            assert!(state.apply_completed_startup_restore(&mut tx));
+            state.folder_scan_worker.flush();
+            assert!(state.apply_completed_folder_scans());
+
+            assert!(state.sidebar_open);
+            assert!(state.folder_tree.pinned);
+            assert_eq!(state.folder_tree.root, Some(dir_a.clone()));
+            assert!(state.folder_tree.status_error.is_none());
+            assert_eq!(state.folder_tree.flat_rows.len(), 1);
+            assert_eq!(state.folder_tree.flat_rows[0].name, "a.md");
+
+            let win2 = state.other_windows.get("win-2").expect("win-2 restored");
+            assert!(!win2.sidebar_open);
+            assert!(win2.folder_tree.pinned);
+            assert_eq!(win2.folder_tree.root, Some(missing_dir.clone()));
+            assert!(win2.folder_tree.status_error.is_some());
+
+            let win3 = state.other_windows.get("win-3").expect("win-3 restored");
+            assert!(win3.sidebar_open);
+            assert!(!win3.folder_tree.pinned);
+        }
     }
 
     #[test]
@@ -40320,6 +43559,402 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             new_tab.rect,
             tab_actions.rect
         );
+    }
+
+    #[test]
+    fn resolve_link_target_result_distinguishes_typed_errors() {
+        use crate::document::{LinkTargetError, resolve_link_target_result};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let active_doc = dir.path().join("index.md");
+        let pic = dir.path().join("pic.png");
+        std::fs::write(&active_doc, "# Index\n").expect("write index");
+        std::fs::write(&pic, b"png").expect("write pic");
+
+        assert_eq!(
+            resolve_link_target_result("   ", Some(&active_doc)),
+            Err(LinkTargetError::Empty)
+        );
+        assert_eq!(
+            resolve_link_target_result("https://example.com/\nfoo", Some(&active_doc)),
+            Err(LinkTargetError::InvalidCharacters)
+        );
+        assert_eq!(
+            resolve_link_target_result("javascript:alert(1)", Some(&active_doc)),
+            Err(LinkTargetError::UnsupportedScheme("javascript".to_owned()))
+        );
+        assert_eq!(
+            resolve_link_target_result("file:///etc/passwd", Some(&active_doc)),
+            Err(LinkTargetError::UnsupportedScheme("file".to_owned()))
+        );
+        assert_eq!(
+            resolve_link_target_result("example.com", Some(&active_doc)),
+            Err(LinkTargetError::MissingScheme)
+        );
+        assert_eq!(
+            resolve_link_target_result("www.example.com/docs", Some(&active_doc)),
+            Err(LinkTargetError::MissingScheme)
+        );
+        assert_eq!(
+            resolve_link_target_result("localhost:3000/test", Some(&active_doc)),
+            Err(LinkTargetError::MissingScheme)
+        );
+        assert_eq!(
+            resolve_link_target_result("//example.com/path", Some(&active_doc)),
+            Err(LinkTargetError::MissingScheme)
+        );
+        assert_eq!(
+            resolve_link_target_result("guide.md", None),
+            Err(LinkTargetError::RelativeRequiresSavedDocument)
+        );
+        assert_eq!(
+            resolve_link_target_result("missing.md#intro", Some(&active_doc)),
+            Err(LinkTargetError::MissingRelativeMarkdown(
+                "missing.md".to_owned()
+            ))
+        );
+        assert_eq!(
+            resolve_link_target_result("pic.png", Some(&active_doc)),
+            Err(LinkTargetError::UnsupportedTarget)
+        );
+        assert_eq!(
+            resolve_link_target_result("#section", Some(&active_doc)),
+            Err(LinkTargetError::UnsupportedTarget)
+        );
+    }
+
+    #[test]
+    fn link_popover_create_vs_edit_mode_and_inline_validation_hint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let index_path = dir.path().join("index.md");
+        std::fs::write(&index_path, "Plain text for link.\n").expect("write index");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            load_file(s, &index_path);
+        });
+        rt.frame(0.0);
+
+        let block_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            doc.focus_rich_block(block_id, None);
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(block_id)
+            {
+                edit.set_selection(0, 5);
+                edit.focused = true;
+            }
+            doc.open_link_popover(block_id, None, tx);
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Creating a new link on plain text hides link-remove and shows no hint while empty.
+        assert!(rt.find("link-popover").is_some());
+        assert!(
+            rt.find("link-remove").is_none(),
+            "new link popover must omit link-remove"
+        );
+        assert!(
+            rt.find("link-url-hint").is_none(),
+            "empty URL should not display a validation hint"
+        );
+        assert!(!element_info(&rt, "link-open").focusable);
+
+        // Bare domain displays an inline hint in English and Chinese.
+        rt.update(|s, _| {
+            let lp = s
+                .active_document_mut()
+                .unwrap()
+                .link_popover
+                .as_mut()
+                .unwrap();
+            lp.url_edit = rune::TextEdit::new("example.com".to_owned());
+        });
+        rt.frame(1.0 / 60.0);
+        let hint_en = element_info(&rt, "link-url-hint");
+        assert!(
+            hint_en
+                .label
+                .as_deref()
+                .is_some_and(|l| l.contains("https://")),
+            "expected missing-scheme hint in EN, got {:?}",
+            hint_en.label
+        );
+        assert!(!element_info(&rt, "link-open").focusable);
+
+        rt.update(|s, _| s.appearance.language = Language::Zh);
+        rt.frame(1.0 / 60.0);
+        let hint_zh = element_info(&rt, "link-url-hint");
+        assert!(
+            hint_zh
+                .label
+                .as_deref()
+                .is_some_and(|l| l.contains("https://") && l.contains("协议")),
+            "expected missing-scheme hint in ZH, got {:?}",
+            hint_zh.label
+        );
+
+        // Missing relative .md path shows hint, wraps within viewport at narrow width & 2.0x scale,
+        // and apply_link_popover remains non-blocking for draft links.
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.appearance.text_scale = 2.0;
+            let lp = s
+                .active_document_mut()
+                .unwrap()
+                .link_popover
+                .as_mut()
+                .unwrap();
+            lp.url_edit = rune::TextEdit::new("draft-guide.md".to_owned());
+        });
+        rt.set_viewport(MIN_WINDOW_SIZE, 1.0);
+        rt.frame(1.0 / 60.0);
+        let hint_missing = element_info(&rt, "link-url-hint");
+        assert!(
+            hint_missing
+                .label
+                .as_deref()
+                .is_some_and(|l| l.contains("draft-guide.md")),
+            "expected missing file hint, got {:?}",
+            hint_missing.label
+        );
+        assert_in_viewport(&element_info(&rt, "link-popover"), MIN_WINDOW_SIZE);
+
+        rt.update(|s, tx| {
+            s.appearance.text_scale = 1.0;
+            s.active_document_mut().unwrap().apply_link_popover(tx);
+        });
+        rt.set_viewport(DEFAULT_WINDOW_SIZE, 1.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("link-popover").is_none());
+
+        // Re-opening popover on the existing link now shows link-remove.
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(block_id)
+            {
+                edit.set_selection(0, 5);
+                edit.focused = true;
+            }
+            doc.open_link_popover(block_id, None, tx);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.find("link-remove").is_some(),
+            "existing link popover must show link-remove"
+        );
+        click(&mut rt, "link-remove");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("link-popover").is_none());
+        let markdown = open_document(&rt.state).markdown_text();
+        assert!(
+            !markdown.contains("draft-guide.md"),
+            "removing link should strip markdown link target, got {markdown:?}"
+        );
+    }
+
+    #[test]
+    fn unopenable_link_sets_dismissible_document_notice() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let index_path = dir.path().join("index.md");
+        std::fs::write(
+            &index_path,
+            "See [Missing](missing-target.md) or [Bad](javascript:alert(1)).\n",
+        )
+        .expect("write index");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            load_file(s, &index_path);
+        });
+        rt.frame(0.0);
+
+        rt.update(|s, tx| {
+            assert!(!crate::document::open_link(s, "missing-target.md", tx));
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert!(matches!(
+            open_document(&rt.state).notice,
+            Some(DocumentNotice::LinkOpenFailed {
+                reason: crate::document::LinkTargetError::MissingRelativeMarkdown(_),
+                ..
+            })
+        ));
+        let bar = element_info(&rt, "document-notice-bar");
+        assert!(
+            bar.label
+                .as_deref()
+                .is_some_and(|l| l.contains("missing-target.md")),
+            "notice bar should explain missing relative file, got {:?}",
+            bar.label
+        );
+        assert!(rt.find("notice-dismiss").is_some());
+
+        click(&mut rt, "notice-dismiss");
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).notice.is_none());
+        assert!(rt.find("document-notice-bar").is_none());
+    }
+
+    #[test]
+    fn unfocused_frontmatter_preserves_nested_yaml_indentation_and_list_items() {
+        let md = concat!(
+            "---\n",
+            "title: Guide\n",
+            "author:\n",
+            "  name: Ada\n",
+            "  team:\n",
+            "    lead: Grace\n",
+            "tags:\n",
+            "  - rust\n",
+            "  - markdown\n",
+            "---\n\n",
+            "Body.\n",
+        );
+
+        let path = temp_markdown("indented-frontmatter.md", md);
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            load_file(s, &path);
+        });
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        let fm_id = open_document(&rt.state)
+            .blocks
+            .id_at(0)
+            .expect("frontmatter block");
+        let author_key = element_info(&rt, &format!("frontmatter-key-{fm_id}-1"));
+        let name_key = element_info(&rt, &format!("frontmatter-key-{fm_id}-2"));
+        let lead_key = element_info(&rt, &format!("frontmatter-key-{fm_id}-4"));
+        let tags_key = element_info(&rt, &format!("frontmatter-key-{fm_id}-5"));
+        let tag_item_1 = element_info(&rt, &format!("frontmatter-item-{fm_id}-6"));
+        let tag_item_2 = element_info(&rt, &format!("frontmatter-item-{fm_id}-7"));
+
+        assert!(
+            name_key.rect[0] > author_key.rect[0] + 8.0,
+            "nested `name` key must be indented right of `author` (author_x={}, name_x={})",
+            author_key.rect[0],
+            name_key.rect[0]
+        );
+        assert!(
+            lead_key.rect[0] > name_key.rect[0] + 8.0,
+            "doubly nested `lead` key must be indented right of `name` (name_x={}, lead_x={})",
+            name_key.rect[0],
+            lead_key.rect[0]
+        );
+        assert!(
+            tag_item_1.rect[0] > tags_key.rect[0] + 8.0,
+            "list item `- rust` must be indented right of `tags` (tags_x={}, item_x={})",
+            tags_key.rect[0],
+            tag_item_1.rect[0]
+        );
+        assert!(
+            (tag_item_1.rect[0] - tag_item_2.rect[0]).abs() <= 1.0,
+            "sibling list items should align horizontally ({} vs {})",
+            tag_item_1.rect[0],
+            tag_item_2.rect[0]
+        );
+    }
+
+    #[test]
+    fn frontmatter_and_math_cards_share_persistent_header_and_copy_feedback() {
+        let md = concat!(
+            "---\n",
+            "title: Notes\n",
+            "---\n\n",
+            "$$\n",
+            "E = mc^2\n",
+            "$$\n",
+        );
+
+        let path = temp_markdown("unified-card-chrome.md", md);
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            load_file(s, &path);
+        });
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        let (fm_id, math_id) = {
+            let doc = open_document(&rt.state);
+            let mut fm = None;
+            let mut math = None;
+            for i in 0..doc.blocks.len() {
+                let id = doc.blocks.id_at(i).unwrap();
+                match doc.blocks.kind_tag_at(i) {
+                    Some(crate::rich_md::BlockKindTag::Frontmatter) => fm = Some(id),
+                    Some(crate::rich_md::BlockKindTag::MathBlock) => math = Some(id),
+                    _ => {}
+                }
+            }
+            (fm.expect("frontmatter"), math.expect("math"))
+        };
+
+        let fm_copy_key = format!("frontmatter-copy-{fm_id}");
+        let fm_edit_key = format!("frontmatter-edit-{fm_id}");
+        let fm_toggle_key = format!("frontmatter-toggle-{fm_id}");
+        let math_edit_key = format!("math-edit-{math_id}");
+        let math_copy_key = format!("math-copy-{math_id}");
+        let math_done_key = format!("math-done-{math_id}");
+
+        // All header controls exist in unfocused state and meet minimum hit targets.
+        for key in [
+            &fm_edit_key,
+            &fm_copy_key,
+            &fm_toggle_key,
+            &math_edit_key,
+            &math_copy_key,
+        ] {
+            let info = element_info(&rt, key);
+            assert!(
+                info.rect[2] >= crate::ui::MIN_TARGET_SIZE - 0.1
+                    && info.rect[3] >= crate::ui::MIN_TARGET_SIZE - 0.1,
+                "{key} must be at least 24x24px, got {:?}",
+                info.rect
+            );
+        }
+
+        // Frontmatter Copy button copies YAML and flips label Copy -> Copied.
+        let t_en = crate::i18n::strings(Language::En);
+        click(&mut rt, &fm_copy_key);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).copied_block, Some(fm_id));
+        let tree_after_fm_copy = rt.accessibility_json();
+        let fm_copy_node =
+            find_a11y_node(&tree_after_fm_copy, &fm_copy_key).expect("frontmatter copy node");
+        assert_eq!(fm_copy_node["name"], t_en.copied);
+
+        // Math Copy button copies LaTeX, flips Math Copy -> Copied, and resets Frontmatter -> Copy.
+        click(&mut rt, &math_copy_key);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).copied_block, Some(math_id));
+        let tree_after_math_copy = rt.accessibility_json();
+        let math_copy_node =
+            find_a11y_node(&tree_after_math_copy, &math_copy_key).expect("math copy node");
+        assert_eq!(math_copy_node["name"], t_en.copied);
+        let fm_copy_reset =
+            find_a11y_node(&tree_after_math_copy, &fm_copy_key).expect("frontmatter copy reset");
+        assert_eq!(fm_copy_reset["name"], t_en.copy);
+
+        // Math header Edit button enters active edit mode with Done + Copy; Done exits cleanly.
+        click(&mut rt, &math_edit_key);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).active_math_block, Some(math_id));
+        assert!(rt.find(&math_done_key).is_some());
+        assert!(rt.find(&math_copy_key).is_some());
+
+        click(&mut rt, &math_done_key);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).active_math_block, None);
+        assert!(rt.find(&math_edit_key).is_some());
     }
 
     #[test]
@@ -40810,5 +44445,307 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             after_burst_only.as_secs_f64() * 1000.0 / (STEPS * 2) as f64,
             after_with_settle.as_secs_f64() * 1000.0,
         );
+    }
+
+    #[test]
+    fn commit_edit_snapshot_frontmatter_math_and_footnote_undo_redo_and_focus() {
+        let md = "---\ntitle: Demo\n---\n\n$$\nx^2 + y^2\n$$\n\n[^1]: Original **note**.\n";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("commit-helpers.md"));
+
+        let mut fm_id = None;
+        let mut math_id = None;
+        let mut fn_id = None;
+        for idx in 0..doc.blocks.len() {
+            doc.blocks.with_block(idx, None, |b| match b {
+                EditorBlock::Frontmatter { id, .. } => fm_id = Some(*id),
+                EditorBlock::MathBlock { id, .. } => math_id = Some(*id),
+                EditorBlock::FootnoteDef { id, .. } => fn_id = Some(*id),
+                _ => {}
+            });
+        }
+        let fm_id = fm_id.expect("frontmatter block");
+        let math_id = math_id.expect("math block");
+        let fn_id = fn_id.expect("footnote def block");
+        let mut tx = Tx::default();
+
+        // 1. Frontmatter commit + undo/redo + focus restoration.
+        let fm_orig = doc
+            .blocks
+            .with_block_by_id(fm_id, None, |b| match b {
+                EditorBlock::Frontmatter { edit, .. } => edit.text.clone(),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        let fm_before_caret = fm_orig.len();
+        if let Some(EditorBlock::Frontmatter { edit, .. }) = doc.blocks.materialize_by_id_mut(fm_id)
+        {
+            edit.set_caret(fm_before_caret);
+        }
+        doc.ensure_edit_snapshot(fm_id, None);
+        if let Some(EditorBlock::Frontmatter { edit, .. }) = doc.blocks.materialize_by_id_mut(fm_id)
+        {
+            edit.insert("\nauthor: Ada");
+        }
+        let fm_after_caret = fm_before_caret + "\nauthor: Ada".len();
+        doc.bump_block_rev(fm_id);
+        doc.refresh_single_block_metadata(fm_id);
+        doc.mark_block_modified(fm_id);
+        doc.commit_edit_snapshot(fm_id, None, false);
+
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.focused_block, Some(fm_id));
+        let (fm_undone, fm_undone_caret) = doc
+            .blocks
+            .with_block_by_id(fm_id, doc.focused_block, |b| match b {
+                EditorBlock::Frontmatter { edit, .. } => (edit.text.clone(), edit.focus),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(fm_undone, fm_orig);
+        assert_eq!(fm_undone_caret, fm_before_caret);
+
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.focused_block, Some(fm_id));
+        let (fm_redone, fm_redone_caret) = doc
+            .blocks
+            .with_block_by_id(fm_id, doc.focused_block, |b| match b {
+                EditorBlock::Frontmatter { edit, .. } => (edit.text.clone(), edit.focus),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(fm_redone, format!("{fm_orig}\nauthor: Ada"));
+        assert_eq!(fm_redone_caret, fm_after_caret);
+
+        // 2. MathBlock commit + undo/redo + focus restoration.
+        let math_orig = doc
+            .blocks
+            .with_block_by_id(math_id, None, |b| match b {
+                EditorBlock::MathBlock { edit, .. } => edit.text.clone(),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        let math_before_caret = math_orig.len();
+        if let Some(EditorBlock::MathBlock { edit, .. }) = doc.blocks.materialize_by_id_mut(math_id)
+        {
+            edit.set_caret(math_before_caret);
+        }
+        doc.ensure_edit_snapshot(math_id, None);
+        if let Some(EditorBlock::MathBlock { edit, .. }) = doc.blocks.materialize_by_id_mut(math_id)
+        {
+            edit.insert(" = z^2");
+        }
+        let math_after_caret = math_before_caret + " = z^2".len();
+        doc.bump_block_rev(math_id);
+        doc.refresh_single_block_metadata(math_id);
+        doc.mark_block_modified(math_id);
+        doc.commit_edit_snapshot(math_id, None, false);
+
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.focused_block, Some(math_id));
+        let (math_undone, math_undone_caret) = doc
+            .blocks
+            .with_block_by_id(math_id, doc.focused_block, |b| match b {
+                EditorBlock::MathBlock { edit, .. } => (edit.text.clone(), edit.focus),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(math_undone, math_orig);
+        assert_eq!(math_undone_caret, math_before_caret);
+
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.focused_block, Some(math_id));
+        let (math_redone, math_redone_caret) = doc
+            .blocks
+            .with_block_by_id(math_id, doc.focused_block, |b| match b {
+                EditorBlock::MathBlock { edit, .. } => (edit.text.clone(), edit.focus),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(math_redone, format!("{math_orig} = z^2"));
+        assert_eq!(math_redone_caret, math_after_caret);
+
+        // 3. FootnoteDef commit (text + shifted marks) + undo/redo + focus restoration.
+        let (fn_orig_text, fn_orig_marks) = doc
+            .blocks
+            .with_block_by_id(fn_id, None, |b| match b {
+                EditorBlock::FootnoteDef { edit, .. } => (edit.text.clone(), edit.marks().to_vec()),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert!(!fn_orig_marks.is_empty());
+        if let Some(EditorBlock::FootnoteDef { edit, .. }) = doc.blocks.materialize_by_id_mut(fn_id)
+        {
+            edit.set_caret(0);
+        }
+        doc.ensure_edit_snapshot(fn_id, None);
+        if let Some(EditorBlock::FootnoteDef { edit, .. }) = doc.blocks.materialize_by_id_mut(fn_id)
+        {
+            edit.insert("Updated: ");
+        }
+        let fn_after_caret = "Updated: ".len();
+        doc.bump_block_rev(fn_id);
+        doc.refresh_single_block_metadata(fn_id);
+        doc.mark_block_modified(fn_id);
+        doc.commit_edit_snapshot(fn_id, None, false);
+
+        let (fn_edited_text, fn_edited_marks) = doc
+            .blocks
+            .with_block_by_id(fn_id, None, |b| match b {
+                EditorBlock::FootnoteDef { edit, .. } => (edit.text.clone(), edit.marks().to_vec()),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(fn_edited_text, format!("Updated: {fn_orig_text}"));
+        assert_ne!(fn_edited_marks, fn_orig_marks);
+
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.focused_block, Some(fn_id));
+        let (fn_undone_text, fn_undone_marks, fn_undone_caret) = doc
+            .blocks
+            .with_block_by_id(fn_id, doc.focused_block, |b| match b {
+                EditorBlock::FootnoteDef { edit, .. } => {
+                    (edit.text.clone(), edit.marks().to_vec(), edit.focus)
+                }
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(fn_undone_text, fn_orig_text);
+        assert_eq!(fn_undone_marks, fn_orig_marks);
+        assert_eq!(fn_undone_caret, 0);
+
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.focused_block, Some(fn_id));
+        let (fn_redone_text, fn_redone_marks, fn_redone_caret) = doc
+            .blocks
+            .with_block_by_id(fn_id, doc.focused_block, |b| match b {
+                EditorBlock::FootnoteDef { edit, .. } => {
+                    (edit.text.clone(), edit.marks().to_vec(), edit.focus)
+                }
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(fn_redone_text, fn_edited_text);
+        assert_eq!(fn_redone_marks, fn_edited_marks);
+        assert_eq!(fn_redone_caret, fn_after_caret);
+    }
+
+    #[test]
+    fn commit_edit_snapshot_noop_caret_and_mismatch_handling() {
+        let md = "---\ntitle: Demo\n---\n\n$$\nx^2\n$$\n\n[^1]: Note text.\n";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("commit-edges.md"));
+
+        let mut fm_id = None;
+        let mut math_id = None;
+        let mut fn_id = None;
+        for idx in 0..doc.blocks.len() {
+            doc.blocks.with_block(idx, None, |b| match b {
+                EditorBlock::Frontmatter { id, .. } => fm_id = Some(*id),
+                EditorBlock::MathBlock { id, .. } => math_id = Some(*id),
+                EditorBlock::FootnoteDef { id, .. } => fn_id = Some(*id),
+                _ => {}
+            });
+        }
+        let fm_id = fm_id.expect("frontmatter block");
+        let math_id = math_id.expect("math block");
+        let fn_id = fn_id.expect("footnote def block");
+        let mut tx = Tx::default();
+
+        // 1. No-op commit on Frontmatter pushes no history entry but updates pending caret.
+        if let Some(EditorBlock::Frontmatter { edit, .. }) = doc.blocks.materialize_by_id_mut(fm_id)
+        {
+            edit.set_caret(0);
+        }
+        doc.ensure_edit_snapshot(fm_id, None);
+        if let Some(EditorBlock::Frontmatter { edit, .. }) = doc.blocks.materialize_by_id_mut(fm_id)
+        {
+            edit.set_caret(5);
+        }
+        doc.commit_edit_snapshot(fm_id, None, false);
+        assert!(!doc.history.has_undo());
+        assert!(matches!(
+            doc.pending_edit_snapshot,
+            Some(PendingEditSnapshot {
+                block_id,
+                target: PendingEditTarget::Frontmatter { caret: 5, .. },
+            }) if block_id == fm_id
+        ));
+
+        // Subsequent edit records caret 5 as before_focus.
+        if let Some(EditorBlock::Frontmatter { edit, .. }) = doc.blocks.materialize_by_id_mut(fm_id)
+        {
+            edit.insert("X");
+        }
+        doc.mark_block_modified(fm_id);
+        doc.commit_edit_snapshot(fm_id, None, false);
+        assert!(doc.apply_undo(&mut tx));
+        let restored_fm_caret = doc
+            .blocks
+            .with_block_by_id(fm_id, doc.focused_block, |b| match b {
+                EditorBlock::Frontmatter { edit, .. } => edit.focus,
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(restored_fm_caret, 5);
+        doc.clear_history();
+
+        // 2. No-op commit on FootnoteDef pushes no history entry but updates pending caret.
+        if let Some(EditorBlock::FootnoteDef { edit, .. }) = doc.blocks.materialize_by_id_mut(fn_id)
+        {
+            edit.set_caret(0);
+        }
+        doc.ensure_edit_snapshot(fn_id, None);
+        if let Some(EditorBlock::FootnoteDef { edit, .. }) = doc.blocks.materialize_by_id_mut(fn_id)
+        {
+            edit.set_caret(4);
+        }
+        doc.commit_edit_snapshot(fn_id, None, false);
+        assert!(!doc.history.has_undo());
+        assert!(matches!(
+            doc.pending_edit_snapshot,
+            Some(PendingEditSnapshot {
+                block_id,
+                target: PendingEditTarget::FootnoteDef { caret: 4, .. },
+            }) if block_id == fn_id
+        ));
+
+        // 3. Snapshot mismatch (pending holds FootnoteDef, commit targets MathBlock) resets
+        //    pending_edit_snapshot to MathBlock without pushing history.
+        doc.commit_edit_snapshot(math_id, None, false);
+        assert!(!doc.history.has_undo());
+        assert!(matches!(
+            doc.pending_edit_snapshot,
+            Some(PendingEditSnapshot {
+                block_id,
+                target: PendingEditTarget::MathBlock { .. },
+            }) if block_id == math_id
+        ));
+
+        // 4. Snapshot target-variant mismatch with same block_id resets to the matching variant.
+        doc.pending_edit_snapshot = Some(PendingEditSnapshot {
+            block_id: math_id,
+            target: PendingEditTarget::Code {
+                text: "stale".to_owned(),
+                caret: 0,
+            },
+        });
+        doc.commit_edit_snapshot(math_id, None, false);
+        assert!(!doc.history.has_undo());
+        assert!(matches!(
+            doc.pending_edit_snapshot,
+            Some(PendingEditSnapshot {
+                block_id,
+                target: PendingEditTarget::MathBlock { .. },
+            }) if block_id == math_id
+        ));
+
+        // 5. Mismatched table_cell on non-table block clears pending_edit_snapshot.
+        doc.commit_edit_snapshot(math_id, Some((0, 0)), false);
+        assert!(doc.pending_edit_snapshot.is_none());
+
+        // 6. Missing block_id clears pending_edit_snapshot.
+        doc.ensure_edit_snapshot(math_id, None);
+        assert!(doc.pending_edit_snapshot.is_some());
+        doc.commit_edit_snapshot(u64::MAX, None, false);
+        assert!(doc.pending_edit_snapshot.is_none());
     }
 }

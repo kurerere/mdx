@@ -169,14 +169,8 @@ pub(crate) fn diff_source_text(before: &str, after: &str) -> (usize, String, Str
     while suffix < max_suffix && b[b.len() - 1 - suffix] == a[a.len() - 1 - suffix] {
         suffix += 1;
     }
-    while suffix > 0
-        && (!before.is_char_boundary(b.len() - suffix) || !after.is_char_boundary(a.len() - suffix))
-    {
-        suffix -= 1;
-    }
-
-    let b_end = b.len() - suffix;
-    let a_end = a.len() - suffix;
+    let b_end = before.ceil_char_boundary(b.len() - suffix);
+    let a_end = a.len() - (b.len() - b_end);
     (
         prefix,
         before[prefix..b_end].to_owned(),

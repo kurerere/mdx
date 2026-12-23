@@ -9,8 +9,8 @@ use crate::blocks::{self, FenceKind};
 use crate::code_lang::CodeLangPickerState;
 use crate::doc_store::{
     BlockSlotSnapshot, BlockStore, ContentFingerprint, DocumentTextStats, FingerprintSnapshot,
-    LineEnding, MetadataSpliceDelta, PendingMetadataDelta, SearchableBlock, count_text_stats,
-    fingerprint_str_with_ending,
+    LineEnding, MetadataSparseDelta, MetadataSpliceDelta, PendingMetadataDelta, SearchableBlock,
+    count_text_stats, fingerprint_str_with_ending,
 };
 use crate::find_replace::{FindReplaceState, MatchLocation, PreparedQuery};
 use crate::format::{LinkPopoverState, rich_target_edit_mut, selection_range};
@@ -36,6 +36,7 @@ pub(crate) const DIRTY_RECONCILE_DEBOUNCE_SECS: f64 = 0.35;
 pub(crate) const DEFAULT_FRONTMATTER_TEMPLATE: &str = "title: Untitled\ndate: 2026-01-01";
 pub(crate) const MAX_INCREMENTAL_SOURCE_WINDOW_BYTES: usize = 64 * 1024;
 pub(crate) const MERMAID_PREVIEW_DEBOUNCE_SECS: f64 = 0.200;
+pub(crate) const MATH_PREVIEW_DEBOUNCE_SECS: f64 = 0.200;
 pub(crate) const SOURCE_METADATA_DEBOUNCE_SECS: f64 = 0.200;
 pub(crate) const SPLIT_PREVIEW_DEBOUNCE_SECS: f64 = 0.200;
 pub(crate) const SPLIT_SCROLL_LOCK_SECS: f64 = 0.150;
@@ -58,6 +59,23 @@ pub(crate) struct MermaidPreviewDebounce {
     pub(crate) due: f64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MathPreviewDebounce {
+    pub(crate) committed_rev: u64,
+    pub(crate) due: f64,
+}
+
+pub(crate) enum PreviewPasteOutcome {
+    NotHandled,
+    Applied,
+    DeferredImageSave {
+        target: crate::app::ImageSaveTarget,
+        insert_offset: usize,
+        doc_path: Option<PathBuf>,
+        image: rune::clipboard::ClipboardImage,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum LinkTarget {
     ExternalUrl(String),
@@ -73,14 +91,62 @@ pub(crate) fn link_at_offset(edit: &TextEdit, offset: usize) -> Option<&str> {
     })
 }
 
-#[cfg(test)]
-pub(crate) fn resolve_link_target(
-    raw_url: &str,
-    active_doc_path: Option<&Path>,
-) -> Option<LinkTarget> {
-    resolve_link_target_in_workspace(raw_url, active_doc_path, None, None, &[])
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LinkTargetError {
+    Empty,
+    InvalidCharacters,
+    UnsupportedScheme(String),
+    MissingScheme,
+    RelativeRequiresSavedDocument,
+    MissingRelativeMarkdown(String),
+    UnsupportedTarget,
 }
 
+fn looks_like_bare_host(path_part: &str) -> bool {
+    if path_part.starts_with('.') || path_part.contains(char::is_whitespace) {
+        return false;
+    }
+    let first_seg = path_part.split('/').next().unwrap_or("");
+    if first_seg.is_empty() {
+        return false;
+    }
+    if first_seg.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let Some((host_head, tld)) = first_seg.rsplit_once('.') else {
+        return false;
+    };
+    if host_head.is_empty()
+        || tld.len() < 2
+        || !tld.chars().all(|c| c.is_ascii_alphabetic())
+        || !first_seg.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+    {
+        return false;
+    }
+    const LOCAL_FILE_EXTS: &[&str] = &[
+        "png", "jpg", "jpeg", "gif", "svg", "webp", "bmp", "ico", "pdf", "txt", "csv", "json",
+        "xml", "yaml", "yml", "toml", "zip", "tar", "gz", "mp4", "mp3", "wav", "docx", "xlsx",
+        "pptx",
+    ];
+    !LOCAL_FILE_EXTS
+        .iter()
+        .any(|ext| tld.eq_ignore_ascii_case(ext))
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_link_target_result(
+    raw_url: &str,
+    active_doc_path: Option<&Path>,
+) -> Result<LinkTarget, LinkTargetError> {
+    resolve_link_target_in_workspace_result(raw_url, active_doc_path, None, None, &[])
+}
+
+#[cfg(test)]
 pub(crate) fn resolve_link_target_in_workspace(
     raw_url: &str,
     active_doc_path: Option<&Path>,
@@ -88,8 +154,25 @@ pub(crate) fn resolve_link_target_in_workspace(
     workspace_root_canonical: Option<&Path>,
     workspace_notes: &[crate::wikilink::WorkspaceNote],
 ) -> Option<LinkTarget> {
+    resolve_link_target_in_workspace_result(
+        raw_url,
+        active_doc_path,
+        workspace_root,
+        workspace_root_canonical,
+        workspace_notes,
+    )
+    .ok()
+}
+
+pub(crate) fn resolve_link_target_in_workspace_result(
+    raw_url: &str,
+    active_doc_path: Option<&Path>,
+    workspace_root: Option<&Path>,
+    workspace_root_canonical: Option<&Path>,
+    workspace_notes: &[crate::wikilink::WorkspaceNote],
+) -> Result<LinkTarget, LinkTargetError> {
     if let Some(wiki_raw) = crate::rich_md::decode_wikilink_url(raw_url) {
-        return resolve_wikilink_target(
+        return resolve_wikilink_target_result(
             wiki_raw,
             active_doc_path,
             workspace_root,
@@ -97,10 +180,12 @@ pub(crate) fn resolve_link_target_in_workspace(
             workspace_notes,
         );
     }
-
     let trimmed = raw_url.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
-        return None;
+    if trimmed.is_empty() {
+        return Err(LinkTargetError::Empty);
+    }
+    if trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return Err(LinkTargetError::InvalidCharacters);
     }
     let prefix = match trimmed.find(['/', '?', '#']) {
         Some(idx) => &trimmed[..idx],
@@ -112,61 +197,101 @@ pub(crate) fn resolve_link_target_in_workspace(
             || scheme.eq_ignore_ascii_case("https")
             || scheme.eq_ignore_ascii_case("mailto")
         {
-            return Some(LinkTarget::ExternalUrl(trimmed.to_owned()));
+            return Ok(LinkTarget::ExternalUrl(trimmed.to_owned()));
         }
-        return None;
+        let port = &prefix[colon_idx + 1..];
+        if !scheme.is_empty()
+            && !port.is_empty()
+            && port.chars().all(|c| c.is_ascii_digit())
+            && (scheme.eq_ignore_ascii_case("localhost") || looks_like_bare_host(scheme))
+        {
+            return Err(LinkTargetError::MissingScheme);
+        }
+        return Err(LinkTargetError::UnsupportedScheme(
+            scheme.to_ascii_lowercase(),
+        ));
     }
     let path_part = match trimmed.find(['?', '#']) {
         Some(idx) => &trimmed[..idx],
         None => trimmed,
     };
-    if path_part.is_empty() || path_part.starts_with("//") {
-        return None;
+    if path_part.is_empty() {
+        return Err(LinkTargetError::UnsupportedTarget);
+    }
+    if path_part.starts_with("//") {
+        return Err(LinkTargetError::MissingScheme);
     }
     let rel_path = Path::new(path_part);
     if rel_path.is_absolute() {
-        return None;
+        return Err(LinkTargetError::UnsupportedTarget);
     }
     let is_markdown = rel_path
         .extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"));
     if !is_markdown {
-        return None;
+        if let Some(base_dir) = active_doc_path.and_then(Path::parent)
+            && base_dir.join(rel_path).is_file()
+        {
+            return Err(LinkTargetError::UnsupportedTarget);
+        }
+        if looks_like_bare_host(path_part) {
+            return Err(LinkTargetError::MissingScheme);
+        }
+        return Err(LinkTargetError::UnsupportedTarget);
     }
-    let base_dir = active_doc_path?.parent()?;
+    let Some(base_dir) = active_doc_path.and_then(Path::parent) else {
+        return Err(LinkTargetError::RelativeRequiresSavedDocument);
+    };
     let resolved = base_dir.join(rel_path);
     if !resolved.is_file() {
-        return None;
+        return Err(LinkTargetError::MissingRelativeMarkdown(
+            path_part.to_owned(),
+        ));
     }
     let canonical = crate::windows::canonicalize_path(&resolved).unwrap_or(resolved);
-    Some(LinkTarget::LocalMarkdown(canonical))
+    Ok(LinkTarget::LocalMarkdown(canonical))
 }
 
-fn resolve_wikilink_target(
+#[cfg(test)]
+pub(crate) fn resolve_link_target(
+    raw_url: &str,
+    active_doc_path: Option<&Path>,
+) -> Option<LinkTarget> {
+    resolve_link_target_result(raw_url, active_doc_path).ok()
+}
+
+fn resolve_wikilink_target_result(
     wiki_raw: &str,
     active_doc_path: Option<&Path>,
     workspace_root: Option<&Path>,
     workspace_root_canonical: Option<&Path>,
     workspace_notes: &[crate::wikilink::WorkspaceNote],
-) -> Option<LinkTarget> {
+) -> Result<LinkTarget, LinkTargetError> {
     let trimmed = wiki_raw.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
-        return None;
+    if trimmed.is_empty() {
+        return Err(LinkTargetError::Empty);
+    }
+    if trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return Err(LinkTargetError::InvalidCharacters);
     }
     let (target_part, heading) = crate::wikilink::split_target_and_heading(trimmed);
     if target_part.is_empty() {
-        let heading = heading?;
-        let active = active_doc_path?;
+        let Some(heading) = heading else {
+            return Err(LinkTargetError::UnsupportedTarget);
+        };
+        let Some(active) = active_doc_path else {
+            return Err(LinkTargetError::RelativeRequiresSavedDocument);
+        };
         let canonical =
             crate::windows::canonicalize_path(active).unwrap_or_else(|| active.to_path_buf());
-        return Some(LinkTarget::LocalMarkdownHeading {
+        return Ok(LinkTarget::LocalMarkdownHeading {
             path: canonical,
             heading: heading.to_owned(),
         });
     }
     if !crate::wikilink::is_safe_relative_target(target_part) {
-        return None;
+        return Err(LinkTargetError::UnsupportedTarget);
     }
 
     if let Some(found) = crate::wikilink::resolve_wikilink_to_canonical(
@@ -177,21 +302,24 @@ fn resolve_wikilink_target(
         workspace_notes,
     ) {
         return if let Some(h) = heading {
-            Some(LinkTarget::LocalMarkdownHeading {
+            Ok(LinkTarget::LocalMarkdownHeading {
                 path: found,
                 heading: h.to_owned(),
             })
         } else {
-            Some(LinkTarget::LocalMarkdown(found))
+            Ok(LinkTarget::LocalMarkdown(found))
         };
     }
 
     // Target does not exist yet: prepare a safe click-to-create path in the active directory
     // or workspace root, ensuring it cannot escape the workspace root.
-    let base_dir = active_doc_path
+    let Some(base_dir) = active_doc_path
         .and_then(Path::parent)
         .filter(|p| !p.as_os_str().is_empty())
-        .or(workspace_root)?;
+        .or(workspace_root)
+    else {
+        return Err(LinkTargetError::RelativeRequiresSavedDocument);
+    };
     let rel_with_ext = if crate::folder_tree::is_markdown_file(Path::new(target_part)) {
         target_part.to_owned()
     } else {
@@ -205,10 +333,10 @@ fn resolve_wikilink_target(
         let base_c =
             crate::windows::canonicalize_path(base_dir).unwrap_or_else(|| base_dir.to_path_buf());
         if !base_c.starts_with(root_c) {
-            return None;
+            return Err(LinkTargetError::UnsupportedTarget);
         }
     }
-    Some(LinkTarget::CreateMarkdown { path: candidate })
+    Ok(LinkTarget::CreateMarkdown { path: candidate })
 }
 
 pub(crate) fn open_link(s: &mut State, raw_url: &str, tx: &mut Tx) -> bool {
@@ -218,15 +346,23 @@ pub(crate) fn open_link(s: &mut State, raw_url: &str, tx: &mut Tx) -> bool {
         .map(Path::to_path_buf);
     let workspace_root = s.folder_tree.root.clone();
     let workspace_root_canon = s.folder_tree.root_canonical.clone();
-    let target = resolve_link_target_in_workspace(
+    let target = match resolve_link_target_in_workspace_result(
         raw_url,
         active_path.as_deref(),
         workspace_root.as_deref(),
         workspace_root_canon.as_deref(),
         &s.folder_tree.link_index.notes,
-    );
-    let Some(target) = target else {
-        return false;
+    ) {
+        Ok(target) => target,
+        Err(reason) => {
+            if let Some(doc) = s.active_document_mut() {
+                doc.notice = Some(DocumentNotice::LinkOpenFailed {
+                    url: raw_url.trim().to_owned(),
+                    reason,
+                });
+            }
+            return false;
+        }
     };
     match target {
         LinkTarget::ExternalUrl(url) => {
@@ -378,8 +514,8 @@ impl SourceSnapshot {
             };
         }
 
-        let sel_start = text.floor_char_boundary(anchor.min(focus).min(before_len));
-        let sel_end = text.ceil_char_boundary(anchor.max(focus).min(before_len));
+        let sel_start = text.floor_char_boundary(anchor.min(focus));
+        let sel_end = text.ceil_char_boundary(anchor.max(focus));
         let bytes = text.as_bytes();
 
         let min_start = sel_start.saturating_sub(SOURCE_WINDOW_LINE_EXPAND_CAP);
@@ -415,11 +551,8 @@ impl SourceSnapshot {
         } else {
             text.ceil_char_boundary(max_end)
         };
-        let window_end = text.ceil_char_boundary(
-            line_end
-                .saturating_add(SOURCE_WINDOW_VERIFY_GUARD_BYTES)
-                .min(before_len),
-        );
+        let window_end =
+            text.ceil_char_boundary(line_end.saturating_add(SOURCE_WINDOW_VERIFY_GUARD_BYTES));
         let suffix_guard_len = if window_end == before_len {
             0
         } else {
@@ -489,6 +622,188 @@ pub(crate) enum PendingEditTarget {
 pub(crate) struct PendingEditSnapshot {
     pub(crate) block_id: u64,
     pub(crate) target: PendingEditTarget,
+}
+
+#[derive(Clone, Copy)]
+struct EditCommitContext {
+    index: usize,
+    block_id: u64,
+    before_rev: u64,
+    after_rev: u64,
+    coalesce: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlainEditBlockKind {
+    Code,
+    Frontmatter,
+    MathBlock,
+}
+
+impl PlainEditBlockKind {
+    fn focus_anchor(self, block_id: u64, caret: usize) -> history::FocusAnchor {
+        match self {
+            Self::Code => history::FocusAnchor::Code { block_id, caret },
+            Self::Frontmatter => history::FocusAnchor::Frontmatter { block_id, caret },
+            Self::MathBlock => history::FocusAnchor::MathBlock { block_id, caret },
+        }
+    }
+
+    fn pending_target(self, text: String, caret: usize) -> PendingEditTarget {
+        match self {
+            Self::Code => PendingEditTarget::Code { text, caret },
+            Self::Frontmatter => PendingEditTarget::Frontmatter { text, caret },
+            Self::MathBlock => PendingEditTarget::MathBlock { text, caret },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RichEditBlockKind {
+    Rich,
+    FootnoteDef,
+}
+
+impl RichEditBlockKind {
+    fn focus_anchor(self, block_id: u64, caret: usize) -> history::FocusAnchor {
+        match self {
+            Self::Rich => history::FocusAnchor::Rich { block_id, caret },
+            Self::FootnoteDef => history::FocusAnchor::FootnoteDef { block_id, caret },
+        }
+    }
+}
+
+struct RichEditSnapshotState<'a> {
+    text: &'a mut String,
+    marks: &'a mut Vec<MarkRange>,
+    caret: &'a mut usize,
+}
+
+fn clamped_caret_and_focus(
+    edit: &TextEdit,
+    build_focus: impl FnOnce(usize) -> history::FocusAnchor,
+) -> (usize, Option<history::FocusAnchor>) {
+    let caret = edit.focus.min(edit.text.len());
+    (caret, Some(build_focus(caret)))
+}
+
+fn reset_pending_edit_snapshot(
+    pending: &mut Option<PendingEditSnapshot>,
+    next: Option<(u64, PendingEditTarget)>,
+) {
+    *pending = next.map(|(block_id, target)| PendingEditSnapshot { block_id, target });
+}
+
+fn commit_plain_block_edit(
+    ctx: EditCommitContext,
+    kind: PlainEditBlockKind,
+    edit: &TextEdit,
+    pending: &mut Option<PendingEditSnapshot>,
+    history: &mut history::DocumentHistory,
+) {
+    let (after_caret, after_focus) =
+        clamped_caret_and_focus(edit, |caret| kind.focus_anchor(ctx.block_id, caret));
+    let matched = match pending {
+        Some(PendingEditSnapshot {
+            block_id: snap_id,
+            target,
+        }) if *snap_id == ctx.block_id => match (kind, target) {
+            (
+                PlainEditBlockKind::Code,
+                PendingEditTarget::Code {
+                    text: before_text,
+                    caret: before_caret,
+                },
+            )
+            | (
+                PlainEditBlockKind::Frontmatter,
+                PendingEditTarget::Frontmatter {
+                    text: before_text,
+                    caret: before_caret,
+                },
+            )
+            | (
+                PlainEditBlockKind::MathBlock,
+                PendingEditTarget::MathBlock {
+                    text: before_text,
+                    caret: before_caret,
+                },
+            ) => Some((before_text, before_caret)),
+            _ => None,
+        },
+        _ => None,
+    };
+
+    if let Some((before_text, before_caret)) = matched {
+        let (start, removed, inserted) = history::diff_source_text(before_text, &edit.text);
+        if !removed.is_empty() || !inserted.is_empty() {
+            before_text.replace_range(start..start + removed.len(), &inserted);
+            history.push(history::HistoryEntry {
+                before_rev: ctx.before_rev,
+                after_rev: ctx.after_rev,
+                op: history::HistoryOp::CodeText {
+                    index: ctx.index,
+                    block_id: ctx.block_id,
+                    start,
+                    removed,
+                    inserted,
+                },
+                before_focus: Some(kind.focus_anchor(ctx.block_id, *before_caret)),
+                after_focus,
+                coalesce_key: ctx.coalesce.then_some(ctx.block_id),
+                timestamp_ms: now_ms(),
+            });
+        }
+        *before_caret = after_caret;
+    } else {
+        reset_pending_edit_snapshot(
+            pending,
+            Some((
+                ctx.block_id,
+                kind.pending_target(edit.text.clone(), after_caret),
+            )),
+        );
+    }
+}
+
+fn commit_rich_text_edit(
+    ctx: EditCommitContext,
+    kind: RichEditBlockKind,
+    edit: &TextEdit,
+    before: RichEditSnapshotState<'_>,
+    after_caret: usize,
+    history: &mut history::DocumentHistory,
+) {
+    let (start, removed, inserted) = history::diff_source_text(before.text, &edit.text);
+    let marks_changed = before.marks.as_slice() != edit.marks();
+    if !removed.is_empty() || !inserted.is_empty() || marks_changed {
+        before
+            .text
+            .replace_range(start..start + removed.len(), &inserted);
+        let marks = if marks_changed {
+            let prev = std::mem::replace(before.marks, edit.marks().to_vec());
+            Some((prev, before.marks.clone()))
+        } else {
+            None
+        };
+        history.push(history::HistoryEntry {
+            before_rev: ctx.before_rev,
+            after_rev: ctx.after_rev,
+            op: history::HistoryOp::RichText {
+                index: ctx.index,
+                block_id: ctx.block_id,
+                start,
+                removed,
+                inserted,
+                marks,
+            },
+            before_focus: Some(kind.focus_anchor(ctx.block_id, *before.caret)),
+            after_focus: Some(kind.focus_anchor(ctx.block_id, after_caret)),
+            coalesce_key: ctx.coalesce.then_some(ctx.block_id),
+            timestamp_ms: now_ms(),
+        });
+    }
+    *before.caret = after_caret;
 }
 
 pub(crate) struct BlockMetadata {
@@ -736,6 +1051,10 @@ pub(crate) enum DocumentNotice {
     ReloadSkipped,
     DetachedDuplicate {
         original_path: PathBuf,
+    },
+    LinkOpenFailed {
+        url: String,
+        reason: LinkTargetError,
     },
     FootnoteDefNotFound {
         label: String,
@@ -1084,6 +1403,7 @@ pub(crate) struct OpenDocument {
     pub(crate) structure_rev: u64,
     pub(crate) block_revs: HashMap<u64, u64>,
     pub(crate) mermaid_preview_debounce: HashMap<u64, MermaidPreviewDebounce>,
+    pub(crate) math_preview_debounce: HashMap<u64, MathPreviewDebounce>,
     pub(crate) cached_headings: Vec<Heading>,
     pub(crate) cached_heading_keys: HashSet<String>,
     pub(crate) cached_row_keys: Vec<String>,
@@ -1217,6 +1537,7 @@ impl OpenDocument {
             structure_rev: 1,
             block_revs: HashMap::new(),
             mermaid_preview_debounce: HashMap::new(),
+            math_preview_debounce: HashMap::new(),
             cached_headings: Vec::new(),
             cached_heading_keys: HashSet::new(),
             cached_row_keys: Vec::new(),
@@ -1482,10 +1803,7 @@ impl OpenDocument {
     }
 
     pub(crate) fn source_scroll_y_for_offset(&self, offset: usize) -> f32 {
-        let clamped = self
-            .edit
-            .text
-            .floor_char_boundary(offset.min(self.edit.text.len()));
+        let clamped = self.edit.text.floor_char_boundary(offset);
         let line_idx = self.edit.text[..clamped]
             .bytes()
             .filter(|&b| b == b'\n')
@@ -1506,10 +1824,7 @@ impl OpenDocument {
     }
 
     pub(crate) fn source_caret_line(&self) -> usize {
-        let clamped = self
-            .edit
-            .text
-            .floor_char_boundary(self.edit.focus.min(self.edit.text.len()));
+        let clamped = self.edit.text.floor_char_boundary(self.edit.focus);
         self.edit.text[..clamped]
             .bytes()
             .filter(|&b| b == b'\n')
@@ -1531,10 +1846,7 @@ impl OpenDocument {
     }
 
     pub(crate) fn jump_to_source_offset(&mut self, offset: usize, tx: &mut Tx) {
-        let clamped = self
-            .edit
-            .text
-            .floor_char_boundary(offset.min(self.edit.text.len()));
+        let clamped = self.edit.text.floor_char_boundary(offset);
         self.edit.set_caret(clamped);
         self.edit.focused = true;
         self.scroll_source_to_offset(clamped, tx);
@@ -1709,6 +2021,69 @@ impl OpenDocument {
         true
     }
 
+    pub(crate) fn math_preview_rev(&self, block_id: u64) -> u64 {
+        if let Some(pending) = self.math_preview_debounce.get(&block_id) {
+            pending.committed_rev
+        } else {
+            self.block_revs.get(&block_id).copied().unwrap_or(0)
+        }
+    }
+
+    pub(crate) fn schedule_math_preview_debounce(
+        &mut self,
+        block_id: u64,
+        committed_rev: u64,
+        tx: &mut Tx,
+    ) {
+        let due = tx.clock() + MATH_PREVIEW_DEBOUNCE_SECS;
+        self.math_preview_debounce
+            .entry(block_id)
+            .and_modify(|pending| pending.due = due)
+            .or_insert(MathPreviewDebounce { committed_rev, due });
+        tx.wake_at(due);
+    }
+
+    pub(crate) fn flush_math_preview_debounce(&mut self, block_id: Option<u64>) -> bool {
+        if let Some(id) = block_id {
+            if self.math_preview_debounce.remove(&id).is_some() {
+                self.bump_block_rev(id);
+                return true;
+            }
+            return false;
+        }
+        if self.math_preview_debounce.is_empty() {
+            return false;
+        }
+        let ids: Vec<u64> = self
+            .math_preview_debounce
+            .drain()
+            .map(|(id, _)| id)
+            .collect();
+        for id in ids {
+            self.bump_block_rev(id);
+        }
+        true
+    }
+
+    pub(crate) fn poll_math_preview_debounce(&mut self, now: f64) -> bool {
+        if self.math_preview_debounce.is_empty() {
+            return false;
+        }
+        let due_ids: Vec<u64> = self
+            .math_preview_debounce
+            .iter()
+            .filter_map(|(&id, pending)| (now >= pending.due).then_some(id))
+            .collect();
+        if due_ids.is_empty() {
+            return false;
+        }
+        for id in due_ids {
+            self.math_preview_debounce.remove(&id);
+            self.bump_block_rev(id);
+        }
+        true
+    }
+
     pub(crate) fn refresh_single_block_metadata(&mut self, block_id: u64) {
         self.blocks.refresh_footnote_index_for_block(block_id);
         let Some(idx) = self.blocks.position_by_id(block_id) else {
@@ -1815,6 +2190,13 @@ impl OpenDocument {
 
         match delta {
             PendingMetadataDelta::None if caches_consistent && old_len == new_len => {}
+            PendingMetadataDelta::Sparse(sparse)
+                if caches_consistent
+                    && old_len == new_len
+                    && sparse.indices.iter().all(|&idx| idx < new_len) =>
+            {
+                self.apply_metadata_sparse(sparse);
+            }
             PendingMetadataDelta::Splice(splice)
                 if caches_consistent
                     && splice.start <= splice.old_end
@@ -1837,6 +2219,262 @@ impl OpenDocument {
         }
     }
 
+    fn apply_metadata_sparse(&mut self, mut sparse: MetadataSparseDelta) {
+        sparse.indices.sort_unstable();
+        sparse.indices.dedup();
+        let indices = sparse.indices;
+        let new_len = self.blocks.len();
+
+        if indices.is_empty() {
+            for id in sparse.removed_ids {
+                if !self.blocks.contains_id(id) {
+                    self.block_revs.remove(&id);
+                    self.mermaid_preview_debounce.remove(&id);
+                    self.math_preview_debounce.remove(&id);
+                    self.block_rects.remove(&id);
+                    self.rich_field_doc_rects.remove(&id);
+                    self.table_cell_doc_rects.remove(&id);
+                    self.block_doc_y.remove(&id);
+                }
+            }
+            return;
+        }
+
+        // 1. Update cached_headings, cached_heading_keys, and cached_row_keys.
+        let mut keys_changed = false;
+        let touches_heading = indices.iter().any(|&idx| {
+            self.blocks.heading_info_at(idx).is_some()
+                || self
+                    .cached_headings
+                    .binary_search_by_key(&idx, |h| h.block_index)
+                    .is_ok()
+        });
+
+        if !touches_heading {
+            for &idx in &indices {
+                let id = self.blocks.id_at(idx).unwrap_or(0);
+                let expected = format!("doc-block-{id}");
+                if self.cached_row_keys[idx] != expected {
+                    self.cached_row_keys[idx] = expected;
+                    keys_changed = true;
+                }
+            }
+        } else {
+            let old_touched_keys: Vec<(usize, String)> = indices
+                .iter()
+                .map(|&idx| (idx, self.cached_row_keys[idx].clone()))
+                .collect();
+            let mut dirty_occ: HashMap<(usize, u64), usize> = HashMap::new();
+            let old_headings = std::mem::take(&mut self.cached_headings);
+            let mut updated_headings = Vec::with_capacity(old_headings.len() + indices.len());
+            let mut h_iter = old_headings.into_iter().peekable();
+            let mut i_pos = 0usize;
+
+            while i_pos < indices.len() || h_iter.peek().is_some() {
+                match (
+                    h_iter.peek().map(|h| h.block_index),
+                    indices.get(i_pos).copied(),
+                ) {
+                    (Some(h_idx), Some(t_idx)) if h_idx < t_idx => {
+                        updated_headings.push(h_iter.next().unwrap());
+                    }
+                    (Some(h_idx), Some(t_idx)) if h_idx == t_idx => {
+                        let old_h = h_iter.next().unwrap();
+                        if !old_h.key.is_empty() {
+                            self.cached_heading_keys.remove(&old_h.key);
+                        }
+                        dirty_occ
+                            .entry((old_h.level, fnv1a(&old_h.text)))
+                            .or_insert(0);
+                        if let Some((id, level, heading_text)) = self.blocks.heading_info_at(t_idx)
+                        {
+                            dirty_occ.entry((level, fnv1a(heading_text))).or_insert(0);
+                            updated_headings.push(Heading {
+                                level,
+                                text: heading_text.to_owned(),
+                                offset: 0,
+                                key: String::new(),
+                                block_id: id,
+                                block_index: t_idx,
+                            });
+                        }
+                        i_pos += 1;
+                    }
+                    (_, Some(t_idx)) => {
+                        if let Some((id, level, heading_text)) = self.blocks.heading_info_at(t_idx)
+                        {
+                            dirty_occ.entry((level, fnv1a(heading_text))).or_insert(0);
+                            updated_headings.push(Heading {
+                                level,
+                                text: heading_text.to_owned(),
+                                offset: 0,
+                                key: String::new(),
+                                block_id: id,
+                                block_index: t_idx,
+                            });
+                        }
+                        i_pos += 1;
+                    }
+                    (Some(_), None) => {
+                        updated_headings.push(h_iter.next().unwrap());
+                    }
+                    (None, None) => break,
+                }
+            }
+            self.cached_headings = updated_headings;
+
+            for &idx in &indices {
+                if self.blocks.heading_info_at(idx).is_none() {
+                    let id = self.blocks.id_at(idx).unwrap_or(0);
+                    let expected = format!("doc-block-{id}");
+                    if self.cached_row_keys[idx] != expected {
+                        self.cached_row_keys[idx] = expected;
+                    }
+                }
+            }
+
+            if !dirty_occ.is_empty() {
+                for h in &self.cached_headings {
+                    if !h.key.is_empty() && dirty_occ.contains_key(&(h.level, fnv1a(&h.text))) {
+                        self.cached_heading_keys.remove(&h.key);
+                    }
+                }
+                for h in &mut self.cached_headings {
+                    let digest = fnv1a(&h.text);
+                    if let Some(occ) = dirty_occ.get_mut(&(h.level, digest)) {
+                        let key = format!("h{}-{:016x}-{}", h.level, digest, *occ);
+                        *occ += 1;
+                        self.cached_heading_keys.insert(key.clone());
+                        if h.key != key {
+                            h.key = key;
+                        }
+                        if self.cached_row_keys[h.block_index] != h.key {
+                            self.cached_row_keys[h.block_index] = h.key.clone();
+                            if indices.binary_search(&h.block_index).is_err() {
+                                keys_changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !keys_changed
+                && old_touched_keys
+                    .iter()
+                    .any(|(idx, old_key)| self.cached_row_keys[*idx] != *old_key)
+            {
+                keys_changed = true;
+            }
+        }
+
+        // 2. Update cached_code_indices (O(K) no-op when code-ness is unchanged).
+        if let Some(&first_code_change) = indices
+            .iter()
+            .find(|&&idx| self.cached_code_indices[idx].is_some() != self.blocks.is_code_at(idx))
+        {
+            let mut code_counter = self.cached_code_indices[..first_code_change]
+                .iter()
+                .rev()
+                .find_map(|&c| c)
+                .map_or(0, |n| n + 1);
+            for idx in first_code_change..new_len {
+                if self.blocks.is_code_at(idx) {
+                    self.cached_code_indices[idx] = Some(code_counter);
+                    code_counter += 1;
+                } else {
+                    self.cached_code_indices[idx] = None;
+                }
+            }
+        }
+
+        // 3. Update cached_ordered_nums only for list runs touched by indices.
+        let mut covered_end = 0usize;
+        for &idx in &indices {
+            if idx < covered_end {
+                continue;
+            }
+            let touches_list = self.blocks.is_list_at(idx)
+                || self.cached_ordered_nums[idx].is_some()
+                || (idx > 0 && self.blocks.is_list_at(idx - 1))
+                || (idx + 1 < new_len && self.blocks.is_list_at(idx + 1));
+            if touches_list {
+                covered_end = self.blocks.update_ordered_numbers_range(
+                    &mut self.cached_ordered_nums,
+                    idx,
+                    idx + 1,
+                );
+            }
+        }
+
+        // 4. Update cached_row_heights for touched indices (and adjacent gap neighbor)
+        // and recompute cached_row_offsets once from the earliest height-changed block.
+        let scale = self.cached_text_scale;
+        let prose_width = self.cached_prose_width;
+        let line_height = self.cached_line_height;
+        let mut earliest_height_change: Option<usize> = None;
+        let mut last_height_idx: Option<usize> = None;
+        for &idx in &indices {
+            let candidates = [Some(idx), (idx + 1 < new_len).then_some(idx + 1)];
+            for cand in candidates.into_iter().flatten() {
+                if last_height_idx.is_some_and(|prev| cand <= prev) {
+                    continue;
+                }
+                last_height_idx = Some(cand);
+                let new_h = self.blocks.estimate_slot_height_with_layout(
+                    cand,
+                    false,
+                    scale,
+                    prose_width,
+                    line_height,
+                );
+                if self.cached_row_heights[cand].to_bits() != new_h.to_bits() {
+                    self.cached_row_heights[cand] = new_h;
+                    if earliest_height_change.is_none() {
+                        earliest_height_change = Some(cand);
+                    }
+                }
+            }
+        }
+        if let Some(first_changed) = earliest_height_change {
+            self.cached_row_offsets.resize(new_len + 1, 0.0);
+            let mut acc = self.cached_row_offsets[first_changed];
+            for idx in first_changed..new_len {
+                acc += self.cached_row_heights[idx];
+                self.cached_row_offsets[idx + 1] = acc;
+            }
+        }
+
+        // 4b. Update cached_block_text_stats and cached_text_stats for touched indices only.
+        let mut total_stats = self.cached_text_stats.get();
+        for &idx in &indices {
+            let old_stats = self.cached_block_text_stats[idx];
+            let new_stats = self.blocks.slot_text_stats(idx);
+            if new_stats != old_stats {
+                total_stats.sub_assign(old_stats);
+                total_stats.add_assign(new_stats);
+                self.cached_block_text_stats[idx] = new_stats;
+            }
+        }
+        self.cached_text_stats.set(total_stats);
+        self.cached_source_stats_dirty.set(false);
+
+        // 5. Update structure_rev and prune only removed block IDs.
+        if keys_changed {
+            self.structure_rev = self.structure_rev.wrapping_add(1);
+        }
+        for id in sparse.removed_ids {
+            if !self.blocks.contains_id(id) {
+                self.block_revs.remove(&id);
+                self.mermaid_preview_debounce.remove(&id);
+                self.math_preview_debounce.remove(&id);
+                self.block_rects.remove(&id);
+                self.rich_field_doc_rects.remove(&id);
+                self.table_cell_doc_rects.remove(&id);
+                self.block_doc_y.remove(&id);
+            }
+        }
+    }
+
     fn apply_metadata_splice(&mut self, splice: MetadataSpliceDelta) {
         let start = splice.start;
         let old_end = splice.old_end;
@@ -1855,6 +2493,9 @@ impl OpenDocument {
 
         let mut dirty_occ: HashMap<(usize, u64), usize> = HashMap::new();
         for h in &self.cached_headings[h_start..h_old_end] {
+            if !h.key.is_empty() {
+                self.cached_heading_keys.remove(&h.key);
+            }
             dirty_occ.entry((h.level, fnv1a(&h.text))).or_insert(0);
         }
 
@@ -1917,11 +2558,17 @@ impl OpenDocument {
         }
 
         if !dirty_occ.is_empty() {
+            for h in &self.cached_headings {
+                if !h.key.is_empty() && dirty_occ.contains_key(&(h.level, fnv1a(&h.text))) {
+                    self.cached_heading_keys.remove(&h.key);
+                }
+            }
             for h in &mut self.cached_headings {
                 let digest = fnv1a(&h.text);
                 if let Some(occ) = dirty_occ.get_mut(&(h.level, digest)) {
                     let key = format!("h{}-{:016x}-{}", h.level, digest, *occ);
                     *occ += 1;
+                    self.cached_heading_keys.insert(key.clone());
                     if h.key != key {
                         h.key = key;
                     }
@@ -2089,6 +2736,7 @@ impl OpenDocument {
             if !self.blocks.contains_id(id) {
                 self.block_revs.remove(&id);
                 self.mermaid_preview_debounce.remove(&id);
+                self.math_preview_debounce.remove(&id);
                 self.block_rects.remove(&id);
                 self.rich_field_doc_rects.remove(&id);
                 self.table_cell_doc_rects.remove(&id);
@@ -2116,6 +2764,8 @@ impl OpenDocument {
             self.structure_rev = self.structure_rev.wrapping_add(1);
             self.block_revs.retain(|id, _| self.blocks.contains_id(*id));
             self.mermaid_preview_debounce
+                .retain(|id, _| self.blocks.contains_id(*id));
+            self.math_preview_debounce
                 .retain(|id, _| self.blocks.contains_id(*id));
             self.block_rects
                 .retain(|id, _| self.blocks.contains_id(*id));
@@ -2561,20 +3211,24 @@ impl OpenDocument {
     ) {
         let before_rev = self.edit_rev.saturating_sub(1);
         let Some(idx) = self.blocks.position_by_id(block_id) else {
-            self.pending_edit_snapshot = None;
+            reset_pending_edit_snapshot(&mut self.pending_edit_snapshot, None);
             return;
         };
         let blocks = &self.blocks;
         let focused_block = self.focused_block;
-        let edit_rev = self.edit_rev;
+        let ctx = EditCommitContext {
+            index: idx,
+            block_id,
+            before_rev,
+            after_rev: self.edit_rev,
+            coalesce,
+        };
         let pending = &mut self.pending_edit_snapshot;
         let history = &mut self.history;
         let found = blocks.with_block(idx, focused_block, |block| match (block, table_cell) {
             (EditorBlock::Rich { kind, edit, .. }, None) => {
-                let after_caret = edit.focus.min(edit.text.len());
-                let after_focus = Some(history::FocusAnchor::Rich {
-                    block_id,
-                    caret: after_caret,
+                let (after_caret, after_focus) = clamped_caret_and_focus(edit, |caret| {
+                    RichEditBlockKind::Rich.focus_anchor(block_id, caret)
                 });
                 if let Some(PendingEditSnapshot {
                     block_id: snap_id,
@@ -2589,38 +3243,18 @@ impl OpenDocument {
                     && *snap_id == block_id
                 {
                     if *before_kind == *kind {
-                        let (start, removed, inserted) =
-                            history::diff_source_text(before_text, &edit.text);
-                        let marks_changed = before_marks.as_slice() != edit.marks();
-                        if !removed.is_empty() || !inserted.is_empty() || marks_changed {
-                            before_text.replace_range(start..start + removed.len(), &inserted);
-                            let marks = if marks_changed {
-                                let prev = std::mem::replace(before_marks, edit.marks().to_vec());
-                                Some((prev, before_marks.clone()))
-                            } else {
-                                None
-                            };
-                            history.push(history::HistoryEntry {
-                                before_rev,
-                                after_rev: edit_rev,
-                                op: history::HistoryOp::RichText {
-                                    index: idx,
-                                    block_id,
-                                    start,
-                                    removed,
-                                    inserted,
-                                    marks,
-                                },
-                                before_focus: Some(history::FocusAnchor::Rich {
-                                    block_id,
-                                    caret: *before_caret,
-                                }),
-                                after_focus,
-                                coalesce_key: coalesce.then_some(block_id),
-                                timestamp_ms: now_ms(),
-                            });
-                        }
-                        *before_caret = after_caret;
+                        commit_rich_text_edit(
+                            ctx,
+                            RichEditBlockKind::Rich,
+                            edit,
+                            RichEditSnapshotState {
+                                text: before_text,
+                                marks: before_marks,
+                                caret: before_caret,
+                            },
+                            after_caret,
+                            history,
+                        );
                     } else {
                         let prev_kind = *before_kind;
                         let prev_caret = *before_caret;
@@ -2639,189 +3273,54 @@ impl OpenDocument {
                             edit: edit.clone(),
                         };
                         history.push(history::HistoryEntry {
-                            before_rev,
-                            after_rev: edit_rev,
+                            before_rev: ctx.before_rev,
+                            after_rev: ctx.after_rev,
                             op: history::HistoryOp::SpliceBlocks {
                                 index: idx,
                                 before: vec![BlockSlotSnapshot::Edited(before_block)],
                                 after: vec![BlockSlotSnapshot::Edited(after_block)],
                             },
-                            before_focus: Some(history::FocusAnchor::Rich {
-                                block_id,
-                                caret: prev_caret,
-                            }),
+                            before_focus: Some(
+                                RichEditBlockKind::Rich.focus_anchor(block_id, prev_caret),
+                            ),
                             after_focus,
                             coalesce_key: None,
                             timestamp_ms: now_ms(),
                         });
                     }
                 } else {
-                    *pending = Some(PendingEditSnapshot {
-                        block_id,
-                        target: PendingEditTarget::Rich {
-                            kind: *kind,
-                            text: edit.text.clone(),
-                            marks: edit.marks().to_vec(),
-                            caret: after_caret,
-                        },
-                    });
+                    reset_pending_edit_snapshot(
+                        pending,
+                        Some((
+                            block_id,
+                            PendingEditTarget::Rich {
+                                kind: *kind,
+                                text: edit.text.clone(),
+                                marks: edit.marks().to_vec(),
+                                caret: after_caret,
+                            },
+                        )),
+                    );
                 }
             }
             (EditorBlock::Code { edit, .. }, None) => {
-                let after_caret = edit.focus.min(edit.text.len());
-                let after_focus = Some(history::FocusAnchor::Code {
-                    block_id,
-                    caret: after_caret,
-                });
-                if let Some(PendingEditSnapshot {
-                    block_id: snap_id,
-                    target:
-                        PendingEditTarget::Code {
-                            text: before_text,
-                            caret: before_caret,
-                        },
-                }) = pending
-                    && *snap_id == block_id
-                {
-                    let (start, removed, inserted) =
-                        history::diff_source_text(before_text, &edit.text);
-                    if !removed.is_empty() || !inserted.is_empty() {
-                        before_text.replace_range(start..start + removed.len(), &inserted);
-                        history.push(history::HistoryEntry {
-                            before_rev,
-                            after_rev: edit_rev,
-                            op: history::HistoryOp::CodeText {
-                                index: idx,
-                                block_id,
-                                start,
-                                removed,
-                                inserted,
-                            },
-                            before_focus: Some(history::FocusAnchor::Code {
-                                block_id,
-                                caret: *before_caret,
-                            }),
-                            after_focus,
-                            coalesce_key: coalesce.then_some(block_id),
-                            timestamp_ms: now_ms(),
-                        });
-                    }
-                    *before_caret = after_caret;
-                } else {
-                    *pending = Some(PendingEditSnapshot {
-                        block_id,
-                        target: PendingEditTarget::Code {
-                            text: edit.text.clone(),
-                            caret: after_caret,
-                        },
-                    });
-                }
+                commit_plain_block_edit(ctx, PlainEditBlockKind::Code, edit, pending, history);
             }
             (EditorBlock::Frontmatter { edit, .. }, None) => {
-                let after_caret = edit.focus.min(edit.text.len());
-                let after_focus = Some(history::FocusAnchor::Frontmatter {
-                    block_id,
-                    caret: after_caret,
-                });
-                if let Some(PendingEditSnapshot {
-                    block_id: snap_id,
-                    target:
-                        PendingEditTarget::Frontmatter {
-                            text: before_text,
-                            caret: before_caret,
-                        },
-                }) = pending
-                    && *snap_id == block_id
-                {
-                    let (start, removed, inserted) =
-                        history::diff_source_text(before_text, &edit.text);
-                    if !removed.is_empty() || !inserted.is_empty() {
-                        before_text.replace_range(start..start + removed.len(), &inserted);
-                        history.push(history::HistoryEntry {
-                            before_rev,
-                            after_rev: edit_rev,
-                            op: history::HistoryOp::CodeText {
-                                index: idx,
-                                block_id,
-                                start,
-                                removed,
-                                inserted,
-                            },
-                            before_focus: Some(history::FocusAnchor::Frontmatter {
-                                block_id,
-                                caret: *before_caret,
-                            }),
-                            after_focus,
-                            coalesce_key: coalesce.then_some(block_id),
-                            timestamp_ms: now_ms(),
-                        });
-                    }
-                    *before_caret = after_caret;
-                } else {
-                    *pending = Some(PendingEditSnapshot {
-                        block_id,
-                        target: PendingEditTarget::Frontmatter {
-                            text: edit.text.clone(),
-                            caret: after_caret,
-                        },
-                    });
-                }
+                commit_plain_block_edit(
+                    ctx,
+                    PlainEditBlockKind::Frontmatter,
+                    edit,
+                    pending,
+                    history,
+                );
             }
             (EditorBlock::MathBlock { edit, .. }, None) => {
-                let after_caret = edit.focus.min(edit.text.len());
-                let after_focus = Some(history::FocusAnchor::MathBlock {
-                    block_id,
-                    caret: after_caret,
-                });
-                if let Some(PendingEditSnapshot {
-                    block_id: snap_id,
-                    target:
-                        PendingEditTarget::MathBlock {
-                            text: before_text,
-                            caret: before_caret,
-                        },
-                }) = pending
-                    && *snap_id == block_id
-                {
-                    let (start, removed, inserted) =
-                        history::diff_source_text(before_text, &edit.text);
-                    if !removed.is_empty() || !inserted.is_empty() {
-                        before_text.replace_range(start..start + removed.len(), &inserted);
-                        history.push(history::HistoryEntry {
-                            before_rev,
-                            after_rev: edit_rev,
-                            op: history::HistoryOp::CodeText {
-                                index: idx,
-                                block_id,
-                                start,
-                                removed,
-                                inserted,
-                            },
-                            before_focus: Some(history::FocusAnchor::MathBlock {
-                                block_id,
-                                caret: *before_caret,
-                            }),
-                            after_focus,
-                            coalesce_key: coalesce.then_some(block_id),
-                            timestamp_ms: now_ms(),
-                        });
-                    }
-                    *before_caret = after_caret;
-                } else {
-                    *pending = Some(PendingEditSnapshot {
-                        block_id,
-                        target: PendingEditTarget::MathBlock {
-                            text: edit.text.clone(),
-                            caret: after_caret,
-                        },
-                    });
-                }
+                commit_plain_block_edit(ctx, PlainEditBlockKind::MathBlock, edit, pending, history);
             }
             (EditorBlock::FootnoteDef { edit, .. }, None) => {
-                let after_caret = edit.focus.min(edit.text.len());
-                let after_focus = Some(history::FocusAnchor::FootnoteDef {
-                    block_id,
-                    caret: after_caret,
+                let (after_caret, _) = clamped_caret_and_focus(edit, |caret| {
+                    RichEditBlockKind::FootnoteDef.focus_anchor(block_id, caret)
                 });
                 if let Some(PendingEditSnapshot {
                     block_id: snap_id,
@@ -2834,60 +3333,43 @@ impl OpenDocument {
                 }) = pending
                     && *snap_id == block_id
                 {
-                    let (start, removed, inserted) =
-                        history::diff_source_text(before_text, &edit.text);
-                    let marks_changed = before_marks.as_slice() != edit.marks();
-                    if !removed.is_empty() || !inserted.is_empty() || marks_changed {
-                        before_text.replace_range(start..start + removed.len(), &inserted);
-                        let marks = if marks_changed {
-                            let prev = std::mem::replace(before_marks, edit.marks().to_vec());
-                            Some((prev, before_marks.clone()))
-                        } else {
-                            None
-                        };
-                        history.push(history::HistoryEntry {
-                            before_rev,
-                            after_rev: edit_rev,
-                            op: history::HistoryOp::RichText {
-                                index: idx,
-                                block_id,
-                                start,
-                                removed,
-                                inserted,
-                                marks,
-                            },
-                            before_focus: Some(history::FocusAnchor::FootnoteDef {
-                                block_id,
-                                caret: *before_caret,
-                            }),
-                            after_focus,
-                            coalesce_key: coalesce.then_some(block_id),
-                            timestamp_ms: now_ms(),
-                        });
-                    }
-                    *before_caret = after_caret;
-                } else {
-                    *pending = Some(PendingEditSnapshot {
-                        block_id,
-                        target: PendingEditTarget::FootnoteDef {
-                            text: edit.text.clone(),
-                            marks: edit.marks().to_vec(),
-                            caret: after_caret,
+                    commit_rich_text_edit(
+                        ctx,
+                        RichEditBlockKind::FootnoteDef,
+                        edit,
+                        RichEditSnapshotState {
+                            text: before_text,
+                            marks: before_marks,
+                            caret: before_caret,
                         },
-                    });
+                        after_caret,
+                        history,
+                    );
+                } else {
+                    reset_pending_edit_snapshot(
+                        pending,
+                        Some((
+                            block_id,
+                            PendingEditTarget::FootnoteDef {
+                                text: edit.text.clone(),
+                                marks: edit.marks().to_vec(),
+                                caret: after_caret,
+                            },
+                        )),
+                    );
                 }
             }
             (EditorBlock::Table { table, .. }, Some((r, c))) => {
                 let Some(cell_edit) = table.cell(r, c) else {
-                    *pending = None;
+                    reset_pending_edit_snapshot(pending, None);
                     return;
                 };
-                let after_caret = cell_edit.focus.min(cell_edit.text.len());
-                let after_focus = Some(history::FocusAnchor::Table {
-                    block_id,
-                    cell: (r, c),
-                    caret: after_caret,
-                });
+                let (after_caret, after_focus) =
+                    clamped_caret_and_focus(cell_edit, |caret| history::FocusAnchor::Table {
+                        block_id,
+                        cell: (r, c),
+                        caret,
+                    });
                 let after_cell = Box::new(cell_edit.clone());
                 if let Some(PendingEditSnapshot {
                     block_id: snap_id,
@@ -2905,8 +3387,8 @@ impl OpenDocument {
                     let prev_caret = *before_caret;
                     *before_caret = after_caret;
                     history.push(history::HistoryEntry {
-                        before_rev,
-                        after_rev: edit_rev,
+                        before_rev: ctx.before_rev,
+                        after_rev: ctx.after_rev,
                         op: history::HistoryOp::TableCell {
                             index: idx,
                             block_id,
@@ -2924,22 +3406,25 @@ impl OpenDocument {
                         timestamp_ms: now_ms(),
                     });
                 } else {
-                    *pending = Some(PendingEditSnapshot {
-                        block_id,
-                        target: PendingEditTarget::TableCell {
-                            cell: (r, c),
-                            edit: after_cell,
-                            caret: after_caret,
-                        },
-                    });
+                    reset_pending_edit_snapshot(
+                        pending,
+                        Some((
+                            block_id,
+                            PendingEditTarget::TableCell {
+                                cell: (r, c),
+                                edit: after_cell,
+                                caret: after_caret,
+                            },
+                        )),
+                    );
                 }
             }
             _ => {
-                *pending = None;
+                reset_pending_edit_snapshot(pending, None);
             }
         });
         if found.is_none() {
-            self.pending_edit_snapshot = None;
+            reset_pending_edit_snapshot(&mut self.pending_edit_snapshot, None);
         }
     }
 
@@ -3036,11 +3521,11 @@ impl OpenDocument {
         let sel_start = self
             .edit
             .text
-            .floor_char_boundary(self.edit.anchor.min(self.edit.focus).min(len));
+            .floor_char_boundary(self.edit.anchor.min(self.edit.focus));
         let sel_end = self
             .edit
             .text
-            .ceil_char_boundary(self.edit.anchor.max(self.edit.focus).min(len));
+            .ceil_char_boundary(self.edit.anchor.max(self.edit.focus));
         match &mut self.pending_source_snapshot {
             Some(prev) if prev.rev == self.edit_rev => {
                 let text_unchanged = prev.before_len == len
@@ -3240,15 +3725,14 @@ impl OpenDocument {
     }
 
     pub(crate) fn insert_source_text(&mut self, text: &str, coalesce: bool) {
-        let len = self.edit.text.len();
         let start = self
             .edit
             .text
-            .floor_char_boundary(self.edit.anchor.min(self.edit.focus).min(len));
+            .floor_char_boundary(self.edit.anchor.min(self.edit.focus));
         let end = self
             .edit
             .text
-            .ceil_char_boundary(self.edit.anchor.max(self.edit.focus).min(len));
+            .ceil_char_boundary(self.edit.anchor.max(self.edit.focus));
         let _ = self.replace_source_range(start..end, text, coalesce);
     }
 
@@ -3275,7 +3759,7 @@ impl OpenDocument {
                 if let Some(EditorBlock::Code { edit, .. }) =
                     self.blocks.materialize_by_id_mut(block_id)
                 {
-                    let clamped = edit.text.floor_char_boundary(caret.min(edit.text.len()));
+                    let clamped = edit.text.floor_char_boundary(caret);
                     edit.set_caret(clamped);
                     edit.focused = true;
                     self.focused_block = Some(block_id);
@@ -3290,7 +3774,7 @@ impl OpenDocument {
                 if let Some(EditorBlock::Frontmatter { edit, .. }) =
                     self.blocks.materialize_by_id_mut(block_id)
                 {
-                    let clamped = edit.text.floor_char_boundary(caret.min(edit.text.len()));
+                    let clamped = edit.text.floor_char_boundary(caret);
                     edit.set_caret(clamped);
                     edit.focused = true;
                     self.collapsed_frontmatter.retain(|id| *id != block_id);
@@ -3306,7 +3790,7 @@ impl OpenDocument {
                 if let Some(EditorBlock::MathBlock { edit, .. }) =
                     self.blocks.materialize_by_id_mut(block_id)
                 {
-                    let clamped = edit.text.floor_char_boundary(caret.min(edit.text.len()));
+                    let clamped = edit.text.floor_char_boundary(caret);
                     edit.set_caret(clamped);
                     edit.focused = true;
                     self.focused_block = Some(block_id);
@@ -3321,7 +3805,7 @@ impl OpenDocument {
                 if let Some(EditorBlock::FootnoteDef { edit, .. }) =
                     self.blocks.materialize_by_id_mut(block_id)
                 {
-                    let clamped = edit.text.floor_char_boundary(caret.min(edit.text.len()));
+                    let clamped = edit.text.floor_char_boundary(caret);
                     edit.set_caret(clamped);
                     edit.focused = true;
                     self.focused_block = Some(block_id);
@@ -3348,14 +3832,8 @@ impl OpenDocument {
                 }
             }
             Some(history::FocusAnchor::Source { anchor, caret }) => {
-                let clamped_anchor = self
-                    .edit
-                    .text
-                    .floor_char_boundary(anchor.min(self.edit.text.len()));
-                let clamped_caret = self
-                    .edit
-                    .text
-                    .floor_char_boundary(caret.min(self.edit.text.len()));
+                let clamped_anchor = self.edit.text.floor_char_boundary(anchor);
+                let clamped_caret = self.edit.text.floor_char_boundary(caret);
                 self.edit.set_selection(clamped_anchor, clamped_caret);
                 self.edit.focused = true;
                 Some("source-editor".to_owned())
@@ -3417,9 +3895,7 @@ impl OpenDocument {
             return false;
         }
         edit.text.replace_range(start..end, insert);
-        let clamped = edit
-            .text
-            .floor_char_boundary(edit.focus.min(edit.text.len()));
+        let clamped = edit.text.floor_char_boundary(edit.focus);
         edit.set_caret(clamped);
         if let Some(m) = marks {
             edit.set_marks(m.to_vec());
@@ -3583,6 +4059,7 @@ impl OpenDocument {
         };
         let mut bumped_block_ids = Vec::new();
         let mut fast_path_block: Option<(u64, bool)> = None;
+        let mut fast_path_blocks: Option<Vec<usize>> = None;
         let mut fast_path_source_delta: Option<(usize, usize, usize)> = None;
         match (self.mode, &entry.op) {
             (
@@ -3640,6 +4117,7 @@ impl OpenDocument {
                     bumped_block_ids.push(block_id);
                     fast_path_block = Some((block_id, height_changed));
                 } else {
+                    let mut patched_indices = Vec::with_capacity(patches.len());
                     for (idx, before, after) in patches {
                         let target = match dir {
                             HistoryDirection::Undo => before,
@@ -3648,7 +4126,9 @@ impl OpenDocument {
                         let bid = target.id();
                         self.blocks.replace_block(*idx, target.clone());
                         bumped_block_ids.push(bid);
+                        patched_indices.push(*idx);
                     }
+                    fast_path_blocks = Some(patched_indices);
                 }
             }
             (DocumentMode::Preview, history::HistoryOp::MoveBlock { from, to }) => {
@@ -3804,10 +4284,7 @@ impl OpenDocument {
                     return false;
                 }
                 self.edit.text.replace_range(*start..end, insert);
-                let clamped = self
-                    .edit
-                    .text
-                    .floor_char_boundary(self.edit.focus.min(self.edit.text.len()));
+                let clamped = self.edit.text.floor_char_boundary(self.edit.focus);
                 self.edit.set_caret(clamped);
                 fast_path_source_delta = Some((*start, remove_len, insert.len()));
             }
@@ -3850,6 +4327,8 @@ impl OpenDocument {
             self.sync_find_matches();
         } else if let Some((block_id, _)) = fast_path_block {
             self.sync_find_matches_for_block(block_id);
+        } else if let Some(block_indices) = fast_path_blocks {
+            self.sync_find_matches_for_blocks(&block_indices);
         } else if let Some((start, old_len, new_len)) = fast_path_source_delta {
             self.sync_find_matches_for_source_delta(start, old_len, new_len);
         } else {
@@ -3927,10 +4406,7 @@ impl OpenDocument {
             self.cached_block_text_stats.clear();
             self.edit = TextEdit::new(text);
             if let Some(offset) = mapped_offset {
-                let clamped = self
-                    .edit
-                    .text
-                    .floor_char_boundary(offset.min(self.edit.text.len()));
+                let clamped = self.edit.text.floor_char_boundary(offset);
                 self.edit.set_caret(clamped);
                 self.source_unfocused_top_rev = None;
             } else {
@@ -4055,10 +4531,7 @@ impl OpenDocument {
                 self.source_scroll_origin_y = None;
                 self.edit = TextEdit::new(text);
                 if let Some(off) = offset {
-                    let clamped = self
-                        .edit
-                        .text
-                        .floor_char_boundary(off.min(self.edit.text.len()));
+                    let clamped = self.edit.text.floor_char_boundary(off);
                     self.edit.set_caret(clamped);
                     self.source_unfocused_top_rev = None;
                 } else {
@@ -4283,6 +4756,14 @@ impl OpenDocument {
         self.sync_find_matches();
     }
 
+    pub(crate) fn mark_blocks_modified_for_indices(&mut self, block_indices: &[usize]) {
+        self.blocks.mark_touched();
+        self.copied_block = None;
+        self.edit_rev = self.edit_rev.wrapping_add(1);
+        self.refresh_dirty_after_edit();
+        self.sync_find_matches_for_blocks(block_indices);
+    }
+
     pub(crate) fn mark_block_modified(&mut self, block_id: u64) {
         self.blocks.mark_touched();
         self.copied_block = None;
@@ -4419,6 +4900,7 @@ impl OpenDocument {
     pub(crate) fn clear_editor_focus(&mut self) {
         self.commit_image_editor();
         self.flush_mermaid_preview_debounce(None);
+        self.flush_math_preview_debounce(None);
         self.blocks.clear_focus();
         self.focused_block = None;
         self.focused_gutter_block = None;
@@ -4529,6 +5011,7 @@ impl OpenDocument {
         let before_snapshot = self.snapshot_block_for_history(block_id);
         self.selection = None;
         self.selection_drag = None;
+        self.flush_math_preview_debounce(None);
         self.blocks.clear_focus();
         self.active_code_block = None;
         self.active_frontmatter_block = None;
@@ -4783,13 +5266,14 @@ impl OpenDocument {
     pub(crate) fn focus_rich_block(&mut self, block_id: u64, caret: Option<usize>) {
         self.commit_image_editor();
         self.flush_mermaid_preview_debounce(None);
+        self.flush_math_preview_debounce(None);
         self.selection = None;
         self.selection_drag = None;
         self.blocks.clear_focus_except(Some(block_id));
         if let Some(EditorBlock::Rich { edit, .. }) = self.blocks.materialize_by_id_mut(block_id) {
             edit.focused = true;
             if let Some(pos) = caret {
-                let clamped = edit.text.floor_char_boundary(pos.min(edit.text.len()));
+                let clamped = edit.text.floor_char_boundary(pos);
                 edit.set_caret(clamped);
             }
         }
@@ -4884,6 +5368,7 @@ impl OpenDocument {
         if self.active_math_block == Some(removed_id) {
             self.active_math_block = None;
         }
+        self.math_preview_debounce.remove(&removed_id);
         self.expanded_code.retain(|id| *id != removed_id);
         self.collapsed_frontmatter.retain(|id| *id != removed_id);
         if self.copied_block == Some(removed_id) {
@@ -4921,6 +5406,9 @@ impl OpenDocument {
             {
                 self.active_math_block = None;
             }
+            for id in removed_ids {
+                self.math_preview_debounce.remove(id);
+            }
             self.collapsed_frontmatter
                 .retain(|id| !removed_ids.contains(id));
             if let Some(id) = self.copied_block
@@ -4956,6 +5444,8 @@ impl OpenDocument {
         {
             self.active_math_block = None;
         }
+        self.math_preview_debounce
+            .retain(|id, _| !removed_set.contains(id));
         self.expanded_code.retain(|id| !removed_set.contains(id));
         self.collapsed_frontmatter
             .retain(|id| !removed_set.contains(id));
@@ -5570,8 +6060,8 @@ impl OpenDocument {
         if start_idx == end_idx {
             if let Some(EditorBlock::Rich { edit, .. }) = self.blocks.materialize_mut(start_idx) {
                 let len = edit.text.len();
-                let sa = edit.text.floor_char_boundary(start_pt.offset.min(len));
-                let sb = edit.text.floor_char_boundary(end_pt.offset.min(len));
+                let sa = edit.text.floor_char_boundary(start_pt.offset);
+                let sb = edit.text.floor_char_boundary(end_pt.offset);
                 if sa < sb {
                     let mut merged = selection::slice_rich_edit(edit, 0, sa);
                     let suffix = selection::slice_rich_edit(edit, sb, len);
@@ -5617,9 +6107,7 @@ impl OpenDocument {
             .blocks
             .with_block(start_idx, self.focused_block, |b| {
                 b.rich_edit().map(|edit| {
-                    let sa = edit
-                        .text
-                        .floor_char_boundary(start_pt.offset.min(edit.text.len()));
+                    let sa = edit.text.floor_char_boundary(start_pt.offset);
                     (start_pt.block_id, selection::slice_rich_edit(edit, 0, sa))
                 })
             })
@@ -5628,9 +6116,7 @@ impl OpenDocument {
             .blocks
             .with_block(end_idx, self.focused_block, |b| {
                 b.rich_edit().map(|edit| {
-                    let sb = edit
-                        .text
-                        .floor_char_boundary(end_pt.offset.min(edit.text.len()));
+                    let sb = edit.text.floor_char_boundary(end_pt.offset);
                     (
                         end_pt.block_id,
                         selection::slice_rich_edit(edit, sb, edit.text.len()),
@@ -5698,6 +6184,59 @@ impl OpenDocument {
         focus_target
     }
 
+    pub(crate) fn wrap_single_block_selection(&mut self, open: char, tx: &mut Tx) -> bool {
+        if crate::format::closing_delimiter_for(open).is_none() {
+            return false;
+        }
+        let Some(selection::PreviewSelection::Blocks(sel)) = self.selection else {
+            return false;
+        };
+        if sel.anchor.block_id != sel.focus.block_id {
+            return false;
+        }
+        let block_id = sel.anchor.block_id;
+        let Some(idx) = self.blocks.position_by_id(block_id) else {
+            return false;
+        };
+        let range = self
+            .blocks
+            .with_block(idx, self.focused_block, |b| {
+                let edit = b.rich_edit()?;
+                if edit.is_composing() {
+                    return None;
+                }
+                let len = edit.text.len();
+                let anchor = edit.text.floor_char_boundary(sel.anchor.offset.min(len));
+                let focus = edit.text.floor_char_boundary(sel.focus.offset.min(len));
+                (anchor != focus).then_some((anchor, focus))
+            })
+            .flatten();
+        let Some((anchor, focus)) = range else {
+            return false;
+        };
+
+        let snap = self.snapshot_block_for_history(block_id);
+        self.focus_rich_block(block_id, None);
+        let wrapped = if let Some(EditorBlock::Rich { edit, .. }) =
+            self.blocks.materialize_by_id_mut(block_id)
+        {
+            edit.set_selection(anchor, focus);
+            crate::format::apply_auto_pair_text(edit, open)
+                == crate::format::AutoPairOutcome::WrappedSelection
+        } else {
+            false
+        };
+        if !wrapped {
+            return false;
+        }
+        self.bump_block_rev(block_id);
+        self.refresh_single_block_metadata(block_id);
+        self.mark_blocks_modified();
+        self.record_block_history(snap, false);
+        tx.focus(format!("rich-block-{block_id}"), false);
+        true
+    }
+
     pub(crate) fn replace_selection_with_text(&mut self, inserted: &str, tx: &mut Tx) -> bool {
         let Some(sel) = self.selection else {
             return false;
@@ -5761,7 +6300,7 @@ impl OpenDocument {
             if let Some(EditorBlock::Rich { edit, .. }) =
                 self.blocks.materialize_by_id_mut(target_id)
             {
-                let caret = edit.text.floor_char_boundary(at.min(edit.text.len()));
+                let caret = edit.text.floor_char_boundary(at);
                 edit.set_caret(caret);
                 edit.insert(&normalized);
                 edit.focused = true;
@@ -5833,6 +6372,385 @@ impl OpenDocument {
         let after_count = self.blocks.len() + removed_span - old_len;
         self.finish_splice_history(tok, span_start + after_count);
         true
+    }
+
+    pub(crate) fn replace_selection_with_clipboard(
+        &mut self,
+        content: &rune::ClipboardContent,
+        doc_path: Option<&Path>,
+        tx: &mut Tx,
+    ) -> PreviewPasteOutcome {
+        let Some(sel) = self.selection else {
+            return PreviewPasteOutcome::NotHandled;
+        };
+        let Some((span_start, span_end)) = self.selection_block_span(sel) else {
+            return PreviewPasteOutcome::NotHandled;
+        };
+
+        let img_files: Vec<String> = content
+            .files()
+            .iter()
+            .filter(|p| crate::format::is_image_path(p))
+            .map(|p| crate::format::markdown_image_for_path(p, doc_path))
+            .collect();
+        let raw_image = if img_files.is_empty() && content.text().trim().is_empty() {
+            content.image().cloned()
+        } else {
+            None
+        };
+        let local_image_md = if img_files.is_empty() && raw_image.is_none() {
+            crate::format::parse_local_image_text(content.text())
+                .map(|p| crate::format::markdown_image_for_path(&p, doc_path))
+        } else {
+            None
+        };
+
+        let partial_table_sel = match sel {
+            selection::PreviewSelection::TableCells(cell_sel) => {
+                let whole = self
+                    .blocks
+                    .position_by_id(cell_sel.block_id)
+                    .and_then(|idx| {
+                        self.blocks
+                            .with_block(idx, self.focused_block, |b| match b {
+                                EditorBlock::Table { table, .. } => cell_sel.is_whole_table(table),
+                                _ => false,
+                            })
+                    })
+                    .unwrap_or(false);
+                (!whole).then_some(cell_sel)
+            }
+            selection::PreviewSelection::Blocks(_) => None,
+        };
+
+        let old_len = self.blocks.len();
+        let tok = self.begin_splice_history(span_start, span_end);
+
+        if let Some(cell_sel) = partial_table_sel {
+            let ((min_r, min_c), (max_r, max_c)) = cell_sel.bounds();
+
+            if let Some(image) = raw_image {
+                self.delete_selection_inner(tx);
+                let removed_span = span_end - span_start;
+                let after_count = self.blocks.len() + removed_span - old_len;
+                self.finish_splice_history(tok, span_start + after_count);
+                return PreviewPasteOutcome::DeferredImageSave {
+                    target: crate::app::ImageSaveTarget::TableCell {
+                        block_id: cell_sel.block_id,
+                        cell: (min_r, min_c),
+                    },
+                    insert_offset: 0,
+                    doc_path: doc_path.map(Path::to_path_buf),
+                    image,
+                };
+            }
+
+            if !img_files.is_empty() || local_image_md.is_some() {
+                let md = local_image_md.unwrap_or_else(|| img_files.join(" "));
+                self.delete_selection_inner(tx);
+                if let Some(EditorBlock::Table { table, .. }) =
+                    self.blocks.materialize_by_id_mut(cell_sel.block_id)
+                    && let Some(cell) = table.cell_mut(min_r, min_c)
+                {
+                    cell.set_caret(0);
+                    cell.insert(&md);
+                    cell.focused = true;
+                    table.mark_cell_dirty(min_r, min_c);
+                }
+                self.bump_block_rev(cell_sel.block_id);
+                self.refresh_block_metadata();
+                self.mark_blocks_modified();
+                tx.focus(table::cell_key(cell_sel.block_id, min_r, min_c), false);
+                let removed_span = span_end - span_start;
+                let after_count = self.blocks.len() + removed_span - old_len;
+                self.finish_splice_history(tok, span_start + after_count);
+                return PreviewPasteOutcome::Applied;
+            }
+
+            if let Some(grid) = crate::rich_paste::parse_clipboard_table_grid(content) {
+                let grid_rows = grid.len();
+                let grid_cols = grid.iter().map(Vec::len).max().unwrap_or(0);
+                if grid_rows > 0 && grid_cols > 0 {
+                    self.selection = None;
+                    self.clear_editor_focus();
+                    let focus_key = if let Some(EditorBlock::Table { table, .. }) =
+                        self.blocks.materialize_by_id_mut(cell_sel.block_id)
+                    {
+                        for r in min_r..=max_r {
+                            for c in min_c..=max_c {
+                                if let Some(cell) = table.cell_mut(r, c) {
+                                    *cell = table::new_cell_edit("", false);
+                                    table.mark_cell_dirty(r, c);
+                                }
+                            }
+                        }
+                        table.ensure_size(min_r + grid_rows, min_c + grid_cols);
+                        for (dr, row) in grid.into_iter().enumerate() {
+                            for (dc, mut new_cell) in row.into_iter().enumerate() {
+                                new_cell.focused = false;
+                                if let Some(dst) = table.cell_mut(min_r + dr, min_c + dc) {
+                                    *dst = new_cell;
+                                    table.mark_cell_dirty(min_r + dr, min_c + dc);
+                                }
+                            }
+                        }
+                        let end_r = min_r + grid_rows - 1;
+                        let end_c = min_c + grid_cols - 1;
+                        Some(table.focus_cell(cell_sel.block_id, end_r, end_c))
+                    } else {
+                        None
+                    };
+                    if let Some(key) = focus_key {
+                        self.focused_block = Some(cell_sel.block_id);
+                        self.bump_block_rev(cell_sel.block_id);
+                        self.clear_layout_caches();
+                        self.refresh_block_metadata();
+                        self.mark_blocks_modified();
+                        tx.focus(key, false);
+                    }
+                    let removed_span = span_end - span_start;
+                    let after_count = self.blocks.len() + removed_span - old_len;
+                    self.finish_splice_history(tok, span_start + after_count);
+                    return PreviewPasteOutcome::Applied;
+                }
+            }
+
+            self.delete_selection_inner(tx);
+            let removed_span = span_end - span_start;
+            let after_count = self.blocks.len() + removed_span - old_len;
+            self.finish_splice_history(tok, span_start + after_count);
+            return PreviewPasteOutcome::Applied;
+        }
+
+        // Blocks selection or whole-table TableCells selection.
+        if let Some(image) = raw_image {
+            let target = self.delete_selection_inner(tx);
+            let (target_id, insert_offset) = if let Some((id, at)) = target {
+                (id, at)
+            } else {
+                let id = self.alloc_block_id();
+                let insert_at = span_start.min(self.blocks.len());
+                self.blocks.insert_block(
+                    insert_at,
+                    EditorBlock::Rich {
+                        id,
+                        kind: RichBlockKind::Paragraph,
+                        edit: new_rich_edit("", Vec::new()),
+                    },
+                );
+                self.focus_rich_block(id, Some(0));
+                self.clear_layout_caches();
+                self.refresh_block_metadata();
+                self.mark_blocks_modified();
+                tx.focus(format!("rich-block-{id}"), false);
+                (id, 0)
+            };
+            let removed_span = span_end - span_start;
+            let after_count = self.blocks.len() + removed_span - old_len;
+            self.finish_splice_history(tok, span_start + after_count);
+            return PreviewPasteOutcome::DeferredImageSave {
+                target: crate::app::ImageSaveTarget::RichBlock {
+                    block_id: target_id,
+                },
+                insert_offset,
+                doc_path: doc_path.map(Path::to_path_buf),
+                image,
+            };
+        }
+
+        let mut pasted_blocks = if !img_files.is_empty() {
+            BlockStore::from_markdown(img_files.join("\n\n"), &mut self.next_block_id).into_blocks()
+        } else if let Some(md) = local_image_md {
+            BlockStore::from_markdown(md, &mut self.next_block_id).into_blocks()
+        } else {
+            crate::rich_paste::parse_clipboard_blocks(content, &mut self.next_block_id)
+        };
+
+        if pasted_blocks.is_empty() {
+            self.delete_selection_inner(tx);
+            let removed_span = span_end - span_start;
+            let after_count = self.blocks.len() + removed_span - old_len;
+            self.finish_splice_history(tok, span_start + after_count);
+            return PreviewPasteOutcome::Applied;
+        }
+
+        let block_sel = match sel {
+            selection::PreviewSelection::Blocks(b) => b,
+            selection::PreviewSelection::TableCells(c) => selection::MultiBlockSelection {
+                anchor: selection::DocPoint {
+                    block_id: c.block_id,
+                    offset: 1,
+                },
+                focus: selection::DocPoint {
+                    block_id: c.block_id,
+                    offset: 1,
+                },
+            },
+        };
+        let Some(((start_idx, start_pt), (end_idx, end_pt))) = block_sel.ordered(&self.blocks)
+        else {
+            return PreviewPasteOutcome::NotHandled;
+        };
+
+        let start_rich = self
+            .blocks
+            .with_block(start_idx, self.focused_block, |b| match b {
+                EditorBlock::Rich { kind, edit, .. } => {
+                    let sa = edit
+                        .text
+                        .floor_char_boundary(start_pt.offset.min(edit.text.len()));
+                    let prefix = selection::slice_rich_edit(edit, 0, sa);
+                    let has_prefix = !prefix.text.is_empty();
+                    Some((*kind, prefix, has_prefix))
+                }
+                _ => None,
+            })
+            .flatten();
+        let end_rich = self
+            .blocks
+            .with_block(end_idx, self.focused_block, |b| match b {
+                EditorBlock::Rich { kind, edit, .. } => {
+                    let sb = edit
+                        .text
+                        .floor_char_boundary(end_pt.offset.min(edit.text.len()));
+                    let suffix = selection::slice_rich_edit(edit, sb, edit.text.len());
+                    let has_suffix = !suffix.text.is_empty();
+                    Some((*kind, suffix, has_suffix))
+                }
+                _ => None,
+            })
+            .flatten();
+
+        let (replace_lo, replace_hi) = if start_idx == end_idx {
+            (start_idx, end_idx)
+        } else {
+            let lo = if start_rich.is_some() || block_sel.covers_non_rich(&self.blocks, start_idx) {
+                start_idx
+            } else {
+                start_idx + 1
+            };
+            let hi = if end_rich.is_some() || block_sel.covers_non_rich(&self.blocks, end_idx) {
+                end_idx
+            } else {
+                end_idx.saturating_sub(1)
+            };
+            (lo, hi)
+        };
+
+        let prefix = start_rich.and_then(|(k, e, has)| has.then_some((k, e)));
+        let suffix = end_rich.and_then(|(k, e, has)| has.then_some((k, e)));
+
+        let mut final_blocks: Vec<EditorBlock> = Vec::with_capacity(pasted_blocks.len() + 2);
+        let focus_target: Option<(u64, usize)>;
+
+        if pasted_blocks.len() == 1 && matches!(&pasted_blocks[0], EditorBlock::Rich { .. }) {
+            let Some(EditorBlock::Rich {
+                id: pasted_id,
+                kind: pasted_kind,
+                edit: pasted_edit,
+            }) = pasted_blocks.pop()
+            else {
+                unreachable!()
+            };
+            let (merged_kind, mut merged_edit, caret) = match (prefix, suffix) {
+                (None, None) => {
+                    let caret = pasted_edit.text.len();
+                    (pasted_kind, pasted_edit, caret)
+                }
+                (Some((pk, mut pe)), suf) => {
+                    merge_rich_edits(&mut pe, &pasted_edit);
+                    let caret = pe.text.len();
+                    if let Some((_, se)) = suf {
+                        merge_rich_edits(&mut pe, &se);
+                    }
+                    (pk, pe, caret)
+                }
+                (None, Some((sk, se))) => {
+                    let kind = if pasted_kind != RichBlockKind::Paragraph {
+                        pasted_kind
+                    } else {
+                        sk
+                    };
+                    let mut pe = pasted_edit;
+                    let caret = pe.text.len();
+                    merge_rich_edits(&mut pe, &se);
+                    (kind, pe, caret)
+                }
+            };
+            merged_edit.set_caret(caret);
+            final_blocks.push(EditorBlock::Rich {
+                id: pasted_id,
+                kind: merged_kind,
+                edit: merged_edit,
+            });
+            focus_target = Some((pasted_id, caret));
+        } else {
+            if let Some((start_kind, mut prefix_edit)) = prefix {
+                if let Some(EditorBlock::Rich { kind, edit, .. }) = pasted_blocks.first_mut() {
+                    merge_rich_edits(&mut prefix_edit, edit);
+                    *kind = start_kind;
+                    *edit = prefix_edit;
+                } else {
+                    final_blocks.push(EditorBlock::Rich {
+                        id: self.alloc_block_id(),
+                        kind: start_kind,
+                        edit: prefix_edit,
+                    });
+                }
+            }
+            final_blocks.extend(pasted_blocks);
+            if let Some((end_kind, suffix_edit)) = suffix {
+                if let Some(EditorBlock::Rich { id, edit, .. }) = final_blocks.last_mut() {
+                    let caret = edit.text.len();
+                    merge_rich_edits(edit, &suffix_edit);
+                    edit.set_caret(caret);
+                    focus_target = Some((*id, caret));
+                } else {
+                    let suffix_id = self.alloc_block_id();
+                    let mut se = suffix_edit;
+                    se.set_caret(0);
+                    final_blocks.push(EditorBlock::Rich {
+                        id: suffix_id,
+                        kind: end_kind,
+                        edit: se,
+                    });
+                    focus_target = Some((suffix_id, 0));
+                }
+            } else if let Some(EditorBlock::Rich { id, edit, .. }) = final_blocks.last_mut() {
+                let caret = edit.text.len();
+                edit.set_caret(caret);
+                focus_target = Some((*id, caret));
+            } else {
+                focus_target = None;
+            }
+        }
+
+        self.selection = None;
+        let remove_count = if replace_lo <= replace_hi {
+            replace_hi - replace_lo + 1
+        } else {
+            0
+        };
+        let removed_ids = self
+            .blocks
+            .splice_blocks(replace_lo, remove_count, final_blocks);
+        self.cleanup_removed_blocks(&removed_ids);
+
+        if let Some((fid, caret)) = focus_target {
+            self.focus_rich_block(fid, Some(caret));
+            tx.focus(format!("rich-block-{fid}"), false);
+        } else {
+            self.clear_editor_focus();
+            tx.blur();
+        }
+
+        self.clear_layout_caches();
+        self.refresh_block_metadata();
+        self.mark_blocks_modified();
+        let removed_span = span_end - span_start;
+        let after_count = self.blocks.len() + removed_span - old_len;
+        self.finish_splice_history(tok, span_start + after_count);
+        PreviewPasteOutcome::Applied
     }
 
     pub(crate) fn extend_selection_vertical(&mut self, down: bool) -> bool {
@@ -6219,7 +7137,30 @@ impl OpenDocument {
                         level: 0,
                         checked: false,
                     },
-                    SlashCommand::Quote => RichBlockKind::Quote { heading: None },
+                    SlashCommand::Quote => RichBlockKind::Quote {
+                        heading: None,
+                        alert: None,
+                    },
+                    SlashCommand::AlertNote => RichBlockKind::Quote {
+                        heading: None,
+                        alert: Some(crate::rich_md::AlertKind::Note),
+                    },
+                    SlashCommand::AlertTip => RichBlockKind::Quote {
+                        heading: None,
+                        alert: Some(crate::rich_md::AlertKind::Tip),
+                    },
+                    SlashCommand::AlertImportant => RichBlockKind::Quote {
+                        heading: None,
+                        alert: Some(crate::rich_md::AlertKind::Important),
+                    },
+                    SlashCommand::AlertWarning => RichBlockKind::Quote {
+                        heading: None,
+                        alert: Some(crate::rich_md::AlertKind::Warning),
+                    },
+                    SlashCommand::AlertCaution => RichBlockKind::Quote {
+                        heading: None,
+                        alert: Some(crate::rich_md::AlertKind::Caution),
+                    },
                     SlashCommand::CodeBlock
                     | SlashCommand::Mermaid
                     | SlashCommand::MathBlock
@@ -6255,7 +7196,9 @@ impl OpenDocument {
         let Some(range) = selection_range(edit) else {
             return;
         };
-        let existing_raw = edit.active_link().unwrap_or("");
+        let active_link = edit.active_link();
+        let has_existing_link = active_link.is_some();
+        let existing_raw = active_link.unwrap_or("");
         let (existing, is_wikilink) =
             if let Some(wiki) = crate::rich_md::decode_wikilink_url(existing_raw) {
                 (wiki.to_owned(), true)
@@ -6271,6 +7214,7 @@ impl OpenDocument {
             table_cell,
             range,
             url_edit,
+            has_existing_link,
             is_wikilink,
         ));
         tx.focus("link-url-input", true);
@@ -6359,10 +7303,8 @@ impl OpenDocument {
                 let snap = self.snapshot_block_for_history(bid);
                 if let Some(EditorBlock::Rich { edit, .. }) = self.blocks.materialize_by_id_mut(bid)
                 {
-                    let start = edit
-                        .text
-                        .floor_char_boundary(trigger_start.min(edit.text.len()));
-                    let mut end = edit.text.floor_char_boundary(caret.min(edit.text.len()));
+                    let start = edit.text.floor_char_boundary(trigger_start);
+                    let mut end = edit.text.floor_char_boundary(caret);
                     let trailing = &edit.text[end..];
                     if trailing.starts_with("]]") {
                         end += 2;
@@ -6386,14 +7328,8 @@ impl OpenDocument {
             }
             (DocumentMode::Source, None) => {
                 self.ensure_source_snapshot();
-                let start = self
-                    .edit
-                    .text
-                    .floor_char_boundary(trigger_start.min(self.edit.text.len()));
-                let mut end = self
-                    .edit
-                    .text
-                    .floor_char_boundary(caret.min(self.edit.text.len()));
+                let start = self.edit.text.floor_char_boundary(trigger_start);
+                let mut end = self.edit.text.floor_char_boundary(caret);
                 let trailing = &self.edit.text[end..];
                 if trailing.starts_with("]]") {
                     end += 2;
@@ -6543,9 +7479,8 @@ impl OpenDocument {
                     self.blocks
                         .with_block_by_id(sel.anchor.block_id, self.focused_block, |b| match b {
                             EditorBlock::Rich { edit, .. } => {
-                                let len = edit.text.len();
-                                let a = edit.text.floor_char_boundary(lo.min(len));
-                                let b = edit.text.floor_char_boundary(hi.min(len));
+                                let a = edit.text.floor_char_boundary(lo);
+                                let b = edit.text.floor_char_boundary(hi);
                                 (a < b).then(|| edit.text[a..b].to_owned())
                             }
                             _ => None,
@@ -6616,6 +7551,12 @@ impl OpenDocument {
     pub(crate) fn sync_find_matches_for_block(&mut self, block_id: u64) {
         if self.find_replace.open {
             self.refresh_find_matches_for_block(block_id);
+        }
+    }
+
+    pub(crate) fn sync_find_matches_for_blocks(&mut self, block_indices: &[usize]) {
+        if self.find_replace.open {
+            self.refresh_find_matches_for_blocks(block_indices);
         }
     }
 
@@ -6794,6 +7735,61 @@ impl OpenDocument {
 
         self.find_replace
             .splice_block_matches(block_id, block_index, block_matches);
+        self.find_replace.bump_rev();
+    }
+
+    pub(crate) fn refresh_find_matches_for_blocks(&mut self, block_indices: &[usize]) {
+        self.find_replace.clear_replace_feedback();
+        if self.mode != DocumentMode::Preview {
+            self.refresh_find_matches();
+            return;
+        }
+        if !self.find_replace.has_matching_cached_query() {
+            self.refresh_find_matches();
+            return;
+        }
+        if self
+            .find_replace
+            .matches
+            .first()
+            .is_some_and(|m| m.block_index().is_none())
+        {
+            self.refresh_find_matches();
+            return;
+        }
+        if block_indices.iter().any(|&idx| idx >= self.blocks.len()) {
+            self.refresh_find_matches();
+            return;
+        }
+        let prepared = self.find_replace.ensure_prepared_query();
+        if prepared.is_empty() {
+            self.find_replace.clear_matches();
+            self.find_replace.bump_rev();
+            return;
+        }
+        if block_indices.is_empty() {
+            self.find_replace.bump_rev();
+            return;
+        }
+
+        let mut sorted_indices = block_indices.to_vec();
+        sorted_indices.sort_unstable();
+        sorted_indices.dedup();
+
+        let mut updates = Vec::with_capacity(sorted_indices.len());
+        for block_index in sorted_indices {
+            let mut block_matches = Vec::new();
+            self.blocks.visit_searchable_block(
+                block_index,
+                |raw, allow_inline_fallback| {
+                    prepared.raw_slice_might_match(raw, allow_inline_fallback)
+                },
+                |block| collect_block_matches(block_index, block, prepared, &mut block_matches),
+            );
+            updates.push((block_index, block_matches));
+        }
+
+        self.find_replace.replace_blocks_matches(updates);
         self.find_replace.bump_rev();
     }
 
@@ -7313,10 +8309,12 @@ impl OpenDocument {
                 }
 
                 if !patches.is_empty() {
+                    let modified_indices: Vec<usize> =
+                        patches.iter().map(|(idx, _, _)| *idx).collect();
                     self.pending_edit_snapshot = None;
                     self.clear_layout_caches();
                     self.refresh_block_metadata();
-                    self.mark_blocks_modified();
+                    self.mark_blocks_modified_for_indices(&modified_indices);
                     self.history.push(history::HistoryEntry {
                         before_rev,
                         after_rev: self.edit_rev,
@@ -7368,6 +8366,7 @@ impl OpenDocument {
         self.clear_layout_caches();
         self.block_revs.clear();
         self.mermaid_preview_debounce.clear();
+        self.math_preview_debounce.clear();
         self.source_metadata_debounce_at = None;
         self.split_preview_dirty = false;
         self.split_preview_debounce_at = None;
@@ -7921,16 +8920,6 @@ pub(crate) fn replace_ranges_linear_with<'a>(
     Some((out, applied))
 }
 
-#[allow(dead_code)]
-pub(crate) fn replace_ranges_linear(
-    text: &str,
-    ranges: &[Range<usize>],
-    replacement: &str,
-) -> Option<(String, Vec<Range<usize>>)> {
-    replace_ranges_linear_with(text, ranges, |_, _| std::borrow::Cow::Borrowed(replacement))
-        .map(|(out, applied)| (out, applied.into_iter().map(|(r, _)| r).collect()))
-}
-
 pub(crate) fn replace_text_edit_ranges_linear_with<'a>(
     edit: &mut TextEdit,
     ranges: &[Range<usize>],
@@ -7989,7 +8978,7 @@ pub(crate) fn replace_text_edit_ranges_linear_with<'a>(
     true
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn replace_text_edit_ranges_linear(
     edit: &mut TextEdit,
     ranges: &[Range<usize>],
