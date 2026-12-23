@@ -15,6 +15,7 @@ mod folder_tree;
 mod format;
 mod history;
 mod hit_test;
+mod http_redirect;
 mod i18n;
 mod image_loader;
 mod input;
@@ -22,6 +23,7 @@ mod math;
 mod mermaid;
 mod palette;
 mod rich_md;
+mod rich_paste;
 #[cfg(any(debug_assertions, test, feature = "dev-scenes"))]
 mod scenes;
 mod selection;

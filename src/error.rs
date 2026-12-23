@@ -3,6 +3,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::export::{ExportError, ExportFormat};
+use crate::folder_tree::FileTreeOpKind;
 
 pub(crate) const MAX_ERROR_QUEUE: usize = 3;
 
@@ -27,9 +28,6 @@ pub enum AppError {
     SaveDialog {
         tab_id: u64,
         detail: String,
-    },
-    PasteImageRequiresSavedDoc {
-        tab_id: u64,
     },
     SaveClipboardImage {
         doc_path: PathBuf,
@@ -63,6 +61,12 @@ pub enum AppError {
         path: PathBuf,
         tab_id: u64,
     },
+    FileTreeOp {
+        op: FileTreeOpKind,
+        path: PathBuf,
+        kind: ErrorKind,
+        detail: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,9 +83,6 @@ enum ErrorDedupKey {
     },
     OpenDialog,
     SaveDialog {
-        tab_id: u64,
-    },
-    PasteImageRequiresSavedDoc {
         tab_id: u64,
     },
     SaveClipboardImage {
@@ -110,6 +111,11 @@ enum ErrorDedupKey {
     AutoSaveConflict {
         path: PathBuf,
         tab_id: u64,
+    },
+    FileTreeOp {
+        op: FileTreeOpKind,
+        path: PathBuf,
+        kind: ErrorKind,
     },
 }
 
@@ -149,10 +155,6 @@ impl AppError {
             tab_id,
             detail: err.to_string(),
         }
-    }
-
-    pub fn paste_image_requires_saved_doc(tab_id: u64) -> Self {
-        Self::PasteImageRequiresSavedDoc { tab_id }
     }
 
     pub fn save_clipboard_image(doc_path: PathBuf, err: &std::io::Error, tab_id: u64) -> Self {
@@ -200,6 +202,20 @@ impl AppError {
         Self::AutoSaveConflict { path, tab_id }
     }
 
+    pub fn file_tree_op(
+        op: FileTreeOpKind,
+        path: PathBuf,
+        kind: ErrorKind,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self::FileTreeOp {
+            op,
+            path,
+            kind,
+            detail: detail.into(),
+        }
+    }
+
     pub fn detail(&self) -> Option<Cow<'_, str>> {
         match self {
             Self::ReadFile { detail, .. }
@@ -208,6 +224,7 @@ impl AppError {
             | Self::SaveDialog { detail, .. }
             | Self::SaveClipboardImage { detail, .. }
             | Self::CreateFile { detail, .. }
+            | Self::FileTreeOp { detail, .. }
             | Self::OpenFolder { detail, .. } => {
                 let trimmed = detail.trim();
                 (!trimmed.is_empty()).then_some(Cow::Borrowed(trimmed))
@@ -227,8 +244,7 @@ impl AppError {
                 }
                 ExportError::BrowserTimeout | ExportError::EmptyOutput => None,
             },
-            Self::PasteImageRequiresSavedDoc { .. }
-            | Self::DropImageRequiresOpenDoc
+            Self::DropImageRequiresOpenDoc
             | Self::DropMixedImagesSkipped
             | Self::PasteImageTargetGone { .. }
             | Self::AutoSaveConflict { .. } => None,
@@ -259,7 +275,6 @@ impl AppError {
     pub fn save_as_tab_id(&self) -> Option<u64> {
         match self {
             Self::SaveFile { tab_id, .. }
-            | Self::PasteImageRequiresSavedDoc { tab_id }
             | Self::SaveClipboardImage { tab_id, .. }
             | Self::AutoSaveConflict { tab_id, .. } => Some(*tab_id),
             Self::ReadFile { .. }
@@ -270,7 +285,8 @@ impl AppError {
             | Self::DropImageRequiresOpenDoc
             | Self::DropMixedImagesSkipped
             | Self::PasteImageTargetGone { .. }
-            | Self::ExportDocument { .. } => None,
+            | Self::ExportDocument { .. }
+            | Self::FileTreeOp { .. } => None,
         }
     }
 
@@ -299,9 +315,6 @@ impl AppError {
             },
             Self::OpenDialog { .. } => ErrorDedupKey::OpenDialog,
             Self::SaveDialog { tab_id, .. } => ErrorDedupKey::SaveDialog { tab_id: *tab_id },
-            Self::PasteImageRequiresSavedDoc { tab_id } => {
-                ErrorDedupKey::PasteImageRequiresSavedDoc { tab_id: *tab_id }
-            }
             Self::SaveClipboardImage {
                 doc_path,
                 kind,
@@ -338,6 +351,11 @@ impl AppError {
             Self::AutoSaveConflict { path, tab_id } => ErrorDedupKey::AutoSaveConflict {
                 path: path.clone(),
                 tab_id: *tab_id,
+            },
+            Self::FileTreeOp { op, path, kind, .. } => ErrorDedupKey::FileTreeOp {
+                op: *op,
+                path: path.clone(),
+                kind: *kind,
             },
         }
     }
@@ -418,7 +436,6 @@ impl ErrorQueue {
         self.items.retain(|item| match &item.error {
             AppError::SaveFile { tab_id: id, .. }
             | AppError::SaveDialog { tab_id: id, .. }
-            | AppError::PasteImageRequiresSavedDoc { tab_id: id }
             | AppError::AutoSaveConflict { tab_id: id, .. } => *id != tab_id,
             _ => true,
         });
@@ -433,8 +450,7 @@ impl ErrorQueue {
 
     pub fn clear_for_clipboard_image(&mut self, tab_id: u64) {
         self.items.retain(|item| match &item.error {
-            AppError::PasteImageRequiresSavedDoc { tab_id: id }
-            | AppError::SaveClipboardImage { tab_id: id, .. }
+            AppError::SaveClipboardImage { tab_id: id, .. }
             | AppError::PasteImageTargetGone { tab_id: id } => *id != tab_id,
             _ => true,
         });

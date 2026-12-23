@@ -355,7 +355,7 @@ pub(crate) fn hit_test_rich_edit(
         };
         rune::text::cursor_from_point(&layout, click_x, y).index()
     });
-    edit.text.floor_char_boundary(idx.min(edit.text.len()))
+    edit.text.floor_char_boundary(idx)
 }
 
 #[cfg(test)]
@@ -462,7 +462,7 @@ mod tests {
             click_y
         };
         let idx = rune::text::cursor_from_point(&layout, click_x, y).index();
-        edit.text.floor_char_boundary(idx.min(edit.text.len()))
+        edit.text.floor_char_boundary(idx)
     }
 
     #[test]

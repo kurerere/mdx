@@ -211,9 +211,8 @@ fn ordered_covers_non_rich(
 }
 
 pub(crate) fn slice_rich_edit(edit: &TextEdit, start: usize, end: usize) -> TextEdit {
-    let len = edit.text.len();
-    let s = edit.text.floor_char_boundary(start.min(len));
-    let e = edit.text.floor_char_boundary(end.min(len));
+    let s = edit.text.floor_char_boundary(start);
+    let e = edit.text.floor_char_boundary(end);
     if s >= e {
         return new_rich_edit("", Vec::new());
     }
@@ -363,9 +362,8 @@ pub(crate) fn rich_selection_clipboard(
     start: usize,
     end: usize,
 ) -> Option<ClipboardContent> {
-    let len = edit.text.len();
-    let sa = edit.text.floor_char_boundary(start.min(len));
-    let sb = edit.text.floor_char_boundary(end.min(len));
+    let sa = edit.text.floor_char_boundary(start);
+    let sb = edit.text.floor_char_boundary(end);
     let (a, b) = if sa <= sb { (sa, sb) } else { (sb, sa) };
     if a >= b {
         return None;
@@ -447,13 +445,24 @@ fn editor_block_to_html(block: &EditorBlock) -> String {
                     let h = lvl.clamp(1, 6);
                     format!("<h{h}>{inner}</h{h}>")
                 }
-                RichBlockKind::Quote { heading } => match heading {
-                    Some(lvl) => {
-                        let h = lvl.clamp(1, 6);
-                        format!("<blockquote><h{h}>{inner}</h{h}></blockquote>")
+                RichBlockKind::Quote { heading, alert } => {
+                    let body = match heading {
+                        Some(lvl) => {
+                            let h = lvl.clamp(1, 6);
+                            format!("<h{h}>{inner}</h{h}>")
+                        }
+                        None => format!("<p>{inner}</p>"),
+                    };
+                    if let Some(alert_kind) = alert {
+                        let slug = alert_kind.css_slug();
+                        let title = alert_kind.label(crate::i18n::Language::En);
+                        format!(
+                            "<div class=\"mdx-alert mdx-alert-{slug}\" role=\"note\"><p class=\"mdx-alert-title\">{title}</p>{body}</div>"
+                        )
+                    } else {
+                        format!("<blockquote>{body}</blockquote>")
                     }
-                    None => format!("<blockquote><p>{inner}</p></blockquote>"),
-                },
+                }
                 RichBlockKind::Bullet { heading, .. } => match heading {
                     Some(lvl) => {
                         let h = lvl.clamp(1, 6);
@@ -584,12 +593,12 @@ pub(crate) fn extract_selected_markdown(
             EditorBlock::Rich { kind, edit, .. } => {
                 let len = edit.text.len();
                 let sa = if idx == start_idx {
-                    edit.text.floor_char_boundary(start_pt.offset.min(len))
+                    edit.text.floor_char_boundary(start_pt.offset)
                 } else {
                     0
                 };
                 let sb = if idx == end_idx {
-                    edit.text.floor_char_boundary(end_pt.offset.min(len))
+                    edit.text.floor_char_boundary(end_pt.offset)
                 } else {
                     len
                 };
@@ -725,12 +734,12 @@ pub(crate) fn extract_preview_selection_clipboard(
                     EditorBlock::Rich { kind, edit, .. } => {
                         let len = edit.text.len();
                         let sa = if idx == start_idx {
-                            edit.text.floor_char_boundary(start_pt.offset.min(len))
+                            edit.text.floor_char_boundary(start_pt.offset)
                         } else {
                             0
                         };
                         let sb = if idx == end_idx {
-                            edit.text.floor_char_boundary(end_pt.offset.min(len))
+                            edit.text.floor_char_boundary(end_pt.offset)
                         } else {
                             len
                         };
@@ -1525,8 +1534,8 @@ mod tests {
         boundaries.push(0);
         boundaries.push(len);
         for m in marks {
-            let s = edit.text.floor_char_boundary(m.start.min(len));
-            let e = edit.text.floor_char_boundary(m.end.min(len));
+            let s = edit.text.floor_char_boundary(m.start);
+            let e = edit.text.floor_char_boundary(m.end);
             if s < e {
                 boundaries.push(s);
                 boundaries.push(e);
@@ -1560,16 +1569,14 @@ mod tests {
                 }
             };
 
-        for pair in boundaries.windows(2) {
-            let s = pair[0];
-            let e = pair[1];
+        for &[s, e] in boundaries.array_windows() {
             if s >= e {
                 continue;
             }
             let mut next = ActiveSpanFlags::default();
             for m in marks {
-                let ms = edit.text.floor_char_boundary(m.start.min(len));
-                let me = edit.text.floor_char_boundary(m.end.min(len));
+                let ms = edit.text.floor_char_boundary(m.start);
+                let me = edit.text.floor_char_boundary(m.end);
                 if ms < me && ms <= s && me >= e {
                     match &m.mark {
                         Mark::Link(url) => next.link = sanitize_html_link_href(url.as_str()),
@@ -1762,6 +1769,36 @@ mod tests {
         println!(
             "BENCH html 2501 marks: reference={ref_elapsed:?} sweep_line={sweep_elapsed:?} speedup={:.1}x",
             ref_elapsed.as_secs_f64() / sweep_elapsed.as_secs_f64().max(1e-9)
+        );
+    }
+
+    #[test]
+    fn clipboard_html_serializes_alert_blocks_and_plain_quotes() {
+        let alert_block = EditorBlock::Rich {
+            id: 1,
+            kind: RichBlockKind::Quote {
+                heading: None,
+                alert: Some(crate::rich_md::AlertKind::Warning),
+            },
+            edit: new_rich_edit("Be careful here.", Vec::new()),
+        };
+        let alert_html = editor_block_to_html(&alert_block);
+        assert_eq!(
+            alert_html,
+            "<div class=\"mdx-alert mdx-alert-warning\" role=\"note\"><p class=\"mdx-alert-title\">Warning</p><p>Be careful here.</p></div>"
+        );
+
+        let plain_block = EditorBlock::Rich {
+            id: 2,
+            kind: RichBlockKind::Quote {
+                heading: None,
+                alert: None,
+            },
+            edit: new_rich_edit("Just a quote.", Vec::new()),
+        };
+        assert_eq!(
+            editor_block_to_html(&plain_block),
+            "<blockquote><p>Just a quote.</p></blockquote>"
         );
     }
 }

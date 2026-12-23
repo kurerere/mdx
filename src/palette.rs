@@ -1,4 +1,7 @@
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use rune::{El, Key, ScrollSpec, TextEdit, Tx, col, icon, row, text, text_input};
@@ -6,11 +9,145 @@ use rune_kit::{Dialog, Keybind, KeybindVariant, Kit, ScrollBar, glyphs};
 
 use crate::app::{OverlayKind, State, file_name, load_file};
 use crate::folder_tree::MAX_INDEXED_FILES;
-use crate::i18n::{self, strings};
+use crate::i18n::{self, Language, strings};
 use crate::shortcuts::ShortcutAction;
 use crate::ui::{horizontal_rule, scaled_row_height};
 
 pub(crate) const MAX_VISIBLE_RESULTS: usize = 50;
+
+#[cfg(test)]
+std::thread_local! {
+    static PALETTE_ITEMS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Default)]
+struct FnvHasher(u64);
+
+impl FnvHasher {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    #[inline]
+    fn new() -> Self {
+        Self(Self::OFFSET_BASIS)
+    }
+}
+
+impl Hasher for FnvHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(Self::PRIME);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PaletteStateFingerprint {
+    language: Language,
+    folder_scan_gen: u64,
+    folder_index_rev: u64,
+    folder_index_loading: bool,
+    folder_index_len: usize,
+    folder_show_all: bool,
+    folder_root_hash: u64,
+    folder_bounds_hash: u64,
+    tabs_and_recent_hash: u64,
+}
+
+impl PaletteStateFingerprint {
+    fn from_state(s: &State) -> Self {
+        let mut root_hasher = FnvHasher::new();
+        if let Some(root) = &s.folder_tree.root {
+            1u8.hash(&mut root_hasher);
+            root.hash(&mut root_hasher);
+        } else {
+            0u8.hash(&mut root_hasher);
+        }
+
+        let indexed = s.folder_tree.indexed_files();
+        let mut bounds_hasher = FnvHasher::new();
+        indexed.len().hash(&mut bounds_hasher);
+        if let Some(first) = indexed.first() {
+            first.path.hash(&mut bounds_hasher);
+        }
+        if let Some(last) = indexed.last() {
+            last.path.hash(&mut bounds_hasher);
+        }
+
+        let mut tabs_hasher = FnvHasher::new();
+        s.active.hash(&mut tabs_hasher);
+        s.tabs.len().hash(&mut tabs_hasher);
+        for tab in &s.tabs {
+            tab.id.hash(&mut tabs_hasher);
+            if let Some(doc) = tab.as_document() {
+                1u8.hash(&mut tabs_hasher);
+                doc.is_dirty().hash(&mut tabs_hasher);
+                doc.find_replace_open().hash(&mut tabs_hasher);
+                if let Some(p) = doc.path() {
+                    1u8.hash(&mut tabs_hasher);
+                    p.hash(&mut tabs_hasher);
+                } else {
+                    0u8.hash(&mut tabs_hasher);
+                }
+                if let Some(cp) = doc.canonical_path() {
+                    1u8.hash(&mut tabs_hasher);
+                    cp.hash(&mut tabs_hasher);
+                } else {
+                    0u8.hash(&mut tabs_hasher);
+                }
+            } else {
+                0u8.hash(&mut tabs_hasher);
+            }
+        }
+        s.recent.len().hash(&mut tabs_hasher);
+        for path in &s.recent {
+            path.hash(&mut tabs_hasher);
+        }
+
+        Self {
+            language: s.appearance.language,
+            folder_scan_gen: s.folder_tree.scan_gen,
+            folder_index_rev: s.folder_tree.file_index_rev,
+            folder_index_loading: s.folder_tree.is_file_index_loading(),
+            folder_index_len: indexed.len(),
+            folder_show_all: s.folder_tree.show_all_files,
+            folder_root_hash: root_hasher.finish(),
+            folder_bounds_hash: bounds_hasher.finish(),
+            tabs_and_recent_hash: tabs_hasher.finish(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PaletteCacheKey {
+    mode: CommandPaletteMode,
+    filter_query: String,
+    state: PaletteStateFingerprint,
+}
+
+impl PaletteCacheKey {
+    fn for_state(s: &State, mode: CommandPaletteMode, filter_query: String) -> Self {
+        Self {
+            mode,
+            filter_query,
+            state: PaletteStateFingerprint::from_state(s),
+        }
+    }
+
+    #[inline]
+    fn matches(&self, s: &State, mode: CommandPaletteMode, filter_query: &str) -> bool {
+        self.mode == mode
+            && self.filter_query == filter_query
+            && self.state == PaletteStateFingerprint::from_state(s)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CommandPaletteMode {
@@ -22,6 +159,8 @@ pub(crate) enum CommandPaletteMode {
 pub(crate) struct CommandPaletteState {
     pub(crate) query: TextEdit,
     pub(crate) selected: usize,
+    pub(crate) cached_items: Vec<PaletteItem>,
+    cache_key: Option<PaletteCacheKey>,
 }
 
 impl CommandPaletteState {
@@ -35,7 +174,12 @@ impl CommandPaletteState {
             }
         };
         query.focused = true;
-        Self { query, selected: 0 }
+        Self {
+            query,
+            selected: 0,
+            cached_items: Vec::new(),
+            cache_key: None,
+        }
     }
 
     pub(crate) fn mode(&self) -> CommandPaletteMode {
@@ -52,6 +196,32 @@ impl CommandPaletteState {
         } else {
             self.query.text.trim()
         }
+    }
+
+    pub(crate) fn cache_matches(
+        &self,
+        s: &State,
+        mode: CommandPaletteMode,
+        filter_query: &str,
+    ) -> bool {
+        self.cache_key
+            .as_ref()
+            .is_some_and(|key| key.matches(s, mode, filter_query))
+    }
+
+    pub(crate) fn cached_items_if_valid(
+        &self,
+        s: &State,
+        mode: CommandPaletteMode,
+        filter_query: &str,
+    ) -> Option<&[PaletteItem]> {
+        self.cache_matches(s, mode, filter_query)
+            .then_some(self.cached_items.as_slice())
+    }
+
+    pub(crate) fn invalidate_cache(&mut self) {
+        self.cache_key = None;
+        self.cached_items.clear();
     }
 
     pub(crate) fn set_mode(&mut self, mode: CommandPaletteMode) {
@@ -74,6 +244,7 @@ impl CommandPaletteState {
         self.query.text = next_text;
         self.query.set_caret(end);
         self.selected = 0;
+        self.invalidate_cache();
     }
 
     pub(crate) fn toggle_mode(&mut self) {
@@ -82,6 +253,26 @@ impl CommandPaletteState {
             CommandPaletteMode::Commands => CommandPaletteMode::Files,
         };
         self.set_mode(next);
+    }
+}
+
+pub(crate) fn refresh_palette_cache(s: &mut State) {
+    let Some((mode, filter_query)) = s.command_palette.as_ref().and_then(|palette| {
+        let mode = palette.mode();
+        let filter_query = palette.filter_query();
+        if palette.cache_matches(s, mode, filter_query) {
+            None
+        } else {
+            Some((mode, filter_query.to_owned()))
+        }
+    }) else {
+        return;
+    };
+    let items = palette_items(s, mode, &filter_query);
+    let key = PaletteCacheKey::for_state(s, mode, filter_query);
+    if let Some(palette) = &mut s.command_palette {
+        palette.cached_items = items;
+        palette.cache_key = Some(key);
     }
 }
 
@@ -134,8 +325,83 @@ fn is_boundary_char(c: char) -> bool {
     matches!(c, '/' | '\\' | '-' | '_' | '.' | ' ')
 }
 
+struct FuzzyMatcher<'a> {
+    query: &'a str,
+    query_is_ascii: bool,
+    query_lower_chars: Vec<char>,
+    c_orig: Vec<char>,
+    c_lower: Vec<char>,
+}
+
+impl<'a> FuzzyMatcher<'a> {
+    fn new(query: &'a str) -> Self {
+        let query = query.trim();
+        let query_is_ascii = query.is_ascii();
+        let query_lower_chars = if query.is_empty() || query_is_ascii {
+            Vec::new()
+        } else {
+            query.chars().flat_map(char::to_lowercase).collect()
+        };
+        Self {
+            query,
+            query_is_ascii,
+            query_lower_chars,
+            c_orig: Vec::new(),
+            c_lower: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn score(&mut self, candidate: &str) -> Option<i32> {
+        if self.query.is_empty() {
+            return Some(0);
+        }
+        if candidate.is_empty() {
+            return None;
+        }
+        if self.query_is_ascii && candidate.is_ascii() {
+            return fuzzy_score_ascii(self.query.as_bytes(), candidate.as_bytes());
+        }
+        if self.query_lower_chars.is_empty() {
+            self.query_lower_chars = self.query.chars().flat_map(char::to_lowercase).collect();
+        }
+        fuzzy_score_unicode_with_scratch(
+            &self.query_lower_chars,
+            candidate,
+            &mut self.c_orig,
+            &mut self.c_lower,
+        )
+    }
+
+    fn score_file_candidate(&mut self, title: &str, full_rel_path: &str) -> Option<i32> {
+        let mut best = self.score(title).map(|s| s + 60);
+        if !full_rel_path.is_empty()
+            && full_rel_path != title
+            && let Some(rel_score) = self.score(full_rel_path)
+        {
+            best = Some(best.map_or(rel_score, |b| b.max(rel_score)));
+        }
+        best
+    }
+
+    fn score_command_candidate(&mut self, label: &str, group_label: &str) -> Option<i32> {
+        let mut best = self.score(label).map(|s| s + 60);
+        if let Some(g) = self.score(group_label) {
+            best = Some(best.map_or(g, |b| b.max(g)));
+        }
+        if best.is_none() {
+            let combined = format!("{group_label} {label}");
+            if let Some(comb) = self.score(&combined) {
+                best = Some(comb);
+            }
+        }
+        best
+    }
+}
+
 /// Fast case-insensitive fuzzy matcher.
 /// Uses a zero-allocation ASCII fast path and falls back to Unicode char matching.
+#[cfg(test)]
 pub(crate) fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
     let query = query.trim();
     if query.is_empty() {
@@ -148,7 +414,10 @@ pub(crate) fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
     if query.is_ascii() && candidate.is_ascii() {
         return fuzzy_score_ascii(query.as_bytes(), candidate.as_bytes());
     }
-    fuzzy_score_unicode(query, candidate)
+    let q_chars: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    let mut c_orig = Vec::new();
+    let mut c_lower = Vec::new();
+    fuzzy_score_unicode_with_scratch(&q_chars, candidate, &mut c_orig, &mut c_lower)
 }
 
 fn fuzzy_score_ascii(q: &[u8], c: &[u8]) -> Option<i32> {
@@ -202,16 +471,23 @@ fn fuzzy_score_ascii(q: &[u8], c: &[u8]) -> Option<i32> {
     Some(score)
 }
 
-fn fuzzy_score_unicode(query: &str, candidate: &str) -> Option<i32> {
-    let q_chars: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
-    let c_orig: Vec<char> = candidate.chars().collect();
-    let c_lower: Vec<char> = c_orig
-        .iter()
-        .map(|&ch| ch.to_lowercase().next().unwrap_or(ch))
-        .collect();
-    if q_chars.len() > c_lower.len() {
+fn fuzzy_score_unicode_with_scratch(
+    q_chars: &[char],
+    candidate: &str,
+    c_orig: &mut Vec<char>,
+    c_lower: &mut Vec<char>,
+) -> Option<i32> {
+    c_orig.clear();
+    c_orig.extend(candidate.chars());
+    if q_chars.len() > c_orig.len() {
         return None;
     }
+    c_lower.clear();
+    c_lower.extend(
+        c_orig
+            .iter()
+            .map(|&ch| ch.to_lowercase().next().unwrap_or(ch)),
+    );
 
     let mut score: i32 = 0;
     let mut qi = 0usize;
@@ -259,29 +535,58 @@ fn fuzzy_score_unicode(query: &str, candidate: &str) -> Option<i32> {
     Some(score)
 }
 
-fn score_file_candidate(query: &str, title: &str, full_rel_path: &str) -> Option<i32> {
-    let mut best = fuzzy_score(query, title).map(|s| s + 60);
-    if !full_rel_path.is_empty()
-        && full_rel_path != title
-        && let Some(rel_score) = fuzzy_score(query, full_rel_path)
-    {
-        best = Some(best.map_or(rel_score, |b| b.max(rel_score)));
-    }
-    best
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileCandidateRef {
+    OpenTab(usize),
+    Recent(usize),
+    Folder(usize),
 }
 
-fn score_command_candidate(query: &str, label: &str, group_label: &str) -> Option<i32> {
-    let mut best = fuzzy_score(query, label).map(|s| s + 60);
-    if let Some(g) = fuzzy_score(query, group_label) {
-        best = Some(best.map_or(g, |b| b.max(g)));
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScoredFileCandidate {
+    score: i32,
+    tier: u8,
+    order: usize,
+    candidate: FileCandidateRef,
+}
+
+impl ScoredFileCandidate {
+    #[inline]
+    fn cmp_best_first(&self, other: &Self) -> Ordering {
+        other
+            .score
+            .cmp(&self.score)
+            .then_with(|| self.tier.cmp(&other.tier))
+            .then_with(|| self.order.cmp(&other.order))
     }
-    if best.is_none() {
-        let combined = format!("{group_label} {label}");
-        if let Some(comb) = fuzzy_score(query, &combined) {
-            best = Some(comb);
-        }
+}
+
+impl Ord for ScoredFileCandidate {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        // BinaryHeap is a max-heap, so ordering worse candidates as Greater
+        // keeps the worst of the top-K at the root for O(1) rejection and
+        // makes `into_sorted_vec()` return items in exact best-first order.
+        self.cmp_best_first(other)
     }
-    best
+}
+
+impl PartialOrd for ScoredFileCandidate {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[inline]
+fn push_top_k(heap: &mut BinaryHeap<ScoredFileCandidate>, item: ScoredFileCandidate) {
+    if heap.len() < MAX_VISIBLE_RESULTS {
+        heap.push(item);
+    } else if let Some(mut worst) = heap.peek_mut()
+        && item < *worst
+    {
+        *worst = item;
+    }
 }
 
 fn display_dir_for_path(path: &Path, root: Option<&Path>) -> String {
@@ -317,8 +622,12 @@ pub(crate) fn palette_items(
     mode: CommandPaletteMode,
     filter_query: &str,
 ) -> Vec<PaletteItem> {
+    #[cfg(test)]
+    PALETTE_ITEMS_CALLS.with(|calls| calls.set(calls.get() + 1));
+
     let lang = s.appearance.language;
     let query = filter_query.trim();
+    let mut matcher = FuzzyMatcher::new(query);
 
     match mode {
         CommandPaletteMode::Commands => {
@@ -332,7 +641,7 @@ pub(crate) fn palette_items(
                 let score = if query.is_empty() {
                     0
                 } else {
-                    let Some(sc) = score_command_candidate(query, &label, &group_label) else {
+                    let Some(sc) = matcher.score_command_candidate(&label, &group_label) else {
                         continue;
                     };
                     sc
@@ -359,7 +668,8 @@ pub(crate) fn palette_items(
         CommandPaletteMode::Files => {
             let root = s.folder_tree.root.as_deref();
             let mut seen_paths: HashSet<PathBuf> = HashSet::new();
-            let mut scored: Vec<(i32, u8, usize, PaletteItem)> = Vec::new();
+            let mut top_k: BinaryHeap<ScoredFileCandidate> =
+                BinaryHeap::with_capacity(MAX_VISIBLE_RESULTS);
             let mut order = 0usize;
 
             // 1. Open document tabs (always deduplicated first so open tabs activate in-place).
@@ -367,11 +677,6 @@ pub(crate) fn palette_items(
                 let Some(doc) = tab.as_document() else {
                     continue;
                 };
-                let title = tab.title(lang);
-                let subtitle = doc
-                    .path()
-                    .map(|p| display_dir_for_path(p, root))
-                    .unwrap_or_default();
                 if let Some(p) = doc.path() {
                     seen_paths.insert(p.to_path_buf());
                     if p.is_relative()
@@ -386,71 +691,71 @@ pub(crate) fn palette_items(
                 let score = if query.is_empty() {
                     0
                 } else {
+                    let title = tab.title(lang);
+                    let subtitle = doc
+                        .path()
+                        .map(|p| display_dir_for_path(p, root))
+                        .unwrap_or_default();
                     let full_rel = if subtitle.is_empty() {
-                        title.clone()
+                        Cow::Borrowed(title.as_str())
                     } else {
-                        format!("{subtitle}/{title}")
+                        Cow::Owned(format!("{subtitle}/{title}"))
                     };
-                    let Some(sc) = score_file_candidate(query, &title, &full_rel) else {
+                    let Some(sc) = matcher.score_file_candidate(&title, &full_rel) else {
                         continue;
                     };
                     sc + 25
                 };
-                scored.push((
-                    score,
-                    0,
-                    order,
-                    PaletteItem::OpenTab {
-                        tab_idx,
-                        tab_id: tab.id,
-                        title,
-                        subtitle,
-                        is_dirty: doc.is_dirty(),
-                        is_active: tab_idx == s.active,
+                push_top_k(
+                    &mut top_k,
+                    ScoredFileCandidate {
+                        score,
+                        tier: 0,
+                        order,
+                        candidate: FileCandidateRef::OpenTab(tab_idx),
                     },
-                ));
+                );
                 order += 1;
             }
 
             // 2. Recent files (deduplicated against open tabs).
-            for path in &s.recent {
+            for (recent_idx, path) in s.recent.iter().enumerate() {
                 if seen_paths.contains(path) {
                     continue;
                 }
                 seen_paths.insert(path.clone());
-                let title = file_name(path);
-                let subtitle = display_dir_for_path(path, root);
                 let score = if query.is_empty() {
                     0
                 } else {
+                    let title = file_name(path);
+                    let subtitle = display_dir_for_path(path, root);
                     let full_rel = if subtitle.is_empty() {
-                        title.clone()
+                        Cow::Borrowed(title.as_str())
                     } else {
-                        format!("{subtitle}/{title}")
+                        Cow::Owned(format!("{subtitle}/{title}"))
                     };
-                    let Some(sc) = score_file_candidate(query, &title, &full_rel) else {
+                    let Some(sc) = matcher.score_file_candidate(&title, &full_rel) else {
                         continue;
                     };
                     sc + 10
                 };
-                scored.push((
-                    score,
-                    1,
-                    order,
-                    PaletteItem::File {
-                        path: path.clone(),
-                        title,
-                        subtitle,
-                        source: FileItemSource::Recent,
+                push_top_k(
+                    &mut top_k,
+                    ScoredFileCandidate {
+                        score,
+                        tier: 1,
+                        order,
+                        candidate: FileCandidateRef::Recent(recent_idx),
                     },
-                ));
+                );
                 order += 1;
             }
 
             // 3. Recursively indexed folder files (deduplicated against open tabs & recent).
             // Folder entries are already unique from scan_recursive_files, so avoid inserting
             // every entry into `seen_paths` on the hot filtering path.
-            for entry in s.folder_tree.indexed_files() {
+            let indexed_files = s.folder_tree.indexed_files();
+            for (folder_idx, entry) in indexed_files.iter().enumerate() {
                 if !seen_paths.is_empty()
                     && (seen_paths.contains(&entry.path)
                         || entry
@@ -461,52 +766,79 @@ pub(crate) fn palette_items(
                     continue;
                 }
                 if query.is_empty() {
-                    if scored.len() >= MAX_VISIBLE_RESULTS {
+                    if top_k.len() >= MAX_VISIBLE_RESULTS {
                         break;
                     }
-                    let subtitle = relative_dir_from_rel_path(&entry.relative_path);
-                    scored.push((
-                        0,
-                        2,
-                        order,
-                        PaletteItem::File {
-                            path: entry.path.clone(),
-                            title: entry.file_name.clone(),
-                            subtitle: subtitle.to_owned(),
-                            source: FileItemSource::Folder,
+                    push_top_k(
+                        &mut top_k,
+                        ScoredFileCandidate {
+                            score: 0,
+                            tier: 2,
+                            order,
+                            candidate: FileCandidateRef::Folder(folder_idx),
                         },
-                    ));
+                    );
                     order += 1;
                 } else if let Some(sc) =
-                    score_file_candidate(query, &entry.file_name, &entry.relative_path)
+                    matcher.score_file_candidate(&entry.file_name, &entry.relative_path)
                 {
-                    let subtitle = relative_dir_from_rel_path(&entry.relative_path);
-                    scored.push((
-                        sc,
-                        2,
-                        order,
-                        PaletteItem::File {
-                            path: entry.path.clone(),
-                            title: entry.file_name.clone(),
-                            subtitle: subtitle.to_owned(),
-                            source: FileItemSource::Folder,
+                    push_top_k(
+                        &mut top_k,
+                        ScoredFileCandidate {
+                            score: sc,
+                            tier: 2,
+                            order,
+                            candidate: FileCandidateRef::Folder(folder_idx),
                         },
-                    ));
+                    );
                     order += 1;
                 }
             }
 
-            if !query.is_empty() {
-                scored.sort_by(|a, b| {
-                    b.0.cmp(&a.0)
-                        .then_with(|| a.1.cmp(&b.1))
-                        .then_with(|| a.2.cmp(&b.2))
-                });
-            }
-            scored
+            // Materialize strings and paths only for the top-K winners.
+            top_k
+                .into_sorted_vec()
                 .into_iter()
-                .take(MAX_VISIBLE_RESULTS)
-                .map(|(_, _, _, item)| item)
+                .filter_map(|winner| match winner.candidate {
+                    FileCandidateRef::OpenTab(tab_idx) => {
+                        let tab = s.tabs.get(tab_idx)?;
+                        let doc = tab.as_document()?;
+                        let title = tab.title(lang);
+                        let subtitle = doc
+                            .path()
+                            .map(|p| display_dir_for_path(p, root))
+                            .unwrap_or_default();
+                        Some(PaletteItem::OpenTab {
+                            tab_idx,
+                            tab_id: tab.id,
+                            title,
+                            subtitle,
+                            is_dirty: doc.is_dirty(),
+                            is_active: tab_idx == s.active,
+                        })
+                    }
+                    FileCandidateRef::Recent(recent_idx) => {
+                        let path = s.recent.get(recent_idx)?;
+                        let title = file_name(path);
+                        let subtitle = display_dir_for_path(path, root);
+                        Some(PaletteItem::File {
+                            path: path.clone(),
+                            title,
+                            subtitle,
+                            source: FileItemSource::Recent,
+                        })
+                    }
+                    FileCandidateRef::Folder(folder_idx) => {
+                        let entry = indexed_files.get(folder_idx)?;
+                        let subtitle = relative_dir_from_rel_path(&entry.relative_path);
+                        Some(PaletteItem::File {
+                            path: entry.path.clone(),
+                            title: entry.file_name.clone(),
+                            subtitle: subtitle.to_owned(),
+                            source: FileItemSource::Folder,
+                        })
+                    }
+                })
                 .collect()
         }
     }
@@ -537,16 +869,18 @@ pub(crate) fn execute_palette_item(s: &mut State, item: PaletteItem, tx: &mut Tx
                 if let Some(palette) = &mut s.command_palette {
                     palette.set_mode(CommandPaletteMode::Files);
                     palette.query.focused = true;
+                    s.ensure_recursive_file_index();
+                    s.refresh_command_palette_cache();
                 } else {
                     s.open_command_palette(CommandPaletteMode::Files, tx);
                 }
-                s.ensure_recursive_file_index();
                 tx.focus("command-palette-input", false);
             }
             ShortcutAction::CommandPalette => {
                 if let Some(palette) = &mut s.command_palette {
                     palette.set_mode(CommandPaletteMode::Commands);
                     palette.query.focused = true;
+                    s.refresh_command_palette_cache();
                 } else {
                     s.open_command_palette(CommandPaletteMode::Commands, tx);
                 }
@@ -601,7 +935,13 @@ pub(crate) fn command_palette_overlay(
     let t = strings(lang);
     let c = &k.c;
     let mode = palette.mode();
-    let items = palette_items(s, mode, palette.filter_query());
+    let filter_query = palette.filter_query();
+    let items: Cow<'_, [PaletteItem]> =
+        if let Some(cached) = palette.cached_items_if_valid(s, mode, filter_query) {
+            Cow::Borrowed(cached)
+        } else {
+            Cow::Owned(palette_items(s, mode, filter_query))
+        };
     let selected = if items.is_empty() {
         0
     } else {
@@ -650,55 +990,61 @@ pub(crate) fn command_palette_overlay(
         }
     })
     .on_input_change(|s: &mut State, _| {
-        if let Some(palette) = &mut s.command_palette {
+        let is_files_mode = if let Some(palette) = &mut s.command_palette {
             palette.selected = 0;
-            if palette.mode() == CommandPaletteMode::Files {
-                s.ensure_recursive_file_index();
-            }
+            palette.mode() == CommandPaletteMode::Files
+        } else {
+            false
+        };
+        if is_files_mode {
+            s.ensure_recursive_file_index();
         }
+        s.refresh_command_palette_cache();
     })
     .on_input_key(|s: &mut State, ev, tx| {
         if ev.key == Key::Tab && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
-            if let Some(palette) = &mut s.command_palette {
+            let is_files_mode = if let Some(palette) = &mut s.command_palette {
                 palette.toggle_mode();
-                if palette.mode() == CommandPaletteMode::Files {
-                    s.ensure_recursive_file_index();
-                }
+                palette.mode() == CommandPaletteMode::Files
+            } else {
+                false
+            };
+            if is_files_mode {
+                s.ensure_recursive_file_index();
             }
+            s.refresh_command_palette_cache();
             return true;
         }
         if ev.key == Key::Escape {
             s.dismiss_command_palette(tx);
             return true;
         }
-        let items = s
-            .command_palette
-            .as_ref()
-            .map(|p| palette_items(s, p.mode(), p.filter_query()))
-            .unwrap_or_default();
-        let count = items.len();
         match ev.key {
             Key::Down => {
-                if count > 0
-                    && let Some(palette) = &mut s.command_palette
-                {
-                    palette.selected = (palette.selected + 1) % count;
-                    let key = items[palette.selected].row_key();
-                    tx.scroll_into_view_in("command-palette-list", key);
+                s.ensure_command_palette_cache_valid();
+                if let Some(palette) = &mut s.command_palette {
+                    let count = palette.cached_items.len();
+                    if count > 0 {
+                        palette.selected = (palette.selected + 1) % count;
+                        let key = palette.cached_items[palette.selected].row_key();
+                        tx.scroll_into_view_in("command-palette-list", key);
+                    }
                 }
                 true
             }
             Key::Up => {
-                if count > 0
-                    && let Some(palette) = &mut s.command_palette
-                {
-                    palette.selected = if palette.selected == 0 {
-                        count - 1
-                    } else {
-                        palette.selected - 1
-                    };
-                    let key = items[palette.selected].row_key();
-                    tx.scroll_into_view_in("command-palette-list", key);
+                s.ensure_command_palette_cache_valid();
+                if let Some(palette) = &mut s.command_palette {
+                    let count = palette.cached_items.len();
+                    if count > 0 {
+                        palette.selected = if palette.selected == 0 {
+                            count - 1
+                        } else {
+                            palette.selected - 1
+                        };
+                        let key = palette.cached_items[palette.selected].row_key();
+                        tx.scroll_into_view_in("command-palette-list", key);
+                    }
                 }
                 true
             }
@@ -706,12 +1052,12 @@ pub(crate) fn command_palette_overlay(
         }
     })
     .on_submit(|s: &mut State, tx| {
+        s.ensure_command_palette_cache_valid();
         let picked = s.command_palette.as_ref().and_then(|p| {
-            let list = palette_items(s, p.mode(), p.filter_query());
-            if list.is_empty() {
+            if p.cached_items.is_empty() {
                 None
             } else {
-                Some(list[p.selected.min(list.len() - 1)].clone())
+                Some(p.cached_items[p.selected.min(p.cached_items.len() - 1)].clone())
             }
         });
         if let Some(item) = picked {
@@ -753,6 +1099,7 @@ pub(crate) fn command_palette_overlay(
                 if target_mode == CommandPaletteMode::Files {
                     s.ensure_recursive_file_index();
                 }
+                s.refresh_command_palette_cache();
                 tx.focus("command-palette-input", false);
             },
         )
@@ -1407,5 +1754,486 @@ mod tests {
             rt.state.command_palette.is_none(),
             "mod+p must not open palette while settings dialog is open"
         );
+    }
+
+    fn reset_palette_items_call_count() {
+        PALETTE_ITEMS_CALLS.with(|calls| calls.set(0));
+    }
+
+    fn palette_items_call_count() -> usize {
+        PALETTE_ITEMS_CALLS.with(std::cell::Cell::get)
+    }
+
+    /// Reference implementation matching the pre-optimization full-clone + full-sort path.
+    fn palette_items_baseline_full_sort(s: &State, filter_query: &str) -> Vec<PaletteItem> {
+        let lang = s.appearance.language;
+        let query = filter_query.trim();
+        let root = s.folder_tree.root.as_deref();
+        let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+        let mut scored: Vec<(i32, u8, usize, PaletteItem)> = Vec::new();
+        let mut order = 0usize;
+
+        let score_file = |title: &str, full_rel_path: &str| -> Option<i32> {
+            let mut best = fuzzy_score(query, title).map(|sc| sc + 60);
+            if !full_rel_path.is_empty()
+                && full_rel_path != title
+                && let Some(rel_score) = fuzzy_score(query, full_rel_path)
+            {
+                best = Some(best.map_or(rel_score, |b| b.max(rel_score)));
+            }
+            best
+        };
+
+        for (tab_idx, tab) in s.tabs.iter().enumerate() {
+            let Some(doc) = tab.as_document() else {
+                continue;
+            };
+            let title = tab.title(lang);
+            let subtitle = doc
+                .path()
+                .map(|p| display_dir_for_path(p, root))
+                .unwrap_or_default();
+            if let Some(p) = doc.path() {
+                seen_paths.insert(p.to_path_buf());
+                if p.is_relative()
+                    && let Some(r) = root
+                {
+                    seen_paths.insert(r.join(p));
+                }
+            }
+            if let Some(cp) = doc.canonical_path() {
+                seen_paths.insert(cp.to_path_buf());
+            }
+            let score = if query.is_empty() {
+                0
+            } else {
+                let full_rel = if subtitle.is_empty() {
+                    title.clone()
+                } else {
+                    format!("{subtitle}/{title}")
+                };
+                let Some(sc) = score_file(&title, &full_rel) else {
+                    continue;
+                };
+                sc + 25
+            };
+            scored.push((
+                score,
+                0,
+                order,
+                PaletteItem::OpenTab {
+                    tab_idx,
+                    tab_id: tab.id,
+                    title,
+                    subtitle,
+                    is_dirty: doc.is_dirty(),
+                    is_active: tab_idx == s.active,
+                },
+            ));
+            order += 1;
+        }
+
+        for path in &s.recent {
+            if seen_paths.contains(path) {
+                continue;
+            }
+            seen_paths.insert(path.clone());
+            let title = file_name(path);
+            let subtitle = display_dir_for_path(path, root);
+            let score = if query.is_empty() {
+                0
+            } else {
+                let full_rel = if subtitle.is_empty() {
+                    title.clone()
+                } else {
+                    format!("{subtitle}/{title}")
+                };
+                let Some(sc) = score_file(&title, &full_rel) else {
+                    continue;
+                };
+                sc + 10
+            };
+            scored.push((
+                score,
+                1,
+                order,
+                PaletteItem::File {
+                    path: path.clone(),
+                    title,
+                    subtitle,
+                    source: FileItemSource::Recent,
+                },
+            ));
+            order += 1;
+        }
+
+        for entry in s.folder_tree.indexed_files() {
+            if !seen_paths.is_empty()
+                && (seen_paths.contains(&entry.path)
+                    || entry
+                        .canonical_path
+                        .as_ref()
+                        .is_some_and(|cp| seen_paths.contains(cp)))
+            {
+                continue;
+            }
+            if query.is_empty() {
+                if scored.len() >= MAX_VISIBLE_RESULTS {
+                    break;
+                }
+                let subtitle = relative_dir_from_rel_path(&entry.relative_path);
+                scored.push((
+                    0,
+                    2,
+                    order,
+                    PaletteItem::File {
+                        path: entry.path.clone(),
+                        title: entry.file_name.clone(),
+                        subtitle: subtitle.to_owned(),
+                        source: FileItemSource::Folder,
+                    },
+                ));
+                order += 1;
+            } else if let Some(sc) = score_file(&entry.file_name, &entry.relative_path) {
+                let subtitle = relative_dir_from_rel_path(&entry.relative_path);
+                scored.push((
+                    sc,
+                    2,
+                    order,
+                    PaletteItem::File {
+                        path: entry.path.clone(),
+                        title: entry.file_name.clone(),
+                        subtitle: subtitle.to_owned(),
+                        source: FileItemSource::Folder,
+                    },
+                ));
+                order += 1;
+            }
+        }
+
+        if !query.is_empty() {
+            scored.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+        }
+        scored
+            .into_iter()
+            .take(MAX_VISIBLE_RESULTS)
+            .map(|(_, _, _, item)| item)
+            .collect()
+    }
+
+    fn make_indexed_workspace_state(count: usize, unicode: bool) -> State {
+        let mut s = State::default();
+        s.appearance.language = Language::En;
+        let root = PathBuf::from("/workspace");
+        let files: Vec<IndexedFile> = (0..count)
+            .map(|i| {
+                let (rel, name) = if unicode {
+                    let name = format!("笔记_{:04}_Übung.md", i);
+                    let rel = format!("目录_{:02}/子_{:02}/{name}", i / 200, (i / 20) % 10);
+                    (rel, name)
+                } else {
+                    let name = format!("note_{:04}.md", i);
+                    let rel = format!("dir_{:02}/sub_{:02}/{name}", i / 200, (i / 20) % 10);
+                    (rel, name)
+                };
+                IndexedFile {
+                    path: root.join(&rel),
+                    canonical_path: None,
+                    relative_path: rel,
+                    file_name: name,
+                    is_markdown: true,
+                }
+            })
+            .collect();
+        s.folder_tree.root = Some(root.clone());
+        s.folder_tree.file_index = Some(RecursiveFileIndex {
+            root,
+            show_all_files: false,
+            scan_gen: s.folder_tree.scan_gen,
+            loading: false,
+            files,
+            truncated: false,
+        });
+        s
+    }
+
+    #[test]
+    fn palette_bounded_top_k_matches_full_sort_across_ascii_unicode_duplicates_and_ties() {
+        let mut s = make_indexed_workspace_state(300, false);
+        let root = s.folder_tree.root.clone().unwrap();
+
+        // Add Unicode entries and intentionally tied filenames across directories.
+        let extra = s.folder_tree.file_index.as_mut().unwrap();
+        for i in 0..80 {
+            let name = format!("笔记_same_{:02}.md", i % 5);
+            let rel = format!("文档_{:02}/{name}", i);
+            extra.files.push(IndexedFile {
+                path: root.join(&rel),
+                canonical_path: None,
+                relative_path: rel,
+                file_name: name,
+                is_markdown: true,
+            });
+        }
+        for i in 0..80 {
+            let name = "shared_tie.md".to_owned();
+            let rel = format!("tie_{:02}/{name}", i);
+            extra.files.push(IndexedFile {
+                path: root.join(&rel),
+                canonical_path: None,
+                relative_path: rel,
+                file_name: name,
+                is_markdown: true,
+            });
+        }
+
+        // Duplicate paths across open tabs, recent files, and folder index.
+        let open_path = root.join("dir_00/sub_00/note_0005.md");
+        let recent_path = root.join("dir_00/sub_01/note_0025.md");
+        let dup_recent_path = open_path.clone();
+        s.tabs = vec![
+            Tab::document(1, OpenDocument::file("# Open\n".to_owned(), open_path)),
+            Tab::document(
+                2,
+                OpenDocument::new("# Untitled\n".to_owned(), DocumentOrigin::Untitled),
+            ),
+        ];
+        s.active = 0;
+        s.recent = vec![dup_recent_path, recent_path];
+
+        for query in [
+            "",
+            "note",
+            "sub_01/note",
+            "shared_tie",
+            "笔记",
+            "文档_1/笔记",
+            "NO_MATCH_XYZ",
+        ] {
+            let expected = palette_items_baseline_full_sort(&s, query);
+            let actual = palette_items(&s, CommandPaletteMode::Files, query);
+            assert_eq!(
+                actual, expected,
+                "bounded top-K output diverged from full sort for query {query:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn palette_cache_avoids_rescans_on_idle_hover_scroll_navigation_and_submit() {
+        let mut rt = headless_app_runtime();
+        let root = PathBuf::from("/workspace");
+        let open_path = root.join("dir_00/sub_00/note_0000.md");
+        let second_open_path = root.join("dir_00/sub_00/note_0001.md");
+
+        rt.update(|s, _| {
+            let mut ws = make_indexed_workspace_state(200, false);
+            ws.tabs = vec![
+                Tab::document(
+                    1,
+                    OpenDocument::file("# First\n".to_owned(), open_path.clone()),
+                ),
+                Tab::document(
+                    2,
+                    OpenDocument::file("# Second\n".to_owned(), second_open_path.clone()),
+                ),
+            ];
+            ws.active = 0;
+            ws.next_tab_id = 3;
+            s.appearance.language = Language::En;
+            s.tabs = ws.tabs;
+            s.active = ws.active;
+            s.next_tab_id = ws.next_tab_id;
+            s.folder_tree = ws.folder_tree;
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Open Quick Switcher via mod+p (populates cache once).
+        reset_palette_items_call_count();
+        rt.key(cmd_chord_event('p', false));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            palette_items_call_count(),
+            1,
+            "opening palette should compute results once and reuse cache during frame render"
+        );
+
+        // Idle frames (caret blink), pointer hover, and arrow navigation must do 0 scans.
+        reset_palette_items_call_count();
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.pointer_move(640.0, 260.0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(640.0, 310.0);
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Up,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            palette_items_call_count(),
+            0,
+            "idle redraws, hover, and arrow navigation must not invoke palette_items"
+        );
+
+        // Typing a character triggers filtering at most once (0 times in on_input_key).
+        reset_palette_items_call_count();
+        rt.key(KeyEvent {
+            key: Key::Text("n".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            palette_items_call_count(),
+            1,
+            "typing a character should filter at most once and reuse cache on subsequent frames"
+        );
+
+        // Arrow down to select the second open tab and press Enter without rescanning.
+        reset_palette_items_call_count();
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            palette_items_call_count(),
+            0,
+            "arrow navigation and Enter submission must read cached results without rescanning"
+        );
+        assert!(rt.state.command_palette.is_none());
+        assert_eq!(rt.state.active, 1);
+    }
+
+    #[test]
+    fn palette_cache_refreshes_when_background_recursive_index_completes() {
+        let mut s = State::default();
+        s.appearance.language = Language::En;
+        let root = PathBuf::from("/workspace");
+        s.folder_tree.root = Some(root.clone());
+        s.folder_tree.mark_recursive_index_loading();
+
+        let mut tx = Tx::default();
+        s.open_command_palette(CommandPaletteMode::Files, &mut tx);
+        assert!(s.command_palette.as_ref().unwrap().cached_items.is_empty());
+
+        let new_file = IndexedFile {
+            path: root.join("fresh.md"),
+            canonical_path: None,
+            relative_path: "fresh.md".to_owned(),
+            file_name: "fresh.md".to_owned(),
+            is_markdown: true,
+        };
+        let applied = s.folder_tree.apply_recursive_index_result(
+            root,
+            s.folder_tree.show_all_files,
+            s.folder_tree.scan_gen,
+            Ok(crate::folder_tree::RecursiveIndexOutcome {
+                files: vec![new_file],
+                truncated: false,
+            }),
+        );
+        assert!(applied);
+        // Even before explicit refresh, cache key must mismatch so overlay cannot serve stale data.
+        assert!(!s.command_palette.as_ref().unwrap().cache_matches(
+            &s,
+            CommandPaletteMode::Files,
+            ""
+        ));
+
+        s.refresh_command_palette_cache();
+        let cached = &s.command_palette.as_ref().unwrap().cached_items;
+        assert_eq!(cached.len(), 1);
+        assert!(matches!(
+            &cached[0],
+            PaletteItem::File { title, .. } if title == "fresh.md"
+        ));
+    }
+
+    #[test]
+    fn palette_10000_files_bounded_top_k_outperforms_full_clone_and_sort() {
+        let s = make_indexed_workspace_state(MAX_INDEXED_FILES, false);
+        let query = "note";
+
+        // Warm up and verify exact equivalence first.
+        let expected = palette_items_baseline_full_sort(&s, query);
+        let actual = palette_items(&s, CommandPaletteMode::Files, query);
+        assert_eq!(actual.len(), MAX_VISIBLE_RESULTS);
+        assert_eq!(actual, expected);
+
+        let mut best_baseline = std::time::Duration::MAX;
+        let mut best_optimized = std::time::Duration::MAX;
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            let b = palette_items_baseline_full_sort(&s, query);
+            best_baseline = best_baseline.min(t0.elapsed());
+            std::hint::black_box(b);
+
+            let t1 = std::time::Instant::now();
+            let o = palette_items(&s, CommandPaletteMode::Files, query);
+            best_optimized = best_optimized.min(t1.elapsed());
+            std::hint::black_box(o);
+        }
+
+        assert!(
+            best_optimized < best_baseline,
+            "expected bounded top-K ({best_optimized:?}) to outperform full clone+sort ({best_baseline:?}) on {MAX_INDEXED_FILES} files"
+        );
+    }
+
+    #[test]
+    #[ignore = "release performance benchmark (run with cargo test --release -- --ignored --nocapture)"]
+    fn palette_10000_files_release_benchmark_under_16ms() {
+        let ascii_state = make_indexed_workspace_state(MAX_INDEXED_FILES, false);
+        let unicode_state = make_indexed_workspace_state(MAX_INDEXED_FILES, true);
+
+        let t0 = std::time::Instant::now();
+        let baseline_ascii = palette_items_baseline_full_sort(&ascii_state, "note");
+        let baseline_ascii_ms = t0.elapsed();
+
+        let t1 = std::time::Instant::now();
+        let opt_ascii = palette_items(&ascii_state, CommandPaletteMode::Files, "note");
+        let opt_ascii_ms = t1.elapsed();
+        assert_eq!(opt_ascii, baseline_ascii);
+
+        let t2 = std::time::Instant::now();
+        let baseline_uni = palette_items_baseline_full_sort(&unicode_state, "笔记_4");
+        let baseline_uni_ms = t2.elapsed();
+
+        let t3 = std::time::Instant::now();
+        let opt_uni = palette_items(&unicode_state, CommandPaletteMode::Files, "笔记_4");
+        let opt_uni_ms = t3.elapsed();
+        assert_eq!(opt_uni, baseline_uni);
+
+        println!(
+            "10k ASCII: baseline={baseline_ascii_ms:?}, optimized={opt_ascii_ms:?}; 10k Unicode: baseline={baseline_uni_ms:?}, optimized={opt_uni_ms:?}"
+        );
+        assert!(
+            opt_ascii_ms.as_millis() < 16,
+            "10k ASCII query exceeded 16ms frame budget: {opt_ascii_ms:?}"
+        );
+        assert!(
+            opt_uni_ms.as_millis() < 16,
+            "10k Unicode query exceeded 16ms frame budget: {opt_uni_ms:?}"
+        );
+        assert!(opt_ascii_ms < baseline_ascii_ms);
+        assert!(opt_uni_ms < baseline_uni_ms);
     }
 }
