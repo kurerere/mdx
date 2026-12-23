@@ -602,6 +602,7 @@ impl DocumentHistory {
                     headers
                         + rows
                         + table.row_revs.len() * std::mem::size_of::<u64>()
+                        + table.row_ids.len() * std::mem::size_of::<u64>()
                         + table.alignments.len() * std::mem::size_of::<crate::table::TableAlign>()
                 }
                 EditorBlock::Rule { .. } => 0,

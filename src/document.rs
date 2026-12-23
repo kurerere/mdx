@@ -1007,10 +1007,21 @@ pub(crate) struct TableLayoutRects {
 }
 
 impl TableLayoutRects {
+    #[cfg(test)]
     #[inline]
     pub(crate) fn record_cell(&mut self, r: usize, c: usize, rect: [f32; 4]) {
         self.rows.set(r, [rect[1], rect[3]]);
         self.cols.set(c, [rect[0], rect[2]]);
+    }
+
+    #[inline]
+    pub(crate) fn record_row(&mut self, r: usize, bounds: [f32; 2]) {
+        self.rows.set(r, bounds);
+    }
+
+    #[inline]
+    pub(crate) fn record_col(&mut self, c: usize, bounds: [f32; 2]) {
+        self.cols.set(c, bounds);
     }
 
     #[inline]
@@ -1073,6 +1084,7 @@ pub(crate) struct OpenDocument {
     pub(crate) block_rects: HashMap<u64, [f32; 4]>,
     pub(crate) rich_field_doc_rects: HashMap<u64, [f32; 4]>,
     pub(crate) table_cell_doc_rects: HashMap<u64, TableLayoutRects>,
+    pub(crate) table_body_windows: HashMap<u64, (usize, usize)>,
     pub(crate) canvas_y: f32,
     pub(crate) last_prune_canvas_y: Option<f32>,
     pub(crate) block_doc_y: HashMap<u64, f32>,
@@ -1206,6 +1218,7 @@ impl OpenDocument {
             block_rects: HashMap::new(),
             rich_field_doc_rects: HashMap::new(),
             table_cell_doc_rects: HashMap::new(),
+            table_body_windows: HashMap::new(),
             canvas_y: TITLEBAR_HEIGHT + 1.0,
             last_prune_canvas_y: None,
             block_doc_y: HashMap::new(),
@@ -2092,6 +2105,7 @@ impl OpenDocument {
                 self.block_rects.remove(&id);
                 self.rich_field_doc_rects.remove(&id);
                 self.table_cell_doc_rects.remove(&id);
+                self.table_body_windows.remove(&id);
                 self.block_doc_y.remove(&id);
             }
         }
@@ -2123,6 +2137,8 @@ impl OpenDocument {
                 .retain(|id, _| self.blocks.contains_id(*id));
             self.table_cell_doc_rects
                 .retain(|id, _| self.blocks.contains_id(*id));
+            self.table_body_windows
+                .retain(|id, _| self.blocks.contains_id(*id));
             self.block_doc_y
                 .retain(|id, _| self.blocks.contains_id(*id));
         }
@@ -2153,6 +2169,7 @@ impl OpenDocument {
         self.block_rects.clear();
         self.rich_field_doc_rects.clear();
         self.table_cell_doc_rects.clear();
+        self.table_body_windows.clear();
         self.block_doc_y.clear();
         self.last_prune_canvas_y = None;
         if self.mode.shows_preview() {
@@ -4984,6 +5001,7 @@ impl OpenDocument {
             .map(|r| [r[0], r[1] + self.canvas_y, r[2], r[3]])
     }
 
+    #[cfg(test)]
     pub(crate) fn record_table_cell_doc_rect(
         &mut self,
         block_id: u64,
@@ -4995,6 +5013,93 @@ impl OpenDocument {
             .entry(block_id)
             .or_default()
             .record_cell(r, c, rect);
+    }
+
+    pub(crate) fn record_table_row_doc_bounds(
+        &mut self,
+        block_id: u64,
+        r: usize,
+        bounds: [f32; 2],
+    ) {
+        self.table_cell_doc_rects
+            .entry(block_id)
+            .or_default()
+            .record_row(r, bounds);
+    }
+
+    pub(crate) fn record_table_col_bounds(&mut self, block_id: u64, c: usize, bounds: [f32; 2]) {
+        self.table_cell_doc_rects
+            .entry(block_id)
+            .or_default()
+            .record_col(c, bounds);
+    }
+
+    pub(crate) fn sync_table_window_for_block(
+        &mut self,
+        block_id: u64,
+        viewport_h: f32,
+        text_scale: f32,
+    ) -> bool {
+        let Some(&current_window) = self.table_body_windows.get(&block_id) else {
+            return false;
+        };
+        let Some(idx) = self.blocks.position_by_id(block_id) else {
+            self.table_body_windows.remove(&block_id);
+            return false;
+        };
+        let table_top_doc_y = self.block_doc_y.get(&block_id).copied().unwrap_or_else(|| {
+            48.0 + self.cached_row_offsets.get(idx).copied().unwrap_or(0.0)
+                + self.blocks.collapsed_gap_at(idx)
+        });
+        let table_top_window_y = self.canvas_y + table_top_doc_y;
+        let next_window = self
+            .blocks
+            .with_block(idx, self.focused_block, |b| match b {
+                EditorBlock::Table { table, .. }
+                    if table.rows.len() > table::TABLE_VIRTUALIZE_MIN_BODY_ROWS =>
+                {
+                    let win = table::compute_table_body_window(
+                        table,
+                        table_top_window_y,
+                        viewport_h,
+                        text_scale,
+                        760.0,
+                        Some(current_window),
+                    );
+                    Some((win.start_r, win.end_r))
+                }
+                _ => None,
+            })
+            .flatten();
+        match next_window {
+            Some(next) if next != current_window => {
+                self.table_body_windows.insert(block_id, next);
+                true
+            }
+            Some(_) => false,
+            None => {
+                self.table_body_windows.remove(&block_id);
+                false
+            }
+        }
+    }
+
+    pub(crate) fn sync_table_windows_from_scroll(
+        &mut self,
+        viewport_h: f32,
+        text_scale: f32,
+    ) -> bool {
+        if self.table_body_windows.is_empty() {
+            return false;
+        }
+        let ids: Vec<u64> = self.table_body_windows.keys().copied().collect();
+        let mut changed = false;
+        for block_id in ids {
+            if self.sync_table_window_for_block(block_id, viewport_h, text_scale) {
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub(crate) fn sync_table_layout_dims(
@@ -5390,6 +5495,7 @@ impl OpenDocument {
         self.block_rects.clear();
         self.rich_field_doc_rects.clear();
         self.table_cell_doc_rects.clear();
+        self.table_body_windows.clear();
         self.block_doc_y.clear();
         self.last_prune_canvas_y = None;
     }
@@ -5484,12 +5590,19 @@ impl OpenDocument {
                     bottom >= min_y && top <= max_y
                 })
         });
+        let table_cell_doc_rects = &self.table_cell_doc_rects;
+        self.table_body_windows.retain(|&block_id, _| {
+            is_pinned(block_id)
+                || block_rects.contains_key(&block_id)
+                || table_cell_doc_rects.contains_key(&block_id)
+        });
     }
 
     pub(crate) fn evict_block_layout_cache(&mut self, block_id: u64) {
         self.block_rects.remove(&block_id);
         self.rich_field_doc_rects.remove(&block_id);
         self.table_cell_doc_rects.remove(&block_id);
+        self.table_body_windows.remove(&block_id);
         self.block_doc_y.remove(&block_id);
     }
 
