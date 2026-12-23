@@ -14529,7 +14529,7 @@ let c = 3;
             })
             .collect();
         // Verify our mixed test fixture is monotonically ordered.
-        assert!(resolved_ys.windows(2).all(|w| w[0] < w[1]));
+        assert!(resolved_ys.is_sorted_by(|a, b| a < b));
 
         let set_reading_y = |doc: &mut OpenDocument, reading_doc_y: f32| {
             doc.canvas_y =
@@ -27903,7 +27903,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             req_buf.extend_from_slice(&chunk[..n]);
-                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            if req_buf.array_windows().any(|w| w == b"\r\n\r\n") {
                                 break;
                             }
                         }
@@ -34190,13 +34190,13 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                 panel.rect
             );
         }
-        for pair in infos.windows(2) {
-            let gap = pair[1].rect[0] - (pair[0].rect[0] + pair[0].rect[2]);
+        for [prev, next] in infos.array_windows() {
+            let gap = next.rect[0] - (prev.rect[0] + prev.rect[2]);
             assert!(
                 gap >= 3.9,
                 "adjacent files toolbar buttons must have >= 4px gap without overlap, got {gap:.2} ({:?} vs {:?})",
-                pair[0].rect,
-                pair[1].rect
+                prev.rect,
+                next.rect
             );
         }
     }

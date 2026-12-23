@@ -1571,9 +1571,7 @@ mod tests {
                 }
             };
 
-        for pair in boundaries.windows(2) {
-            let s = pair[0];
-            let e = pair[1];
+        for &[s, e] in boundaries.array_windows() {
             if s >= e {
                 continue;
             }

@@ -1327,7 +1327,7 @@ struct InlineMarkCursor<'a> {
 
 impl<'a> InlineMarkCursor<'a> {
     fn new(marks: &'a [rune::MarkRange]) -> Self {
-        let is_sorted = marks.windows(2).all(|w| w[0].start <= w[1].start);
+        let is_sorted = marks.is_sorted_by_key(|m| m.start);
         let sorted_indices = if is_sorted {
             None
         } else {
