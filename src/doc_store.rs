@@ -3560,6 +3560,22 @@ impl BlockStore {
         self.materialize_mut(idx)
     }
 
+    pub(crate) fn into_blocks(self) -> Vec<EditorBlock> {
+        let mut live = self.live_cache.into_inner().entries;
+        self.slots
+            .into_iter()
+            .map(|slot| match slot {
+                BlockSlot::Edited(block) => *block,
+                BlockSlot::Raw(meta) => live
+                    .remove(&meta.id)
+                    .map(|entry| entry.block)
+                    .unwrap_or_else(|| {
+                        materialize_raw_block(&meta, &self.raw_source, &self.ref_map)
+                    }),
+            })
+            .collect()
+    }
+
     pub(crate) fn snapshot_block(&self, idx: usize) -> Option<EditorBlock> {
         self.with_block(idx, None, Clone::clone)
     }
