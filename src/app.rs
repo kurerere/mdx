@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{BufWriter, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+#[cfg(test)]
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use crate::doc_store::{ContentFingerprint, FingerprintSnapshot};
@@ -40,7 +42,9 @@ use crate::ui::outline::*;
 use crate::windows::{
     PRIMARY_WINDOW_KEY, TabTearSession, WindowMeta, WindowSlot, initial_window_meta,
 };
-use crate::worker::{SingleThreadWorker, WorkerFlushHandle, WorkerPolicy, WorkerQueue};
+use crate::worker::{
+    SingleThreadWorker, WorkerContext, WorkerFlushHandle, WorkerPolicy, WorkerQueue,
+};
 use crate::workspace_search::{
     PendingSearchNavigation, WORKSPACE_SEARCH_DEBOUNCE_SECS, WorkspaceSearchJob,
     WorkspaceSearchState, WorkspaceSearchWorker,
@@ -668,6 +672,7 @@ pub(crate) struct SaveConflictDialogState {
 }
 
 impl SaveConflictDialogState {
+    #[cfg(any(debug_assertions, test, feature = "dev-scenes"))]
     pub(crate) fn new(
         tab_id: u64,
         path: PathBuf,
@@ -1365,118 +1370,96 @@ impl StartupRestoreState {
     }
 }
 
-struct StartupRestoreWorkerInner {
-    pending: Option<StartupRestoreJob>,
-    completed: Vec<StartupRestoreResult>,
-    in_flight: bool,
-    shutdown: bool,
-    #[cfg(test)]
-    last_worker_thread_id: Option<std::thread::ThreadId>,
-    #[cfg(test)]
+#[cfg(test)]
+#[derive(Default)]
+struct StartupRestoreTestPauses {
     pause_before_start: bool,
-    #[cfg(test)]
     pause_after_active_tab: bool,
+    released_on_drop: bool,
 }
 
-pub(crate) struct StartupRestoreWorker {
-    shared: Arc<(Mutex<StartupRestoreWorkerInner>, Condvar)>,
-    cancel: Arc<AtomicBool>,
-    worker: Option<std::thread::JoinHandle<()>>,
+#[cfg(test)]
+type StartupRestorePauseState = Arc<(Mutex<StartupRestoreTestPauses>, Condvar)>;
+
+struct StartupRestoreWorkerJob {
+    job: StartupRestoreJob,
+    #[cfg(test)]
+    pauses: StartupRestorePauseState,
 }
 
-impl Default for StartupRestoreWorker {
-    fn default() -> Self {
-        Self::new()
+struct StartupRestorePolicy;
+
+impl WorkerPolicy for StartupRestorePolicy {
+    type Queue = Option<StartupRestoreWorkerJob>;
+    type Job = StartupRestoreWorkerJob;
+    type EnqueueOutput = ();
+    type Result = StartupRestoreResult;
+    type Wake = Option<rune::AppHandle<State>>;
+
+    const THREAD_NAME: &'static str = "mdx-startup-restore";
+    const CLEAR_PENDING_ON_DROP: bool = true;
+
+    fn enqueue(queue: &mut Self::Queue, job: Self::Job) {
+        *queue = Some(job);
     }
+
+    fn execute_with_context(job: Self::Job, ctx: &WorkerContext<'_, Self>) {
+        execute_startup_restore_job(job, ctx);
+    }
+
+    fn wake(wake: Self::Wake) {
+        if let Some(handle) = wake {
+            handle.update_if(|s, tx| s.apply_completed_startup_restore(tx));
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct StartupRestoreWorker {
+    worker: SingleThreadWorker<StartupRestorePolicy>,
+    #[cfg(test)]
+    pauses: StartupRestorePauseState,
 }
 
 impl StartupRestoreWorker {
     pub(crate) fn new() -> Self {
-        Self {
-            shared: Arc::new((
-                Mutex::new(StartupRestoreWorkerInner {
-                    pending: None,
-                    completed: Vec::new(),
-                    in_flight: false,
-                    shutdown: false,
-                    #[cfg(test)]
-                    last_worker_thread_id: None,
-                    #[cfg(test)]
-                    pause_before_start: false,
-                    #[cfg(test)]
-                    pause_after_active_tab: false,
-                }),
-                Condvar::new(),
-            )),
-            cancel: Arc::new(AtomicBool::new(false)),
-            worker: None,
-        }
+        Self::default()
     }
 
     pub(crate) fn enqueue(&mut self, job: StartupRestoreJob) {
-        self.cancel.store(false, Ordering::Relaxed);
-        let mut fallback = None;
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.pending = Some(job);
-            if self.worker.is_none() {
-                let shared = Arc::clone(&self.shared);
-                let cancel = Arc::clone(&self.cancel);
-                match std::thread::Builder::new()
-                    .name("mdx-startup-restore".to_owned())
-                    .spawn(move || startup_restore_worker_loop(shared, cancel))
-                {
-                    Ok(handle) => self.worker = Some(handle),
-                    Err(_) => fallback = inner.pending.take(),
-                }
-            }
-            cvar.notify_all();
-        }
-        if let Some(job) = fallback {
-            execute_startup_restore_job(job, &self.cancel, &self.shared);
-        }
+        self.worker.enqueue(StartupRestoreWorkerJob {
+            job,
+            #[cfg(test)]
+            pauses: Arc::clone(&self.pauses),
+        });
     }
 
     pub(crate) fn drain_completed(&self) -> Vec<StartupRestoreResult> {
-        let mut inner = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut inner.completed)
+        self.worker.drain_completed()
     }
 
     pub(crate) fn has_pending_or_in_flight(&self) -> bool {
-        let inner = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
-        inner.in_flight || inner.pending.is_some()
+        self.worker.has_pending_or_in_flight()
     }
 
     #[cfg(test)]
     pub(crate) fn flush(&self) {
-        if self.worker.is_none() {
-            return;
-        }
-        let (lock, cvar) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while inner.in_flight || inner.pending.is_some() {
-            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-        }
+        self.worker.flush();
     }
 
     #[cfg(test)]
     pub(crate) fn has_worker(&self) -> bool {
-        self.worker.is_some()
+        self.worker.has_worker()
     }
 
     #[cfg(test)]
     pub(crate) fn last_worker_thread_id(&self) -> Option<std::thread::ThreadId> {
-        self.shared
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .last_worker_thread_id
+        self.worker.last_worker_thread_id()
     }
 
     #[cfg(test)]
     pub(crate) fn set_pause_before_start(&self, pause: bool) {
-        let (lock, cvar) = &*self.shared;
+        let (lock, cvar) = &*self.pauses;
         let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
         inner.pause_before_start = pause;
         cvar.notify_all();
@@ -1484,7 +1467,7 @@ impl StartupRestoreWorker {
 
     #[cfg(test)]
     pub(crate) fn set_pause_after_active_tab(&self, pause: bool) {
-        let (lock, cvar) = &*self.shared;
+        let (lock, cvar) = &*self.pauses;
         let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
         inner.pause_after_active_tab = pause;
         cvar.notify_all();
@@ -1492,63 +1475,32 @@ impl StartupRestoreWorker {
 
     #[cfg(test)]
     pub(crate) fn wait_for_completed_results(&self, min_count: usize) {
-        let (lock, cvar) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while inner.completed.len() < min_count && (inner.in_flight || inner.pending.is_some()) {
-            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-        }
+        self.worker.wait_for_completed_results(min_count);
     }
 }
 
+#[cfg(test)]
 impl Drop for StartupRestoreWorker {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.shutdown = true;
-            inner.pending = None;
-            #[cfg(test)]
-            {
-                inner.pause_before_start = false;
-                inner.pause_after_active_tab = false;
-            }
-            cvar.notify_all();
-        }
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
+        let (lock, cvar) = &*self.pauses;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.pause_before_start = false;
+        state.pause_after_active_tab = false;
+        state.released_on_drop = true;
+        cvar.notify_all();
     }
 }
 
-fn startup_restore_worker_loop(
-    shared: Arc<(Mutex<StartupRestoreWorkerInner>, Condvar)>,
-    cancel: Arc<AtomicBool>,
+#[cfg(test)]
+fn wait_while_startup_restore_paused(
+    pauses: &StartupRestorePauseState,
+    is_paused: impl Fn(&StartupRestoreTestPauses) -> bool,
+    ctx: &WorkerContext<'_, StartupRestorePolicy>,
 ) {
-    let (lock, cvar) = &*shared;
-    loop {
-        let job = {
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if let Some(job) = inner.pending.take() {
-                    inner.in_flight = true;
-                    break Some(job);
-                }
-                if inner.shutdown {
-                    break None;
-                }
-                inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-            }
-        };
-        let Some(job) = job else {
-            break;
-        };
-        execute_startup_restore_job(job, &cancel, &shared);
-        {
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.in_flight = false;
-            cvar.notify_all();
-        }
+    let (lock, cvar) = &**pauses;
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while is_paused(&state) && !state.released_on_drop && !ctx.is_cancelled() {
+        state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -1692,35 +1644,22 @@ fn prepare_restored_tab(
 }
 
 fn execute_startup_restore_job(
-    job: StartupRestoreJob,
-    cancel: &AtomicBool,
-    shared: &Arc<(Mutex<StartupRestoreWorkerInner>, Condvar)>,
+    worker_job: StartupRestoreWorkerJob,
+    worker_ctx: &WorkerContext<'_, StartupRestorePolicy>,
 ) {
+    let StartupRestoreWorkerJob {
+        job,
+        #[cfg(test)]
+        pauses,
+    } = worker_job;
     let wake_handle = job.wake_handle.clone();
     let emit = |result: StartupRestoreResult| {
-        {
-            let mut inner = shared.0.lock().unwrap_or_else(|e| e.into_inner());
-            inner.completed.push(result);
-            #[cfg(test)]
-            {
-                inner.last_worker_thread_id = Some(std::thread::current().id());
-            }
-        }
-        shared.1.notify_all();
-        if let Some(handle) = wake_handle.as_ref() {
-            handle.update_if(|s, tx| s.apply_completed_startup_restore(tx));
-        }
+        worker_ctx.emit(result, wake_handle.clone());
     };
 
     #[cfg(test)]
-    {
-        let (lock, cvar) = &**shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while inner.pause_before_start && !inner.shutdown && !cancel.load(Ordering::Relaxed) {
-            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-    if cancel.load(Ordering::Relaxed) {
+    wait_while_startup_restore_paused(&pauses, |p| p.pause_before_start, worker_ctx);
+    if worker_ctx.is_cancelled() {
         return;
     }
 
@@ -1779,16 +1718,11 @@ fn execute_startup_restore_job(
                         tab: prepared,
                     });
                     #[cfg(test)]
-                    {
-                        let (lock, cvar) = &**shared;
-                        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        while inner.pause_after_active_tab
-                            && !inner.shutdown
-                            && !cancel.load(Ordering::Relaxed)
-                        {
-                            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-                        }
-                    }
+                    wait_while_startup_restore_paused(
+                        &pauses,
+                        |p| p.pause_after_active_tab,
+                        worker_ctx,
+                    );
                 } else {
                     if priority_idx == win0.active {
                         primary_restored_active = primary_remaining.len();
@@ -1802,7 +1736,7 @@ fn execute_startup_restore_job(
         };
 
         for (orig_idx, ptab) in win0.tabs.iter().enumerate() {
-            if cancel.load(Ordering::Relaxed) {
+            if worker_ctx.is_cancelled() {
                 return;
             }
             if handled_priority_idx == Some(orig_idx) {
@@ -1828,7 +1762,7 @@ fn execute_startup_restore_job(
         let mut tabs: Vec<PreparedRestoredTab> = Vec::new();
         let mut restored_active: usize = 0;
         for (orig_idx, ptab) in win.tabs.iter().enumerate() {
-            if cancel.load(Ordering::Relaxed) {
+            if worker_ctx.is_cancelled() {
                 return;
             }
             if let Some(prepared) = prepare_restored_tab(
@@ -1855,7 +1789,7 @@ fn execute_startup_restore_job(
         }
     }
 
-    if cancel.load(Ordering::Relaxed) {
+    if worker_ctx.is_cancelled() {
         return;
     }
 

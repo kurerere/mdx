@@ -3,8 +3,8 @@ use std::ffi::OsString;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use pulldown_cmark::{CodeBlockKind, CowStr, Event, HeadingLevel, Parser, Tag, TagEnd, html};
@@ -19,6 +19,7 @@ use crate::rich_md::{AlertKind, markdown_options};
 use crate::selection::sanitize_html_link_href;
 use crate::settings::{DEFAULT_BASE_FONT, DEFAULT_CODE_FONT, ThemePreset};
 use crate::ui::PROSE_MAX_WIDTH;
+use crate::worker::{SingleThreadWorker, WorkerPolicy};
 
 const PDF_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
 const PDF_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -1773,134 +1774,35 @@ pub(crate) struct ExportResult {
     pub(crate) css_fallback: Option<ExportCssFallback>,
 }
 
-struct ExportWorkerInner {
-    pending: VecDeque<ExportJob>,
-    completed: VecDeque<ExportResult>,
-    in_flight: bool,
-    shutdown: bool,
-    #[cfg(test)]
-    jobs_completed: usize,
-    #[cfg(test)]
-    last_worker_thread_id: Option<std::thread::ThreadId>,
-}
+pub(crate) struct ExportPolicy;
 
-pub(crate) struct ExportWorker {
-    shared: Arc<(Mutex<ExportWorkerInner>, Condvar)>,
-    worker: Option<std::thread::JoinHandle<()>>,
-}
+impl WorkerPolicy for ExportPolicy {
+    type Queue = VecDeque<ExportJob>;
+    type Job = ExportJob;
+    type EnqueueOutput = ();
+    type Result = ExportResult;
+    type Wake = Option<rune::AppHandle<State>>;
 
-impl Default for ExportWorker {
-    fn default() -> Self {
-        Self::new()
+    const THREAD_NAME: &'static str = "mdx-export";
+    const CLEAR_PENDING_ON_DROP: bool = false;
+    const WAKE_ON_FALLBACK: bool = true;
+
+    fn enqueue(queue: &mut Self::Queue, job: Self::Job) {
+        queue.push_back(job);
     }
-}
 
-impl ExportWorker {
-    pub(crate) fn new() -> Self {
-        Self {
-            shared: Arc::new((
-                Mutex::new(ExportWorkerInner {
-                    pending: VecDeque::new(),
-                    completed: VecDeque::new(),
-                    in_flight: false,
-                    shutdown: false,
-                    #[cfg(test)]
-                    jobs_completed: 0,
-                    #[cfg(test)]
-                    last_worker_thread_id: None,
-                }),
-                Condvar::new(),
-            )),
-            worker: None,
+    fn execute(job: Self::Job) -> Option<(Self::Result, Self::Wake)> {
+        Some(execute_export_job(job))
+    }
+
+    fn wake(wake: Self::Wake) {
+        if let Some(handle) = wake {
+            handle.update_if(|s, tx| s.apply_completed_exports(tx));
         }
-    }
-
-    pub(crate) fn enqueue(&mut self, job: ExportJob) {
-        let mut fallback = None;
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.pending.push_back(job);
-
-            if self.worker.is_none() {
-                let shared = Arc::clone(&self.shared);
-                match std::thread::Builder::new()
-                    .name("mdx-export".to_owned())
-                    .spawn(move || export_worker_loop(shared))
-                {
-                    Ok(handle) => {
-                        self.worker = Some(handle);
-                    }
-                    Err(_) => {
-                        fallback = inner.pending.pop_front();
-                    }
-                }
-            }
-            cvar.notify_all();
-        }
-
-        if let Some(job) = fallback {
-            let (result, wake_handle) = execute_export_job(job);
-            {
-                let (lock, cvar) = &*self.shared;
-                let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-                inner.completed.push_back(result);
-                #[cfg(test)]
-                {
-                    inner.jobs_completed += 1;
-                }
-                cvar.notify_all();
-            }
-            if let Some(handle) = wake_handle {
-                handle.update_if(|s, tx| s.apply_completed_exports(tx));
-            }
-        }
-    }
-
-    pub(crate) fn drain_completed(&mut self) -> Vec<ExportResult> {
-        let (lock, _) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        inner.completed.drain(..).collect()
-    }
-
-    pub(crate) fn has_pending_or_in_flight(&self) -> bool {
-        let (lock, _) = &*self.shared;
-        let inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        inner.in_flight || !inner.pending.is_empty()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn flush(&self) {
-        let (lock, cvar) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while inner.in_flight || !inner.pending.is_empty() {
-            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn last_worker_thread_id(&self) -> Option<std::thread::ThreadId> {
-        let (lock, _) = &*self.shared;
-        lock.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .last_worker_thread_id
     }
 }
 
-impl Drop for ExportWorker {
-    fn drop(&mut self) {
-        let Some(handle) = self.worker.take() else {
-            return;
-        };
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.shutdown = true;
-            cvar.notify_all();
-        }
-        let _ = handle.join();
-    }
-}
+pub(crate) type ExportWorker = SingleThreadWorker<ExportPolicy>;
 
 fn execute_export_job(job: ExportJob) -> (ExportResult, Option<rune::AppHandle<State>>) {
     let ExportJob {
@@ -1984,45 +1886,6 @@ fn execute_export_job(job: ExportJob) -> (ExportResult, Option<rune::AppHandle<S
         },
         wake_handle,
     )
-}
-
-fn export_worker_loop(shared: Arc<(Mutex<ExportWorkerInner>, Condvar)>) {
-    let (lock, cvar) = &*shared;
-    loop {
-        let job = {
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if let Some(job) = inner.pending.pop_front() {
-                    inner.in_flight = true;
-                    break Some(job);
-                }
-                if inner.shutdown {
-                    break None;
-                }
-                inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-            }
-        };
-        let Some(job) = job else {
-            break;
-        };
-        let (result, wake_handle) = execute_export_job(job);
-        {
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.completed.push_back(result);
-            inner.in_flight = false;
-            #[cfg(test)]
-            {
-                inner.jobs_completed += 1;
-                inner.last_worker_thread_id = Some(std::thread::current().id());
-            }
-            if inner.pending.is_empty() {
-                cvar.notify_all();
-            }
-        }
-        if let Some(handle) = wake_handle {
-            handle.update_if(|s, tx| s.apply_completed_exports(tx));
-        }
-    }
 }
 
 #[cfg(test)]

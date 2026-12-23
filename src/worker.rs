@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 #[cfg(test)]
 use std::time::Duration;
@@ -49,7 +50,7 @@ impl<K: Ord + Send + 'static, Job: Send + 'static> WorkerQueue<Job> for BTreeMap
     }
 }
 
-pub(crate) trait WorkerPolicy: 'static {
+pub(crate) trait WorkerPolicy: Sized + 'static {
     type Queue: WorkerQueue<Self::Job>;
     type Job: Send + 'static;
     type EnqueueOutput;
@@ -61,11 +62,41 @@ pub(crate) trait WorkerPolicy: 'static {
     const WAKE_ON_FALLBACK: bool = true;
 
     fn enqueue(queue: &mut Self::Queue, job: Self::Job) -> Self::EnqueueOutput;
-    fn execute(job: Self::Job) -> Option<(Self::Result, Self::Wake)>;
+    fn execute(_job: Self::Job) -> Option<(Self::Result, Self::Wake)> {
+        unreachable!("WorkerPolicy must implement execute or execute_with_context")
+    }
+    fn execute_with_context(job: Self::Job, ctx: &WorkerContext<'_, Self>) {
+        if let Some((result, wake)) = Self::execute(job) {
+            ctx.emit(result, wake);
+        }
+    }
     fn should_record_result(_queue: &Self::Queue, _result: &Self::Result) -> bool {
         true
     }
     fn wake(_wake: Self::Wake) {}
+}
+
+pub(crate) struct WorkerContext<'a, P: WorkerPolicy> {
+    shared: &'a SharedWorker<P>,
+    cancel: &'a AtomicBool,
+    is_fallback: bool,
+}
+
+impl<P: WorkerPolicy> WorkerContext<'_, P> {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn emit(&self, result: P::Result, wake: P::Wake) {
+        {
+            let mut inner = lock(&self.shared.0);
+            inner.record_result(result);
+        }
+        self.shared.1.notify_all();
+        if !self.is_fallback || P::WAKE_ON_FALLBACK {
+            P::wake(wake);
+        }
+    }
 }
 
 struct WorkerInner<P: WorkerPolicy> {
@@ -119,6 +150,7 @@ impl<P: WorkerPolicy> WorkerFlushHandle<P> {
 
 pub(crate) struct SingleThreadWorker<P: WorkerPolicy> {
     shared: SharedWorker<P>,
+    cancel: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
     #[cfg(test)]
     force_spawn_failure: bool,
@@ -146,6 +178,7 @@ impl<P: WorkerPolicy> SingleThreadWorker<P> {
         };
         Self {
             shared: Arc::new((Mutex::new(inner), Condvar::new())),
+            cancel: Arc::new(AtomicBool::new(false)),
             worker: None,
             #[cfg(test)]
             force_spawn_failure: false,
@@ -153,12 +186,14 @@ impl<P: WorkerPolicy> SingleThreadWorker<P> {
     }
 
     pub(crate) fn enqueue(&mut self, job: P::Job) -> P::EnqueueOutput {
+        self.cancel.store(false, Ordering::Relaxed);
         let mut fallback = None;
         let output = {
             let mut inner = lock(&self.shared.0);
             let output = P::enqueue(&mut inner.pending, job);
             if self.worker.is_none() {
                 let shared = Arc::clone(&self.shared);
+                let cancel = Arc::clone(&self.cancel);
                 #[cfg(test)]
                 let fail = self.force_spawn_failure;
                 #[cfg(not(test))]
@@ -168,7 +203,7 @@ impl<P: WorkerPolicy> SingleThreadWorker<P> {
                 } else {
                     std::thread::Builder::new()
                         .name(P::THREAD_NAME.to_owned())
-                        .spawn(move || worker_loop(shared))
+                        .spawn(move || worker_loop(shared, cancel))
                 };
                 match spawned {
                     Ok(handle) => self.worker = Some(handle),
@@ -178,14 +213,13 @@ impl<P: WorkerPolicy> SingleThreadWorker<P> {
             self.shared.1.notify_all();
             output
         };
-        if let Some(job) = fallback
-            && let Some((result, wake)) = P::execute(job)
-        {
-            lock(&self.shared.0).record_result(result);
-            self.shared.1.notify_all();
-            if P::WAKE_ON_FALLBACK {
-                P::wake(wake);
-            }
+        if let Some(job) = fallback {
+            let ctx = WorkerContext {
+                shared: &self.shared,
+                cancel: &self.cancel,
+                is_fallback: true,
+            };
+            P::execute_with_context(job, &ctx);
         }
         output
     }
@@ -227,9 +261,16 @@ impl<P: WorkerPolicy> SingleThreadWorker<P> {
     pub(crate) fn set_force_spawn_failure(&mut self, fail: bool) {
         self.force_spawn_failure = fail;
     }
+    #[cfg(test)]
+    pub(crate) fn wait_for_completed_results(&self, min_count: usize) {
+        let mut inner = lock(&self.shared.0);
+        while inner.completed.len() < min_count && (inner.in_flight || !inner.pending.is_empty()) {
+            inner = self.shared.1.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
-fn worker_loop<P: WorkerPolicy>(shared: SharedWorker<P>) {
+fn worker_loop<P: WorkerPolicy>(shared: SharedWorker<P>, cancel: Arc<AtomicBool>) {
     loop {
         #[cfg(test)]
         let mut delay: Option<Duration> = None;
@@ -257,27 +298,25 @@ fn worker_loop<P: WorkerPolicy>(shared: SharedWorker<P>) {
         if let Some(delay) = delay {
             std::thread::sleep(delay);
         }
-        let completed = P::execute(job);
-        let wake = {
+        let ctx = WorkerContext {
+            shared: &shared,
+            cancel: &cancel,
+            is_fallback: false,
+        };
+        P::execute_with_context(job, &ctx);
+        {
             let mut inner = lock(&shared.0);
-            let wake = completed.map(|(result, wake)| {
-                inner.record_result(result);
-                wake
-            });
             inner.in_flight = false;
             if inner.pending.is_empty() {
                 shared.1.notify_all();
             }
-            wake
-        };
-        if let Some(wake) = wake {
-            P::wake(wake);
         }
     }
 }
 
 impl<P: WorkerPolicy> Drop for SingleThreadWorker<P> {
     fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
         let Some(handle) = self.worker.take() else {
             return;
         };
@@ -300,7 +339,7 @@ mod tests {
     use std::sync::{Arc, Barrier, Mutex};
     use std::time::Duration;
 
-    use super::{SingleThreadWorker, WorkerPolicy};
+    use super::{SingleThreadWorker, WorkerContext, WorkerPolicy};
 
     type TestJob = Box<dyn FnOnce() -> Option<(usize, Option<Arc<AtomicUsize>>)> + Send>;
     struct TestPolicy<const CLEAR: bool, const WAKE_FALLBACK: bool>;
@@ -420,5 +459,75 @@ mod tests {
         poisoned.enqueue(Box::new(|| Some((99, None))));
         poisoned.flush();
         assert!(poisoned.drain_completed() == vec![99] && poisoned.jobs_completed() == 1);
+    }
+
+    type StreamJob = Box<dyn FnOnce(&WorkerContext<'_, StreamPolicy>) + Send>;
+    struct StreamPolicy;
+
+    impl WorkerPolicy for StreamPolicy {
+        type Queue = Option<StreamJob>;
+        type Job = StreamJob;
+        type EnqueueOutput = ();
+        type Result = usize;
+        type Wake = Option<Arc<AtomicUsize>>;
+        const THREAD_NAME: &'static str = "mdx-stream-test-worker";
+        const CLEAR_PENDING_ON_DROP: bool = true;
+
+        fn enqueue(q: &mut Self::Queue, job: Self::Job) {
+            *q = Some(job);
+        }
+        fn execute_with_context(job: Self::Job, ctx: &WorkerContext<'_, Self>) {
+            job(ctx);
+        }
+        fn wake(wake: Self::Wake) {
+            if let Some(c) = wake {
+                c.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_emit_and_cooperative_cancellation() {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(Barrier::new(2));
+        let (w1, r1) = (wakes.clone(), release.clone());
+        let mut worker = SingleThreadWorker::<StreamPolicy>::new();
+        worker.enqueue(Box::new(move |ctx| {
+            assert!(!ctx.is_cancelled());
+            ctx.emit(10, Some(w1.clone()));
+            r1.wait();
+            if !ctx.is_cancelled() {
+                ctx.emit(20, Some(w1));
+            }
+        }));
+        worker.wait_for_completed_results(1);
+        let first_batch = worker.drain_completed();
+        for _ in 0..100 {
+            if wakes.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let first_wakes = wakes.load(Ordering::SeqCst);
+        release.wait();
+        assert_eq!(first_batch, vec![10]);
+        assert_eq!(first_wakes, 1);
+        worker.flush();
+        assert_eq!(worker.drain_completed(), vec![20]);
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+
+        let started = Arc::new(Barrier::new(2));
+        let observed_cancel = Arc::new(AtomicUsize::new(0));
+        let (s2, oc2) = (started.clone(), observed_cancel.clone());
+        worker.enqueue(Box::new(move |ctx| {
+            s2.wait();
+            while !ctx.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            oc2.fetch_add(1, Ordering::SeqCst);
+        }));
+        started.wait();
+        drop(worker);
+        assert_eq!(observed_cancel.load(Ordering::SeqCst), 1);
     }
 }

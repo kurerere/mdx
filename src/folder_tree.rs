@@ -3,12 +3,13 @@ use std::ffi::{OsStr, OsString};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 
 use crate::app::State;
 use crate::wikilink::WorkspaceLinkIndex;
+use crate::worker::{SingleThreadWorker, WorkerPolicy};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -978,172 +979,119 @@ enum WorkerResult {
     RecursiveIndex(RecursiveIndexResult),
 }
 
-struct FolderScanWorkerInner {
-    pending: VecDeque<WorkerJob>,
-    completed: VecDeque<FolderScanResult>,
-    completed_indices: VecDeque<RecursiveIndexResult>,
-    in_flight: bool,
-    shutdown: bool,
-    #[cfg(test)]
-    jobs_completed: usize,
-    #[cfg(test)]
-    last_worker_thread_id: Option<std::thread::ThreadId>,
-}
+struct FolderScanPolicy;
 
-pub(crate) struct FolderScanWorker {
-    shared: Arc<(Mutex<FolderScanWorkerInner>, Condvar)>,
-    worker: Option<std::thread::JoinHandle<()>>,
-}
+impl WorkerPolicy for FolderScanPolicy {
+    type Queue = VecDeque<WorkerJob>;
+    type Job = WorkerJob;
+    type EnqueueOutput = ();
+    type Result = WorkerResult;
+    type Wake = Option<rune::AppHandle<State>>;
 
-impl Default for FolderScanWorker {
-    fn default() -> Self {
-        Self::new()
+    const THREAD_NAME: &'static str = "mdx-folder-scan";
+    const CLEAR_PENDING_ON_DROP: bool = true;
+
+    fn enqueue(queue: &mut Self::Queue, job: Self::Job) {
+        // Deduplicate identical pending scan jobs.
+        match &job {
+            WorkerJob::SingleDir(dir_job) => {
+                queue.retain(|existing| {
+                    !matches!(
+                        existing,
+                        WorkerJob::SingleDir(other)
+                            if other.window_key == dir_job.window_key
+                                && other.dir == dir_job.dir
+                                && other.scan_gen == dir_job.scan_gen
+                    )
+                });
+            }
+            WorkerJob::RecursiveIndex(idx_job) => {
+                queue.retain(|existing| {
+                    !matches!(
+                        existing,
+                        WorkerJob::RecursiveIndex(other)
+                            if other.window_key == idx_job.window_key
+                                && other.root == idx_job.root
+                                && other.show_all_files == idx_job.show_all_files
+                                && other.scan_gen == idx_job.scan_gen
+                    )
+                });
+            }
+        }
+        queue.push_back(job);
     }
+
+    fn execute(job: Self::Job) -> Option<(Self::Result, Self::Wake)> {
+        Some(execute_worker_job(job))
+    }
+
+    fn wake(wake: Self::Wake) {
+        if let Some(handle) = wake {
+            handle.update_if(|s, _| s.apply_completed_folder_scans());
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct FolderScanWorker {
+    worker: SingleThreadWorker<FolderScanPolicy>,
+    buffered: Mutex<(Vec<FolderScanResult>, Vec<RecursiveIndexResult>)>,
 }
 
 impl FolderScanWorker {
     pub(crate) fn new() -> Self {
-        Self {
-            shared: Arc::new((
-                Mutex::new(FolderScanWorkerInner {
-                    pending: VecDeque::new(),
-                    completed: VecDeque::new(),
-                    completed_indices: VecDeque::new(),
-                    in_flight: false,
-                    shutdown: false,
-                    #[cfg(test)]
-                    jobs_completed: 0,
-                    #[cfg(test)]
-                    last_worker_thread_id: None,
-                }),
-                Condvar::new(),
-            )),
-            worker: None,
-        }
+        Self::default()
     }
 
     pub(crate) fn enqueue(&mut self, job: FolderScanJob) {
-        self.enqueue_worker_job(WorkerJob::SingleDir(job));
+        self.worker.enqueue(WorkerJob::SingleDir(job));
     }
 
     pub(crate) fn enqueue_recursive_index(&mut self, job: RecursiveIndexJob) {
-        self.enqueue_worker_job(WorkerJob::RecursiveIndex(job));
+        self.worker.enqueue(WorkerJob::RecursiveIndex(job));
     }
 
-    fn enqueue_worker_job(&mut self, job: WorkerJob) {
-        let mut fallback = None;
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            // Deduplicate identical pending scan jobs.
-            match &job {
-                WorkerJob::SingleDir(dir_job) => {
-                    inner.pending.retain(|existing| {
-                        !matches!(
-                            existing,
-                            WorkerJob::SingleDir(other)
-                                if other.window_key == dir_job.window_key
-                                    && other.dir == dir_job.dir
-                                    && other.scan_gen == dir_job.scan_gen
-                        )
-                    });
-                }
-                WorkerJob::RecursiveIndex(idx_job) => {
-                    inner.pending.retain(|existing| {
-                        !matches!(
-                            existing,
-                            WorkerJob::RecursiveIndex(other)
-                                if other.window_key == idx_job.window_key
-                                    && other.root == idx_job.root
-                                    && other.show_all_files == idx_job.show_all_files
-                                    && other.scan_gen == idx_job.scan_gen
-                        )
-                    });
-                }
-            }
-            inner.pending.push_back(job);
-            if self.worker.is_none() {
-                let shared = Arc::clone(&self.shared);
-                match std::thread::Builder::new()
-                    .name("mdx-folder-scan".to_owned())
-                    .spawn(move || folder_scan_worker_loop(shared))
-                {
-                    Ok(handle) => {
-                        self.worker = Some(handle);
-                    }
-                    Err(_) => {
-                        fallback = inner.pending.pop_front();
-                    }
-                }
-            }
-            cvar.notify_all();
-        }
-        if let Some(job) = fallback {
-            let (result, wake_handle) = execute_worker_job(job);
-            {
-                let (lock, cvar) = &*self.shared;
-                let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-                match result {
-                    WorkerResult::SingleDir(r) => inner.completed.push_back(r),
-                    WorkerResult::RecursiveIndex(r) => inner.completed_indices.push_back(r),
-                }
-                #[cfg(test)]
-                {
-                    inner.jobs_completed += 1;
-                    inner.last_worker_thread_id = Some(std::thread::current().id());
-                }
-                cvar.notify_all();
-            }
-            if let Some(handle) = wake_handle {
-                handle.update_if(|s, _| s.apply_completed_folder_scans());
+    fn drain_into_buffers(
+        &self,
+    ) -> MutexGuard<'_, (Vec<FolderScanResult>, Vec<RecursiveIndexResult>)> {
+        let drained = self.worker.drain_completed();
+        let mut buffered = self.buffered.lock().unwrap_or_else(|e| e.into_inner());
+        for item in drained {
+            match item {
+                WorkerResult::SingleDir(r) => buffered.0.push(r),
+                WorkerResult::RecursiveIndex(r) => buffered.1.push(r),
             }
         }
+        buffered
     }
 
     pub(crate) fn drain_completed(&self) -> Vec<FolderScanResult> {
-        let (lock, _) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        inner.completed.drain(..).collect()
+        let mut buffered = self.drain_into_buffers();
+        std::mem::take(&mut buffered.0)
     }
 
     pub(crate) fn drain_completed_indices(&self) -> Vec<RecursiveIndexResult> {
-        let (lock, _) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        inner.completed_indices.drain(..).collect()
+        let mut buffered = self.drain_into_buffers();
+        std::mem::take(&mut buffered.1)
     }
 
     pub(crate) fn has_pending_or_in_flight(&self) -> bool {
-        let (lock, _) = &*self.shared;
-        let inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        inner.in_flight || !inner.pending.is_empty()
+        self.worker.has_pending_or_in_flight()
     }
 
     #[cfg(test)]
     pub(crate) fn flush(&self) {
-        if self.worker.is_none() {
-            return;
-        }
-        let (lock, cvar) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while inner.in_flight || !inner.pending.is_empty() {
-            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-        }
+        self.worker.flush();
     }
 
     #[cfg(test)]
     pub(crate) fn jobs_completed(&self) -> usize {
-        let (lock, _) = &*self.shared;
-        lock.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .jobs_completed
+        self.worker.jobs_completed()
     }
 
     #[cfg(test)]
     pub(crate) fn last_worker_thread_id(&self) -> Option<std::thread::ThreadId> {
-        let (lock, _) = &*self.shared;
-        lock.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .last_worker_thread_id
+        self.worker.last_worker_thread_id()
     }
 }
 
@@ -1190,60 +1138,6 @@ fn execute_worker_job(job: WorkerJob) -> (WorkerResult, Option<rune::AppHandle<S
                 }),
                 idx_job.wake_handle,
             )
-        }
-    }
-}
-
-fn folder_scan_worker_loop(shared: Arc<(Mutex<FolderScanWorkerInner>, Condvar)>) {
-    let (lock, cvar) = &*shared;
-    loop {
-        let job = {
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            while inner.pending.is_empty() && !inner.shutdown {
-                inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-            }
-            if inner.shutdown {
-                break;
-            }
-            let job = inner.pending.pop_front().expect("pending non-empty");
-            inner.in_flight = true;
-            job
-        };
-
-        let (result, wake_handle) = execute_worker_job(job);
-
-        {
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.in_flight = false;
-            match result {
-                WorkerResult::SingleDir(r) => inner.completed.push_back(r),
-                WorkerResult::RecursiveIndex(r) => inner.completed_indices.push_back(r),
-            }
-            #[cfg(test)]
-            {
-                inner.jobs_completed += 1;
-                inner.last_worker_thread_id = Some(std::thread::current().id());
-            }
-            cvar.notify_all();
-        }
-
-        if let Some(handle) = wake_handle {
-            handle.update_if(|s, _| s.apply_completed_folder_scans());
-        }
-    }
-}
-
-impl Drop for FolderScanWorker {
-    fn drop(&mut self) {
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.shutdown = true;
-            inner.pending.clear();
-            cvar.notify_all();
-        }
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
         }
     }
 }
