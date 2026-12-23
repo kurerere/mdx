@@ -25,6 +25,7 @@ use crate::i18n::{
     Language, default_editor_error_message, shortcut_clear_label, shortcut_conflict_message,
     shortcut_conflict_replace_label, shortcut_conflict_swap_label, shortcut_instructions,
     shortcut_invalid_key_message, shortcut_recording_label, shortcut_reset_label, strings,
+    theme_preset_name,
 };
 use crate::shortcuts::{ShortcutAction, ShortcutConfig};
 use crate::worker::{SingleThreadWorker, WorkerFlushHandle, WorkerPolicy};
@@ -110,6 +111,217 @@ impl Theme {
             Self::Light => false,
             Self::Dark => true,
             Self::System => system_dark,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThemePreset {
+    #[default]
+    Light,
+    Dark,
+    Sepia,
+    Nord,
+    SolarizedLight,
+    SolarizedDark,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ThemePalette {
+    pub page: Color,
+    pub bg_base: Color,
+    pub layer_01: Color,
+    pub layer_02: Color,
+    pub text_base: Color,
+    pub text_muted: Color,
+    pub text_faint: Color,
+    pub text_accent: Color,
+    pub border_base: Color,
+    pub border_focus: Color,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExportThemeTokens {
+    pub bg: &'static str,
+    pub surface: &'static str,
+    pub fg: &'static str,
+    pub fg_muted: &'static str,
+    pub border: &'static str,
+    pub soft_fill: &'static str,
+    pub code_bg: &'static str,
+    pub inline_code_bg: &'static str,
+    pub link: &'static str,
+    pub quote_border: &'static str,
+}
+
+fn hex_color(hex: &str) -> Color {
+    rune::color::hex(hex).expect("valid preset hex color")
+}
+
+impl ThemePreset {
+    pub const fn is_dark(self) -> bool {
+        matches!(self, Self::Dark | Self::Nord | Self::SolarizedDark)
+    }
+
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+            Self::Sepia => "sepia",
+            Self::Nord => "nord",
+            Self::SolarizedLight => "solarized-light",
+            Self::SolarizedDark => "solarized-dark",
+        }
+    }
+
+    pub const fn card_key(self) -> &'static str {
+        match self {
+            Self::Light => "theme-card-light",
+            Self::Dark => "theme-card-dark",
+            Self::Sepia => "theme-card-sepia",
+            Self::Nord => "theme-card-nord",
+            Self::SolarizedLight => "theme-card-solarized-light",
+            Self::SolarizedDark => "theme-card-solarized-dark",
+        }
+    }
+
+    pub const fn sanitize_light(self) -> Self {
+        if self.is_dark() { Self::Light } else { self }
+    }
+
+    pub const fn sanitize_dark(self) -> Self {
+        if self.is_dark() { self } else { Self::Dark }
+    }
+
+    pub fn native_palette(self) -> Option<ThemePalette> {
+        match self {
+            Self::Light | Self::Dark => None,
+            Self::Sepia => Some(ThemePalette {
+                page: hex_color("#f6f0e4"),
+                bg_base: hex_color("#f1e9da"),
+                layer_01: hex_color("#ebe1ce"),
+                layer_02: hex_color("#e3d7c0"),
+                text_base: hex_color("#33261a"),
+                text_muted: hex_color("#5c4936"),
+                text_faint: hex_color("#735f4b"),
+                text_accent: hex_color("#9a4b16"),
+                border_base: hex_color("#d8cbb4"),
+                border_focus: hex_color("#9a4b16"),
+            }),
+            Self::Nord => Some(ThemePalette {
+                page: hex_color("#2e3440"),
+                bg_base: hex_color("#272c36"),
+                layer_01: hex_color("#3b4252"),
+                layer_02: hex_color("#434c5e"),
+                text_base: hex_color("#eceff4"),
+                text_muted: hex_color("#c3ccd9"),
+                text_faint: hex_color("#9aa5b8"),
+                text_accent: hex_color("#88c0d0"),
+                border_base: hex_color("#4c566a"),
+                border_focus: hex_color("#88c0d0"),
+            }),
+            Self::SolarizedLight => Some(ThemePalette {
+                page: hex_color("#fdf6e3"),
+                bg_base: hex_color("#f5eedb"),
+                layer_01: hex_color("#eee8d5"),
+                layer_02: hex_color("#e5dec9"),
+                text_base: hex_color("#2f444c"),
+                text_muted: hex_color("#52666d"),
+                text_faint: hex_color("#5f737a"),
+                text_accent: hex_color("#1d6fa5"),
+                border_base: hex_color("#dcd4be"),
+                border_focus: hex_color("#1d6fa5"),
+            }),
+            Self::SolarizedDark => Some(ThemePalette {
+                page: hex_color("#002b36"),
+                bg_base: hex_color("#00252f"),
+                layer_01: hex_color("#073642"),
+                layer_02: hex_color("#0d4452"),
+                text_base: hex_color("#d3dfdf"),
+                text_muted: hex_color("#93a8ac"),
+                text_faint: hex_color("#7f969b"),
+                text_accent: hex_color("#3ba1e6"),
+                border_base: hex_color("#1b4d5c"),
+                border_focus: hex_color("#3ba1e6"),
+            }),
+        }
+    }
+
+    pub const fn export_tokens(self) -> ExportThemeTokens {
+        match self {
+            Self::Light => ExportThemeTokens {
+                bg: "#ffffff",
+                surface: "#fafafa",
+                fg: "#18181b",
+                fg_muted: "#52525b",
+                border: "rgba(24, 24, 27, 0.11)",
+                soft_fill: "rgba(24, 24, 27, 0.04)",
+                code_bg: "rgba(24, 24, 27, 0.036)",
+                inline_code_bg: "rgba(24, 24, 27, 0.06)",
+                link: "#2563eb",
+                quote_border: "rgba(24, 24, 27, 0.22)",
+            },
+            Self::Dark => ExportThemeTokens {
+                bg: "#18181b",
+                surface: "#202024",
+                fg: "#f4f4f5",
+                fg_muted: "#a1a1aa",
+                border: "rgba(244, 244, 245, 0.16)",
+                soft_fill: "rgba(244, 244, 245, 0.075)",
+                code_bg: "rgba(244, 244, 245, 0.09)",
+                inline_code_bg: "rgba(244, 244, 245, 0.12)",
+                link: "#60a5fa",
+                quote_border: "rgba(244, 244, 245, 0.28)",
+            },
+            Self::Sepia => ExportThemeTokens {
+                bg: "#f6f0e4",
+                surface: "#efe6d5",
+                fg: "#33261a",
+                fg_muted: "#5c4936",
+                border: "rgba(51, 38, 26, 0.16)",
+                soft_fill: "rgba(51, 38, 26, 0.05)",
+                code_bg: "rgba(51, 38, 26, 0.055)",
+                inline_code_bg: "rgba(51, 38, 26, 0.08)",
+                link: "#9a4b16",
+                quote_border: "rgba(154, 75, 22, 0.38)",
+            },
+            Self::Nord => ExportThemeTokens {
+                bg: "#2e3440",
+                surface: "#3b4252",
+                fg: "#eceff4",
+                fg_muted: "#c3ccd9",
+                border: "rgba(216, 222, 233, 0.18)",
+                soft_fill: "rgba(216, 222, 233, 0.08)",
+                code_bg: "#3b4252",
+                inline_code_bg: "rgba(216, 222, 233, 0.12)",
+                link: "#88c0d0",
+                quote_border: "rgba(136, 192, 208, 0.45)",
+            },
+            Self::SolarizedLight => ExportThemeTokens {
+                bg: "#fdf6e3",
+                surface: "#eee8d5",
+                fg: "#2f444c",
+                fg_muted: "#52666d",
+                border: "rgba(47, 68, 76, 0.16)",
+                soft_fill: "rgba(47, 68, 76, 0.05)",
+                code_bg: "#eee8d5",
+                inline_code_bg: "rgba(47, 68, 76, 0.08)",
+                link: "#1d6fa5",
+                quote_border: "rgba(29, 111, 165, 0.35)",
+            },
+            Self::SolarizedDark => ExportThemeTokens {
+                bg: "#002b36",
+                surface: "#073642",
+                fg: "#d3dfdf",
+                fg_muted: "#93a8ac",
+                border: "rgba(211, 223, 223, 0.18)",
+                soft_fill: "rgba(211, 223, 223, 0.075)",
+                code_bg: "#073642",
+                inline_code_bg: "rgba(211, 223, 223, 0.11)",
+                link: "#3ba1e6",
+                quote_border: "rgba(59, 161, 230, 0.42)",
+            },
         }
     }
 }
@@ -276,10 +488,13 @@ impl ProseWidth {
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppearanceSettings {
     pub theme: Theme,
+    pub light_preset: ThemePreset,
+    pub dark_preset: ThemePreset,
     pub language: Language,
     pub base_font: Option<String>,
     pub code_font: Option<String>,
     pub text_scale: f32,
+    pub export_css_path: Option<PathBuf>,
     pub prose_width: ProseWidth,
     pub line_height: f32,
 }
@@ -288,12 +503,35 @@ impl Default for AppearanceSettings {
     fn default() -> Self {
         Self {
             theme: Theme::default(),
+            light_preset: ThemePreset::Light,
+            dark_preset: ThemePreset::Dark,
             language: Language::default(),
             base_font: None,
             code_font: None,
             text_scale: TEXT_SCALE_DEFAULT,
+            export_css_path: None,
             prose_width: ProseWidth::default(),
             line_height: LINE_HEIGHT_DEFAULT,
+        }
+    }
+}
+
+impl AppearanceSettings {
+    pub fn active_preset(&self, system_dark: bool) -> ThemePreset {
+        if self.theme.is_dark(system_dark) {
+            self.dark_preset.sanitize_dark()
+        } else {
+            self.light_preset.sanitize_light()
+        }
+    }
+
+    pub fn select_preset(&mut self, preset: ThemePreset) {
+        if preset.is_dark() {
+            self.theme = Theme::Dark;
+            self.dark_preset = preset;
+        } else {
+            self.theme = Theme::Light;
+            self.light_preset = preset;
         }
     }
 }
@@ -327,10 +565,13 @@ pub fn sanitize_split_ratio(ratio: f32) -> f32 {
 #[serde(default)]
 pub struct PersistedConfig {
     pub theme: Theme,
+    pub light_preset: ThemePreset,
+    pub dark_preset: ThemePreset,
     pub language: Language,
     pub base_font: Option<String>,
     pub code_font: Option<String>,
     pub text_scale: f32,
+    pub export_css_path: Option<PathBuf>,
     pub prose_width: ProseWidth,
     pub line_height: f32,
     pub focus_mode: bool,
@@ -355,10 +596,13 @@ impl Default for PersistedConfig {
     fn default() -> Self {
         Self {
             theme: Theme::Light,
+            light_preset: ThemePreset::Light,
+            dark_preset: ThemePreset::Dark,
             language: Language::default(),
             base_font: None,
             code_font: None,
             text_scale: TEXT_SCALE_DEFAULT,
+            export_css_path: None,
             prose_width: ProseWidth::default(),
             line_height: LINE_HEIGHT_DEFAULT,
             focus_mode: false,
@@ -1019,7 +1263,7 @@ fn base_font_options(lang: Language) -> &'static [ComboboxOption] {
     catalog.base_options(lang)
 }
 
-const THEME_PREVIEW_SCALE_MAX: f32 = 1.45;
+const THEME_PREVIEW_SCALE_MAX: f32 = 1.30;
 
 fn theme_preview_scale(text_scale: f32) -> f32 {
     sanitize_text_scale(text_scale).clamp(TEXT_SCALE_MIN, THEME_PREVIEW_SCALE_MAX)
@@ -1028,19 +1272,20 @@ fn theme_preview_scale(text_scale: f32) -> f32 {
 #[allow(clippy::too_many_arguments)]
 fn theme_card(
     k: &Kit,
-    key: &'static str,
+    preset: ThemePreset,
     title: &'static str,
     preview_title: &'static str,
     preview_body: &'static str,
     system_badge: &'static str,
     appearance: &AppearanceSettings,
     system_dark: bool,
-    target: Theme,
 ) -> El {
-    let card_dark = target == Theme::Dark;
-    let current = appearance.theme;
-    let selected = current == target;
-    let system_active = current == Theme::System && card_dark == system_dark;
+    let key = preset.card_key();
+    let card_dark = preset.is_dark();
+    let is_system = appearance.theme == Theme::System;
+    let active_preset = appearance.active_preset(system_dark);
+    let selected = !is_system && active_preset == preset;
+    let system_active = is_system && active_preset == preset;
     let (border_width, border_color) = if selected {
         (2.0, k.c.border_focus)
     } else {
@@ -1048,7 +1293,7 @@ fn theme_card(
     };
 
     let preview_kit =
-        crate::ui::kit_with_scale(card_dark, theme_preview_scale(appearance.text_scale));
+        crate::ui::kit_with_preset(preset, theme_preview_scale(appearance.text_scale));
     let preview_hairline =
         preview_kit.alpha(preview_kit.c.text_base, if card_dark { 0.16 } else { 0.09 });
     let code_bg = preview_kit.alpha(
@@ -1056,21 +1301,21 @@ fn theme_card(
         if card_dark { 0.08 } else { 0.035 },
     );
 
-    let snippet = ["fn greet(name: &str) {", "  println!(\"Hi, {name}\");", "}"];
+    let snippet = ["fn greet(name: &str) {", "  println!(\"Hi!\");"];
     let syntax = SyntaxTheme::from_kit(&preview_kit);
-    let heading_style = TextStyle::new(preview_kit.text_size(12.5), 600.0)
+    let heading_style = TextStyle::new(preview_kit.text_size(9.5), 600.0)
         .family(Family::Sans)
-        .lh(preview_kit.text_size(16.0));
-    let body_style = TextStyle::new(preview_kit.text_size(11.5), 400.0)
+        .lh(preview_kit.text_size(12.0));
+    let body_style = TextStyle::new(preview_kit.text_size(8.5), 400.0)
         .family(Family::Sans)
-        .lh(preview_kit.text_size(15.0));
-    let code_style = TextStyle::new(preview_kit.text_size(11.5), 400.0)
+        .lh(preview_kit.text_size(11.0));
+    let code_style = TextStyle::new(preview_kit.text_size(8.5), 400.0)
         .family(Family::Mono)
-        .lh(preview_kit.text_size(15.0));
-    let line_num_style = TextStyle::new(preview_kit.text_size(11.0), 400.0)
+        .lh(preview_kit.text_size(11.0));
+    let line_num_style = TextStyle::new(preview_kit.text_size(8.0), 400.0)
         .family(Family::Mono)
-        .lh(preview_kit.text_size(15.0));
-    let line_num_w = preview_kit.text_size(12.0).round();
+        .lh(preview_kit.text_size(11.0));
+    let line_num_w = preview_kit.text_size(8.5).round();
 
     let mut code_lines = col().key(format!("{key}-preview-code")).w_full().gap(1.0);
     for (idx, line) in snippet.iter().enumerate() {
@@ -1080,7 +1325,7 @@ fn theme_card(
             row()
                 .w_full()
                 .center_y()
-                .gap(8.0)
+                .gap(4.0)
                 .child(
                     text(format!("{}", idx + 1))
                         .font(line_num_style)
@@ -1100,11 +1345,11 @@ fn theme_card(
 
     let preview_surface = col()
         .w_full()
-        .mx(10.0)
-        .mb(8.0)
-        .padding(8.0)
-        .gap(5.0)
-        .radius(7.0)
+        .mx(5.0)
+        .mb(5.0)
+        .padding(5.0)
+        .gap(2.5)
+        .radius(6.0)
         .fill(preview_kit.c.page)
         .border(0.5, preview_hairline)
         .clip_rounded(7.0)
@@ -1128,8 +1373,8 @@ fn theme_card(
         .child(
             col()
                 .w_full()
-                .padding(6.0)
-                .radius(6.0)
+                .padding(4.0)
+                .radius(4.0)
                 .fill(code_bg)
                 .border(0.5, preview_hairline)
                 .child(code_lines),
@@ -1137,9 +1382,9 @@ fn theme_card(
 
     let mut card_header = row()
         .w_full()
-        .px(12.0)
-        .py(6.0)
-        .gap(6.0)
+        .px(8.0)
+        .py(4.0)
+        .gap(4.0)
         .center_y()
         .justify_between()
         .a11y_hidden()
@@ -1148,11 +1393,12 @@ fn theme_card(
                 .font(k.ty.ui_compact)
                 .color(k.c.text_base)
                 .truncate()
+                .grow(1.0)
                 .min_w(0.0),
         );
     if selected {
         card_header = card_header.child(
-            icon(k.glyph.check, 13.0)
+            icon(k.glyph.check, 12.0)
                 .key(format!("{key}-check"))
                 .color(k.c.text_accent),
         );
@@ -1185,7 +1431,7 @@ fn theme_card(
         .child(card_header)
         .child(row().w_full().child(preview_surface.grow(1.0).min_w(0.0)));
     crate::ui::accessible_option_button(card, title, selected, true, k, move |s: &mut State| {
-        s.appearance.theme = target;
+        s.appearance.select_preset(preset);
         s.persist_config();
     })
 }
@@ -1423,31 +1669,79 @@ pub fn settings_dialog(
                 is_system,
             );
 
-            let theme_cards = row()
+            let theme_cards = col()
                 .w_full()
-                .gap(14.0)
-                .child(theme_card(
-                    k,
-                    "theme-card-light",
-                    t.theme_light,
-                    t.markdown_preview_sample,
-                    t.markdown_preview_body,
-                    t.follow_system,
-                    &s.appearance,
-                    system_dark,
-                    Theme::Light,
-                ))
-                .child(theme_card(
-                    k,
-                    "theme-card-dark",
-                    t.theme_dark,
-                    t.markdown_preview_sample,
-                    t.markdown_preview_body,
-                    t.follow_system,
-                    &s.appearance,
-                    system_dark,
-                    Theme::Dark,
-                ));
+                .gap(8.0)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .child(theme_card(
+                            k,
+                            ThemePreset::Light,
+                            theme_preset_name(lang, ThemePreset::Light),
+                            t.markdown_preview_sample,
+                            t.markdown_preview_body,
+                            t.follow_system,
+                            &s.appearance,
+                            system_dark,
+                        ))
+                        .child(theme_card(
+                            k,
+                            ThemePreset::Sepia,
+                            theme_preset_name(lang, ThemePreset::Sepia),
+                            t.markdown_preview_sample,
+                            t.markdown_preview_body,
+                            t.follow_system,
+                            &s.appearance,
+                            system_dark,
+                        ))
+                        .child(theme_card(
+                            k,
+                            ThemePreset::SolarizedLight,
+                            theme_preset_name(lang, ThemePreset::SolarizedLight),
+                            t.markdown_preview_sample,
+                            t.markdown_preview_body,
+                            t.follow_system,
+                            &s.appearance,
+                            system_dark,
+                        )),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .child(theme_card(
+                            k,
+                            ThemePreset::Dark,
+                            theme_preset_name(lang, ThemePreset::Dark),
+                            t.markdown_preview_sample,
+                            t.markdown_preview_body,
+                            t.follow_system,
+                            &s.appearance,
+                            system_dark,
+                        ))
+                        .child(theme_card(
+                            k,
+                            ThemePreset::Nord,
+                            theme_preset_name(lang, ThemePreset::Nord),
+                            t.markdown_preview_sample,
+                            t.markdown_preview_body,
+                            t.follow_system,
+                            &s.appearance,
+                            system_dark,
+                        ))
+                        .child(theme_card(
+                            k,
+                            ThemePreset::SolarizedDark,
+                            theme_preset_name(lang, ThemePreset::SolarizedDark),
+                            t.markdown_preview_sample,
+                            t.markdown_preview_body,
+                            t.follow_system,
+                            &s.appearance,
+                            system_dark,
+                        )),
+                );
 
             let lang_zh = crate::ui::with_selected_state(
                 Button::new(t.lang_zh)
@@ -1588,6 +1882,44 @@ pub fn settings_dialog(
                     .center()
                     .child(text(scale_pct).font(k.ty.ui_medium).color(k.c.text_base)),
             );
+
+            let has_export_css = s.appearance.export_css_path.is_some();
+            let export_css_choose_btn = Button::new(t.export_css_choose)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    crate::app::request_pick_export_css(s, tx);
+                })
+                .build(k)
+                .key("export-css-choose");
+            let export_css_clear_btn = Button::new(t.export_css_clear)
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .disabled(!has_export_css)
+                .on_press(|s: &mut State| {
+                    s.appearance.export_css_path = None;
+                    s.persist_config();
+                })
+                .build(k)
+                .key("export-css-clear");
+            let export_css_path_display = s
+                .appearance
+                .export_css_path
+                .as_ref()
+                .map(|p| p.display().to_string());
+            let export_css_readout = match export_css_path_display {
+                Some(path_text) => text(path_text)
+                    .key("export-css-path")
+                    .font(k.ty.ui_compact)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full(),
+                None => text(t.export_css_none)
+                    .key("export-css-path")
+                    .font(k.ty.ui_compact)
+                    .color(k.c.text_faint)
+                    .w_full(),
+            };
 
             let mut font_section = col().w_full().gap(12.0);
             if !system_fonts_loaded() {
@@ -1755,12 +2087,12 @@ pub fn settings_dialog(
                 .w_full()
                 .px(28.0)
                 .py(18.0)
-                .gap(16.0)
+                .gap(14.0)
                 .child(text(t.appearance).font(heading_style).color(k.c.text_base))
                 .child(
                     col()
                         .w_full()
-                        .gap(12.0)
+                        .gap(10.0)
                         .child(
                             row()
                                 .w_full()
@@ -1864,6 +2196,29 @@ pub fn settings_dialog(
                                 .color(k.c.text_base),
                         )
                         .child(typewriter_mode_toggle),
+                )
+                .child(horizontal_rule(k))
+                .child(
+                    col()
+                        .key("setting-export-css")
+                        .w_full()
+                        .gap(6.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .center_y()
+                                .justify_between()
+                                .gap(16.0)
+                                .child(text(t.export_css).font(k.ty.ui_medium).color(k.c.text_base))
+                                .child(
+                                    row()
+                                        .center_y()
+                                        .gap(8.0)
+                                        .child(export_css_choose_btn)
+                                        .child(export_css_clear_btn),
+                                ),
+                        )
+                        .child(export_css_readout),
                 )
         }
         SettingsSection::General => {
@@ -2755,10 +3110,13 @@ mod tests {
         let path = dir.join("config.json");
         let cfg = PersistedConfig {
             theme: Theme::Dark,
+            light_preset: ThemePreset::Sepia,
+            dark_preset: ThemePreset::Nord,
             language: Language::En,
             base_font: Some("Inter".to_owned()),
             code_font: Some("Geist Mono".to_owned()),
             text_scale: 1.5,
+            export_css_path: Some(PathBuf::from("custom/brand.css")),
             prose_width: ProseWidth::Wide,
             line_height: 1.8,
             focus_mode: true,
@@ -2803,6 +3161,9 @@ mod tests {
         }"#;
         let parsed: PersistedConfig = serde_json::from_str(legacy).expect("parse legacy config");
         assert_eq!(parsed.theme, Theme::Dark);
+        assert_eq!(parsed.light_preset, ThemePreset::Light);
+        assert_eq!(parsed.dark_preset, ThemePreset::Dark);
+        assert_eq!(parsed.export_css_path, None);
         assert_eq!(parsed.language, Language::En);
         assert_eq!(parsed.outline_width, 280.0);
         assert_eq!(parsed.window_width, None);
@@ -2997,6 +3358,77 @@ mod tests {
             load_config_from(&valid_path),
             ConfigLoadOutcome::Loaded(Box::new(cfg))
         );
+    }
+
+    #[test]
+    fn theme_preset_serialization_and_system_resolution() {
+        let presets = [
+            (ThemePreset::Light, "\"light\"", false),
+            (ThemePreset::Dark, "\"dark\"", true),
+            (ThemePreset::Sepia, "\"sepia\"", false),
+            (ThemePreset::Nord, "\"nord\"", true),
+            (ThemePreset::SolarizedLight, "\"solarized-light\"", false),
+            (ThemePreset::SolarizedDark, "\"solarized-dark\"", true),
+        ];
+        for (preset, json, expected_dark) in presets {
+            assert_eq!(preset.is_dark(), expected_dark);
+            assert_eq!(serde_json::to_string(&preset).expect("serialize"), json);
+            let parsed: ThemePreset = serde_json::from_str(json).expect("deserialize");
+            assert_eq!(parsed, preset);
+        }
+
+        let mut appearance = AppearanceSettings::default();
+        assert_eq!(appearance.active_preset(false), ThemePreset::Light);
+        assert_eq!(appearance.active_preset(true), ThemePreset::Light);
+
+        appearance.select_preset(ThemePreset::Sepia);
+        assert_eq!(appearance.theme, Theme::Light);
+        assert_eq!(appearance.active_preset(false), ThemePreset::Sepia);
+        assert_eq!(appearance.active_preset(true), ThemePreset::Sepia);
+
+        appearance.select_preset(ThemePreset::Nord);
+        assert_eq!(appearance.theme, Theme::Dark);
+        assert_eq!(appearance.active_preset(false), ThemePreset::Nord);
+        assert_eq!(appearance.active_preset(true), ThemePreset::Nord);
+
+        appearance.theme = Theme::System;
+        assert_eq!(appearance.active_preset(false), ThemePreset::Sepia);
+        assert_eq!(appearance.active_preset(true), ThemePreset::Nord);
+    }
+
+    #[test]
+    fn legacy_theme_only_configs_load_without_corruption() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (raw, expected_theme, expected_light, expected_dark) in [
+            (
+                r#"{"theme":"light"}"#,
+                Theme::Light,
+                ThemePreset::Light,
+                ThemePreset::Dark,
+            ),
+            (
+                r#"{"theme":"dark"}"#,
+                Theme::Dark,
+                ThemePreset::Light,
+                ThemePreset::Dark,
+            ),
+            (
+                r#"{"theme":"system"}"#,
+                Theme::System,
+                ThemePreset::Light,
+                ThemePreset::Dark,
+            ),
+        ] {
+            let path = dir.path().join("config.json");
+            std::fs::write(&path, raw).expect("write legacy config");
+            let loaded = load_config_from(&path)
+                .into_loaded()
+                .expect("legacy config must not be corrupt");
+            assert_eq!(loaded.theme, expected_theme);
+            assert_eq!(loaded.light_preset, expected_light);
+            assert_eq!(loaded.dark_preset, expected_dark);
+            assert_eq!(loaded.export_css_path, None);
+        }
     }
 
     #[test]

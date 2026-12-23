@@ -8,7 +8,9 @@ use rune_kit::shell::TabWords;
 
 use crate::default_editor::DefaultEditorError;
 use crate::error::AppError;
+use crate::export::ExportCssFallback;
 use crate::image_loader::ImageLoadError;
+use crate::settings::ThemePreset;
 use crate::updater::UpdateError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -302,8 +304,17 @@ pub struct Strings {
     pub follow_system: &'static str,
     pub theme_light: &'static str,
     pub theme_dark: &'static str,
+    pub theme_sepia: &'static str,
+    pub theme_nord: &'static str,
+    pub theme_solarized_light: &'static str,
+    pub theme_solarized_dark: &'static str,
     pub markdown_preview_sample: &'static str,
     pub markdown_preview_body: &'static str,
+    pub export_css: &'static str,
+    pub export_css_choose: &'static str,
+    pub export_css_clear: &'static str,
+    pub export_css_none: &'static str,
+    pub export_css_dialog_title: &'static str,
     pub text_size: &'static str,
     pub prose_width: &'static str,
     pub prose_width_narrow: &'static str,
@@ -677,8 +688,17 @@ pub static ZH: Strings = Strings {
     follow_system: "跟随系统",
     theme_light: "浅色",
     theme_dark: "深色",
+    theme_sepia: "护眼纸色",
+    theme_nord: "Nord 深蓝",
+    theme_solarized_light: "Solarized 浅色",
+    theme_solarized_dark: "Solarized 深色",
     markdown_preview_sample: "Markdown 预览",
     markdown_preview_body: "清晰排版，专注阅读与写作。",
+    export_css: "导出自定义 CSS",
+    export_css_choose: "选择文件…",
+    export_css_clear: "清除",
+    export_css_none: "未设置（使用内置主题样式）",
+    export_css_dialog_title: "选择导出自定义 CSS 文件",
     text_size: "字体大小",
     prose_width: "正文宽度",
     prose_width_narrow: "窄",
@@ -1052,8 +1072,17 @@ pub static EN: Strings = Strings {
     follow_system: "System",
     theme_light: "Light",
     theme_dark: "Dark",
+    theme_sepia: "Sepia",
+    theme_nord: "Nord",
+    theme_solarized_light: "Solarized Light",
+    theme_solarized_dark: "Solarized Dark",
     markdown_preview_sample: "Markdown Preview",
     markdown_preview_body: "Clear typography for reading.",
+    export_css: "Export Custom CSS",
+    export_css_choose: "Choose…",
+    export_css_clear: "Clear",
+    export_css_none: "None (using built-in theme)",
+    export_css_dialog_title: "Choose Custom Export CSS",
     text_size: "Text Size",
     prose_width: "Prose Width",
     prose_width_narrow: "Narrow",
@@ -1792,6 +1821,56 @@ pub fn error_export_empty_output(lang: Language, name: &str) -> String {
     match lang {
         Language::Zh => format!("PDF 导出失败：未能生成有效的 {name}"),
         Language::En => format!("PDF export failed: did not produce a valid {name}"),
+    }
+}
+
+pub fn theme_preset_name(lang: Language, preset: ThemePreset) -> &'static str {
+    let t = strings(lang);
+    match preset {
+        ThemePreset::Light => t.theme_light,
+        ThemePreset::Dark => t.theme_dark,
+        ThemePreset::Sepia => t.theme_sepia,
+        ThemePreset::Nord => t.theme_nord,
+        ThemePreset::SolarizedLight => t.theme_solarized_light,
+        ThemePreset::SolarizedDark => t.theme_solarized_dark,
+    }
+}
+
+pub fn export_css_fallback_notice(lang: Language, fallback: &ExportCssFallback) -> String {
+    let file_label = |path: &Path| {
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| path.display().to_string())
+    };
+    match (lang, fallback) {
+        (Language::Zh, ExportCssFallback::Missing { path }) => format!(
+            "未找到自定义 CSS（{}），已回退至内置主题样式。",
+            file_label(path)
+        ),
+        (Language::En, ExportCssFallback::Missing { path }) => format!(
+            "Custom CSS ({}) was not found; fell back to the built-in theme.",
+            file_label(path)
+        ),
+        (Language::Zh, ExportCssFallback::TooLarge { path, max_bytes }) => format!(
+            "自定义 CSS（{}）超过 {} KiB 上限，已回退至内置主题样式。",
+            file_label(path),
+            max_bytes / 1024
+        ),
+        (Language::En, ExportCssFallback::TooLarge { path, max_bytes }) => format!(
+            "Custom CSS ({}) exceeds the {} KiB limit; fell back to the built-in theme.",
+            file_label(path),
+            max_bytes / 1024
+        ),
+        (Language::Zh, ExportCssFallback::Unreadable { path, error }) => format!(
+            "无法读取自定义 CSS（{}：{error}），已回退至内置主题样式。",
+            file_label(path)
+        ),
+        (Language::En, ExportCssFallback::Unreadable { path, error }) => format!(
+            "Could not read custom CSS ({}: {error}); fell back to the built-in theme.",
+            file_label(path)
+        ),
     }
 }
 
