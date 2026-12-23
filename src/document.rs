@@ -4173,17 +4173,11 @@ impl OpenDocument {
         match target_mode {
             DocumentMode::Source => {
                 self.source_metadata_debounce_at = None;
-                if markdown.len() <= INLINE_FINGERPRINT_MAX_BYTES {
-                    self.cached_text_stats.set(count_text_stats(&markdown));
-                    self.cached_source_stats_dirty.set(false);
-                } else {
-                    self.cached_source_stats_dirty.set(true);
-                }
                 self.cached_block_text_stats.clear();
                 self.edit = TextEdit::new(markdown);
                 self.blocks.clear();
                 self.mode = DocumentMode::Source;
-                self.refresh_source_headings();
+                self.update_source_metadata_or_mark_dirty();
             }
             DocumentMode::Preview => {
                 self.edit = TextEdit::new("");
@@ -4521,13 +4515,8 @@ impl OpenDocument {
             self.source_metadata_debounce_at = None;
             self.schedule_split_preview_sync(Some(tx));
         } else {
-            self.source_metadata_debounce_at = None;
-            if self.edit.text.len() <= INLINE_FINGERPRINT_MAX_BYTES {
-                self.recompute_source_text_stats();
-            } else {
-                self.cached_source_stats_dirty.set(true);
-            }
-            self.refresh_source_headings();
+            self.update_source_metadata_or_mark_dirty();
+            self.schedule_source_metadata_debounce(tx);
         }
         self.restore_focus_anchor(target_focus, tx);
         if crossed_mode_boundary {
@@ -4580,16 +4569,9 @@ impl OpenDocument {
             self.cached_block_text_stats.clear();
             self.cached_image_blocks.clear();
             self.cached_image_key_index = None;
-            if self.edit.text.len() <= INLINE_FINGERPRINT_MAX_BYTES {
-                self.cached_text_stats
-                    .set(count_text_stats(&self.edit.text));
-                self.cached_source_stats_dirty.set(false);
-            } else {
-                self.cached_source_stats_dirty.set(true);
-            }
             self.blocks.clear();
             self.mode = DocumentMode::Source;
-            self.refresh_source_headings();
+            self.update_source_metadata_or_mark_dirty();
             if tx.is_some() {
                 self.edit.focused = true;
             }
@@ -4623,12 +4605,6 @@ impl OpenDocument {
             self.split_preview_dirty = false;
             self.split_preview_debounce_at = None;
             self.split_scroll_lock = None;
-            if text.len() <= INLINE_FINGERPRINT_MAX_BYTES {
-                self.cached_text_stats.set(count_text_stats(&text));
-                self.cached_source_stats_dirty.set(false);
-            } else {
-                self.cached_source_stats_dirty.set(true);
-            }
             self.cached_block_text_stats.clear();
             self.cached_image_blocks.clear();
             self.cached_image_key_index = None;
@@ -4645,7 +4621,7 @@ impl OpenDocument {
             }
             self.blocks.clear();
             self.mode = DocumentMode::Source;
-            self.refresh_source_headings();
+            self.update_source_metadata_or_mark_dirty();
             mapped_offset
         };
 
@@ -4693,9 +4669,10 @@ impl OpenDocument {
             );
         }
 
-        self.update_dirty_flag();
+        self.refresh_dirty_after_edit();
         self.sync_find_matches();
         if let Some(tx) = tx {
+            self.schedule_source_metadata_debounce(tx);
             tx.focus("source-editor", false);
             if let Some(offset) = mapped_offset {
                 self.scroll_source_to_offset(offset, tx);
@@ -4999,25 +4976,36 @@ impl OpenDocument {
         self.sync_find_matches_for_block(block_id);
     }
 
-    fn mark_source_modified_without_find_sync(&mut self) {
-        self.copied_block = None;
+    fn update_source_metadata_or_mark_dirty(&mut self) {
         if self.edit.text.len() <= INLINE_FINGERPRINT_MAX_BYTES {
             self.recompute_source_text_stats();
             self.cached_source_headings_dirty = false;
             self.source_metadata_debounce_at = None;
-            self.edit_rev = self.edit_rev.wrapping_add(1);
-            if self.mode == DocumentMode::Split {
-                self.sync_split_preview_now();
-            } else {
-                self.refresh_source_headings();
-            }
+            self.refresh_source_headings();
         } else {
             self.cached_source_stats_dirty.set(true);
             self.cached_source_headings_dirty = true;
-            self.edit_rev = self.edit_rev.wrapping_add(1);
-            if self.mode == DocumentMode::Split {
+        }
+    }
+
+    fn mark_source_modified_without_find_sync(&mut self) {
+        self.copied_block = None;
+        if self.mode == DocumentMode::Split {
+            if self.edit.text.len() <= INLINE_FINGERPRINT_MAX_BYTES {
+                self.recompute_source_text_stats();
+                self.cached_source_headings_dirty = false;
+                self.source_metadata_debounce_at = None;
+                self.edit_rev = self.edit_rev.wrapping_add(1);
+                self.sync_split_preview_now();
+            } else {
+                self.cached_source_stats_dirty.set(true);
+                self.cached_source_headings_dirty = true;
+                self.edit_rev = self.edit_rev.wrapping_add(1);
                 self.split_preview_dirty = true;
             }
+        } else {
+            self.edit_rev = self.edit_rev.wrapping_add(1);
+            self.update_source_metadata_or_mark_dirty();
         }
         self.refresh_dirty_after_edit();
     }
