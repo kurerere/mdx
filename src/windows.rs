@@ -20,6 +20,7 @@ use crate::folder_tree::FolderTreeState;
 use crate::i18n::Language;
 use crate::palette::CommandPaletteState;
 use crate::settings::SettingsDialogState;
+use crate::workspace_search::WorkspaceSearchState;
 
 pub(crate) const PRIMARY_WINDOW_KEY: &str = "main";
 pub(crate) const SINGLE_INSTANCE_ID: &str = "io.github.kurerere.mdx";
@@ -32,6 +33,7 @@ pub(crate) struct WindowSlot {
     pub(crate) files_menu: Option<FilesMenuState>,
     pub(crate) sidebar_open: bool,
     pub(crate) folder_tree: FolderTreeState,
+    pub(crate) workspace_search: WorkspaceSearchState,
     pub(crate) outline_drag: Option<OutlineDragState>,
     pub(crate) split_drag: Option<SplitDragState>,
     pub(crate) outline_minimap_open: bool,
@@ -67,6 +69,7 @@ impl WindowSlot {
             files_menu: None,
             sidebar_open: false,
             folder_tree: FolderTreeState::default(),
+            workspace_search: WorkspaceSearchState::default(),
             outline_drag: None,
             split_drag: None,
             outline_minimap_open: false,
@@ -161,6 +164,7 @@ impl State {
             files_menu: self.files_menu.take(),
             sidebar_open: self.sidebar_open,
             folder_tree: std::mem::take(&mut self.folder_tree),
+            workspace_search: std::mem::take(&mut self.workspace_search),
             outline_drag: self.outline_drag.take(),
             split_drag: self.split_drag.take(),
             outline_minimap_open: self.outline_minimap_open,
@@ -189,6 +193,7 @@ impl State {
         self.files_menu = incoming.files_menu;
         self.sidebar_open = incoming.sidebar_open;
         self.folder_tree = incoming.folder_tree;
+        self.workspace_search = incoming.workspace_search;
         self.outline_drag = incoming.outline_drag;
         self.split_drag = incoming.split_drag;
         self.outline_minimap_open = incoming.outline_minimap_open;

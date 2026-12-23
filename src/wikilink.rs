@@ -959,7 +959,7 @@ pub(crate) fn active_doc_wikilink_query(s: &State) -> Option<(Option<u64>, WikiL
             }
             Some((Some(block_id), q))
         }
-        DocumentMode::Source | DocumentMode::Split => {
+        DocumentMode::Source => {
             if !doc.edit.focused {
                 return None;
             }
@@ -968,6 +968,27 @@ pub(crate) fn active_doc_wikilink_query(s: &State) -> Option<(Option<u64>, WikiL
                 return None;
             }
             Some((None, q))
+        }
+        DocumentMode::Split => {
+            if doc.edit.focused {
+                let q = active_wikilink_query(&doc.edit.text, doc.edit.anchor, doc.edit.focus)?;
+                if doc.wikilink_dismissed == Some((None, q.trigger_start)) {
+                    return None;
+                }
+                return Some((None, q));
+            }
+            let block_id = doc.focused_block?;
+            let q = doc
+                .blocks
+                .with_block_by_id(block_id, doc.focused_block, |block| {
+                    let edit = block.rich_edit()?;
+                    active_wikilink_query(&edit.text, edit.anchor, edit.focus)
+                })
+                .flatten()?;
+            if doc.wikilink_dismissed == Some((Some(block_id), q.trigger_start)) {
+                return None;
+            }
+            Some((Some(block_id), q))
         }
     }
 }

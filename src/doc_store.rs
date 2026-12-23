@@ -1328,6 +1328,258 @@ pub(crate) enum PendingMetadataDelta {
     Splice(MetadataSpliceDelta),
 }
 
+#[derive(Default)]
+struct FootnoteIndex {
+    defined_labels: HashMap<String, usize>,
+    referenced_labels: HashMap<String, usize>,
+    block_def_label: HashMap<u64, String>,
+    block_ref_labels: HashMap<u64, Vec<String>>,
+    rev: u64,
+}
+
+impl FootnoteIndex {
+    fn clear(&mut self) {
+        let had_entries = !self.defined_labels.is_empty() || !self.referenced_labels.is_empty();
+        self.defined_labels.clear();
+        self.referenced_labels.clear();
+        self.block_def_label.clear();
+        self.block_ref_labels.clear();
+        if had_entries {
+            self.rev = self.rev.wrapping_add(1);
+        }
+    }
+
+    fn has_def(&self, label: &str) -> bool {
+        self.defined_labels.contains_key(label)
+    }
+
+    fn has_ref(&self, label: &str) -> bool {
+        self.referenced_labels.contains_key(label)
+    }
+
+    fn insert_slot(&mut self, slot: &BlockSlot, raw_source: &str) {
+        let id = slot.id();
+        let (def_label, ref_labels) = extract_slot_footnote_info(slot, raw_source);
+        self.set_block_entry(id, def_label, ref_labels);
+    }
+
+    fn remove_block(&mut self, block_id: u64) {
+        let mut membership_changed = false;
+        if let Some(old_def) = self.block_def_label.remove(&block_id)
+            && decrement_label_count(&mut self.defined_labels, &old_def)
+        {
+            membership_changed = true;
+        }
+        if let Some(old_refs) = self.block_ref_labels.remove(&block_id) {
+            for label in old_refs {
+                if decrement_label_count(&mut self.referenced_labels, &label) {
+                    membership_changed = true;
+                }
+            }
+        }
+        if membership_changed {
+            self.rev = self.rev.wrapping_add(1);
+        }
+    }
+
+    fn set_block_entry(
+        &mut self,
+        block_id: u64,
+        def_label: Option<String>,
+        ref_labels: Vec<String>,
+    ) {
+        let mut membership_changed = false;
+
+        let def_unchanged = self.block_def_label.get(&block_id) == def_label.as_ref();
+        if !def_unchanged {
+            if let Some(old_def) = self.block_def_label.remove(&block_id)
+                && decrement_label_count(&mut self.defined_labels, &old_def)
+            {
+                membership_changed = true;
+            }
+            if let Some(new_def) = def_label {
+                if increment_label_count(&mut self.defined_labels, &new_def) {
+                    membership_changed = true;
+                }
+                self.block_def_label.insert(block_id, new_def);
+            }
+        }
+
+        let refs_unchanged = match self.block_ref_labels.get(&block_id) {
+            Some(existing) => *existing == ref_labels,
+            None => ref_labels.is_empty(),
+        };
+        if !refs_unchanged {
+            if let Some(old_refs) = self.block_ref_labels.remove(&block_id) {
+                for label in old_refs {
+                    if decrement_label_count(&mut self.referenced_labels, &label) {
+                        membership_changed = true;
+                    }
+                }
+            }
+            if !ref_labels.is_empty() {
+                for label in &ref_labels {
+                    if increment_label_count(&mut self.referenced_labels, label) {
+                        membership_changed = true;
+                    }
+                }
+                self.block_ref_labels.insert(block_id, ref_labels);
+            }
+        }
+
+        if membership_changed {
+            self.rev = self.rev.wrapping_add(1);
+        }
+    }
+
+    fn rebuild(&mut self, slots: &[BlockSlot], raw_source: &str) {
+        let mut next = Self::default();
+        for slot in slots {
+            next.insert_slot(slot, raw_source);
+        }
+        let membership_changed = self.defined_labels.len() != next.defined_labels.len()
+            || self.referenced_labels.len() != next.referenced_labels.len()
+            || self
+                .defined_labels
+                .keys()
+                .any(|k| !next.defined_labels.contains_key(k))
+            || self
+                .referenced_labels
+                .keys()
+                .any(|k| !next.referenced_labels.contains_key(k));
+        next.rev = if membership_changed {
+            self.rev.wrapping_add(1)
+        } else {
+            self.rev
+        };
+        *self = next;
+    }
+}
+
+fn increment_label_count(map: &mut HashMap<String, usize>, label: &str) -> bool {
+    if let Some(count) = map.get_mut(label) {
+        *count += 1;
+        false
+    } else {
+        map.insert(label.to_owned(), 1);
+        true
+    }
+}
+
+fn decrement_label_count(map: &mut HashMap<String, usize>, label: &str) -> bool {
+    if let Some(count) = map.get_mut(label) {
+        if *count <= 1 {
+            map.remove(label);
+            return true;
+        }
+        *count -= 1;
+    }
+    false
+}
+
+fn scan_footnote_ref_labels_raw(raw: &str) -> Vec<String> {
+    if !raw.contains("[^") {
+        return Vec::new();
+    }
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'`' {
+            let tick_start = i;
+            while i < len && bytes[i] == b'`' {
+                i += 1;
+            }
+            let tick_len = i - tick_start;
+            let mut search = i;
+            let mut closed = None;
+            while search < len {
+                if bytes[search] == b'`' {
+                    let close_start = search;
+                    while search < len && bytes[search] == b'`' {
+                        search += 1;
+                    }
+                    if search - close_start == tick_len {
+                        closed = Some(search);
+                        break;
+                    }
+                } else {
+                    search += 1;
+                }
+            }
+            if let Some(end) = closed {
+                i = end;
+            }
+            continue;
+        }
+        if bytes[i] == b'[' && i + 2 < len && bytes[i + 1] == b'^' {
+            let label_start = i + 2;
+            let mut j = label_start;
+            let mut valid = true;
+            while j < len && bytes[j] != b']' {
+                if bytes[j].is_ascii_whitespace() || bytes[j] == b'[' {
+                    valid = false;
+                    break;
+                }
+                j += 1;
+            }
+            if valid && j > label_start && j < len && bytes[j] == b']' {
+                let label = &raw[label_start..j];
+                if !out.iter().any(|existing| existing == label) {
+                    out.push(label.to_owned());
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn scan_footnote_ref_labels_edited(edit: &TextEdit) -> Vec<String> {
+    if !edit.text.contains("[^") {
+        return Vec::new();
+    }
+    let Some(tokens) = crate::math::scan_rich_inline_tokens(&edit.text, edit.marks()) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for tok in tokens {
+        if let crate::math::RichInlineToken::FootnoteRef { label, .. } = tok
+            && !out.iter().any(|existing| existing == &label)
+        {
+            out.push(label);
+        }
+    }
+    out
+}
+
+fn extract_slot_footnote_info(slot: &BlockSlot, raw_source: &str) -> (Option<String>, Vec<String>) {
+    match slot {
+        BlockSlot::Raw(meta) => match &meta.summary {
+            RawBlockSummary::FootnoteDef { label } => {
+                let raw = raw_source.get(meta.source_range.clone()).unwrap_or("");
+                let body = extract_footnote_def_body(raw, label);
+                (Some(label.clone()), scan_footnote_ref_labels_raw(&body))
+            }
+            RawBlockSummary::Rich { .. } => {
+                let raw = raw_source.get(meta.source_range.clone()).unwrap_or("");
+                (None, scan_footnote_ref_labels_raw(raw))
+            }
+            _ => (None, Vec::new()),
+        },
+        BlockSlot::Edited(block) => match block.as_ref() {
+            EditorBlock::FootnoteDef { label, edit, .. } => {
+                (Some(label.clone()), scan_footnote_ref_labels_edited(edit))
+            }
+            EditorBlock::Rich { edit, .. } => (None, scan_footnote_ref_labels_edited(edit)),
+            _ => (None, Vec::new()),
+        },
+    }
+}
+
 pub(crate) struct BlockStore {
     raw_source: Arc<str>,
     ref_defs: String,
@@ -1335,6 +1587,7 @@ pub(crate) struct BlockStore {
     slots: Vec<BlockSlot>,
     id_to_index: HashMap<u64, usize>,
     focused_candidates: HashSet<u64>,
+    footnote_index: Box<FootnoteIndex>,
     live_cache: RefCell<LazyBlockCache>,
     search_cache: RefCell<SearchTextCache>,
     touched: bool,
@@ -1358,6 +1611,7 @@ impl BlockStore {
             slots: Vec::new(),
             id_to_index: HashMap::new(),
             focused_candidates: HashSet::new(),
+            footnote_index: Box::default(),
             live_cache: RefCell::new(LazyBlockCache::default()),
             search_cache: RefCell::new(SearchTextCache::default()),
             touched: false,
@@ -2276,9 +2530,12 @@ impl BlockStore {
         let ref_defs = extract_link_ref_defs(src, &covered_ranges);
         let ref_map = parse_link_ref_defs(&ref_defs);
         let mut id_to_index = HashMap::with_capacity(slots.len());
+        let mut footnote_index = FootnoteIndex::default();
         for (idx, slot) in slots.iter().enumerate() {
             id_to_index.insert(slot.id(), idx);
+            footnote_index.insert_slot(slot, src);
         }
+        footnote_index.rev = 0;
         Self {
             raw_source,
             ref_defs,
@@ -2286,6 +2543,7 @@ impl BlockStore {
             slots,
             id_to_index,
             focused_candidates: HashSet::new(),
+            footnote_index: Box::new(footnote_index),
             live_cache: RefCell::new(LazyBlockCache::default()),
             search_cache: RefCell::new(SearchTextCache::default()),
             touched: false,
@@ -2361,6 +2619,7 @@ impl BlockStore {
         self.slots.clear();
         self.id_to_index.clear();
         self.focused_candidates.clear();
+        self.footnote_index.clear();
         self.live_cache.borrow_mut().clear();
         self.search_cache.borrow_mut().clear();
         self.touched = false;
@@ -2472,6 +2731,7 @@ impl BlockStore {
             }
             self.id_to_index.insert(id, idx);
         }
+        self.footnote_index.rebuild(&self.slots, &self.raw_source);
         self.pending_metadata_delta = PendingMetadataDelta::Full;
         true
     }
@@ -2592,7 +2852,51 @@ impl BlockStore {
         self.id_to_index.contains_key(&block_id)
     }
 
+    pub(crate) fn is_footnote_def_id(&self, block_id: u64) -> bool {
+        let Some(&idx) = self.id_to_index.get(&block_id) else {
+            return false;
+        };
+        match self.slots.get(idx) {
+            Some(BlockSlot::Raw(meta)) => {
+                matches!(meta.summary, RawBlockSummary::FootnoteDef { .. })
+            }
+            Some(BlockSlot::Edited(block)) => {
+                matches!(block.as_ref(), EditorBlock::FootnoteDef { .. })
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) fn has_footnote_def(&self, label: &str) -> bool {
+        self.footnote_index.has_def(label)
+    }
+
+    pub(crate) fn has_footnote_ref(&self, label: &str) -> bool {
+        self.footnote_index.has_ref(label)
+    }
+
+    pub(crate) fn footnote_index_rev(&self) -> u64 {
+        self.footnote_index.rev
+    }
+
+    pub(crate) fn refresh_footnote_index_for_block(&mut self, block_id: u64) {
+        if let Some(&idx) = self.id_to_index.get(&block_id)
+            && let Some(slot) = self.slots.get(idx)
+        {
+            self.footnote_index.insert_slot(slot, &self.raw_source);
+        } else {
+            self.footnote_index.remove_block(block_id);
+        }
+    }
+
+    pub(crate) fn refresh_footnote_index(&mut self) {
+        self.footnote_index.rebuild(&self.slots, &self.raw_source);
+    }
+
     pub(crate) fn find_footnote_def_id(&self, label: &str) -> Option<u64> {
+        if !self.footnote_index.has_def(label) {
+            return None;
+        }
         for slot in &self.slots {
             match slot {
                 BlockSlot::Raw(meta) => {
@@ -2619,24 +2923,18 @@ impl BlockStore {
     }
 
     pub(crate) fn find_footnote_ref_block_id(&self, label: &str) -> Option<u64> {
-        let needle = format!("[^{label}]");
+        if !self.footnote_index.has_ref(label) {
+            return None;
+        }
         for slot in &self.slots {
-            match slot {
-                BlockSlot::Raw(meta) => {
-                    if matches!(meta.summary, RawBlockSummary::Rich { .. }) {
-                        let raw = self.raw_source.get(meta.source_range.clone()).unwrap_or("");
-                        if raw.contains(&needle) {
-                            return Some(meta.id);
-                        }
-                    }
-                }
-                BlockSlot::Edited(block) => {
-                    if let EditorBlock::Rich { id, edit, .. } = block.as_ref()
-                        && edit.text.contains(&needle)
-                    {
-                        return Some(*id);
-                    }
-                }
+            let id = slot.id();
+            if self
+                .footnote_index
+                .block_ref_labels
+                .get(&id)
+                .is_some_and(|labels| labels.iter().any(|existing| existing == label))
+            {
+                return Some(id);
             }
         }
         None
@@ -3325,7 +3623,9 @@ impl BlockStore {
         if block_has_focus(&block) {
             self.focused_candidates.insert(block.id());
         }
-        self.slots.insert(pos, BlockSlot::Edited(Box::new(block)));
+        let slot = BlockSlot::Edited(Box::new(block));
+        self.footnote_index.insert_slot(&slot, &self.raw_source);
+        self.slots.insert(pos, slot);
         self.reindex_from(pos);
         self.touched = true;
         self.record_splice(pos, pos, pos + 1, &[]);
@@ -3337,7 +3637,9 @@ impl BlockStore {
         if block_has_focus(&block) {
             self.focused_candidates.insert(id);
         }
-        self.slots.push(BlockSlot::Edited(Box::new(block)));
+        let slot = BlockSlot::Edited(Box::new(block));
+        self.footnote_index.insert_slot(&slot, &self.raw_source);
+        self.slots.push(slot);
         self.id_to_index.insert(id, pos);
         self.touched = true;
         self.record_splice(pos, pos, pos + 1, &[]);
@@ -3354,12 +3656,15 @@ impl BlockStore {
         }
         self.id_to_index.remove(&old_id);
         self.focused_candidates.remove(&old_id);
+        self.footnote_index.remove_block(old_id);
         if block_has_focus(&block) {
             self.focused_candidates.insert(new_id);
         } else {
             self.focused_candidates.remove(&new_id);
         }
-        self.slots[idx] = BlockSlot::Edited(Box::new(block));
+        let slot = BlockSlot::Edited(Box::new(block));
+        self.footnote_index.insert_slot(&slot, &self.raw_source);
+        self.slots[idx] = slot;
         self.id_to_index.insert(new_id, idx);
         self.touched = true;
         if old_id != new_id {
@@ -3379,6 +3684,7 @@ impl BlockStore {
         self.search_cache.borrow_mut().remove(id);
         self.id_to_index.remove(&id);
         self.focused_candidates.remove(&id);
+        self.footnote_index.remove_block(id);
         self.reindex_from(idx);
         self.touched = true;
         self.record_splice(idx, idx + 1, idx, &[id]);
@@ -3394,6 +3700,7 @@ impl BlockStore {
         self.search_cache.borrow_mut().remove(id);
         self.id_to_index.remove(&id);
         self.focused_candidates.remove(&id);
+        self.footnote_index.remove_block(id);
         self.reindex_from(idx);
         self.touched = true;
         self.record_splice(idx, idx + 1, idx, &[id]);
@@ -3440,6 +3747,7 @@ impl BlockStore {
                 content_height: meta.content_height,
             }),
         };
+        self.footnote_index.insert_slot(&copy, &self.raw_source);
         self.slots.insert(idx + 1, copy);
         self.reindex_from(idx + 1);
         self.touched = true;
