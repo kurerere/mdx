@@ -40098,6 +40098,347 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn split_mode_inline_divider_geometry_a11y_range_and_tab_order() {
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new(
+                    "# Split A11y\n\n```rust\nfn main() {}\n```\n".to_owned(),
+                    DocumentOrigin::Untitled,
+                ),
+            )];
+            s.active = 0;
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split_with_tx(tx);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+
+        let source_pane = element_info(&rt, "split-source-pane");
+        let handle = element_info(&rt, "split-resize-handle");
+        let divider = element_info(&rt, "split-divider");
+        let preview_pane = element_info(&rt, "split-preview-pane");
+
+        // Inline 24px handle sits between source and preview without overlapping either pane.
+        assert!(
+            handle.rect[2] >= 24.0 - 0.5,
+            "expected split-resize-handle width >= 24px, got {}",
+            handle.rect[2]
+        );
+        assert!(
+            source_pane.rect[0] + source_pane.rect[2] <= handle.rect[0] + 0.5,
+            "source pane overlaps split-resize-handle"
+        );
+        assert!(
+            handle.rect[0] + handle.rect[2] <= preview_pane.rect[0] + 0.5,
+            "split-resize-handle overlaps preview pane"
+        );
+        let handle_center = handle.rect[0] + handle.rect[2] * 0.5;
+        let divider_center = divider.rect[0] + divider.rect[2] * 0.5;
+        assert!(
+            (handle_center - divider_center).abs() <= 1.0,
+            "1px divider rule should be centered inside 24px handle"
+        );
+
+        // Tree order places split-resize-handle between split-source-pane and split-preview-pane.
+        let elements = rt.elements();
+        let pos_of = |key: &str| {
+            elements
+                .iter()
+                .position(|el| el.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing element {key}"))
+        };
+        assert!(pos_of("split-source-pane") < pos_of("split-resize-handle"));
+        assert!(pos_of("split-resize-handle") < pos_of("split-preview-pane"));
+
+        // Shift+Tab from split-resize-handle moves back to source editor input.
+        rt.update(|_, tx| tx.focus("split-resize-handle", true));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("split-resize-handle"));
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("input"));
+
+        // Accessibility tree exposes separator role, vertical orientation, range_value, and value text.
+        let body_w = element_info(&rt, "document-body").rect[2];
+        let available = (body_w - crate::ui::SPLIT_HANDLE_WIDTH).max(1.0);
+        let min_w = crate::ui::SPLIT_MIN_PANE_WIDTH.min(available * 0.5);
+        let max_source = (available - min_w).max(min_w);
+        let expected_min =
+            f64::from(((min_w / available).max(crate::settings::SPLIT_RATIO_MIN) * 100.0).round());
+        let expected_max = f64::from(
+            ((max_source / available).min(crate::settings::SPLIT_RATIO_MAX) * 100.0).round(),
+        );
+
+        let tree = rt.accessibility_json();
+        let sep =
+            find_a11y_node(&tree, "split-resize-handle").expect("split-resize-handle a11y node");
+        assert_eq!(sep["role"], "splitter");
+        assert_eq!(sep["orientation"], "vertical");
+        assert_eq!(sep["range"][0], 50.0);
+        assert_eq!(sep["range"][1], expected_min);
+        assert_eq!(sep["range"][2], expected_max);
+        assert_eq!(sep["value"], "50% source, 50% preview");
+
+        // Resizing via Home updates live range_value and value text to min_pct.
+        rt.update(|_, tx| tx.focus("split-resize-handle", true));
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Home,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        let tree_after = rt.accessibility_json();
+        let sep_after = find_a11y_node(&tree_after, "split-resize-handle")
+            .expect("split-resize-handle a11y node after Home");
+        assert_eq!(sep_after["range"][0], expected_min);
+        assert_eq!(
+            sep_after["value"],
+            crate::i18n::split_ratio_value_text(Language::En, expected_min as u32)
+        );
+    }
+
+    #[test]
+    fn split_mode_ratio_presets_single_click_resize_and_persist() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.toml");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.config_path = Some(cfg_path.clone());
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new(
+                    "# Presets\n\nSingle-pointer split resizing.\n".to_owned(),
+                    DocumentOrigin::Untitled,
+                ),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Presets are hidden outside active Split mode.
+        assert!(rt.find("split-ratio-30").is_none());
+        assert!(rt.find("split-ratio-50").is_none());
+        assert!(rt.find("split-ratio-70").is_none());
+
+        // Enter Split mode.
+        click(&mut rt, "split-toggle");
+        rt.frame(1.0 / 60.0);
+
+        for key in ["split-ratio-30", "split-ratio-50", "split-ratio-70"] {
+            let btn = element_info(&rt, key);
+            assert!(
+                btn.rect[2] >= 24.0 && btn.rect[3] >= 24.0,
+                "{key} hit target must be at least 24x24, got {}x{}",
+                btn.rect[2],
+                btn.rect[3]
+            );
+        }
+
+        // Single-click 30% preset: updates split_ratio, resizes panes, persists config.
+        click(&mut rt, "split-ratio-30");
+        rt.frame(1.0 / 60.0);
+        assert!((rt.state.split_ratio - 0.30).abs() < 1e-4);
+        let src_30 = element_info(&rt, "split-source-pane").rect[2];
+        let prev_30 = element_info(&rt, "split-preview-pane").rect[2];
+        assert!(src_30 < prev_30);
+        let tree_30 = rt.accessibility_json();
+        let node_30 = find_a11y_node(&tree_30, "split-ratio-30").expect("split-ratio-30 node");
+        assert!(a11y_states(node_30).contains(&"checked"));
+
+        // Single-click 70% preset: updates split_ratio and flips pane dominance.
+        click(&mut rt, "split-ratio-70");
+        rt.frame(1.0 / 60.0);
+        assert!((rt.state.split_ratio - 0.70).abs() < 1e-4);
+        let src_70 = element_info(&rt, "split-source-pane").rect[2];
+        let prev_70 = element_info(&rt, "split-preview-pane").rect[2];
+        assert!(src_70 > prev_70);
+
+        // Verify persisted config reflects 0.70.
+        rt.state.flush_config_sync();
+        let loaded = crate::settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("config should persist after preset click");
+        assert!((loaded.split_ratio - 0.70).abs() < 1e-4);
+
+        // Single-click 50% preset resets to balanced split.
+        click(&mut rt, "split-ratio-50");
+        rt.frame(1.0 / 60.0);
+        assert!((rt.state.split_ratio - 0.50).abs() < 1e-4);
+
+        // Narrow viewport fallback hides split ratio presets.
+        let mut narrow_state = State::default();
+        narrow_state.appearance.language = Language::En;
+        narrow_state.open_document_in_tab(OpenDocument::new(
+            TEST_SAMPLE.to_owned(),
+            DocumentOrigin::Untitled,
+        ));
+        let mut narrow_rt = Runtime::new(
+            narrow_state,
+            view,
+            (520.0, 600.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        narrow_rt.update(|s, tx| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split_with_tx(tx);
+            }
+        });
+        narrow_rt.frame(1.0 / 60.0);
+        assert!(narrow_rt.find("split-ratio-30").is_none());
+        assert!(narrow_rt.find("split-ratio-50").is_none());
+        assert!(narrow_rt.find("split-ratio-70").is_none());
+    }
+
+    #[test]
+    fn split_mode_overlay_dismissal_restores_exact_focus_target() {
+        let md = concat!(
+            "# Heading\n\n",
+            "Paragraph with footnote[^1].\n\n",
+            "```rust\nfn demo() {}\n```\n\n",
+            "| A | B |\n| - | - |\n| 1 | 2 |\n\n",
+            "[^1]: Footnote body.\n",
+        );
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new(md.to_owned(), DocumentOrigin::Untitled),
+            )];
+            s.active = 0;
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split_with_tx(tx);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+
+        let (rich_id, code_id, table_id, footnote_id) = {
+            let doc = rt.state.active_document().unwrap();
+            let mut rich = None;
+            let mut code = None;
+            let mut table = None;
+            let mut footnote = None;
+            for idx in 0..doc.blocks.len() {
+                let id = doc.blocks.id_at(idx).unwrap();
+                doc.blocks
+                    .with_block_by_id(id, doc.focused_block, |b| match b {
+                        crate::rich_md::EditorBlock::Rich { .. } if rich.is_none() => {
+                            rich = Some(id);
+                        }
+                        crate::rich_md::EditorBlock::Code { .. } if code.is_none() => {
+                            code = Some(id);
+                        }
+                        crate::rich_md::EditorBlock::Table { .. } if table.is_none() => {
+                            table = Some(id);
+                        }
+                        crate::rich_md::EditorBlock::FootnoteDef { .. } if footnote.is_none() => {
+                            footnote = Some(id);
+                        }
+                        _ => {}
+                    });
+            }
+            (
+                rich.expect("rich block"),
+                code.expect("code block"),
+                table.expect("table block"),
+                footnote.expect("footnote block"),
+            )
+        };
+
+        // is_focus_key_valid accepts source-editor, split-resize-handle, presets, and preview blocks in Split mode.
+        assert!(rt.state.is_focus_key_valid("source-editor"));
+        assert!(rt.state.is_focus_key_valid("split-resize-handle"));
+        assert!(rt.state.is_focus_key_valid("split-ratio-30"));
+        assert!(
+            rt.state
+                .is_focus_key_valid(&format!("block-drag-{rich_id}"))
+        );
+        assert!(rt.state.is_focus_key_valid(&format!("code-lang-{code_id}")));
+        assert!(
+            rt.state
+                .is_focus_key_valid(&format!("code-editor-{code_id}/input"))
+        );
+        assert!(
+            rt.state
+                .is_focus_key_valid(&format!("rich-block-{rich_id}"))
+        );
+        assert!(
+            rt.state
+                .is_focus_key_valid(&format!("footnote-block-{footnote_id}"))
+        );
+        assert!(
+            rt.state
+                .is_focus_key_valid(&crate::table::cell_key(table_id, 0, 0))
+        );
+
+        // Opening and dismissing Settings restores exact saved focus key in Split mode.
+        let rich_key = format!("rich-block-{rich_id}");
+        for (saved_key, expected_focus) in [
+            ("split-resize-handle", "split-resize-handle"),
+            ("source-editor", "input"),
+            (rich_key.as_str(), rich_key.as_str()),
+        ] {
+            rt.update(|s, _| {
+                s.push_overlay_focus(OverlayKind::Settings, saved_key, true);
+                s.open_settings();
+            });
+            rt.frame(1.0 / 60.0);
+            rt.update(|s, tx| {
+                s.close_settings(tx);
+            });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(
+                focused_key(&rt).as_deref(),
+                Some(expected_focus),
+                "dismissing Settings in Split mode should restore focus to {expected_focus}"
+            );
+        }
+
+        // Narrow viewport fallback: split-resize-handle and preview block keys are invalid, falling back to source-editor.
+        let mut narrow_state = State::default();
+        narrow_state.appearance.language = Language::En;
+        narrow_state
+            .open_document_in_tab(OpenDocument::new(md.to_owned(), DocumentOrigin::Untitled));
+        let mut narrow_rt = Runtime::new(
+            narrow_state,
+            view,
+            (520.0, 600.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        narrow_rt.update(|s, tx| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split_with_tx(tx);
+            }
+        });
+        narrow_rt.frame(1.0 / 60.0);
+        assert!(narrow_rt.state.is_focus_key_valid("source-editor"));
+        assert!(!narrow_rt.state.is_focus_key_valid("split-resize-handle"));
+        assert!(!narrow_rt.state.is_focus_key_valid("split-ratio-50"));
+        assert!(
+            !narrow_rt
+                .state
+                .is_focus_key_valid(&format!("rich-block-{rich_id}"))
+        );
+    }
+
+    #[test]
     fn split_mode_preview_is_read_only_and_does_not_steal_source_focus() {
         let mut rt = runtime();
         rt.update(|s, tx| {
