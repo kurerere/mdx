@@ -17334,6 +17334,7 @@ let c = 3;
                     recovered_contents: "# Recovered\n".to_owned(),
                     disk_fingerprint: crate::doc_store::ContentFingerprint::of_str("# Disk\n"),
                 }],
+                confirming_discard: false,
             });
         });
         rt.frame(1.0 / 60.0);
@@ -31397,7 +31398,13 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         let unmemoized_start = Instant::now();
         for _ in 0..100usize {
             let cloned_source = std::hint::black_box(rust_body.clone());
-            let built = render_code_source_view(&cloned_source, Some("rust"), 760.0, &[], &k);
+            let built = render_code_source_view(
+                &cloned_source,
+                Some("rust"),
+                crate::settings::ProseWidth::Standard,
+                &[],
+                &k,
+            );
             std::hint::black_box(built);
         }
         let unmemoized_elapsed = unmemoized_start.elapsed();
@@ -32681,6 +32688,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             s.recovery_prompt = Some(RecoveryPromptState {
                 recovered_tabs: vec![],
                 conflicts: vec![],
+                confirming_discard: false,
             });
         });
         rt.frame(1.0 / 60.0);
@@ -32694,16 +32702,25 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         );
         assert_eq!(focused_key(&rt).as_deref(), Some("outline-toggle"));
 
-        // 2. Discard with no recorded trigger restores focus to a valid fallback target.
+        // 2. Two-step discard with no recorded trigger restores focus to a valid fallback target.
         rt.update(|s, tx| {
             tx.focus("recovery-prompt-discard", true);
             s.recovery_prompt = Some(RecoveryPromptState {
                 recovered_tabs: vec![],
                 conflicts: vec![],
+                confirming_discard: false,
             });
         });
         rt.frame(1.0 / 60.0);
         click(&mut rt, "recovery-prompt-discard");
+        assert!(
+            rt.state
+                .recovery_prompt
+                .as_ref()
+                .is_some_and(|p| p.confirming_discard),
+            "first discard click must enter confirmation step"
+        );
+        click(&mut rt, "recovery-prompt-confirm-discard");
         assert!(rt.state.recovery_prompt.is_none());
         assert!(
             !rt.state
@@ -32713,9 +32730,391 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         );
         let restored = focused_key(&rt);
         assert!(
-            restored.is_some() && restored.as_deref() != Some("recovery-prompt-discard"),
+            restored.is_some()
+                && restored.as_deref() != Some("recovery-prompt-discard")
+                && restored.as_deref() != Some("recovery-prompt-confirm-discard"),
             "discarding recovery prompt must restore focus to a valid target, got {restored:?}"
         );
+    }
+
+    #[test]
+    fn recovery_prompt_escape_close_and_backdrop_dismiss_safely_without_deleting_drafts() {
+        let dir = make_temp_test_dir("recovery-safe-dismiss");
+        let cfg_path = dir.join("config.json");
+        let doc_path = dir.join("notes.md");
+        std::fs::write(&doc_path, "# Disk version\n").expect("write initial file");
+
+        {
+            let mut state = State::default();
+            state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            load_file(&mut state, &doc_path);
+            if let Some(doc) = state.active_document_mut() {
+                doc.switch_to_source();
+                doc.insert_source_text("\nRecovered file edit.", true);
+            }
+            open_blank_document(&mut state);
+            if let Some(doc) = state.active_document_mut() {
+                doc.insert_source_text("# Unsaved untitled draft\n", true);
+            }
+            let mut tx = Tx::default();
+            poll_app(&mut state, 1.0, &mut tx);
+            poll_app(&mut state, 4.0, &mut tx);
+            poll_app(&mut state, 5.0, &mut tx);
+            state.session_worker.flush();
+        }
+
+        let recovery_dir = crate::session::recovery_dir_path(&cfg_path);
+
+        for mode in ["escape", "close-button", "backdrop"] {
+            let mut relaunched = State::default();
+            relaunched.apply_loaded_config(
+                cfg_path.clone(),
+                settings::ConfigLoadOutcome::Missing,
+                None,
+            );
+            let mut tx = Tx::default();
+            relaunched.restore_startup_session(&mut tx);
+            relaunched.session_worker.flush();
+
+            let prompt = relaunched
+                .recovery_prompt
+                .as_ref()
+                .expect("recovery prompt should open after crash");
+            let draft_paths: Vec<PathBuf> = prompt
+                .recovered_tabs
+                .iter()
+                .map(|r| crate::session::recovery_draft_path(&recovery_dir, &r.draft_id))
+                .collect();
+            assert_eq!(draft_paths.len(), 2);
+            for path in &draft_paths {
+                assert!(path.exists(), "draft file must exist before {mode} dismiss");
+            }
+
+            let mut rt = Runtime::new(
+                relaunched,
+                view,
+                DEFAULT_WINDOW_SIZE,
+                Env {
+                    system_dark: false,
+                    scale: 1.0,
+                },
+            );
+            rt.frame(1.0 / 60.0);
+
+            match mode {
+                "escape" => {
+                    let captured = dispatch_key(
+                        &mut rt,
+                        KeyEvent {
+                            key: Key::Escape,
+                            mods: Mods::default(),
+                        },
+                    );
+                    assert!(
+                        !captured,
+                        "handle_key must yield Escape to Dialog while recovery_prompt is open"
+                    );
+                }
+                "close-button" => {
+                    click(&mut rt, "close");
+                }
+                "backdrop" => {
+                    rt.pointer_down(4.0, 4.0);
+                    rt.pointer_up(4.0, 4.0);
+                    for _ in 0..10 {
+                        rt.frame(1.0 / 60.0);
+                    }
+                }
+                _ => unreachable!(),
+            }
+            rt.state.session_worker.flush();
+
+            assert!(
+                rt.state.recovery_prompt.is_none(),
+                "{mode} should close recovery_prompt_dialog"
+            );
+            assert_eq!(
+                rt.state.tabs.len(),
+                2,
+                "{mode} must not close recovered untitled tabs"
+            );
+            let file_doc = rt.state.tabs[0]
+                .as_document()
+                .expect("file tab must remain open");
+            assert!(
+                file_doc.markdown_text().contains("Recovered file edit."),
+                "{mode} must not reload file tab from disk"
+            );
+            let untitled_doc = rt.state.tabs[1]
+                .as_document()
+                .expect("untitled tab must remain open");
+            assert!(
+                untitled_doc
+                    .markdown_text()
+                    .contains("Unsaved untitled draft"),
+                "{mode} must keep untitled draft content"
+            );
+            for path in &draft_paths {
+                assert!(
+                    path.exists(),
+                    "{mode} must not delete recovery draft file {}",
+                    path.display()
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_prompt_two_step_discard_confirmation_and_cancel() {
+        let dir = make_temp_test_dir("recovery-two-step-discard");
+        let cfg_path = dir.join("config.json");
+        let doc_path = dir.join("draft.md");
+        std::fs::write(&doc_path, "# Original\n").expect("write original file");
+
+        {
+            let mut state = State::default();
+            state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            load_file(&mut state, &doc_path);
+            if let Some(doc) = state.active_document_mut() {
+                doc.switch_to_source();
+                doc.insert_source_text("\nUnsaved edit.", true);
+            }
+            open_blank_document(&mut state);
+            if let Some(doc) = state.active_document_mut() {
+                doc.insert_source_text("# Scratch\n", true);
+            }
+            let mut tx = Tx::default();
+            poll_app(&mut state, 1.0, &mut tx);
+            poll_app(&mut state, 4.0, &mut tx);
+            poll_app(&mut state, 5.0, &mut tx);
+            state.session_worker.flush();
+        }
+
+        let recovery_dir = crate::session::recovery_dir_path(&cfg_path);
+        let mut relaunched = State::default();
+        relaunched.apply_loaded_config(
+            cfg_path.clone(),
+            settings::ConfigLoadOutcome::Missing,
+            None,
+        );
+        let mut tx = Tx::default();
+        relaunched.restore_startup_session(&mut tx);
+        relaunched.session_worker.flush();
+
+        let draft_paths: Vec<PathBuf> = relaunched
+            .recovery_prompt
+            .as_ref()
+            .expect("recovery prompt open")
+            .recovered_tabs
+            .iter()
+            .map(|r| crate::session::recovery_draft_path(&recovery_dir, &r.draft_id))
+            .collect();
+        assert_eq!(draft_paths.len(), 2);
+
+        let mut rt = Runtime::new(
+            relaunched,
+            view,
+            DEFAULT_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.update(|s, _| {
+            s.push_overlay_focus(OverlayKind::RecoveryPrompt, "outline-toggle", true);
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Step 1: Click Discard -> enters confirmation step, no data deleted yet.
+        click(&mut rt, "recovery-prompt-discard");
+        rt.state.session_worker.flush();
+        assert!(
+            rt.state
+                .recovery_prompt
+                .as_ref()
+                .is_some_and(|p| p.confirming_discard)
+        );
+        assert!(rt.find("recovery-prompt-discard-warning").is_some());
+        assert!(rt.find("recovery-prompt-cancel-discard").is_some());
+        assert!(rt.find("recovery-prompt-confirm-discard").is_some());
+        assert_eq!(rt.state.tabs.len(), 2);
+        for path in &draft_paths {
+            assert!(path.exists(), "first discard click must not delete drafts");
+        }
+
+        // Step 2: Click Cancel -> returns to initial prompt without data loss.
+        click(&mut rt, "recovery-prompt-cancel-discard");
+        rt.state.session_worker.flush();
+        assert!(
+            rt.state
+                .recovery_prompt
+                .as_ref()
+                .is_some_and(|p| !p.confirming_discard)
+        );
+        assert!(rt.find("recovery-prompt-discard").is_some());
+        assert!(rt.find("recovery-prompt-accept").is_some());
+        assert!(rt.find("recovery-prompt-discard-warning").is_none());
+        assert_eq!(rt.state.tabs.len(), 2);
+        for path in &draft_paths {
+            assert!(path.exists(), "cancel must preserve draft files");
+        }
+
+        // Step 3: Click Discard then Confirm -> permanently deletes drafts, closes untitled tab,
+        // reloads file tab from disk, and restores overlay focus.
+        click(&mut rt, "recovery-prompt-discard");
+        click(&mut rt, "recovery-prompt-confirm-discard");
+        rt.state.session_worker.flush();
+
+        assert!(rt.state.recovery_prompt.is_none());
+        assert_eq!(rt.state.tabs.len(), 1, "untitled tab should be closed");
+        let file_doc = rt.state.tabs[0].as_document().expect("file tab remains");
+        assert_eq!(file_doc.markdown_text(), "# Original\n");
+        assert!(!file_doc.is_dirty());
+        for path in &draft_paths {
+            assert!(
+                !path.exists(),
+                "confirmed discard must delete draft file {}",
+                path.display()
+            );
+        }
+        assert_eq!(focused_key(&rt).as_deref(), Some("outline-toggle"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_prompt_lists_conflicts_and_clean_drafts_in_en_and_zh() {
+        let conflicts = vec!["conflict-a.md".to_owned(), "conflict-b.md".to_owned()];
+
+        let en_desc = crate::i18n::recovery_prompt_description(Language::En, 1, 2, &conflicts);
+        assert!(en_desc.contains("conflict-a.md"));
+        assert!(en_desc.contains("conflict-b.md"));
+        assert!(en_desc.contains("1 untitled draft"));
+        assert!(en_desc.contains("2 file drafts"));
+
+        let zh_desc = crate::i18n::recovery_prompt_description(Language::Zh, 1, 2, &conflicts);
+        assert!(zh_desc.contains("conflict-a.md"));
+        assert!(zh_desc.contains("conflict-b.md"));
+        assert!(zh_desc.contains("1 份未命名草稿"));
+        assert!(zh_desc.contains("2 份文件草稿"));
+
+        for (lang, untitled_label) in [(Language::En, "Untitled"), (Language::Zh, "未命名")] {
+            let mut rt = runtime();
+            rt.update(|s, _| {
+                s.appearance.language = lang;
+                s.tabs = vec![
+                    Tab::document(
+                        10,
+                        OpenDocument::file("# Disk\n".to_owned(), PathBuf::from("conflict-doc.md")),
+                    ),
+                    Tab::document(
+                        11,
+                        OpenDocument::file("# Clean\n".to_owned(), PathBuf::from("clean-doc.md")),
+                    ),
+                    Tab::document(
+                        12,
+                        OpenDocument::new("# Scratch\n".to_owned(), DocumentOrigin::Untitled),
+                    ),
+                ];
+                s.active = 0;
+                s.recovery_prompt = Some(RecoveryPromptState {
+                    recovered_tabs: vec![
+                        RecoveredTabRef {
+                            window_key: crate::windows::PRIMARY_WINDOW_KEY.to_owned(),
+                            tab_id: 11,
+                            draft_id: "draft-clean".to_owned(),
+                            is_untitled: false,
+                        },
+                        RecoveredTabRef {
+                            window_key: crate::windows::PRIMARY_WINDOW_KEY.to_owned(),
+                            tab_id: 12,
+                            draft_id: "draft-untitled".to_owned(),
+                            is_untitled: true,
+                        },
+                    ],
+                    conflicts: vec![RecoveryConflict {
+                        window_key: crate::windows::PRIMARY_WINDOW_KEY.to_owned(),
+                        tab_id: 10,
+                        path: PathBuf::from("conflict-doc.md"),
+                        draft_id: "draft-conflict".to_owned(),
+                        recovered_contents: "# Recovered\n".to_owned(),
+                        disk_fingerprint: crate::doc_store::ContentFingerprint::of_str("# Disk\n"),
+                    }],
+                    confirming_discard: false,
+                });
+            });
+            rt.frame(1.0 / 60.0);
+
+            assert!(rt.find("recovery-prompt-draft-list").is_some());
+            assert!(rt.find("recovery-prompt-item-0").is_some());
+            assert!(rt.find("recovery-prompt-item-1").is_some());
+            assert!(rt.find("recovery-prompt-item-2").is_some());
+
+            let all_text: String = rt
+                .elements()
+                .into_iter()
+                .filter_map(|e| e.text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                all_text.contains("conflict-doc.md"),
+                "{lang:?}: missing conflict filename in dialog"
+            );
+            assert!(
+                all_text.contains("clean-doc.md"),
+                "{lang:?}: missing clean filename in dialog"
+            );
+            assert!(
+                all_text.contains(untitled_label),
+                "{lang:?}: missing untitled tab title in dialog"
+            );
+        }
+
+        // Verify a long list stays bounded inside a small viewport.
+        let mut narrow = Runtime::new(
+            State::default(),
+            view,
+            MIN_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        narrow.update(|s, _| {
+            s.tabs.clear();
+            let mut recovered = Vec::new();
+            for i in 0..15u64 {
+                let id = 100 + i;
+                s.tabs.push(Tab::document(
+                    id,
+                    OpenDocument::file(
+                        format!("# Doc {i}\n"),
+                        PathBuf::from(format!("recovered-document-{i:02}.md")),
+                    ),
+                ));
+                recovered.push(RecoveredTabRef {
+                    window_key: crate::windows::PRIMARY_WINDOW_KEY.to_owned(),
+                    tab_id: id,
+                    draft_id: format!("draft-{i}"),
+                    is_untitled: false,
+                });
+            }
+            s.active = 0;
+            s.recovery_prompt = Some(RecoveryPromptState {
+                recovered_tabs: recovered,
+                conflicts: vec![],
+                confirming_discard: false,
+            });
+        });
+        narrow.frame(1.0 / 60.0);
+        let list_info = element_info(&narrow, "recovery-prompt-draft-list");
+        let discard_info = element_info(&narrow, "recovery-prompt-discard");
+        let accept_info = element_info(&narrow, "recovery-prompt-accept");
+        assert_in_viewport(&list_info, MIN_WINDOW_SIZE);
+        assert_in_viewport(&discard_info, MIN_WINDOW_SIZE);
+        assert_in_viewport(&accept_info, MIN_WINDOW_SIZE);
     }
 
     #[test]
@@ -33447,6 +33846,341 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         assert!(rt.find("find-regex-error").is_none());
         let count_ok = element_info(&rt, "find-count");
         assert_eq!(count_ok.label.as_deref(), Some("1 of 1 match"));
+    }
+
+    #[test]
+    fn find_replace_regex_error_is_concise_single_line_in_en_and_zh() {
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file("Alpha beta\n".to_owned(), PathBuf::from("fr-regex-i18n.md")),
+            )];
+            s.active = 0;
+            let doc = open_document_mut(s);
+            doc.open_find_replace(false, tx);
+            doc.find_replace.use_regex = true;
+            doc.find_replace.query.text = "(unclosed".to_owned();
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+
+        let alert_en = element_info(&rt, "find-regex-error");
+        assert_eq!(alert_en.role, "alert");
+        let label_en = alert_en.label.as_deref().unwrap_or("");
+        assert!(
+            label_en.starts_with("Regex error: unclosed group"),
+            "got: {label_en:?}"
+        );
+        assert!(
+            !label_en.contains('\n') && !label_en.contains('^'),
+            "got: {label_en:?}"
+        );
+
+        rt.update(|s, _| {
+            s.appearance.language = Language::Zh;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let alert_zh = element_info(&rt, "find-regex-error");
+        assert_eq!(alert_zh.role, "alert");
+        let label_zh = alert_zh.label.as_deref().unwrap_or("");
+        assert!(
+            label_zh.starts_with("正则表达式错误：未闭合的分组"),
+            "got: {label_zh:?}"
+        );
+        assert!(
+            !label_zh.contains('\n') && !label_zh.contains('^'),
+            "got: {label_zh:?}"
+        );
+    }
+
+    #[test]
+    fn find_replace_reports_replacement_counts_and_clears_on_interaction() {
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(
+                    "foo bar foo baz foo qux foo\n".to_owned(),
+                    PathBuf::from("fr-replace-feedback.md"),
+                ),
+            )];
+            s.active = 0;
+            let doc = open_document_mut(s);
+            doc.open_find_replace(true, tx);
+            doc.find_replace.query.text = "foo".to_owned();
+            doc.find_replace.replacement.text = "bar".to_owned();
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).find_replace.matches.len(), 4);
+
+        // 1. Clicking find-replace-one reports 1 replacement in role="status".
+        click(&mut rt, "find-replace-one");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state).find_replace.last_replaced_count,
+            Some(1)
+        );
+        let count = element_info(&rt, "find-count");
+        assert_eq!(count.role, "status");
+        assert_eq!(count.label.as_deref(), Some("Replaced 1 match"));
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.path.contains("find-count")
+                    && e.text.as_deref() == Some("Replaced 1 match")),
+            "expected visible replacement feedback in find-count"
+        );
+
+        // 2. Navigating matches clears the replacement feedback.
+        click(&mut rt, "find-next");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state).find_replace.last_replaced_count,
+            None
+        );
+        assert_eq!(
+            element_info(&rt, "find-count").label.as_deref(),
+            Some("2 of 3 matches")
+        );
+
+        // 3. Clicking find-replace-all reports remaining 3 matches and avoids red 0/0.
+        click(&mut rt, "find-replace-all");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state).find_replace.last_replaced_count,
+            Some(3)
+        );
+        let count_all = element_info(&rt, "find-count");
+        assert_eq!(count_all.role, "status");
+        assert_eq!(count_all.label.as_deref(), Some("Replaced 3 matches"));
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|e| e.path.contains("find-count") && e.text.as_deref() == Some("0/0")),
+            "find-count must not show 0/0 immediately after Replace All"
+        );
+
+        // Chinese localization of replacement feedback.
+        rt.update(|s, _| {
+            s.appearance.language = Language::Zh;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            element_info(&rt, "find-count").label.as_deref(),
+            Some("已替换 3 项")
+        );
+
+        // 4. Toggling Aa, Whole Word, and Regex each clear replacement feedback.
+        for toggle_key in ["find-case-toggle", "find-word-toggle", "find-regex-toggle"] {
+            rt.update(|s, _| {
+                s.appearance.language = Language::En;
+                open_document_mut(s).find_replace.set_replace_feedback(2);
+            });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(
+                element_info(&rt, "find-count").label.as_deref(),
+                Some("Replaced 2 matches")
+            );
+
+            click(&mut rt, toggle_key);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(
+                open_document(&rt.state).find_replace.last_replaced_count,
+                None,
+                "toggling {toggle_key} must clear replacement feedback"
+            );
+        }
+
+        // 5. Keyboard Enter and Cmd+Enter in replace-input report replacement counts.
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.find_replace.case_sensitive = false;
+            doc.find_replace.whole_word = false;
+            doc.find_replace.use_regex = false;
+            doc.find_replace.query.text = "bar".to_owned();
+            doc.find_replace.replacement.text = "quux".to_owned();
+            doc.refresh_find_matches();
+            doc.find_replace.query.focused = false;
+            doc.find_replace.replacement.focused = true;
+            tx.focus("replace-input", false);
+        });
+        rt.frame(1.0 / 60.0);
+        let initial_bars = open_document(&rt.state).find_replace.matches.len();
+        assert!(initial_bars >= 3);
+
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state).find_replace.last_replaced_count,
+            Some(1)
+        );
+        assert_eq!(
+            element_info(&rt, "find-count").label.as_deref(),
+            Some("Replaced 1 match")
+        );
+
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        let expected_remaining = initial_bars - 1;
+        assert_eq!(
+            open_document(&rt.state).find_replace.last_replaced_count,
+            Some(expected_remaining)
+        );
+        assert_eq!(
+            element_info(&rt, "find-count").label.as_deref(),
+            Some(format!("Replaced {expected_remaining} matches").as_str())
+        );
+
+        // 6. Editing query in find-input clears replacement feedback.
+        click(&mut rt, "find-input");
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Text("x".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state).find_replace.last_replaced_count,
+            None
+        );
+
+        // 7. Closing the bar clears replacement feedback.
+        rt.update(|s, _| {
+            open_document_mut(s).find_replace.set_replace_feedback(4);
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "find-close");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state).find_replace.last_replaced_count,
+            None
+        );
+    }
+
+    #[test]
+    fn find_replace_bar_compact_reflow_preserves_input_width_and_standard_single_row() {
+        for text_scale in [1.0_f32, 1.25, 1.5] {
+            for replace_open in [false, true] {
+                let mut rt = Runtime::new(
+                    State::default(),
+                    view,
+                    MIN_WINDOW_SIZE,
+                    Env {
+                        system_dark: false,
+                        scale: 1.0,
+                    },
+                );
+                rt.set_system_text_scale(text_scale);
+                rt.update(|s, tx| {
+                    s.appearance.language = Language::En;
+                    s.tabs = vec![Tab::document(
+                        1,
+                        OpenDocument::new(TEST_SAMPLE.to_owned(), DocumentOrigin::Untitled),
+                    )];
+                    s.active = 0;
+                    s.sidebar_open = true;
+                    s.sidebar_mode = crate::folder_tree::SidebarMode::Outline;
+                    if let Some(doc) = s.active_document_mut() {
+                        doc.open_find_replace(replace_open, tx);
+                        doc.find_replace.query.text = "markdown".to_owned();
+                        doc.refresh_find_matches();
+                    }
+                });
+                for _ in 0..15 {
+                    rt.frame(1.0 / 60.0);
+                }
+
+                let panel = element_info(&rt, "outline-panel");
+                let divider = element_info(&rt, "outline-divider");
+                let bar = element_info(&rt, "find-replace-bar");
+                let rail = element_info(&rt, "document-action-rail");
+                let find_input = element_info(&rt, "find-input");
+
+                assert!(
+                    rt.find("find-controls-row").is_some(),
+                    "expected compact reflow at MIN_WINDOW_SIZE (scale={text_scale}, replace={replace_open})"
+                );
+                assert_in_viewport(&bar, MIN_WINDOW_SIZE);
+                assert!(
+                    bar.rect[0] >= panel.rect[0] + panel.rect[2],
+                    "bar overlapped outline-panel (scale={text_scale}, replace={replace_open})"
+                );
+                assert!(
+                    bar.rect[0] >= divider.rect[0] + divider.rect[2] + 11.5,
+                    "bar overlapped outline-divider (scale={text_scale}, replace={replace_open})"
+                );
+                assert!(
+                    bar.rect[0] + bar.rect[2] <= rail.rect[0] - 2.0,
+                    "bar overlapped document-action-rail (scale={text_scale}, replace={replace_open})"
+                );
+                assert!(
+                    find_input.rect[2] >= 120.0 && find_input.rect[3] > 0.0,
+                    "find-input must keep usable minimum width (scale={text_scale}, replace={replace_open}): rect={:?}",
+                    find_input.rect
+                );
+                for key in [
+                    "find-toggle-replace",
+                    "find-input",
+                    "find-close",
+                    "find-case-toggle",
+                    "find-word-toggle",
+                    "find-regex-toggle",
+                    "find-count",
+                    "find-prev",
+                    "find-next",
+                ] {
+                    let info = element_info(&rt, key);
+                    assert_in_viewport(&info, MIN_WINDOW_SIZE);
+                }
+                if replace_open {
+                    let replace_input = element_info(&rt, "replace-input");
+                    assert_in_viewport(&replace_input, MIN_WINDOW_SIZE);
+                    assert!(
+                        replace_input.rect[2] >= 120.0 && replace_input.rect[3] > 0.0,
+                        "replace-input must keep usable minimum width (scale={text_scale}): rect={:?}",
+                        replace_input.rect
+                    );
+                    for key in ["find-replace-one", "find-replace-all"] {
+                        assert_in_viewport(&element_info(&rt, key), MIN_WINDOW_SIZE);
+                    }
+                }
+            }
+        }
+
+        // Standard window width keeps the existing single-row layout unchanged.
+        for replace_open in [false, true] {
+            let mut rt = runtime();
+            rt.update(|s, tx| {
+                s.appearance.language = Language::En;
+                s.tabs = vec![Tab::document(
+                    1,
+                    OpenDocument::new(TEST_SAMPLE.to_owned(), DocumentOrigin::Untitled),
+                )];
+                s.active = 0;
+                if let Some(doc) = s.active_document_mut() {
+                    doc.open_find_replace(replace_open, tx);
+                }
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.find("find-controls-row").is_none(),
+                "standard width must keep single-row layout (replace={replace_open})"
+            );
+        }
     }
 
     #[test]
@@ -35955,6 +36689,269 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn focus_mode_f8_toggles_and_only_rebuilds_affected_rows_on_focus_move() {
+        let md = "First paragraph.\n\nSecond paragraph.\n\nThird paragraph.\n\nFourth paragraph.\n";
+        let mut rt = runtime();
+        rt.set_viewport((1280.0, 800.0), 1.0);
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.to_owned(), PathBuf::from("focus.md")),
+            )];
+            s.active = 0;
+        });
+        rt.frame(0.001);
+
+        let ids: Vec<u64> = {
+            let doc = open_document(&rt.state);
+            (0..doc.blocks.len())
+                .filter_map(|i| doc.blocks.id_at(i))
+                .collect()
+        };
+        assert_eq!(ids.len(), 4);
+
+        // Press F8 to enable Focus Mode.
+        assert!(!rt.state.focus_mode);
+        let handled = dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Function(8),
+                mods: Mods::default(),
+            },
+        );
+        assert!(handled, "F8 must be handled as ToggleFocusMode");
+        assert!(rt.state.focus_mode);
+
+        // Focus block 0 and settle initial Focus Mode frame.
+        rt.update(|s, _| {
+            open_document_mut(s).focused_block = Some(ids[0]);
+        });
+        rt.frame(0.001);
+
+        // Moving focus from block 0 to block 1 should invalidate ONLY block 0 and block 1
+        // (previously active and newly active), leaving blocks 2 and 3 cached.
+        crate::ui::preview::reset_preview_row_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).focused_block = Some(ids[1]);
+        });
+        rt.frame(0.001);
+
+        let rebuilt = crate::ui::preview::preview_built_block_ids();
+        assert!(
+            rebuilt.contains(&ids[0]) && rebuilt.contains(&ids[1]),
+            "expected old ({}) and new ({}) active rows to rebuild, got {rebuilt:?}",
+            ids[0],
+            ids[1]
+        );
+        assert!(
+            !rebuilt.contains(&ids[2]) && !rebuilt.contains(&ids[3]),
+            "unrelated rows must stay memoized on focus change, got {rebuilt:?}"
+        );
+
+        // Press F8 again to disable Focus Mode.
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Function(8),
+                mods: Mods::default(),
+            },
+        ));
+        assert!(!rt.state.focus_mode);
+    }
+
+    #[test]
+    fn typewriter_mode_f9_toggles_adds_padding_and_tracks_preview_and_source() {
+        let mut md = String::new();
+        for i in 0..30 {
+            md.push_str(&format!("Paragraph number {i} with drafting content.\n\n"));
+        }
+        let mut rt = runtime();
+        rt.set_viewport((1280.0, 800.0), 1.0);
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.clone(), PathBuf::from("typewriter.md")),
+            )];
+            s.active = 0;
+        });
+        rt.frame(0.001);
+        rt.frame(0.001);
+
+        let canvas_off = element_info(&rt, "document-canvas");
+        let column_off = element_info(&rt, "markdown-column");
+        let canvas_h_off = canvas_off.rect[3];
+        let top_pad_off = column_off.rect[1] - canvas_off.rect[1];
+        assert!(
+            (top_pad_off - 48.0).abs() <= 1.0,
+            "default top padding expected 48, got {top_pad_off}"
+        );
+
+        // Press F9 to enable Typewriter Mode.
+        assert!(!rt.state.typewriter_mode);
+        let handled = dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Function(9),
+                mods: Mods::default(),
+            },
+        );
+        assert!(handled, "F9 must be handled as ToggleTypewriterMode");
+        assert!(rt.state.typewriter_mode);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let canvas_on = element_info(&rt, "document-canvas");
+        let column_on = element_info(&rt, "markdown-column");
+        let canvas_h_on = canvas_on.rect[3];
+        let top_pad_on = column_on.rect[1] - canvas_on.rect[1];
+        assert!(
+            top_pad_on >= 300.0,
+            "typewriter mode top padding must be ~half viewport (got {top_pad_on})"
+        );
+        assert!(
+            canvas_h_on > canvas_h_off + 200.0,
+            "typewriter mode must add half-viewport vertical padding (off={canvas_h_off}, on={canvas_h_on})"
+        );
+
+        // Source mode caret centering calculation advances monotonically with caret line.
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.switch_to_source_with_tx(tx);
+            doc.edit.set_caret(0);
+        });
+        let y_top = open_document(&rt.state).source_typewriter_scroll_y();
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            let end = doc.edit.text.len();
+            doc.edit.set_caret(end);
+            s.sync_typewriter_scroll(tx);
+        });
+        let y_bottom = open_document(&rt.state).source_typewriter_scroll_y();
+        assert!(
+            y_bottom > y_top + 100.0,
+            "source typewriter target_y must grow as caret moves down (top={y_top}, bottom={y_bottom})"
+        );
+    }
+
+    #[test]
+    fn prose_width_and_line_height_update_layout_caches_and_code_wrap() {
+        let md = "A long paragraph with enough words to wrap across multiple lines when the prose column width changes from narrow to standard to wide to full width.\n\n```rust\nlet value = 1234567890;\n```\n";
+        let mut rt = runtime();
+        rt.set_viewport((1280.0, 800.0), 1.0);
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.to_owned(), PathBuf::from("layout.md")),
+            )];
+            s.active = 0;
+        });
+        rt.frame(0.001);
+
+        let first_id = open_document(&rt.state).blocks.id_at(0).expect("block 0");
+        let center_key = format!("center-1-{first_id}");
+        let width_of = |rt: &rune::Runtime<State>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(center_key.as_str()))
+                .map(|e| e.rect[2])
+                .expect("center element")
+        };
+
+        let std_w = width_of(&rt);
+        assert!(
+            (std_w - 760.0).abs() <= 2.0,
+            "Standard prose width expected ~760, got {std_w}"
+        );
+
+        crate::ui::code_block::reset_code_source_view_build_counter();
+        rt.update(|s, _| {
+            assert!(s.set_prose_width(settings::ProseWidth::Narrow));
+        });
+        rt.frame(0.001);
+        let narrow_w = width_of(&rt);
+        assert!(
+            (narrow_w - 640.0).abs() <= 2.0,
+            "Narrow prose width expected ~640, got {narrow_w}"
+        );
+        assert_eq!(
+            crate::ui::code_block::code_source_view_build_count(),
+            1,
+            "changing ProseWidth preset must rebuild CodeView with new wrap width"
+        );
+
+        rt.update(|s, _| {
+            assert!(s.set_prose_width(settings::ProseWidth::Wide));
+        });
+        rt.frame(0.001);
+        let wide_w = width_of(&rt);
+        assert!(
+            (wide_w - 960.0).abs() <= 2.0,
+            "Wide prose width expected ~960, got {wide_w}"
+        );
+
+        rt.update(|s, _| {
+            assert!(s.set_prose_width(settings::ProseWidth::Full));
+        });
+        rt.frame(0.001);
+        let full_w = width_of(&rt);
+        assert!(
+            full_w > wide_w + 100.0,
+            "Full prose width expected > Wide ({wide_w}), got {full_w}"
+        );
+
+        // Line height updates rich_text_style_with_line_height, cached_row_heights, and resets cleanly.
+        let h_default = open_document(&rt.state).cached_row_heights[0];
+        rt.update(|s, _| {
+            assert!(s.set_line_height(settings::LINE_HEIGHT_MAX));
+        });
+        rt.frame(0.001);
+        let h_loose = open_document(&rt.state).cached_row_heights[0];
+        assert!(
+            h_loose > h_default,
+            "increasing line height must increase row height estimate ({h_default} -> {h_loose})"
+        );
+
+        rt.update(|s, _| {
+            assert!(s.reset_line_height());
+        });
+        rt.frame(0.001);
+        let h_reset = open_document(&rt.state).cached_row_heights[0];
+        assert!(
+            (h_reset - h_default).abs() < 1e-3,
+            "resetting line height must restore default height estimate ({h_default} vs {h_reset})"
+        );
+
+        // Settings > Appearance exposes all new controls.
+        rt.update(|s, _| {
+            s.open_settings();
+        });
+        rt.frame(0.001);
+        let keys: std::collections::HashSet<String> =
+            rt.elements().into_iter().filter_map(|e| e.key).collect();
+        for expected in [
+            "setting-prose-width",
+            "prose-width-narrow",
+            "prose-width-standard",
+            "prose-width-wide",
+            "prose-width-full",
+            "setting-line-height",
+            "line-height-decrease",
+            "line-height-increase",
+            "line-height-reset",
+            "setting-focus-mode",
+            "focus-mode-toggle",
+            "setting-typewriter-mode",
+            "typewriter-mode-toggle",
+        ] {
+            assert!(
+                keys.contains(expected),
+                "Settings > Appearance missing control key '{expected}'"
+            );
+        }
+    }
+
+    #[test]
     fn save_conflict_diff_computes_hunks_truncation_and_non_utf8_fallback() {
         // 1. Context collapse & side-by-side pairing.
         let mut disk_lines = Vec::new();
@@ -36459,5 +37456,248 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         rt.frame(1.0 / 60.0);
         assert!(rt.find("auto-save-description").is_some());
         assert!(rt.find("restore-session-description").is_some());
+    }
+
+    #[test]
+    fn legacy_config_without_recent_folders_deserializes_cleanly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        let legacy_json = r#"{
+            "theme": "dark",
+            "language": "en",
+            "recent": ["/tmp/example.md"],
+            "outline_width": 280.0
+        }"#;
+        std::fs::write(&cfg_path, legacy_json).expect("write legacy config");
+
+        let loaded = crate::settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("legacy config without recent_folders should deserialize");
+        assert_eq!(loaded.theme, crate::settings::Theme::Dark);
+        assert_eq!(loaded.language, Language::En);
+        assert_eq!(loaded.recent, vec![PathBuf::from("/tmp/example.md")]);
+        assert!(loaded.recent_folders.is_empty());
+    }
+
+    #[test]
+    fn open_folder_records_deduplicates_caps_and_persists_recent_folders() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        let folders: Vec<PathBuf> = (0..6)
+            .map(|i| {
+                let p = dir.path().join(format!("folder-{i}"));
+                std::fs::create_dir_all(&p).expect("create folder");
+                p
+            })
+            .collect();
+
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            s.load_config(cfg_path.clone(), None);
+            for folder in &folders {
+                s.open_folder(folder);
+            }
+            // Re-open folder[2] to verify deduplication and promotion to top.
+            s.open_folder(&folders[2]);
+            s.flush_config_sync();
+        });
+
+        let expected = vec![
+            folders[2].clone(),
+            folders[5].clone(),
+            folders[4].clone(),
+            folders[3].clone(),
+            folders[1].clone(),
+        ];
+        assert_eq!(rt.state.recent_folders, expected);
+
+        let loaded = crate::settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("persisted config should reload");
+        assert_eq!(loaded.recent_folders, expected);
+    }
+
+    #[test]
+    fn welcome_screen_starter_templates_and_recent_folders_work() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let folder_a = dir.path().join("alpha-notes");
+        let folder_b = dir.path().join("beta-docs");
+        std::fs::create_dir_all(&folder_a).expect("create folder_a");
+        std::fs::create_dir_all(&folder_b).expect("create folder_b");
+        std::fs::write(folder_a.join("index.md"), "# Alpha\n").expect("write alpha");
+
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Starter templates always render; Recent Folders hidden when empty.
+        assert!(rt.find("starter-templates").is_some());
+        for &tmpl in crate::templates::StarterTemplate::ALL {
+            assert!(
+                rt.find(&format!("starter-template-{}", tmpl.id()))
+                    .is_some(),
+                "missing welcome card for template {}",
+                tmpl.id()
+            );
+        }
+        assert!(rt.find("recent-folders").is_none());
+
+        // Populate recent_folders and verify Recent Folders section renders.
+        rt.update(|s, _| {
+            s.recent_folders = vec![folder_a.clone(), folder_b.clone()];
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("recent-folders").is_some());
+        assert!(rt.find("recent-folder-0").is_some());
+        assert!(rt.find("recent-folder-1").is_some());
+
+        // Clicking a recent folder opens it in the Files sidebar.
+        click(&mut rt, "recent-folder-0");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.sidebar_open);
+        assert_eq!(
+            rt.state.sidebar_mode,
+            crate::folder_tree::SidebarMode::Files
+        );
+        assert_eq!(
+            rt.state.folder_tree.root.as_deref(),
+            Some(folder_a.as_path())
+        );
+
+        // Clicking a starter template opens an unsaved Preview tab populated with template blocks.
+        click(&mut rt, "starter-template-meeting-notes");
+        rt.frame(1.0 / 60.0);
+        let doc = rt.state.active_document().expect("template doc open");
+        assert!(doc.path().is_none());
+        assert!(doc.is_dirty());
+        assert_eq!(doc.mode, DocumentMode::Preview);
+        assert!(doc.markdown_text().contains("# Meeting Notes"));
+        assert!(doc.markdown_text().contains("- [ ]"));
+
+        // New Document continues to open a blank tab.
+        rt.update(|s, _| s.reset_to_empty());
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "new-document");
+        rt.frame(1.0 / 60.0);
+        let blank = rt.state.active_document().expect("blank doc open");
+        assert!(blank.path().is_none());
+        assert!(blank.markdown_text().is_empty());
+    }
+
+    #[test]
+    fn missing_recent_folder_shows_error_and_prunes_persisted_history() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        let valid_folder = dir.path().join("still-here");
+        let missing_folder = dir.path().join("deleted-folder");
+        std::fs::create_dir_all(&valid_folder).expect("create valid folder");
+
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            s.load_config(cfg_path.clone(), None);
+            s.appearance.language = Language::En;
+            s.recent_folders = vec![missing_folder.clone(), valid_folder.clone()];
+            s.persist_config();
+            s.flush_config_sync();
+        });
+        rt.frame(1.0 / 60.0);
+
+        click(&mut rt, "recent-folder-0");
+        rt.update(|s, _| s.flush_config_sync());
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.recent_folders, vec![valid_folder.clone()]);
+        assert!(
+            rt.state
+                .errors
+                .items()
+                .iter()
+                .any(|item| matches!(&item.error, crate::error::AppError::OpenFolder { path, .. } if path == &missing_folder)),
+            "expected AppError::OpenFolder for missing recent folder"
+        );
+        let loaded = crate::settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("config persisted after pruning");
+        assert_eq!(loaded.recent_folders, vec![valid_folder]);
+    }
+
+    #[test]
+    fn files_sidebar_recent_folder_switcher_and_template_picker_work() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let folder_a = dir.path().join("workspace-a");
+        let folder_b = dir.path().join("workspace-b");
+        std::fs::create_dir_all(&folder_a).expect("create folder_a");
+        std::fs::create_dir_all(&folder_b).expect("create folder_b");
+
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_folder(&folder_b);
+            s.open_folder(&folder_a);
+        });
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        // Open recent folders switcher menu from files-toolbar.
+        click(&mut rt, "files-folder-switcher");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("files-recent-folder-0").is_some());
+        assert!(rt.find("files-recent-folder-1").is_some());
+        assert!(rt.find("files-menu-open-folder").is_some());
+
+        // Switch to folder_b via menu (index 1 since folder_a is at index 0).
+        click(&mut rt, "files-recent-folder-1");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.folder_tree.root.as_deref(),
+            Some(folder_b.as_path())
+        );
+        assert_eq!(rt.state.recent_folders[0], folder_b);
+        assert!(rt.state.files_menu.is_none());
+
+        // Open template picker menu next to new-file button and create a Technical Spec file.
+        click(&mut rt, "files-new-template");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("files-template-technical-spec").is_some());
+
+        click(&mut rt, "files-template-technical-spec");
+        rt.frame(1.0 / 60.0);
+        let created_path = folder_b.join("technical-spec.md");
+        assert!(
+            created_path.exists(),
+            "expected technical-spec.md in folder_b"
+        );
+        let on_disk = std::fs::read_to_string(&created_path).expect("read created template file");
+        assert!(on_disk.contains("# Technical Specification"));
+        assert_eq!(
+            rt.state.active_document().and_then(OpenDocument::path),
+            Some(created_path.as_path())
+        );
+    }
+
+    #[test]
+    fn starter_templates_and_new_strings_are_localized_for_all_languages() {
+        for &tmpl in crate::templates::StarterTemplate::ALL {
+            let en_title = tmpl.title(Language::En);
+            let zh_title = tmpl.title(Language::Zh);
+            let en_body = tmpl.markdown(Language::En);
+            let zh_body = tmpl.markdown(Language::Zh);
+            assert!(!en_title.is_empty() && !zh_title.is_empty());
+            assert_ne!(en_title, zh_title);
+            assert!(en_body.contains("# ") && en_body.contains("- [ ]"));
+            assert!(zh_body.contains("# ") && zh_body.contains("- [ ]"));
+            assert_ne!(en_body, zh_body);
+        }
+
+        let en = crate::i18n::strings(Language::En);
+        let zh = crate::i18n::strings(Language::Zh);
+        assert_ne!(en.starter_templates, zh.starter_templates);
+        assert_ne!(en.new_from_template, zh.new_from_template);
+        assert_ne!(en.recent_folders, zh.recent_folders);
+        assert_ne!(en.switch_folder, zh.switch_folder);
+        assert_ne!(en.open_another_folder, zh.open_another_folder);
     }
 }

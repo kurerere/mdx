@@ -181,6 +181,98 @@ pub fn step_text_scale_down(current: f32) -> f32 {
         .unwrap_or(TEXT_SCALE_MIN)
 }
 
+pub const LINE_HEIGHT_MIN: f32 = 1.4;
+pub const LINE_HEIGHT_MAX: f32 = 2.0;
+pub const LINE_HEIGHT_DEFAULT: f32 = 1.65;
+pub const LINE_HEIGHT_STEPS: &[f32] = &[1.4, 1.5, 1.65, 1.8, 1.9, 2.0];
+
+pub fn sanitize_line_height(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(LINE_HEIGHT_MIN, LINE_HEIGHT_MAX)
+    } else {
+        LINE_HEIGHT_DEFAULT
+    }
+}
+
+pub fn line_height_scale(value: f32) -> f32 {
+    let clamped = sanitize_line_height(value);
+    if (clamped - LINE_HEIGHT_DEFAULT).abs() < 1e-4 {
+        1.0
+    } else {
+        clamped / LINE_HEIGHT_DEFAULT
+    }
+}
+
+pub fn step_line_height_up(current: f32) -> f32 {
+    let cur = sanitize_line_height(current);
+    LINE_HEIGHT_STEPS
+        .iter()
+        .copied()
+        .find(|&step| step > cur + 1e-4)
+        .unwrap_or(LINE_HEIGHT_MAX)
+}
+
+pub fn step_line_height_down(current: f32) -> f32 {
+    let cur = sanitize_line_height(current);
+    LINE_HEIGHT_STEPS
+        .iter()
+        .rev()
+        .copied()
+        .find(|&step| step < cur - 1e-4)
+        .unwrap_or(LINE_HEIGHT_MIN)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProseWidth {
+    Narrow,
+    #[default]
+    Standard,
+    Wide,
+    Full,
+}
+
+impl ProseWidth {
+    pub const ALL: &'static [ProseWidth] = &[Self::Narrow, Self::Standard, Self::Wide, Self::Full];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Narrow => "narrow",
+            Self::Standard => "standard",
+            Self::Wide => "wide",
+            Self::Full => "full",
+        }
+    }
+
+    pub const fn max_width(self) -> Option<f32> {
+        match self {
+            Self::Narrow => Some(640.0),
+            Self::Standard => Some(760.0),
+            Self::Wide => Some(960.0),
+            Self::Full => None,
+        }
+    }
+
+    pub const fn estimation_width(self) -> f32 {
+        match self {
+            Self::Narrow => 640.0,
+            Self::Standard => 760.0,
+            Self::Wide => 960.0,
+            Self::Full => 1120.0,
+        }
+    }
+
+    pub fn label(self, lang: Language) -> &'static str {
+        let t = strings(lang);
+        match self {
+            Self::Narrow => t.prose_width_narrow,
+            Self::Standard => t.prose_width_standard,
+            Self::Wide => t.prose_width_wide,
+            Self::Full => t.prose_width_full,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppearanceSettings {
     pub theme: Theme,
@@ -188,6 +280,8 @@ pub struct AppearanceSettings {
     pub base_font: Option<String>,
     pub code_font: Option<String>,
     pub text_scale: f32,
+    pub prose_width: ProseWidth,
+    pub line_height: f32,
 }
 
 impl Default for AppearanceSettings {
@@ -198,6 +292,8 @@ impl Default for AppearanceSettings {
             base_font: None,
             code_font: None,
             text_scale: TEXT_SCALE_DEFAULT,
+            prose_width: ProseWidth::default(),
+            line_height: LINE_HEIGHT_DEFAULT,
         }
     }
 }
@@ -223,6 +319,10 @@ pub struct PersistedConfig {
     pub base_font: Option<String>,
     pub code_font: Option<String>,
     pub text_scale: f32,
+    pub prose_width: ProseWidth,
+    pub line_height: f32,
+    pub focus_mode: bool,
+    pub typewriter_mode: bool,
     pub shortcuts: ShortcutConfig,
     pub outline_width: f32,
     pub sidebar_mode: SidebarMode,
@@ -232,6 +332,7 @@ pub struct PersistedConfig {
     pub last_seen_version: Option<String>,
     pub pending_changelog: Option<crate::updater::PendingChangelog>,
     pub recent: Vec<PathBuf>,
+    pub recent_folders: Vec<PathBuf>,
     pub auto_save_enabled: bool,
     pub auto_save_interval_secs: u64,
     pub restore_session_on_startup: bool,
@@ -245,6 +346,10 @@ impl Default for PersistedConfig {
             base_font: None,
             code_font: None,
             text_scale: TEXT_SCALE_DEFAULT,
+            prose_width: ProseWidth::default(),
+            line_height: LINE_HEIGHT_DEFAULT,
+            focus_mode: false,
+            typewriter_mode: false,
             shortcuts: ShortcutConfig::default(),
             outline_width: 236.0,
             sidebar_mode: SidebarMode::default(),
@@ -254,6 +359,7 @@ impl Default for PersistedConfig {
             last_seen_version: None,
             pending_changelog: None,
             recent: Vec::new(),
+            recent_folders: Vec::new(),
             auto_save_enabled: false,
             auto_save_interval_secs: AUTO_SAVE_INTERVAL_DEFAULT_SECS,
             restore_session_on_startup: true,
@@ -1517,6 +1623,120 @@ pub fn settings_dialog(
                         .child(base_font_picker),
                 );
 
+            let current_prose_width = s.appearance.prose_width;
+            let mut prose_width_buttons = row().center_y().gap(6.0);
+            for &preset in ProseWidth::ALL {
+                let selected = current_prose_width == preset;
+                let btn = crate::ui::with_selected_state(
+                    Button::new(preset.label(lang))
+                        .variant(if selected {
+                            ButtonVariant::Contrast
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut State| {
+                            s.set_prose_width(preset);
+                        })
+                        .build(k)
+                        .key(format!("prose-width-{}", preset.id())),
+                    selected,
+                );
+                prose_width_buttons = prose_width_buttons.child(btn);
+            }
+
+            let cur_lh = sanitize_line_height(s.appearance.line_height);
+            let lh_text = format!("{cur_lh:.2}");
+            let can_lh_down = cur_lh > LINE_HEIGHT_MIN + 1e-4;
+            let can_lh_up = cur_lh < LINE_HEIGHT_MAX - 1e-4;
+            let is_default_lh = (cur_lh - LINE_HEIGHT_DEFAULT).abs() < 1e-4;
+
+            let lh_down_btn = Button::new("-")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(!can_lh_down)
+                .on_press(|s: &mut State| {
+                    s.step_line_height_down();
+                })
+                .build(k)
+                .label(t.line_height_decrease)
+                .key("line-height-decrease");
+
+            let lh_up_btn = Button::new("+")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(!can_lh_up)
+                .on_press(|s: &mut State| {
+                    s.step_line_height_up();
+                })
+                .build(k)
+                .label(t.line_height_increase)
+                .key("line-height-increase");
+
+            let lh_reset_btn = Button::new(t.shortcut_reset)
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .disabled(is_default_lh)
+                .on_press(|s: &mut State| {
+                    s.reset_line_height();
+                })
+                .build(k)
+                .label(t.line_height_reset)
+                .key("line-height-reset");
+
+            let lh_readout = crate::ui::status_region(
+                row()
+                    .key("line-height-value")
+                    .min_w(k.text_size(48.0).round())
+                    .px(4.0)
+                    .center()
+                    .child(text(lh_text).font(k.ty.ui_medium).color(k.c.text_base)),
+            );
+
+            let focus_mode_enabled = s.focus_mode;
+            let focus_mode_toggle = crate::ui::with_pressed_state(
+                Button::new(if focus_mode_enabled {
+                    t.toggle_on
+                } else {
+                    t.toggle_off
+                })
+                .variant(if focus_mode_enabled {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| {
+                    s.toggle_focus_mode();
+                })
+                .build(k)
+                .key("focus-mode-toggle")
+                .label(t.focus_mode),
+                focus_mode_enabled,
+            );
+
+            let typewriter_mode_enabled = s.typewriter_mode;
+            let typewriter_mode_toggle = crate::ui::with_pressed_state(
+                Button::new(if typewriter_mode_enabled {
+                    t.toggle_on
+                } else {
+                    t.toggle_off
+                })
+                .variant(if typewriter_mode_enabled {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.toggle_typewriter_mode(tx);
+                })
+                .build(k)
+                .key("typewriter-mode-toggle")
+                .label(t.typewriter_mode),
+                typewriter_mode_enabled,
+            );
+
             col()
                 .w_full()
                 .px(28.0)
@@ -1569,6 +1789,68 @@ pub fn settings_dialog(
                 )
                 .child(horizontal_rule(k))
                 .child(font_section)
+                .child(horizontal_rule(k))
+                .child(
+                    row()
+                        .key("setting-prose-width")
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .gap(16.0)
+                        .child(
+                            text(t.prose_width)
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base),
+                        )
+                        .child(prose_width_buttons),
+                )
+                .child(
+                    row()
+                        .key("setting-line-height")
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .gap(16.0)
+                        .child(
+                            text(t.line_height)
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base),
+                        )
+                        .child(
+                            row()
+                                .center_y()
+                                .gap(6.0)
+                                .child(lh_down_btn)
+                                .child(lh_readout)
+                                .child(lh_up_btn)
+                                .child(lh_reset_btn),
+                        ),
+                )
+                .child(horizontal_rule(k))
+                .child(
+                    row()
+                        .key("setting-focus-mode")
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .gap(16.0)
+                        .child(text(t.focus_mode).font(k.ty.ui_medium).color(k.c.text_base))
+                        .child(focus_mode_toggle),
+                )
+                .child(
+                    row()
+                        .key("setting-typewriter-mode")
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .gap(16.0)
+                        .child(
+                            text(t.typewriter_mode)
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base),
+                        )
+                        .child(typewriter_mode_toggle),
+                )
         }
         SettingsSection::General => {
             let default_control = if dialog.default_editor.setting {
@@ -2463,6 +2745,10 @@ mod tests {
             base_font: Some("Inter".to_owned()),
             code_font: Some("Geist Mono".to_owned()),
             text_scale: 1.5,
+            prose_width: ProseWidth::Wide,
+            line_height: 1.8,
+            focus_mode: true,
+            typewriter_mode: true,
             shortcuts: ShortcutConfig {
                 reload: "f5".to_owned(),
                 ..ShortcutConfig::default()
@@ -2481,6 +2767,7 @@ mod tests {
                 html_url: "https://github.com/kurerere/mdx/releases/tag/v0.1.2".to_owned(),
             }),
             recent: vec![PathBuf::from("README.md")],
+            recent_folders: vec![PathBuf::from("docs")],
             auto_save_enabled: true,
             auto_save_interval_secs: 120,
             restore_session_on_startup: false,
@@ -2695,5 +2982,51 @@ mod tests {
             load_config_from(&valid_path),
             ConfigLoadOutcome::Loaded(Box::new(cfg))
         );
+    }
+
+    #[test]
+    fn legacy_config_without_focus_typewriter_or_prose_layout_uses_safe_defaults() {
+        let legacy = r#"{
+            "theme": "light",
+            "language": "en",
+            "text_scale": 1.0
+        }"#;
+        let cfg: PersistedConfig = serde_json::from_str(legacy).expect("deserialize legacy");
+        assert_eq!(cfg.prose_width, ProseWidth::Standard);
+        assert!((cfg.line_height - LINE_HEIGHT_DEFAULT).abs() < 1e-6);
+        assert!(!cfg.focus_mode);
+        assert!(!cfg.typewriter_mode);
+    }
+
+    #[test]
+    fn line_height_sanitization_clamps_bounds_and_non_finite_values() {
+        assert_eq!(sanitize_line_height(f32::NAN), LINE_HEIGHT_DEFAULT);
+        assert_eq!(sanitize_line_height(f32::INFINITY), LINE_HEIGHT_DEFAULT);
+        assert_eq!(sanitize_line_height(f32::NEG_INFINITY), LINE_HEIGHT_DEFAULT);
+        assert_eq!(sanitize_line_height(0.5), LINE_HEIGHT_MIN);
+        assert_eq!(sanitize_line_height(4.2), LINE_HEIGHT_MAX);
+        assert_eq!(sanitize_line_height(1.8), 1.8);
+        assert!((line_height_scale(LINE_HEIGHT_DEFAULT) - 1.0).abs() < 1e-6);
+        assert!(line_height_scale(LINE_HEIGHT_MAX) > 1.0);
+        assert!(line_height_scale(LINE_HEIGHT_MIN) < 1.0);
+
+        assert!((step_line_height_up(LINE_HEIGHT_DEFAULT) - 1.8).abs() < 1e-4);
+        assert!((step_line_height_down(LINE_HEIGHT_DEFAULT) - 1.5).abs() < 1e-4);
+        assert!((step_line_height_up(LINE_HEIGHT_MAX) - LINE_HEIGHT_MAX).abs() < 1e-4);
+        assert!((step_line_height_down(LINE_HEIGHT_MIN) - LINE_HEIGHT_MIN).abs() < 1e-4);
+    }
+
+    #[test]
+    fn prose_width_presets_match_expected_bounds_and_serde_round_trip() {
+        assert_eq!(ProseWidth::Narrow.max_width(), Some(640.0));
+        assert_eq!(ProseWidth::Standard.max_width(), Some(760.0));
+        assert_eq!(ProseWidth::Wide.max_width(), Some(960.0));
+        assert_eq!(ProseWidth::Full.max_width(), None);
+
+        for &preset in ProseWidth::ALL {
+            let json = serde_json::to_string(&preset).expect("serialize prose width");
+            let back: ProseWidth = serde_json::from_str(&json).expect("deserialize prose width");
+            assert_eq!(back, preset);
+        }
     }
 }

@@ -597,6 +597,26 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
         .build(k, overlays);
 }
 
+fn danger_button(label: &'static str, k: &Kit) -> Button {
+    let danger_fg = k.c.danger.fg;
+    let danger_bg = k.c.danger.bg;
+    let danger_border = k.c.danger.border;
+    let danger_hover = k.alpha(danger_fg, if k.dark { 0.22 } else { 0.14 });
+    let danger_pressed = k.alpha(danger_fg, if k.dark { 0.30 } else { 0.20 });
+    Button::new(label)
+        .variant(ButtonVariant::Danger)
+        .control_size(ControlSize::Regular)
+        .skin_with(move |skin| {
+            skin.fill(danger_bg)
+                .ring(Some((1.0, danger_border)))
+                .ink(danger_fg)
+                .icon(danger_fg)
+                .hover(danger_hover)
+                .pressed(danger_pressed)
+                .shadows(Vec::new())
+        })
+}
+
 pub(crate) fn recovery_prompt_dialog(
     s: &State,
     k: &Kit,
@@ -621,42 +641,182 @@ pub(crate) fn recovery_prompt_dialog(
     } else {
         (t.recovery_discard_drafts, t.recovery_keep_recovered)
     };
-
-    let footer = row()
-        .gap(8.0)
-        .center_y()
-        .child(
-            Button::new(discard_label)
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
-                .on_press(|s: &mut State, tx: &mut Tx| {
-                    s.discard_recovery_prompt(tx);
-                })
-                .build(k)
-                .key("recovery-prompt-discard"),
+    let (confirm_discard_label, confirm_discard_warning) = if has_conflicts {
+        (
+            t.recovery_confirm_discard_conflicts,
+            t.recovery_confirm_discard_conflicts_warning,
         )
-        .child(
-            Button::new(accept_label)
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Regular)
-                .on_press(|s: &mut State, tx: &mut Tx| {
-                    s.accept_recovery_prompt(tx);
-                })
-                .build(k)
-                .key("recovery-prompt-accept"),
-        );
+    } else {
+        (
+            t.recovery_confirm_discard_drafts,
+            t.recovery_confirm_discard_drafts_warning,
+        )
+    };
 
-    Dialog::new("recovery-prompt", t.recovery_prompt_title)
+    let mut items: Vec<(String, bool)> =
+        Vec::with_capacity(prompt.conflicts.len() + prompt.recovered_tabs.len());
+    for conflict in &prompt.conflicts {
+        items.push((file_name(&conflict.path), true));
+    }
+    for rec in &prompt.recovered_tabs {
+        let name = s
+            .find_tab_any_window(rec.tab_id)
+            .map(|tab| tab.title(lang))
+            .unwrap_or_else(|| {
+                if rec.is_untitled || rec.draft_id.is_empty() {
+                    t.untitled_doc.to_owned()
+                } else {
+                    rec.draft_id.clone()
+                }
+            });
+        items.push((name, false));
+    }
+
+    let mut body = col().w_full().px(20.0).pb(12.0).gap(8.0);
+    let mut has_body = false;
+    if !items.is_empty() {
+        has_body = true;
+        let list_max_h = (viewport[1] * 0.28).clamp(84.0, 180.0);
+        let surface_bg = if k.dark { k.c.layer_02 } else { k.c.bg_base };
+        let item_style = scaled_text_style(k, 13.0, 500.0, 18.0);
+        let tag_style = scaled_text_style(k, 11.0, 500.0, 14.0);
+        let mut list = col().w_full().py(4.0);
+        for (idx, (name, is_conflict)) in items.into_iter().enumerate() {
+            let status_label = if is_conflict {
+                t.recovery_status_conflict
+            } else {
+                t.recovery_status_recovered
+            };
+            let (tag_fg, tag_bg, tag_border) = if is_conflict {
+                (k.c.danger.fg, k.c.danger.bg, k.c.danger.border)
+            } else {
+                (k.c.text_muted, k.c.layer_01, k.c.border_muted)
+            };
+            let item_row = row()
+                .key(format!("recovery-prompt-item-{idx}"))
+                .w_full()
+                .px(10.0)
+                .py(6.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(name)
+                        .font(item_style)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    row()
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(tag_bg)
+                        .border(0.5, tag_border)
+                        .child(text(status_label).font(tag_style).color(tag_fg)),
+                );
+            if idx > 0 {
+                list = list.child(horizontal_rule(k));
+            }
+            list = list.child(item_row);
+        }
+        let scroller = list
+            .max_h(list_max_h)
+            .min_h(0.0)
+            .scroll_bar(k)
+            .key("recovery-prompt-draft-list");
+        let list_frame = col()
+            .w_full()
+            .fill(surface_bg)
+            .radius(8.0)
+            .clip_rounded(8.0)
+            .border(1.0, k.c.border_muted)
+            .child(scroller);
+        body = body.child(list_frame);
+    }
+
+    if prompt.confirming_discard {
+        has_body = true;
+        body = body.child(
+            row()
+                .key("recovery-prompt-discard-warning")
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .radius(6.0)
+                .fill(k.c.danger.bg)
+                .border(1.0, k.c.danger.border)
+                .child(
+                    text(confirm_discard_warning)
+                        .font(k.ty.small)
+                        .color(k.c.danger.fg)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
+        );
+    }
+
+    let footer = if prompt.confirming_discard {
+        row()
+            .gap(8.0)
+            .center_y()
+            .child(
+                Button::new(t.unsaved_cancel)
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|s: &mut State, _tx: &mut Tx| {
+                        s.cancel_discard_recovery_prompt();
+                    })
+                    .build(k)
+                    .key("recovery-prompt-cancel-discard"),
+            )
+            .child(
+                danger_button(confirm_discard_label, k)
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        s.discard_recovery_prompt(tx);
+                    })
+                    .build(k)
+                    .key("recovery-prompt-confirm-discard"),
+            )
+    } else {
+        row()
+            .gap(8.0)
+            .center_y()
+            .child(
+                danger_button(discard_label, k)
+                    .on_press(|s: &mut State, _tx: &mut Tx| {
+                        s.begin_discard_recovery_prompt();
+                    })
+                    .build(k)
+                    .key("recovery-prompt-discard"),
+            )
+            .child(
+                Button::new(accept_label)
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        s.accept_recovery_prompt(tx);
+                    })
+                    .build(k)
+                    .key("recovery-prompt-accept"),
+            )
+    };
+
+    let mut dialog = Dialog::new("recovery-prompt", t.recovery_prompt_title)
         .open(true)
         .width(scaled_dialog_width(k, 440.0, viewport))
         .fit()
         .description(desc)
-        .close_label(discard_label)
+        .close_label(t.recovery_close)
         .on_close_tx(|s: &mut State, tx: &mut Tx| {
-            s.discard_recovery_prompt(tx);
-        })
-        .footer(footer)
-        .build(k, overlays);
+            s.dismiss_recovery_prompt(tx);
+        });
+    if has_body {
+        dialog = dialog.child(body);
+    }
+    dialog.footer(footer).build(k, overlays);
 }
 
 pub(crate) fn tab_bar(

@@ -205,13 +205,14 @@ pub(crate) struct CodeCardSpec<'a> {
     pub(crate) picker_open: bool,
     pub(crate) find_sig: u64,
     pub(crate) find_ranges: &'a [(usize, usize, bool)],
+    pub(crate) prose_width: crate::settings::ProseWidth,
     pub(crate) lang: Language,
 }
 
 pub(crate) fn render_code_source_view(
     body: &str,
     language: Option<&str>,
-    _prose_w: f32,
+    prose_width: crate::settings::ProseWidth,
     find_ranges: &[(usize, usize, bool)],
     k: &Kit,
 ) -> El {
@@ -227,7 +228,7 @@ pub(crate) fn render_code_source_view(
         })
         .line_numbers(false)
         .wrap_anywhere(true)
-        .wrap_width(Some(crate::ui::PROSE_MAX_WIDTH))
+        .wrap_width(prose_width.max_width())
         .plain()
         .padding(14.0, 12.0)
         .selectable(true);
@@ -254,6 +255,7 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
         picker_open,
         find_sig,
         find_ranges,
+        prose_width,
         lang,
     } = spec;
     let is_mermaid = mermaid::is_mermaid_language(language);
@@ -276,9 +278,10 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
     };
     let inner = if is_mermaid {
         let card_content = if body.trim().is_empty() {
-            render_code_source_view(body, language, prose_w, find_ranges, k)
+            render_code_source_view(body, language, prose_width, find_ranges, k)
         } else {
-            let max_diagram_w = (prose_w.min(760.0) - 2.0).max(240.0);
+            let diagram_cap = prose_width.max_width().unwrap_or(prose_w);
+            let max_diagram_w = (prose_w.min(diagram_cap) - 2.0).max(240.0);
             mermaid::render_mermaid_memo(
                 format!("mermaid-card-{block_id}"),
                 block_id,
@@ -287,13 +290,16 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
                 lang,
                 k,
                 (tab_id, reload_gen, block_rev),
-                Some(|| render_code_source_view(body, language, prose_w, find_ranges, k)),
+                Some(|| render_code_source_view(body, language, prose_width, find_ranges, k)),
             )
         };
         wrap_code_frame(card_content, language, meta, k)
     } else if language.is_some_and(|l| l.eq_ignore_ascii_case("diff")) && find_ranges.is_empty() {
-        let style =
-            markdown_style(k, crate::ui::quantize_preview_width(prose_w)).prose_center(false);
+        let style = markdown_style(
+            k,
+            crate::ui::quantize_preview_width_for(prose_w, prose_width),
+        )
+        .prose_center(false);
         let raw = blocks::serialize_code_block(fence, display_body);
         let lang_owned = language.map(str::to_owned);
         let frame_kit = k.clone();
@@ -325,9 +331,10 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
                 expanded,
                 k.dark,
                 k.text_scale().to_bits(),
+                prose_width,
                 find_sig,
             ),
-            || render_code_source_view(display_body, language, prose_w, find_ranges, k),
+            || render_code_source_view(display_body, language, prose_width, find_ranges, k),
         );
         wrap_code_frame(code_view, language, meta, k)
     };

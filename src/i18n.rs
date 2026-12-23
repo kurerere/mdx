@@ -238,7 +238,12 @@ pub struct Strings {
     pub saving_file: &'static str,
     pub reloading_file: &'static str,
     pub new_document: &'static str,
+    pub starter_templates: &'static str,
+    pub new_from_template: &'static str,
     pub recent_files: &'static str,
+    pub recent_folders: &'static str,
+    pub switch_folder: &'static str,
+    pub open_another_folder: &'static str,
     pub open_markdown_title: &'static str,
     pub save_markdown_title: &'static str,
     pub export_html_title: &'static str,
@@ -275,6 +280,17 @@ pub struct Strings {
     pub markdown_preview_sample: &'static str,
     pub markdown_preview_body: &'static str,
     pub text_size: &'static str,
+    pub prose_width: &'static str,
+    pub prose_width_narrow: &'static str,
+    pub prose_width_standard: &'static str,
+    pub prose_width_wide: &'static str,
+    pub prose_width_full: &'static str,
+    pub line_height: &'static str,
+    pub line_height_decrease: &'static str,
+    pub line_height_increase: &'static str,
+    pub line_height_reset: &'static str,
+    pub focus_mode: &'static str,
+    pub typewriter_mode: &'static str,
     pub code_font: &'static str,
     pub base_font: &'static str,
     pub font_default: &'static str,
@@ -418,6 +434,13 @@ pub struct Strings {
     pub recovery_apply_recovered: &'static str,
     pub recovery_keep_disk: &'static str,
     pub recovery_discard_drafts: &'static str,
+    pub recovery_close: &'static str,
+    pub recovery_status_conflict: &'static str,
+    pub recovery_status_recovered: &'static str,
+    pub recovery_confirm_discard_drafts: &'static str,
+    pub recovery_confirm_discard_conflicts: &'static str,
+    pub recovery_confirm_discard_drafts_warning: &'static str,
+    pub recovery_confirm_discard_conflicts_warning: &'static str,
 
     pub find_placeholder: &'static str,
     pub replace_placeholder: &'static str,
@@ -466,6 +489,8 @@ pub struct Strings {
     pub shortcut_toggle_mode: &'static str,
     pub shortcut_toggle_sidebar: &'static str,
     pub shortcut_toggle_outline: &'static str,
+    pub shortcut_toggle_focus_mode: &'static str,
+    pub shortcut_toggle_typewriter_mode: &'static str,
     pub shortcut_zoom_in: &'static str,
     pub shortcut_zoom_out: &'static str,
     pub shortcut_zoom_reset: &'static str,
@@ -555,7 +580,12 @@ pub static ZH: Strings = Strings {
     saving_file: "正在保存…",
     reloading_file: "正在刷新…",
     new_document: "新建文档",
+    starter_templates: "快捷模板",
+    new_from_template: "从模板新建",
     recent_files: "最近打开",
+    recent_folders: "最近文件夹",
+    switch_folder: "切换文件夹",
+    open_another_folder: "打开文件夹…",
     open_markdown_title: "打开 Markdown",
     save_markdown_title: "保存 Markdown",
     export_html_title: "导出 HTML",
@@ -592,6 +622,17 @@ pub static ZH: Strings = Strings {
     markdown_preview_sample: "Markdown 预览",
     markdown_preview_body: "清晰排版，专注阅读与写作。",
     text_size: "字体大小",
+    prose_width: "正文宽度",
+    prose_width_narrow: "窄",
+    prose_width_standard: "标准",
+    prose_width_wide: "宽",
+    prose_width_full: "全宽",
+    line_height: "行高",
+    line_height_decrease: "减小行高",
+    line_height_increase: "增大行高",
+    line_height_reset: "重置行高",
+    focus_mode: "专注模式",
+    typewriter_mode: "打字机模式",
     code_font: "代码字体",
     base_font: "基础字体",
     font_default: "默认",
@@ -735,6 +776,13 @@ pub static ZH: Strings = Strings {
     recovery_apply_recovered: "应用恢复的修改",
     recovery_keep_disk: "保留磁盘版本",
     recovery_discard_drafts: "丢弃草稿",
+    recovery_close: "关闭",
+    recovery_status_conflict: "冲突",
+    recovery_status_recovered: "已恢复",
+    recovery_confirm_discard_drafts: "永久删除草稿",
+    recovery_confirm_discard_conflicts: "永久删除冲突草稿",
+    recovery_confirm_discard_drafts_warning: "确定要永久删除这些未保存草稿吗？此操作无法撤销。",
+    recovery_confirm_discard_conflicts_warning: "确定要永久删除冲突文件的恢复草稿并保留磁盘版本吗？此操作无法撤销。",
 
     find_placeholder: "查找",
     replace_placeholder: "替换",
@@ -783,6 +831,8 @@ pub static ZH: Strings = Strings {
     shortcut_toggle_mode: "切换预览 / 源码",
     shortcut_toggle_sidebar: "切换侧边栏",
     shortcut_toggle_outline: "切换大纲",
+    shortcut_toggle_focus_mode: "切换专注模式",
+    shortcut_toggle_typewriter_mode: "切换打字机模式",
     shortcut_zoom_in: "放大",
     shortcut_zoom_out: "缩小",
     shortcut_zoom_reset: "重置缩放",
@@ -872,7 +922,12 @@ pub static EN: Strings = Strings {
     saving_file: "Saving…",
     reloading_file: "Reloading…",
     new_document: "New Document",
+    starter_templates: "Starter Templates",
+    new_from_template: "New from Template",
     recent_files: "Recent Files",
+    recent_folders: "Recent Folders",
+    switch_folder: "Switch Folder",
+    open_another_folder: "Open Folder…",
     open_markdown_title: "Open Markdown",
     save_markdown_title: "Save Markdown",
     export_html_title: "Export HTML",
@@ -909,6 +964,17 @@ pub static EN: Strings = Strings {
     markdown_preview_sample: "Markdown Preview",
     markdown_preview_body: "Clear typography for reading.",
     text_size: "Text Size",
+    prose_width: "Prose Width",
+    prose_width_narrow: "Narrow",
+    prose_width_standard: "Standard",
+    prose_width_wide: "Wide",
+    prose_width_full: "Full",
+    line_height: "Line Height",
+    line_height_decrease: "Decrease Line Height",
+    line_height_increase: "Increase Line Height",
+    line_height_reset: "Reset Line Height",
+    focus_mode: "Focus Mode",
+    typewriter_mode: "Typewriter Mode",
     code_font: "Code Font",
     base_font: "Base Font",
     font_default: "Default",
@@ -1052,6 +1118,13 @@ pub static EN: Strings = Strings {
     recovery_apply_recovered: "Apply Recovered Edits",
     recovery_keep_disk: "Keep Disk Version",
     recovery_discard_drafts: "Discard Drafts",
+    recovery_close: "Close",
+    recovery_status_conflict: "Conflict",
+    recovery_status_recovered: "Recovered",
+    recovery_confirm_discard_drafts: "Delete Drafts Permanently",
+    recovery_confirm_discard_conflicts: "Delete Conflicted Drafts",
+    recovery_confirm_discard_drafts_warning: "Permanently delete these unsaved drafts? This cannot be undone.",
+    recovery_confirm_discard_conflicts_warning: "Permanently delete the conflicted recovery drafts and keep the disk versions? This cannot be undone.",
 
     find_placeholder: "Find",
     replace_placeholder: "Replace",
@@ -1100,6 +1173,8 @@ pub static EN: Strings = Strings {
     shortcut_toggle_mode: "Toggle Preview / Source",
     shortcut_toggle_sidebar: "Toggle Sidebar",
     shortcut_toggle_outline: "Toggle Outline",
+    shortcut_toggle_focus_mode: "Toggle Focus Mode",
+    shortcut_toggle_typewriter_mode: "Toggle Typewriter Mode",
     shortcut_zoom_in: "Zoom In",
     shortcut_zoom_out: "Zoom Out",
     shortcut_zoom_reset: "Reset Zoom",
@@ -1348,6 +1423,33 @@ pub fn app_error_message(lang: Language, error: &AppError) -> String {
                 "Could not create a new file in this folder. Please try again.".to_owned()
             }
         },
+        AppError::OpenFolder { path, kind, .. } => {
+            let name = display_file_name(path);
+            match (lang, kind) {
+                (Language::Zh, ErrorKind::NotFound) => {
+                    format!("找不到文件夹“{name}”，它可能已被移动或删除，已从最近列表中移除。")
+                }
+                (Language::En, ErrorKind::NotFound) => {
+                    format!(
+                        "Could not find folder \"{name}\". It may have been moved or deleted, and was removed from recent folders."
+                    )
+                }
+                (Language::Zh, ErrorKind::PermissionDenied) => {
+                    format!("没有权限读取文件夹“{name}”，已从最近列表中移除。")
+                }
+                (Language::En, ErrorKind::PermissionDenied) => {
+                    format!(
+                        "Permission denied while opening folder \"{name}\". It was removed from recent folders."
+                    )
+                }
+                (Language::Zh, _) => {
+                    format!("无法打开文件夹“{name}”，已从最近列表中移除。")
+                }
+                (Language::En, _) => {
+                    format!("Could not open folder \"{name}\". It was removed from recent folders.")
+                }
+            }
+        }
         AppError::DropImageRequiresOpenDoc => strings(lang).drop_image_open_doc_first.to_owned(),
         AppError::DropMixedImagesSkipped => strings(lang).drop_mixed_images_skipped.to_owned(),
         AppError::PasteImageTargetGone { .. } => strings(lang).paste_image_target_gone.to_owned(),
@@ -1899,10 +2001,51 @@ pub fn find_match_status(lang: Language, current: usize, total: usize) -> String
     }
 }
 
-pub fn find_regex_error(lang: Language, error: &str) -> String {
-    match lang {
-        Language::Zh => format!("正则表达式错误：{error}"),
-        Language::En => format!("Regex error: {error}"),
+pub fn find_replace_feedback(lang: Language, count: usize) -> String {
+    match (lang, count) {
+        (Language::Zh, n) => format!("已替换 {n} 项"),
+        (Language::En, 1) => "Replaced 1 match".to_owned(),
+        (Language::En, n) => format!("Replaced {n} matches"),
+    }
+}
+
+pub(crate) fn find_regex_error(lang: Language, error: &crate::find_replace::RegexError) -> String {
+    use crate::find_replace::RegexErrorKind;
+    let detail: &str = match (&error.kind, lang) {
+        (RegexErrorKind::CompiledTooBig, Language::Zh) => "表达式过大",
+        (RegexErrorKind::CompiledTooBig, Language::En) => "pattern is too large",
+        (RegexErrorKind::UnclosedGroup, Language::Zh) => "未闭合的分组",
+        (RegexErrorKind::UnclosedGroup, Language::En) => "unclosed group",
+        (RegexErrorKind::UnopenedGroup, Language::Zh) => "多余的右括号",
+        (RegexErrorKind::UnopenedGroup, Language::En) => "unmatched closing parenthesis",
+        (RegexErrorKind::UnclosedClass, Language::Zh) => "未闭合的字符类",
+        (RegexErrorKind::UnclosedClass, Language::En) => "unclosed character class",
+        (RegexErrorKind::InvalidEscape, Language::Zh) => "无效的转义序列",
+        (RegexErrorKind::InvalidEscape, Language::En) => "invalid escape sequence",
+        (RegexErrorKind::InvalidRepetition, Language::Zh) => "无效的重复量词",
+        (RegexErrorKind::InvalidRepetition, Language::En) => "invalid repetition quantifier",
+        (RegexErrorKind::UnsupportedFeature, Language::Zh) => "不支持的正则语法",
+        (RegexErrorKind::UnsupportedFeature, Language::En) => "unsupported regex feature",
+        (RegexErrorKind::Syntax(msg), Language::Zh) => {
+            if msg.is_empty() {
+                "语法无效"
+            } else {
+                msg.as_str()
+            }
+        }
+        (RegexErrorKind::Syntax(msg), Language::En) => {
+            if msg.is_empty() {
+                "invalid syntax"
+            } else {
+                msg.as_str()
+            }
+        }
+    };
+    match (lang, error.column) {
+        (Language::Zh, Some(col)) => format!("正则表达式错误：{detail}（第 {col} 列）"),
+        (Language::Zh, None) => format!("正则表达式错误：{detail}"),
+        (Language::En, Some(col)) => format!("Regex error: {detail} (col {col})"),
+        (Language::En, None) => format!("Regex error: {detail}"),
     }
 }
 
@@ -1959,6 +2102,23 @@ pub fn recent_file_label(lang: Language, name: &str, parent: Option<&str>) -> St
             Language::En => format!("{name}, {dir}"),
         },
         None => name.to_owned(),
+    }
+}
+
+pub fn recent_folder_label(lang: Language, name: &str, parent: Option<&str>) -> String {
+    match parent.filter(|dir| !dir.is_empty()) {
+        Some(dir) => match lang {
+            Language::Zh => format!("{name}（{dir}）"),
+            Language::En => format!("{name} ({dir})"),
+        },
+        None => name.to_owned(),
+    }
+}
+
+pub fn starter_template_label(lang: Language, title: &str, description: &str) -> String {
+    match lang {
+        Language::Zh => format!("{title}：{description}"),
+        Language::En => format!("{title}: {description}"),
     }
 }
 
@@ -2046,6 +2206,44 @@ pub fn recovery_prompt_description(
             Language::Zh => "、",
             Language::En => ", ",
         });
+        let clean_total = untitled_count + clean_file_count;
+        if clean_total > 0 {
+            return match lang {
+                Language::Zh => {
+                    let clean_summary = match (untitled_count, clean_file_count) {
+                        (u, f) if u > 0 && f > 0 => {
+                            format!("{u} 份未命名草稿和 {f} 份文件草稿")
+                        }
+                        (u, 0) => format!("{u} 份未命名草稿"),
+                        (_, f) => format!("{f} 份文件草稿"),
+                    };
+                    format!(
+                        "检测到上次异常退出留下的未保存草稿。已自动恢复 {clean_summary}，另外以下文件在磁盘上已被外部修改：{joined}。是否将恢复的修改应用到编辑器中？"
+                    )
+                }
+                Language::En => {
+                    let untitled_part = match untitled_count {
+                        0 => None,
+                        1 => Some("1 untitled draft".to_owned()),
+                        u => Some(format!("{u} untitled drafts")),
+                    };
+                    let file_part = match clean_file_count {
+                        0 => None,
+                        1 => Some("1 file draft".to_owned()),
+                        f => Some(format!("{f} file drafts")),
+                    };
+                    let clean_summary = match (untitled_part, file_part) {
+                        (Some(u), Some(f)) => format!("{u} and {f}"),
+                        (Some(u), None) => u,
+                        (None, Some(f)) => f,
+                        (None, None) => unreachable!(),
+                    };
+                    format!(
+                        "Unsaved drafts were found after an unexpected exit. {clean_summary} recovered automatically, and these files changed on disk externally: {joined}. Apply the recovered edits over the disk versions?"
+                    )
+                }
+            };
+        }
         return match lang {
             Language::Zh => format!(
                 "检测到上次异常退出留下的未保存草稿。以下文件在磁盘上已被外部修改：{joined}。是否将恢复的修改应用到编辑器中？"
