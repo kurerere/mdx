@@ -62,17 +62,42 @@ pub(crate) fn scaled_text_style(k: &Kit, size: f32, weight: f32, line_height: f3
 }
 
 pub(crate) fn control_border(k: &Kit) -> Color {
-    k.alpha(k.c.text_base, if k.dark { 0.48 } else { 0.52 })
+    use crate::settings::ThemePreset;
+    let alpha = match ThemePreset::from_kit(k) {
+        ThemePreset::Light => 0.56,
+        ThemePreset::Dark => 0.52,
+        ThemePreset::Sepia => 0.60,
+        ThemePreset::Nord => 0.60,
+        ThemePreset::SolarizedLight => 0.64,
+        ThemePreset::SolarizedDark => 0.58,
+    };
+    k.alpha(k.c.text_base, alpha)
 }
 
 pub(crate) fn control_border_strong(k: &Kit) -> Color {
-    k.alpha(k.c.text_base, if k.dark { 0.62 } else { 0.66 })
+    use crate::settings::ThemePreset;
+    let alpha = match ThemePreset::from_kit(k) {
+        ThemePreset::Light => 0.68,
+        ThemePreset::Dark => 0.66,
+        ThemePreset::Sepia => 0.72,
+        ThemePreset::Nord => 0.72,
+        ThemePreset::SolarizedLight => 0.76,
+        ThemePreset::SolarizedDark => 0.70,
+    };
+    k.alpha(k.c.text_base, alpha)
 }
 
 pub(crate) fn scrollbar_thumb_colors(k: &Kit) -> (Color, Color) {
-    let thumb = k.alpha(k.c.text_base, if k.dark { 0.45 } else { 0.50 });
-    let thumb_hover = k.alpha(k.c.text_base, if k.dark { 0.60 } else { 0.64 });
-    (thumb, thumb_hover)
+    use crate::settings::ThemePreset;
+    let (rest, hover) = match ThemePreset::from_kit(k) {
+        ThemePreset::Light => (0.54, 0.68),
+        ThemePreset::Dark => (0.50, 0.64),
+        ThemePreset::Sepia => (0.58, 0.70),
+        ThemePreset::Nord => (0.58, 0.70),
+        ThemePreset::SolarizedLight => (0.62, 0.74),
+        ThemePreset::SolarizedDark => (0.56, 0.68),
+    };
+    (k.alpha(k.c.text_base, rest), k.alpha(k.c.text_base, hover))
 }
 
 #[derive(Clone, Copy)]
@@ -85,9 +110,59 @@ pub(crate) struct BlockCardPalette {
 pub(crate) fn block_card_palette(k: &Kit) -> BlockCardPalette {
     let c = &k.c;
     BlockCardPalette {
-        fill: k.alpha(c.text_base, if k.dark { 0.09 } else { 0.032 }),
-        header_fill: k.alpha(c.text_base, if k.dark { 0.12 } else { 0.052 }),
-        hairline: k.alpha(c.text_base, if k.dark { 0.18 } else { 0.09 }),
+        fill: k.alpha(c.text_base, if k.dark { 0.08 } else { 0.032 }),
+        header_fill: k.alpha(c.text_base, if k.dark { 0.11 } else { 0.052 }),
+        hairline: control_border(k),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AccentBadgePalette {
+    pub(crate) bg: Color,
+    pub(crate) fg: Color,
+}
+
+pub(crate) fn accent_badge_palette(k: &Kit) -> AccentBadgePalette {
+    use crate::settings::ThemePreset;
+    let hex = |s: &str| rune::color::hex(s).expect("valid badge hex color");
+    let (fg, bg_alpha) = match ThemePreset::from_kit(k) {
+        ThemePreset::Light => (hex("#134fa8"), 0.10),
+        ThemePreset::Dark => (hex("#8ec5ff"), 0.16),
+        ThemePreset::Sepia => (hex("#7f3b0e"), 0.10),
+        ThemePreset::Nord => (hex("#bce4ef"), 0.16),
+        ThemePreset::SolarizedLight => (hex("#105482"), 0.10),
+        ThemePreset::SolarizedDark => (hex("#9ad0f7"), 0.16),
+    };
+    AccentBadgePalette {
+        bg: k.alpha(k.c.text_accent, bg_alpha),
+        fg,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DiffPalette {
+    pub(crate) added_fg: Color,
+    pub(crate) added_bg: Color,
+    pub(crate) removed_fg: Color,
+    pub(crate) removed_bg: Color,
+}
+
+pub(crate) fn diff_palette(k: &Kit) -> DiffPalette {
+    use crate::settings::ThemePreset;
+    let hex = |s: &str| rune::color::hex(s).expect("valid diff hex color");
+    let (added_fg, added_a, removed_fg, removed_a) = match ThemePreset::from_kit(k) {
+        ThemePreset::Light => (hex("#146c32"), 0.10, hex("#a61d24"), 0.10),
+        ThemePreset::Dark => (hex("#56d364"), 0.14, hex("#ff847d"), 0.14),
+        ThemePreset::Sepia => (hex("#17662e"), 0.10, hex("#9f1d22"), 0.10),
+        ThemePreset::Nord => (hex("#a6e3a1"), 0.12, hex("#ffb3b5"), 0.12),
+        ThemePreset::SolarizedLight => (hex("#156930"), 0.10, hex("#a31f24"), 0.10),
+        ThemePreset::SolarizedDark => (hex("#74d482"), 0.14, hex("#ff958e"), 0.14),
+    };
+    DiffPalette {
+        added_fg,
+        added_bg: k.alpha(added_fg, added_a),
+        removed_fg,
+        removed_bg: k.alpha(removed_fg, removed_a),
     }
 }
 
@@ -1324,26 +1399,20 @@ pub(crate) fn config_alert_bar(
 pub(crate) fn kit_with_preset(preset: crate::settings::ThemePreset, text_scale: f32) -> Kit {
     let dark = preset.is_dark();
     let mut k = Kit::neutral(dark);
-    if let Some(palette) = preset.native_palette() {
-        k.c.page = palette.page;
-        k.c.bg_base = palette.bg_base;
-        k.c.layer_01 = palette.layer_01;
-        k.c.layer_02 = palette.layer_02;
-        k.c.text_base = palette.text_base;
-        k.c.text_muted = palette.text_muted;
-        k.c.text_faint = palette.text_faint;
-        k.c.text_accent = palette.text_accent;
-        k.c.border_base = palette.border_base;
-        k.c.border_focus = palette.border_focus;
-        k.c.icon_accent = palette.text_accent;
-        k.c.icon_muted = palette.text_muted;
-    } else if !dark {
-        k.c.page = k.c.bg_base;
-        k.c.text_faint = rune::color::hex("#686c73").expect("valid hex color");
-        let accent = rune::color::hex("#175cc0").expect("valid hex color");
-        k.c.text_accent = accent;
-        k.c.border_focus = accent;
-    }
+    let palette = preset.native_palette();
+    k.c.page = palette.page;
+    k.c.bg_base = palette.bg_base;
+    k.c.layer_01 = palette.layer_01;
+    k.c.layer_02 = palette.layer_02;
+    k.c.text_base = palette.text_base;
+    k.c.text_muted = palette.text_muted;
+    k.c.text_faint = palette.text_faint;
+    k.c.text_accent = palette.text_accent;
+    k.c.border_base = palette.border_base;
+    k.c.border_focus = palette.border_focus;
+    k.c.icon_accent = palette.text_accent;
+    k.c.icon_muted = palette.text_muted;
+    k.c.icon_faint = palette.icon_faint;
     k.metrics.dialog = Some(DialogMetrics {
         radius: 12.0,
         ..DialogMetrics::kit(&k)
