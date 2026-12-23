@@ -593,19 +593,19 @@ pub(crate) struct RetiredReloadData {
 
 pub(crate) enum PreparedReloadBody {
     Source {
-        edit: TextEdit,
+        edit: Box<TextEdit>,
     },
     Preview {
-        blocks: BlockStore,
+        blocks: Box<BlockStore>,
         next_block_id: u64,
-        metadata: BlockMetadata,
+        metadata: Box<BlockMetadata>,
         text_scale: f32,
     },
     Split {
         edit: Box<TextEdit>,
-        blocks: BlockStore,
+        blocks: Box<BlockStore>,
         next_block_id: u64,
-        metadata: BlockMetadata,
+        metadata: Box<BlockMetadata>,
         text_scale: f32,
     },
 }
@@ -737,6 +737,12 @@ pub(crate) enum DocumentNotice {
     DetachedDuplicate {
         original_path: PathBuf,
     },
+    FootnoteDefNotFound {
+        label: String,
+    },
+    FootnoteRefNotFound {
+        label: String,
+    },
 }
 
 pub(crate) struct PreparedReload {
@@ -769,16 +775,16 @@ impl PreparedReload {
         let text_scale = sanitize_effective_text_scale(text_scale);
         let body = match mode {
             DocumentMode::Source => PreparedReloadBody::Source {
-                edit: TextEdit::new(contents),
+                edit: Box::new(TextEdit::new(contents)),
             },
             DocumentMode::Preview => {
                 let mut next_block_id = start_block_id;
                 let blocks = BlockStore::from_markdown(contents, &mut next_block_id);
                 let metadata = compute_block_metadata(&blocks, text_scale);
                 PreparedReloadBody::Preview {
-                    blocks,
+                    blocks: Box::new(blocks),
                     next_block_id,
-                    metadata,
+                    metadata: Box::new(metadata),
                     text_scale,
                 }
             }
@@ -788,9 +794,9 @@ impl PreparedReload {
                 let metadata = compute_block_metadata(&blocks, text_scale);
                 PreparedReloadBody::Split {
                     edit: Box::new(TextEdit::new(contents)),
-                    blocks,
+                    blocks: Box::new(blocks),
                     next_block_id,
-                    metadata,
+                    metadata: Box::new(metadata),
                     text_scale,
                 }
             }
@@ -1704,6 +1710,7 @@ impl OpenDocument {
     }
 
     pub(crate) fn refresh_single_block_metadata(&mut self, block_id: u64) {
+        self.blocks.refresh_footnote_index_for_block(block_id);
         let Some(idx) = self.blocks.position_by_id(block_id) else {
             return;
         };
@@ -1796,6 +1803,7 @@ impl OpenDocument {
     }
 
     pub(crate) fn refresh_block_metadata(&mut self) {
+        self.blocks.refresh_footnote_index();
         let delta = self.blocks.take_pending_metadata_delta();
         let old_len = self.cached_row_keys.len();
         let new_len = self.blocks.len();
@@ -4450,10 +4458,32 @@ impl OpenDocument {
         self.bump_block_rev(block_id);
     }
 
+    fn set_footnote_notice(&mut self, notice: DocumentNotice) {
+        if !matches!(self.notice, Some(DocumentNotice::ExternalChange { .. })) {
+            self.notice = Some(notice);
+        }
+    }
+
+    fn clear_footnote_notice(&mut self) {
+        if matches!(
+            self.notice,
+            Some(
+                DocumentNotice::FootnoteDefNotFound { .. }
+                    | DocumentNotice::FootnoteRefNotFound { .. }
+            )
+        ) {
+            self.notice = None;
+        }
+    }
+
     pub(crate) fn jump_to_footnote_def(&mut self, label: &str, tx: &mut Tx) -> bool {
         let Some(block_id) = self.blocks.find_footnote_def_id(label) else {
+            self.set_footnote_notice(DocumentNotice::FootnoteDefNotFound {
+                label: label.to_owned(),
+            });
             return false;
         };
+        self.clear_footnote_notice();
         if let Some(idx) = self.blocks.position_by_id(block_id)
             && let Some(row_key) = self.cached_row_keys.get(idx).cloned()
         {
@@ -4465,8 +4495,12 @@ impl OpenDocument {
 
     pub(crate) fn jump_to_footnote_ref(&mut self, label: &str, tx: &mut Tx) -> bool {
         let Some(block_id) = self.blocks.find_footnote_ref_block_id(label) else {
+            self.set_footnote_notice(DocumentNotice::FootnoteRefNotFound {
+                label: label.to_owned(),
+            });
             return false;
         };
+        self.clear_footnote_notice();
         if let Some(idx) = self.blocks.position_by_id(block_id)
             && let Some(row_key) = self.cached_row_keys.get(idx).cloned()
         {
@@ -4541,25 +4575,25 @@ impl OpenDocument {
         };
         let block_id = ed.block_id;
         let next_alt = ed.alt_edit.text.clone();
-        let next_url = ed.url_edit.text.clone();
-        let mut changed = false;
+        let draft_url = ed.url_edit.text.clone();
+        let mut alt_changed = false;
+        let mut url_draft_differs = false;
         if let Some(EditorBlock::Image { alt, url, .. }) =
             self.blocks.materialize_by_id_mut(block_id)
         {
             if *alt != next_alt {
                 *alt = next_alt;
-                changed = true;
+                alt_changed = true;
             }
-            if *url != next_url {
-                *url = next_url;
-                changed = true;
-            }
+            url_draft_differs = *url != draft_url;
         }
-        if changed {
+        if alt_changed {
             self.bump_block_rev(block_id);
             self.mark_block_modified(block_id);
+        } else if url_draft_differs {
+            self.bump_block_rev(block_id);
         }
-        changed
+        alt_changed
     }
 
     pub(crate) fn commit_image_editor(&mut self) -> bool {
@@ -6329,10 +6363,7 @@ impl OpenDocument {
         self.refresh_single_block_metadata(lp.block_id);
         self.mark_blocks_modified();
         self.record_block_history(snap, false);
-        let key = match lp.table_cell {
-            Some((r, c)) => table::cell_key(lp.block_id, r, c),
-            None => format!("rich-block-{}", lp.block_id),
-        };
+        let key = crate::format::target_widget_key(&self.blocks, lp.block_id, lp.table_cell);
         tx.focus(key, false);
     }
 
@@ -6463,10 +6494,7 @@ impl OpenDocument {
         self.refresh_single_block_metadata(lp.block_id);
         self.mark_blocks_modified();
         self.record_block_history(snap, false);
-        let key = match lp.table_cell {
-            Some((r, c)) => table::cell_key(lp.block_id, r, c),
-            None => format!("rich-block-{}", lp.block_id),
-        };
+        let key = crate::format::target_widget_key(&self.blocks, lp.block_id, lp.table_cell);
         tx.focus(key, false);
     }
 
@@ -7417,7 +7445,7 @@ impl OpenDocument {
                     let blocks =
                         BlockStore::from_markdown(edit.text.clone(), &mut self.next_block_id);
                     let old_blocks = std::mem::replace(&mut self.blocks, blocks);
-                    self.edit = edit;
+                    self.edit = *edit;
                     self.cached_text_scale = target_scale;
                     let retired = RetiredReloadData {
                         _blocks: old_blocks,
@@ -7441,7 +7469,7 @@ impl OpenDocument {
                         self.cached_source_stats_dirty.set(true);
                     }
                     self.cached_source_headings_dirty = true;
-                    self.edit = edit;
+                    self.edit = *edit;
                     let old_blocks = std::mem::replace(&mut self.blocks, BlockStore::empty());
                     self.cached_text_scale = target_scale;
                     Some(RetiredReloadData {
@@ -7463,12 +7491,13 @@ impl OpenDocument {
                 metadata,
                 text_scale,
             } => {
+                let metadata = *metadata;
                 self.edit = if self.mode == DocumentMode::Split {
                     TextEdit::new(blocks.to_markdown())
                 } else {
                     TextEdit::new("")
                 };
-                let old_blocks = std::mem::replace(&mut self.blocks, blocks);
+                let old_blocks = std::mem::replace(&mut self.blocks, *blocks);
                 self.blocks.clear_pending_metadata_delta();
                 self.next_block_id = self.next_block_id.max(next_block_id);
                 self.cached_text_stats.set(metadata.total_text_stats);
@@ -7531,8 +7560,9 @@ impl OpenDocument {
                 metadata,
                 text_scale,
             } => {
+                let metadata = *metadata;
                 self.edit = *edit;
-                let old_blocks = std::mem::replace(&mut self.blocks, blocks);
+                let old_blocks = std::mem::replace(&mut self.blocks, *blocks);
                 self.blocks.clear_pending_metadata_delta();
                 self.next_block_id = self.next_block_id.max(next_block_id);
                 self.cached_text_stats.set(metadata.total_text_stats);

@@ -944,34 +944,52 @@ pub(crate) fn filter_wikilink_candidates(
 
 pub(crate) fn active_doc_wikilink_query(s: &State) -> Option<(Option<u64>, WikiLinkQuery)> {
     let doc = s.active_document()?;
-    let preview_query = || {
-        let block_id = doc.focused_block?;
-        let q = doc
-            .blocks
-            .with_block_by_id(block_id, doc.focused_block, |block| {
-                let edit = block.rich_edit()?;
-                active_wikilink_query(&edit.text, edit.anchor, edit.focus)
-            })
-            .flatten()?;
-        if doc.wikilink_dismissed == Some((Some(block_id), q.trigger_start)) {
-            return None;
-        }
-        Some((Some(block_id), q))
-    };
-    let source_query = || {
-        if !doc.edit.focused {
-            return None;
-        }
-        let q = active_wikilink_query(&doc.edit.text, doc.edit.anchor, doc.edit.focus)?;
-        if doc.wikilink_dismissed == Some((None, q.trigger_start)) {
-            return None;
-        }
-        Some((None, q))
-    };
     match doc.mode {
-        DocumentMode::Preview => preview_query(),
-        DocumentMode::Source => source_query(),
-        DocumentMode::Split => source_query().or_else(preview_query),
+        DocumentMode::Preview => {
+            let block_id = doc.focused_block?;
+            let q = doc
+                .blocks
+                .with_block_by_id(block_id, doc.focused_block, |block| {
+                    let edit = block.rich_edit()?;
+                    active_wikilink_query(&edit.text, edit.anchor, edit.focus)
+                })
+                .flatten()?;
+            if doc.wikilink_dismissed == Some((Some(block_id), q.trigger_start)) {
+                return None;
+            }
+            Some((Some(block_id), q))
+        }
+        DocumentMode::Source => {
+            if !doc.edit.focused {
+                return None;
+            }
+            let q = active_wikilink_query(&doc.edit.text, doc.edit.anchor, doc.edit.focus)?;
+            if doc.wikilink_dismissed == Some((None, q.trigger_start)) {
+                return None;
+            }
+            Some((None, q))
+        }
+        DocumentMode::Split => {
+            if doc.edit.focused {
+                let q = active_wikilink_query(&doc.edit.text, doc.edit.anchor, doc.edit.focus)?;
+                if doc.wikilink_dismissed == Some((None, q.trigger_start)) {
+                    return None;
+                }
+                return Some((None, q));
+            }
+            let block_id = doc.focused_block?;
+            let q = doc
+                .blocks
+                .with_block_by_id(block_id, doc.focused_block, |block| {
+                    let edit = block.rich_edit()?;
+                    active_wikilink_query(&edit.text, edit.anchor, edit.focus)
+                })
+                .flatten()?;
+            if doc.wikilink_dismissed == Some((Some(block_id), q.trigger_start)) {
+                return None;
+            }
+            Some((Some(block_id), q))
+        }
     }
 }
 

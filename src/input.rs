@@ -17,6 +17,9 @@ pub(crate) fn is_shortcut_action_available(s: &State, action: ShortcutAction) ->
         | ShortcutAction::SaveAs
         | ShortcutAction::ExportHtml
         | ShortcutAction::ExportPdf
+        | ShortcutAction::Print
+        | ShortcutAction::CopyAsHtml
+        | ShortcutAction::CopyAsMarkdown
         | ShortcutAction::ToggleMode
         | ShortcutAction::ToggleSplit
         | ShortcutAction::ToggleOutline => s.active_document().is_some(),
@@ -26,6 +29,7 @@ pub(crate) fn is_shortcut_action_available(s: &State, action: ShortcutAction) ->
             .is_some_and(OpenDocument::find_replace_open),
         ShortcutAction::QuickSwitcher
         | ShortcutAction::CommandPalette
+        | ShortcutAction::FindInFolder
         | ShortcutAction::OpenFile
         | ShortcutAction::OpenFolder
         | ShortcutAction::NewDocument
@@ -67,6 +71,10 @@ pub(crate) fn dispatch_shortcut_action(s: &mut State, action: ShortcutAction, tx
             } else {
                 false
             }
+        }
+        ShortcutAction::FindInFolder => {
+            s.open_workspace_search(tx);
+            true
         }
         ShortcutAction::Replace => {
             if s.active_document().is_some() {
@@ -127,6 +135,27 @@ pub(crate) fn dispatch_shortcut_action(s: &mut State, action: ShortcutAction, tx
                     request_export_active_document(s, crate::export::ExportFormat::Pdf, tx);
                 }
                 true
+            } else {
+                false
+            }
+        }
+        ShortcutAction::Print => {
+            if s.active_document().is_some() {
+                request_print_active_document(s, tx)
+            } else {
+                false
+            }
+        }
+        ShortcutAction::CopyAsHtml => {
+            if s.active_document().is_some() {
+                copy_active_as_html(s, tx)
+            } else {
+                false
+            }
+        }
+        ShortcutAction::CopyAsMarkdown => {
+            if s.active_document().is_some() {
+                copy_active_as_markdown(s, tx)
             } else {
                 false
             }
@@ -406,6 +435,9 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
+    if s.shortcuts.matches(ShortcutAction::FindInFolder, ev, tx) {
+        return dispatch_shortcut_action(s, ShortcutAction::FindInFolder, tx);
+    }
     if s.shortcuts.matches(ShortcutAction::Find, ev, tx) && s.active_document().is_some() {
         return dispatch_shortcut_action(s, ShortcutAction::Find, tx);
     }
@@ -437,8 +469,10 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     let cmd_ch = format::command_char(&ev.key);
+    let search_input_focused = s.workspace_search.query.focused;
     if ev.mods.cmd
         && !ev.mods.alt
+        && !search_input_focused
         && let Some(doc) = s.active_document_mut()
         && !doc.find_replace_input_focused()
         && doc.link_popover.is_none()
@@ -457,7 +491,8 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     let auto_pair_enabled = s.auto_pair_enabled;
-    if let Some(doc) = s.active_document_mut()
+    if !search_input_focused
+        && let Some(doc) = s.active_document_mut()
         && doc.mode == DocumentMode::Preview
         && !doc.find_replace_input_focused()
     {
@@ -640,6 +675,9 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         ShortcutAction::SaveAs,
         ShortcutAction::ExportHtml,
         ShortcutAction::ExportPdf,
+        ShortcutAction::Print,
+        ShortcutAction::CopyAsHtml,
+        ShortcutAction::CopyAsMarkdown,
         ShortcutAction::Save,
         ShortcutAction::OpenFile,
         ShortcutAction::OpenFolder,
