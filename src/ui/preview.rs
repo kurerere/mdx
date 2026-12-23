@@ -40,6 +40,7 @@ pub(crate) struct PreviewLayoutSpec {
     pub(crate) focus_mode: bool,
     pub(crate) typewriter_mode: bool,
     pub(crate) viewport_h: f32,
+    pub(crate) wikilink_popup: Option<crate::wikilink::ActiveWikiLinkPopup>,
 }
 
 fn apply_optional_max_w(el: El, max_w: Option<f32>) -> El {
@@ -319,14 +320,16 @@ fn rich_focused_field(
     text_color: Color,
     rich_style: RichStyle,
     find_ranges: &[(usize, usize, bool)],
+    wikilink_open: bool,
+    wikilink_active_option: Option<usize>,
     lang: Language,
     k: &Kit,
 ) -> El {
     let t = strings(lang);
     let c = &k.c;
+    let label = kind.a11y_label(lang);
     let mut field = text_input(edit, font_style)
         .key(format!("rich-block-{block_id}"))
-        .label(kind.a11y_label(lang))
         .w_full()
         .wrap_anywhere()
         .color(text_color)
@@ -336,6 +339,18 @@ fn rich_focused_field(
         .on_layout_tx(move |s: &mut State, rect, tx| {
             record_rich_field_layout(s, doc_tab_id, block_id, rect, tx);
         });
+    if wikilink_open {
+        let active_key = wikilink_active_option.map(|idx| format!("wikilink-item-{idx}"));
+        field = crate::ui::accessible_combobox_input(
+            field,
+            label,
+            true,
+            Some("wikilink-menu"),
+            active_key.as_deref(),
+        );
+    } else {
+        field = field.label(label);
+    }
     let hls = highlights_for_ranges(find_ranges, &edit.text, k);
     if !hls.is_empty() {
         field = field.text_highlights(hls);
@@ -1234,6 +1249,8 @@ pub(crate) fn rich_block_widget(
     ordered_num: Option<usize>,
     rich_style: RichStyle,
     focused_here: bool,
+    wikilink_open: bool,
+    wikilink_active_option: Option<usize>,
     selection: Option<(usize, usize)>,
     find_ranges: &[(usize, usize, bool)],
     line_height: f32,
@@ -1272,6 +1289,8 @@ pub(crate) fn rich_block_widget(
             text_color,
             rich_style,
             find_ranges,
+            wikilink_open,
+            wikilink_active_option,
             lang,
             k,
         )
@@ -4041,11 +4060,20 @@ pub(crate) fn markdown_document_with_options(
                             mermaid_rev: u64,
                             image_editing_here: bool,
                             footnote_rev: u64,
+                            wikilink_active_option: Option<usize>,
                         }
                         let is_heading = matches!(
                             block,
                             EditorBlock::Rich { kind, .. } if kind.heading_level().is_some()
                         );
+                        let (wikilink_open_here, wikilink_active_option) = if focused_here
+                            && let Some(popup) = layout.wikilink_popup
+                            && popup.block_id == Some(block_id)
+                        {
+                            (true, popup.active_option)
+                        } else {
+                            (false, None)
+                        };
                         let row_prose_key = match block {
                             EditorBlock::Rich { .. }
                             | EditorBlock::Rule { .. }
@@ -4081,7 +4109,8 @@ pub(crate) fn markdown_document_with_options(
                             | (u32::from(collapsed_frontmatter_here) << 13)
                             | (u32::from(active_math_here) << 14)
                             | (u32::from(focus_dimmed) << 15)
-                            | (u32::from(read_only) << 16);
+                            | (u32::from(read_only) << 16)
+                            | (u32::from(wikilink_open_here) << 17);
                         let footnote_rev = match block {
                             EditorBlock::Rich { .. } | EditorBlock::FootnoteDef { .. } => {
                                 doc.blocks.footnote_index_rev()
@@ -4109,6 +4138,7 @@ pub(crate) fn markdown_document_with_options(
                             mermaid_rev,
                             image_editing_here,
                             footnote_rev,
+                            wikilink_active_option,
                         };
                         let row_key = format!("doc-row-{doc_tab_id}-{block_id}");
                         let build_row = || {
@@ -4130,6 +4160,8 @@ pub(crate) fn markdown_document_with_options(
                                         ordered_num,
                                         rich_style,
                                         focused_here,
+                                        wikilink_open_here,
+                                        wikilink_active_option,
                                         sel_range,
                                         &find_linear,
                                         line_height,
@@ -5060,6 +5092,7 @@ pub(crate) fn preview_content_with_options(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn source_content(
     document: &OpenDocument,
     lang: Language,
@@ -5068,6 +5101,7 @@ pub(crate) fn source_content(
     typewriter_mode: bool,
     drawer_spring: Spring,
     reduced_motion: bool,
+    wikilink_popup: Option<crate::wikilink::ActiveWikiLinkPopup>,
 ) -> El {
     source_content_with_key(
         document,
@@ -5078,6 +5112,7 @@ pub(crate) fn source_content(
         drawer_spring,
         reduced_motion,
         "content-pane",
+        wikilink_popup,
     )
 }
 
@@ -5091,6 +5126,7 @@ pub(crate) fn source_content_with_key(
     drawer_spring: Spring,
     reduced_motion: bool,
     pane_key: &'static str,
+    wikilink_popup: Option<crate::wikilink::ActiveWikiLinkPopup>,
 ) -> El {
     let t = strings(lang);
     let c = &k.c;
@@ -5144,6 +5180,20 @@ pub(crate) fn source_content_with_key(
             s.sync_typewriter_scroll(tx);
             handled
         });
+    if let Some(popup) = wikilink_popup
+        && popup.block_id.is_none()
+    {
+        let active_key = popup
+            .active_option
+            .map(|idx| format!("wikilink-item-{idx}"));
+        field = crate::ui::accessible_combobox_input(
+            field,
+            t.markdown_source,
+            true,
+            Some("wikilink-menu"),
+            active_key.as_deref(),
+        );
+    }
     let hls = document
         .find_replace
         .source_highlights(&document.edit.text, k);

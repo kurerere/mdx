@@ -993,6 +993,34 @@ pub(crate) fn active_doc_wikilink_query(s: &State) -> Option<(Option<u64>, WikiL
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveWikiLinkPopup {
+    /// `Some(block_id)` when open for a rich preview block, `None` when open for the source editor.
+    pub(crate) block_id: Option<u64>,
+    /// Index of the currently highlighted option, if any candidates match.
+    pub(crate) active_option: Option<usize>,
+}
+
+pub(crate) fn active_wikilink_popup(s: &State) -> Option<ActiveWikiLinkPopup> {
+    s.folder_tree.root.as_ref()?;
+    let (block_id, query) = active_doc_wikilink_query(s)?;
+    let doc = s.active_document()?;
+    let candidates = filter_wikilink_candidates(
+        &s.folder_tree.link_index.notes,
+        &query.query,
+        doc.canonical_path(),
+    );
+    let active_option = if candidates.is_empty() {
+        None
+    } else {
+        Some(doc.wikilink_selected.min(candidates.len() - 1))
+    };
+    Some(ActiveWikiLinkPopup {
+        block_id,
+        active_option,
+    })
+}
+
 pub(crate) fn wikilink_autocomplete_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
     if s.folder_tree.root.is_none() {
         return;
@@ -1013,10 +1041,11 @@ pub(crate) fn wikilink_autocomplete_overlay(s: &State, k: &Kit, overlays: &mut V
         &query.query,
         doc.canonical_path(),
     );
-    let selected = if candidates.is_empty() {
+    let candidates_len = candidates.len();
+    let selected = if candidates_len == 0 {
         0
     } else {
-        doc.wikilink_selected.min(candidates.len() - 1)
+        doc.wikilink_selected.min(candidates_len - 1)
     };
 
     let mut list = col().w_full().padding(4.0).gap(2.0);
@@ -1075,7 +1104,7 @@ pub(crate) fn wikilink_autocomplete_overlay(s: &State, k: &Kit, overlays: &mut V
             .press(c.pressed)
             .child(label_col);
 
-            let item = crate::ui::accessible_option_button(
+            let item = crate::ui::accessible_listbox_option(
                 item_row,
                 cand.note.relative_path.clone(),
                 active_row,
@@ -1108,15 +1137,29 @@ pub(crate) fn wikilink_autocomplete_overlay(s: &State, k: &Kit, overlays: &mut V
         .child(list)
         .scroll_bar(k);
 
-    let menu = col()
-        .key("wikilink-menu")
-        .label(t.wikilink_autocomplete_label)
-        .w(crate::ui::scaled_width(k, 280.0))
-        .radius(10.0)
-        .fill(c.bg_base)
-        .border(1.0, hairline)
-        .clip_rounded(10.0)
-        .child(scroll_list);
+    let mut menu = crate::ui::accessible_listbox(
+        col()
+            .key("wikilink-menu")
+            .w(crate::ui::scaled_width(k, 280.0))
+            .radius(10.0)
+            .fill(c.bg_base)
+            .border(1.0, hairline)
+            .clip_rounded(10.0)
+            .child(scroll_list),
+        t.wikilink_autocomplete_label,
+    );
+    if candidates_len > 0 {
+        let count_msg = crate::i18n::wikilink_result_count(lang, candidates_len);
+        menu = menu.child(crate::ui::status_region(
+            row()
+                .key("wikilink-status")
+                .label(count_msg.clone())
+                .w_full()
+                .px(10.0)
+                .py(4.0)
+                .child(text(count_msg).font(k.ty.small).color(c.text_faint)),
+        ));
+    }
 
     let anchor_key = match block_id {
         Some(id) => format!("rich-block-{id}"),

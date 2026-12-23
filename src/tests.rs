@@ -44411,6 +44411,98 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         assert_eq!(open_document(&rt.state).edit.text, "Ref [[Alpha]]");
     }
 
+    #[test]
+    fn wikilink_autocomplete_exposes_combobox_listbox_option_and_status_semantics() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let index_path = tmp.path().join("Index.md");
+        let alpha_path = tmp.path().join("Alpha.md");
+        let plan_path = tmp.path().join("Project Plan.md");
+        std::fs::write(&index_path, "Start\n").unwrap();
+        std::fs::write(&alpha_path, "# Alpha\n").unwrap();
+        std::fs::write(&plan_path, "# Project Plan\n").unwrap();
+
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            open_initial_paths(s, &[tmp.path().to_path_buf(), index_path.clone()]);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.state.link_index_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+            s.apply_completed_link_index();
+        });
+        rt.frame(1.0 / 60.0);
+
+        // 1. Preview mode rich block input exposes combobox, expanded, controls, and activeDescendant
+        let bid = open_document(&rt.state)
+            .blocks
+            .id_at(0)
+            .expect("first block");
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().expect("active doc");
+            doc.focus_rich_block(bid, None);
+            if let Some(crate::rich_md::EditorBlock::Rich { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(bid)
+            {
+                edit.text = "See [[".to_owned();
+                let len = edit.text.len();
+                edit.set_caret(len);
+                edit.focused = true;
+            }
+            doc.bump_block_rev(bid);
+            tx.focus(format!("rich-block-{bid}"), false);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let preview_tree = rt.accessibility_json();
+        let rich_input = find_a11y_node(&preview_tree, &format!("rich-block-{bid}"))
+            .expect("rich block combobox");
+        assert_eq!(rich_input["role"], "editable-combo-box");
+        assert_eq!(rich_input["hasPopup"], "listbox");
+        assert_eq!(rich_input["autoComplete"], "list");
+        assert_eq!(rich_input["controls"], serde_json::json!(["wikilink-menu"]));
+        assert_eq!(rich_input["activeDescendant"], "wikilink-item-0");
+        assert!(a11y_states(rich_input).contains(&"expanded"));
+
+        let menu = find_a11y_node(&preview_tree, "wikilink-menu").expect("wikilink listbox");
+        assert_eq!(menu["role"], "list-box");
+        let opt0 = find_a11y_node(&preview_tree, "wikilink-item-0").expect("first option");
+        assert_eq!(opt0["role"], "list-box-option");
+        assert!(a11y_states(opt0).contains(&"selected"));
+        let status = find_a11y_node(&preview_tree, "wikilink-status").expect("wikilink status");
+        assert_eq!(status["role"], "status");
+        assert_eq!(status["name"], "3 matching notes");
+
+        // 2. Source mode editor exposes combobox, expanded, and controls("wikilink-menu")
+        click(&mut rt, "mode-toggle");
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().expect("active doc");
+            doc.edit.text = "Ref [[Al".to_owned();
+            let len = doc.edit.text.len();
+            doc.edit.set_caret(len);
+            doc.edit.focused = true;
+            tx.focus("source-editor", false);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let source_tree = rt.accessibility_json();
+        let source_input =
+            find_a11y_node(&source_tree, "input").expect("source editor combobox input");
+        assert_eq!(source_input["role"], "editable-combo-box");
+        assert_eq!(
+            source_input["controls"],
+            serde_json::json!(["wikilink-menu"])
+        );
+        assert_eq!(source_input["activeDescendant"], "wikilink-item-0");
+        assert!(a11y_states(source_input).contains(&"expanded"));
+
+        let src_status = find_a11y_node(&source_tree, "wikilink-status").expect("source status");
+        assert_eq!(src_status["role"], "status");
+        assert_eq!(src_status["name"], "1 matching note");
+    }
+
     fn decode_seed_ready_image_state(
         rt: &mut Runtime<State>,
         dir: &std::path::Path,
