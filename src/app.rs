@@ -7209,7 +7209,7 @@ pub(crate) fn enqueue_export_for_tab(
     let window_key = s
         .find_window_for_tab(tab_id)
         .unwrap_or_else(|| s.loaded_window.clone());
-    let Some((title, snapshot)) = s
+    let Some((title, snapshot, base_dir)) = s
         .find_tab_any_window_mut(tab_id)
         .and_then(Tab::as_document_mut)
         .map(|doc| {
@@ -7220,18 +7220,20 @@ pub(crate) fn enqueue_export_for_tab(
                 .filter(|st| !st.is_empty())
                 .unwrap_or(&doc_title)
                 .to_owned();
-            (stem, doc.fingerprint_snapshot())
+            let base_dir = doc.path().and_then(Path::parent).map(Path::to_path_buf);
+            (stem, doc.fingerprint_snapshot(), base_dir)
         })
     else {
         return false;
     };
-    let options = HtmlExportOptions::new(
+    let mut options = HtmlExportOptions::new(
         title,
         dark,
         lang,
         base_font.as_deref(),
         code_font.as_deref(),
     );
+    options.base_dir = base_dir;
     s.export_worker.enqueue(ExportJob {
         tab_id,
         window_key,
