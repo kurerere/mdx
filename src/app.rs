@@ -3559,7 +3559,16 @@ impl State {
         if mode == CommandPaletteMode::Files {
             self.ensure_recursive_file_index();
         }
+        self.refresh_command_palette_cache();
         tx.focus("command-palette-input", false);
+    }
+
+    pub(crate) fn refresh_command_palette_cache(&mut self) {
+        crate::palette::refresh_palette_cache(self);
+    }
+
+    pub(crate) fn ensure_command_palette_cache_valid(&mut self) {
+        crate::palette::refresh_palette_cache(self);
     }
 
     pub(crate) fn dismiss_command_palette(&mut self, tx: &mut Tx) -> bool {
@@ -7220,6 +7229,7 @@ impl State {
             .is_some_and(|p| p.mode() == CommandPaletteMode::Files)
         {
             self.ensure_recursive_file_index();
+            self.refresh_command_palette_cache();
         }
         if !self.sidebar_open || self.sidebar_mode != SidebarMode::Files {
             return;
@@ -7416,12 +7426,16 @@ impl State {
                 continue;
             }
             let applied = self.with_window_slot(&res.window_key, |s| {
-                s.folder_tree.apply_recursive_index_result(
+                let applied = s.folder_tree.apply_recursive_index_result(
                     res.root,
                     res.show_all_files,
                     res.scan_gen,
                     res.outcome,
-                )
+                );
+                if applied {
+                    s.refresh_command_palette_cache();
+                }
+                applied
             });
             if applied {
                 index_applied = true;

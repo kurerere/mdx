@@ -33534,7 +33534,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             if let Some(dialog) = &mut s.settings {
                 dialog.default_editor.feedback =
                     Some(crate::settings::DefaultEditorFeedback::Failed(
-                        crate::default_editor::DefaultEditorError::Other {
+                        crate::default_editor::DefaultEditorError::RegistryWrite {
                             detail: "registry access denied".into(),
                         },
                     ));
