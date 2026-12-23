@@ -31,6 +31,7 @@ mod settings;
 mod shortcuts;
 mod slash;
 mod table;
+mod templates;
 #[cfg(test)]
 mod tests;
 mod ui;
