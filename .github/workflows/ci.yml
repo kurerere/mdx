@@ -2,19 +2,16 @@ name: CI
 
 on:
   push:
-    branches: [main]
-  pull_request:
-    branches: [main]
-  schedule:
-    - cron: "0 6 * * 1"
+    tags:
+      - "v*"
   workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.head.ref || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.run_id }}
+  cancel-in-progress: false
 
 env:
   CARGO_INCREMENTAL: "0"
@@ -33,7 +30,6 @@ jobs:
 
   pre-commit:
     name: Pre-commit
-    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -55,7 +51,6 @@ jobs:
 
   linux:
     name: Linux check & test
-    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -89,7 +84,6 @@ jobs:
 
   windows:
     name: Windows check & test
-    if: github.event_name != 'schedule'
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -111,7 +105,6 @@ jobs:
 
   macos:
     name: macOS check & test
-    if: github.event_name != 'schedule'
     runs-on: ${{ vars.MACOS_RUNNER || 'macos-15' }}
     timeout-minutes: 45
     steps:

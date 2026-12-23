@@ -5,14 +5,17 @@ use crate::app::*;
 use crate::document::*;
 use crate::folder_tree::{FlatRowKind, SidebarMode};
 use crate::i18n::{
-    Language, error_read_folder, file_row_label, folder_row_label, jump_to_heading, strings,
+    Language, error_read_folder, file_row_label, folder_row_label, jump_to_heading,
+    recent_folder_label, strings,
 };
+use crate::templates::StarterTemplate;
 use rune::{
     Color, Current, Cursor, Curve, Easing, El, GrowthSpec, Key, Orientation, Phase, ScrollSpec,
     Spring, SpringPair, Transition, Tx, Vec2, col, el, icon, memo, row, text,
 };
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar, glyphs,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
+    ScrollBar, glyphs,
 };
 
 pub(crate) const OUTLINE_PANEL_WIDTH: f32 = 236.0;
@@ -126,23 +129,68 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
         &glyphs::EYE_OFF
     };
 
+    let recent_menu_open = s
+        .files_menu
+        .is_some_and(|m| m.kind == FilesMenuKind::RecentFolders);
+    let template_menu_open = s
+        .files_menu
+        .is_some_and(|m| m.kind == FilesMenuKind::NewTemplate);
+    let switcher_label = if has_root {
+        format!("{}: {root_name}", t.switch_folder)
+    } else {
+        t.switch_folder.to_owned()
+    };
+    let folder_switcher = crate::ui::accessible_expandable_button(
+        row()
+            .key("files-folder-switcher")
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(crate::ui::MIN_TARGET_SIZE)
+            .px(4.0)
+            .py(2.0)
+            .gap(4.0)
+            .center_y()
+            .radius(5.0)
+            .hover(c.hover)
+            .press(c.pressed)
+            .help(root_help)
+            .child(
+                text(root_name)
+                    .font(k.ty.small_medium)
+                    .color(if has_root { c.text_base } else { c.text_faint })
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .a11y_hidden(),
+            )
+            .child(
+                icon(&glyphs::CHEVRON_DOWN, 12.0)
+                    .color(c.icon_muted)
+                    .a11y_hidden(),
+            ),
+        switcher_label,
+        recent_menu_open,
+        true,
+        k,
+        |s: &mut State, tx: &mut Tx| {
+            s.open_files_menu_for_anchor(
+                FilesMenuKind::RecentFolders,
+                "files-folder-switcher",
+                false,
+                tx,
+            );
+        },
+    );
+
     let toolbar = row()
         .key("files-toolbar")
         .w_full()
         .min_h(k.text_size(34.0).round())
-        .px(10.0)
+        .px(6.0)
         .py(4.0)
         .gap(4.0)
         .center_y()
-        .child(
-            text(root_name)
-                .font(k.ty.small_medium)
-                .color(if has_root { c.text_base } else { c.text_faint })
-                .help(root_help)
-                .truncate()
-                .grow(1.0)
-                .min_w(0.0),
-        )
+        .child(folder_switcher)
         .child(
             row()
                 .gap(4.0)
@@ -157,6 +205,29 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                         .on_press(State::create_file_in_root)
                         .build(k)
                         .key("files-new-file"),
+                )
+                .child(
+                    IconButton::new(&crate::ui::TEMPLATE_ICON)
+                        .variant(if template_menu_open {
+                            IconButtonVariant::Ghost
+                        } else {
+                            IconButtonVariant::GhostMuted
+                        })
+                        .control_size(ControlSize::Regular)
+                        .label(t.new_from_template)
+                        .help(t.new_from_template)
+                        .disabled(!has_root)
+                        .on_press(|s: &mut State, tx: &mut Tx| {
+                            s.open_files_menu_for_anchor(
+                                FilesMenuKind::NewTemplate,
+                                "files-new-template",
+                                false,
+                                tx,
+                            );
+                        })
+                        .build(k)
+                        .expanded(template_menu_open)
+                        .key("files-new-template"),
                 )
                 .child(
                     IconButton::new(filter_glyph)
@@ -1205,4 +1276,72 @@ pub(crate) fn outline_minimap(
         })
         .transition(Transition::none())
         .child(child)
+}
+
+pub(crate) fn files_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
+    let Some(menu) = s.files_menu else {
+        return;
+    };
+    let lang = s.appearance.language;
+    let t = strings(lang);
+    match menu.kind {
+        FilesMenuKind::RecentFolders => {
+            let mut m = Menu::new("files-recent-folders-menu")
+                .label(t.recent_folders)
+                .at(menu.x, menu.y)
+                .min_width(216.0)
+                .open(true)
+                .on_close_tx(|s: &mut State, tx: &mut Tx| {
+                    s.dismiss_files_menu(tx);
+                });
+            for (index, path) in s.recent_folders.iter().enumerate() {
+                let name = file_name(path);
+                let parent = parent_name(path);
+                let label = recent_folder_label(lang, &name, parent.as_deref());
+                let target = path.clone();
+                m = m.item(
+                    MenuItem::new(label)
+                        .key(format!("files-recent-folder-{index}"))
+                        .on_select(move |s: &mut State| {
+                            s.open_recent_folder(&target);
+                        }),
+                );
+            }
+            if !s.recent_folders.is_empty() {
+                m = m.separator();
+            }
+            m = m.item(
+                MenuItem::new(t.open_another_folder)
+                    .key("files-menu-open-folder")
+                    .on_select_tx(|s: &mut State, tx: &mut Tx| {
+                        s.files_menu = None;
+                        s.clear_overlay_focus(OverlayKind::FilesMenu);
+                        request_open_folder(s, tx);
+                    }),
+            );
+            let _ = m.build(k, overlays);
+        }
+        FilesMenuKind::NewTemplate => {
+            let mut m = Menu::new("files-template-menu")
+                .label(t.new_from_template)
+                .at(menu.x, menu.y)
+                .min_width(204.0)
+                .open(true)
+                .on_close_tx(|s: &mut State, tx: &mut Tx| {
+                    s.dismiss_files_menu(tx);
+                });
+            for &tmpl in StarterTemplate::ALL {
+                m = m.item(
+                    MenuItem::new(tmpl.title(lang))
+                        .key(format!("files-template-{}", tmpl.id()))
+                        .on_select(move |s: &mut State| {
+                            s.files_menu = None;
+                            s.clear_overlay_focus(OverlayKind::FilesMenu);
+                            s.create_file_in_root_from_template(tmpl);
+                        }),
+                );
+            }
+            let _ = m.build(k, overlays);
+        }
+    }
 }
