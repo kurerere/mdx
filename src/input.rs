@@ -395,6 +395,7 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             } else {
                 palette.set_mode(CommandPaletteMode::Commands);
                 palette.query.focused = true;
+                s.refresh_command_palette_cache();
                 tx.focus("command-palette-input", false);
             }
         } else {
@@ -410,6 +411,7 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 palette.set_mode(CommandPaletteMode::Files);
                 palette.query.focused = true;
                 s.ensure_recursive_file_index();
+                s.refresh_command_palette_cache();
                 tx.focus("command-palette-input", false);
             }
         } else {
