@@ -775,6 +775,7 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
 pub(crate) fn error_banner_item(
     item: &ErrorBannerItem,
     index: usize,
+    copy_status: &CopyStatusTracker,
     lang: Language,
     k: &Kit,
 ) -> El {
@@ -890,6 +891,7 @@ pub(crate) fn error_banner_item(
     let detail = item.error.detail().map(|d| d.into_owned());
     if let Some(ref detail_str) = detail {
         has_actions = true;
+        let clear_copy_key = copy_details_key.clone();
         actions = actions.child(accessible_disclosure_button(
             Button::new(if item.details_expanded {
                 t.error_hide_details
@@ -900,6 +902,7 @@ pub(crate) fn error_banner_item(
             .control_size(ControlSize::Small)
             .on_press(move |s: &mut State| {
                 s.errors.toggle_details(id);
+                s.copy_status.clear_if(&clear_copy_key);
             })
             .build(k)
             .key(details_key),
@@ -907,17 +910,16 @@ pub(crate) fn error_banner_item(
             Some(detail_text_key.as_str()),
         ));
         if item.details_expanded {
-            let copy_detail = detail_str.clone();
-            actions = actions.child(
-                Button::new(t.error_copy_details)
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |_: &mut State, tx: &mut Tx| {
-                        tx.copy(&copy_detail);
-                    })
-                    .build(k)
-                    .key(copy_details_key),
-            );
+            let copied = copy_status.is_copied(&copy_details_key);
+            actions = actions.child(copy_details_with_status(
+                copy_details_key,
+                t.error_copy_details,
+                t.copied,
+                detail_str.clone(),
+                copied,
+                k,
+                |s: &mut State, key| s.copy_status.mark_copied(key),
+            ));
         }
     }
 
@@ -981,13 +983,18 @@ pub(crate) fn error_banner_item(
     alert_banner(banner)
 }
 
-pub(crate) fn error_bar_stack(items: &[ErrorBannerItem], lang: Language, k: &Kit) -> El {
+pub(crate) fn error_bar_stack(
+    items: &[ErrorBannerItem],
+    copy_status: &CopyStatusTracker,
+    lang: Language,
+    k: &Kit,
+) -> El {
     let mut stack = col().key("error-bar-stack").w_full();
     for (idx, item) in items.iter().enumerate() {
         if idx > 0 {
             stack = stack.child(horizontal_rule(k));
         }
-        stack = stack.child(error_banner_item(item, idx, lang, k));
+        stack = stack.child(error_banner_item(item, idx, copy_status, lang, k));
     }
     stack
 }
@@ -1263,6 +1270,7 @@ pub(crate) fn export_notice_bar(
 pub(crate) fn config_alert_bar(
     alert: &ConfigAlert,
     details_expanded: bool,
+    copy_status: &CopyStatusTracker,
     lang: Language,
     k: &Kit,
 ) -> El {
@@ -1319,6 +1327,9 @@ pub(crate) fn config_alert_bar(
             .control_size(ControlSize::Small)
             .on_press(|s: &mut State| {
                 s.config_alert_details_expanded = !s.config_alert_details_expanded;
+                if !s.config_alert_details_expanded {
+                    s.copy_status.clear_if("config-alert-copy-details");
+                }
             })
             .build(k)
             .key("config-alert-details"),
@@ -1326,17 +1337,15 @@ pub(crate) fn config_alert_bar(
             Some("config-alert-detail-text"),
         ));
         if details_expanded {
-            let copy_detail = detail_str.clone();
-            actions = actions.child(
-                Button::new(t.error_copy_details)
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |_: &mut State, tx: &mut Tx| {
-                        tx.copy(&copy_detail);
-                    })
-                    .build(k)
-                    .key("config-alert-copy-details"),
-            );
+            actions = actions.child(copy_details_with_status(
+                "config-alert-copy-details",
+                t.error_copy_details,
+                t.copied,
+                detail_str.clone(),
+                copy_status.is_copied("config-alert-copy-details"),
+                k,
+                |s: &mut State, key| s.copy_status.mark_copied(key),
+            ));
         }
     }
 
@@ -1675,7 +1684,12 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(horizontal_rule(&k));
     if !s.errors.is_empty() {
         root = root
-            .child(error_bar_stack(s.errors.items(), s.appearance.language, &k))
+            .child(error_bar_stack(
+                s.errors.items(),
+                &s.copy_status,
+                s.appearance.language,
+                &k,
+            ))
             .child(horizontal_rule(&k));
     }
     if let Some(notice) = &s.export_notice {
@@ -1693,6 +1707,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(config_alert_bar(
                 alert,
                 s.config_alert_details_expanded,
+                &s.copy_status,
                 s.appearance.language,
                 &k,
             ))

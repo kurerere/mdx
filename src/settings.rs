@@ -2544,7 +2544,6 @@ pub fn settings_dialog(
                             );
                         if let Some(detail) = err.detail() {
                             let detail_owned = detail.to_owned();
-                            let copy_detail = detail_owned.clone();
                             let mut actions = row().gap(8.0).center_y().child(
                                 crate::ui::accessible_disclosure_button(
                                     Button::new(if details_open {
@@ -2558,6 +2557,10 @@ pub fn settings_dialog(
                                         if let Some(dialog) = &mut s.settings {
                                             dialog.default_editor.error_details_open =
                                                 !dialog.default_editor.error_details_open;
+                                            if !dialog.default_editor.error_details_open {
+                                                s.copy_status
+                                                    .clear_if("default-md-editor-copy-details");
+                                            }
                                         }
                                     })
                                     .build(k)
@@ -2567,16 +2570,15 @@ pub fn settings_dialog(
                                 ),
                             );
                             if details_open {
-                                actions = actions.child(
-                                    Button::new(t.error_copy_details)
-                                        .variant(ButtonVariant::Ghost)
-                                        .control_size(ControlSize::Small)
-                                        .on_press(move |_: &mut State, tx: &mut Tx| {
-                                            tx.copy(&copy_detail);
-                                        })
-                                        .build(k)
-                                        .key("default-md-editor-copy-details"),
-                                );
+                                actions = actions.child(crate::ui::copy_details_with_status(
+                                    "default-md-editor-copy-details",
+                                    t.error_copy_details,
+                                    t.copied,
+                                    detail_owned.clone(),
+                                    s.copy_status.is_copied("default-md-editor-copy-details"),
+                                    k,
+                                    |s: &mut State, key| s.copy_status.mark_copied(key),
+                                ));
                             }
                             err_col = err_col.child(actions);
                             if details_open {

@@ -3305,7 +3305,6 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                 );
 
             if let Some(detail) = err_detail {
-                let copy_detail = detail.clone();
                 let mut detail_actions =
                     row()
                         .gap(8.0)
@@ -3320,6 +3319,9 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                             .control_size(ControlSize::Small)
                             .on_press(|s: &mut State| {
                                 s.updater.error_details_open = !s.updater.error_details_open;
+                                if !s.updater.error_details_open {
+                                    s.copy_status.clear_if("update-error-copy-details");
+                                }
                             })
                             .build(k)
                             .key("update-error-details"),
@@ -3327,16 +3329,15 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                             Some("update-error-detail-text"),
                         ));
                 if details_open {
-                    detail_actions = detail_actions.child(
-                        Button::new(t.error_copy_details)
-                            .variant(ButtonVariant::Ghost)
-                            .control_size(ControlSize::Small)
-                            .on_press(move |_: &mut State, tx: &mut Tx| {
-                                tx.copy(&copy_detail);
-                            })
-                            .build(k)
-                            .key("update-error-copy-details"),
-                    );
+                    detail_actions = detail_actions.child(crate::ui::copy_details_with_status(
+                        "update-error-copy-details",
+                        t.error_copy_details,
+                        t.copied,
+                        detail.clone(),
+                        s.copy_status.is_copied("update-error-copy-details"),
+                        k,
+                        |s: &mut State, key| s.copy_status.mark_copied(key),
+                    ));
                 }
                 alert_col = alert_col.child(detail_actions);
                 if details_open {

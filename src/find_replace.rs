@@ -2471,7 +2471,7 @@ pub(crate) fn find_replace_bar(
     } else {
         &glyphs::CHEVRON_RIGHT
     };
-    let toggle_replace_btn = crate::ui::with_expanded_state(
+    let toggle_replace_btn = crate::ui::accessible_disclosure_button(
         bar_icon_button(
             "find-toggle-replace",
             t.toggle_replace,
@@ -2497,6 +2497,7 @@ pub(crate) fn find_replace_bar(
             },
         ),
         fr.replace_open,
+        Some("replace-row"),
     );
 
     let find_input = text_input(&fr.query, k.ty.ui_compact)
@@ -2729,8 +2730,7 @@ pub(crate) fn find_replace_bar(
             .gap(4.0)
             .center_y()
             .child(toggle_replace_btn)
-            .child(find_shell)
-            .child(close_btn);
+            .child(find_shell);
 
         let controls_row = row()
             .key("find-controls-row")
@@ -2743,7 +2743,8 @@ pub(crate) fn find_replace_bar(
             .child(regex_btn)
             .child(count_label)
             .child(prev_btn)
-            .child(next_btn);
+            .child(next_btn)
+            .child(close_btn);
 
         col()
             .w(inner_w)
