@@ -46,6 +46,8 @@ pub enum ShortcutAction {
     ToggleMode,
     ToggleOutline,
     ToggleSidebar,
+    ToggleFocusMode,
+    ToggleTypewriterMode,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -76,6 +78,8 @@ impl ShortcutAction {
         Self::ToggleMode,
         Self::ToggleOutline,
         Self::ToggleSidebar,
+        Self::ToggleFocusMode,
+        Self::ToggleTypewriterMode,
         Self::ZoomIn,
         Self::ZoomOut,
         Self::ZoomReset,
@@ -118,6 +122,8 @@ impl ShortcutAction {
                 Self::ToggleMode,
                 Self::ToggleOutline,
                 Self::ToggleSidebar,
+                Self::ToggleFocusMode,
+                Self::ToggleTypewriterMode,
                 Self::ZoomIn,
                 Self::ZoomOut,
                 Self::ZoomReset,
@@ -150,6 +156,8 @@ impl ShortcutAction {
             Self::ToggleMode
             | Self::ToggleOutline
             | Self::ToggleSidebar
+            | Self::ToggleFocusMode
+            | Self::ToggleTypewriterMode
             | Self::ZoomIn
             | Self::ZoomOut
             | Self::ZoomReset
@@ -181,6 +189,8 @@ impl ShortcutAction {
             Self::ToggleMode => "toggle-mode",
             Self::ToggleOutline => "toggle-outline",
             Self::ToggleSidebar => "toggle-sidebar",
+            Self::ToggleFocusMode => "toggle-focus-mode",
+            Self::ToggleTypewriterMode => "toggle-typewriter-mode",
             Self::ZoomIn => "zoom-in",
             Self::ZoomOut => "zoom-out",
             Self::ZoomReset => "zoom-reset",
@@ -212,6 +222,8 @@ impl ShortcutAction {
             Self::ToggleMode => "mod+/",
             Self::ToggleOutline => "mod+shift+o",
             Self::ToggleSidebar => "mod+shift+b",
+            Self::ToggleFocusMode => "f8",
+            Self::ToggleTypewriterMode => "f9",
             Self::ZoomIn => "mod+=",
             Self::ZoomOut => "mod+-",
             Self::ZoomReset => "mod+0",
@@ -248,6 +260,8 @@ impl ShortcutAction {
             Self::ToggleMode => t.shortcut_toggle_mode,
             Self::ToggleOutline => t.shortcut_toggle_outline,
             Self::ToggleSidebar => t.shortcut_toggle_sidebar,
+            Self::ToggleFocusMode => t.shortcut_toggle_focus_mode,
+            Self::ToggleTypewriterMode => t.shortcut_toggle_typewriter_mode,
             Self::ZoomIn => t.shortcut_zoom_in,
             Self::ZoomOut => t.shortcut_zoom_out,
             Self::ZoomReset => t.shortcut_zoom_reset,
@@ -281,6 +295,8 @@ pub struct ShortcutConfig {
     pub toggle_mode: String,
     pub toggle_outline: String,
     pub toggle_sidebar: String,
+    pub toggle_focus_mode: String,
+    pub toggle_typewriter_mode: String,
     pub zoom_in: String,
     pub zoom_out: String,
     pub zoom_reset: String,
@@ -312,6 +328,10 @@ impl Default for ShortcutConfig {
             toggle_mode: ShortcutAction::ToggleMode.default_spec().to_owned(),
             toggle_outline: ShortcutAction::ToggleOutline.default_spec().to_owned(),
             toggle_sidebar: ShortcutAction::ToggleSidebar.default_spec().to_owned(),
+            toggle_focus_mode: ShortcutAction::ToggleFocusMode.default_spec().to_owned(),
+            toggle_typewriter_mode: ShortcutAction::ToggleTypewriterMode
+                .default_spec()
+                .to_owned(),
             zoom_in: ShortcutAction::ZoomIn.default_spec().to_owned(),
             zoom_out: ShortcutAction::ZoomOut.default_spec().to_owned(),
             zoom_reset: ShortcutAction::ZoomReset.default_spec().to_owned(),
@@ -345,6 +365,8 @@ impl ShortcutConfig {
             ShortcutAction::ToggleMode => &self.toggle_mode,
             ShortcutAction::ToggleOutline => &self.toggle_outline,
             ShortcutAction::ToggleSidebar => &self.toggle_sidebar,
+            ShortcutAction::ToggleFocusMode => &self.toggle_focus_mode,
+            ShortcutAction::ToggleTypewriterMode => &self.toggle_typewriter_mode,
             ShortcutAction::ZoomIn => &self.zoom_in,
             ShortcutAction::ZoomOut => &self.zoom_out,
             ShortcutAction::ZoomReset => &self.zoom_reset,
@@ -376,6 +398,8 @@ impl ShortcutConfig {
             ShortcutAction::ToggleMode => &mut self.toggle_mode,
             ShortcutAction::ToggleOutline => &mut self.toggle_outline,
             ShortcutAction::ToggleSidebar => &mut self.toggle_sidebar,
+            ShortcutAction::ToggleFocusMode => &mut self.toggle_focus_mode,
+            ShortcutAction::ToggleTypewriterMode => &mut self.toggle_typewriter_mode,
             ShortcutAction::ZoomIn => &mut self.zoom_in,
             ShortcutAction::ZoomOut => &mut self.zoom_out,
             ShortcutAction::ZoomReset => &mut self.zoom_reset,
@@ -661,6 +685,37 @@ mod tests {
         cfg.reset(ShortcutAction::Reload);
         assert!(cfg.is_default(ShortcutAction::Reload));
         assert!(cfg.is_all_default());
+    }
+
+    #[test]
+    fn focus_and_typewriter_shortcuts_parse_detect_conflicts_and_default_on_legacy_json() {
+        let cfg = ShortcutConfig::default();
+        let f8 = cfg
+            .chord(ShortcutAction::ToggleFocusMode)
+            .expect("f8 must parse");
+        let f9 = cfg
+            .chord(ShortcutAction::ToggleTypewriterMode)
+            .expect("f9 must parse");
+        assert_eq!(f8.to_string(), "f8");
+        assert_eq!(f9.to_string(), "f9");
+
+        assert_eq!(
+            cfg.find_conflict_on(ShortcutAction::Reload, f8, KeyPlatform::Windows),
+            Some(ShortcutAction::ToggleFocusMode)
+        );
+        assert_eq!(
+            cfg.find_conflict_on(ShortcutAction::Reload, f9, KeyPlatform::Mac),
+            Some(ShortcutAction::ToggleTypewriterMode)
+        );
+        assert_eq!(
+            cfg.find_conflict_on(ShortcutAction::ToggleFocusMode, f8, KeyPlatform::Windows),
+            None
+        );
+
+        let legacy: ShortcutConfig =
+            serde_json::from_str(r#"{"find":"mod+f"}"#).expect("legacy shortcuts");
+        assert_eq!(legacy.toggle_focus_mode, "f8");
+        assert_eq!(legacy.toggle_typewriter_mode, "f9");
     }
 
     #[test]
