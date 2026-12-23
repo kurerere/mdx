@@ -32300,6 +32300,414 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn diff_card_inner_memo_skips_markdown_on_ui_flags_and_invalidates_on_content_or_style() {
+        use crate::ui::code_block::{
+            code_source_view_build_count, diff_view_build_count,
+            reset_code_source_view_build_counter, reset_diff_view_build_counter,
+        };
+        use crate::ui::preview::{preview_built_block_ids, reset_preview_row_build_counter};
+
+        let mut diff_body = String::new();
+        for i in 1..=20 {
+            diff_body.push_str(&format!(
+                "-old_line_{i} = {i};\n+new_line_{i} = {};\n",
+                i + 1
+            ));
+        }
+        let md = format!("Before paragraph\n\n```diff\n{diff_body}```\n\nAfter paragraph\n");
+
+        let mut rt = runtime();
+        reset_diff_view_build_counter();
+        reset_code_source_view_build_counter();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.clone(), PathBuf::from("diff-inner-memo.md")),
+            )];
+            s.active = 0;
+        });
+        rt.frame(0.0);
+
+        let before_id = block_id_at(&rt.state, 0);
+        let diff_id = block_id_at(&rt.state, 1);
+        let after_id = block_id_at(&rt.state, 2);
+        assert_eq!(
+            diff_view_build_count(),
+            1,
+            "initial render should build diff Markdown view once"
+        );
+        assert_eq!(
+            code_source_view_build_count(),
+            0,
+            "initial diff render without find matches should not build standard CodeView"
+        );
+
+        let assert_ui_flag_hits_inner_memo = |label: &str| {
+            assert!(
+                preview_built_block_ids().contains(&diff_id),
+                "{label}: expected outer doc-row memo to rebuild"
+            );
+            assert_eq!(
+                diff_view_build_count(),
+                0,
+                "{label}: toggling UI flag must not re-parse diff Markdown"
+            );
+        };
+
+        // 1. copied_here
+        reset_preview_row_build_counter();
+        reset_diff_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).copied_block = Some(diff_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("copied_here");
+
+        // 2. lang_picker_here open & close
+        reset_preview_row_build_counter();
+        reset_diff_view_build_counter();
+        click(&mut rt, &format!("code-lang-{diff_id}"));
+        assert_ui_flag_hits_inner_memo("lang_picker_here open");
+        reset_preview_row_build_counter();
+        reset_diff_view_build_counter();
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("lang_picker_here close");
+
+        // 3. menu_open_here
+        reset_preview_row_build_counter();
+        reset_diff_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).block_menu = Some(1);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("menu_open_here");
+        rt.update(|s, _| {
+            open_document_mut(s).block_menu = None;
+        });
+        rt.frame(1.0 / 60.0);
+
+        // 4. gutter_focused_here
+        reset_preview_row_build_counter();
+        reset_diff_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).focused_gutter_block = Some(diff_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("gutter_focused_here");
+
+        // 5. focused_here
+        reset_preview_row_build_counter();
+        reset_diff_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).focused_block = Some(diff_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("focused_here");
+
+        // 6. block_selected
+        reset_preview_row_build_counter();
+        reset_diff_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).selection = Some(selection::PreviewSelection::Blocks(
+                selection::MultiBlockSelection {
+                    anchor: selection::DocPoint {
+                        block_id: before_id,
+                        offset: 0,
+                    },
+                    focus: selection::DocPoint {
+                        block_id: after_id,
+                        offset: 5,
+                    },
+                },
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("block_selected");
+
+        // 7. Narrow viewport resize keeps diff cached and bounded within its container.
+        reset_preview_row_build_counter();
+        reset_diff_view_build_counter();
+        rt.set_viewport((420.0, 800.0), 2.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            diff_view_build_count(),
+            0,
+            "narrow viewport resize must keep diff Markdown cached"
+        );
+        let center_key = format!("center-1-{diff_id}");
+        let card_key = format!("code-block-{diff_id}");
+        let center_el = element_info(&rt, &center_key);
+        let card_el = element_info(&rt, &card_key);
+        assert!(
+            card_el.rect[2] <= center_el.rect[2] + 1.0,
+            "narrow diff card must stay bounded inside its prose container (card_w={}, center_w={})",
+            card_el.rect[2],
+            center_el.rect[2]
+        );
+
+        // A. Block text change invalidates diff inner memo.
+        reset_diff_view_build_counter();
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            if let Some(edit) = find_code_block_mut(&mut doc.blocks, diff_id) {
+                edit.text.push_str("\n+new_line_21 = 22;");
+            }
+            doc.bump_block_rev(diff_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            diff_view_build_count(),
+            1,
+            "block text change must rebuild diff Markdown view"
+        );
+
+        // B. Expand state change invalidates diff inner memo.
+        reset_diff_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).expanded_code.push(diff_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            diff_view_build_count(),
+            1,
+            "expand state change must rebuild diff Markdown view"
+        );
+
+        // C. Theme change (k.dark) invalidates diff inner memo.
+        reset_diff_view_build_counter();
+        rt.update(|s, _| {
+            s.appearance.theme = Theme::Dark;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            diff_view_build_count(),
+            1,
+            "theme change must rebuild diff Markdown view"
+        );
+
+        // D. Text scale change invalidates diff inner memo.
+        reset_diff_view_build_counter();
+        rt.update(|s, _| {
+            s.appearance.text_scale = 1.5;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            diff_view_build_count(),
+            1,
+            "text scale change must rebuild diff Markdown view"
+        );
+
+        // E. ProseWidth preset change invalidates diff inner memo.
+        reset_diff_view_build_counter();
+        rt.update(|s, _| {
+            s.appearance.prose_width = crate::settings::ProseWidth::Wide;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            diff_view_build_count(),
+            1,
+            "prose width preset change must rebuild diff Markdown view"
+        );
+
+        // F. Non-empty find ranges on diff fall through to standard CodeView for highlighting.
+        reset_diff_view_build_counter();
+        reset_code_source_view_build_counter();
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.find_replace.open = true;
+            doc.find_replace.query = rune::TextEdit::new("new_line_1");
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            diff_view_build_count(),
+            0,
+            "diff block with active find ranges must fall through to standard CodeView"
+        );
+        assert_eq!(
+            code_source_view_build_count(),
+            1,
+            "diff block with active find ranges must build standard CodeView once"
+        );
+    }
+
+    #[test]
+    fn html_block_inner_memo_skips_markdown_on_ui_flags_and_find_nav_and_invalidates_on_content_or_style()
+     {
+        use crate::ui::preview::{
+            html_view_build_count, preview_built_block_ids, reset_html_view_build_counter,
+            reset_preview_row_build_counter,
+        };
+
+        let md = concat!(
+            "Before needle paragraph\n\n",
+            "<div class=\"callout\"><p>Embedded HTML needle content.</p></div>\n\n",
+            "After needle paragraph\n",
+        );
+
+        let mut rt = runtime();
+        reset_html_view_build_counter();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.to_owned(), PathBuf::from("html-inner-memo.md")),
+            )];
+            s.active = 0;
+        });
+        rt.frame(0.0);
+
+        let before_id = block_id_at(&rt.state, 0);
+        let html_id = block_id_at(&rt.state, 1);
+        let after_id = block_id_at(&rt.state, 2);
+        assert_eq!(
+            html_view_build_count(),
+            1,
+            "initial render should build HTML Markdown view once"
+        );
+
+        let assert_ui_flag_hits_inner_memo = |label: &str| {
+            assert!(
+                preview_built_block_ids().contains(&html_id),
+                "{label}: expected outer doc-row memo to rebuild"
+            );
+            assert_eq!(
+                html_view_build_count(),
+                0,
+                "{label}: toggling UI flag must not clone raw or re-parse HTML Markdown"
+            );
+        };
+
+        // 1. menu_open_here
+        reset_preview_row_build_counter();
+        reset_html_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).block_menu = Some(1);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("menu_open_here");
+        rt.update(|s, _| {
+            open_document_mut(s).block_menu = None;
+        });
+        rt.frame(1.0 / 60.0);
+
+        // 2. gutter_focused_here
+        reset_preview_row_build_counter();
+        reset_html_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).focused_gutter_block = Some(html_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("gutter_focused_here");
+
+        // 3. focused_here
+        reset_preview_row_build_counter();
+        reset_html_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).focused_block = Some(html_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("focused_here");
+
+        // 4. block_selected
+        reset_preview_row_build_counter();
+        reset_html_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).selection = Some(selection::PreviewSelection::Blocks(
+                selection::MultiBlockSelection {
+                    anchor: selection::DocPoint {
+                        block_id: before_id,
+                        offset: 0,
+                    },
+                    focus: selection::DocPoint {
+                        block_id: after_id,
+                        offset: 5,
+                    },
+                },
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("block_selected");
+
+        // 5. Find navigation onto and off the HTML block toggles active match border without re-parsing.
+        reset_preview_row_build_counter();
+        reset_html_view_build_counter();
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.find_replace.open = true;
+            doc.find_replace.query = rune::TextEdit::new("needle");
+            doc.refresh_find_matches();
+            // Advance from match 0 (before paragraph) to match 1 (HTML block).
+            doc.find_next(tx);
+            assert!(doc.find_replace.html_is_active_match(html_id));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("find match enters html block");
+
+        reset_preview_row_build_counter();
+        reset_html_view_build_counter();
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            // Advance from match 1 (HTML block) to match 2 (after paragraph).
+            doc.find_next(tx);
+            assert!(!doc.find_replace.html_is_active_match(html_id));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("find match leaves html block");
+
+        // A. Block revision / reload invalidation rebuilds HTML view.
+        reset_html_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).bump_block_rev(html_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            html_view_build_count(),
+            1,
+            "block revision bump must rebuild HTML Markdown view"
+        );
+
+        // B. Theme change (k.dark) invalidates HTML inner memo.
+        reset_html_view_build_counter();
+        rt.update(|s, _| {
+            s.appearance.theme = Theme::Dark;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            html_view_build_count(),
+            1,
+            "theme change must rebuild HTML Markdown view"
+        );
+
+        // C. Text scale change invalidates HTML inner memo.
+        reset_html_view_build_counter();
+        rt.update(|s, _| {
+            s.appearance.text_scale = 1.5;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            html_view_build_count(),
+            1,
+            "text scale change must rebuild HTML Markdown view"
+        );
+
+        // D. ProseWidth preset change invalidates HTML inner memo.
+        reset_html_view_build_counter();
+        rt.update(|s, _| {
+            s.appearance.prose_width = crate::settings::ProseWidth::Wide;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            html_view_build_count(),
+            1,
+            "prose width preset change must rebuild HTML Markdown view"
+        );
+    }
+
+    #[test]
     fn locale_detection_maps_zh_and_non_zh_and_persisted_config_overrides_default() {
         assert_eq!(Language::from_locale("zh_CN.UTF-8"), Language::Zh);
         assert_eq!(Language::from_locale("zh-Hans"), Language::Zh);
@@ -35860,7 +36268,9 @@ See ![inline icon](icons/star.png) inside a prose sentence.
 
         // 2. Resize across a 20px range within a single 32px bucket [520, 552): zero rebuilds.
         crate::ui::preview::reset_preview_row_build_counter();
+        crate::ui::preview::reset_html_view_build_counter();
         crate::ui::code_block::reset_code_source_view_build_counter();
+        crate::ui::code_block::reset_diff_view_build_counter();
         crate::math::reset_math_draw_count();
         for pw in 521..=540 {
             rt.set_viewport((viewport_for_prose(pw as f32), 2600.0), 2.0);
@@ -35876,6 +36286,16 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             crate::ui::code_block::code_source_view_build_count(),
             0,
             "resizing 20px within a single 32px bucket must trigger 0 CodeView rebuilds"
+        );
+        assert_eq!(
+            crate::ui::code_block::diff_view_build_count(),
+            0,
+            "resizing 20px within a single 32px bucket must trigger 0 diff view rebuilds"
+        );
+        assert_eq!(
+            crate::ui::preview::html_view_build_count(),
+            0,
+            "resizing 20px within a single 32px bucket must trigger 0 HTML view rebuilds"
         );
         assert_eq!(
             crate::math::math_draw_count(),
@@ -35934,7 +36354,9 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             .rect[2];
 
         crate::ui::preview::reset_preview_row_build_counter();
+        crate::ui::preview::reset_html_view_build_counter();
         crate::ui::code_block::reset_code_source_view_build_counter();
+        crate::ui::code_block::reset_diff_view_build_counter();
         crate::math::reset_math_draw_count();
         for pw in (421..620).rev() {
             rt.set_viewport((viewport_for_prose(pw as f32), 2600.0), 2.0);
@@ -35973,13 +36395,23 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             html_builds, 0,
             "Html block must trigger 0 row rebuilds across 200px sweep"
         );
+        assert_eq!(
+            crate::ui::preview::html_view_build_count(),
+            0,
+            "Html inner Markdown view must trigger 0 rebuilds across 200px sweep"
+        );
         assert!(
             (5..=7).contains(&table_builds),
             "Table block must rebuild once per 32px bucket across 200px (expected 5..=7, got {table_builds})"
         );
-        assert!(
-            (5..=7).contains(&diff_builds),
-            "diff Code block must rebuild once per 32px bucket across 200px (expected 5..=7, got {diff_builds})"
+        assert_eq!(
+            diff_builds, 0,
+            "diff Code block must trigger 0 row rebuilds across 200px sweep"
+        );
+        assert_eq!(
+            crate::ui::code_block::diff_view_build_count(),
+            0,
+            "diff inner Markdown view must trigger 0 rebuilds across 200px sweep"
         );
 
         let total_heavy_builds = built_ids.len();

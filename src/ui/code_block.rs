@@ -6,15 +6,14 @@ use crate::find_replace::highlights_for_ranges;
 use crate::i18n::{Language, expand_lines, strings};
 use crate::mermaid;
 use crate::table::subtle_scrollbar_style;
-use crate::ui::markdown_style;
+use crate::ui::markdown_style_fluid_for_width;
 use rune::{Color, Cursor, Drag, El, Key, TextEdit, TextStyle, Tx, col, el, memo, row};
-use rune_kit::{
-    Button, ButtonVariant, CodeEditor, CodeFrame, CodeView, ControlSize, Kit, Markdown,
-};
+use rune_kit::{Button, ButtonVariant, CodeEditor, CodeView, ControlSize, Kit, Markdown};
 
 #[cfg(test)]
 std::thread_local! {
     static CODE_SOURCE_VIEW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DIFF_VIEW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CODE_CARD_BUILD_NANOS: std::cell::Cell<u128> = const { std::cell::Cell::new(0) };
 }
 
@@ -27,6 +26,16 @@ pub(crate) fn reset_code_source_view_build_counter() {
 #[cfg(test)]
 pub(crate) fn code_source_view_build_count() -> usize {
     CODE_SOURCE_VIEW_BUILDS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_diff_view_build_counter() {
+    DIFF_VIEW_BUILDS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn diff_view_build_count() -> usize {
+    DIFF_VIEW_BUILDS.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
@@ -183,14 +192,6 @@ pub(crate) fn wrap_code_frame(
     )
 }
 
-pub(crate) fn code_frame(card: El, frame: &CodeFrame<'_>, meta: CodeFrameMeta, k: &Kit) -> El {
-    let card = card
-        .fill(Color::TRANSPARENT)
-        .border(0.0, Color::TRANSPARENT)
-        .radius(0.0);
-    wrap_code_frame(card, frame.language, meta, k)
-}
-
 pub(crate) struct CodeCardSpec<'a> {
     pub(crate) tab_id: u64,
     pub(crate) reload_gen: u64,
@@ -305,32 +306,39 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
         };
         wrap_code_frame(card_content, language, meta, k)
     } else if language.is_some_and(|l| l.eq_ignore_ascii_case("diff")) && find_ranges.is_empty() {
-        let style = markdown_style(
-            k,
-            crate::ui::quantize_preview_width_for(prose_w, prose_width),
-        )
-        .prose_center(false);
-        let raw = blocks::serialize_code_block(fence, display_body);
-        let lang_owned = language.map(str::to_owned);
-        let frame_kit = k.clone();
-        Markdown::new(raw)
-            .selectable(true)
-            .scroll_wide(true)
-            .wrap_anywhere(true)
-            .style(style)
-            .code_frame_key((
+        let diff_view = memo(
+            format!("diff-view-{tab_id}-{block_id}"),
+            (
+                reload_gen,
+                block_rev,
+                language,
+                expanded,
                 k.dark,
                 k.text_scale().to_bits(),
-                expanded,
-                copied,
-                code_index,
-                lang_owned,
-                picker_open,
-                lang,
-                full_lines,
-            ))
-            .code_frame(move |card, frame| code_frame(card, frame, meta, &frame_kit))
-            .build(k)
+                prose_width,
+            ),
+            || {
+                #[cfg(test)]
+                DIFF_VIEW_BUILDS.with(|c| c.set(c.get() + 1));
+                let diff_prose_w = prose_width.max_width().unwrap_or(prose_w);
+                let style = markdown_style_fluid_for_width(k, diff_prose_w)
+                    .prose_center(false)
+                    .code_margin(0.0, 0.0);
+                let raw = blocks::serialize_code_block(fence, display_body);
+                Markdown::new(raw)
+                    .selectable(true)
+                    .scroll_wide(true)
+                    .wrap_anywhere(true)
+                    .style(style)
+                    .code_frame(|card, _frame| {
+                        card.fill(Color::TRANSPARENT)
+                            .border(0.0, Color::TRANSPARENT)
+                            .radius(0.0)
+                    })
+                    .build(k)
+            },
+        );
+        wrap_code_frame(diff_view, language, meta, k)
     } else {
         let code_view = memo(
             format!("code-view-{tab_id}-{block_id}"),
