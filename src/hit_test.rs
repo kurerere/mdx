@@ -358,7 +358,17 @@ pub(crate) fn hit_test_rich_edit(
     edit.text.floor_char_boundary(idx.min(edit.text.len()))
 }
 
+#[cfg(test)]
 pub(crate) fn rich_text_style(kind: RichBlockKind, k: &Kit) -> TextStyle {
+    rich_text_style_with_line_height(kind, k, crate::settings::LINE_HEIGHT_DEFAULT)
+}
+
+pub(crate) fn rich_text_style_with_line_height(
+    kind: RichBlockKind,
+    k: &Kit,
+    line_height: f32,
+) -> TextStyle {
+    let lh_scale = crate::settings::line_height_scale(line_height);
     if let Some(lvl) = kind.heading_level() {
         let (size, weight, lh) = match lvl {
             1 => (26.0, 700.0, 36.0),
@@ -370,20 +380,20 @@ pub(crate) fn rich_text_style(kind: RichBlockKind, k: &Kit) -> TextStyle {
         return TextStyle {
             size: k.text_size(size),
             weight,
-            line_height: k.text_size(lh),
+            line_height: k.text_size(lh * lh_scale),
             ..k.ty.body
         };
     }
     if kind.is_quote() {
         TextStyle {
             size: k.text_size(14.5),
-            line_height: k.text_size(23.0),
+            line_height: k.text_size(23.0 * lh_scale),
             ..k.ty.body
         }
     } else {
         TextStyle {
             size: k.text_size(15.0),
-            line_height: k.text_size(25.0),
+            line_height: k.text_size(25.0 * lh_scale),
             ..k.ty.body
         }
     }
