@@ -1265,12 +1265,6 @@ fn base_font_options(lang: Language) -> &'static [ComboboxOption] {
     catalog.base_options(lang)
 }
 
-const THEME_PREVIEW_SCALE_MAX: f32 = 1.30;
-
-fn theme_preview_scale(text_scale: f32) -> f32 {
-    sanitize_text_scale(text_scale).clamp(TEXT_SCALE_MIN, THEME_PREVIEW_SCALE_MAX)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn theme_card(
     k: &Kit,
@@ -1295,7 +1289,7 @@ fn theme_card(
     };
 
     let preview_kit =
-        crate::ui::kit_with_preset(preset, theme_preview_scale(appearance.text_scale));
+        crate::ui::kit_with_preset(preset, sanitize_text_scale(appearance.text_scale));
     let preview_hairline =
         preview_kit.alpha(preview_kit.c.text_base, if card_dark { 0.16 } else { 0.09 });
     let code_bg = preview_kit.alpha(
@@ -1384,6 +1378,7 @@ fn theme_card(
 
     let mut card_header = row()
         .w_full()
+        .flex_wrap()
         .px(8.0)
         .py(4.0)
         .gap(4.0)
@@ -1394,8 +1389,7 @@ fn theme_card(
             text(title)
                 .font(k.ty.ui_compact)
                 .color(k.c.text_base)
-                .truncate()
-                .grow(1.0)
+                .wrap()
                 .min_w(0.0),
         );
     if selected {
@@ -1405,8 +1399,7 @@ fn theme_card(
                 .color(k.c.text_accent),
         );
     } else if system_active {
-        let badge_style =
-            TextStyle::new(k.text_size(10.5).min(14.0), 500.0).lh(k.text_size(14.0).min(18.0));
+        let badge_style = k.text(TextStyle::new(10.5, 500.0).lh(14.0));
         card_header = card_header.child(
             row()
                 .key(format!("{key}-system-active"))
@@ -1415,9 +1408,16 @@ fn theme_card(
                 .px(6.0)
                 .py(2.0)
                 .radius(999.0)
+                .min_w(0.0)
                 .fill(k.alpha(k.c.text_accent, if k.dark { 0.22 } else { 0.12 }))
                 .child(el().w(6.0).h(6.0).radius(999.0).fill(k.c.text_accent))
-                .child(text(system_badge).font(badge_style).color(k.c.text_accent)),
+                .child(
+                    text(system_badge)
+                        .font(badge_style)
+                        .color(k.c.text_accent)
+                        .wrap()
+                        .min_w(0.0),
+                ),
         );
     }
 
@@ -1478,7 +1478,10 @@ pub fn settings_dialog(
     let mut base_picker_overlays = Vec::new();
 
     let dialog_w = 780.0_f32.min((viewport[0] - 40.0).max(360.0));
-    let dialog_h = 540.0_f32.min((viewport[1] - 40.0).max(320.0));
+    let dialog_h = k
+        .text_size(540.0)
+        .round()
+        .min((viewport[1] - 40.0).max(320.0));
     let sidebar_w = k.text_size(196.0).min((dialog_w * 0.34).max(160.0)).round();
     let nav_icon_size = k.text_size(15.0).min(24.0);
     let heading_style = TextStyle {
@@ -1677,6 +1680,7 @@ pub fn settings_dialog(
                 .child(
                     row()
                         .w_full()
+                        .items_stretch()
                         .gap(10.0)
                         .child(theme_card(
                             k,
@@ -1712,6 +1716,7 @@ pub fn settings_dialog(
                 .child(
                     row()
                         .w_full()
+                        .items_stretch()
                         .gap(10.0)
                         .child(theme_card(
                             k,
@@ -3508,5 +3513,20 @@ mod tests {
             let back: ProseWidth = serde_json::from_str(&json).expect("deserialize prose width");
             assert_eq!(back, preset);
         }
+    }
+
+    #[test]
+    fn theme_card_preview_kit_scales_to_text_scale_max() {
+        let base_kit = crate::ui::kit_with_preset(ThemePreset::Light, TEXT_SCALE_DEFAULT);
+        let max_kit =
+            crate::ui::kit_with_preset(ThemePreset::Light, sanitize_text_scale(TEXT_SCALE_MAX));
+        assert!(
+            (max_kit.text_size(9.5) - base_kit.text_size(9.5) * TEXT_SCALE_MAX).abs() < 1e-4,
+            "preview heading size should scale to 200% without capping"
+        );
+        assert!(
+            (max_kit.text_size(10.5) - base_kit.text_size(10.5) * TEXT_SCALE_MAX).abs() < 1e-4,
+            "system active badge size should scale to 200% without capping"
+        );
     }
 }

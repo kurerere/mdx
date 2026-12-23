@@ -953,6 +953,17 @@ fn enhance_export_accessibility<'a>(events: Vec<Event<'a>>, lang: Language) -> V
             Event::End(TagEnd::CodeBlock) => {
                 out.push(Event::Html(CowStr::from("</code></pre>\n")));
             }
+            Event::Start(Tag::Table(alignments)) => {
+                let table_label = escape_html(strings(lang).export_table_region_label);
+                out.push(Event::Html(CowStr::from(format!(
+                    "<div class=\"mdx-table-wrap\" tabindex=\"0\" role=\"region\" aria-label=\"{table_label}\">\n"
+                ))));
+                out.push(Event::Start(Tag::Table(alignments)));
+            }
+            Event::End(TagEnd::Table) => {
+                out.push(Event::End(TagEnd::Table));
+                out.push(Event::Html(CowStr::from("</div>\n")));
+            }
             other => out.push(other),
         }
     }
@@ -1094,7 +1105,7 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
       background: var(--mdx-bg);
       color: var(--mdx-fg);
       font-family: var(--mdx-font-sans);
-      font-size: 16px;
+      font-size: 100%;
       line-height: 1.7;
       -webkit-font-smoothing: antialiased;
     }}
@@ -1111,7 +1122,7 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
       border-radius: 10px;
     }}
     .mdx-outline-title {{
-      font-size: 12px;
+      font-size: 0.75rem;
       font-weight: 600;
       letter-spacing: 0.04em;
       text-transform: uppercase;
@@ -1125,7 +1136,7 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
     }}
     .mdx-outline li {{
       margin: 3px 0;
-      font-size: 14px;
+      font-size: 0.875rem;
       line-height: 1.45;
     }}
     .mdx-outline li.mdx-outline-l2 {{ padding-left: 14px; }}
@@ -1265,12 +1276,23 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
       border-radius: 0;
       font-size: 0.875rem;
     }}
+    .mdx-prose .mdx-table-wrap {{
+      margin: 14px 0 20px;
+      overflow-x: auto;
+    }}
+    .mdx-prose .mdx-table-wrap:focus-visible {{
+      outline: 2px solid var(--mdx-link);
+      outline-offset: 2px;
+    }}
     .mdx-prose table {{
       width: 100%;
       border-collapse: collapse;
       margin: 14px 0 20px;
       border: 1px solid var(--mdx-border);
       font-size: 0.95rem;
+    }}
+    .mdx-prose .mdx-table-wrap > table {{
+      margin: 0;
     }}
     .mdx-prose thead {{
       background: var(--mdx-soft-fill);
@@ -1339,6 +1361,9 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
       .mdx-prose pre {{
         white-space: pre-wrap;
         word-break: break-word;
+      }}
+      .mdx-prose .mdx-table-wrap {{
+        overflow: visible;
       }}
     }}"#,
         scheme = if options.preset.is_dark() {
@@ -2106,6 +2131,41 @@ mod tests {
         );
         assert!(!rendered.html.contains("<div class=\"mdx-outline-title\">"));
         assert!(rendered.html.contains("margin: 0 0 8px;"));
+    }
+
+    #[test]
+    fn exported_html_uses_relative_font_sizes_and_focusable_table_wrappers() {
+        let md = "# Report\n\n| Col A | Col B | Col C |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n";
+        let en_opts = HtmlExportOptions::new("Report", false, Language::En, None, None);
+        let en = render_markdown_to_html_document(md, &en_opts);
+
+        assert!(en.html.contains("font-size: 100%;"));
+        assert!(en.html.contains("font-size: 0.75rem;"));
+        assert!(en.html.contains("font-size: 0.875rem;"));
+        assert!(!en.html.contains("font-size: 16px;"));
+        assert!(!en.html.contains("font-size: 12px;"));
+        assert!(!en.html.contains("font-size: 14px;"));
+
+        assert!(en.html.contains(
+            "<div class=\"mdx-table-wrap\" tabindex=\"0\" role=\"region\" aria-label=\"Scrollable table\">\n<table>"
+        ));
+        assert!(en.html.contains("</table>\n</div>"));
+        assert!(en.html.contains(
+            ".mdx-prose .mdx-table-wrap {\n      margin: 14px 0 20px;\n      overflow-x: auto;\n    }"
+        ));
+        assert!(en.html.contains(
+            ".mdx-prose .mdx-table-wrap:focus-visible {\n      outline: 2px solid var(--mdx-link);\n      outline-offset: 2px;\n    }"
+        ));
+        assert!(
+            en.html
+                .contains(".mdx-prose .mdx-table-wrap {\n        overflow: visible;\n      }")
+        );
+
+        let zh_opts = HtmlExportOptions::new("报告", false, Language::Zh, None, None);
+        let zh = render_markdown_to_html_document(md, &zh_opts);
+        assert!(zh.html.contains(
+            "<div class=\"mdx-table-wrap\" tabindex=\"0\" role=\"region\" aria-label=\"可滚动表格\">\n<table>"
+        ));
     }
 
     #[test]
