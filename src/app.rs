@@ -9,15 +9,18 @@ use crate::doc_store::{ContentFingerprint, FingerprintSnapshot};
 use crate::document::*;
 use crate::error::{AppError, ErrorQueue};
 use crate::export::{
-    ExportFormat, ExportJob, ExportNotice, ExportOutcome, ExportWorker, HtmlExportOptions,
-    default_export_file_name,
+    ExportFormat, ExportJob, ExportNotice, ExportNoticeKind, ExportOutcome, ExportWorker,
+    HtmlExportOptions, default_export_file_name,
 };
 use crate::file_watcher::FileWatcher;
 use crate::folder_tree::{
     FolderScanJob, FolderScanWorker, FolderTreeState, MAX_INDEXED_FILES, RecursiveIndexJob,
     SidebarMode, create_new_markdown_file,
 };
-use crate::i18n::{Language, export_pdf_fallback_message, export_succeeded_message, strings};
+use crate::i18n::{
+    Language, export_in_progress_message, export_pdf_fallback_message, export_succeeded_message,
+    strings,
+};
 use crate::palette::{CommandPaletteMode, CommandPaletteState};
 use crate::session::{
     self, PersistedDocumentMode, PersistedFingerprint, PersistedTab, PersistedTabKind,
@@ -173,6 +176,12 @@ pub(crate) struct OutlineDragState {
     pub(crate) start_width: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SplitDragState {
+    pub(crate) start_ratio: f32,
+    pub(crate) start_source_w: f32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OverlayKind {
     CommandPalette,
@@ -182,6 +191,7 @@ pub(crate) enum OverlayKind {
     BlockMenu,
     FormatBlockPicker,
     LinkPopover,
+    WikiLinkAutocomplete,
     OutlineMinimap,
     FindReplace,
     Settings,
@@ -712,6 +722,7 @@ pub(crate) struct IoActivityState {
     pub(crate) reload_by_tab: BTreeMap<u64, usize>,
     pub(crate) save_by_tab: BTreeMap<u64, usize>,
     pub(crate) image_save_by_tab: BTreeMap<u64, usize>,
+    pub(crate) export_by_tab: BTreeMap<(u64, ExportFormat), usize>,
     pub(crate) saved_badge_by_tab: BTreeMap<u64, SavedBadgeState>,
 }
 
@@ -805,6 +816,8 @@ pub(crate) struct State {
     pub(crate) folder_tree: FolderTreeState,
     pub(crate) outline_width: f32,
     pub(crate) outline_drag: Option<OutlineDragState>,
+    pub(crate) split_ratio: f32,
+    pub(crate) split_drag: Option<SplitDragState>,
     pub(crate) outline_minimap_open: bool,
     pub(crate) outline_minimap_hovered: bool,
     pub(crate) outline_minimap_dismissed_while_hovered: bool,
@@ -816,6 +829,7 @@ pub(crate) struct State {
     pub(crate) pending_persisted_config: Option<settings::PersistedConfig>,
     pub(crate) config_writer: settings::ConfigWriter,
     pub(crate) config_alert: Option<ConfigAlert>,
+    pub(crate) config_alert_details_expanded: bool,
     pub(crate) window_size: Option<(f32, f32)>,
     pub(crate) window_maximized: bool,
     pub(crate) window_config_save_at: Option<f64>,
@@ -865,6 +879,7 @@ pub(crate) struct State {
     pub(crate) last_closed_session: Option<SessionManifest>,
     pub(crate) recovery_prompt: Option<RecoveryPromptState>,
     pub(crate) folder_scan_worker: FolderScanWorker,
+    pub(crate) link_index_worker: crate::wikilink::LinkIndexWorker,
     pub(crate) file_watcher: FileWatcher,
     pub(crate) next_open_batch_id: u64,
     pub(crate) pending_open_batches: BTreeMap<u64, OpenBatchState>,
@@ -2254,6 +2269,8 @@ impl Default for State {
             folder_tree: FolderTreeState::default(),
             outline_width: OUTLINE_PANEL_WIDTH,
             outline_drag: None,
+            split_ratio: settings::SPLIT_RATIO_DEFAULT,
+            split_drag: None,
             outline_minimap_open: false,
             outline_minimap_hovered: false,
             outline_minimap_dismissed_while_hovered: false,
@@ -2265,6 +2282,7 @@ impl Default for State {
             pending_persisted_config: None,
             config_writer: settings::ConfigWriter::new(),
             config_alert: None,
+            config_alert_details_expanded: false,
             window_size: None,
             window_maximized: false,
             window_config_save_at: None,
@@ -2314,6 +2332,7 @@ impl Default for State {
             last_closed_session: None,
             recovery_prompt: None,
             folder_scan_worker: FolderScanWorker::new(),
+            link_index_worker: crate::wikilink::LinkIndexWorker::new(),
             file_watcher: FileWatcher::new(),
             next_open_batch_id: 1,
             pending_open_batches: BTreeMap::new(),
@@ -2401,6 +2420,7 @@ impl State {
             typewriter_mode: self.typewriter_mode,
             shortcuts: self.shortcuts.clone(),
             outline_width: self.outline_width,
+            split_ratio: settings::sanitize_split_ratio(self.split_ratio),
             sidebar_mode: self.sidebar_mode,
             window_width: self.window_size.map(|(w, _)| w),
             window_height: self.window_size.map(|(_, h)| h),
@@ -2538,7 +2558,7 @@ impl State {
                     tx.scroll_center_in("document-scroll", row_key);
                 }
             }
-            DocumentMode::Source => {
+            DocumentMode::Source | DocumentMode::Split => {
                 doc.typewriter_last_target = None;
                 let line = doc.source_caret_line();
                 if doc.typewriter_last_source_line == Some(line) {
@@ -2677,7 +2697,7 @@ impl State {
                         self.pending_persisted_config = None;
                     }
                     if matches!(self.config_alert, Some(ConfigAlert::SaveFailed { .. })) {
-                        self.config_alert = None;
+                        self.clear_config_alert();
                         changed = true;
                     }
                 }
@@ -2689,8 +2709,7 @@ impl State {
                         self.pending_persisted_config = None;
                     }
                     let next_alert = Some(ConfigAlert::SaveFailed { error });
-                    if self.config_alert != next_alert {
-                        self.config_alert = next_alert;
+                    if self.set_config_alert(next_alert) {
                         changed = true;
                     }
                 }
@@ -2722,6 +2741,21 @@ impl State {
         self.config_writer.writes_completed()
     }
 
+    pub(crate) fn clear_config_alert(&mut self) {
+        self.config_alert = None;
+        self.config_alert_details_expanded = false;
+    }
+
+    pub(crate) fn set_config_alert(&mut self, alert: Option<ConfigAlert>) -> bool {
+        if self.config_alert != alert {
+            self.config_alert = alert;
+            self.config_alert_details_expanded = false;
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn apply_loaded_config(
         &mut self,
         path: PathBuf,
@@ -2733,32 +2767,32 @@ impl State {
         self.pending_persisted_config = None;
         let cfg = match outcome {
             settings::ConfigLoadOutcome::Loaded(cfg) => {
-                self.config_alert = None;
+                self.clear_config_alert();
                 *cfg
             }
             settings::ConfigLoadOutcome::Missing => {
                 self.last_persisted_config = None;
-                self.config_alert = None;
+                self.clear_config_alert();
                 return;
             }
             settings::ConfigLoadOutcome::Corrupt(error) => {
                 let backup_path = settings::backup_config_file(&path).ok();
                 self.last_persisted_config = None;
-                self.config_alert = Some(ConfigAlert::StartupLoadFailed {
+                self.set_config_alert(Some(ConfigAlert::StartupLoadFailed {
                     issue: ConfigLoadIssue::Corrupt,
                     error,
                     backup_path,
-                });
+                }));
                 return;
             }
             settings::ConfigLoadOutcome::Unreadable(error) => {
                 let backup_path = settings::backup_config_file(&path).ok();
                 self.last_persisted_config = None;
-                self.config_alert = Some(ConfigAlert::StartupLoadFailed {
+                self.set_config_alert(Some(ConfigAlert::StartupLoadFailed {
                     issue: ConfigLoadIssue::Unreadable,
                     error,
                     backup_path,
-                });
+                }));
                 return;
             }
         };
@@ -2778,6 +2812,7 @@ impl State {
                 .outline_width
                 .clamp(OUTLINE_MIN_WIDTH, OUTLINE_MAX_WIDTH);
         }
+        self.split_ratio = settings::sanitize_split_ratio(cfg.split_ratio);
         self.sidebar_mode = cfg.sidebar_mode;
         self.window_size = sanitize_window_size(cfg.window_width, cfg.window_height);
         self.window_maximized = cfg.window_maximized;
@@ -3073,7 +3108,9 @@ impl State {
     pub(crate) fn fallback_focus_target(&self) -> Option<(String, bool)> {
         if let Some(doc) = self.active_document() {
             match doc.mode {
-                DocumentMode::Source => return Some(("source-editor".to_owned(), false)),
+                DocumentMode::Source | DocumentMode::Split => {
+                    return Some(("source-editor".to_owned(), false));
+                }
                 DocumentMode::Preview => {
                     if let Some(code_id) = doc.active_code_block
                         && doc.blocks.position_by_id(code_id).is_some()
@@ -3160,7 +3197,7 @@ impl State {
     fn current_find_replace_editor_focus(&self) -> Option<(String, bool)> {
         let doc = self.active_document()?;
         match doc.mode {
-            DocumentMode::Source => Some(("source-editor".to_owned(), false)),
+            DocumentMode::Source | DocumentMode::Split => Some(("source-editor".to_owned(), false)),
             DocumentMode::Preview => {
                 if let Some(code_id) = doc.active_code_block
                     && doc.blocks.position_by_id(code_id).is_some()
@@ -4086,8 +4123,18 @@ impl State {
             AppError::OpenFolder { .. }
             | AppError::DropImageRequiresOpenDoc
             | AppError::DropMixedImagesSkipped
-            | AppError::PasteImageTargetGone { .. }
-            | AppError::ExportDocument { .. } => {}
+            | AppError::PasteImageTargetGone { .. } => {}
+            AppError::ExportDocument {
+                path,
+                format,
+                tab_id,
+                ..
+            } => {
+                #[cfg(test)]
+                let _ = enqueue_export_for_tab(self, tab_id, format, path, None);
+                #[cfg(not(test))]
+                let _ = enqueue_export_for_tab(self, tab_id, format, path);
+            }
             AppError::AutoSaveConflict { tab_id, .. } => {
                 request_save_as_for_tab(self, tab_id, tx);
             }
@@ -4432,10 +4479,23 @@ impl State {
             .is_some_and(|&n| n > 0)
     }
 
+    pub(crate) fn is_tab_exporting(&self, tab_id: u64, format: ExportFormat) -> bool {
+        self.io_activity
+            .export_by_tab
+            .get(&(tab_id, format))
+            .is_some_and(|&n| n > 0)
+    }
+
+    pub(crate) fn is_tab_exporting_any(&self, tab_id: u64) -> bool {
+        self.is_tab_exporting(tab_id, ExportFormat::Html)
+            || self.is_tab_exporting(tab_id, ExportFormat::Pdf)
+    }
+
     pub(crate) fn is_tab_busy(&self, tab_id: u64) -> bool {
         self.is_tab_reloading(tab_id)
             || self.is_tab_saving(tab_id)
             || self.is_tab_image_saving(tab_id)
+            || self.is_tab_exporting_any(tab_id)
     }
 
     pub(crate) fn is_tab_saved_recently(&self, tab_id: u64, edit_rev: u64) -> bool {
@@ -4471,10 +4531,36 @@ impl State {
         IoActivityState::dec_tab(&mut self.io_activity.image_save_by_tab, tab_id)
     }
 
+    pub(crate) fn start_export_job(&mut self, tab_id: u64, format: ExportFormat) {
+        *self
+            .io_activity
+            .export_by_tab
+            .entry((tab_id, format))
+            .or_insert(0) += 1;
+    }
+
+    pub(crate) fn finish_export_job(&mut self, tab_id: u64, format: ExportFormat) -> bool {
+        let Some(count) = self.io_activity.export_by_tab.get_mut(&(tab_id, format)) else {
+            return false;
+        };
+        if *count <= 1 {
+            self.io_activity.export_by_tab.remove(&(tab_id, format));
+        } else {
+            *count -= 1;
+        }
+        true
+    }
+
     pub(crate) fn clear_tab_io_activity(&mut self, tab_id: u64) {
         self.io_activity.reload_by_tab.remove(&tab_id);
         self.io_activity.save_by_tab.remove(&tab_id);
         self.io_activity.image_save_by_tab.remove(&tab_id);
+        self.io_activity
+            .export_by_tab
+            .remove(&(tab_id, ExportFormat::Html));
+        self.io_activity
+            .export_by_tab
+            .remove(&(tab_id, ExportFormat::Pdf));
         self.io_activity.saved_badge_by_tab.remove(&tab_id);
     }
 
@@ -4764,29 +4850,40 @@ impl State {
         }
         let lang = self.appearance.language;
         for res in results {
+            let _ = self.finish_export_job(res.tab_id, res.format);
             let target_window = self
                 .find_window_for_tab(res.tab_id)
                 .unwrap_or_else(|| res.window_key.clone());
             let apply_to = |s: &mut State| match &res.outcome {
                 ExportOutcome::Exported { path, .. } => {
                     s.errors.clear_for_export(res.tab_id);
-                    s.export_notice = Some(ExportNotice {
-                        message: export_succeeded_message(lang, &file_name(path)),
-                        open_path: None,
-                    });
+                    s.export_notice = Some(ExportNotice::completed(
+                        export_succeeded_message(lang, &file_name(path)),
+                        Some(path.clone()),
+                    ));
                 }
                 ExportOutcome::PdfFallbackReady { html_path } => {
                     s.errors.clear_for_export(res.tab_id);
-                    s.export_notice = Some(ExportNotice {
-                        message: export_pdf_fallback_message(lang, &file_name(html_path)),
-                        open_path: Some(html_path.clone()),
-                    });
+                    s.export_notice = Some(ExportNotice::pdf_fallback(
+                        export_pdf_fallback_message(lang, &file_name(html_path)),
+                        html_path.clone(),
+                    ));
                 }
-                ExportOutcome::Failed(err) => {
-                    s.export_notice = None;
+                ExportOutcome::Failed {
+                    error,
+                    fallback_html_path,
+                } => {
+                    if s.export_notice
+                        .as_ref()
+                        .is_some_and(|n| n.kind == ExportNoticeKind::InProgress)
+                    {
+                        s.export_notice = None;
+                    }
                     s.push_error(AppError::export_document(
                         res.path.clone(),
-                        err.clone(),
+                        res.format,
+                        error.clone(),
+                        fallback_html_path.clone(),
                         res.tab_id,
                     ));
                 }
@@ -4943,11 +5040,12 @@ impl State {
                             .position(|t| t.id == active_id)
                             .or_else(|| s.tabs.iter().position(|t| t.id == tab_id))
                             .unwrap_or(0);
-                        record_recent(&mut s.recent, path);
+                        record_recent(&mut s.recent, path.clone());
                         s.sync_auto_folder_root();
                         if !is_auto_save || path_changed {
                             s.refresh_folder_tree();
                         }
+                        s.refresh_link_index_for_file(&path);
                         s.reconcile_file_watcher();
                         s.persist_config();
                         s.errors.clear_for_tab_save(tab_id);
@@ -5473,6 +5571,26 @@ impl State {
             for tab in &mut slot.tabs {
                 if let Some(doc) = tab.as_document_mut() {
                     changed |= doc.poll_mermaid_preview_debounce(now);
+                }
+            }
+        }
+        changed
+    }
+
+    pub(crate) fn poll_split_preview_debounces(&mut self, now: f64) -> bool {
+        let mut changed = false;
+        for tab in &mut self.tabs {
+            if let Some(doc) = tab.as_document_mut() {
+                changed |= doc.poll_split_preview_debounce(now);
+            }
+        }
+        for (key, slot) in &mut self.other_windows {
+            if !self.window_meta.get(key).is_some_and(|m| m.open) {
+                continue;
+            }
+            for tab in &mut slot.tabs {
+                if let Some(doc) = tab.as_document_mut() {
+                    changed |= doc.poll_split_preview_debounce(now);
                 }
             }
         }
@@ -6753,8 +6871,11 @@ impl State {
             if self.folder_tree.root.is_some() && self.folder_tree.root == prev_root {
                 self.refresh_folder_tree();
             }
+        } else if self.sidebar_mode == SidebarMode::Backlinks {
+            self.sync_auto_folder_root();
+            self.ensure_link_index();
         } else if let Some(document) = self.active_document_mut()
-            && document.mode == DocumentMode::Source
+            && document.mode.uses_source_buffer()
         {
             document.refresh_source_headings_if_dirty();
         }
@@ -6772,8 +6893,11 @@ impl State {
             if self.folder_tree.root.is_some() && self.folder_tree.root == prev_root {
                 self.refresh_folder_tree();
             }
+        } else if mode == SidebarMode::Backlinks {
+            self.sync_auto_folder_root();
+            self.ensure_link_index();
         } else if let Some(document) = self.active_document_mut()
-            && document.mode == DocumentMode::Source
+            && document.mode.uses_source_buffer()
         {
             document.refresh_source_headings_if_dirty();
         }
@@ -6802,6 +6926,7 @@ impl State {
         self.folder_tree.set_root(root.clone(), true);
         let ancestors = self.folder_tree.ancestor_canonicals_for(&root);
         self.enqueue_folder_scan_job(root.clone(), ancestors);
+        self.enqueue_link_index_full_scan();
         self.sidebar_open = true;
         self.sidebar_mode = SidebarMode::Files;
         self.persist_config();
@@ -6854,6 +6979,7 @@ impl State {
         self.folder_tree.set_root(parent_dir.clone(), false);
         let ancestors = self.folder_tree.ancestor_canonicals_for(&parent_dir);
         self.enqueue_folder_scan_job(parent_dir, ancestors);
+        self.enqueue_link_index_full_scan();
         self.reconcile_file_watcher();
     }
 
@@ -6916,6 +7042,7 @@ impl State {
             Ok(path) => {
                 self.errors.clear_create_file(&root);
                 self.refresh_folder_tree();
+                self.refresh_link_index_for_file(&path);
                 load_file(self, &path);
             }
             Err(e) => {
@@ -6940,12 +7067,123 @@ impl State {
             Ok(path) => {
                 self.errors.clear_create_file(&root);
                 self.refresh_folder_tree();
+                self.refresh_link_index_for_file(&path);
                 load_file(self, &path);
             }
             Err(e) => {
                 self.push_error(AppError::create_file(root, &e));
             }
         }
+    }
+
+    pub(crate) fn ensure_link_index(&mut self) {
+        let Some(root) = self.folder_tree.root.clone() else {
+            return;
+        };
+        if self.folder_tree.link_index.needs_scan(&root) {
+            self.enqueue_link_index_full_scan();
+        }
+    }
+
+    pub(crate) fn enqueue_link_index_full_scan(&mut self) {
+        let Some(root) = self.folder_tree.root.clone() else {
+            return;
+        };
+        let index_gen = self.folder_tree.link_index.mark_loading(root.clone());
+        let job = crate::wikilink::LinkIndexFullScanJob {
+            window_key: self.loaded_window.clone(),
+            root,
+            index_gen,
+            max_files: crate::wikilink::MAX_LINK_INDEX_FILES,
+            max_file_bytes: crate::wikilink::MAX_LINK_INDEX_FILE_BYTES,
+            wake_handle: self.primary_handle.clone(),
+        };
+        self.link_index_worker.enqueue_full_scan(job);
+    }
+
+    pub(crate) fn refresh_link_index_for_file(&mut self, path: &Path) {
+        let Some(root) = self.folder_tree.root.clone() else {
+            return;
+        };
+        if !self.folder_tree.link_index.loaded {
+            if !self.folder_tree.link_index.loading {
+                self.enqueue_link_index_full_scan();
+            }
+            return;
+        }
+        let index_gen = self.folder_tree.link_index.index_gen;
+        let job = crate::wikilink::LinkIndexFileRefreshJob {
+            window_key: self.loaded_window.clone(),
+            root,
+            file_path: path.to_path_buf(),
+            index_gen,
+            max_file_bytes: crate::wikilink::MAX_LINK_INDEX_FILE_BYTES,
+            wake_handle: self.primary_handle.clone(),
+        };
+        self.link_index_worker.enqueue_file_refresh(job);
+    }
+
+    pub(crate) fn apply_completed_link_index(&mut self) -> bool {
+        let results = self.link_index_worker.drain_completed();
+        if results.is_empty() {
+            return false;
+        }
+        let mut any_applied = false;
+        for res in results {
+            match res {
+                crate::wikilink::LinkIndexResult::FullScan {
+                    window_key,
+                    root,
+                    root_canonical,
+                    index_gen,
+                    notes,
+                    outgoing,
+                    truncated,
+                } => {
+                    if !self.is_window_open(&window_key) {
+                        continue;
+                    }
+                    let applied = self.with_window_slot(&window_key, |s| {
+                        s.folder_tree.link_index.apply_full_scan(
+                            root,
+                            root_canonical,
+                            index_gen,
+                            notes,
+                            outgoing,
+                            truncated,
+                        )
+                    });
+                    if applied {
+                        any_applied = true;
+                    }
+                }
+                crate::wikilink::LinkIndexResult::FileRefresh {
+                    window_key,
+                    root,
+                    index_gen,
+                    note,
+                    removed_canonical,
+                    links,
+                } => {
+                    if !self.is_window_open(&window_key) {
+                        continue;
+                    }
+                    let applied = self.with_window_slot(&window_key, |s| {
+                        s.folder_tree.link_index.apply_file_refresh(
+                            &root,
+                            index_gen,
+                            note,
+                            removed_canonical,
+                            links,
+                        )
+                    });
+                    if applied {
+                        any_applied = true;
+                    }
+                }
+            }
+        }
+        any_applied
     }
 
     pub(crate) fn apply_completed_folder_scans(&mut self) -> bool {
@@ -7263,8 +7501,11 @@ pub(crate) fn enqueue_document_save_for_tab_with_options(
         let doc = s
             .find_tab_any_window_mut(tab_id)
             .and_then(Tab::as_document_mut)?;
-        if doc.mode == DocumentMode::Source {
+        if doc.mode.uses_source_buffer() {
             doc.flush_source_metadata(true);
+            if doc.mode == DocumentMode::Split && doc.split_preview_dirty {
+                doc.sync_split_preview_now();
+            }
         }
         let saving_same_file = doc.path().is_some_and(|p| {
             p == path.as_path() || doc.canonical_path().is_some_and(|cp| cp == path.as_path())
@@ -7393,6 +7634,9 @@ pub(crate) fn enqueue_export_for_tab(
     path: PathBuf,
     #[cfg(test)] browser_override: Option<Option<PathBuf>>,
 ) -> bool {
+    if s.is_tab_exporting(tab_id, format) {
+        return false;
+    }
     let lang = s.appearance.language;
     let dark = s.is_effective_dark();
     let base_font = s.appearance.base_font.clone();
@@ -7426,6 +7670,18 @@ pub(crate) fn enqueue_export_for_tab(
         code_font.as_deref(),
     );
     options.base_dir = base_dir;
+    let in_progress_notice =
+        ExportNotice::in_progress(export_in_progress_message(lang, format, &file_name(&path)));
+    s.start_export_job(tab_id, format);
+    let apply_notice = |win: &mut State| {
+        win.errors.clear_for_export(tab_id);
+        win.export_notice = Some(in_progress_notice.clone());
+    };
+    if window_key == s.loaded_window || s.other_windows.contains_key(&window_key) {
+        s.with_window_slot(&window_key, apply_notice);
+    } else {
+        apply_notice(s);
+    }
     s.export_worker.enqueue(ExportJob {
         tab_id,
         window_key,
@@ -7466,8 +7722,13 @@ pub(crate) fn request_export_for_tab(
     format: ExportFormat,
     tx: &mut Tx,
 ) {
+    if s.is_tab_exporting(tab_id, format) {
+        return;
+    }
     s.errors.clear_for_export(tab_id);
-    s.export_notice = None;
+    if !s.is_tab_exporting_any(tab_id) {
+        s.export_notice = None;
+    }
     let lang = s.appearance.language;
     let t = strings(lang);
     let Some(doc_ref) = s.find_tab_any_window(tab_id).and_then(Tab::as_document) else {
@@ -7619,6 +7880,8 @@ pub(crate) fn reload_tab_from_disk_force_with_manual(
                 doc.apply_prepared_reload_for_scale(prepared, text_scale);
                 if doc.mode == DocumentMode::Source {
                     doc.flush_source_metadata(true);
+                } else if doc.mode == DocumentMode::Split && doc.split_preview_dirty {
+                    doc.sync_split_preview_now();
                 }
                 doc.canonical_path = crate::windows::canonicalize_path(&path);
                 if doc.find_replace_open() {
@@ -7803,6 +8066,10 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.primary_handle.is_none() && s.folder_scan_worker.has_pending_or_in_flight() {
         tx.wake_after(Duration::from_millis(16));
     }
+    let link_index_changed = s.apply_completed_link_index();
+    if s.primary_handle.is_none() && s.link_index_worker.has_pending_or_in_flight() {
+        tx.wake_after(Duration::from_millis(16));
+    }
     let watcher_changed = s.apply_file_watcher_events(tx);
     if s.primary_handle.is_none() && s.file_watcher.has_pending() {
         tx.wake_after(Duration::from_millis(16));
@@ -7812,6 +8079,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let auto_save_changed = s.poll_auto_save_and_recovery(now, tx);
     let mermaid_changed = s.poll_mermaid_preview_debounces(now);
     let source_metadata_changed = s.poll_source_metadata_debounces(now);
+    let split_preview_changed = s.poll_split_preview_debounces(now);
     s.poll_stale_tab_tear();
     let default_editor_changed = s.poll_default_editor(tx);
     let updater_changed = updater::poll_updater(s, now, tx);
@@ -7824,12 +8092,14 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         || image_save_changed
         || image_load_changed
         || folder_scan_changed
+        || link_index_changed
         || watcher_changed
         || dirty_changed
         || saved_badges_changed
         || auto_save_changed
         || mermaid_changed
         || source_metadata_changed
+        || split_preview_changed
         || default_editor_changed
         || updater_changed
 }

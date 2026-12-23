@@ -31,6 +31,8 @@ pub(crate) enum InlineFormat {
 struct CachedLinkOpen {
     raw_url: String,
     active_doc_path: Option<PathBuf>,
+    workspace_root: Option<PathBuf>,
+    link_index_rev: u64,
     can_open: bool,
 }
 
@@ -40,37 +42,75 @@ pub(crate) struct LinkPopoverState {
     pub(crate) table_cell: Option<(usize, usize)>,
     pub(crate) range: Range<usize>,
     pub(crate) url_edit: TextEdit,
+    pub(crate) is_wikilink: bool,
     cached_can_open: RefCell<Option<CachedLinkOpen>>,
 }
 
 impl LinkPopoverState {
-    pub(crate) fn new(
+    pub(crate) fn new_with_wikilink(
         block_id: u64,
         table_cell: Option<(usize, usize)>,
         range: Range<usize>,
         url_edit: TextEdit,
+        is_wikilink: bool,
     ) -> Self {
         Self {
             block_id,
             table_cell,
             range,
             url_edit,
+            is_wikilink,
             cached_can_open: RefCell::new(None),
         }
     }
 
-    pub(crate) fn can_open(&self, active_doc_path: Option<&Path>) -> bool {
+    pub(crate) fn effective_url(&self) -> String {
+        let trimmed = self.url_edit.text.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        if let Some(inner) = trimmed
+            .strip_prefix("[[")
+            .and_then(|s| s.strip_suffix("]]"))
+        {
+            return crate::rich_md::encode_wikilink_url(inner.trim());
+        }
+        if self.is_wikilink && !crate::wikilink::has_uri_scheme(trimmed) {
+            return crate::rich_md::encode_wikilink_url(trimmed);
+        }
+        trimmed.to_owned()
+    }
+
+    pub(crate) fn can_open_in_workspace(
+        &self,
+        active_doc_path: Option<&Path>,
+        workspace_root: Option<&Path>,
+        workspace_root_canonical: Option<&Path>,
+        workspace_notes: &[crate::wikilink::WorkspaceNote],
+        link_index_rev: u64,
+    ) -> bool {
+        let effective = self.effective_url();
         if let Some(cached) = self.cached_can_open.borrow().as_ref()
-            && cached.raw_url == self.url_edit.text
+            && cached.raw_url == effective
             && cached.active_doc_path.as_deref() == active_doc_path
+            && cached.workspace_root.as_deref() == workspace_root
+            && cached.link_index_rev == link_index_rev
         {
             return cached.can_open;
         }
-        let can_open =
-            crate::document::resolve_link_target(&self.url_edit.text, active_doc_path).is_some();
+        let can_open = crate::document::resolve_link_target_in_workspace(
+            &effective,
+            active_doc_path,
+            workspace_root,
+            workspace_root_canonical,
+            workspace_notes,
+        )
+        .is_some();
         *self.cached_can_open.borrow_mut() = Some(CachedLinkOpen {
-            raw_url: self.url_edit.text.clone(),
+            raw_url: effective,
             active_doc_path: active_doc_path.map(Path::to_path_buf),
+            workspace_root: workspace_root.map(Path::to_path_buf),
+            link_index_rev,
             can_open,
         });
         can_open
@@ -1387,7 +1427,13 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             },
         );
 
-        let can_open = lp.can_open(doc.path());
+        let can_open = lp.can_open_in_workspace(
+            doc.path(),
+            s.folder_tree.root.as_deref(),
+            s.folder_tree.root_canonical.as_deref(),
+            &s.folder_tree.link_index.notes,
+            s.folder_tree.link_index.rev,
+        );
         let mut open_row = crate::ui::scaled_row_height(row().key("link-open"), k, 26.0, 3.0)
             .px(8.0)
             .center()
@@ -1409,7 +1455,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                 let url = s
                     .active_document()
                     .and_then(|doc| doc.link_popover.as_ref())
-                    .map(|lp| lp.url_edit.text.trim().to_owned());
+                    .map(LinkPopoverState::effective_url);
                 if let Some(url) = url {
                     let _ = crate::document::open_link(s, &url, tx);
                 }
