@@ -129,7 +129,7 @@ pub(crate) fn mermaid_diagram_alt(lang: Language, body: &str) -> String {
 }
 
 pub(crate) fn mermaid_node_border(k: &Kit) -> rune::Color {
-    k.alpha(k.c.text_base, if k.dark { 0.48 } else { 0.52 })
+    crate::ui::control_border(k)
 }
 
 pub(crate) fn mermaid_style(k: &Kit, max_width: f32) -> MarkdownStyle {

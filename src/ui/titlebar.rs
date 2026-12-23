@@ -169,14 +169,11 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
 
     let view_mode = conflict.view_mode;
     let diff = &conflict.diff;
-    let added_fg = if k.dark {
-        rune::color::hex("#4ade80").expect("valid hex color")
-    } else {
-        rune::color::hex("#15803d").expect("valid hex color")
-    };
-    let added_bg = k.alpha(added_fg, if k.dark { 0.16 } else { 0.12 });
-    let removed_fg = k.c.danger.fg;
-    let removed_bg = k.alpha(k.c.danger.fg, if k.dark { 0.16 } else { 0.11 });
+    let diff_colors = diff_palette(k);
+    let added_fg = diff_colors.added_fg;
+    let added_bg = diff_colors.added_bg;
+    let removed_fg = diff_colors.removed_fg;
+    let removed_bg = diff_colors.removed_bg;
     let surface_bg = if k.dark { k.c.layer_01 } else { k.c.bg_base };
     let header_bg = if k.dark { k.c.layer_02 } else { k.c.layer_01 };
     let mono_style = rune::TextStyle {
