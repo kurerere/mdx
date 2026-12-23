@@ -610,6 +610,13 @@ impl FolderTreeState {
         path_is_within_root(root, self.root_canonical.as_deref(), path)
     }
 
+    pub(crate) fn is_deletable_path_within_root(&self, path: &Path) -> bool {
+        let Some(root) = self.root.as_deref() else {
+            return false;
+        };
+        path_is_deletable_within_root(root, self.root_canonical.as_deref(), path)
+    }
+
     /// Updates `expanded` and `entries` keys when `old_path` is renamed to `new_path`.
     pub(crate) fn update_paths_for_rename(&mut self, old_path: &Path, new_path: &Path) {
         let updated_expanded: BTreeSet<PathBuf> = self
@@ -1226,36 +1233,102 @@ pub(crate) fn path_matches_or_descends(candidate: &Path, target: &Path) -> bool 
     candidate == target || candidate.starts_with(target)
 }
 
+fn resolve_root_canonical<'a>(
+    root: &Path,
+    root_canonical: Option<&'a Path>,
+    owned_buf: &'a mut Option<PathBuf>,
+) -> Option<&'a Path> {
+    if let Some(rc) = root_canonical {
+        return Some(rc);
+    }
+    *owned_buf = std::fs::canonicalize(root).ok();
+    owned_buf.as_deref()
+}
+
 pub(crate) fn path_is_within_root(
     root: &Path,
     root_canonical: Option<&Path>,
     candidate: &Path,
 ) -> bool {
-    if candidate == root {
-        return true;
-    }
-    if candidate.starts_with(root) {
-        // Also verify canonicalized path when available so symlinks escaping root are caught.
-        if let Some(root_c) = root_canonical {
-            let check_target = if candidate.exists() {
-                std::fs::canonicalize(candidate).ok()
-            } else {
-                candidate
-                    .parent()
-                    .and_then(|p| std::fs::canonicalize(p).ok())
+    let mut owned_root = None;
+    let Some(root_c) = resolve_root_canonical(root, root_canonical, &mut owned_root) else {
+        return false;
+    };
+
+    match std::fs::symlink_metadata(candidate) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let Some(parent_c) = candidate
+                .parent()
+                .and_then(|p| std::fs::canonicalize(p).ok())
+            else {
+                return false;
             };
-            if let Some(canon) = check_target {
-                return canon == root_c || canon.starts_with(root_c);
+            if !(parent_c == root_c || parent_c.starts_with(root_c)) {
+                return false;
+            }
+            match std::fs::canonicalize(candidate) {
+                Ok(canon) => canon == root_c || canon.starts_with(root_c),
+                Err(_) => false,
             }
         }
+        Ok(_) => match std::fs::canonicalize(candidate) {
+            Ok(canon) => canon == root_c || canon.starts_with(root_c),
+            Err(_) => false,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if candidate.file_name().is_none() {
+                return false;
+            }
+            let Some(parent_c) = candidate
+                .parent()
+                .and_then(|p| std::fs::canonicalize(p).ok())
+            else {
+                return false;
+            };
+            parent_c == root_c || parent_c.starts_with(root_c)
+        }
+        Err(_) => false,
+    }
+}
+
+/// Checks whether `candidate` may be deleted or trashed within `root`.
+///
+/// Permits everything accepted by `path_is_within_root` plus broken symlinks
+/// whose canonicalized parent directory is verified within `root_canonical`
+/// (since deleting/trashing a broken symlink only unlinks/moves the link entry
+/// itself without following it). Valid symlinks pointing outside `root` remain
+/// rejected.
+pub(crate) fn path_is_deletable_within_root(
+    root: &Path,
+    root_canonical: Option<&Path>,
+    candidate: &Path,
+) -> bool {
+    if path_is_within_root(root, root_canonical, candidate) {
         return true;
     }
-    if let Some(root_c) = root_canonical
-        && let Ok(canon) = std::fs::canonicalize(candidate)
-    {
-        return canon == root_c || canon.starts_with(root_c);
+    let mut owned_root = None;
+    let Some(root_c) = resolve_root_canonical(root, root_canonical, &mut owned_root) else {
+        return false;
+    };
+    let Ok(meta) = std::fs::symlink_metadata(candidate) else {
+        return false;
+    };
+    if !meta.file_type().is_symlink() {
+        return false;
     }
-    false
+    let Err(err) = std::fs::canonicalize(candidate) else {
+        return false;
+    };
+    if err.kind() != std::io::ErrorKind::NotFound {
+        return false;
+    }
+    let Some(parent_c) = candidate
+        .parent()
+        .and_then(|p| std::fs::canonicalize(p).ok())
+    else {
+        return false;
+    };
+    parent_c == root_c || parent_c.starts_with(root_c)
 }
 
 /// Returns the byte length of the filename stem to preselect during inline editing.
@@ -1551,15 +1624,33 @@ pub(crate) fn delete_entry_permanently(path: &Path) -> std::io::Result<()> {
     }
 }
 
+#[cfg(unix)]
+fn canonicalize_parent_preserving_leaf(path: &Path) -> PathBuf {
+    let Some(file_name) = path.file_name() else {
+        return path.to_path_buf();
+    };
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    match std::fs::canonicalize(parent) {
+        Ok(canon_parent) => canon_parent.join(file_name),
+        Err(_) => path.to_path_buf(),
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn trash_entry(path: &Path) -> Result<(), TrashError> {
-    if let Err(e) = std::fs::symlink_metadata(path) {
-        return Err(TrashError::Failed(e));
+    let meta = std::fs::symlink_metadata(path).map_err(TrashError::Failed)?;
+    let target = canonicalize_parent_preserving_leaf(path);
+    if meta.file_type().is_symlink() {
+        // Unlink symlinks directly instead of passing them to Finder/trash so
+        // symlink targets are never dereferenced and broken symlinks succeed.
+        return std::fs::remove_file(&target).map_err(TrashError::Failed);
     }
-    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     // Prefer macOS built-in `trash` utility (macOS 14+) or AppleScript Finder move to trash.
     if let Ok(status) = std::process::Command::new("/usr/bin/trash")
-        .arg(&canon)
+        .arg(&target)
         .status()
         && status.success()
     {
@@ -1569,7 +1660,7 @@ pub(crate) fn trash_entry(path: &Path) -> Result<(), TrashError> {
     match std::process::Command::new("osascript")
         .arg("-e")
         .arg(script)
-        .arg(&canon)
+        .arg(&target)
         .output()
     {
         Ok(out) if out.status.success() => Ok(()),
@@ -1676,7 +1767,7 @@ fn trash_entry_in_dir(path: &Path, trash_root: &Path) -> Result<(), TrashError> 
     }
 
     let orig_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("item");
-    let abs_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let abs_path = canonicalize_parent_preserving_leaf(path);
     let encoded_path = percent_encode_trash_path(&abs_path);
     let deletion_date = "2026-01-01T00:00:00";
 
@@ -1688,7 +1779,7 @@ fn trash_entry_in_dir(path: &Path, trash_root: &Path) -> Result<(), TrashError> 
         };
         let info_path = info_dir.join(format!("{candidate_name}.trashinfo"));
         let dst_path = files_dir.join(&candidate_name);
-        if dst_path.exists() {
+        if std::fs::symlink_metadata(&dst_path).is_ok() {
             continue;
         }
         match OpenOptions::new()
@@ -1795,12 +1886,16 @@ pub(crate) enum FileTreeOpRequest {
         source: PathBuf,
     },
     Trash {
+        root: PathBuf,
+        root_canonical: Option<PathBuf>,
         path: PathBuf,
         is_dir: bool,
         canonical: Option<PathBuf>,
         trigger_key: String,
     },
     PermanentDelete {
+        root: PathBuf,
+        root_canonical: Option<PathBuf>,
         path: PathBuf,
         canonical: Option<PathBuf>,
     },
@@ -1969,34 +2064,61 @@ fn execute_file_tree_op_job(
             },
         },
         FileTreeOpRequest::Trash {
+            root,
+            root_canonical,
             path,
             is_dir,
             canonical,
             trigger_key,
-        } => match trash_entry(&path) {
-            Ok(()) => FileTreeOpOutcome::Deleted { path, canonical },
-            Err(TrashError::Unavailable(reason)) => FileTreeOpOutcome::TrashUnavailable {
-                path,
-                is_dir,
-                reason,
-                trigger_key,
-            },
-            Err(TrashError::Failed(e)) => FileTreeOpOutcome::Failed {
-                op: FileTreeOpKind::Trash,
-                path,
-                kind: e.kind(),
-                detail: e.to_string(),
-            },
-        },
-        FileTreeOpRequest::PermanentDelete { path, canonical } => {
-            match delete_entry_permanently(&path) {
-                Ok(()) => FileTreeOpOutcome::Deleted { path, canonical },
-                Err(e) => FileTreeOpOutcome::Failed {
+        } => {
+            if !path_is_deletable_within_root(&root, root_canonical.as_deref(), &path) {
+                FileTreeOpOutcome::Failed {
+                    op: FileTreeOpKind::Trash,
+                    path,
+                    kind: std::io::ErrorKind::PermissionDenied,
+                    detail: "cannot delete cyclic or out-of-root entry".to_owned(),
+                }
+            } else {
+                match trash_entry(&path) {
+                    Ok(()) => FileTreeOpOutcome::Deleted { path, canonical },
+                    Err(TrashError::Unavailable(reason)) => FileTreeOpOutcome::TrashUnavailable {
+                        path,
+                        is_dir,
+                        reason,
+                        trigger_key,
+                    },
+                    Err(TrashError::Failed(e)) => FileTreeOpOutcome::Failed {
+                        op: FileTreeOpKind::Trash,
+                        path,
+                        kind: e.kind(),
+                        detail: e.to_string(),
+                    },
+                }
+            }
+        }
+        FileTreeOpRequest::PermanentDelete {
+            root,
+            root_canonical,
+            path,
+            canonical,
+        } => {
+            if !path_is_deletable_within_root(&root, root_canonical.as_deref(), &path) {
+                FileTreeOpOutcome::Failed {
                     op: FileTreeOpKind::PermanentDelete,
                     path,
-                    kind: e.kind(),
-                    detail: e.to_string(),
-                },
+                    kind: std::io::ErrorKind::PermissionDenied,
+                    detail: "cannot delete cyclic or out-of-root entry".to_owned(),
+                }
+            } else {
+                match delete_entry_permanently(&path) {
+                    Ok(()) => FileTreeOpOutcome::Deleted { path, canonical },
+                    Err(e) => FileTreeOpOutcome::Failed {
+                        op: FileTreeOpKind::PermanentDelete,
+                        path,
+                        kind: e.kind(),
+                        detail: e.to_string(),
+                    },
+                }
             }
         }
         FileTreeOpRequest::Reveal { path } => match reveal_in_file_manager(&path) {
@@ -2473,6 +2595,184 @@ mod tests {
             std::fs::read_to_string(trash_dir.join("info").join("remove me.md.trashinfo")).unwrap();
         assert!(info.contains("[Trash Info]"));
         assert!(info.contains("remove%20me.md"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_is_within_root_fails_closed_for_external_symlinks_and_missing_canonical_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("workspace");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let secret = outside.join("secret.md");
+        std::fs::write(&secret, "# Secret\n").unwrap();
+        let escape_link = root.join("escape.md");
+        std::os::unix::fs::symlink(&secret, &escape_link).unwrap();
+
+        let inside = root.join("inside.md");
+        std::fs::write(&inside, "# Inside\n").unwrap();
+        let internal_link = root.join("internal.md");
+        std::os::unix::fs::symlink(&inside, &internal_link).unwrap();
+
+        let broken_link = root.join("broken.md");
+        std::os::unix::fs::symlink(outside.join("does-not-exist.md"), &broken_link).unwrap();
+
+        // External symlink is rejected even when root_canonical is None.
+        assert!(!path_is_within_root(&root, None, &escape_link));
+        assert!(!path_is_deletable_within_root(&root, None, &escape_link));
+
+        // Internal symlink is accepted.
+        assert!(path_is_within_root(&root, None, &internal_link));
+        assert!(path_is_deletable_within_root(&root, None, &internal_link));
+
+        // Broken symlink fails closed for path_is_within_root, but may be deleted
+        // from the workspace because its parent is verified within root.
+        assert!(!path_is_within_root(&root, None, &broken_link));
+        assert!(path_is_deletable_within_root(&root, None, &broken_link));
+
+        // Non-existent root or missing parent fails closed instead of returning true.
+        let missing_root = tmp.path().join("does-not-exist");
+        assert!(!path_is_within_root(
+            &missing_root,
+            None,
+            &missing_root.join("note.md")
+        ));
+        assert!(!path_is_within_root(
+            &root,
+            None,
+            &root.join("missing-dir").join("note.md")
+        ));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn freedesktop_trash_preserves_symlink_path_in_trashinfo_and_keeps_target_intact() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("workspace");
+        let outside = tmp.path().join("outside");
+        let trash_dir = tmp.path().join("Trash");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let target = outside.join("target.md");
+        std::fs::write(&target, "# Keep me\n").unwrap();
+        let link = root.join("alias.md");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        trash_entry_in_dir(&link, &trash_dir).unwrap();
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert!(target.is_file(), "symlink target must remain intact");
+        assert!(
+            std::fs::symlink_metadata(trash_dir.join("files").join("alias.md"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let info =
+            std::fs::read_to_string(trash_dir.join("info").join("alias.md.trashinfo")).unwrap();
+        let expected_path = std::fs::canonicalize(&root).unwrap().join("alias.md");
+        let expected_line = format!("Path={}", percent_encode_trash_path(&expected_path));
+        assert!(
+            info.lines().any(|line| line == expected_line),
+            "expected {expected_line:?} in trashinfo, got:\n{info}"
+        );
+        assert!(
+            !info.contains("target.md"),
+            "trashinfo must not record symlink target path:\n{info}"
+        );
+
+        // Broken symlink can also be trashed cleanly.
+        let broken = root.join("broken.md");
+        std::os::unix::fs::symlink(outside.join("missing.md"), &broken).unwrap();
+        trash_entry_in_dir(&broken, &trash_dir).unwrap();
+        assert!(std::fs::symlink_metadata(&broken).is_err());
+        assert!(
+            std::fs::symlink_metadata(trash_dir.join("files").join("broken.md"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_trash_entry_removes_symlink_without_touching_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("workspace");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let target = outside.join("target.md");
+        std::fs::write(&target, "# Keep me\n").unwrap();
+        let link = root.join("alias.md");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        trash_entry(&link).unwrap();
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert!(target.is_file(), "symlink target must remain intact");
+
+        let broken = root.join("broken.md");
+        std::os::unix::fs::symlink(outside.join("missing.md"), &broken).unwrap();
+        trash_entry(&broken).unwrap();
+        assert!(std::fs::symlink_metadata(&broken).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_tree_op_worker_rejects_out_of_root_symlink_delete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("workspace");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let root_canon = std::fs::canonicalize(&root).ok();
+
+        let target = outside.join("secret.md");
+        std::fs::write(&target, "# Secret\n").unwrap();
+        let link = root.join("escape.md");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let mut worker = FileTreeOpWorker::new();
+        worker.enqueue(FileTreeOpJob {
+            window_key: "main".to_owned(),
+            request: FileTreeOpRequest::Trash {
+                root: root.clone(),
+                root_canonical: root_canon.clone(),
+                path: link.clone(),
+                is_dir: false,
+                canonical: None,
+                trigger_key: "tree-file-escape".to_owned(),
+            },
+            wake_handle: None,
+        });
+        worker.enqueue(FileTreeOpJob {
+            window_key: "main".to_owned(),
+            request: FileTreeOpRequest::PermanentDelete {
+                root: root.clone(),
+                root_canonical: root_canon,
+                path: link.clone(),
+                canonical: None,
+            },
+            wake_handle: None,
+        });
+        worker.flush();
+
+        let results = worker.drain_completed();
+        assert_eq!(results.len(), 2);
+        for res in results {
+            assert!(matches!(
+                res.outcome,
+                FileTreeOpOutcome::Failed {
+                    kind: std::io::ErrorKind::PermissionDenied,
+                    ..
+                }
+            ));
+        }
+        assert!(std::fs::symlink_metadata(&link).is_ok());
+        assert!(target.is_file());
     }
 
     #[test]

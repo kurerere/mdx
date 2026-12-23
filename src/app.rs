@@ -8090,7 +8090,7 @@ impl State {
         let ctx_focus = self.remove_overlay_focus(OverlayKind::FileTreeContextMenu);
         let inherited_keyboard = keyboard || ctx_focus.is_some_and(|e| e.keyboard);
         if self.folder_tree.is_symlink_cycle_path(&path)
-            || !self.folder_tree.is_path_within_root(&path)
+            || !self.folder_tree.is_deletable_path_within_root(&path)
         {
             self.push_error(AppError::file_tree_op(
                 FileTreeOpKind::Trash,
@@ -8133,14 +8133,60 @@ impl State {
         let Some(confirm) = self.file_delete_confirm.take() else {
             return;
         };
+        let op_kind = if confirm.permanent_fallback {
+            FileTreeOpKind::PermanentDelete
+        } else {
+            FileTreeOpKind::Trash
+        };
+        if self.folder_tree.is_symlink_cycle_path(&confirm.path)
+            || !self
+                .folder_tree
+                .is_deletable_path_within_root(&confirm.path)
+        {
+            self.restore_overlay_focus(
+                OverlayKind::FileDeleteConfirm,
+                Some(&confirm.trigger_key),
+                tx,
+            );
+            self.push_error(AppError::file_tree_op(
+                op_kind,
+                confirm.path,
+                std::io::ErrorKind::PermissionDenied,
+                "cannot delete cyclic or out-of-root entry",
+            ));
+            return;
+        }
+        let Some(root) = self.folder_tree.root.clone() else {
+            self.restore_overlay_focus(
+                OverlayKind::FileDeleteConfirm,
+                Some(&confirm.trigger_key),
+                tx,
+            );
+            self.push_error(AppError::file_tree_op(
+                op_kind,
+                confirm.path,
+                std::io::ErrorKind::PermissionDenied,
+                "cannot delete cyclic or out-of-root entry",
+            ));
+            return;
+        };
+        let root_canonical = self
+            .folder_tree
+            .root_canonical
+            .clone()
+            .or_else(|| std::fs::canonicalize(&root).ok());
         let canonical = std::fs::canonicalize(&confirm.path).ok();
         let request = if confirm.permanent_fallback {
             FileTreeOpRequest::PermanentDelete {
+                root,
+                root_canonical,
                 path: confirm.path,
                 canonical,
             }
         } else {
             FileTreeOpRequest::Trash {
+                root,
+                root_canonical,
                 path: confirm.path,
                 is_dir: confirm.is_dir,
                 canonical,
