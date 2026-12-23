@@ -472,10 +472,6 @@ pub(crate) fn markdown_style_fluid_for_width(k: &Kit, prose_max_w: f32) -> Markd
         .code_margin(12.0, 22.0)
 }
 
-pub(crate) fn markdown_style(k: &Kit, width: f32) -> MarkdownStyle {
-    markdown_style_fluid_for_width(k, width).text_width(width)
-}
-
 pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>) -> El {
     let [body_w, body_h] = cx.layout_size("document-body").unwrap_or([
         DEFAULT_WINDOW_WIDTH,

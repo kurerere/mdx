@@ -5436,6 +5436,230 @@ mod suite {
     }
 
     #[test]
+    fn math_live_preview_debounces_typing_and_flushes_on_exit_and_blur() {
+        let md = concat!(
+            "# Math Debounce\n\n",
+            "$$\n",
+            "E = mc^2\n",
+            "$$\n\n",
+            "Trailing paragraph.\n",
+        );
+        let path = temp_markdown("math-debounce", md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let block_id = open_document(&rt.state)
+            .blocks
+            .id_at(1)
+            .expect("math block");
+        let math_card_key = format!("math-card-{block_id}");
+        let math_done_key = format!("math-done-{block_id}");
+        let math_drawing_key = format!("math-drawing-{block_id}");
+
+        crate::math::reset_math_draw_count();
+        click(&mut rt, &math_card_key);
+        assert_eq!(
+            open_document(&rt.state).active_math_block,
+            Some(block_id),
+            "clicking math card should enter edit mode"
+        );
+        assert_eq!(
+            crate::math::math_draw_count(),
+            1,
+            "entering math edit mode should render the live preview once"
+        );
+
+        // Caret moves inside the active math editor rebuild the row via edit_visual_sig
+        // but must not invalidate render_math_memo.
+        for key in [Key::Left, Key::Left, Key::Right, Key::End] {
+            rt.key(KeyEvent {
+                key,
+                mods: Mods::default(),
+            });
+            rt.frame(0.016);
+        }
+        assert_eq!(
+            crate::math::math_draw_count(),
+            1,
+            "caret moves must not trigger math preview redraws"
+        );
+
+        // Type a 20-character burst across consecutive 16ms frames.
+        let burst = " + \\frac{a^2 + b}{2}";
+        assert_eq!(burst.len(), 20);
+        for ch in burst.chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.016);
+            rt.update(|s, tx| {
+                poll_app(s, tx.clock(), tx);
+            });
+        }
+        assert_eq!(
+            crate::math::math_draw_count(),
+            1,
+            "typing 20 characters across consecutive 16ms frames must keep math_draw_count constant"
+        );
+        assert!(
+            open_document(&rt.state)
+                .math_preview_debounce
+                .contains_key(&block_id),
+            "pending math debounce entry should exist during typing burst"
+        );
+
+        // Advance past the 200ms debounce window and poll.
+        rt.frame(MATH_PREVIEW_DEBOUNCE_SECS + 0.02);
+        rt.update(|s, tx| {
+            assert!(
+                poll_app(s, tx.clock(), tx),
+                "poll_app should fire once the math preview debounce deadline expires"
+            );
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            open_document(&rt.state).math_preview_debounce.is_empty(),
+            "expired math preview debounce entry must be cleared"
+        );
+        assert_eq!(
+            crate::math::math_draw_count(),
+            2,
+            "live math preview must redraw exactly once after the 200ms debounce window expires"
+        );
+
+        // Theme switch during an active debounce window must bypass edit debounce on the next frame.
+        rt.key(KeyEvent {
+            key: Key::Text(" ".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+        assert_eq!(crate::math::math_draw_count(), 2);
+        rt.update(|s, _| s.appearance.theme = Theme::Dark);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::math::math_draw_count(),
+            3,
+            "theme switch must bypass math edit debounce and update on the next frame"
+        );
+        rt.update(|s, _| s.appearance.theme = Theme::Light);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(crate::math::math_draw_count(), 4);
+
+        // Language switch during an active debounce window must also bypass edit debounce.
+        rt.key(KeyEvent {
+            key: Key::Text(" ".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+        assert_eq!(crate::math::math_draw_count(), 4);
+        rt.update(|s, _| s.appearance.language = Language::En);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::math::math_draw_count(),
+            5,
+            "UI language switch must bypass math edit debounce and update on the next frame"
+        );
+
+        // Pressing Escape before 200ms immediately flushes and updates the view-mode math card.
+        for ch in " + 1".chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.016);
+        }
+        assert!(
+            open_document(&rt.state)
+                .math_preview_debounce
+                .contains_key(&block_id)
+        );
+        let draws_before_esc = crate::math::math_draw_count();
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            open_document(&rt.state).active_math_block.is_none(),
+            "Escape should exit math editor"
+        );
+        assert!(
+            open_document(&rt.state).math_preview_debounce.is_empty(),
+            "Escape must flush pending math preview debounce immediately"
+        );
+        assert!(
+            crate::math::math_draw_count() > draws_before_esc,
+            "exiting via Escape must immediately render the updated view-mode math card"
+        );
+        assert!(rt.find(&math_drawing_key).is_some());
+
+        // Clicking Done before 200ms immediately flushes and updates the view-mode math card.
+        click(&mut rt, &math_card_key);
+        for ch in " + 2".chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.016);
+        }
+        assert!(
+            open_document(&rt.state)
+                .math_preview_debounce
+                .contains_key(&block_id)
+        );
+        let draws_before_done = crate::math::math_draw_count();
+        click(&mut rt, &math_done_key);
+        assert!(
+            open_document(&rt.state).active_math_block.is_none(),
+            "Done button should exit math editor"
+        );
+        assert!(
+            open_document(&rt.state).math_preview_debounce.is_empty(),
+            "Done button must flush pending math preview debounce immediately"
+        );
+        assert!(
+            crate::math::math_draw_count() > draws_before_done,
+            "exiting via Done must immediately render the updated view-mode math card"
+        );
+
+        // Blurring before 200ms immediately flushes and updates the view-mode math card.
+        click(&mut rt, &math_card_key);
+        for ch in " + 3".chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.016);
+        }
+        assert!(
+            open_document(&rt.state)
+                .math_preview_debounce
+                .contains_key(&block_id)
+        );
+        let draws_before_blur = crate::math::math_draw_count();
+        rt.update(|_, tx| tx.blur());
+        rt.frame(1.0 / 60.0);
+        assert!(
+            open_document(&rt.state).active_math_block.is_none(),
+            "blur should exit math editor"
+        );
+        assert!(
+            open_document(&rt.state).math_preview_debounce.is_empty(),
+            "blur must flush pending math preview debounce immediately"
+        );
+        assert!(
+            crate::math::math_draw_count() > draws_before_blur,
+            "exiting via blur must immediately render the updated view-mode math card"
+        );
+        assert!(rt.find(&math_drawing_key).is_some());
+    }
+
+    #[test]
     fn mermaid_narrow_resize_quantizes_width_into_32px_buckets() {
         // Verify quantize_mermaid_width floors downward and clamps to [240.0, 758.0].
         assert_eq!(crate::mermaid::quantize_mermaid_width(180.0), 240.0);
@@ -32662,6 +32886,414 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn diff_card_inner_memo_skips_markdown_on_ui_flags_and_invalidates_on_content_or_style() {
+        use crate::ui::code_block::{
+            code_source_view_build_count, diff_view_build_count,
+            reset_code_source_view_build_counter, reset_diff_view_build_counter,
+        };
+        use crate::ui::preview::{preview_built_block_ids, reset_preview_row_build_counter};
+
+        let mut diff_body = String::new();
+        for i in 1..=20 {
+            diff_body.push_str(&format!(
+                "-old_line_{i} = {i};\n+new_line_{i} = {};\n",
+                i + 1
+            ));
+        }
+        let md = format!("Before paragraph\n\n```diff\n{diff_body}```\n\nAfter paragraph\n");
+
+        let mut rt = runtime();
+        reset_diff_view_build_counter();
+        reset_code_source_view_build_counter();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.clone(), PathBuf::from("diff-inner-memo.md")),
+            )];
+            s.active = 0;
+        });
+        rt.frame(0.0);
+
+        let before_id = block_id_at(&rt.state, 0);
+        let diff_id = block_id_at(&rt.state, 1);
+        let after_id = block_id_at(&rt.state, 2);
+        assert_eq!(
+            diff_view_build_count(),
+            1,
+            "initial render should build diff Markdown view once"
+        );
+        assert_eq!(
+            code_source_view_build_count(),
+            0,
+            "initial diff render without find matches should not build standard CodeView"
+        );
+
+        let assert_ui_flag_hits_inner_memo = |label: &str| {
+            assert!(
+                preview_built_block_ids().contains(&diff_id),
+                "{label}: expected outer doc-row memo to rebuild"
+            );
+            assert_eq!(
+                diff_view_build_count(),
+                0,
+                "{label}: toggling UI flag must not re-parse diff Markdown"
+            );
+        };
+
+        // 1. copied_here
+        reset_preview_row_build_counter();
+        reset_diff_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).copied_block = Some(diff_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("copied_here");
+
+        // 2. lang_picker_here open & close
+        reset_preview_row_build_counter();
+        reset_diff_view_build_counter();
+        click(&mut rt, &format!("code-lang-{diff_id}"));
+        assert_ui_flag_hits_inner_memo("lang_picker_here open");
+        reset_preview_row_build_counter();
+        reset_diff_view_build_counter();
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("lang_picker_here close");
+
+        // 3. menu_open_here
+        reset_preview_row_build_counter();
+        reset_diff_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).block_menu = Some(1);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("menu_open_here");
+        rt.update(|s, _| {
+            open_document_mut(s).block_menu = None;
+        });
+        rt.frame(1.0 / 60.0);
+
+        // 4. gutter_focused_here
+        reset_preview_row_build_counter();
+        reset_diff_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).focused_gutter_block = Some(diff_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("gutter_focused_here");
+
+        // 5. focused_here
+        reset_preview_row_build_counter();
+        reset_diff_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).focused_block = Some(diff_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("focused_here");
+
+        // 6. block_selected
+        reset_preview_row_build_counter();
+        reset_diff_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).selection = Some(selection::PreviewSelection::Blocks(
+                selection::MultiBlockSelection {
+                    anchor: selection::DocPoint {
+                        block_id: before_id,
+                        offset: 0,
+                    },
+                    focus: selection::DocPoint {
+                        block_id: after_id,
+                        offset: 5,
+                    },
+                },
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("block_selected");
+
+        // 7. Narrow viewport resize keeps diff cached and bounded within its container.
+        reset_preview_row_build_counter();
+        reset_diff_view_build_counter();
+        rt.set_viewport((420.0, 800.0), 2.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            diff_view_build_count(),
+            0,
+            "narrow viewport resize must keep diff Markdown cached"
+        );
+        let center_key = format!("center-1-{diff_id}");
+        let card_key = format!("code-block-{diff_id}");
+        let center_el = element_info(&rt, &center_key);
+        let card_el = element_info(&rt, &card_key);
+        assert!(
+            card_el.rect[2] <= center_el.rect[2] + 1.0,
+            "narrow diff card must stay bounded inside its prose container (card_w={}, center_w={})",
+            card_el.rect[2],
+            center_el.rect[2]
+        );
+
+        // A. Block text change invalidates diff inner memo.
+        reset_diff_view_build_counter();
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            if let Some(edit) = find_code_block_mut(&mut doc.blocks, diff_id) {
+                edit.text.push_str("\n+new_line_21 = 22;");
+            }
+            doc.bump_block_rev(diff_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            diff_view_build_count(),
+            1,
+            "block text change must rebuild diff Markdown view"
+        );
+
+        // B. Expand state change invalidates diff inner memo.
+        reset_diff_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).expanded_code.push(diff_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            diff_view_build_count(),
+            1,
+            "expand state change must rebuild diff Markdown view"
+        );
+
+        // C. Theme change (k.dark) invalidates diff inner memo.
+        reset_diff_view_build_counter();
+        rt.update(|s, _| {
+            s.appearance.theme = Theme::Dark;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            diff_view_build_count(),
+            1,
+            "theme change must rebuild diff Markdown view"
+        );
+
+        // D. Text scale change invalidates diff inner memo.
+        reset_diff_view_build_counter();
+        rt.update(|s, _| {
+            s.appearance.text_scale = 1.5;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            diff_view_build_count(),
+            1,
+            "text scale change must rebuild diff Markdown view"
+        );
+
+        // E. ProseWidth preset change invalidates diff inner memo.
+        reset_diff_view_build_counter();
+        rt.update(|s, _| {
+            s.appearance.prose_width = crate::settings::ProseWidth::Wide;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            diff_view_build_count(),
+            1,
+            "prose width preset change must rebuild diff Markdown view"
+        );
+
+        // F. Non-empty find ranges on diff fall through to standard CodeView for highlighting.
+        reset_diff_view_build_counter();
+        reset_code_source_view_build_counter();
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.find_replace.open = true;
+            doc.find_replace.query = rune::TextEdit::new("new_line_1");
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            diff_view_build_count(),
+            0,
+            "diff block with active find ranges must fall through to standard CodeView"
+        );
+        assert_eq!(
+            code_source_view_build_count(),
+            1,
+            "diff block with active find ranges must build standard CodeView once"
+        );
+    }
+
+    #[test]
+    fn html_block_inner_memo_skips_markdown_on_ui_flags_and_find_nav_and_invalidates_on_content_or_style()
+     {
+        use crate::ui::preview::{
+            html_view_build_count, preview_built_block_ids, reset_html_view_build_counter,
+            reset_preview_row_build_counter,
+        };
+
+        let md = concat!(
+            "Before needle paragraph\n\n",
+            "<div class=\"callout\"><p>Embedded HTML needle content.</p></div>\n\n",
+            "After needle paragraph\n",
+        );
+
+        let mut rt = runtime();
+        reset_html_view_build_counter();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.to_owned(), PathBuf::from("html-inner-memo.md")),
+            )];
+            s.active = 0;
+        });
+        rt.frame(0.0);
+
+        let before_id = block_id_at(&rt.state, 0);
+        let html_id = block_id_at(&rt.state, 1);
+        let after_id = block_id_at(&rt.state, 2);
+        assert_eq!(
+            html_view_build_count(),
+            1,
+            "initial render should build HTML Markdown view once"
+        );
+
+        let assert_ui_flag_hits_inner_memo = |label: &str| {
+            assert!(
+                preview_built_block_ids().contains(&html_id),
+                "{label}: expected outer doc-row memo to rebuild"
+            );
+            assert_eq!(
+                html_view_build_count(),
+                0,
+                "{label}: toggling UI flag must not clone raw or re-parse HTML Markdown"
+            );
+        };
+
+        // 1. menu_open_here
+        reset_preview_row_build_counter();
+        reset_html_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).block_menu = Some(1);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("menu_open_here");
+        rt.update(|s, _| {
+            open_document_mut(s).block_menu = None;
+        });
+        rt.frame(1.0 / 60.0);
+
+        // 2. gutter_focused_here
+        reset_preview_row_build_counter();
+        reset_html_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).focused_gutter_block = Some(html_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("gutter_focused_here");
+
+        // 3. focused_here
+        reset_preview_row_build_counter();
+        reset_html_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).focused_block = Some(html_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("focused_here");
+
+        // 4. block_selected
+        reset_preview_row_build_counter();
+        reset_html_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).selection = Some(selection::PreviewSelection::Blocks(
+                selection::MultiBlockSelection {
+                    anchor: selection::DocPoint {
+                        block_id: before_id,
+                        offset: 0,
+                    },
+                    focus: selection::DocPoint {
+                        block_id: after_id,
+                        offset: 5,
+                    },
+                },
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("block_selected");
+
+        // 5. Find navigation onto and off the HTML block toggles active match border without re-parsing.
+        reset_preview_row_build_counter();
+        reset_html_view_build_counter();
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.find_replace.open = true;
+            doc.find_replace.query = rune::TextEdit::new("needle");
+            doc.refresh_find_matches();
+            // Advance from match 0 (before paragraph) to match 1 (HTML block).
+            doc.find_next(tx);
+            assert!(doc.find_replace.html_is_active_match(html_id));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("find match enters html block");
+
+        reset_preview_row_build_counter();
+        reset_html_view_build_counter();
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            // Advance from match 1 (HTML block) to match 2 (after paragraph).
+            doc.find_next(tx);
+            assert!(!doc.find_replace.html_is_active_match(html_id));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ui_flag_hits_inner_memo("find match leaves html block");
+
+        // A. Block revision / reload invalidation rebuilds HTML view.
+        reset_html_view_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).bump_block_rev(html_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            html_view_build_count(),
+            1,
+            "block revision bump must rebuild HTML Markdown view"
+        );
+
+        // B. Theme change (k.dark) invalidates HTML inner memo.
+        reset_html_view_build_counter();
+        rt.update(|s, _| {
+            s.appearance.theme = Theme::Dark;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            html_view_build_count(),
+            1,
+            "theme change must rebuild HTML Markdown view"
+        );
+
+        // C. Text scale change invalidates HTML inner memo.
+        reset_html_view_build_counter();
+        rt.update(|s, _| {
+            s.appearance.text_scale = 1.5;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            html_view_build_count(),
+            1,
+            "text scale change must rebuild HTML Markdown view"
+        );
+
+        // D. ProseWidth preset change invalidates HTML inner memo.
+        reset_html_view_build_counter();
+        rt.update(|s, _| {
+            s.appearance.prose_width = crate::settings::ProseWidth::Wide;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            html_view_build_count(),
+            1,
+            "prose width preset change must rebuild HTML Markdown view"
+        );
+    }
+
+    #[test]
     fn locale_detection_maps_zh_and_non_zh_and_persisted_config_overrides_default() {
         assert_eq!(Language::from_locale("zh_CN.UTF-8"), Language::Zh);
         assert_eq!(Language::from_locale("zh-Hans"), Language::Zh);
@@ -36222,7 +36854,9 @@ See ![inline icon](icons/star.png) inside a prose sentence.
 
         // 2. Resize across a 20px range within a single 32px bucket [520, 552): zero rebuilds.
         crate::ui::preview::reset_preview_row_build_counter();
+        crate::ui::preview::reset_html_view_build_counter();
         crate::ui::code_block::reset_code_source_view_build_counter();
+        crate::ui::code_block::reset_diff_view_build_counter();
         crate::math::reset_math_draw_count();
         for pw in 521..=540 {
             rt.set_viewport((viewport_for_prose(pw as f32), 2600.0), 2.0);
@@ -36238,6 +36872,16 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             crate::ui::code_block::code_source_view_build_count(),
             0,
             "resizing 20px within a single 32px bucket must trigger 0 CodeView rebuilds"
+        );
+        assert_eq!(
+            crate::ui::code_block::diff_view_build_count(),
+            0,
+            "resizing 20px within a single 32px bucket must trigger 0 diff view rebuilds"
+        );
+        assert_eq!(
+            crate::ui::preview::html_view_build_count(),
+            0,
+            "resizing 20px within a single 32px bucket must trigger 0 HTML view rebuilds"
         );
         assert_eq!(
             crate::math::math_draw_count(),
@@ -36296,7 +36940,9 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             .rect[2];
 
         crate::ui::preview::reset_preview_row_build_counter();
+        crate::ui::preview::reset_html_view_build_counter();
         crate::ui::code_block::reset_code_source_view_build_counter();
+        crate::ui::code_block::reset_diff_view_build_counter();
         crate::math::reset_math_draw_count();
         for pw in (421..620).rev() {
             rt.set_viewport((viewport_for_prose(pw as f32), 2600.0), 2.0);
@@ -36335,13 +36981,23 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             html_builds, 0,
             "Html block must trigger 0 row rebuilds across 200px sweep"
         );
+        assert_eq!(
+            crate::ui::preview::html_view_build_count(),
+            0,
+            "Html inner Markdown view must trigger 0 rebuilds across 200px sweep"
+        );
         assert!(
             (5..=7).contains(&table_builds),
             "Table block must rebuild once per 32px bucket across 200px (expected 5..=7, got {table_builds})"
         );
-        assert!(
-            (5..=7).contains(&diff_builds),
-            "diff Code block must rebuild once per 32px bucket across 200px (expected 5..=7, got {diff_builds})"
+        assert_eq!(
+            diff_builds, 0,
+            "diff Code block must trigger 0 row rebuilds across 200px sweep"
+        );
+        assert_eq!(
+            crate::ui::code_block::diff_view_build_count(),
+            0,
+            "diff inner Markdown view must trigger 0 rebuilds across 200px sweep"
         );
 
         let total_heavy_builds = built_ids.len();
@@ -39689,6 +40345,213 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         });
         rt.frame(0.016);
         assert!(rt.find("save-conflict-diff-fallback").is_some());
+    }
+
+    #[test]
+    fn fingerprint_snapshot_markdown_text_matches_document_markdown_text() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. UntouchedRaw variant (Preview mode, untouched BlockStore).
+        let raw_path = dir.path().join("untouched.md");
+        let raw_content = "# Title\r\n\r\nParagraph one\r\n\r\n- item a\r\n- item b\r\n";
+        let mut raw_doc = OpenDocument::file(raw_content.to_owned(), raw_path);
+        let raw_snap = raw_doc.fingerprint_snapshot();
+        assert!(matches!(
+            *raw_snap,
+            crate::doc_store::FingerprintSnapshot::UntouchedRaw { .. }
+        ));
+        assert_eq!(raw_snap.markdown_text().as_ref(), raw_doc.markdown_text());
+
+        // 2. Blocks variant (Preview mode, edited BlockStore).
+        let blocks_path = dir.path().join("blocks.md");
+        let mut blocks_doc = OpenDocument::file(
+            "# Heading\n\nFirst paragraph\n\nSecond paragraph\n".to_owned(),
+            blocks_path,
+        );
+        blocks_doc.line_ending = crate::doc_store::LineEnding::CrLf;
+        blocks_doc.blocks.insert_block(
+            1,
+            EditorBlock::Rich {
+                id: 999_001,
+                kind: RichBlockKind::Paragraph,
+                edit: rune::TextEdit::new("Inserted local block"),
+            },
+        );
+        blocks_doc.edit_rev += 1;
+        let blocks_snap = blocks_doc.fingerprint_snapshot();
+        assert!(matches!(
+            *blocks_snap,
+            crate::doc_store::FingerprintSnapshot::Blocks { .. }
+        ));
+        assert_eq!(
+            blocks_snap.markdown_text().as_ref(),
+            blocks_doc.markdown_text()
+        );
+
+        // 3. Source variant (Source mode).
+        let source_path = dir.path().join("source.md");
+        let mut source_doc = OpenDocument::file("line 1\nline 2\n".to_owned(), source_path);
+        source_doc.switch_to_source();
+        source_doc.line_ending = crate::doc_store::LineEnding::CrLf;
+        source_doc.edit.text = "line 1\nline 2 edited\n".to_owned();
+        source_doc.edit_rev += 1;
+        let source_snap = source_doc.fingerprint_snapshot();
+        assert!(matches!(
+            *source_snap,
+            crate::doc_store::FingerprintSnapshot::Source { .. }
+        ));
+        assert_eq!(
+            source_snap.markdown_text().as_ref(),
+            source_doc.markdown_text()
+        );
+    }
+
+    #[test]
+    fn save_conflict_diff_precomputed_on_save_worker_not_ui_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. 2,000-line Source mode conflict: verify worker-thread diff computation,
+        // zero UI-thread diff computation, and exact parity with SaveConflictDiff::compute.
+        let path = dir.path().join("large_conflict.md");
+        let mut initial_lines = Vec::with_capacity(2_000);
+        let mut local_lines = Vec::with_capacity(2_000);
+        let mut disk_lines = Vec::with_capacity(2_000);
+        for i in 1..=2_000 {
+            let base = format!("line {i:04} content payload for conflict test");
+            initial_lines.push(base.clone());
+            if i == 750 || i == 1_249 {
+                local_lines.push(format!("line {i:04} local edit"));
+                disk_lines.push(format!("line {i:04} external disk edit"));
+            } else {
+                local_lines.push(base.clone());
+                disk_lines.push(base);
+            }
+        }
+        let initial_text = initial_lines.join("\n");
+        let local_text = local_lines.join("\n");
+        let disk_text = disk_lines.join("\n");
+        std::fs::write(&path, &initial_text).expect("seed large file");
+
+        let mut s = State::default();
+        load_file(&mut s, &path);
+        {
+            let doc = s.active_document_mut().expect("doc");
+            doc.switch_to_source();
+            doc.edit.text = local_text.clone();
+            doc.edit_rev += 1;
+            doc.cached_dirty = true;
+        }
+        std::fs::write(&path, &disk_text).expect("external large write");
+
+        let mut tx = Tx::default();
+        let ui_before = save_conflict_diff_compute_count_on_current_thread();
+        let worker_before = save_conflict_diff_worker_compute_count();
+        save_active_document(&mut s, &mut tx);
+        s.doc_save_worker.flush();
+        assert!(
+            save_conflict_diff_worker_compute_count() > worker_before,
+            "SaveConflictDiff::compute must run on the mdx-doc-save worker thread"
+        );
+        assert_eq!(
+            save_conflict_diff_compute_count_on_current_thread(),
+            ui_before,
+            "save dispatch must not compute conflict diff on the UI thread"
+        );
+
+        assert!(s.apply_completed_document_saves(&mut tx));
+        assert_eq!(
+            save_conflict_diff_compute_count_on_current_thread(),
+            ui_before,
+            "apply_completed_document_saves must not compute conflict diff on the UI thread"
+        );
+
+        let dialog = s.save_conflict.as_ref().expect("save conflict dialog");
+        let expected_disk = read_bounded_conflict_disk_content(&path);
+        let expected_diff = SaveConflictDiff::compute(Some(&expected_disk), &local_text);
+        assert!(!dialog.diff.truncated);
+        assert_eq!(dialog.diff, expected_diff);
+        assert_eq!(dialog.view_mode, SaveConflictDiffView::Unified);
+
+        // 2. Preview (Blocks) mode conflict also precomputes exact diff on the save worker.
+        let blocks_path = dir.path().join("blocks_conflict.md");
+        std::fs::write(&blocks_path, "# Title\n\nInitial paragraph\n").expect("seed blocks");
+        let mut s2 = State::default();
+        load_file(&mut s2, &blocks_path);
+        let local_blocks_md = {
+            let doc = s2.active_document_mut().expect("blocks doc");
+            doc.blocks.insert_block(
+                1,
+                EditorBlock::Rich {
+                    id: 999_002,
+                    kind: RichBlockKind::Paragraph,
+                    edit: rune::TextEdit::new("Local preview edit"),
+                },
+            );
+            doc.edit_rev += 1;
+            doc.cached_dirty = true;
+            doc.markdown_text()
+        };
+        std::fs::write(&blocks_path, "# Title\n\nExternal disk paragraph\n")
+            .expect("external blocks write");
+
+        let mut tx2 = Tx::default();
+        let ui_before_blocks = save_conflict_diff_compute_count_on_current_thread();
+        let worker_before_blocks = save_conflict_diff_worker_compute_count();
+        save_active_document(&mut s2, &mut tx2);
+        s2.doc_save_worker.flush();
+        assert!(save_conflict_diff_worker_compute_count() > worker_before_blocks);
+        assert!(s2.apply_completed_document_saves(&mut tx2));
+        assert_eq!(
+            save_conflict_diff_compute_count_on_current_thread(),
+            ui_before_blocks,
+            "Preview mode conflict must not compute diff on the UI thread"
+        );
+
+        let blocks_dialog = s2
+            .save_conflict
+            .as_ref()
+            .expect("blocks save conflict dialog");
+        let blocks_disk = read_bounded_conflict_disk_content(&blocks_path);
+        let expected_blocks_diff = SaveConflictDiff::compute(Some(&blocks_disk), &local_blocks_md);
+        assert_eq!(blocks_dialog.diff, expected_blocks_diff);
+    }
+
+    #[test]
+    fn auto_save_conflict_skips_diff_computation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("autosave_conflict.md");
+        std::fs::write(&path, "initial\n").expect("seed");
+        let initial_fp = crate::doc_store::ContentFingerprint::of_str("initial\n");
+        let initial_meta = DiskMetadata::read_path(&path);
+
+        std::fs::write(&path, "external change\n").expect("external write");
+        let mut doc = OpenDocument::file("local change\n".to_owned(), path.clone());
+        let before = save_conflict_diff_compute_count_on_current_thread();
+        let (res, _) = execute_document_save_job(
+            DocumentSaveJob {
+                job_id: 1,
+                tab_id: 1,
+                edit_rev: 2,
+                path,
+                snapshot: doc.fingerprint_snapshot(),
+                staged_dirs: Vec::new(),
+                expected_disk_fingerprint: Some(initial_fp),
+                expected_disk_metadata: initial_meta,
+                force_overwrite: false,
+                is_auto_save: true,
+                wake_handle: None,
+            },
+            None,
+        );
+        assert_eq!(
+            save_conflict_diff_compute_count_on_current_thread(),
+            before,
+            "auto-save conflict must not compute a SaveConflictDiff"
+        );
+        assert!(matches!(
+            res.outcome,
+            DocumentSaveOutcome::Conflict { diff: None, .. }
+        ));
     }
 
     #[test]
