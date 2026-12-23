@@ -232,6 +232,7 @@ pub struct PersistedConfig {
     pub auto_save_enabled: bool,
     pub auto_save_interval_secs: u64,
     pub restore_session_on_startup: bool,
+    pub auto_pair_enabled: bool,
 }
 
 impl Default for PersistedConfig {
@@ -254,6 +255,7 @@ impl Default for PersistedConfig {
             auto_save_enabled: false,
             auto_save_interval_secs: AUTO_SAVE_INTERVAL_DEFAULT_SECS,
             restore_session_on_startup: true,
+            auto_pair_enabled: true,
         }
     }
 }
@@ -1653,6 +1655,24 @@ pub fn settings_dialog(
                 restore_session,
             );
 
+            let auto_pair = s.auto_pair_enabled;
+            let auto_pair_toggle = crate::ui::with_pressed_state(
+                Button::new(if auto_pair { t.toggle_on } else { t.toggle_off })
+                    .variant(if auto_pair {
+                        ButtonVariant::Contrast
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut State| {
+                        s.set_auto_pair_enabled(!s.auto_pair_enabled);
+                    })
+                    .build(k)
+                    .key("auto-pair-toggle")
+                    .label(t.auto_pair),
+                auto_pair,
+            );
+
             col()
                 .w_full()
                 .px(28.0)
@@ -1706,6 +1726,17 @@ pub fn settings_dialog(
                                 .color(k.c.text_base),
                         )
                         .child(restore_session_toggle),
+                )
+                .child(horizontal_rule(k))
+                .child(
+                    row()
+                        .key("setting-auto-pair")
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .gap(16.0)
+                        .child(text(t.auto_pair).font(k.ty.ui_medium).color(k.c.text_base))
+                        .child(auto_pair_toggle),
                 )
         }
         SettingsSection::Shortcuts => {
@@ -2330,6 +2361,7 @@ mod tests {
             auto_save_enabled: true,
             auto_save_interval_secs: 120,
             restore_session_on_startup: false,
+            auto_pair_enabled: false,
         };
         save_config_to(&path, &cfg).expect("save config");
         let loaded = load_config_from(&path).into_loaded().expect("load config");
@@ -2361,6 +2393,7 @@ mod tests {
             AUTO_SAVE_INTERVAL_DEFAULT_SECS
         );
         assert!(parsed.restore_session_on_startup);
+        assert!(parsed.auto_pair_enabled);
         assert_eq!(
             parsed.shortcuts.spec(ShortcutAction::ZoomIn),
             ShortcutAction::ZoomIn.default_spec()

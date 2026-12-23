@@ -4947,6 +4947,59 @@ impl OpenDocument {
         focus_target
     }
 
+    pub(crate) fn wrap_single_block_selection(&mut self, open: char, tx: &mut Tx) -> bool {
+        if crate::format::closing_delimiter_for(open).is_none() {
+            return false;
+        }
+        let Some(selection::PreviewSelection::Blocks(sel)) = self.selection else {
+            return false;
+        };
+        if sel.anchor.block_id != sel.focus.block_id {
+            return false;
+        }
+        let block_id = sel.anchor.block_id;
+        let Some(idx) = self.blocks.position_by_id(block_id) else {
+            return false;
+        };
+        let range = self
+            .blocks
+            .with_block(idx, self.focused_block, |b| {
+                let edit = b.rich_edit()?;
+                if edit.is_composing() {
+                    return None;
+                }
+                let len = edit.text.len();
+                let anchor = edit.text.floor_char_boundary(sel.anchor.offset.min(len));
+                let focus = edit.text.floor_char_boundary(sel.focus.offset.min(len));
+                (anchor != focus).then_some((anchor, focus))
+            })
+            .flatten();
+        let Some((anchor, focus)) = range else {
+            return false;
+        };
+
+        let snap = self.snapshot_block_for_history(block_id);
+        self.focus_rich_block(block_id, None);
+        let wrapped = if let Some(EditorBlock::Rich { edit, .. }) =
+            self.blocks.materialize_by_id_mut(block_id)
+        {
+            edit.set_selection(anchor, focus);
+            crate::format::apply_auto_pair_text(edit, open)
+                == crate::format::AutoPairOutcome::WrappedSelection
+        } else {
+            false
+        };
+        if !wrapped {
+            return false;
+        }
+        self.bump_block_rev(block_id);
+        self.refresh_single_block_metadata(block_id);
+        self.mark_blocks_modified();
+        self.record_block_history(snap, false);
+        tx.focus(format!("rich-block-{block_id}"), false);
+        true
+    }
+
     pub(crate) fn replace_selection_with_text(&mut self, inserted: &str, tx: &mut Tx) -> bool {
         let Some(sel) = self.selection else {
             return false;

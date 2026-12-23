@@ -416,6 +416,7 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
     }
+    let auto_pair_enabled = s.auto_pair_enabled;
     if let Some(doc) = s.active_document_mut()
         && doc.mode == DocumentMode::Preview
         && !doc.find_replace_input_focused()
@@ -541,6 +542,14 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 && !ev.mods.alt
                 && !txt.is_empty()
             {
+                if auto_pair_enabled
+                    && !ev.mods.logo
+                    && let Some(ch) = format::single_char_text(txt)
+                    && format::closing_delimiter_for(ch).is_some()
+                    && doc.wrap_single_block_selection(ch, tx)
+                {
+                    return true;
+                }
                 return doc.replace_selection_with_text(txt, tx);
             }
         } else if doc.focused_block.is_none()

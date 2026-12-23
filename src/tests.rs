@@ -36273,4 +36273,281 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             "auto-save self-write must not trigger ExternalChange notice"
         );
     }
+
+    #[test]
+    fn source_mode_auto_pair_wrap_skip_over_backspace_and_undo() {
+        let mut rt = runtime_with_markdown("hello world");
+        click(&mut rt, "mode-toggle");
+        assert!(rt.find("source-editor").is_some());
+
+        // Focus source editor at end of text.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.edit.focused = true;
+            let len = doc.edit.text.len();
+            doc.edit.set_caret(len);
+        });
+        rt.frame(0.0);
+
+        // Insert pair "()" and skip over closing ')'.
+        rt.key(KeyEvent {
+            key: Key::Text("(".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(open_document(&rt.state).edit.text, "hello world()");
+        assert_eq!(open_document(&rt.state).edit.focus, 12);
+
+        rt.key(KeyEvent {
+            key: Key::Text(")".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(open_document(&rt.state).edit.text, "hello world()");
+        assert_eq!(open_document(&rt.state).edit.focus, 13);
+
+        // Empty pair Backspace deletes both delimiters.
+        rt.update(|s, _| {
+            open_document_mut(s).edit.set_caret(12);
+        });
+        rt.key(KeyEvent {
+            key: Key::Backspace,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(open_document(&rt.state).edit.text, "hello world");
+        assert_eq!(open_document(&rt.state).edit.focus, 11);
+
+        // Selection wrapping preserves inner selection and records undo history.
+        rt.update(|s, _| {
+            open_document_mut(s).edit.set_selection(6, 11);
+        });
+        rt.key(KeyEvent {
+            key: Key::Text("[".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(open_document(&rt.state).edit.text, "hello [world]");
+        assert_eq!(
+            (
+                open_document(&rt.state).edit.anchor,
+                open_document(&rt.state).edit.focus
+            ),
+            (7, 12)
+        );
+
+        // Undo reverts the selection wrap.
+        rt.update(|s, tx| {
+            assert!(handle_key(
+                s,
+                &KeyEvent {
+                    key: Key::Command('z'),
+                    mods: Mods {
+                        cmd: true,
+                        ..Mods::default()
+                    },
+                },
+                tx,
+            ));
+        });
+        rt.frame(0.0);
+        assert_eq!(open_document(&rt.state).edit.text, "hello world");
+
+        // Disabling auto_pair_enabled bypasses pairing.
+        rt.update(|s, _| {
+            s.set_auto_pair_enabled(false);
+            let doc = open_document_mut(s);
+            let len = doc.edit.text.len();
+            doc.edit.set_caret(len);
+        });
+        rt.key(KeyEvent {
+            key: Key::Text("(".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(open_document(&rt.state).edit.text, "hello world(");
+    }
+
+    #[test]
+    fn preview_rich_block_auto_pair_inline_rule_and_selection_wrapping() {
+        let mut rt = runtime_with_markdown("first paragraph\n\nsecond paragraph\n");
+        let first_id = open_document(&rt.state)
+            .blocks
+            .id_at(0)
+            .expect("first block");
+        let second_id = open_document(&rt.state)
+            .blocks
+            .id_at(1)
+            .expect("second block");
+
+        // Single-block PreviewSelection::Blocks wraps selected text instead of deleting it.
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.clear_editor_focus();
+            tx.blur();
+            doc.selection = Some(selection::PreviewSelection::Blocks(
+                selection::MultiBlockSelection {
+                    anchor: selection::DocPoint {
+                        block_id: first_id,
+                        offset: 6,
+                    },
+                    focus: selection::DocPoint {
+                        block_id: first_id,
+                        offset: 15,
+                    },
+                },
+            ));
+        });
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            assert!(handle_key(
+                s,
+                &KeyEvent {
+                    key: Key::Text("(".into()),
+                    mods: Mods::default(),
+                },
+                tx,
+            ));
+        });
+        rt.frame(0.0);
+
+        let (first_text, anchor, focus) = open_document(&rt.state)
+            .blocks
+            .with_block_by_id(first_id, open_document(&rt.state).focused_block, |b| {
+                let e = b.rich_edit()?;
+                Some((e.text.clone(), e.anchor, e.focus))
+            })
+            .flatten()
+            .expect("first rich block");
+        assert_eq!(first_text, "first (paragraph)");
+        assert_eq!((anchor, focus), (7, 16));
+        assert!(open_document(&rt.state).selection.is_none());
+
+        // Closing skip-over on Markdown delimiter triggers apply_inline_input_rule (`code`).
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.focus_rich_block(first_id, Some(usize::MAX));
+            tx.focus(format!("rich-block-{first_id}"), false);
+        });
+        rt.frame(0.0);
+        for ch in [" ", "`", "x", "`"] {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+        }
+        let (code_text, has_code_mark) = open_document(&rt.state)
+            .blocks
+            .with_block_by_id(first_id, open_document(&rt.state).focused_block, |b| {
+                let e = b.rich_edit()?;
+                let has_code = e
+                    .marks()
+                    .iter()
+                    .any(|m| m.mark == rune::Mark::Code && &e.text[m.range()] == "x");
+                Some((e.text.clone(), has_code))
+            })
+            .flatten()
+            .expect("rich block after inline code");
+        assert_eq!(code_text, "first (paragraph) x");
+        assert!(
+            has_code_mark,
+            "closing backtick skip-over should apply Code mark"
+        );
+
+        // Empty-pair Backspace in rich block deletes both delimiters without merging blocks.
+        rt.key(KeyEvent {
+            key: Key::Text("[".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Backspace,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        let after_bs = open_document(&rt.state)
+            .blocks
+            .with_block_by_id(first_id, open_document(&rt.state).focused_block, |b| {
+                b.rich_edit().map(|e| e.text.clone())
+            })
+            .flatten()
+            .expect("rich block after empty-pair backspace");
+        assert_eq!(after_bs, "first (paragraph) x");
+
+        // Multi-block PreviewSelection::Blocks falls back to replace_selection_with_text.
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.clear_editor_focus();
+            tx.blur();
+            doc.selection = Some(selection::PreviewSelection::Blocks(
+                selection::MultiBlockSelection {
+                    anchor: selection::DocPoint {
+                        block_id: first_id,
+                        offset: 0,
+                    },
+                    focus: selection::DocPoint {
+                        block_id: second_id,
+                        offset: 6,
+                    },
+                },
+            ));
+        });
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            assert!(handle_key(
+                s,
+                &KeyEvent {
+                    key: Key::Text("(".into()),
+                    mods: Mods::default(),
+                },
+                tx,
+            ));
+        });
+        rt.frame(0.0);
+        assert_eq!(open_document(&rt.state).blocks.len(), 1);
+        let merged = open_document(&rt.state)
+            .blocks
+            .with_block(0, open_document(&rt.state).focused_block, |b| {
+                b.rich_edit().map(|e| e.text.clone())
+            })
+            .flatten()
+            .expect("merged block");
+        assert_eq!(merged, "( paragraph");
+    }
+
+    #[test]
+    fn general_settings_auto_pair_toggle_updates_state_and_persists() {
+        let dir = make_temp_test_dir("auto-pair-setting");
+        let cfg_path = dir.join("config.json");
+
+        let mut state = State::default();
+        state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+        assert!(state.auto_pair_enabled);
+
+        state.open_settings();
+        if let Some(dialog) = &mut state.settings {
+            dialog.section = settings::SettingsSection::General;
+        }
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(state, view, DEFAULT_WINDOW_SIZE, env);
+        rt.frame(0.0);
+
+        assert!(rt.find("setting-auto-pair").is_some());
+        assert!(rt.find("auto-pair-toggle").is_some());
+
+        rt.click("auto-pair-toggle");
+        rt.frame(0.1);
+        assert!(!rt.state.auto_pair_enabled);
+
+        rt.state.flush_config_sync();
+        let persisted = settings::load_config_from(&cfg_path);
+        let persisted = persisted.as_loaded().expect("persisted config");
+        assert!(!persisted.auto_pair_enabled);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
