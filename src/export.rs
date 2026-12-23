@@ -21,6 +21,10 @@ use crate::ui::PROSE_MAX_WIDTH;
 
 const PDF_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
 const PDF_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const EXPORT_HTML_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'";
+const MAX_INLINE_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+const PDF_PROFILE_PREFERENCES: &[u8] =
+    br#"{"profile":{"default_content_setting_values":{"javascript":2}}}"#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExportFormat {
@@ -51,6 +55,7 @@ pub(crate) struct HtmlExportOptions {
     pub(crate) base_font: String,
     pub(crate) code_font: String,
     pub(crate) include_outline: bool,
+    pub(crate) base_dir: Option<PathBuf>,
 }
 
 fn sanitize_css_font_family(font: &str) -> String {
@@ -89,6 +94,7 @@ impl HtmlExportOptions {
                 .map(|f| format!("\"{f}\", {DEFAULT_CODE_FONT}"))
                 .unwrap_or_else(|| DEFAULT_CODE_FONT.to_owned()),
             include_outline: true,
+            base_dir: None,
         }
     }
 }
@@ -291,7 +297,7 @@ pub(crate) fn render_markdown_to_html_document(
         processed_events.extend(active.inner_events);
     }
 
-    let sanitized_events = sanitize_export_events(processed_events);
+    let sanitized_events = sanitize_export_events(processed_events, options.base_dir.as_deref());
     let accessible_events = enhance_export_accessibility(sanitized_events, options.lang);
 
     let mut body_html = String::new();
@@ -317,7 +323,7 @@ pub(crate) fn render_markdown_to_html_document(
             "<head>\n",
             "  <meta charset=\"utf-8\">\n",
             "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n",
-            "  <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src 'self' https: http:; font-src 'self'; base-uri 'none'; form-action 'none'\">\n",
+            "  <meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\">\n",
             "  <title>{title}</title>\n",
             "  <style>\n{css}\n  </style>\n",
             "</head>\n",
@@ -333,6 +339,7 @@ pub(crate) fn render_markdown_to_html_document(
         ),
         lang = html_lang,
         theme = if options.dark { "dark" } else { "light" },
+        csp = EXPORT_HTML_CSP,
         title = escaped_title,
         css = css,
         outline = outline_html,
@@ -345,7 +352,169 @@ pub(crate) fn render_markdown_to_html_document(
     }
 }
 
-fn sanitize_export_events<'a>(events: Vec<Event<'a>>) -> Vec<Event<'a>> {
+fn has_url_scheme(url: &str) -> bool {
+    if url.starts_with("//") {
+        return true;
+    }
+    let Some(colon_idx) = url.find(':') else {
+        return false;
+    };
+    if colon_idx == 0 {
+        return false;
+    }
+    let scheme = &url[..colon_idx];
+    let mut bytes = scheme.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn is_safe_raster_data_image_uri(url: &str) -> bool {
+    let Some(rest) = url.get(..5).filter(|p| p.eq_ignore_ascii_case("data:")) else {
+        return false;
+    };
+    let _ = rest;
+    let body = &url[5..];
+    let Some((meta, _payload)) = body.split_once(',') else {
+        return false;
+    };
+    let meta_lower = meta.trim().to_ascii_lowercase();
+    let Some(mime) = meta_lower.strip_suffix(";base64") else {
+        return false;
+    };
+    matches!(
+        mime.trim(),
+        "image/png"
+            | "image/jpeg"
+            | "image/jpg"
+            | "image/gif"
+            | "image/webp"
+            | "image/bmp"
+            | "image/avif"
+            | "image/x-icon"
+            | "image/vnd.microsoft.icon"
+    )
+}
+
+fn image_mime_for_extension(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "avif" => Some("image/avif"),
+        "ico" => Some("image/x-icon"),
+        _ => None,
+    }
+}
+
+fn percent_decode_relative_path(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            let decoded = ((hi << 4) | lo) as u8;
+            if decoded == 0 {
+                return None;
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            if bytes[i] == 0 {
+                return None;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn inline_validated_local_image(raw_url: &str, base_dir: &Path) -> Option<String> {
+    let trimmed = raw_url.trim();
+    let path_part = trimmed.split(['?', '#']).next().unwrap_or_default().trim();
+    if path_part.is_empty() {
+        return None;
+    }
+    let decoded = percent_decode_relative_path(path_part)?;
+    if decoded.starts_with('/') || decoded.starts_with('\\') {
+        return None;
+    }
+    let rel = Path::new(&decoded);
+    if rel.is_absolute() {
+        return None;
+    }
+    for component in rel.components() {
+        match component {
+            std::path::Component::CurDir | std::path::Component::Normal(_) => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return None,
+        }
+    }
+
+    let canonical_base = std::fs::canonicalize(base_dir).ok()?;
+    let candidate = canonical_base.join(rel);
+    let canonical_candidate = std::fs::canonicalize(&candidate).ok()?;
+    if !canonical_candidate.starts_with(&canonical_base) {
+        return None;
+    }
+
+    let meta = std::fs::metadata(&canonical_candidate).ok()?;
+    if !meta.is_file() || meta.len() > MAX_INLINE_IMAGE_BYTES {
+        return None;
+    }
+    let mime = image_mime_for_extension(&canonical_candidate)?;
+    let bytes = std::fs::read(&canonical_candidate).ok()?;
+    Some(format!("data:{mime};base64,{}", encode_base64(&bytes)))
+}
+
+fn sanitize_image_dest_url(raw_url: &str, base_dir: Option<&Path>) -> Option<String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    if is_safe_raster_data_image_uri(trimmed) {
+        return Some(trimmed.to_owned());
+    }
+    if has_url_scheme(trimmed) {
+        return None;
+    }
+    base_dir.and_then(|dir| inline_validated_local_image(trimmed, dir))
+}
+
+fn sanitize_export_events<'a>(events: Vec<Event<'a>>, base_dir: Option<&Path>) -> Vec<Event<'a>> {
     let mut out = Vec::with_capacity(events.len());
     let mut link_allowed_stack: Vec<bool> = Vec::new();
     let mut image_allowed_stack: Vec<bool> = Vec::new();
@@ -384,11 +553,11 @@ fn sanitize_export_events<'a>(events: Vec<Event<'a>>) -> Vec<Event<'a>> {
                 title,
                 id,
             }) => {
-                if let Some(safe_url) = sanitize_html_link_href(&dest_url) {
+                if let Some(safe_url) = sanitize_image_dest_url(&dest_url, base_dir) {
                     image_allowed_stack.push(true);
                     out.push(Event::Start(Tag::Image {
                         link_type,
-                        dest_url: CowStr::from(safe_url.to_owned()),
+                        dest_url: CowStr::from(safe_url),
                         title,
                         id,
                     }));
@@ -984,13 +1153,26 @@ pub(crate) fn file_path_to_uri(path: &Path) -> String {
     encode_file_uri_from_str(&abs.to_string_lossy())
 }
 
-pub(crate) fn build_pdf_browser_args(html_path: &Path, pdf_path: &Path) -> Vec<OsString> {
+pub(crate) fn build_pdf_browser_args(
+    html_path: &Path,
+    pdf_path: &Path,
+    user_data_dir: &Path,
+) -> Vec<OsString> {
+    let mut user_data_arg = OsString::from("--user-data-dir=");
+    user_data_arg.push(user_data_dir.as_os_str());
     let mut print_arg = OsString::from("--print-to-pdf=");
     print_arg.push(pdf_path.as_os_str());
     vec![
         OsString::from("--headless"),
         OsString::from("--disable-gpu"),
         OsString::from("--no-pdf-header-footer"),
+        OsString::from("--disable-extensions"),
+        OsString::from("--disable-background-networking"),
+        OsString::from("--no-first-run"),
+        OsString::from("--no-default-browser-check"),
+        OsString::from("--proxy-server=http://127.0.0.1:0"),
+        OsString::from("--proxy-bypass-list=<-loopback>"),
+        user_data_arg,
         print_arg,
         OsString::from(file_path_to_uri(html_path)),
     ]
@@ -1160,7 +1342,22 @@ pub(crate) fn render_pdf_with_browser(
             .unwrap_or_else(|_| pdf_tmp_buf.clone())
     };
 
-    let args = build_pdf_browser_args(html_tmp_path.as_ref(), &pdf_tmp_abs);
+    let user_data_dir = tempfile::Builder::new()
+        .prefix("mdx-pdf-profile-")
+        .tempdir()
+        .map_err(|e| ExportError::Io(e.to_string()))?;
+    // Disable JavaScript via Chromium profile content settings instead of
+    // `--blink-settings=scriptEnabled=false`, which breaks `--print-to-pdf`
+    // in modern Chromium headless mode.
+    let default_profile_dir = user_data_dir.path().join("Default");
+    std::fs::create_dir_all(&default_profile_dir).map_err(|e| ExportError::Io(e.to_string()))?;
+    std::fs::write(
+        default_profile_dir.join("Preferences"),
+        PDF_PROFILE_PREFERENCES,
+    )
+    .map_err(|e| ExportError::Io(e.to_string()))?;
+
+    let args = build_pdf_browser_args(html_tmp_path.as_ref(), &pdf_tmp_abs, user_data_dir.path());
     let mut child = Command::new(browser)
         .args(&args)
         .stdin(Stdio::null())
@@ -1726,28 +1923,313 @@ mod tests {
     #[test]
     fn pdf_browser_args_and_file_uri_handle_special_characters_without_shell() {
         #[cfg(windows)]
-        let (html_path, pdf_path, expected_print_arg, expected_uri) = (
+        let (
+            html_path,
+            pdf_path,
+            profile_dir,
+            expected_profile_arg,
+            expected_print_arg,
+            expected_uri,
+        ) = (
             Path::new(r"C:\tmp\my doc #1\report (final).html"),
             Path::new(r"C:\tmp\out dir\my report; rm -rf.pdf"),
+            Path::new(r"C:\tmp\mdx profile dir"),
+            r"--user-data-dir=C:\tmp\mdx profile dir",
             r"--print-to-pdf=C:\tmp\out dir\my report; rm -rf.pdf",
             "file:///C:/tmp/my%20doc%20%231/report%20%28final%29.html",
         );
         #[cfg(not(windows))]
-        let (html_path, pdf_path, expected_print_arg, expected_uri) = (
+        let (
+            html_path,
+            pdf_path,
+            profile_dir,
+            expected_profile_arg,
+            expected_print_arg,
+            expected_uri,
+        ) = (
             Path::new("/tmp/my doc #1/report (final).html"),
             Path::new("/tmp/out dir/my report; rm -rf.pdf"),
+            Path::new("/tmp/mdx profile dir"),
+            "--user-data-dir=/tmp/mdx profile dir",
             "--print-to-pdf=/tmp/out dir/my report; rm -rf.pdf",
             "file:///tmp/my%20doc%20%231/report%20%28final%29.html",
         );
 
-        let args = build_pdf_browser_args(html_path, pdf_path);
+        let args = build_pdf_browser_args(html_path, pdf_path, profile_dir);
 
-        assert_eq!(args.len(), 5);
-        assert_eq!(args[0], OsString::from("--headless"));
-        assert_eq!(args[1], OsString::from("--disable-gpu"));
-        assert_eq!(args[2], OsString::from("--no-pdf-header-footer"));
-        assert_eq!(args[3], OsString::from(expected_print_arg));
-        assert_eq!(args[4], OsString::from(expected_uri));
+        assert_eq!(
+            args,
+            vec![
+                OsString::from("--headless"),
+                OsString::from("--disable-gpu"),
+                OsString::from("--no-pdf-header-footer"),
+                OsString::from("--disable-extensions"),
+                OsString::from("--disable-background-networking"),
+                OsString::from("--no-first-run"),
+                OsString::from("--no-default-browser-check"),
+                OsString::from("--proxy-server=http://127.0.0.1:0"),
+                OsString::from("--proxy-bypass-list=<-loopback>"),
+                OsString::from(expected_profile_arg),
+                OsString::from(expected_print_arg),
+                OsString::from(expected_uri),
+            ]
+        );
+    }
+
+    #[test]
+    fn export_html_includes_restrictive_csp_and_strips_raw_html_and_remote_images() {
+        let md = concat!(
+            "# Hardened Export\n\n",
+            "<script>fetch('http://127.0.0.1:9999/block-script')</script>\n\n",
+            "Inline <script>window.pwned = true;</script> paragraph.\n\n",
+            "<img src=\"http://127.0.0.1:9999/raw-img\" onerror=\"alert(1)\">\n\n",
+            "<iframe src=\"file:///etc/passwd\"></iframe>\n\n",
+            "<link rel=\"stylesheet\" href=\"https://evil.example/a.css\">\n\n",
+            "![remote](http://127.0.0.1:9999/md-img.png)\n\n",
+            "![https](https://evil.example/md-img.png)\n\n",
+            "![proto](//evil.example/md-img.png)\n\n",
+            "![localfile](file:///etc/passwd)\n\n",
+            "![dataimg](data:image/png;base64,iVBORw0KGgo=)\n\n",
+            "[bad](javascript:alert(1)) and [good](https://example.com) and [anchor](#hardened-export)\n",
+        );
+        let opts = HtmlExportOptions::new("Hardened", false, Language::En, None, None);
+        let rendered = render_markdown_to_html_document(md, &opts);
+
+        assert!(rendered.html.contains(
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'\">"
+        ));
+        assert!(!rendered.html.contains("<script"));
+        assert!(!rendered.html.contains("<iframe"));
+        assert!(!rendered.html.contains("<link"));
+        assert!(!rendered.html.contains("<img src=\"http://"));
+        assert!(!rendered.html.contains("<img src=\"file://"));
+        assert!(rendered.html.contains("&lt;script&gt;"));
+        assert!(rendered.html.contains("&lt;iframe "));
+        assert!(!rendered.html.contains("md-img.png"));
+        assert!(rendered.html.contains("<p>localfile</p>"));
+        assert!(!rendered.html.contains("javascript:alert"));
+        assert!(
+            rendered
+                .html
+                .contains("<img src=\"data:image/png;base64,iVBORw0KGgo=\" alt=\"dataimg\" />")
+        );
+        assert!(
+            rendered
+                .html
+                .contains("<a href=\"https://example.com\">good</a>")
+        );
+        assert!(
+            rendered
+                .html
+                .contains("<a href=\"#hardened-export\">anchor</a>")
+        );
+    }
+
+    #[test]
+    fn export_html_inlines_only_validated_local_images_within_base_dir() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let docs = root.path().join("docs");
+        let sub = docs.join("sub");
+        std::fs::create_dir_all(&sub).expect("create sub");
+
+        let tiny_png = b"\x89PNG\r\n\x1a\nfake";
+        std::fs::write(docs.join("pic.png"), tiny_png).expect("write pic.png");
+        std::fs::write(sub.join("photo name.png"), tiny_png).expect("write photo name.png");
+        std::fs::write(root.path().join("secret.png"), tiny_png).expect("write secret.png");
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.path().join("secret.png"), docs.join("escape.png"))
+            .expect("create escaping symlink");
+
+        let md = concat!(
+            "![ok](pic.png)\n\n",
+            "![space](sub/photo%20name.png)\n\n",
+            "![parent](../secret.png)\n\n",
+            "![encoded](%2e%2e/secret.png)\n\n",
+            "![symlink](escape.png)\n\n",
+            "![abs](/etc/passwd)\n",
+        );
+        let mut opts = HtmlExportOptions::new("Images", false, Language::En, None, None);
+        opts.base_dir = Some(docs.clone());
+        let rendered = render_markdown_to_html_document(md, &opts);
+
+        let expected_data_uri = format!("data:image/png;base64,{}", encode_base64(tiny_png));
+        assert!(
+            rendered
+                .html
+                .contains(&format!("<img src=\"{expected_data_uri}\" alt=\"ok\" />"))
+        );
+        assert!(rendered.html.contains(&format!(
+            "<img src=\"{expected_data_uri}\" alt=\"space\" />"
+        )));
+        assert!(!rendered.html.contains("alt=\"parent\""));
+        assert!(!rendered.html.contains("alt=\"encoded\""));
+        assert!(!rendered.html.contains("alt=\"symlink\""));
+        assert!(!rendered.html.contains("alt=\"abs\""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn render_pdf_with_browser_cleans_up_temp_user_data_dir_on_success_and_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let recorded_profile = dir.path().join("profile-path.txt");
+        let recorded_prefs = dir.path().join("prefs-copy.json");
+
+        // 1. Success path: verify Preferences has javascript disabled and temp profile is cleaned up.
+        let ok_script = dir.path().join("ok-browser.sh");
+        std::fs::write(
+            &ok_script,
+            format!(
+                concat!(
+                    "#!/bin/sh\n",
+                    "for arg in \"$@\"; do\n",
+                    "  case \"$arg\" in\n",
+                    "    --print-to-pdf=*) out=\"${{arg#--print-to-pdf=}}\" ;;\n",
+                    "    --user-data-dir=*) profile=\"${{arg#--user-data-dir=}}\" ;;\n",
+                    "  esac\n",
+                    "done\n",
+                    "printf '%s' \"$profile\" > \"{}\"\n",
+                    "cp \"$profile/Default/Preferences\" \"{}\"\n",
+                    "printf '%%PDF-1.4\\n' > \"$out\"\n",
+                ),
+                recorded_profile.display(),
+                recorded_prefs.display(),
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&ok_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&ok_script, perms).unwrap();
+
+        let pdf_out = dir.path().join("ok.pdf");
+        render_pdf_with_browser(
+            &ok_script,
+            "<!DOCTYPE html><html><body>ok</body></html>",
+            &pdf_out,
+            Duration::from_secs(5),
+        )
+        .expect("fake browser should succeed");
+
+        let profile_path = PathBuf::from(std::fs::read_to_string(&recorded_profile).unwrap());
+        assert!(
+            !profile_path.exists(),
+            "temporary user-data-dir must be cleaned up after success"
+        );
+        let prefs = std::fs::read_to_string(&recorded_prefs).unwrap();
+        assert!(prefs.contains("\"javascript\":2"));
+
+        // 2. Timeout path: verify temp profile is cleaned up when browser times out.
+        let slow_script = dir.path().join("slow-browser.sh");
+        std::fs::write(
+            &slow_script,
+            format!(
+                concat!(
+                    "#!/bin/sh\n",
+                    "for arg in \"$@\"; do\n",
+                    "  case \"$arg\" in\n",
+                    "    --user-data-dir=*) profile=\"${{arg#--user-data-dir=}}\" ;;\n",
+                    "  esac\n",
+                    "done\n",
+                    "printf '%s' \"$profile\" > \"{}\"\n",
+                    "sleep 10\n",
+                ),
+                recorded_profile.display(),
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&slow_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&slow_script, perms).unwrap();
+
+        let timeout_pdf = dir.path().join("timeout.pdf");
+        let err = render_pdf_with_browser(
+            &slow_script,
+            "<!DOCTYPE html><html><body>slow</body></html>",
+            &timeout_pdf,
+            Duration::from_millis(150),
+        )
+        .expect_err("slow browser should time out");
+        assert_eq!(err, ExportError::BrowserTimeout);
+
+        let timeout_profile_path =
+            PathBuf::from(std::fs::read_to_string(&recorded_profile).unwrap());
+        assert!(
+            !timeout_profile_path.exists(),
+            "temporary user-data-dir must be cleaned up after timeout"
+        );
+    }
+
+    #[test]
+    fn pdf_export_blocks_loopback_ssrf_and_scripts_in_headless_browser() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let Some(browser) = discover_headless_browser() else {
+            return;
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let port = listener.local_addr().unwrap().port();
+        listener
+            .set_nonblocking(true)
+            .expect("set listener nonblocking");
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let hits_bg = Arc::clone(&hits);
+        let stop_bg = Arc::clone(&stop);
+        let server_thread = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        hits_bg.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Full Markdown -> HTML -> PDF pipeline with SSRF image & script payload.
+        let markdown = format!(
+            "# PDF Export Verification\n\n![marker](http://127.0.0.1:{port}/mdx-pdf-ssrf-marker)\n\n<script>fetch('http://127.0.0.1:{port}/mdx-pdf-js-marker');</script>\n"
+        );
+        let opts = HtmlExportOptions::new("SSRF Test", false, Language::En, None, None);
+        let rendered = render_markdown_to_html_document(&markdown, &opts);
+        let pdf_out = dir.path().join("out.pdf");
+        render_pdf_with_browser(&browser, &rendered.html, &pdf_out, Duration::from_secs(30))
+            .expect("hardened PDF export should succeed");
+        let bytes = std::fs::read(&pdf_out).expect("read rendered pdf");
+        assert!(bytes.starts_with(b"%PDF-"), "expected valid PDF header");
+
+        // 2. Direct browser-level defense-in-depth with unsanitized raw HTML (no CSP).
+        let raw_html = format!(
+            "<!DOCTYPE html><html><head><title>Raw</title></head><body><h1>Raw</h1><img src=\"http://127.0.0.1:{port}/raw-img-ssrf\"><script>fetch('http://127.0.0.1:{port}/raw-js-ssrf');</script></body></html>"
+        );
+        let raw_pdf_out = dir.path().join("raw.pdf");
+        render_pdf_with_browser(&browser, &raw_html, &raw_pdf_out, Duration::from_secs(30))
+            .expect("browser-hardened raw HTML PDF export should succeed");
+        let raw_bytes = std::fs::read(&raw_pdf_out).expect("read raw pdf");
+        assert!(
+            raw_bytes.starts_with(b"%PDF-"),
+            "expected valid PDF header for raw HTML"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = server_thread.join();
+
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "headless browser must not issue any outbound or loopback HTTP requests during PDF export"
+        );
     }
 
     #[test]
@@ -1845,6 +2327,7 @@ mod tests {
                 base_font: DEFAULT_BASE_FONT.to_owned(),
                 code_font: DEFAULT_CODE_FONT.to_owned(),
                 include_outline: false,
+                base_dir: None,
             };
             let rendered = render_markdown_to_html_document(md, &options);
             let html = &rendered.html;
@@ -1987,16 +2470,12 @@ mod tests {
                 .html
                 .contains("<a href=\"#section-1\">frag-link</a>")
         );
-        assert!(
-            rendered
-                .html
-                .contains("<img src=\"https://example.com/logo.png\" alt=\"safe-img\" />")
-        );
-        assert!(
-            rendered
-                .html
-                .contains("<img src=\"./diagram.png\" alt=\"rel-img\" />")
-        );
+        // Remote and unscoped relative images are omitted (alt text preserved) to prevent SSRF
+        // and cross-directory local file loads.
+        assert!(!rendered.html.contains("https://example.com/logo.png"));
+        assert!(!rendered.html.contains("./diagram.png"));
+        assert!(rendered.html.contains("<p>safe-img</p>"));
+        assert!(rendered.html.contains("<p>rel-img</p>"));
     }
 
     #[test]
@@ -2044,7 +2523,7 @@ mod tests {
         let rendered = render_markdown_to_html_document("# CSP Check\n", &opts);
 
         assert!(rendered.html.contains(
-            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src 'self' https: http:; font-src 'self'; base-uri 'none'; form-action 'none'\">"
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'\">"
         ));
     }
 
