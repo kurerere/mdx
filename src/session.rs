@@ -58,6 +58,7 @@ fn config_dir_for(config_path: &Path) -> PathBuf {
 pub(crate) enum PersistedDocumentMode {
     Preview,
     Source,
+    Split,
 }
 
 impl From<DocumentMode> for PersistedDocumentMode {
@@ -65,6 +66,7 @@ impl From<DocumentMode> for PersistedDocumentMode {
         match mode {
             DocumentMode::Preview => Self::Preview,
             DocumentMode::Source => Self::Source,
+            DocumentMode::Split => Self::Split,
         }
     }
 }
@@ -74,6 +76,7 @@ impl From<PersistedDocumentMode> for DocumentMode {
         match mode {
             PersistedDocumentMode::Preview => Self::Preview,
             PersistedDocumentMode::Source => Self::Source,
+            PersistedDocumentMode::Split => Self::Split,
         }
     }
 }
