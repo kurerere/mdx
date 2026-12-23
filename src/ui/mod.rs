@@ -120,6 +120,16 @@ pub(crate) static GRIP_ICON: Icon = Icon {
     ),
 };
 
+pub(crate) static MORE_HORIZONTAL_ICON: Icon = Icon {
+    name: "mdx-more-horizontal",
+    view: 16.0,
+    body: concat!(
+        r#"<circle cx="3.5" cy="8" r="1.25" fill="currentColor"/>"#,
+        r#"<circle cx="8" cy="8" r="1.25" fill="currentColor"/>"#,
+        r#"<circle cx="12.5" cy="8" r="1.25" fill="currentColor"/>"#,
+    ),
+};
+
 pub(crate) static SAVE_ICON: Icon = Icon {
     name: "mdx-save",
     view: 24.0,
