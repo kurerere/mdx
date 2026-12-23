@@ -507,8 +507,8 @@ impl SourceSnapshot {
             };
         }
 
-        let sel_start = text.floor_char_boundary(anchor.min(focus).min(before_len));
-        let sel_end = text.ceil_char_boundary(anchor.max(focus).min(before_len));
+        let sel_start = text.floor_char_boundary(anchor.min(focus));
+        let sel_end = text.ceil_char_boundary(anchor.max(focus));
         let bytes = text.as_bytes();
 
         let min_start = sel_start.saturating_sub(SOURCE_WINDOW_LINE_EXPAND_CAP);
@@ -544,11 +544,8 @@ impl SourceSnapshot {
         } else {
             text.ceil_char_boundary(max_end)
         };
-        let window_end = text.ceil_char_boundary(
-            line_end
-                .saturating_add(SOURCE_WINDOW_VERIFY_GUARD_BYTES)
-                .min(before_len),
-        );
+        let window_end =
+            text.ceil_char_boundary(line_end.saturating_add(SOURCE_WINDOW_VERIFY_GUARD_BYTES));
         let suffix_guard_len = if window_end == before_len {
             0
         } else {
@@ -1797,10 +1794,7 @@ impl OpenDocument {
     }
 
     pub(crate) fn source_scroll_y_for_offset(&self, offset: usize) -> f32 {
-        let clamped = self
-            .edit
-            .text
-            .floor_char_boundary(offset.min(self.edit.text.len()));
+        let clamped = self.edit.text.floor_char_boundary(offset);
         let line_idx = self.edit.text[..clamped]
             .bytes()
             .filter(|&b| b == b'\n')
@@ -1821,10 +1815,7 @@ impl OpenDocument {
     }
 
     pub(crate) fn source_caret_line(&self) -> usize {
-        let clamped = self
-            .edit
-            .text
-            .floor_char_boundary(self.edit.focus.min(self.edit.text.len()));
+        let clamped = self.edit.text.floor_char_boundary(self.edit.focus);
         self.edit.text[..clamped]
             .bytes()
             .filter(|&b| b == b'\n')
@@ -1846,10 +1837,7 @@ impl OpenDocument {
     }
 
     pub(crate) fn jump_to_source_offset(&mut self, offset: usize, tx: &mut Tx) {
-        let clamped = self
-            .edit
-            .text
-            .floor_char_boundary(offset.min(self.edit.text.len()));
+        let clamped = self.edit.text.floor_char_boundary(offset);
         self.edit.set_caret(clamped);
         self.edit.focused = true;
         self.scroll_source_to_offset(clamped, tx);
@@ -3456,11 +3444,11 @@ impl OpenDocument {
         let sel_start = self
             .edit
             .text
-            .floor_char_boundary(self.edit.anchor.min(self.edit.focus).min(len));
+            .floor_char_boundary(self.edit.anchor.min(self.edit.focus));
         let sel_end = self
             .edit
             .text
-            .ceil_char_boundary(self.edit.anchor.max(self.edit.focus).min(len));
+            .ceil_char_boundary(self.edit.anchor.max(self.edit.focus));
         match &mut self.pending_source_snapshot {
             Some(prev) if prev.rev == self.edit_rev => {
                 let text_unchanged = prev.before_len == len
@@ -3660,15 +3648,14 @@ impl OpenDocument {
     }
 
     pub(crate) fn insert_source_text(&mut self, text: &str, coalesce: bool) {
-        let len = self.edit.text.len();
         let start = self
             .edit
             .text
-            .floor_char_boundary(self.edit.anchor.min(self.edit.focus).min(len));
+            .floor_char_boundary(self.edit.anchor.min(self.edit.focus));
         let end = self
             .edit
             .text
-            .ceil_char_boundary(self.edit.anchor.max(self.edit.focus).min(len));
+            .ceil_char_boundary(self.edit.anchor.max(self.edit.focus));
         let _ = self.replace_source_range(start..end, text, coalesce);
     }
 
@@ -3695,7 +3682,7 @@ impl OpenDocument {
                 if let Some(EditorBlock::Code { edit, .. }) =
                     self.blocks.materialize_by_id_mut(block_id)
                 {
-                    let clamped = edit.text.floor_char_boundary(caret.min(edit.text.len()));
+                    let clamped = edit.text.floor_char_boundary(caret);
                     edit.set_caret(clamped);
                     edit.focused = true;
                     self.focused_block = Some(block_id);
@@ -3710,7 +3697,7 @@ impl OpenDocument {
                 if let Some(EditorBlock::Frontmatter { edit, .. }) =
                     self.blocks.materialize_by_id_mut(block_id)
                 {
-                    let clamped = edit.text.floor_char_boundary(caret.min(edit.text.len()));
+                    let clamped = edit.text.floor_char_boundary(caret);
                     edit.set_caret(clamped);
                     edit.focused = true;
                     self.collapsed_frontmatter.retain(|id| *id != block_id);
@@ -3726,7 +3713,7 @@ impl OpenDocument {
                 if let Some(EditorBlock::MathBlock { edit, .. }) =
                     self.blocks.materialize_by_id_mut(block_id)
                 {
-                    let clamped = edit.text.floor_char_boundary(caret.min(edit.text.len()));
+                    let clamped = edit.text.floor_char_boundary(caret);
                     edit.set_caret(clamped);
                     edit.focused = true;
                     self.focused_block = Some(block_id);
@@ -3741,7 +3728,7 @@ impl OpenDocument {
                 if let Some(EditorBlock::FootnoteDef { edit, .. }) =
                     self.blocks.materialize_by_id_mut(block_id)
                 {
-                    let clamped = edit.text.floor_char_boundary(caret.min(edit.text.len()));
+                    let clamped = edit.text.floor_char_boundary(caret);
                     edit.set_caret(clamped);
                     edit.focused = true;
                     self.focused_block = Some(block_id);
@@ -3768,14 +3755,8 @@ impl OpenDocument {
                 }
             }
             Some(history::FocusAnchor::Source { anchor, caret }) => {
-                let clamped_anchor = self
-                    .edit
-                    .text
-                    .floor_char_boundary(anchor.min(self.edit.text.len()));
-                let clamped_caret = self
-                    .edit
-                    .text
-                    .floor_char_boundary(caret.min(self.edit.text.len()));
+                let clamped_anchor = self.edit.text.floor_char_boundary(anchor);
+                let clamped_caret = self.edit.text.floor_char_boundary(caret);
                 self.edit.set_selection(clamped_anchor, clamped_caret);
                 self.edit.focused = true;
                 Some("source-editor".to_owned())
@@ -3837,9 +3818,7 @@ impl OpenDocument {
             return false;
         }
         edit.text.replace_range(start..end, insert);
-        let clamped = edit
-            .text
-            .floor_char_boundary(edit.focus.min(edit.text.len()));
+        let clamped = edit.text.floor_char_boundary(edit.focus);
         edit.set_caret(clamped);
         if let Some(m) = marks {
             edit.set_marks(m.to_vec());
@@ -4234,10 +4213,7 @@ impl OpenDocument {
                     return false;
                 }
                 self.edit.text.replace_range(*start..end, insert);
-                let clamped = self
-                    .edit
-                    .text
-                    .floor_char_boundary(self.edit.focus.min(self.edit.text.len()));
+                let clamped = self.edit.text.floor_char_boundary(self.edit.focus);
                 self.edit.set_caret(clamped);
                 fast_path_source_delta = Some((*start, remove_len, insert.len()));
             }
@@ -4377,10 +4353,7 @@ impl OpenDocument {
             self.cached_block_text_stats.clear();
             self.edit = TextEdit::new(text);
             if let Some(offset) = mapped_offset {
-                let clamped = self
-                    .edit
-                    .text
-                    .floor_char_boundary(offset.min(self.edit.text.len()));
+                let clamped = self.edit.text.floor_char_boundary(offset);
                 self.edit.set_caret(clamped);
                 self.source_unfocused_top_rev = None;
             } else {
@@ -4504,10 +4477,7 @@ impl OpenDocument {
                 self.source_scroll_origin_y = None;
                 self.edit = TextEdit::new(text);
                 if let Some(off) = offset {
-                    let clamped = self
-                        .edit
-                        .text
-                        .floor_char_boundary(off.min(self.edit.text.len()));
+                    let clamped = self.edit.text.floor_char_boundary(off);
                     self.edit.set_caret(clamped);
                     self.source_unfocused_top_rev = None;
                 } else {
@@ -5235,7 +5205,7 @@ impl OpenDocument {
         if let Some(EditorBlock::Rich { edit, .. }) = self.blocks.materialize_by_id_mut(block_id) {
             edit.focused = true;
             if let Some(pos) = caret {
-                let clamped = edit.text.floor_char_boundary(pos.min(edit.text.len()));
+                let clamped = edit.text.floor_char_boundary(pos);
                 edit.set_caret(clamped);
             }
         }
@@ -6016,8 +5986,8 @@ impl OpenDocument {
         if start_idx == end_idx {
             if let Some(EditorBlock::Rich { edit, .. }) = self.blocks.materialize_mut(start_idx) {
                 let len = edit.text.len();
-                let sa = edit.text.floor_char_boundary(start_pt.offset.min(len));
-                let sb = edit.text.floor_char_boundary(end_pt.offset.min(len));
+                let sa = edit.text.floor_char_boundary(start_pt.offset);
+                let sb = edit.text.floor_char_boundary(end_pt.offset);
                 if sa < sb {
                     let mut merged = selection::slice_rich_edit(edit, 0, sa);
                     let suffix = selection::slice_rich_edit(edit, sb, len);
@@ -6063,9 +6033,7 @@ impl OpenDocument {
             .blocks
             .with_block(start_idx, self.focused_block, |b| {
                 b.rich_edit().map(|edit| {
-                    let sa = edit
-                        .text
-                        .floor_char_boundary(start_pt.offset.min(edit.text.len()));
+                    let sa = edit.text.floor_char_boundary(start_pt.offset);
                     (start_pt.block_id, selection::slice_rich_edit(edit, 0, sa))
                 })
             })
@@ -6074,9 +6042,7 @@ impl OpenDocument {
             .blocks
             .with_block(end_idx, self.focused_block, |b| {
                 b.rich_edit().map(|edit| {
-                    let sb = edit
-                        .text
-                        .floor_char_boundary(end_pt.offset.min(edit.text.len()));
+                    let sb = edit.text.floor_char_boundary(end_pt.offset);
                     (
                         end_pt.block_id,
                         selection::slice_rich_edit(edit, sb, edit.text.len()),
@@ -6260,7 +6226,7 @@ impl OpenDocument {
             if let Some(EditorBlock::Rich { edit, .. }) =
                 self.blocks.materialize_by_id_mut(target_id)
             {
-                let caret = edit.text.floor_char_boundary(at.min(edit.text.len()));
+                let caret = edit.text.floor_char_boundary(at);
                 edit.set_caret(caret);
                 edit.insert(&normalized);
                 edit.focused = true;
@@ -7263,10 +7229,8 @@ impl OpenDocument {
                 let snap = self.snapshot_block_for_history(bid);
                 if let Some(EditorBlock::Rich { edit, .. }) = self.blocks.materialize_by_id_mut(bid)
                 {
-                    let start = edit
-                        .text
-                        .floor_char_boundary(trigger_start.min(edit.text.len()));
-                    let mut end = edit.text.floor_char_boundary(caret.min(edit.text.len()));
+                    let start = edit.text.floor_char_boundary(trigger_start);
+                    let mut end = edit.text.floor_char_boundary(caret);
                     let trailing = &edit.text[end..];
                     if trailing.starts_with("]]") {
                         end += 2;
@@ -7290,14 +7254,8 @@ impl OpenDocument {
             }
             (DocumentMode::Source, None) => {
                 self.ensure_source_snapshot();
-                let start = self
-                    .edit
-                    .text
-                    .floor_char_boundary(trigger_start.min(self.edit.text.len()));
-                let mut end = self
-                    .edit
-                    .text
-                    .floor_char_boundary(caret.min(self.edit.text.len()));
+                let start = self.edit.text.floor_char_boundary(trigger_start);
+                let mut end = self.edit.text.floor_char_boundary(caret);
                 let trailing = &self.edit.text[end..];
                 if trailing.starts_with("]]") {
                     end += 2;
@@ -7447,9 +7405,8 @@ impl OpenDocument {
                     self.blocks
                         .with_block_by_id(sel.anchor.block_id, self.focused_block, |b| match b {
                             EditorBlock::Rich { edit, .. } => {
-                                let len = edit.text.len();
-                                let a = edit.text.floor_char_boundary(lo.min(len));
-                                let b = edit.text.floor_char_boundary(hi.min(len));
+                                let a = edit.text.floor_char_boundary(lo);
+                                let b = edit.text.floor_char_boundary(hi);
                                 (a < b).then(|| edit.text[a..b].to_owned())
                             }
                             _ => None,

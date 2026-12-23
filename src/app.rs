@@ -5542,9 +5542,7 @@ impl State {
                                 crate::table::find_table_mut(&mut doc.blocks, block_id)
                             {
                                 if let Some(edit) = table.cell_mut(r, c) {
-                                    let clamped = edit.text.floor_char_boundary(
-                                        res.insert_offset.min(edit.text.len()),
-                                    );
+                                    let clamped = edit.text.floor_char_boundary(res.insert_offset);
                                     edit.set_caret(clamped);
                                     edit.insert(&md);
                                 }
@@ -5594,9 +5592,7 @@ impl State {
                                 if let Some((_, kind, edit)) =
                                     find_rich_block_mut(&mut doc.blocks, block_id)
                                 {
-                                    let clamped = edit.text.floor_char_boundary(
-                                        res.insert_offset.min(edit.text.len()),
-                                    );
+                                    let clamped = edit.text.floor_char_boundary(res.insert_offset);
                                     edit.set_caret(clamped);
                                     edit.insert(&md);
                                     let prev_kind = *kind;
@@ -5629,9 +5625,7 @@ impl State {
                             if let Some(crate::rich_md::EditorBlock::FootnoteDef { edit, .. }) =
                                 doc.blocks.materialize_by_id_mut(block_id)
                             {
-                                let clamped = edit
-                                    .text
-                                    .floor_char_boundary(res.insert_offset.min(edit.text.len()));
+                                let clamped = edit.text.floor_char_boundary(res.insert_offset);
                                 edit.set_caret(clamped);
                                 edit.insert(&md);
                             }
@@ -5649,10 +5643,7 @@ impl State {
                                 continue;
                             }
                             doc.ensure_source_snapshot();
-                            let clamped = doc
-                                .edit
-                                .text
-                                .floor_char_boundary(res.insert_offset.min(doc.edit.text.len()));
+                            let clamped = doc.edit.text.floor_char_boundary(res.insert_offset);
                             doc.edit.set_caret(clamped);
                             doc.edit.insert(&md);
                             doc.commit_source_snapshot_with_coalesce(false);
