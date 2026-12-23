@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -10,12 +10,82 @@ use crate::app::State;
 /// Debounce window for coalescing bursts of OS filesystem events per path.
 pub(crate) const WATCH_DEBOUNCE: Duration = Duration::from_millis(125);
 
+/// Enriched filesystem watcher event produced on the `mdx-file-watcher` worker thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WatcherEvent {
+    pub(crate) path: PathBuf,
+    pub(crate) canonical_path: Option<PathBuf>,
+    pub(crate) exists: bool,
+    pub(crate) is_dir: bool,
+}
+
+/// Probes a debounced filesystem path on the watcher worker thread to populate
+/// its canonical path, existence, and directory kind without blocking the UI thread.
+pub(crate) fn probe_watcher_event(path: PathBuf) -> WatcherEvent {
+    match std::fs::symlink_metadata(&path) {
+        Ok(sym_meta) => {
+            let is_dir = if sym_meta.file_type().is_symlink() {
+                std::fs::metadata(&path).is_ok_and(|m| m.is_dir())
+            } else {
+                sym_meta.is_dir()
+            };
+            let canonical_path = std::fs::canonicalize(&path).ok();
+            WatcherEvent {
+                path,
+                canonical_path,
+                exists: true,
+                is_dir,
+            }
+        }
+        Err(_) => WatcherEvent {
+            path,
+            canonical_path: None,
+            exists: false,
+            is_dir: false,
+        },
+    }
+}
+
+#[derive(Default)]
+struct CompletedEventQueue {
+    queue: VecDeque<WatcherEvent>,
+    index: HashMap<PathBuf, usize>,
+}
+
+impl CompletedEventQueue {
+    fn push(&mut self, event: WatcherEvent) {
+        if let Some(&idx) = self.index.get(&event.path) {
+            self.queue[idx] = event;
+        } else {
+            let idx = self.queue.len();
+            self.index.insert(event.path.clone(), idx);
+            self.queue.push_back(event);
+        }
+    }
+
+    fn drain(&mut self) -> Vec<WatcherEvent> {
+        self.index.clear();
+        self.queue.drain(..).collect()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.queue.len()
+    }
+}
+
 struct FileWatcherInner {
     desired_dirs: BTreeSet<PathBuf>,
+    uncached_files: BTreeSet<PathBuf>,
     desired_dirty: bool,
     wake_handle: Option<rune::AppHandle<State>>,
     pending_events: BTreeMap<PathBuf, Instant>,
-    completed: VecDeque<PathBuf>,
+    in_flight_enrichment: bool,
+    completed: CompletedEventQueue,
     shutdown: bool,
     #[cfg(test)]
     watch_sync_gen: u64,
@@ -31,6 +101,7 @@ pub(crate) struct FileWatcher {
     shared: Arc<(Mutex<FileWatcherInner>, Condvar)>,
     worker: Option<std::thread::JoinHandle<()>>,
     last_desired: BTreeSet<PathBuf>,
+    last_uncached_files: BTreeSet<PathBuf>,
     last_has_wake: bool,
 }
 
@@ -46,10 +117,12 @@ impl FileWatcher {
             shared: Arc::new((
                 Mutex::new(FileWatcherInner {
                     desired_dirs: BTreeSet::new(),
+                    uncached_files: BTreeSet::new(),
                     desired_dirty: false,
                     wake_handle: None,
                     pending_events: BTreeMap::new(),
-                    completed: VecDeque::new(),
+                    in_flight_enrichment: false,
+                    completed: CompletedEventQueue::default(),
                     shutdown: false,
                     #[cfg(test)]
                     watch_sync_gen: 0,
@@ -64,6 +137,7 @@ impl FileWatcher {
             )),
             worker: None,
             last_desired: BTreeSet::new(),
+            last_uncached_files: BTreeSet::new(),
             last_has_wake: false,
         }
     }
@@ -71,21 +145,27 @@ impl FileWatcher {
     pub(crate) fn sync_watches(
         &mut self,
         desired_dirs: BTreeSet<PathBuf>,
+        uncached_files: BTreeSet<PathBuf>,
         wake_handle: Option<rune::AppHandle<State>>,
     ) {
         let has_wake = wake_handle.is_some();
-        if desired_dirs == self.last_desired && has_wake == self.last_has_wake {
+        if desired_dirs == self.last_desired
+            && uncached_files == self.last_uncached_files
+            && has_wake == self.last_has_wake
+        {
             return;
         }
         self.last_desired = desired_dirs.clone();
+        self.last_uncached_files = uncached_files.clone();
         self.last_has_wake = has_wake;
 
-        // Avoid spawning a background OS watcher thread until at least one directory is watched.
-        if self.worker.is_none() && desired_dirs.is_empty() {
+        // Avoid spawning a background OS watcher thread until at least one directory or file is watched.
+        if self.worker.is_none() && desired_dirs.is_empty() && uncached_files.is_empty() {
             let (lock, _) = &*self.shared;
             let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
             inner.wake_handle = wake_handle;
             inner.desired_dirs.clear();
+            inner.uncached_files.clear();
             inner.desired_dirty = false;
             return;
         }
@@ -93,6 +173,7 @@ impl FileWatcher {
         let (lock, cvar) = &*self.shared;
         let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
         inner.desired_dirs = desired_dirs;
+        inner.uncached_files = uncached_files;
         inner.desired_dirty = true;
         inner.wake_handle = wake_handle;
         #[cfg(test)]
@@ -112,16 +193,28 @@ impl FileWatcher {
         cvar.notify_all();
     }
 
-    pub(crate) fn drain_events(&self) -> Vec<PathBuf> {
+    pub(crate) fn drain_events(&self) -> Vec<WatcherEvent> {
         let (lock, _) = &*self.shared;
         let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        inner.completed.drain(..).collect()
+        inner.completed.drain()
     }
 
     pub(crate) fn has_pending(&self) -> bool {
         let (lock, _) = &*self.shared;
         let inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        !inner.completed.is_empty() || !inner.pending_events.is_empty()
+        !inner.completed.is_empty()
+            || !inner.pending_events.is_empty()
+            || inner.in_flight_enrichment
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_completed_for_test(&self, events: impl IntoIterator<Item = WatcherEvent>) {
+        let (lock, cvar) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        for event in events {
+            inner.completed.push(event);
+        }
+        cvar.notify_all();
     }
 
     #[cfg(test)]
@@ -177,6 +270,29 @@ fn should_record_event_kind(kind: &EventKind) -> bool {
     !matches!(kind, EventKind::Access(_))
 }
 
+fn resolve_watch_dirs(
+    mut desired_dirs: BTreeSet<PathBuf>,
+    uncached_files: BTreeSet<PathBuf>,
+) -> BTreeSet<PathBuf> {
+    let raw_dirs: Vec<PathBuf> = desired_dirs.iter().cloned().collect();
+    for dir in raw_dirs {
+        if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink())
+            && let Ok(canon) = std::fs::canonicalize(&dir)
+        {
+            desired_dirs.insert(canon);
+        }
+    }
+    for file in uncached_files {
+        if std::fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_symlink())
+            && let Ok(canon) = std::fs::canonicalize(&file)
+            && let Some(parent) = canon.parent().filter(|p| !p.as_os_str().is_empty())
+        {
+            desired_dirs.insert(parent.to_path_buf());
+        }
+    }
+    desired_dirs
+}
+
 fn file_watcher_worker_loop(shared: Arc<(Mutex<FileWatcherInner>, Condvar)>) {
     let cb_shared = Arc::clone(&shared);
     let mut watcher =
@@ -228,13 +344,18 @@ fn file_watcher_worker_loop(shared: Arc<(Mutex<FileWatcherInner>, Condvar)>) {
                 let sync_gen = inner.watch_sync_gen;
                 #[cfg(not(test))]
                 let sync_gen = 0u64;
-                Some((inner.desired_dirs.clone(), sync_gen))
+                Some((
+                    inner.desired_dirs.clone(),
+                    inner.uncached_files.clone(),
+                    sync_gen,
+                ))
             } else {
                 None
             }
         };
 
-        if let Some((desired, _sync_gen)) = reconcile_req {
+        if let Some((desired_dirs, uncached_files, _sync_gen)) = reconcile_req {
+            let desired = resolve_watch_dirs(desired_dirs, uncached_files);
             let to_remove: Vec<PathBuf> = active_dirs.difference(&desired).cloned().collect();
             for dir in to_remove {
                 let _ = watcher.unwatch(&dir);
@@ -256,7 +377,7 @@ fn file_watcher_worker_loop(shared: Arc<(Mutex<FileWatcherInner>, Condvar)>) {
             continue;
         }
 
-        let wake_to_notify = {
+        let ready_paths = {
             let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
             if inner.shutdown {
                 break;
@@ -273,14 +394,11 @@ fn file_watcher_worker_loop(shared: Arc<(Mutex<FileWatcherInner>, Condvar)>) {
                 .collect();
 
             if !ready.is_empty() {
-                for path in ready {
-                    inner.pending_events.remove(&path);
-                    if !inner.completed.contains(&path) {
-                        inner.completed.push_back(path);
-                    }
+                for path in &ready {
+                    inner.pending_events.remove(path);
                 }
-                cvar.notify_all();
-                inner.wake_handle.clone()
+                inner.in_flight_enrichment = true;
+                ready
             } else {
                 if let Some(next_deadline) = inner.pending_events.values().min().copied() {
                     let wait = next_deadline.saturating_duration_since(now);
@@ -293,6 +411,24 @@ fn file_watcher_worker_loop(shared: Arc<(Mutex<FileWatcherInner>, Condvar)>) {
                 }
                 continue;
             }
+        };
+
+        // Probe canonical path, existence, and file/dir kind off-lock on the worker thread.
+        let enriched: Vec<WatcherEvent> =
+            ready_paths.into_iter().map(probe_watcher_event).collect();
+
+        let wake_to_notify = {
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            inner.in_flight_enrichment = false;
+            if inner.shutdown {
+                cvar.notify_all();
+                break;
+            }
+            for event in enriched {
+                inner.completed.push(event);
+            }
+            cvar.notify_all();
+            inner.wake_handle.clone()
         };
 
         if let Some(handle) = wake_to_notify {
@@ -322,5 +458,132 @@ impl Drop for FileWatcher {
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completed_event_queue_deduplicates_burst_in_o1_and_updates_metadata() {
+        let mut queue = CompletedEventQueue::default();
+        let unique_count = 5_000usize;
+        let paths: Vec<PathBuf> = (0..unique_count)
+            .map(|i| PathBuf::from(format!("/tmp/mdx-burst-{i}.md")))
+            .collect();
+
+        for p in &paths {
+            queue.push(WatcherEvent {
+                path: p.clone(),
+                canonical_path: Some(p.clone()),
+                exists: true,
+                is_dir: false,
+            });
+        }
+        assert_eq!(queue.len(), unique_count);
+
+        // Re-pushing duplicates updates existing entries in O(1) without growing the queue.
+        for p in &paths {
+            queue.push(WatcherEvent {
+                path: p.clone(),
+                canonical_path: None,
+                exists: false,
+                is_dir: false,
+            });
+        }
+        assert_eq!(queue.len(), unique_count);
+
+        let drained = queue.drain();
+        assert!(queue.is_empty());
+        assert_eq!(drained.len(), unique_count);
+        assert!(
+            drained
+                .iter()
+                .all(|e| !e.exists && e.canonical_path.is_none())
+        );
+    }
+
+    #[test]
+    fn probe_watcher_event_reports_existence_kind_and_canonical_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file_path = dir.path().join("note.md");
+        let sub_dir = dir.path().join("sub");
+        let missing_path = dir.path().join("missing.md");
+        std::fs::write(&file_path, "# hi\n").expect("write file");
+        std::fs::create_dir(&sub_dir).expect("create subdir");
+
+        let file_ev = probe_watcher_event(file_path.clone());
+        assert!(file_ev.exists);
+        assert!(!file_ev.is_dir);
+        assert_eq!(
+            file_ev.canonical_path,
+            std::fs::canonicalize(&file_path).ok()
+        );
+
+        let dir_ev = probe_watcher_event(sub_dir.clone());
+        assert!(dir_ev.exists);
+        assert!(dir_ev.is_dir);
+        assert_eq!(dir_ev.canonical_path, std::fs::canonicalize(&sub_dir).ok());
+
+        let missing_ev = probe_watcher_event(missing_path);
+        assert!(!missing_ev.exists);
+        assert!(!missing_ev.is_dir);
+        assert!(missing_ev.canonical_path.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_resolves_symlinked_watch_targets_off_ui_thread() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target_dir = dir.path().join("target_dir");
+        let link_parent = dir.path().join("links");
+        let target_subdir = dir.path().join("target_subdir");
+        std::fs::create_dir(&target_dir).expect("create target_dir");
+        std::fs::create_dir(&link_parent).expect("create link_parent");
+        std::fs::create_dir(&target_subdir).expect("create target_subdir");
+
+        let target_file = target_dir.join("real.md");
+        std::fs::write(&target_file, "# Real\n").expect("write target");
+        let file_symlink = link_parent.join("alias.md");
+        symlink(&target_file, &file_symlink).expect("symlink file");
+
+        let dir_symlink = link_parent.join("dir_alias");
+        symlink(&target_subdir, &dir_symlink).expect("symlink dir");
+
+        let mut watcher = FileWatcher::new();
+        let before_canon = crate::windows::canonicalize_count_on_current_thread();
+
+        let mut desired_dirs = BTreeSet::new();
+        desired_dirs.insert(link_parent.clone());
+        desired_dirs.insert(dir_symlink.clone());
+        let mut uncached_files = BTreeSet::new();
+        uncached_files.insert(file_symlink);
+
+        watcher.sync_watches(desired_dirs, uncached_files, None);
+        assert_eq!(
+            crate::windows::canonicalize_count_on_current_thread(),
+            before_canon,
+            "sync_watches must not canonicalize on the UI thread"
+        );
+        assert!(
+            watcher.wait_synced(Duration::from_secs(3)),
+            "watcher worker should finish syncing symlinked targets"
+        );
+
+        let watched = watcher.watched_dirs();
+        let target_dir_canon = std::fs::canonicalize(&target_dir).expect("canon target_dir");
+        let target_subdir_canon =
+            std::fs::canonicalize(&target_subdir).expect("canon target_subdir");
+        assert!(
+            watched.contains(&target_dir_canon),
+            "worker should resolve uncached symlinked file's canonical parent directory"
+        );
+        assert!(
+            watched.contains(&target_subdir_canon),
+            "worker should resolve symlinked watched directory to its canonical target"
+        );
     }
 }

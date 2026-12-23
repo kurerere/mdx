@@ -15,7 +15,7 @@ use crate::export::{
     ExportWorker, HtmlExportOptions, default_export_file_name, file_path_to_uri,
     render_markdown_to_html_fragment, temp_print_html_path,
 };
-use crate::file_watcher::FileWatcher;
+use crate::file_watcher::{FileWatcher, WatcherEvent};
 use crate::find_replace::MatchLocation;
 use crate::folder_tree::{
     FileDeleteConfirmState, FileNameValidationError, FileTreeContextMenuState,
@@ -881,6 +881,8 @@ pub(crate) struct State {
     pub(crate) recent: Vec<PathBuf>,
     pub(crate) recent_folders: Vec<PathBuf>,
     pub(crate) config_path: Option<PathBuf>,
+    pub(crate) internal_watcher_paths_config: Option<PathBuf>,
+    pub(crate) internal_watcher_paths: Vec<PathBuf>,
     pub(crate) last_persisted_config: Option<settings::PersistedConfig>,
     pub(crate) pending_persisted_config: Option<settings::PersistedConfig>,
     pub(crate) config_writer: settings::ConfigWriter,
@@ -927,6 +929,7 @@ pub(crate) struct State {
     pub(crate) export_worker: ExportWorker,
     pub(crate) image_save_worker: ImageSaveWorker,
     pub(crate) image_loader: crate::image_loader::ImageLoader,
+    pub(crate) mermaid_worker: crate::mermaid::MermaidWorker,
     pub(crate) session_worker: SessionRecoveryWorker,
     pub(crate) startup_restore_worker: StartupRestoreWorker,
     pub(crate) startup_restore: Option<StartupRestoreState>,
@@ -2285,6 +2288,8 @@ impl Default for State {
             recent: Vec::new(),
             recent_folders: Vec::new(),
             config_path: None,
+            internal_watcher_paths_config: None,
+            internal_watcher_paths: Vec::new(),
             last_persisted_config: None,
             pending_persisted_config: None,
             config_writer: settings::ConfigWriter::new(),
@@ -2331,6 +2336,7 @@ impl Default for State {
             export_worker: ExportWorker::new(),
             image_save_worker: ImageSaveWorker::new(),
             image_loader: crate::image_loader::ImageLoader::new(),
+            mermaid_worker: crate::mermaid::MermaidWorker::new(),
             session_worker: SessionRecoveryWorker::new(),
             startup_restore_worker: StartupRestoreWorker::new(),
             startup_restore: None,
@@ -2777,13 +2783,34 @@ impl State {
         }
     }
 
+    pub(crate) fn set_config_path(&mut self, path: Option<PathBuf>) {
+        self.config_path = path.clone();
+        self.internal_watcher_paths_config = path.clone();
+        self.internal_watcher_paths.clear();
+        let Some(cfg_path) = path.as_deref() else {
+            return;
+        };
+        for p in [
+            cfg_path.to_path_buf(),
+            session::session_manifest_path(cfg_path),
+            session::recovery_dir_path(cfg_path),
+        ] {
+            if let Some(canon) = canonicalize_or_parent(&p)
+                && canon != p
+            {
+                self.internal_watcher_paths.push(canon);
+            }
+            self.internal_watcher_paths.push(p);
+        }
+    }
+
     pub(crate) fn apply_loaded_config(
         &mut self,
         path: PathBuf,
         outcome: settings::ConfigLoadOutcome,
         tx: Option<&mut Tx>,
     ) {
-        self.config_path = Some(path.clone());
+        self.set_config_path(Some(path.clone()));
         self.window_config_save_at = None;
         self.pending_persisted_config = None;
         let cfg = match outcome {
@@ -3795,29 +3822,28 @@ impl State {
 
     pub(crate) fn reconcile_file_watcher(&mut self) {
         let mut desired: BTreeSet<PathBuf> = BTreeSet::new();
-        let collect_tab_parents = |tabs: &[Tab], out: &mut BTreeSet<PathBuf>| {
-            for tab in tabs {
-                let Some(doc) = tab.as_document() else {
-                    continue;
-                };
-                let Some(path) = doc.path() else {
-                    continue;
-                };
-                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    out.insert(parent.to_path_buf());
-                }
-                if let Some(canon) = doc.canonical_path() {
-                    if let Some(parent) = canon.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let mut uncached_files: BTreeSet<PathBuf> = BTreeSet::new();
+        let collect_tab_parents =
+            |tabs: &[Tab], out: &mut BTreeSet<PathBuf>, uncached: &mut BTreeSet<PathBuf>| {
+                for tab in tabs {
+                    let Some(doc) = tab.as_document() else {
+                        continue;
+                    };
+                    let Some(path) = doc.path() else {
+                        continue;
+                    };
+                    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                         out.insert(parent.to_path_buf());
                     }
-                } else if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
-                    && let Some(canon) = crate::windows::canonicalize_path(path)
-                    && let Some(parent) = canon.parent().filter(|p| !p.as_os_str().is_empty())
-                {
-                    out.insert(parent.to_path_buf());
+                    if let Some(canon) = doc.canonical_path() {
+                        if let Some(parent) = canon.parent().filter(|p| !p.as_os_str().is_empty()) {
+                            out.insert(parent.to_path_buf());
+                        }
+                    } else {
+                        uncached.insert(path.to_path_buf());
+                    }
                 }
-            }
-        };
+            };
         let collect_folder_dirs = |sidebar_open: bool,
                                    sidebar_mode: SidebarMode,
                                    tree: &FolderTreeState,
@@ -3828,13 +3854,19 @@ impl State {
             if let Some(root) = &tree.root {
                 out.insert(root.clone());
             }
+            if let Some(root_canon) = &tree.root_canonical {
+                out.insert(root_canon.clone());
+            }
             for dir in &tree.expanded {
                 out.insert(dir.clone());
+                if let Some(dir_canon) = tree.dir_canonical(dir) {
+                    out.insert(dir_canon.to_path_buf());
+                }
             }
         };
 
         if self.is_window_open(&self.loaded_window) {
-            collect_tab_parents(&self.tabs, &mut desired);
+            collect_tab_parents(&self.tabs, &mut desired, &mut uncached_files);
             collect_folder_dirs(
                 self.sidebar_open,
                 self.sidebar_mode,
@@ -3846,7 +3878,7 @@ impl State {
             if !self.is_window_open(key) {
                 continue;
             }
-            collect_tab_parents(&slot.tabs, &mut desired);
+            collect_tab_parents(&slot.tabs, &mut desired, &mut uncached_files);
             collect_folder_dirs(
                 slot.sidebar_open,
                 self.sidebar_mode,
@@ -3856,54 +3888,52 @@ impl State {
         }
 
         self.file_watcher
-            .sync_watches(desired, self.primary_handle.clone());
+            .sync_watches(desired, uncached_files, self.primary_handle.clone());
     }
 
     pub(crate) fn check_document_freshness_for_paths(
         &mut self,
-        paths: &[PathBuf],
+        events: &[WatcherEvent],
         tx: &mut Tx,
     ) -> bool {
-        if paths.is_empty() {
+        if events.is_empty() {
             return false;
         }
-        let changed_canonicals: Vec<Option<PathBuf>> = paths
-            .iter()
-            .map(|p| crate::windows::canonicalize_path(p))
-            .collect();
+        let mut changed_raw: HashSet<&Path> = HashSet::with_capacity(events.len());
+        let mut changed_canon: HashSet<&Path> = HashSet::new();
+        for event in events {
+            let raw = event.path.as_path();
+            changed_raw.insert(raw);
+            if let Some(canon) = event.canonical_path.as_deref()
+                && canon != raw
+            {
+                changed_canon.insert(canon);
+            }
+        }
         let wake_handle = self.primary_handle.clone();
         let mut jobs: Vec<DocumentIoJob> = Vec::new();
         let mut seen_tabs: HashSet<u64> = HashSet::new();
 
         let matches_doc = |doc: &OpenDocument, doc_path: &Path| -> bool {
             let doc_parent = doc_path.parent();
-            let doc_canon = doc.canonical_path().map(Path::to_path_buf).or_else(|| {
-                if std::fs::symlink_metadata(doc_path).is_ok_and(|m| m.file_type().is_symlink()) {
-                    crate::windows::canonicalize_path(doc_path)
-                } else {
-                    None
-                }
-            });
-            let doc_canon_parent = doc_canon.as_deref().and_then(Path::parent);
-
-            for (changed, changed_canon) in paths.iter().zip(changed_canonicals.iter()) {
-                if changed == doc_path || doc_parent == Some(changed.as_path()) {
-                    return true;
-                }
-                if let Some(dc) = doc_canon.as_deref() {
-                    if changed == dc || doc_canon_parent == Some(changed.as_path()) {
-                        return true;
-                    }
-                    if let Some(cc) = changed_canon.as_deref()
-                        && (cc == dc || doc_canon_parent == Some(cc))
-                    {
-                        return true;
-                    }
-                } else if let Some(cc) = changed_canon.as_deref()
-                    && (cc == doc_path || doc_parent == Some(cc))
+            if changed_raw.contains(doc_path)
+                || doc_parent.is_some_and(|parent| changed_raw.contains(parent))
+            {
+                return true;
+            }
+            if let Some(dc) = doc.canonical_path() {
+                let doc_canon_parent = dc.parent();
+                if changed_raw.contains(dc)
+                    || doc_canon_parent.is_some_and(|parent| changed_raw.contains(parent))
+                    || changed_canon.contains(dc)
+                    || doc_canon_parent.is_some_and(|parent| changed_canon.contains(parent))
                 {
                     return true;
                 }
+            } else if changed_canon.contains(doc_path)
+                || doc_parent.is_some_and(|parent| changed_canon.contains(parent))
+            {
+                return true;
             }
             false
         };
@@ -3952,32 +3982,31 @@ impl State {
     }
 
     pub(crate) fn apply_file_watcher_events(&mut self, tx: &mut Tx) -> bool {
-        let paths = self.file_watcher.drain_events();
-        if paths.is_empty() {
+        let events = self.file_watcher.drain_events();
+        if events.is_empty() {
             return false;
         }
-        let freshness_enqueued = self.check_document_freshness_for_paths(&paths, tx);
+        let freshness_enqueued = self.check_document_freshness_for_paths(&events, tx);
 
         let mut folder_refreshed = false;
         if self.sidebar_mode == SidebarMode::Files {
-            let mut internal_paths: Vec<PathBuf> = Vec::new();
-            if let Some(cfg_path) = self.config_path.as_deref() {
-                for p in [
-                    cfg_path.to_path_buf(),
-                    session::session_manifest_path(cfg_path),
-                    session::recovery_dir_path(cfg_path),
-                ] {
-                    if let Some(canon) = crate::windows::canonicalize_path(&p)
-                        && canon != p
-                    {
-                        internal_paths.push(canon);
-                    }
-                    internal_paths.push(p);
-                }
-            }
+            let fallback_internal: Vec<PathBuf>;
+            let internal_paths: &[PathBuf] =
+                if self.internal_watcher_paths_config == self.config_path {
+                    &self.internal_watcher_paths
+                } else if let Some(cfg_path) = self.config_path.as_deref() {
+                    fallback_internal = vec![
+                        cfg_path.to_path_buf(),
+                        session::session_manifest_path(cfg_path),
+                        session::recovery_dir_path(cfg_path),
+                    ];
+                    &fallback_internal
+                } else {
+                    &[]
+                };
             let dir_needs_refresh =
                 |tree: &FolderTreeState, dir: &Path, dir_canon: Option<&Path>| -> bool {
-                    folder_dir_needs_refresh(tree, dir, dir_canon, &paths, &internal_paths)
+                    folder_dir_needs_refresh(tree, dir, dir_canon, &events, internal_paths)
                 };
 
             let mut windows_to_refresh: Vec<String> = Vec::new();
@@ -3988,11 +4017,9 @@ impl State {
                     .root
                     .as_deref()
                     .is_some_and(|r| dir_needs_refresh(&self.folder_tree, r, root_canon));
-                let expanded_match = self
-                    .folder_tree
-                    .expanded
-                    .iter()
-                    .any(|d| dir_needs_refresh(&self.folder_tree, d, None));
+                let expanded_match = self.folder_tree.expanded.iter().any(|d| {
+                    dir_needs_refresh(&self.folder_tree, d, self.folder_tree.dir_canonical(d))
+                });
                 if root_match || expanded_match {
                     windows_to_refresh.push(self.loaded_window.clone());
                 }
@@ -4007,11 +4034,9 @@ impl State {
                     .root
                     .as_deref()
                     .is_some_and(|r| dir_needs_refresh(&slot.folder_tree, r, root_canon));
-                let expanded_match = slot
-                    .folder_tree
-                    .expanded
-                    .iter()
-                    .any(|d| dir_needs_refresh(&slot.folder_tree, d, None));
+                let expanded_match = slot.folder_tree.expanded.iter().any(|d| {
+                    dir_needs_refresh(&slot.folder_tree, d, slot.folder_tree.dir_canonical(d))
+                });
                 if root_match || expanded_match {
                     windows_to_refresh.push(key.clone());
                 }
@@ -5657,6 +5682,10 @@ impl State {
             }
         }
         true
+    }
+
+    pub(crate) fn apply_completed_mermaid_renders(&mut self) -> bool {
+        !self.mermaid_worker.apply_completed().is_empty()
     }
 
     pub(crate) fn apply_completed_dirty_reconciles(&mut self) -> bool {
@@ -9592,6 +9621,10 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.primary_handle.is_none() && s.image_loader.has_pending_or_in_flight() {
         tx.wake_after(Duration::from_millis(16));
     }
+    let mermaid_render_changed = s.apply_completed_mermaid_renders();
+    if s.primary_handle.is_none() && s.mermaid_worker.has_pending_or_in_flight() {
+        tx.wake_after(Duration::from_millis(16));
+    }
     let folder_scan_changed = s.apply_completed_folder_scans();
     if s.primary_handle.is_none() && s.folder_scan_worker.has_pending_or_in_flight() {
         tx.wake_after(Duration::from_millis(16));
@@ -9627,6 +9660,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         || export_changed
         || image_save_changed
         || image_load_changed
+        || mermaid_render_changed
         || folder_scan_changed
         || file_tree_op_changed
         || workspace_search_changed
@@ -9641,6 +9675,16 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         || split_preview_changed
         || default_editor_changed
         || updater_changed
+}
+
+fn canonicalize_or_parent(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty())?;
+    let name = path.file_name()?;
+    let parent_canon = std::fs::canonicalize(parent).ok()?;
+    Some(parent_canon.join(name))
 }
 
 fn is_mdx_temp_file(path: &Path) -> bool {
@@ -9659,52 +9703,433 @@ fn folder_dir_needs_refresh(
     tree: &FolderTreeState,
     dir: &Path,
     dir_canon: Option<&Path>,
-    paths: &[PathBuf],
+    events: &[WatcherEvent],
     internal_paths: &[PathBuf],
 ) -> bool {
-    for p in paths {
-        let is_dir_self = p == dir || dir_canon.is_some_and(|dc| p == dc);
-        let is_direct_child =
-            p.parent() == Some(dir) || dir_canon.is_some_and(|dc| p.parent() == Some(dc));
-        if !is_dir_self && !is_direct_child {
-            continue;
-        }
+    let loaded = tree.loaded_dir(dir);
+    let dir_canon = dir_canon.filter(|dc| *dc != dir);
+    for event in events {
+        let p = event.path.as_path();
+        let p_canon = event.canonical_path.as_deref().filter(|pc| *pc != p);
+        let is_dir_self = p == dir
+            || dir_canon.is_some_and(|dc| p == dc)
+            || p_canon.is_some_and(|pc| pc == dir || dir_canon.is_some_and(|dc| pc == dc));
         if is_dir_self {
             return true;
         }
-        if is_mdx_temp_file(p) {
+        let p_parent = p.parent();
+        let raw_is_child =
+            p_parent == Some(dir) || dir_canon.is_some_and(|dc| p_parent == Some(dc));
+        if !raw_is_child {
+            let canon_is_child = p_canon.and_then(Path::parent).is_some_and(|pc_parent| {
+                pc_parent == dir || dir_canon.is_some_and(|dc| pc_parent == dc)
+            });
+            if !canon_is_child {
+                continue;
+            }
+        }
+        if is_mdx_temp_file(p) || p_canon.is_some_and(is_mdx_temp_file) {
             continue;
         }
-        if internal_paths.iter().any(|internal| p == internal) {
+        if internal_paths.iter().any(|internal| {
+            p == internal.as_path() || p_canon.is_some_and(|pc| pc == internal.as_path())
+        }) {
             continue;
         }
-        let Some(crate::folder_tree::DirScanState::Loaded(entries)) = tree.entries.get(dir) else {
+        let Some(loaded) = loaded else {
             return true;
         };
-        let existing = p.file_name().and_then(|name| {
-            entries
-                .iter()
-                .find(|entry| entry.path.file_name() == Some(name))
-        });
-        match (existing, std::fs::symlink_metadata(p)) {
+        let file_name = if raw_is_child {
+            p.file_name()
+        } else {
+            p_canon.and_then(Path::file_name)
+        };
+        let existing = file_name.and_then(|name| loaded.find_by_file_name(name));
+        match (existing, event.exists) {
             // New entry appeared on disk that is not in the cached listing.
-            (None, Ok(_)) => return true,
+            (None, true) => return true,
             // Transient file created and already removed/renamed before debounce flushed.
-            (None, Err(_)) => {}
+            (None, false) => {}
             // Previously listed entry was removed or renamed away.
-            (Some(_), Err(_)) => return true,
+            (Some(_), false) => return true,
             // Existing entry still exists: only rescan if its file/dir kind changed.
-            (Some(entry), Ok(sym_meta)) => {
-                let current_is_dir = if sym_meta.file_type().is_symlink() {
-                    std::fs::metadata(p).is_ok_and(|m| m.is_dir())
-                } else {
-                    sym_meta.is_dir()
-                };
-                if current_is_dir != entry.is_dir {
+            (Some(entry), true) => {
+                if event.is_dir != entry.is_dir {
                     return true;
                 }
             }
         }
     }
     false
+}
+
+#[cfg(test)]
+mod watcher_tests {
+    use super::*;
+    use crate::folder_tree::DirEntry;
+    use std::time::Instant;
+
+    fn make_entry(dir: &Path, name: &str, is_dir: bool) -> DirEntry {
+        let path = dir.join(name);
+        DirEntry {
+            name: name.to_owned(),
+            path,
+            canonical_path: None,
+            is_dir,
+            is_hidden: name.starts_with('.'),
+            is_markdown: !is_dir && crate::folder_tree::is_markdown_file(Path::new(name)),
+            is_symlink_cycle: false,
+        }
+    }
+
+    #[test]
+    fn folder_dir_needs_refresh_uses_pre_probed_metadata_without_disk_probes() {
+        // Use a synthetic path that does not exist on disk to guarantee
+        // folder_dir_needs_refresh relies solely on pre-probed WatcherEvent fields.
+        let dir = PathBuf::from("/nonexistent-mdx-virtual-root/workspace");
+        let mut tree = FolderTreeState::default();
+        tree.set_root(dir.clone(), true);
+        let entries = vec![
+            make_entry(&dir, "existing.md", false),
+            make_entry(&dir, "sub", true),
+        ];
+        assert!(tree.apply_scan_result(dir.clone(), None, tree.scan_gen, Ok(entries)));
+
+        // 1. Newly added file -> needs refresh.
+        let added = vec![WatcherEvent {
+            path: dir.join("added.md"),
+            canonical_path: None,
+            exists: true,
+            is_dir: false,
+        }];
+        assert!(folder_dir_needs_refresh(&tree, &dir, None, &added, &[]));
+
+        // 2. Removed previously-listed file -> needs refresh.
+        let removed = vec![WatcherEvent {
+            path: dir.join("existing.md"),
+            canonical_path: None,
+            exists: false,
+            is_dir: false,
+        }];
+        assert!(folder_dir_needs_refresh(&tree, &dir, None, &removed, &[]));
+
+        // 3. Transient file that vanished before debounce flushed -> no refresh.
+        let transient = vec![WatcherEvent {
+            path: dir.join("transient.tmp"),
+            canonical_path: None,
+            exists: false,
+            is_dir: false,
+        }];
+        assert!(!folder_dir_needs_refresh(
+            &tree,
+            &dir,
+            None,
+            &transient,
+            &[]
+        ));
+
+        // 4. Existing file modified in place (same kind) -> no refresh.
+        let modified = vec![WatcherEvent {
+            path: dir.join("existing.md"),
+            canonical_path: None,
+            exists: true,
+            is_dir: false,
+        }];
+        assert!(!folder_dir_needs_refresh(&tree, &dir, None, &modified, &[]));
+
+        // 5. File-to-directory kind transition -> needs refresh.
+        let file_to_dir = vec![WatcherEvent {
+            path: dir.join("existing.md"),
+            canonical_path: None,
+            exists: true,
+            is_dir: true,
+        }];
+        assert!(folder_dir_needs_refresh(
+            &tree,
+            &dir,
+            None,
+            &file_to_dir,
+            &[]
+        ));
+
+        // 6. Directory-to-file kind transition -> needs refresh.
+        let dir_to_file = vec![WatcherEvent {
+            path: dir.join("sub"),
+            canonical_path: None,
+            exists: true,
+            is_dir: false,
+        }];
+        assert!(folder_dir_needs_refresh(
+            &tree,
+            &dir,
+            None,
+            &dir_to_file,
+            &[]
+        ));
+
+        // 7. Temp files and internal config/session paths are ignored.
+        let temp_and_internal = vec![
+            WatcherEvent {
+                path: dir.join(".mdx-save-123.tmp"),
+                canonical_path: None,
+                exists: true,
+                is_dir: false,
+            },
+            WatcherEvent {
+                path: dir.join("config.json"),
+                canonical_path: None,
+                exists: true,
+                is_dir: false,
+            },
+        ];
+        assert!(!folder_dir_needs_refresh(
+            &tree,
+            &dir,
+            None,
+            &temp_and_internal,
+            &[dir.join("config.json")]
+        ));
+    }
+
+    #[test]
+    fn watcher_ui_handlers_perform_zero_canonicalizations_on_ui_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        let doc_path = dir.path().join("doc.md");
+        std::fs::write(&doc_path, "# Doc\n").expect("write doc");
+
+        let mut state = State::default();
+        state.apply_loaded_config(cfg_path, settings::ConfigLoadOutcome::Missing, None);
+        state.open_folder(dir.path());
+        state.folder_scan_worker.flush();
+        let _ = state.apply_completed_folder_scans();
+        load_file(&mut state, &doc_path);
+        state.sidebar_open = true;
+        state.sidebar_mode = SidebarMode::Files;
+
+        let event = crate::file_watcher::probe_watcher_event(doc_path.clone());
+        let before = crate::windows::canonicalize_count_on_current_thread();
+        let mut tx = Tx::default();
+
+        state.reconcile_file_watcher();
+        assert!(state.check_document_freshness_for_paths(std::slice::from_ref(&event), &mut tx));
+
+        state.file_watcher.push_completed_for_test([event]);
+        assert!(state.apply_file_watcher_events(&mut tx));
+
+        let after = crate::windows::canonicalize_count_on_current_thread();
+        assert_eq!(
+            after - before,
+            0,
+            "reconcile_file_watcher, check_document_freshness_for_paths, and apply_file_watcher_events must perform zero UI-thread canonicalizations"
+        );
+    }
+
+    #[test]
+    fn check_document_freshness_matches_direct_parent_and_symlink_aliases() {
+        let dir = PathBuf::from("/virtual/docs");
+        let canon_dir = PathBuf::from("/virtual/real-docs");
+        let raw_doc = dir.join("alias.md");
+        let canon_doc = canon_dir.join("real.md");
+
+        let mut state = State::default();
+        let doc = OpenDocument::file_with_canonical_path(
+            "# Hi\n".to_owned(),
+            raw_doc.clone(),
+            Some(canon_doc.clone()),
+            1.0,
+        );
+        state.tabs = vec![Tab::document(1, doc)];
+        state.active = 0;
+
+        let mut tx = Tx::default();
+        // Direct raw path match.
+        assert!(state.check_document_freshness_for_paths(
+            &[WatcherEvent {
+                path: raw_doc.clone(),
+                canonical_path: None,
+                exists: true,
+                is_dir: false,
+            }],
+            &mut tx
+        ));
+        // Direct canonical path match.
+        assert!(state.check_document_freshness_for_paths(
+            &[WatcherEvent {
+                path: canon_doc.clone(),
+                canonical_path: Some(canon_doc.clone()),
+                exists: true,
+                is_dir: false,
+            }],
+            &mut tx
+        ));
+        // Parent directory match (canonical parent).
+        assert!(state.check_document_freshness_for_paths(
+            &[WatcherEvent {
+                path: canon_dir.clone(),
+                canonical_path: Some(canon_dir.clone()),
+                exists: true,
+                is_dir: true,
+            }],
+            &mut tx
+        ));
+        // Unrelated file does not match.
+        assert!(!state.check_document_freshness_for_paths(
+            &[WatcherEvent {
+                path: dir.join("other.md"),
+                canonical_path: Some(canon_dir.join("other.md")),
+                exists: true,
+                is_dir: false,
+            }],
+            &mut tx
+        ));
+    }
+
+    #[test]
+    fn benchmark_watcher_500_path_burst_ui_thread_latency() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let sub1 = root.join("sub1");
+        let sub2 = root.join("sub2");
+        std::fs::create_dir(&sub1).expect("create sub1");
+        std::fs::create_dir(&sub2).expect("create sub2");
+
+        let mut root_entries = vec![
+            make_entry(&root, "sub1", true),
+            make_entry(&root, "sub2", true),
+        ];
+        let mut sub1_entries = Vec::with_capacity(250);
+        let mut sub2_entries = Vec::with_capacity(250);
+        let mut events = Vec::with_capacity(500);
+
+        for i in 0..250 {
+            let name1 = format!("file_{i:03}.md");
+            let p1 = sub1.join(&name1);
+            std::fs::write(&p1, "# doc\n").expect("write sub1 file");
+            sub1_entries.push(make_entry(&sub1, &name1, false));
+            events.push(crate::file_watcher::probe_watcher_event(p1));
+
+            let name2 = format!("note_{i:03}.md");
+            let p2 = sub2.join(&name2);
+            std::fs::write(&p2, "# note\n").expect("write sub2 file");
+            sub2_entries.push(make_entry(&sub2, &name2, false));
+            events.push(crate::file_watcher::probe_watcher_event(p2));
+        }
+        root_entries.push(make_entry(&root, "README.md", false));
+        let readme_path = root.join("README.md");
+        std::fs::write(&readme_path, "# Root\n").expect("write readme");
+
+        let mut state = State::default();
+        state.apply_loaded_config(
+            root.join("config.json"),
+            settings::ConfigLoadOutcome::Missing,
+            None,
+        );
+        state.sidebar_open = true;
+        state.sidebar_mode = SidebarMode::Files;
+        state.folder_tree.set_root(root.clone(), true);
+        let scan_gen = state.folder_tree.scan_gen;
+        let root_canon = std::fs::canonicalize(&root).ok();
+        assert!(state.folder_tree.apply_scan_result(
+            root.clone(),
+            root_canon,
+            scan_gen,
+            Ok(root_entries)
+        ));
+        state.folder_tree.expanded.insert(sub1.clone());
+        state.folder_tree.expanded.insert(sub2.clone());
+        assert!(state.folder_tree.apply_scan_result(
+            sub1.clone(),
+            std::fs::canonicalize(&sub1).ok(),
+            scan_gen,
+            Ok(sub1_entries)
+        ));
+        assert!(state.folder_tree.apply_scan_result(
+            sub2.clone(),
+            std::fs::canonicalize(&sub2).ok(),
+            scan_gen,
+            Ok(sub2_entries)
+        ));
+
+        // Open 10 tabs.
+        state.tabs.clear();
+        for i in 0..10u64 {
+            let p = sub1.join(format!("file_{i:03}.md"));
+            let canon = std::fs::canonicalize(&p).ok();
+            let doc = OpenDocument::file_with_canonical_path("# doc\n".to_owned(), p, canon, 1.0);
+            state.tabs.push(Tab::document(i + 1, doc));
+        }
+        state.active = 0;
+
+        // Warm up doc_io_worker so we measure steady-state UI-thread handler latency
+        // rather than one-time background thread creation.
+        let mut tx = Tx::default();
+        let warmup = crate::file_watcher::probe_watcher_event(sub1.join("file_000.md"));
+        state.file_watcher.push_completed_for_test([warmup]);
+        let _ = state.apply_file_watcher_events(&mut tx);
+        state.doc_io_worker.flush();
+        let _ = state.apply_completed_document_io(&mut tx);
+
+        // Baseline: simulate pre-change UI-thread work (per-path canonicalize, internal path
+        // canonicalize, O(P * E) linear entry scan, and per-child symlink_metadata).
+        let raw_paths: Vec<PathBuf> = events.iter().map(|e| e.path.clone()).collect();
+        let cfg_path = root.join("config.json");
+        let baseline_start = Instant::now();
+        {
+            let _changed_canonicals: Vec<Option<PathBuf>> = raw_paths
+                .iter()
+                .map(|p| std::fs::canonicalize(p).ok())
+                .collect();
+            let mut internal_paths = Vec::new();
+            for p in [
+                cfg_path.clone(),
+                session::session_manifest_path(&cfg_path),
+                session::recovery_dir_path(&cfg_path),
+            ] {
+                if let Ok(canon) = std::fs::canonicalize(&p)
+                    && canon != p
+                {
+                    internal_paths.push(canon);
+                }
+                internal_paths.push(p);
+            }
+            for dir in [&root, &sub1, &sub2] {
+                let loaded = state.folder_tree.loaded_dir(dir).expect("loaded dir");
+                for p in &raw_paths {
+                    if p.parent() != Some(dir.as_path()) {
+                        continue;
+                    }
+                    let existing = p.file_name().and_then(|name| {
+                        loaded
+                            .entries
+                            .iter()
+                            .find(|entry| entry.path.file_name() == Some(name))
+                    });
+                    if let (Some(entry), Ok(sym_meta)) = (existing, std::fs::symlink_metadata(p)) {
+                        let _ = sym_meta.is_dir() != entry.is_dir;
+                    }
+                }
+            }
+        }
+        let baseline_elapsed = baseline_start.elapsed();
+
+        let before_canon = crate::windows::canonicalize_count_on_current_thread();
+        state.file_watcher.push_completed_for_test(events);
+
+        let start = Instant::now();
+        let changed = state.apply_file_watcher_events(&mut tx);
+        let elapsed = start.elapsed();
+
+        assert!(changed);
+        assert_eq!(
+            crate::windows::canonicalize_count_on_current_thread() - before_canon,
+            0
+        );
+        eprintln!(
+            "[bench] 500-path burst (2 expanded dirs, 10 tabs): before={:?}, after={:?}, speedup={:.1}x",
+            baseline_elapsed,
+            elapsed,
+            baseline_elapsed.as_secs_f64() / elapsed.as_secs_f64().max(1e-9)
+        );
+    }
 }

@@ -613,6 +613,65 @@ impl FindReplaceState {
             .collect()
     }
 
+    pub(crate) fn table_ranges_for_rows(
+        &self,
+        block_id: u64,
+        start_r: usize,
+        end_r: usize,
+        extra_r: Option<usize>,
+    ) -> Vec<(usize, usize, usize, usize, bool)> {
+        if !self.open || self.matches.is_empty() {
+            return Vec::new();
+        }
+        let Some(entry) = self.block_index.get(&block_id) else {
+            return Vec::new();
+        };
+        let base = entry.range.start;
+        let slice = &self.matches[entry.range.clone()];
+        let mut out = Vec::new();
+        let mut push_range = |from_r: usize, to_r: usize| {
+            if from_r >= to_r {
+                return;
+            }
+            let start_off = slice.partition_point(|loc| match loc {
+                MatchLocation::TableCell { row, .. } => *row < from_r,
+                _ => false,
+            });
+            for (offset, loc) in slice[start_off..].iter().enumerate() {
+                let MatchLocation::TableCell {
+                    row, col, range, ..
+                } = loc
+                else {
+                    continue;
+                };
+                if *row >= to_r {
+                    break;
+                }
+                out.push((
+                    *row,
+                    *col,
+                    range.start,
+                    range.end,
+                    base + start_off + offset == self.current,
+                ));
+            }
+        };
+        push_range(0, 1);
+        if let Some(ar) = extra_r
+            && ar > 0
+            && ar < start_r
+        {
+            push_range(ar, ar + 1);
+        }
+        push_range(start_r.max(1), end_r);
+        if let Some(ar) = extra_r
+            && ar >= end_r
+        {
+            push_range(ar, ar + 1);
+        }
+        out
+    }
+
     pub(crate) fn html_is_active_match(&self, block_id: u64) -> bool {
         self.open
             && matches!(

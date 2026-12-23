@@ -26,6 +26,7 @@ const MIN_COL_WIDTH: f32 = 72.0;
 const COMFORT_PROSE_MIN_WIDTH: f32 = 220.0;
 const MAX_COL_MIN_WIDTH: f32 = 520.0;
 const SCROLLBAR_TRAY_H: f32 = 12.0;
+pub(crate) const TABLE_VIRTUALIZE_MIN_BODY_ROWS: usize = 40;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum TableAlign {
@@ -99,12 +100,30 @@ std::thread_local! {
     static RENDER_CELL_WRAP_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CACHED_METRICS_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TABLE_STATE_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ROW_LAYOUT_CALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static COL_LAYOUT_CALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 pub(crate) fn reset_table_clone_counters() {
     CACHED_METRICS_CLONES.with(|c| c.set(0));
     TABLE_STATE_CLONES.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn reset_table_layout_callback_counters() {
+    ROW_LAYOUT_CALLBACKS.with(|c| c.set(0));
+    COL_LAYOUT_CALLBACKS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn table_row_layout_callbacks() -> usize {
+    ROW_LAYOUT_CALLBACKS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn table_col_layout_callbacks() -> usize {
+    COL_LAYOUT_CALLBACKS.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
@@ -431,6 +450,8 @@ pub(crate) struct TableEditState {
     pub(crate) rows: Vec<Vec<TextEdit>>,
     pub(crate) active_cell: (usize, usize),
     pub(crate) row_revs: Vec<u64>,
+    pub(crate) row_ids: Vec<u64>,
+    next_row_id: u64,
     committed_header_label_rev: std::cell::Cell<u64>,
     dirty_cells: std::cell::RefCell<Vec<(usize, usize)>>,
     cached_metrics: std::cell::RefCell<Option<CachedTableMetrics>>,
@@ -447,6 +468,8 @@ impl Clone for TableEditState {
             rows: self.rows.clone(),
             active_cell: self.active_cell,
             row_revs: self.row_revs.clone(),
+            row_ids: self.row_ids.clone(),
+            next_row_id: self.next_row_id,
             committed_header_label_rev: std::cell::Cell::new(self.row_rev(0)),
             dirty_cells: std::cell::RefCell::new(Vec::new()),
             cached_metrics: std::cell::RefCell::new(None),
@@ -666,7 +689,9 @@ pub(crate) fn parse_gfm_table(raw: &str) -> Option<TableEditState> {
         rows.push(cells);
     }
 
-    let row_revs = vec![0; 1 + rows.len()];
+    let total = 1 + rows.len();
+    let row_revs = vec![0; total];
+    let row_ids: Vec<u64> = (0..total as u64).collect();
     let committed_header_label_rev = row_revs.first().copied().unwrap_or(0);
     Some(TableEditState {
         alignments,
@@ -674,6 +699,8 @@ pub(crate) fn parse_gfm_table(raw: &str) -> Option<TableEditState> {
         rows,
         active_cell: (0, 0),
         row_revs,
+        row_ids,
+        next_row_id: total as u64,
         committed_header_label_rev: std::cell::Cell::new(committed_header_label_rev),
         dirty_cells: std::cell::RefCell::new(Vec::new()),
         cached_metrics: std::cell::RefCell::new(None),
@@ -777,11 +804,19 @@ impl TableEditState {
             rows: vec![vec![new_cell_edit("", false), new_cell_edit("", false)]],
             active_cell: (0, 0),
             row_revs: vec![0; 2],
+            row_ids: vec![0, 1],
+            next_row_id: 2,
             committed_header_label_rev: std::cell::Cell::new(0),
             dirty_cells: std::cell::RefCell::new(Vec::new()),
             cached_metrics: std::cell::RefCell::new(None),
             cached_heights: std::cell::RefCell::new(None),
         }
+    }
+
+    fn alloc_row_id(&mut self) -> u64 {
+        let id = self.next_row_id;
+        self.next_row_id = self.next_row_id.wrapping_add(1).max(1);
+        id
     }
 
     pub(crate) fn from_grid(mut grid: Vec<Vec<TextEdit>>) -> Option<Self> {
@@ -801,13 +836,18 @@ impl TableEditState {
             }
         }
         let headers = grid.remove(0);
-        let row_revs = vec![0; 1 + grid.len()];
+        let total_rows = 1 + grid.len();
+        let row_revs = vec![0; total_rows];
+        let row_ids: Vec<u64> = (0..total_rows as u64).collect();
+        let next_row_id = total_rows as u64;
         Some(Self {
             alignments: vec![TableAlign::None; cols],
             headers,
             rows: grid,
             active_cell: (0, 0),
             row_revs,
+            row_ids,
+            next_row_id,
             committed_header_label_rev: std::cell::Cell::new(0),
             dirty_cells: std::cell::RefCell::new(Vec::new()),
             cached_metrics: std::cell::RefCell::new(None),
@@ -820,6 +860,14 @@ impl TableEditState {
         if self.row_revs.len() != total {
             self.row_revs.resize(total, 0);
         }
+        if self.row_ids.len() < total {
+            while self.row_ids.len() < total {
+                let id = self.alloc_row_id();
+                self.row_ids.push(id);
+            }
+        } else if self.row_ids.len() > total {
+            self.row_ids.truncate(total);
+        }
     }
 
     fn bump_row_revs_from(&mut self, start_r: usize) {
@@ -831,6 +879,102 @@ impl TableEditState {
 
     pub(crate) fn row_rev(&self, r: usize) -> u64 {
         self.row_revs.get(r).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn row_id(&self, r: usize) -> u64 {
+        self.row_ids.get(r).copied().unwrap_or(r as u64)
+    }
+
+    pub(crate) fn row_index_by_id(&self, row_id: u64, hint: usize) -> Option<usize> {
+        if row_id == 0 {
+            return Some(0);
+        }
+        if self.row_ids.get(hint) == Some(&row_id) && hint < self.total_rows() {
+            return Some(hint);
+        }
+        self.row_ids
+            .iter()
+            .position(|&id| id == row_id)
+            .filter(|&idx| idx < self.total_rows())
+    }
+
+    pub(crate) fn ensure_row_heights(&self, scale: f32, prose_w: f32) {
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let cols = self.col_count().max(1);
+        let total_rows = self.total_rows();
+        let scale_bits = scale.to_bits();
+        let col_w =
+            ((prose_w - 2.0 - cols.saturating_sub(1) as f32) / cols as f32 - 24.0).max(48.0);
+        let cell_font = 13.5 * scale;
+        let cell_lh = 21.0 * scale;
+        let min_row_h = cell_lh + 16.0;
+        let row_height = |cells: &[TextEdit]| -> f32 {
+            let max_lines = cells
+                .iter()
+                .map(|c| crate::doc_store::estimate_wrapped_lines(&c.text, cell_font, col_w))
+                .max()
+                .unwrap_or(1);
+            (max_lines as f32 * cell_lh + 16.0).max(min_row_h)
+        };
+
+        let mut cache_guard = self.cached_heights.borrow_mut();
+        if let Some(cached) = cache_guard.as_mut()
+            && cached.scale_bits == scale_bits
+            && cached.col_count == cols
+            && cached.row_heights.len() == total_rows
+        {
+            for r in cached.dirty_rows.drain(..) {
+                if r < total_rows {
+                    let cells = if r == 0 {
+                        &self.headers
+                    } else {
+                        &self.rows[r - 1]
+                    };
+                    let new_h = row_height(cells);
+                    let old_h = cached.row_heights[r];
+                    cached.row_heights[r] = new_h;
+                    cached.total_row_height += f64::from(new_h) - f64::from(old_h);
+                }
+            }
+            return;
+        }
+
+        let mut row_heights = Vec::with_capacity(total_rows);
+        let header_h = row_height(&self.headers);
+        let mut total_row_height = f64::from(header_h);
+        row_heights.push(header_h);
+        for row_cells in &self.rows {
+            let h = row_height(row_cells);
+            total_row_height += f64::from(h);
+            row_heights.push(h);
+        }
+        *cache_guard = Some(CachedTableHeights {
+            scale_bits,
+            col_count: cols,
+            row_heights,
+            dirty_rows: Vec::new(),
+            total_row_height,
+        });
+    }
+
+    pub(crate) fn reconcile_measured_row_height(&self, r: usize, measured_h: f32) {
+        if !measured_h.is_finite() || measured_h <= 0.0 {
+            return;
+        }
+        if let Some(cached) = self.cached_heights.borrow_mut().as_mut()
+            && let Some(slot) = cached.row_heights.get_mut(r)
+        {
+            cached.dirty_rows.retain(|&dr| dr != r);
+            if (*slot - measured_h).abs() > 0.5 {
+                let old_h = *slot;
+                *slot = measured_h;
+                cached.total_row_height += f64::from(measured_h) - f64::from(old_h);
+            }
+        }
     }
 
     pub(crate) fn mark_cell_dirty(&mut self, r: usize, c: usize) {
@@ -973,7 +1117,10 @@ impl TableEditState {
     ) -> String {
         let row_idx = r.min(self.total_rows() - 1);
         let col_idx = c.min(self.col_count() - 1);
-        self.clear_focus();
+        let (prev_r, prev_c) = self.active_cell;
+        if let Some(prev) = self.cell_mut(prev_r, prev_c) {
+            prev.focused = false;
+        }
         if let Some(target) = self.cell_mut(row_idx, col_idx) {
             let clamped = target.text.floor_char_boundary(caret);
             target.set_caret(clamped);
@@ -989,6 +1136,7 @@ impl TableEditState {
 
     pub(crate) fn insert_row_below(&mut self, block_id: u64) -> String {
         let cols = self.col_count();
+        self.sync_row_revs_len();
         let insert_idx = if self.active_cell.0 == 0 {
             0
         } else {
@@ -997,12 +1145,9 @@ impl TableEditState {
         let blank: Vec<TextEdit> = (0..cols).map(|_| new_cell_edit("", false)).collect();
         self.rows.insert(insert_idx, blank);
         let new_r = insert_idx + 1;
-        self.sync_row_revs_len();
-        if new_r < self.row_revs.len() {
-            self.row_revs.pop();
-            self.row_revs.insert(new_r, 0);
-        }
-        self.bump_row_revs_from(new_r);
+        let new_id = self.alloc_row_id();
+        self.row_revs.insert(new_r, 0);
+        self.row_ids.insert(new_r, new_id);
         let mut invalidate_cache = false;
         if let Some(cached) = self.cached_metrics.borrow_mut().as_mut() {
             if cached.cell_widths.len() + 1 == self.total_rows()
@@ -1031,11 +1176,14 @@ impl TableEditState {
         if r == 0 || r > self.rows.len() {
             return None;
         }
+        self.sync_row_revs_len();
         self.rows.remove(r - 1);
         if r < self.row_revs.len() {
             self.row_revs.remove(r);
         }
-        self.bump_row_revs_from(r);
+        if r < self.row_ids.len() {
+            self.row_ids.remove(r);
+        }
         let pad = 2.0 * CELL_PAD_X + CELL_TEXT_SLACK;
         let mut invalidate_cache = false;
         if let Some(cached) = self.cached_metrics.borrow_mut().as_mut() {
@@ -1213,11 +1361,13 @@ impl TableEditState {
         } else if r + 1 < self.total_rows() {
             self.focus_cell(block_id, r + 1, 0)
         } else {
+            self.sync_row_revs_len();
             let blank: Vec<TextEdit> = (0..cols).map(|_| new_cell_edit("", false)).collect();
             self.rows.push(blank);
             let new_r = self.total_rows() - 1;
-            self.sync_row_revs_len();
-            self.bump_row_revs_from(new_r);
+            let new_id = self.alloc_row_id();
+            self.row_revs.push(0);
+            self.row_ids.push(new_id);
             let mut invalidate_cache = false;
             if let Some(cached) = self.cached_metrics.borrow_mut().as_mut() {
                 if cached.cell_widths.len() + 1 == self.total_rows() && cached.natural.len() == cols
@@ -1274,11 +1424,13 @@ impl TableEditState {
         if r + 1 < self.total_rows() {
             self.focus_cell(block_id, r + 1, c)
         } else {
+            self.sync_row_revs_len();
             let blank: Vec<TextEdit> = (0..cols).map(|_| new_cell_edit("", false)).collect();
             self.rows.push(blank);
             let new_r = self.total_rows() - 1;
-            self.sync_row_revs_len();
-            self.bump_row_revs_from(new_r);
+            let new_id = self.alloc_row_id();
+            self.row_revs.push(0);
+            self.row_ids.push(new_id);
             let mut invalidate_cache = false;
             if let Some(cached) = self.cached_metrics.borrow_mut().as_mut() {
                 if cached.cell_widths.len() + 1 == self.total_rows() && cached.natural.len() == cols
@@ -1411,11 +1563,13 @@ fn table_toolbar_button(
 fn table_cell_widget(
     block_id: u64,
     r: usize,
+    row_id: u64,
     c_idx: usize,
     cell: &TextEdit,
     column_header: Option<&str>,
     is_header: bool,
     is_active: bool,
+    is_windowed: bool,
     col_align: Align,
     rich_style: RichStyle,
     find_ranges: &[(usize, usize, bool)],
@@ -1459,9 +1613,15 @@ fn table_cell_widget(
         if !hls.is_empty() {
             display = display.text_highlights(hls);
         }
+        let inactive_key = if is_windowed && !is_header {
+            format!("table-{block_id}-row-{row_id}-cell-{c_idx}")
+        } else {
+            cell_key(block_id, r, c_idx)
+        };
+        let r_hint = r;
         let cell_el = crate::ui::ensure_min_target(
             col()
-                .key(cell_key(block_id, r, c_idx))
+                .key(inactive_key)
                 .role(cell_role)
                 .row_index(r + 1)
                 .column_index(c_idx + 1)
@@ -1480,6 +1640,16 @@ fn table_cell_widget(
                 if doc.selection.is_some() {
                     return;
                 }
+                let Some(r) = doc
+                    .blocks
+                    .with_block_by_id(block_id, doc.focused_block, |b| match b {
+                        EditorBlock::Table { table, .. } => table.row_index_by_id(row_id, r_hint),
+                        _ => None,
+                    })
+                    .flatten()
+                else {
+                    return;
+                };
                 if doc.focused_block == Some(block_id)
                     && doc
                         .blocks
@@ -1509,6 +1679,17 @@ fn table_cell_widget(
             let (sans, mono) = s.appearance.font_families();
             let shift = tx.mods().shift;
             let Some(doc) = s.active_document_mut() else {
+                tx.live_only();
+                return;
+            };
+            let Some(r) = doc
+                .blocks
+                .with_block_by_id(block_id, doc.focused_block, |b| match b {
+                    EditorBlock::Table { table, .. } => table.row_index_by_id(row_id, r_hint),
+                    _ => None,
+                })
+                .flatten()
+            else {
                 tx.live_only();
                 return;
             };
@@ -1680,7 +1861,9 @@ fn table_cell_widget(
                         && doc
                             .blocks
                             .with_block_by_id(block_id, doc.focused_block, |b| match b {
-                                EditorBlock::Table { table, .. } => table.active_cell == (r, c_idx),
+                                EditorBlock::Table { table, .. } => {
+                                    table.active_cell == (r, c_idx) && table.row_id(r) == row_id
+                                }
                                 _ => false,
                             })
                             .unwrap_or(false);
@@ -1937,9 +2120,12 @@ fn table_cell_widget(
         })
 }
 
+#[cfg(test)]
 pub(crate) type CellFindRange = (usize, usize, bool);
+#[cfg(test)]
 pub(crate) type TableCellFindRanges = HashMap<(usize, usize), Vec<CellFindRange>>;
 
+#[cfg(test)]
 pub(crate) fn group_table_find_ranges(
     find_ranges: &[(usize, usize, usize, usize, bool)],
 ) -> TableCellFindRanges {
@@ -1956,6 +2142,175 @@ pub(crate) fn group_table_find_ranges(
     grouped
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TableViewport {
+    pub(crate) canvas_y: f32,
+    pub(crate) viewport_h: f32,
+    pub(crate) table_top_doc_y: f32,
+    pub(crate) scale: f32,
+    pub(crate) mounted_window: Option<(usize, usize)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TableBodyWindow {
+    pub(crate) start_r: usize,
+    pub(crate) end_r: usize,
+}
+
+fn body_row_range_for_y(row_heights: &[f32], y_min: f32, y_max: f32) -> (usize, usize) {
+    let total_rows = row_heights.len();
+    if total_rows <= 1 {
+        return (1, 1);
+    }
+    let mut y = row_heights[0];
+    let mut start_r = None;
+    let mut end_r = 1usize;
+    for (r, &h) in row_heights.iter().enumerate().skip(1) {
+        let row_top = y;
+        let row_bot = y + 1.0 + h;
+        if start_r.is_none() && row_bot >= y_min {
+            start_r = Some(r);
+        }
+        if row_top <= y_max {
+            end_r = r + 1;
+        } else if start_r.is_some() {
+            break;
+        }
+        y = row_bot;
+    }
+    match start_r {
+        Some(s) if s < end_r => (s, end_r.min(total_rows)),
+        Some(s) => (s.min(total_rows - 1), (s + 1).min(total_rows)),
+        None => {
+            if y_max < row_heights[0] {
+                (1, 2.min(total_rows))
+            } else {
+                (total_rows - 1, total_rows)
+            }
+        }
+    }
+}
+
+pub(crate) fn compute_table_body_window(
+    table: &TableEditState,
+    table_top_window_y: f32,
+    viewport_h: f32,
+    scale: f32,
+    prose_w: f32,
+    current_window: Option<(usize, usize)>,
+) -> TableBodyWindow {
+    let total_rows = table.total_rows();
+    if table.rows.len() <= TABLE_VIRTUALIZE_MIN_BODY_ROWS {
+        return TableBodyWindow {
+            start_r: 1,
+            end_r: total_rows,
+        };
+    }
+    let viewport_h = if viewport_h.is_finite() && viewport_h > 0.0 {
+        viewport_h
+    } else {
+        crate::app::DEFAULT_WINDOW_HEIGHT
+    };
+    table.ensure_row_heights(scale, prose_w);
+    let guard = table.cached_heights.borrow();
+    let Some(cached) = guard.as_ref() else {
+        return TableBodyWindow {
+            start_r: 1,
+            end_r: total_rows,
+        };
+    };
+    let rel_vis_top = -table_top_window_y;
+    let rel_vis_bot = viewport_h - table_top_window_y;
+    let inner_margin = (viewport_h * 0.15).max(80.0);
+    let overscan = (viewport_h * 0.6).max(320.0);
+
+    if let Some((cur_start, cur_end)) = current_window
+        && cur_start >= 1
+        && cur_start < cur_end
+        && cur_end <= total_rows
+    {
+        let (need_start, need_end) = body_row_range_for_y(
+            &cached.row_heights,
+            rel_vis_top - inner_margin,
+            rel_vis_bot + inner_margin,
+        );
+        if need_start >= cur_start && need_end <= cur_end {
+            return TableBodyWindow {
+                start_r: cur_start,
+                end_r: cur_end,
+            };
+        }
+    }
+
+    let (start_r, end_r) = body_row_range_for_y(
+        &cached.row_heights,
+        rel_vis_top - overscan,
+        rel_vis_bot + overscan,
+    );
+    TableBodyWindow { start_r, end_r }
+}
+
+fn spacer_height_for_range(row_heights: &[f32], from_r: usize, to_r: usize) -> f32 {
+    if from_r >= to_r || from_r >= row_heights.len() {
+        return 0.0;
+    }
+    let clamped_end = to_r.min(row_heights.len());
+    row_heights[from_r..clamped_end]
+        .iter()
+        .map(|&h| 1.0 + h)
+        .sum()
+}
+
+fn slice_find_ranges_for_mounted_rows(
+    find_ranges: &[(usize, usize, usize, usize, bool)],
+    start_r: usize,
+    end_r: usize,
+    extra_active_r: Option<usize>,
+) -> HashMap<usize, Vec<(usize, usize, usize, bool)>> {
+    let mut by_row: HashMap<usize, Vec<(usize, usize, usize, bool)>> = HashMap::new();
+    if find_ranges.is_empty() {
+        return by_row;
+    }
+    let is_mounted = |mr: usize| -> bool {
+        mr == 0 || (mr >= start_r && mr < end_r) || extra_active_r == Some(mr)
+    };
+    let sorted = find_ranges.windows(2).all(|w| w[0].0 <= w[1].0);
+    if sorted {
+        let mut push_range = |from_r: usize, to_r: usize| {
+            if from_r >= to_r {
+                return;
+            }
+            let pos = find_ranges.partition_point(|&(mr, ..)| mr < from_r);
+            for &(mr, mc, a, b, active) in &find_ranges[pos..] {
+                if mr >= to_r {
+                    break;
+                }
+                by_row.entry(mr).or_default().push((mc, a, b, active));
+            }
+        };
+        push_range(0, 1);
+        if let Some(ar) = extra_active_r
+            && ar > 0
+            && ar < start_r
+        {
+            push_range(ar, ar + 1);
+        }
+        push_range(start_r.max(1), end_r);
+        if let Some(ar) = extra_active_r
+            && ar >= end_r
+        {
+            push_range(ar, ar + 1);
+        }
+    } else {
+        for &(mr, mc, a, b, active) in find_ranges {
+            if is_mounted(mr) {
+                by_row.entry(mr).or_default().push((mc, a, b, active));
+            }
+        }
+    }
+    by_row
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_table_block(
     doc_tab_id: u64,
@@ -1967,6 +2322,7 @@ pub(crate) fn render_table_block(
     table_sel: crate::selection::TableVisualSelection,
     find_ranges: &[(usize, usize, usize, usize, bool)],
     prose_w: f32,
+    viewport: Option<TableViewport>,
     lang: Language,
     k: &Kit,
 ) -> El {
@@ -2004,15 +2360,31 @@ pub(crate) fn render_table_block(
     let overflows_x = grid_w > avail_w + 0.5;
 
     let total_rows = table.total_rows();
-    let mut find_by_row: Vec<Vec<(usize, usize, usize, bool)>> = Vec::new();
-    if !find_ranges.is_empty() {
-        find_by_row.resize_with(total_rows, Vec::new);
-        for &(mr, mc, a, b, active) in find_ranges {
-            if let Some(bucket) = find_by_row.get_mut(mr) {
-                bucket.push((mc, a, b, active));
-            }
-        }
-    }
+    let is_windowed = viewport.is_some() && table.rows.len() > TABLE_VIRTUALIZE_MIN_BODY_ROWS;
+    let (start_r, end_r) = if let Some(vp) = viewport
+        && is_windowed
+    {
+        let win = compute_table_body_window(
+            table,
+            vp.canvas_y + vp.table_top_doc_y,
+            vp.viewport_h,
+            vp.scale,
+            quantized_prose_w.min(760.0),
+            vp.mounted_window,
+        );
+        (win.start_r, win.end_r)
+    } else {
+        (1, total_rows)
+    };
+    let extra_active_r = (is_windowed
+        && focused_in_table
+        && table.active_cell.0 > 0
+        && table.active_cell.0 < total_rows
+        && (table.active_cell.0 < start_r || table.active_cell.0 >= end_r))
+        .then_some(table.active_cell.0);
+
+    let find_by_row =
+        slice_find_ranges_for_mounted_rows(find_ranges, start_r, end_r, extra_active_r);
 
     let full_remeasure_rev = table
         .cached_metrics
@@ -2046,6 +2418,7 @@ pub(crate) fn render_table_block(
         header_label_rev.hash(&mut h);
         style_fp.hash_into(&mut h);
         full_remeasure_rev.hash(&mut h);
+        is_windowed.hash(&mut h);
         h.finish()
     };
 
@@ -2062,8 +2435,6 @@ pub(crate) fn render_table_block(
         }
     };
 
-    let cell_ranges = group_table_find_ranges(find_ranges);
-
     let row_find_sig = |row_matches: &[(usize, usize, usize, bool)]| -> u64 {
         if row_matches.is_empty() {
             return 0;
@@ -2077,6 +2448,7 @@ pub(crate) fn render_table_block(
     struct TableRowVersion {
         table_layout_sig: u64,
         row_rev: u64,
+        positional_r: Option<usize>,
         active_col: Option<usize>,
         active_edit_sig: Option<crate::ui::preview::EditVisualSig>,
         row_sel_bounds: Option<(usize, usize)>,
@@ -2084,10 +2456,12 @@ pub(crate) fn render_table_block(
     }
 
     let render_cell_wrap = |r: usize,
+                            row_id: u64,
                             c_idx: usize,
                             cell: &TextEdit,
                             is_header: bool,
-                            sel_bounds: Option<(usize, usize)>|
+                            sel_bounds: Option<(usize, usize)>,
+                            row_matches: &[(usize, usize, usize, bool)]|
      -> El {
         #[cfg(test)]
         RENDER_CELL_WRAP_CALLS.with(|c| c.set(c.get() + 1));
@@ -2106,11 +2480,23 @@ pub(crate) fn render_table_block(
         } else {
             rune::Color::TRANSPARENT
         };
-        let cell_find_ranges = cell_ranges.get(&(r, c_idx)).map_or(&[][..], Vec::as_slice);
+        let mut cell_find_buf: Vec<(usize, usize, bool)> = Vec::new();
+        if !row_matches.is_empty() {
+            for &(mc, a, b, active) in row_matches {
+                if mc == c_idx {
+                    cell_find_buf.push((a, b, active));
+                }
+            }
+        }
         let column_header = table.headers.get(c_idx).map(|h| h.text.as_str());
         let cell_role = if is_header { "columnheader" } else { "cell" };
+        let wrap_key = if is_windowed && !is_header && !is_active {
+            format!("table-{block_id}-row-{row_id}-wrap-{c_idx}")
+        } else {
+            format!("table-{block_id}-wrap-{r}-{c_idx}")
+        };
         let mut wrap = col()
-            .key(format!("table-{block_id}-wrap-{r}-{c_idx}"))
+            .key(wrap_key)
             .w(col_widths[c_idx])
             .px(CELL_PAD_X)
             .py(CELL_PAD_Y)
@@ -2133,38 +2519,40 @@ pub(crate) fn render_table_block(
         } else {
             wrap = wrap.role("none");
         }
-        wrap.on_layout_tx(move |s: &mut State, rect, tx| {
-            if s.active_tab().id != doc_tab_id {
+        if is_header {
+            wrap = wrap.on_layout_tx(move |s: &mut State, rect, tx| {
+                #[cfg(test)]
+                COL_LAYOUT_CALLBACKS.with(|cnt| cnt.set(cnt.get() + 1));
+                if s.active_tab().id != doc_tab_id {
+                    tx.live_only();
+                    return;
+                }
+                if let Some(doc) = s.active_document_mut() {
+                    doc.record_table_col_bounds(block_id, c_idx, [rect[0], rect[2]]);
+                    doc.sync_table_layout_cols(block_id, cols);
+                }
                 tx.live_only();
-                return;
-            }
-            if let Some(doc) = s.active_document_mut() {
-                doc.record_table_cell_doc_rect(
-                    block_id,
-                    r,
-                    c_idx,
-                    [rect[0], rect[1] - doc.canvas_y, rect[2], rect[3]],
-                );
-                doc.sync_table_layout_cols(block_id, cols);
-            }
-            tx.live_only();
-        })
-        .child(table_cell_widget(
+            });
+        }
+        wrap.child(table_cell_widget(
             block_id,
             r,
+            row_id,
             c_idx,
             cell,
             column_header,
             is_header,
             is_active,
+            is_windowed,
             col_align,
             rich_style,
-            cell_find_ranges,
+            &cell_find_buf,
             lang,
             k,
         ))
     };
 
+    let vp_canvas_y = viewport.map(|vp| vp.canvas_y);
     let tbl_label = table_label(lang, total_rows, cols);
     let mut grid = col()
         .key(format!("table-grid-{block_id}"))
@@ -2176,18 +2564,26 @@ pub(crate) fn render_table_block(
             }
             if let Some(doc) = s.active_document_mut() {
                 doc.sync_table_layout_dims(block_id, total_rows, cols);
+                if is_windowed {
+                    if vp_canvas_y.is_none_or(|y| (doc.canvas_y - y).abs() <= 0.5) {
+                        doc.table_body_windows.insert(block_id, (start_r, end_r));
+                    }
+                } else {
+                    doc.table_body_windows.remove(&block_id);
+                }
             }
             tx.live_only();
         });
 
     let header_sel = row_sel_bounds(0);
     let header_matches: &[(usize, usize, usize, bool)] =
-        find_by_row.first().map_or(&[], Vec::as_slice);
+        find_by_row.get(&0).map_or(&[], Vec::as_slice);
     let header_active_col =
         (focused_in_table && table.active_cell.0 == 0).then_some(table.active_cell.1);
     let header_version = TableRowVersion {
         table_layout_sig,
         row_rev: table.row_rev(0),
+        positional_r: Some(0),
         active_col: header_active_col,
         active_edit_sig: header_active_col
             .and_then(|c_idx| table.headers.get(c_idx))
@@ -2201,9 +2597,35 @@ pub(crate) fn render_table_block(
             .row_index(1)
             .w(grid_w)
             .items_stretch()
-            .fill(header_bg);
+            .fill(header_bg)
+            .on_layout_tx(move |s: &mut State, rect, tx| {
+                #[cfg(test)]
+                ROW_LAYOUT_CALLBACKS.with(|cnt| cnt.set(cnt.get() + 1));
+                if s.active_tab().id != doc_tab_id {
+                    tx.live_only();
+                    return;
+                }
+                if let Some(doc) = s.active_document_mut() {
+                    doc.blocks
+                        .with_block_by_id(block_id, doc.focused_block, |b| {
+                            if let EditorBlock::Table { table, .. } = b {
+                                table.reconcile_measured_row_height(0, rect[3]);
+                            }
+                        });
+                    doc.record_table_row_doc_bounds(block_id, 0, [rect[1] - doc.canvas_y, rect[3]]);
+                }
+                tx.live_only();
+            });
         for (c_idx, cell) in table.headers.iter().enumerate() {
-            header_row = header_row.child(render_cell_wrap(0, c_idx, cell, true, header_sel));
+            header_row = header_row.child(render_cell_wrap(
+                0,
+                0,
+                c_idx,
+                cell,
+                true,
+                header_sel,
+                header_matches,
+            ));
             if c_idx + 1 < cols {
                 header_row = header_row.child(el().w(DIVIDER_W).fill(hairline).a11y_hidden());
             }
@@ -2212,17 +2634,18 @@ pub(crate) fn render_table_block(
     });
     grid = grid.child(header_row);
 
-    for (body_idx, row_cells) in table.rows.iter().enumerate() {
-        let r = body_idx + 1;
-        grid = grid.child(el().w(grid_w).h(1.0).fill(hairline).a11y_hidden());
+    let build_body_row = |r: usize| -> El {
+        let row_cells = &table.rows[r - 1];
+        let row_id = table.row_id(r);
         let sel_bounds = row_sel_bounds(r);
         let row_matches: &[(usize, usize, usize, bool)] =
-            find_by_row.get(r).map_or(&[], Vec::as_slice);
+            find_by_row.get(&r).map_or(&[], Vec::as_slice);
         let active_col =
             (focused_in_table && table.active_cell.0 == r).then_some(table.active_cell.1);
         let row_version = TableRowVersion {
             table_layout_sig,
             row_rev: table.row_rev(r),
+            positional_r: (!is_windowed).then_some(r),
             active_col,
             active_edit_sig: active_col
                 .and_then(|c_idx| row_cells.get(c_idx))
@@ -2230,17 +2653,139 @@ pub(crate) fn render_table_block(
             row_sel_bounds: sel_bounds,
             row_find_sig: row_find_sig(row_matches),
         };
-        let data_row = memo(format!("table-{block_id}-row-{r}"), row_version, || {
-            let mut data_row = row().role("row").row_index(r + 1).w(grid_w).items_stretch();
-            for (c_idx, cell) in row_cells.iter().enumerate() {
-                data_row = data_row.child(render_cell_wrap(r, c_idx, cell, false, sel_bounds));
-                if c_idx + 1 < cols {
-                    data_row = data_row.child(el().w(DIVIDER_W).fill(hairline).a11y_hidden());
+        let r_hint = r;
+        memo(
+            format!("table-{block_id}-row-{row_id}"),
+            row_version,
+            || {
+                let mut row_cells_el = row()
+                    .role("row")
+                    .row_index(r + 1)
+                    .w(grid_w)
+                    .items_stretch()
+                    .on_layout_tx(move |s: &mut State, rect, tx| {
+                        #[cfg(test)]
+                        ROW_LAYOUT_CALLBACKS.with(|cnt| cnt.set(cnt.get() + 1));
+                        if s.active_tab().id != doc_tab_id {
+                            tx.live_only();
+                            return;
+                        }
+                        if let Some(doc) = s.active_document_mut() {
+                            let resolved_r = doc
+                                .blocks
+                                .with_block_by_id(block_id, doc.focused_block, |b| match b {
+                                    EditorBlock::Table { table, .. } => {
+                                        let idx_r = table.row_index_by_id(row_id, r_hint)?;
+                                        table.reconcile_measured_row_height(idx_r, rect[3]);
+                                        Some(idx_r)
+                                    }
+                                    _ => None,
+                                })
+                                .flatten();
+                            if let Some(idx_r) = resolved_r {
+                                doc.record_table_row_doc_bounds(
+                                    block_id,
+                                    idx_r,
+                                    [rect[1] - doc.canvas_y, rect[3]],
+                                );
+                            }
+                        }
+                        tx.live_only();
+                    });
+                for (c_idx, cell) in row_cells.iter().enumerate() {
+                    row_cells_el = row_cells_el.child(render_cell_wrap(
+                        r,
+                        row_id,
+                        c_idx,
+                        cell,
+                        false,
+                        sel_bounds,
+                        row_matches,
+                    ));
+                    if c_idx + 1 < cols {
+                        row_cells_el =
+                            row_cells_el.child(el().w(DIVIDER_W).fill(hairline).a11y_hidden());
+                    }
                 }
+                col()
+                    .w(grid_w)
+                    .child(el().w(grid_w).h(1.0).fill(hairline).a11y_hidden())
+                    .child(row_cells_el)
+            },
+        )
+    };
+
+    let push_spacer = |grid: El, suffix: &str, h: f32| -> El {
+        if h > 0.0 {
+            grid.child(
+                el().key(format!("table-{block_id}-spacer-{suffix}"))
+                    .w(grid_w)
+                    .h(h)
+                    .a11y_hidden(),
+            )
+        } else {
+            grid
+        }
+    };
+
+    if is_windowed {
+        let (top_h, mid_h, bot_h) = {
+            let guard = table.cached_heights.borrow();
+            let heights = guard
+                .as_ref()
+                .map_or(&[][..], |cached| cached.row_heights.as_slice());
+            if let Some(ar) = extra_active_r {
+                if ar < start_r {
+                    (
+                        spacer_height_for_range(heights, 1, ar),
+                        spacer_height_for_range(heights, ar + 1, start_r),
+                        spacer_height_for_range(heights, end_r, total_rows),
+                    )
+                } else {
+                    (
+                        spacer_height_for_range(heights, 1, start_r),
+                        spacer_height_for_range(heights, end_r, ar),
+                        spacer_height_for_range(heights, ar + 1, total_rows),
+                    )
+                }
+            } else {
+                (
+                    spacer_height_for_range(heights, 1, start_r),
+                    0.0,
+                    spacer_height_for_range(heights, end_r, total_rows),
+                )
             }
-            data_row
-        });
-        grid = grid.child(data_row);
+        };
+
+        if let Some(ar) = extra_active_r {
+            if ar < start_r {
+                grid = push_spacer(grid, "top", top_h);
+                grid = grid.child(build_body_row(ar));
+                grid = push_spacer(grid, "mid", mid_h);
+                for r in start_r..end_r {
+                    grid = grid.child(build_body_row(r));
+                }
+                grid = push_spacer(grid, "bottom", bot_h);
+            } else {
+                grid = push_spacer(grid, "top", top_h);
+                for r in start_r..end_r {
+                    grid = grid.child(build_body_row(r));
+                }
+                grid = push_spacer(grid, "mid", mid_h);
+                grid = grid.child(build_body_row(ar));
+                grid = push_spacer(grid, "bottom", bot_h);
+            }
+        } else {
+            grid = push_spacer(grid, "top", top_h);
+            for r in start_r..end_r {
+                grid = grid.child(build_body_row(r));
+            }
+            grid = push_spacer(grid, "bottom", bot_h);
+        }
+    } else {
+        for r in 1..total_rows {
+            grid = grid.child(build_body_row(r));
+        }
     }
 
     if overflows_x {
@@ -2399,6 +2944,7 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
                     if let Some(key) = next {
                         doc.focused_block = Some(block_id);
                         doc.focused_table_toolbar = None;
+                        doc.table_cell_doc_rects.remove(&block_id);
                         doc.bump_block_rev(block_id);
                         doc.refresh_block_metadata();
                         doc.mark_blocks_modified();
@@ -2423,6 +2969,7 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
                     if let Some(key) = next {
                         doc.focused_block = Some(block_id);
                         doc.focused_table_toolbar = None;
+                        doc.table_cell_doc_rects.remove(&block_id);
                         doc.bump_block_rev(block_id);
                         doc.refresh_block_metadata();
                         doc.mark_blocks_modified();
@@ -2446,6 +2993,7 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
                     if let Some(key) = next {
                         doc.focused_block = Some(block_id);
                         doc.focused_table_toolbar = None;
+                        doc.table_cell_doc_rects.remove(&block_id);
                         doc.bump_block_rev(block_id);
                         doc.refresh_block_metadata();
                         doc.mark_blocks_modified();
@@ -2469,6 +3017,7 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
                     if let Some(key) = next {
                         doc.focused_block = Some(block_id);
                         doc.focused_table_toolbar = None;
+                        doc.table_cell_doc_rects.remove(&block_id);
                         doc.bump_block_rev(block_id);
                         doc.refresh_block_metadata();
                         doc.mark_blocks_modified();
@@ -3071,6 +3620,7 @@ mod tests {
                             crate::selection::TableVisualSelection::None,
                             &[],
                             760.0,
+                            None,
                             Language::En,
                             &k,
                         ),
@@ -3594,6 +4144,7 @@ mod tests {
                             crate::selection::TableVisualSelection::None,
                             &[],
                             760.0,
+                            None,
                             Language::En,
                             &k,
                         ),
@@ -3767,6 +4318,7 @@ mod tests {
                             crate::selection::TableVisualSelection::None,
                             &[],
                             760.0,
+                            None,
                             Language::En,
                             &k,
                         ),
@@ -3869,6 +4421,486 @@ mod tests {
         assert_eq!(
             find_label(&rt, &cell_key(block_id, 1, 1)).as_deref(),
             Some("Row 2, Beta, column 2")
+        );
+    }
+
+    #[test]
+    fn windowed_500x8_table_mounts_visible_window_axis_callbacks_and_o1_edits() {
+        let _fonts = isolate_test_fonts();
+        let data_rows = 500usize;
+        let cols = 8usize;
+        let mut md = String::new();
+        md.push('|');
+        for c in 0..cols {
+            md.push_str(&format!(" Col {c} |"));
+        }
+        md.push('\n');
+        md.push('|');
+        for _ in 0..cols {
+            md.push_str(":--|");
+        }
+        md.push('\n');
+        for r in 0..data_rows {
+            md.push('|');
+            for c in 0..cols {
+                md.push_str(&format!(" r{r}c{c} match |"));
+            }
+            md.push('\n');
+        }
+
+        let mut state = State::default();
+        state.open_document_in_tab(crate::document::OpenDocument::file(
+            md,
+            std::path::PathBuf::from("large_500x8.md"),
+        ));
+        let block_id = {
+            let doc = state.active_document_mut().expect("active document");
+            let id = doc.blocks.id_at(0).expect("table block");
+            doc.focused_block = Some(id);
+            doc.canvas_y = 48.0;
+            doc.block_doc_y.insert(id, 0.0);
+            if let Some(table) = find_table_mut(&mut doc.blocks, id) {
+                table.focus_cell(id, 1, 0);
+            }
+            doc.bump_block_rev(id);
+            id
+        };
+
+        let mut rt = rune::Runtime::new(
+            state,
+            |s: &State, _cx| {
+                let k = crate::kit(false);
+                let rich = RichStyle::default();
+                let Some(doc) = s.active_document() else {
+                    return el();
+                };
+                let block_id = doc.blocks.id_at(0).unwrap_or(1);
+                let block_rev = doc.block_revs.get(&block_id).copied().unwrap_or(0);
+                let focused = doc.focused_block == Some(block_id);
+                let mounted_window = doc.table_body_windows.get(&block_id).copied();
+                let table_top_doc_y = doc.block_doc_y.get(&block_id).copied().unwrap_or(0.0);
+                doc.blocks
+                    .with_block_by_id(block_id, doc.focused_block, |b| match b {
+                        EditorBlock::Table { table, .. } => {
+                            let vp = TableViewport {
+                                canvas_y: doc.canvas_y,
+                                viewport_h: 700.0,
+                                table_top_doc_y,
+                                scale: 1.0,
+                                mounted_window,
+                            };
+                            let win = compute_table_body_window(
+                                table,
+                                vp.canvas_y + vp.table_top_doc_y,
+                                vp.viewport_h,
+                                vp.scale,
+                                760.0,
+                                mounted_window,
+                            );
+                            let extra_r =
+                                (focused && table.active_cell.0 > 0).then_some(table.active_cell.0);
+                            let find_table = doc.find_replace.table_ranges_for_rows(
+                                block_id,
+                                win.start_r,
+                                win.end_r,
+                                extra_r,
+                            );
+                            render_table_block(
+                                s.active_tab().id,
+                                block_id,
+                                block_rev,
+                                table,
+                                rich,
+                                focused,
+                                crate::selection::TableVisualSelection::None,
+                                &find_table,
+                                760.0,
+                                Some(vp),
+                                Language::En,
+                                &k,
+                            )
+                        }
+                        _ => el(),
+                    })
+                    .unwrap_or_else(el)
+            },
+            (900.0, 700.0),
+            rune::Env::default(),
+        );
+
+        // 1. Initial frame mounts only visible window + overscan + header (far fewer than 501 rows),
+        //    and invokes C col callbacks + (1 + V) row callbacks instead of R * C = 4,008.
+        reset_test_counters();
+        reset_table_layout_callback_counters();
+        rt.frame(0.0);
+        let initial_cells = render_cell_wrap_calls();
+        // Second frame delivers queued initial on_layout_tx callbacks without rebuilding rows.
+        rt.frame(0.0);
+        let initial_mounted_rows = initial_cells / cols;
+        assert!(
+            initial_mounted_rows < 60,
+            "500-row table should mount only visible+overscan rows, mounted {initial_mounted_rows}"
+        );
+        assert!(
+            rt.find(&format!("table-{block_id}-spacer-bottom"))
+                .is_some(),
+            "bottom spacer must exist when scrolled to top of 500-row table"
+        );
+        assert!(
+            rt.find(&format!("table-{block_id}-spacer-top")).is_none(),
+            "top spacer should not exist when start_r == 1"
+        );
+
+        let col_cbs = table_col_layout_callbacks();
+        let row_cbs = table_row_layout_callbacks();
+        assert_eq!(col_cbs, cols, "expected exactly C={cols} col callbacks");
+        assert_eq!(
+            row_cbs, initial_mounted_rows,
+            "expected 1 + V={initial_mounted_rows} row callbacks"
+        );
+        assert!(
+            col_cbs + row_cbs < (data_rows * cols) / 10,
+            "axis callbacks ({col_cbs} + {row_cbs}) must be << R*C ({})",
+            data_rows * cols
+        );
+
+        // Hit-testing & table_cell_window_rect work accurately for visible cells.
+        {
+            let doc = rt.state.active_document().expect("active document");
+            let r1c2 = doc
+                .table_cell_window_rect(block_id, 1, 2)
+                .expect("visible cell (1, 2) must have window rect");
+            assert!(r1c2[2] > 0.0 && r1c2[3] > 0.0);
+            let (hr, hc, hrect) = doc
+                .hit_test_table_cell(block_id, r1c2[0] + r1c2[2] * 0.5, r1c2[1] + r1c2[3] * 0.5)
+                .expect("hit_test_table_cell must hit visible cell (1, 2)");
+            assert_eq!((hr, hc), (1, 2));
+            assert!((hrect[0] - r1c2[0]).abs() < 0.5 && (hrect[1] - r1c2[1]).abs() < 0.5);
+        }
+
+        // 2. Typing in active row rebuilds ONLY the edited row (C cells).
+        reset_test_counters();
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active document");
+            if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
+                if let Some(cell) = table.cell_mut(1, 0) {
+                    cell.insert("!");
+                }
+                table.mark_cell_dirty(1, 0);
+            }
+            doc.bump_block_rev(block_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            render_cell_wrap_calls(),
+            cols,
+            "typing in 500x8 table must rebuild only the active row ({cols} cells)"
+        );
+
+        // 3. Inserting a row at row 1 does NOT bump trailing row_revs or rebuild unchanged trailing rows.
+        let (trailing_ids_before, trailing_revs_before): (Vec<u64>, Vec<u64>) = {
+            let doc = rt.state.active_document().expect("active document");
+            doc.blocks
+                .with_block_by_id(block_id, doc.focused_block, |b| match b {
+                    EditorBlock::Table { table, .. } => {
+                        (table.row_ids[2..].to_vec(), table.row_revs[2..].to_vec())
+                    }
+                    _ => panic!("expected table"),
+                })
+                .unwrap()
+        };
+        reset_test_counters();
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().expect("active document");
+            if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
+                let key = table.insert_row_below(block_id);
+                doc.focused_block = Some(block_id);
+                tx.focus(key, false);
+            }
+            doc.bump_block_rev(block_id);
+        });
+        rt.frame(1.0 / 60.0);
+        let insert_builds = render_cell_wrap_calls();
+        assert!(
+            insert_builds <= 3 * cols,
+            "insert_row_below at row 1 must not rebuild trailing rows; got {insert_builds} cell builds"
+        );
+        {
+            let doc = rt.state.active_document().expect("active document");
+            doc.blocks
+                .with_block_by_id(block_id, doc.focused_block, |b| {
+                    if let EditorBlock::Table { table, .. } = b {
+                        assert_eq!(
+                            &table.row_ids[3..],
+                            trailing_ids_before.as_slice(),
+                            "trailing row_ids must remain stable after insert_row_below"
+                        );
+                        assert_eq!(
+                            &table.row_revs[3..],
+                            trailing_revs_before.as_slice(),
+                            "trailing row_revs must not be bumped by insert_row_below"
+                        );
+                    }
+                });
+        }
+
+        // 4. Deleting active row at row 2 does NOT bump trailing row_revs or rebuild unchanged trailing rows.
+        reset_test_counters();
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().expect("active document");
+            if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
+                let key = table
+                    .delete_active_row(block_id)
+                    .expect("delete active row");
+                doc.focused_block = Some(block_id);
+                tx.focus(key, false);
+            }
+            doc.bump_block_rev(block_id);
+        });
+        rt.frame(1.0 / 60.0);
+        let delete_builds = render_cell_wrap_calls();
+        assert!(
+            delete_builds <= 2 * cols,
+            "delete_active_row near top must not rebuild trailing rows; got {delete_builds} cell builds"
+        );
+        {
+            let doc = rt.state.active_document().expect("active document");
+            doc.blocks
+                .with_block_by_id(block_id, doc.focused_block, |b| {
+                    if let EditorBlock::Table { table, .. } = b {
+                        assert_eq!(
+                            &table.row_ids[2..],
+                            trailing_ids_before.as_slice(),
+                            "trailing row_ids must remain stable after delete_active_row"
+                        );
+                        assert_eq!(
+                            &table.row_revs[2..],
+                            trailing_revs_before.as_slice(),
+                            "trailing row_revs must not be bumped by delete_active_row"
+                        );
+                    }
+                });
+        }
+
+        // 5. Scrolling vertically to middle of the table updates window, keeps active row mounted,
+        //    and emits top + mid + bottom spacers.
+        let total_height_at_top = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(&format!("table-grid-{block_id}")))
+            .expect("table grid")
+            .rect[3];
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active document");
+            doc.canvas_y = -6000.0;
+            assert!(
+                doc.sync_table_windows_from_scroll(700.0, 1.0),
+                "scrolling 6000px down must cross window boundary and trigger update"
+            );
+            doc.bump_block_rev(block_id);
+        });
+        rt.frame(1.0 / 60.0);
+        let win_scrolled = rt
+            .state
+            .active_document()
+            .unwrap()
+            .table_body_windows
+            .get(&block_id)
+            .copied()
+            .expect("scrolled window recorded");
+        assert!(
+            win_scrolled.0 >= 80 && win_scrolled.1 < 450,
+            "expected mid-table window around y=-6000, got {win_scrolled:?}"
+        );
+        let spacer_keys: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|e| e.key.filter(|k| k.contains("spacer")))
+            .collect();
+        let active_state = rt.state.active_document().map(|d| {
+            let ac = d
+                .blocks
+                .with_block_by_id(block_id, d.focused_block, |b| match b {
+                    EditorBlock::Table { table, .. } => Some(table.active_cell),
+                    _ => None,
+                });
+            (d.focused_block, ac)
+        });
+        assert!(
+            rt.find(&format!("table-{block_id}-spacer-top")).is_some(),
+            "active row above viewport must keep top spacer; spacers={spacer_keys:?}, active={active_state:?}"
+        );
+        assert!(
+            rt.find(&format!("table-{block_id}-spacer-mid")).is_some(),
+            "active row above viewport must keep mid spacer; spacers={spacer_keys:?}, active={active_state:?}"
+        );
+        assert!(
+            rt.find(&format!("table-{block_id}-spacer-bottom"))
+                .is_some(),
+            "active row above viewport must keep bottom spacer"
+        );
+        assert!(
+            rt.find(&cell_key(block_id, 2, 0)).is_some(),
+            "active cell (2, 0) must stay mounted even when scrolled out of viewport"
+        );
+        let total_height_scrolled = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(&format!("table-grid-{block_id}")))
+            .expect("table grid")
+            .rect[3];
+        assert!(
+            (total_height_at_top - total_height_scrolled).abs() < 60.0,
+            "total table height should remain stable across scroll ({total_height_at_top} vs {total_height_scrolled})"
+        );
+
+        // 6. Active Find highlights slice only mounted rows.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active document");
+            doc.find_replace.open = true;
+            doc.find_replace.query.text = "match".into();
+            doc.sync_find_matches();
+            doc.bump_block_rev(block_id);
+        });
+        let (all_matches, window_matches) = {
+            let doc = rt.state.active_document().unwrap();
+            let all = doc.find_replace.table_ranges_for(block_id);
+            let win = doc.find_replace.table_ranges_for_rows(
+                block_id,
+                win_scrolled.0,
+                win_scrolled.1,
+                Some(2),
+            );
+            (all, win)
+        };
+        assert_eq!(all_matches.len(), data_rows * cols);
+        assert!(
+            !window_matches.is_empty() && window_matches.len() < all_matches.len() / 5,
+            "windowed find matches ({}) must be a small slice of all matches ({})",
+            window_matches.len(),
+            all_matches.len()
+        );
+        let sliced = slice_find_ranges_for_mounted_rows(
+            &all_matches,
+            win_scrolled.0,
+            win_scrolled.1,
+            Some(2),
+        );
+        assert!(
+            sliced.len() <= (win_scrolled.1 - win_scrolled.0) + 2,
+            "mounted find buckets ({}) must not allocate R buckets",
+            sliced.len()
+        );
+
+        eprintln!(
+            "500x8 windowed table benchmark: mounted_rows={initial_mounted_rows}/501, col_cbs={col_cbs}, row_cbs={row_cbs}, insert_builds={insert_builds}, delete_builds={delete_builds}"
+        );
+    }
+
+    #[test]
+    fn focus_cell_at_clears_only_previous_active_cell_in_o1() {
+        let mut table = build_mixed_table(500, 8);
+        let _ = table.focus_cell_at(1, 0, 0, 0);
+        assert!(table.cell(0, 0).unwrap().focused);
+
+        // Plant a sentinel focused flag on an unrelated cell to verify focus_cell_at
+        // does not perform an O(R * C) full-grid scan.
+        table.cell_mut(250, 4).unwrap().focused = true;
+
+        let t0 = std::time::Instant::now();
+        for step in 1..=1000usize {
+            let r = step % 500;
+            let c = step % 8;
+            if (r, c) == (250, 4) {
+                continue;
+            }
+            let prev = table.active_cell;
+            let _ = table.focus_cell_at(1, r, c, 0);
+            assert!(
+                !table.cell(prev.0, prev.1).unwrap().focused,
+                "previous active_cell {prev:?} must be cleared"
+            );
+            assert!(
+                table.cell(r, c).unwrap().focused,
+                "new active_cell ({r}, {c}) must be focused"
+            );
+        }
+        let elapsed = t0.elapsed();
+        assert!(
+            table.cell(250, 4).unwrap().focused,
+            "focus_cell_at must clear only previous active_cell, not scan the full grid"
+        );
+        eprintln!("1000 focus_cell_at moves on 500x8 table took {elapsed:?}");
+    }
+
+    #[test]
+    fn small_table_at_threshold_remains_unwindowed_without_spacers() {
+        let _fonts = isolate_test_fonts();
+        let data_rows = TABLE_VIRTUALIZE_MIN_BODY_ROWS;
+        let cols = 3usize;
+        let mut md = String::from("| A | B | C |\n|:--|:--|:--|\n");
+        for r in 0..data_rows {
+            md.push_str(&format!("| a{r} | b{r} | c{r} |\n"));
+        }
+        let mut state = State::default();
+        state.open_document_in_tab(crate::document::OpenDocument::file(
+            md,
+            std::path::PathBuf::from("small_40.md"),
+        ));
+        let block_id = state
+            .active_document()
+            .unwrap()
+            .blocks
+            .id_at(0)
+            .expect("table block");
+
+        let mut rt = rune::Runtime::new(
+            state,
+            |s: &State, _cx| {
+                let k = crate::kit(false);
+                let rich = RichStyle::default();
+                let Some(doc) = s.active_document() else {
+                    return el();
+                };
+                let block_id = doc.blocks.id_at(0).unwrap_or(1);
+                let block_rev = doc.block_revs.get(&block_id).copied().unwrap_or(0);
+                doc.blocks
+                    .with_block_by_id(block_id, doc.focused_block, |b| match b {
+                        EditorBlock::Table { table, .. } => render_table_block(
+                            s.active_tab().id,
+                            block_id,
+                            block_rev,
+                            table,
+                            rich,
+                            false,
+                            crate::selection::TableVisualSelection::None,
+                            &[],
+                            760.0,
+                            Some(TableViewport {
+                                canvas_y: 48.0,
+                                viewport_h: 400.0,
+                                table_top_doc_y: 0.0,
+                                scale: 1.0,
+                                mounted_window: None,
+                            }),
+                            Language::En,
+                            &k,
+                        ),
+                        _ => el(),
+                    })
+                    .unwrap_or_else(el)
+            },
+            (900.0, 400.0),
+            rune::Env::default(),
+        );
+
+        reset_test_counters();
+        rt.frame(0.0);
+        assert_eq!(render_cell_wrap_calls(), (data_rows + 1) * cols);
+        assert!(rt.find(&format!("table-{block_id}-spacer-top")).is_none());
+        assert!(
+            rt.find(&format!("table-{block_id}-spacer-bottom"))
+                .is_none()
         );
     }
 }

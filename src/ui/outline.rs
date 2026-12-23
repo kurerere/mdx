@@ -1903,6 +1903,7 @@ pub(crate) fn outline_panel(s: &State, width: f32, body_w: f32, lang: Language, 
                                                     doc.active_heading =
                                                         Some(key_for_state.clone());
                                                     if doc.mode == DocumentMode::Source {
+                                                        doc.refresh_source_headings_if_dirty();
                                                         if let Some(offset) = doc
                                                             .cached_headings
                                                             .iter()

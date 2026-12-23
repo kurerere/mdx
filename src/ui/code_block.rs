@@ -200,6 +200,9 @@ pub(crate) struct CodeCardSpec<'a> {
     pub(crate) find_ranges: &'a [(usize, usize, bool)],
     pub(crate) prose_width: crate::settings::ProseWidth,
     pub(crate) lang: Language,
+    pub(crate) mermaid_worker: &'a mermaid::MermaidWorker,
+    pub(crate) mermaid_rev: u64,
+    pub(crate) wake_handle: Option<rune::AppHandle<State>>,
 }
 
 pub(crate) fn render_code_source_view(
@@ -250,6 +253,9 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
         find_ranges,
         prose_width,
         lang,
+        mermaid_worker,
+        mermaid_rev,
+        wake_handle,
     } = spec;
     let is_mermaid = mermaid::is_mermaid_language(language);
     let full_lines = body.lines().count();
@@ -293,6 +299,9 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
                 lang,
                 k,
                 (tab_id, reload_gen, block_rev),
+                mermaid_worker,
+                mermaid_rev,
+                wake_handle,
                 Some(|| render_code_source_view(body, language, prose_width, find_ranges, k)),
             )
         };
@@ -401,6 +410,9 @@ pub(crate) fn render_code_editor_card(
     copied: bool,
     picker_open: bool,
     lang: Language,
+    mermaid_worker: &mermaid::MermaidWorker,
+    mermaid_rev: u64,
+    wake_handle: Option<rune::AppHandle<State>>,
 ) -> El {
     let t = strings(lang);
     let is_mermaid = mermaid::is_mermaid_language(language);
@@ -518,6 +530,9 @@ pub(crate) fn render_code_editor_card(
             lang,
             k,
             (tab_id, reload_gen, mermaid_preview_rev),
+            mermaid_worker,
+            mermaid_rev,
+            wake_handle,
             None::<fn() -> El>,
         );
         card = card
