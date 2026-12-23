@@ -31397,7 +31397,13 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         let unmemoized_start = Instant::now();
         for _ in 0..100usize {
             let cloned_source = std::hint::black_box(rust_body.clone());
-            let built = render_code_source_view(&cloned_source, Some("rust"), 760.0, &[], &k);
+            let built = render_code_source_view(
+                &cloned_source,
+                Some("rust"),
+                crate::settings::ProseWidth::Standard,
+                &[],
+                &k,
+            );
             std::hint::black_box(built);
         }
         let unmemoized_elapsed = unmemoized_start.elapsed();
@@ -33447,6 +33453,341 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         assert!(rt.find("find-regex-error").is_none());
         let count_ok = element_info(&rt, "find-count");
         assert_eq!(count_ok.label.as_deref(), Some("1 of 1 match"));
+    }
+
+    #[test]
+    fn find_replace_regex_error_is_concise_single_line_in_en_and_zh() {
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file("Alpha beta\n".to_owned(), PathBuf::from("fr-regex-i18n.md")),
+            )];
+            s.active = 0;
+            let doc = open_document_mut(s);
+            doc.open_find_replace(false, tx);
+            doc.find_replace.use_regex = true;
+            doc.find_replace.query.text = "(unclosed".to_owned();
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+
+        let alert_en = element_info(&rt, "find-regex-error");
+        assert_eq!(alert_en.role, "alert");
+        let label_en = alert_en.label.as_deref().unwrap_or("");
+        assert!(
+            label_en.starts_with("Regex error: unclosed group"),
+            "got: {label_en:?}"
+        );
+        assert!(
+            !label_en.contains('\n') && !label_en.contains('^'),
+            "got: {label_en:?}"
+        );
+
+        rt.update(|s, _| {
+            s.appearance.language = Language::Zh;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let alert_zh = element_info(&rt, "find-regex-error");
+        assert_eq!(alert_zh.role, "alert");
+        let label_zh = alert_zh.label.as_deref().unwrap_or("");
+        assert!(
+            label_zh.starts_with("正则表达式错误：未闭合的分组"),
+            "got: {label_zh:?}"
+        );
+        assert!(
+            !label_zh.contains('\n') && !label_zh.contains('^'),
+            "got: {label_zh:?}"
+        );
+    }
+
+    #[test]
+    fn find_replace_reports_replacement_counts_and_clears_on_interaction() {
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(
+                    "foo bar foo baz foo qux foo\n".to_owned(),
+                    PathBuf::from("fr-replace-feedback.md"),
+                ),
+            )];
+            s.active = 0;
+            let doc = open_document_mut(s);
+            doc.open_find_replace(true, tx);
+            doc.find_replace.query.text = "foo".to_owned();
+            doc.find_replace.replacement.text = "bar".to_owned();
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).find_replace.matches.len(), 4);
+
+        // 1. Clicking find-replace-one reports 1 replacement in role="status".
+        click(&mut rt, "find-replace-one");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state).find_replace.last_replaced_count,
+            Some(1)
+        );
+        let count = element_info(&rt, "find-count");
+        assert_eq!(count.role, "status");
+        assert_eq!(count.label.as_deref(), Some("Replaced 1 match"));
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.path.contains("find-count")
+                    && e.text.as_deref() == Some("Replaced 1 match")),
+            "expected visible replacement feedback in find-count"
+        );
+
+        // 2. Navigating matches clears the replacement feedback.
+        click(&mut rt, "find-next");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state).find_replace.last_replaced_count,
+            None
+        );
+        assert_eq!(
+            element_info(&rt, "find-count").label.as_deref(),
+            Some("2 of 3 matches")
+        );
+
+        // 3. Clicking find-replace-all reports remaining 3 matches and avoids red 0/0.
+        click(&mut rt, "find-replace-all");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state).find_replace.last_replaced_count,
+            Some(3)
+        );
+        let count_all = element_info(&rt, "find-count");
+        assert_eq!(count_all.role, "status");
+        assert_eq!(count_all.label.as_deref(), Some("Replaced 3 matches"));
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|e| e.path.contains("find-count") && e.text.as_deref() == Some("0/0")),
+            "find-count must not show 0/0 immediately after Replace All"
+        );
+
+        // Chinese localization of replacement feedback.
+        rt.update(|s, _| {
+            s.appearance.language = Language::Zh;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            element_info(&rt, "find-count").label.as_deref(),
+            Some("已替换 3 项")
+        );
+
+        // 4. Toggling Aa, Whole Word, and Regex each clear replacement feedback.
+        for toggle_key in ["find-case-toggle", "find-word-toggle", "find-regex-toggle"] {
+            rt.update(|s, _| {
+                s.appearance.language = Language::En;
+                open_document_mut(s).find_replace.set_replace_feedback(2);
+            });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(
+                element_info(&rt, "find-count").label.as_deref(),
+                Some("Replaced 2 matches")
+            );
+
+            click(&mut rt, toggle_key);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(
+                open_document(&rt.state).find_replace.last_replaced_count,
+                None,
+                "toggling {toggle_key} must clear replacement feedback"
+            );
+        }
+
+        // 5. Keyboard Enter and Cmd+Enter in replace-input report replacement counts.
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.find_replace.case_sensitive = false;
+            doc.find_replace.whole_word = false;
+            doc.find_replace.use_regex = false;
+            doc.find_replace.query.text = "bar".to_owned();
+            doc.find_replace.replacement.text = "quux".to_owned();
+            doc.refresh_find_matches();
+            doc.find_replace.query.focused = false;
+            doc.find_replace.replacement.focused = true;
+            tx.focus("replace-input", false);
+        });
+        rt.frame(1.0 / 60.0);
+        let initial_bars = open_document(&rt.state).find_replace.matches.len();
+        assert!(initial_bars >= 3);
+
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state).find_replace.last_replaced_count,
+            Some(1)
+        );
+        assert_eq!(
+            element_info(&rt, "find-count").label.as_deref(),
+            Some("Replaced 1 match")
+        );
+
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        let expected_remaining = initial_bars - 1;
+        assert_eq!(
+            open_document(&rt.state).find_replace.last_replaced_count,
+            Some(expected_remaining)
+        );
+        assert_eq!(
+            element_info(&rt, "find-count").label.as_deref(),
+            Some(format!("Replaced {expected_remaining} matches").as_str())
+        );
+
+        // 6. Editing query in find-input clears replacement feedback.
+        click(&mut rt, "find-input");
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Text("x".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state).find_replace.last_replaced_count,
+            None
+        );
+
+        // 7. Closing the bar clears replacement feedback.
+        rt.update(|s, _| {
+            open_document_mut(s).find_replace.set_replace_feedback(4);
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "find-close");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state).find_replace.last_replaced_count,
+            None
+        );
+    }
+
+    #[test]
+    fn find_replace_bar_compact_reflow_preserves_input_width_and_standard_single_row() {
+        for text_scale in [1.0_f32, 1.25, 1.5] {
+            for replace_open in [false, true] {
+                let mut rt = Runtime::new(
+                    State::default(),
+                    view,
+                    MIN_WINDOW_SIZE,
+                    Env {
+                        system_dark: false,
+                        scale: 1.0,
+                    },
+                );
+                rt.set_system_text_scale(text_scale);
+                rt.update(|s, tx| {
+                    s.appearance.language = Language::En;
+                    s.tabs = vec![Tab::document(
+                        1,
+                        OpenDocument::new(TEST_SAMPLE.to_owned(), DocumentOrigin::Untitled),
+                    )];
+                    s.active = 0;
+                    s.sidebar_open = true;
+                    s.sidebar_mode = crate::folder_tree::SidebarMode::Outline;
+                    if let Some(doc) = s.active_document_mut() {
+                        doc.open_find_replace(replace_open, tx);
+                        doc.find_replace.query.text = "markdown".to_owned();
+                        doc.refresh_find_matches();
+                    }
+                });
+                for _ in 0..15 {
+                    rt.frame(1.0 / 60.0);
+                }
+
+                let panel = element_info(&rt, "outline-panel");
+                let divider = element_info(&rt, "outline-divider");
+                let bar = element_info(&rt, "find-replace-bar");
+                let rail = element_info(&rt, "document-action-rail");
+                let find_input = element_info(&rt, "find-input");
+
+                assert!(
+                    rt.find("find-controls-row").is_some(),
+                    "expected compact reflow at MIN_WINDOW_SIZE (scale={text_scale}, replace={replace_open})"
+                );
+                assert_in_viewport(&bar, MIN_WINDOW_SIZE);
+                assert!(
+                    bar.rect[0] >= panel.rect[0] + panel.rect[2],
+                    "bar overlapped outline-panel (scale={text_scale}, replace={replace_open})"
+                );
+                assert!(
+                    bar.rect[0] >= divider.rect[0] + divider.rect[2] + 11.5,
+                    "bar overlapped outline-divider (scale={text_scale}, replace={replace_open})"
+                );
+                assert!(
+                    bar.rect[0] + bar.rect[2] <= rail.rect[0] - 2.0,
+                    "bar overlapped document-action-rail (scale={text_scale}, replace={replace_open})"
+                );
+                assert!(
+                    find_input.rect[2] >= 120.0 && find_input.rect[3] > 0.0,
+                    "find-input must keep usable minimum width (scale={text_scale}, replace={replace_open}): rect={:?}",
+                    find_input.rect
+                );
+                for key in [
+                    "find-toggle-replace",
+                    "find-input",
+                    "find-close",
+                    "find-case-toggle",
+                    "find-word-toggle",
+                    "find-regex-toggle",
+                    "find-count",
+                    "find-prev",
+                    "find-next",
+                ] {
+                    let info = element_info(&rt, key);
+                    assert_in_viewport(&info, MIN_WINDOW_SIZE);
+                }
+                if replace_open {
+                    let replace_input = element_info(&rt, "replace-input");
+                    assert_in_viewport(&replace_input, MIN_WINDOW_SIZE);
+                    assert!(
+                        replace_input.rect[2] >= 120.0 && replace_input.rect[3] > 0.0,
+                        "replace-input must keep usable minimum width (scale={text_scale}): rect={:?}",
+                        replace_input.rect
+                    );
+                    for key in ["find-replace-one", "find-replace-all"] {
+                        assert_in_viewport(&element_info(&rt, key), MIN_WINDOW_SIZE);
+                    }
+                }
+            }
+        }
+
+        // Standard window width keeps the existing single-row layout unchanged.
+        for replace_open in [false, true] {
+            let mut rt = runtime();
+            rt.update(|s, tx| {
+                s.appearance.language = Language::En;
+                s.tabs = vec![Tab::document(
+                    1,
+                    OpenDocument::new(TEST_SAMPLE.to_owned(), DocumentOrigin::Untitled),
+                )];
+                s.active = 0;
+                if let Some(doc) = s.active_document_mut() {
+                    doc.open_find_replace(replace_open, tx);
+                }
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.find("find-controls-row").is_none(),
+                "standard width must keep single-row layout (replace={replace_open})"
+            );
+        }
     }
 
     #[test]
@@ -35952,6 +36293,269 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             vec![id_b, id_c],
             "completing K distinct images should trigger O(K) visible image memo rebuilds"
         );
+    }
+
+    #[test]
+    fn focus_mode_f8_toggles_and_only_rebuilds_affected_rows_on_focus_move() {
+        let md = "First paragraph.\n\nSecond paragraph.\n\nThird paragraph.\n\nFourth paragraph.\n";
+        let mut rt = runtime();
+        rt.set_viewport((1280.0, 800.0), 1.0);
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.to_owned(), PathBuf::from("focus.md")),
+            )];
+            s.active = 0;
+        });
+        rt.frame(0.001);
+
+        let ids: Vec<u64> = {
+            let doc = open_document(&rt.state);
+            (0..doc.blocks.len())
+                .filter_map(|i| doc.blocks.id_at(i))
+                .collect()
+        };
+        assert_eq!(ids.len(), 4);
+
+        // Press F8 to enable Focus Mode.
+        assert!(!rt.state.focus_mode);
+        let handled = dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Function(8),
+                mods: Mods::default(),
+            },
+        );
+        assert!(handled, "F8 must be handled as ToggleFocusMode");
+        assert!(rt.state.focus_mode);
+
+        // Focus block 0 and settle initial Focus Mode frame.
+        rt.update(|s, _| {
+            open_document_mut(s).focused_block = Some(ids[0]);
+        });
+        rt.frame(0.001);
+
+        // Moving focus from block 0 to block 1 should invalidate ONLY block 0 and block 1
+        // (previously active and newly active), leaving blocks 2 and 3 cached.
+        crate::ui::preview::reset_preview_row_build_counter();
+        rt.update(|s, _| {
+            open_document_mut(s).focused_block = Some(ids[1]);
+        });
+        rt.frame(0.001);
+
+        let rebuilt = crate::ui::preview::preview_built_block_ids();
+        assert!(
+            rebuilt.contains(&ids[0]) && rebuilt.contains(&ids[1]),
+            "expected old ({}) and new ({}) active rows to rebuild, got {rebuilt:?}",
+            ids[0],
+            ids[1]
+        );
+        assert!(
+            !rebuilt.contains(&ids[2]) && !rebuilt.contains(&ids[3]),
+            "unrelated rows must stay memoized on focus change, got {rebuilt:?}"
+        );
+
+        // Press F8 again to disable Focus Mode.
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Function(8),
+                mods: Mods::default(),
+            },
+        ));
+        assert!(!rt.state.focus_mode);
+    }
+
+    #[test]
+    fn typewriter_mode_f9_toggles_adds_padding_and_tracks_preview_and_source() {
+        let mut md = String::new();
+        for i in 0..30 {
+            md.push_str(&format!("Paragraph number {i} with drafting content.\n\n"));
+        }
+        let mut rt = runtime();
+        rt.set_viewport((1280.0, 800.0), 1.0);
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.clone(), PathBuf::from("typewriter.md")),
+            )];
+            s.active = 0;
+        });
+        rt.frame(0.001);
+        rt.frame(0.001);
+
+        let canvas_off = element_info(&rt, "document-canvas");
+        let column_off = element_info(&rt, "markdown-column");
+        let canvas_h_off = canvas_off.rect[3];
+        let top_pad_off = column_off.rect[1] - canvas_off.rect[1];
+        assert!(
+            (top_pad_off - 48.0).abs() <= 1.0,
+            "default top padding expected 48, got {top_pad_off}"
+        );
+
+        // Press F9 to enable Typewriter Mode.
+        assert!(!rt.state.typewriter_mode);
+        let handled = dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Function(9),
+                mods: Mods::default(),
+            },
+        );
+        assert!(handled, "F9 must be handled as ToggleTypewriterMode");
+        assert!(rt.state.typewriter_mode);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let canvas_on = element_info(&rt, "document-canvas");
+        let column_on = element_info(&rt, "markdown-column");
+        let canvas_h_on = canvas_on.rect[3];
+        let top_pad_on = column_on.rect[1] - canvas_on.rect[1];
+        assert!(
+            top_pad_on >= 300.0,
+            "typewriter mode top padding must be ~half viewport (got {top_pad_on})"
+        );
+        assert!(
+            canvas_h_on > canvas_h_off + 200.0,
+            "typewriter mode must add half-viewport vertical padding (off={canvas_h_off}, on={canvas_h_on})"
+        );
+
+        // Source mode caret centering calculation advances monotonically with caret line.
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.switch_to_source_with_tx(tx);
+            doc.edit.set_caret(0);
+        });
+        let y_top = open_document(&rt.state).source_typewriter_scroll_y();
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            let end = doc.edit.text.len();
+            doc.edit.set_caret(end);
+            s.sync_typewriter_scroll(tx);
+        });
+        let y_bottom = open_document(&rt.state).source_typewriter_scroll_y();
+        assert!(
+            y_bottom > y_top + 100.0,
+            "source typewriter target_y must grow as caret moves down (top={y_top}, bottom={y_bottom})"
+        );
+    }
+
+    #[test]
+    fn prose_width_and_line_height_update_layout_caches_and_code_wrap() {
+        let md = "A long paragraph with enough words to wrap across multiple lines when the prose column width changes from narrow to standard to wide to full width.\n\n```rust\nlet value = 1234567890;\n```\n";
+        let mut rt = runtime();
+        rt.set_viewport((1280.0, 800.0), 1.0);
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.to_owned(), PathBuf::from("layout.md")),
+            )];
+            s.active = 0;
+        });
+        rt.frame(0.001);
+
+        let first_id = open_document(&rt.state).blocks.id_at(0).expect("block 0");
+        let center_key = format!("center-1-{first_id}");
+        let width_of = |rt: &rune::Runtime<State>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(center_key.as_str()))
+                .map(|e| e.rect[2])
+                .expect("center element")
+        };
+
+        let std_w = width_of(&rt);
+        assert!(
+            (std_w - 760.0).abs() <= 2.0,
+            "Standard prose width expected ~760, got {std_w}"
+        );
+
+        crate::ui::code_block::reset_code_source_view_build_counter();
+        rt.update(|s, _| {
+            assert!(s.set_prose_width(settings::ProseWidth::Narrow));
+        });
+        rt.frame(0.001);
+        let narrow_w = width_of(&rt);
+        assert!(
+            (narrow_w - 640.0).abs() <= 2.0,
+            "Narrow prose width expected ~640, got {narrow_w}"
+        );
+        assert_eq!(
+            crate::ui::code_block::code_source_view_build_count(),
+            1,
+            "changing ProseWidth preset must rebuild CodeView with new wrap width"
+        );
+
+        rt.update(|s, _| {
+            assert!(s.set_prose_width(settings::ProseWidth::Wide));
+        });
+        rt.frame(0.001);
+        let wide_w = width_of(&rt);
+        assert!(
+            (wide_w - 960.0).abs() <= 2.0,
+            "Wide prose width expected ~960, got {wide_w}"
+        );
+
+        rt.update(|s, _| {
+            assert!(s.set_prose_width(settings::ProseWidth::Full));
+        });
+        rt.frame(0.001);
+        let full_w = width_of(&rt);
+        assert!(
+            full_w > wide_w + 100.0,
+            "Full prose width expected > Wide ({wide_w}), got {full_w}"
+        );
+
+        // Line height updates rich_text_style_with_line_height, cached_row_heights, and resets cleanly.
+        let h_default = open_document(&rt.state).cached_row_heights[0];
+        rt.update(|s, _| {
+            assert!(s.set_line_height(settings::LINE_HEIGHT_MAX));
+        });
+        rt.frame(0.001);
+        let h_loose = open_document(&rt.state).cached_row_heights[0];
+        assert!(
+            h_loose > h_default,
+            "increasing line height must increase row height estimate ({h_default} -> {h_loose})"
+        );
+
+        rt.update(|s, _| {
+            assert!(s.reset_line_height());
+        });
+        rt.frame(0.001);
+        let h_reset = open_document(&rt.state).cached_row_heights[0];
+        assert!(
+            (h_reset - h_default).abs() < 1e-3,
+            "resetting line height must restore default height estimate ({h_default} vs {h_reset})"
+        );
+
+        // Settings > Appearance exposes all new controls.
+        rt.update(|s, _| {
+            s.open_settings();
+        });
+        rt.frame(0.001);
+        let keys: std::collections::HashSet<String> =
+            rt.elements().into_iter().filter_map(|e| e.key).collect();
+        for expected in [
+            "setting-prose-width",
+            "prose-width-narrow",
+            "prose-width-standard",
+            "prose-width-wide",
+            "prose-width-full",
+            "setting-line-height",
+            "line-height-decrease",
+            "line-height-increase",
+            "line-height-reset",
+            "setting-focus-mode",
+            "focus-mode-toggle",
+            "setting-typewriter-mode",
+            "typewriter-mode-toggle",
+        ] {
+            assert!(
+                keys.contains(expected),
+                "Settings > Appearance missing control key '{expected}'"
+            );
+        }
     }
 
     #[test]

@@ -14,7 +14,7 @@ use crate::doc_store::{
 };
 use crate::find_replace::{FindReplaceState, MatchLocation, PreparedQuery};
 use crate::format::{LinkPopoverState, rich_target_edit_mut, selection_range};
-use crate::hit_test::{hit_test_rich_edit, rich_text_style};
+use crate::hit_test::{hit_test_rich_edit, rich_text_style_with_line_height};
 use crate::i18n::{Language, strings};
 use crate::rich_md::{
     EditorBlock, RichBlockKind, merge_rich_edits, new_rich_edit, split_rich_edit,
@@ -340,6 +340,20 @@ pub(crate) struct BlockMetadata {
 }
 
 pub(crate) fn compute_block_metadata(blocks: &BlockStore, scale: f32) -> BlockMetadata {
+    compute_block_metadata_with_layout(
+        blocks,
+        scale,
+        crate::settings::ProseWidth::Standard,
+        crate::settings::LINE_HEIGHT_DEFAULT,
+    )
+}
+
+pub(crate) fn compute_block_metadata_with_layout(
+    blocks: &BlockStore,
+    scale: f32,
+    prose_width: crate::settings::ProseWidth,
+    line_height: f32,
+) -> BlockMetadata {
     let len = blocks.len();
     let mut occurrences: HashMap<(usize, u64), usize> = HashMap::new();
     let mut headings = Vec::new();
@@ -378,7 +392,7 @@ pub(crate) fn compute_block_metadata(blocks: &BlockStore, scale: f32) -> BlockMe
     }
 
     let ordered_nums = blocks.compute_ordered_numbers();
-    let row_heights = blocks.all_row_heights(scale);
+    let row_heights = blocks.all_row_heights_with_layout(scale, prose_width, line_height);
     let mut row_offsets = Vec::with_capacity(row_heights.len() + 1);
     row_offsets.push(0.0);
     let mut acc = 0.0f32;
@@ -892,6 +906,10 @@ pub(crate) struct OpenDocument {
     pub(crate) cached_source_headings_dirty: bool,
     pub(crate) source_metadata_debounce_at: Option<f64>,
     pub(crate) cached_text_scale: f32,
+    pub(crate) cached_prose_width: crate::settings::ProseWidth,
+    pub(crate) cached_line_height: f32,
+    pub(crate) typewriter_last_target: Option<(u64, u64, u64)>,
+    pub(crate) typewriter_last_source_line: Option<usize>,
     pub(crate) cached_dirty: bool,
     pub(crate) cached_source_snapshot: Option<(u64, Arc<str>)>,
     pub(crate) cached_preview_snapshot: Option<(u64, LineEnding, Arc<FingerprintSnapshot>)>,
@@ -1010,6 +1028,10 @@ impl OpenDocument {
             cached_source_headings_dirty: false,
             source_metadata_debounce_at: None,
             cached_text_scale,
+            cached_prose_width: crate::settings::ProseWidth::Standard,
+            cached_line_height: crate::settings::LINE_HEIGHT_DEFAULT,
+            typewriter_last_target: None,
+            typewriter_last_source_line: None,
             cached_dirty: false,
             cached_source_snapshot: None,
             cached_preview_snapshot: None,
@@ -1099,6 +1121,34 @@ impl OpenDocument {
             .mono
             .line_px();
         (line_idx as f32 * line_px - 24.0).max(0.0)
+    }
+
+    pub(crate) fn active_block_id(&self) -> Option<u64> {
+        self.focused_block
+            .or(self.active_code_block)
+            .or(self.active_math_block)
+            .or(self.active_frontmatter_block)
+            .or_else(|| self.image_editor.as_ref().map(|e| e.block_id))
+    }
+
+    pub(crate) fn source_caret_line(&self) -> usize {
+        let clamped = self
+            .edit
+            .text
+            .floor_char_boundary(self.edit.focus.min(self.edit.text.len()));
+        self.edit.text[..clamped]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count()
+    }
+
+    pub(crate) fn source_typewriter_scroll_y(&self) -> f32 {
+        let line_idx = self.source_caret_line();
+        let line_px = crate::ui::kit_with_scale(false, self.cached_text_scale)
+            .ty
+            .mono
+            .line_px();
+        (line_idx as f32 * line_px + line_px * 0.5).max(0.0)
     }
 
     pub(crate) fn scroll_source_to_offset(&self, offset: usize, tx: &mut Tx) {
@@ -1298,9 +1348,13 @@ impl OpenDocument {
             self.cached_block_text_stats[idx] = new_stats;
         }
 
-        let new_h = self
-            .blocks
-            .estimate_slot_height(idx, false, self.cached_text_scale);
+        let new_h = self.blocks.estimate_slot_height_with_layout(
+            idx,
+            false,
+            self.cached_text_scale,
+            self.cached_prose_width,
+            self.cached_line_height,
+        );
         let delta = new_h - self.cached_row_heights[idx];
         if delta != 0.0 {
             self.cached_row_heights[idx] = new_h;
@@ -1386,7 +1440,12 @@ impl OpenDocument {
                 self.apply_metadata_splice(splice);
             }
             _ => {
-                let metadata = compute_block_metadata(&self.blocks, self.cached_text_scale);
+                let metadata = compute_block_metadata_with_layout(
+                    &self.blocks,
+                    self.cached_text_scale,
+                    self.cached_prose_width,
+                    self.cached_line_height,
+                );
                 self.apply_block_metadata(metadata);
             }
         }
@@ -1561,11 +1620,19 @@ impl OpenDocument {
 
         // 4. Update cached_row_heights for start..=(new_end) and recompute cached_row_offsets from start.
         let scale = self.cached_text_scale;
+        let prose_width = self.cached_prose_width;
+        let line_height = self.cached_line_height;
         let height_end = (new_end + 1).min(new_len);
         let mut heights_changed = !same_len;
         if same_len {
             for idx in start..height_end {
-                let new_h = self.blocks.estimate_slot_height(idx, false, scale);
+                let new_h = self.blocks.estimate_slot_height_with_layout(
+                    idx,
+                    false,
+                    scale,
+                    prose_width,
+                    line_height,
+                );
                 if self.cached_row_heights[idx].to_bits() != new_h.to_bits() {
                     self.cached_row_heights[idx] = new_h;
                     heights_changed = true;
@@ -1573,12 +1640,25 @@ impl OpenDocument {
             }
         } else {
             let new_heights: Vec<f32> = (start..new_end)
-                .map(|idx| self.blocks.estimate_slot_height(idx, false, scale))
+                .map(|idx| {
+                    self.blocks.estimate_slot_height_with_layout(
+                        idx,
+                        false,
+                        scale,
+                        prose_width,
+                        line_height,
+                    )
+                })
                 .collect();
             self.cached_row_heights.splice(start..old_end, new_heights);
             if new_end < new_len {
-                self.cached_row_heights[new_end] =
-                    self.blocks.estimate_slot_height(new_end, false, scale);
+                self.cached_row_heights[new_end] = self.blocks.estimate_slot_height_with_layout(
+                    new_end,
+                    false,
+                    scale,
+                    prose_width,
+                    line_height,
+                );
             }
         }
 
@@ -1662,19 +1742,37 @@ impl OpenDocument {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn sync_text_scale(&mut self, scale: f32) -> bool {
+        self.sync_layout_metrics(scale, self.cached_prose_width, self.cached_line_height)
+    }
+
+    pub(crate) fn sync_layout_metrics(
+        &mut self,
+        scale: f32,
+        prose_width: crate::settings::ProseWidth,
+        line_height: f32,
+    ) -> bool {
         let scale = sanitize_effective_text_scale(scale);
-        if (self.cached_text_scale - scale).abs() < 1e-4 {
+        let line_height = crate::settings::sanitize_line_height(line_height);
+        if (self.cached_text_scale - scale).abs() < 1e-4
+            && self.cached_prose_width == prose_width
+            && (self.cached_line_height - line_height).abs() < 1e-4
+        {
             return false;
         }
         self.cached_text_scale = scale;
+        self.cached_prose_width = prose_width;
+        self.cached_line_height = line_height;
         self.block_rects.clear();
         self.rich_field_doc_rects.clear();
         self.table_cell_doc_rects.clear();
         self.block_doc_y.clear();
         self.last_prune_canvas_y = None;
         if self.mode == DocumentMode::Preview {
-            let row_heights = self.blocks.all_row_heights(scale);
+            let row_heights =
+                self.blocks
+                    .all_row_heights_with_layout(scale, prose_width, line_height);
             let mut row_offsets = Vec::with_capacity(row_heights.len() + 1);
             row_offsets.push(0.0);
             let mut acc = 0.0f32;
@@ -4491,7 +4589,7 @@ impl OpenDocument {
                         None if wy >= r[1] + r[3] => edit.text.len(),
                         None => hit_test_rich_edit(
                             edit,
-                            rich_text_style(*kind, k),
+                            rich_text_style_with_line_height(*kind, k, self.cached_line_height),
                             rich_style,
                             Align::Start,
                             false,
@@ -5781,6 +5879,7 @@ impl OpenDocument {
     }
 
     pub(crate) fn refresh_find_matches(&mut self) {
+        self.find_replace.clear_replace_feedback();
         #[cfg(test)]
         {
             self.full_find_scan_count += 1;
@@ -5816,6 +5915,7 @@ impl OpenDocument {
         old_len: usize,
         new_len: usize,
     ) {
+        self.find_replace.clear_replace_feedback();
         if self.mode != DocumentMode::Source {
             self.refresh_find_matches();
             return;
@@ -5891,6 +5991,7 @@ impl OpenDocument {
     }
 
     pub(crate) fn refresh_find_matches_for_block(&mut self, block_id: u64) {
+        self.find_replace.clear_replace_feedback();
         if self.mode != DocumentMode::Preview {
             self.refresh_find_matches();
             return;
@@ -5981,6 +6082,7 @@ impl OpenDocument {
     }
 
     pub(crate) fn find_next(&mut self, tx: &mut Tx) {
+        self.find_replace.clear_replace_feedback();
         let len = self.find_replace.matches.len();
         if len == 0 {
             return;
@@ -5991,6 +6093,7 @@ impl OpenDocument {
     }
 
     pub(crate) fn find_prev(&mut self, tx: &mut Tx) {
+        self.find_replace.clear_replace_feedback();
         let len = self.find_replace.matches.len();
         if len == 0 {
             return;
@@ -7167,7 +7270,7 @@ mod hit_test_doc_point_tests {
                         None if wy >= r[1] + r[3] => edit.text.len(),
                         None => hit_test_rich_edit(
                             edit,
-                            rich_text_style(*kind, k),
+                            rich_text_style_with_line_height(*kind, k, doc.cached_line_height),
                             rich_style,
                             Align::Start,
                             false,
