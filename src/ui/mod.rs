@@ -341,6 +341,15 @@ pub(crate) static REFRESH_ICON: Icon = Icon {
     ),
 };
 
+pub(crate) static FOLDER_PLUS_ICON: Icon = Icon {
+    name: "mdx-folder-plus",
+    view: 24.0,
+    body: concat!(
+        r#"<path d="M3.5 6.5a1.5 1.5 0 0 1 1.5-1.5h4.2l1.8 2h8A1.5 1.5 0 0 1 20.5 8.5v9A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5v-11Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#,
+        r#"<path d="M12 10.5v5M9.5 13h5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
+    ),
+};
+
 pub(crate) static OUTLINE_ICON: Icon = Icon {
     name: "mdx-outline",
     view: 24.0,
@@ -1663,6 +1672,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     block_menu_overlay(s, &k, &mut overlays);
     code_lang_picker_overlay(s, &k, &mut overlays);
     tab_context_menu_overlay(s, &k, &mut overlays);
+    file_tree_context_menu_overlay(s, &k, &mut overlays);
     files_menu_overlay(s, &k, &mut overlays);
     let viewport = cx
         .layout_size("app")
@@ -1671,6 +1681,8 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         save_conflict_dialog(s, &k, viewport, &mut overlays);
     } else if s.unsaved_confirm.is_some() {
         unsaved_confirm_dialog(s, &k, viewport, &mut overlays);
+    } else if s.file_delete_confirm.is_some() {
+        file_delete_confirm_dialog(s, &k, viewport, &mut overlays);
     } else if s.recovery_prompt.is_some() {
         recovery_prompt_dialog(s, &k, viewport, &mut overlays);
     } else if s.settings.is_some() {
