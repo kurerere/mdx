@@ -258,6 +258,9 @@ pub(crate) fn sanitize_html_link_href(url: &str) -> Option<&str> {
     if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
         return None;
     }
+    if matches!(trimmed.as_bytes(), [b'\\', ..] | [b'/', b'/' | b'\\', ..]) {
+        return None;
+    }
     let prefix = match trimmed.find(['/', '?', '#']) {
         Some(idx) => &trimmed[..idx],
         None => trimmed,
@@ -1093,6 +1096,50 @@ mod tests {
                 "allowed URL {raw_url:?} failed"
             );
         }
+    }
+
+    #[test]
+    fn sanitize_html_link_href_rejects_protocol_relative_and_unc_urls() {
+        let disallowed = [
+            "//example.invalid/mdx-marker",
+            r"\\example.invalid\mdx-marker",
+            r"/\example.invalid/mdx-marker",
+            r"\/example.invalid/mdx-marker",
+            r"\example.invalid\mdx-marker",
+            "  //example.invalid/mdx-marker  ",
+            r"  \\example.invalid\mdx-marker  ",
+            r"  /\example.invalid/mdx-marker  ",
+            r"  \/example.invalid/mdx-marker  ",
+        ];
+
+        for url in disallowed {
+            assert_eq!(
+                sanitize_html_link_href(url),
+                None,
+                "disallowed URL {url:?} should be rejected"
+            );
+
+            let edit = new_rich_edit(
+                "click here",
+                vec![
+                    MarkRange::new(0..10, Mark::Link(url.to_owned())),
+                    MarkRange::new(0..5, Mark::Bold),
+                ],
+            );
+            let html = inline_edit_to_html(&edit);
+            assert!(
+                !html.contains("<a "),
+                "disallowed URL {url:?} emitted anchor tag: {html}"
+            );
+            assert!(
+                !html.contains("</a>"),
+                "disallowed URL {url:?} emitted closing anchor tag: {html}"
+            );
+            assert_eq!(html, "<strong>click</strong> here");
+        }
+
+        assert_eq!(sanitize_html_link_href("/docs/guide"), Some("/docs/guide"));
+        assert_eq!(sanitize_html_link_href("./page.md"), Some("./page.md"));
     }
 
     #[test]
