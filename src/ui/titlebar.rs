@@ -1,4 +1,6 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::path::{Component, Path};
 
 use crate::app::*;
 use crate::document::*;
@@ -819,6 +821,100 @@ pub(crate) fn recovery_prompt_dialog(
     dialog.footer(footer).build(k, overlays);
 }
 
+fn parent_segments_reversed(path: &Path) -> Vec<String> {
+    let Some(parent) = path.parent() else {
+        return Vec::new();
+    };
+    let mut segments = Vec::new();
+    for comp in parent.components() {
+        match comp {
+            Component::Normal(s) => {
+                let text = s.to_string_lossy();
+                if !text.is_empty() {
+                    segments.push(text.into_owned());
+                }
+            }
+            Component::Prefix(prefix) => {
+                let text = prefix.as_os_str().to_string_lossy();
+                if !text.is_empty() {
+                    segments.push(text.into_owned());
+                }
+            }
+            Component::ParentDir => segments.push("..".to_owned()),
+            Component::CurDir | Component::RootDir => {}
+        }
+    }
+    segments.reverse();
+    segments
+}
+
+fn format_disambiguated_label(name: &str, rev_parents: &[String], depth: usize) -> String {
+    let take = depth.min(rev_parents.len());
+    if take == 0 {
+        return name.to_owned();
+    }
+    let mut out = String::new();
+    for seg in rev_parents[..take].iter().rev() {
+        out.push_str(seg);
+        out.push('/');
+    }
+    out.push_str(name);
+    out
+}
+
+pub(crate) fn disambiguated_tab_labels(tabs: &[Tab], lang: Language) -> Vec<String> {
+    let mut labels: Vec<String> = Vec::with_capacity(tabs.len());
+    let mut groups: HashMap<String, Vec<(usize, &Path)>> = HashMap::new();
+
+    for (idx, tab) in tabs.iter().enumerate() {
+        if let Some(path) = tab.as_document().and_then(OpenDocument::path) {
+            let name = file_name(path);
+            groups.entry(name.clone()).or_default().push((idx, path));
+            labels.push(name);
+        } else {
+            labels.push(tab.title(lang));
+        }
+    }
+
+    for (name, entries) in groups {
+        if entries.len() < 2 {
+            continue;
+        }
+        let rev_parents: Vec<Vec<String>> = entries
+            .iter()
+            .map(|(_, path)| parent_segments_reversed(path))
+            .collect();
+        let mut depths = vec![1usize; entries.len()];
+        let mut candidates = vec![String::new(); entries.len()];
+
+        loop {
+            let mut counts: HashMap<&str, usize> = HashMap::with_capacity(entries.len());
+            for i in 0..entries.len() {
+                candidates[i] = format_disambiguated_label(&name, &rev_parents[i], depths[i]);
+            }
+            for cand in &candidates {
+                *counts.entry(cand.as_str()).or_insert(0) += 1;
+            }
+            let mut expanded = false;
+            for i in 0..entries.len() {
+                if counts[candidates[i].as_str()] > 1 && depths[i] < rev_parents[i].len() {
+                    depths[i] += 1;
+                    expanded = true;
+                }
+            }
+            if !expanded {
+                break;
+            }
+        }
+
+        for ((tab_idx, _), label) in entries.into_iter().zip(candidates) {
+            labels[tab_idx] = label;
+        }
+    }
+
+    labels
+}
+
 pub(crate) fn tab_bar(
     s: &State,
     insets: ChromeInsets,
@@ -840,7 +936,8 @@ pub(crate) fn tab_bar(
     let window_opening = s.is_current_window_opening();
     let only_empty = s.tabs.len() == 1 && s.tabs[0].is_empty();
     let ctx_tab_id = s.tab_context_menu.as_ref().map(|m| m.tab_id);
-    let items = s.tabs.iter().map(|tab| {
+    let tab_labels = disambiguated_tab_labels(&s.tabs, lang);
+    let items = s.tabs.iter().zip(tab_labels).map(|(tab, label)| {
         let tab_id = tab.id;
         let doc = tab.as_document();
         let dirty = doc.is_some_and(OpenDocument::is_dirty);
@@ -855,7 +952,7 @@ pub(crate) fn tab_bar(
         } else {
             None
         };
-        TabItem::new(tab.key_id(), tab.title(lang))
+        let mut item = TabItem::new(tab.key_id(), label)
             .icon(if tab.is_empty() {
                 &MARKDOWN_MARK
             } else {
@@ -863,31 +960,34 @@ pub(crate) fn tab_bar(
             })
             .status(status)
             .closable(!(only_empty && tab.is_empty()))
-            .marked(ctx_tab_id == Some(tab_id))
-            .decorate(move |el, _| {
-                el.on_secondary_press(move |s: &mut State, press, _| {
-                    s.push_overlay_focus(OverlayKind::TabContextMenu, format!("t-{tab_id}"), false);
-                    s.tab_context_menu = Some(TabContextMenuState {
-                        tab_id,
-                        x: press.x,
-                        y: press.y,
-                    });
-                })
-                .on_key(move |s: &mut State, ev, tx| {
-                    if ev.key == Key::Function(10)
-                        && ev.mods.shift
-                        && !ev.mods.cmd
-                        && !ev.mods.ctrl
-                        && !ev.mods.alt
-                        && !ev.mods.logo
-                    {
-                        let key = format!("t-{tab_id}");
-                        s.open_tab_context_menu_for_anchor(tab_id, key.clone(), key, true, tx);
-                        return true;
-                    }
-                    false
-                })
+            .marked(ctx_tab_id == Some(tab_id));
+        if let Some(path) = doc.and_then(OpenDocument::path) {
+            item = item.help(path.display().to_string());
+        }
+        item.decorate(move |el, _| {
+            el.on_secondary_press(move |s: &mut State, press, _| {
+                s.push_overlay_focus(OverlayKind::TabContextMenu, format!("t-{tab_id}"), false);
+                s.tab_context_menu = Some(TabContextMenuState {
+                    tab_id,
+                    x: press.x,
+                    y: press.y,
+                });
             })
+            .on_key(move |s: &mut State, ev, tx| {
+                if ev.key == Key::Function(10)
+                    && ev.mods.shift
+                    && !ev.mods.cmd
+                    && !ev.mods.ctrl
+                    && !ev.mods.alt
+                    && !ev.mods.logo
+                {
+                    let key = format!("t-{tab_id}");
+                    s.open_tab_context_menu_for_anchor(tab_id, key.clone(), key, true, tx);
+                    return true;
+                }
+                false
+            })
+        })
     });
     let new_tab_sc = s.shortcuts.label(ShortcutAction::NewTab);
     let new_tab_help = if new_tab_sc.is_empty() {
@@ -905,7 +1005,7 @@ pub(crate) fn tab_bar(
         .key("new-tab-button")
         .no_window_drag();
     let tab_actions_help = format!("{} (Shift+F10)", t.tab_context_menu);
-    let tab_actions = IconButton::new(&glyphs::CHEVRON_DOWN)
+    let tab_actions = IconButton::new(&MORE_HORIZONTAL_ICON)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Regular)
         .label(t.tab_context_menu)
@@ -1081,6 +1181,14 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
         )
         .separator()
         .item(
+            MenuItem::new(t.print_document)
+                .key("tab-ctx-print")
+                .disabled(!is_document_tab)
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    let _ = request_print_for_tab(s, tab_id, tx);
+                }),
+        )
+        .item(
             MenuItem::new(t.export_html)
                 .key("tab-ctx-export-html")
                 .disabled(
@@ -1100,6 +1208,23 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
                 )
                 .on_select_tx(move |s: &mut State, tx: &mut Tx| {
                     request_export_for_tab(s, tab_id, crate::export::ExportFormat::Pdf, tx);
+                }),
+        )
+        .separator()
+        .item(
+            MenuItem::new(t.copy_as_html)
+                .key("tab-ctx-copy-html")
+                .disabled(!is_document_tab)
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    let _ = copy_tab_as_html(s, tab_id, tx);
+                }),
+        )
+        .item(
+            MenuItem::new(t.copy_as_markdown)
+                .key("tab-ctx-copy-markdown")
+                .disabled(!is_document_tab)
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    let _ = copy_tab_as_markdown(s, tab_id, tx);
                 }),
         )
         .separator()
@@ -1525,6 +1650,27 @@ pub(crate) fn document_action_rail(
         },
     );
 
+    let print_btn = rail_icon_button(
+        s,
+        RailButtonSpec {
+            key: "action-print",
+            label: Cow::Borrowed(t.print_document),
+            action: ShortcutAction::Print,
+            glyph: &PRINT_ICON,
+            glyph_size: 16.0,
+            active: false,
+            expandable: false,
+            enabled: true,
+            busy: false,
+            attention_dot: false,
+            reduced_motion,
+        },
+        k,
+        |s: &mut State, tx| {
+            let _ = request_print_active_document(s, tx);
+        },
+    );
+
     col()
         .key("document-action-rail")
         .pin(None, Some(48.0), Some(14.0), None)
@@ -1535,6 +1681,7 @@ pub(crate) fn document_action_rail(
         .child(reload_btn)
         .child(export_html_btn)
         .child(export_pdf_btn)
+        .child(print_btn)
 }
 
 pub(crate) fn outline_toggle(s: &State, lang: Language, k: &Kit) -> El {

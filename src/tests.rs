@@ -21513,7 +21513,7 @@ let c = 3;
         rt.frame(1.0 / 60.0);
 
         let btn = element_info(&rt, "tab-actions-button");
-        assert_eq!(btn.label.as_deref(), Some("Tab Actions"));
+        assert_eq!(btn.label.as_deref(), Some("Active Tab Actions"));
         assert!(btn.rect[2] >= MIN_TARGET_SIZE && btn.rect[3] >= MIN_TARGET_SIZE);
 
         // Single tab: Move Left, Move Right, and Move to New Window are disabled.
@@ -29390,6 +29390,261 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn print_and_copy_shortcuts_and_ui_surface_work_across_document_and_empty_tabs() {
+        let path = temp_markdown("print-copy-surface", "# Title\n\nHello **world**.\n");
+
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(1.0 / 60.0);
+
+        let vp = DEFAULT_WINDOW_SIZE;
+        let export_pdf_btn = element_info(&rt, "action-export-pdf");
+        let print_btn = element_info(&rt, "action-print");
+        assert_in_viewport(&print_btn, vp);
+        assert!(print_btn.focusable);
+        assert!(print_btn.rect[1] >= export_pdf_btn.rect[1] + export_pdf_btn.rect[3] + 4.0);
+
+        // Open tab context menu for the document tab: print & copy items must be enabled.
+        let doc_tab_id = rt.state.active_tab().id;
+        rt.update(|s, _| {
+            s.tab_context_menu = Some(TabContextMenuState {
+                tab_id: doc_tab_id,
+                x: 80.0,
+                y: 36.0,
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!element_info(&rt, "tab-ctx-print").disabled);
+        assert!(!element_info(&rt, "tab-ctx-copy-html").disabled);
+        assert!(!element_info(&rt, "tab-ctx-copy-markdown").disabled);
+
+        // Open tab context menu for an empty tab: print & copy items must be disabled.
+        rt.update(|s, _| {
+            s.new_empty_tab();
+            let empty_id = s.active_tab().id;
+            s.tab_context_menu = Some(TabContextMenuState {
+                tab_id: empty_id,
+                x: 120.0,
+                y: 36.0,
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(element_info(&rt, "tab-ctx-print").disabled);
+        assert!(element_info(&rt, "tab-ctx-copy-html").disabled);
+        assert!(element_info(&rt, "tab-ctx-copy-markdown").disabled);
+
+        // Verify default shortcut specs parse cleanly and have no conflicts on any platform.
+        let cfg = crate::shortcuts::ShortcutConfig::default();
+        assert_eq!(
+            cfg.spec(crate::shortcuts::ShortcutAction::Print),
+            "mod+shift+alt+p"
+        );
+        assert_eq!(
+            cfg.spec(crate::shortcuts::ShortcutAction::CopyAsHtml),
+            "mod+shift+c"
+        );
+        assert_eq!(
+            cfg.spec(crate::shortcuts::ShortcutAction::CopyAsMarkdown),
+            "mod+alt+c"
+        );
+        for platform in [
+            rune::KeyPlatform::Windows,
+            rune::KeyPlatform::Linux,
+            rune::KeyPlatform::Mac,
+        ] {
+            for action in [
+                crate::shortcuts::ShortcutAction::Print,
+                crate::shortcuts::ShortcutAction::CopyAsHtml,
+                crate::shortcuts::ShortcutAction::CopyAsMarkdown,
+            ] {
+                let chord = cfg
+                    .chord(action)
+                    .expect("default shortcut must parse cleanly");
+                assert_eq!(
+                    cfg.find_conflict_on(action, chord, platform),
+                    None,
+                    "unexpected shortcut conflict for {:?} on {:?}",
+                    action,
+                    platform
+                );
+            }
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn auto_print_html_document_and_print_ready_worker_flow() {
+        let md = "# Printable Doc\n\nParagraph with **bold** text.\n";
+        let normal_opts =
+            crate::export::HtmlExportOptions::new("Printable", false, Language::En, None, None);
+        let normal_html = crate::export::render_markdown_to_html_document(md, &normal_opts).html;
+        assert!(!normal_html.contains("window.print()"));
+        assert!(!normal_html.contains("script-src 'unsafe-inline'"));
+
+        let mut print_opts = normal_opts;
+        print_opts.auto_print = true;
+        let print_html = crate::export::render_markdown_to_html_document(md, &print_opts).html;
+        assert!(print_html.contains("window.print()"));
+        assert!(print_html.contains("script-src 'unsafe-inline'"));
+
+        let dir =
+            std::env::temp_dir().join(format!("mdx-print-worker-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("printable.md");
+        std::fs::write(&src_path, md).unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            load_file(s, &src_path);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let tab_id = rt.state.active_tab().id;
+        let print_out = dir.join("printable.print.html");
+        let main_thread_id = std::thread::current().id();
+
+        rt.update(|s, _| {
+            assert!(enqueue_print_for_tab(s, tab_id, Some(print_out.clone())));
+        });
+        rt.state.export_worker.flush();
+        assert_ne!(
+            rt.state.export_worker.last_worker_thread_id(),
+            Some(main_thread_id),
+            "print job must execute on background worker thread"
+        );
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_exports(tx));
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.state.errors.is_empty());
+        let notice = rt
+            .state
+            .export_notice
+            .as_ref()
+            .expect("print notice should be populated after PrintReady");
+        assert_eq!(notice.open_path.as_deref(), Some(print_out.as_path()));
+        assert!(print_out.is_file());
+        let written = std::fs::read_to_string(&print_out).unwrap();
+        assert!(written.contains("window.print()"));
+        assert!(written.contains("<h1 id=\"printable-doc\">Printable Doc</h1>"));
+        assert!(rt.find("export-notice-bar").is_some());
+        assert!(rt.find("export-notice-open-browser").is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_as_html_and_markdown_write_plain_text_for_selection_full_doc_and_empty_doc() {
+        let md = "# Heading\n\nFirst **bold** paragraph.\n\nSecond paragraph.\n";
+        let path = temp_markdown("copy-html-md", md);
+        let mut rt = runtime();
+        let cb = rune::clipboard::memory();
+        rt.use_clipboard(&cb);
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            load_file(s, &path);
+        });
+        let _ = std::fs::remove_file(&path);
+        rt.frame(1.0 / 60.0);
+
+        // Full-document Copy as Markdown (no selection).
+        rt.update(|s, tx| {
+            assert!(copy_active_as_markdown(s, tx));
+        });
+        assert_eq!(
+            cb.text().as_deref().map(String::as_str),
+            Some("# Heading\n\nFirst **bold** paragraph.\n\nSecond paragraph.\n")
+        );
+        assert_eq!(
+            rt.state.export_notice.as_ref().map(|n| n.message.as_str()),
+            Some("Copied Markdown to clipboard")
+        );
+        assert!(
+            rt.state
+                .export_notice
+                .as_ref()
+                .is_some_and(|n| n.open_path.is_none())
+        );
+
+        // Full-document Copy as HTML (no selection).
+        rt.update(|s, tx| {
+            assert!(copy_active_as_html(s, tx));
+        });
+        let full_html = cb.text().expect("expected plain-text HTML on clipboard");
+        assert!(full_html.contains("<h1>Heading</h1>"));
+        assert!(full_html.contains("<p>First <strong>bold</strong> paragraph.</p>"));
+        assert!(full_html.contains("<p>Second paragraph.</p>"));
+        assert_eq!(
+            rt.state.export_notice.as_ref().map(|n| n.message.as_str()),
+            Some("Copied HTML to clipboard")
+        );
+
+        // Preview multi-block selection copies only the selected range via keyboard shortcuts.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            let id1 = doc.blocks.id_at(1).unwrap();
+            let id2 = doc.blocks.id_at(2).unwrap();
+            doc.selection = Some(selection::PreviewSelection::Blocks(
+                selection::MultiBlockSelection {
+                    anchor: selection::DocPoint {
+                        block_id: id1,
+                        offset: 0,
+                    },
+                    focus: selection::DocPoint {
+                        block_id: id2,
+                        offset: 6,
+                    },
+                },
+            ));
+        });
+
+        send_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("c".into()),
+                mods: Mods {
+                    cmd: true,
+                    alt: true,
+                    ..Mods::default()
+                },
+            },
+        );
+        let sel_md = cb.text().expect("expected selected Markdown on clipboard");
+        assert!(sel_md.contains("First **bold** paragraph."));
+        assert!(sel_md.contains("Second"));
+        assert!(!sel_md.contains("# Heading"));
+
+        send_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("c".into()),
+                mods: Mods {
+                    cmd: true,
+                    shift: true,
+                    ..Mods::default()
+                },
+            },
+        );
+        let sel_html = cb.text().expect("expected selected HTML on clipboard");
+        assert!(sel_html.contains("<strong>bold</strong>"));
+        assert!(sel_html.contains("Second"));
+        assert!(!sel_html.contains("<h1>Heading</h1>"));
+
+        // Empty document returns early without panicking or clobbering the clipboard.
+        let prev_clip = cb.text();
+        rt.update(|s, tx| {
+            open_blank_document(s);
+            assert!(!copy_active_as_markdown(s, tx));
+            assert!(!copy_active_as_html(s, tx));
+        });
+        assert_eq!(cb.text(), prev_clip);
     }
 
     #[test]
@@ -37412,6 +37667,186 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn sidebar_mode_serialization_backward_compatible() {
+        use crate::folder_tree::SidebarMode;
+        assert_eq!(
+            serde_json::from_str::<SidebarMode>("\"outline\"").unwrap(),
+            SidebarMode::Outline
+        );
+        assert_eq!(
+            serde_json::from_str::<SidebarMode>("\"files\"").unwrap(),
+            SidebarMode::Files
+        );
+        assert_eq!(
+            serde_json::from_str::<SidebarMode>("\"search\"").unwrap(),
+            SidebarMode::Search
+        );
+        assert_eq!(
+            serde_json::to_string(&SidebarMode::Search).unwrap(),
+            "\"search\""
+        );
+    }
+
+    #[test]
+    fn workspace_search_shortcut_opens_sidebar_and_focuses_input() {
+        use crate::folder_tree::SidebarMode;
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("note.md"), "# Note\nhello world\n").unwrap();
+
+        let mut rt = runtime();
+        rt.set_system_reduced_motion(true);
+        rt.state.reset_to_empty();
+        rt.state.folder_tree.clear();
+        rt.frame(0.0);
+        assert!(!rt.state.sidebar_open);
+        assert!(rt.state.folder_tree.root.is_none());
+
+        // Press Cmd/Ctrl+Shift+F with no folder open: opens sidebar to Search and shows empty state.
+        let ev = KeyEvent {
+            key: Key::Command('f'),
+            mods: Mods {
+                cmd: true,
+                ctrl: !cfg!(target_os = "macos"),
+                shift: true,
+                ..Mods::default()
+            },
+        };
+        assert!(dispatch_key(&mut rt, ev.clone()));
+        rt.frame(0.0);
+        assert!(rt.state.sidebar_open);
+        assert_eq!(rt.state.sidebar_mode, SidebarMode::Search);
+        assert!(rt.find("search-empty-open-folder").is_some());
+
+        // Close sidebar, open a folder, then press Cmd/Ctrl+Shift+F again: focuses workspace-search-input.
+        rt.state.open_folder(tmp.path());
+        rt.state.sidebar_open = false;
+        rt.state.sidebar_mode = SidebarMode::Outline;
+        rt.frame(0.0);
+
+        assert!(dispatch_key(&mut rt, ev));
+        rt.frame(0.0);
+        assert!(rt.state.sidebar_open);
+        assert_eq!(rt.state.sidebar_mode, SidebarMode::Search);
+        assert!(rt.state.workspace_search.query.focused);
+        assert_eq!(focused_key(&rt).as_deref(), Some("workspace-search-input"));
+    }
+
+    #[test]
+    fn workspace_search_toggles_and_inline_regex_error() {
+        use crate::folder_tree::SidebarMode;
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("words.md"), "Foo foo foobar\n").unwrap();
+
+        let mut rt = runtime();
+        rt.state.open_folder(tmp.path());
+        rt.state.sidebar_mode = SidebarMode::Search;
+        rt.state.sidebar_open = true;
+        rt.state.workspace_search.query = rune::TextEdit::new("[unclosed");
+        rt.state.toggle_workspace_search_regex();
+        rt.state.workspace_search_worker.flush();
+        rt.state.apply_completed_workspace_search();
+        rt.frame(0.0);
+
+        assert!(rt.state.workspace_search.regex_error.is_some());
+        assert!(rt.find("workspace-search-regex-error").is_some());
+
+        // Switch off regex and test case-sensitive + whole-word toggles.
+        rt.state.workspace_search.query = rune::TextEdit::new("foo");
+        rt.state.toggle_workspace_search_regex();
+        rt.state.workspace_search_worker.flush();
+        rt.state.apply_completed_workspace_search();
+        assert!(rt.state.workspace_search.regex_error.is_none());
+        assert_eq!(rt.state.workspace_search.total_matches, 3);
+
+        rt.state.toggle_workspace_search_case();
+        rt.state.workspace_search_worker.flush();
+        rt.state.apply_completed_workspace_search();
+        assert_eq!(rt.state.workspace_search.total_matches, 2);
+
+        rt.state.toggle_workspace_search_whole_word();
+        rt.state.workspace_search_worker.flush();
+        rt.state.apply_completed_workspace_search();
+        assert_eq!(rt.state.workspace_search.total_matches, 1);
+    }
+
+    #[test]
+    fn workspace_search_dirty_buffer_and_click_to_scroll_source_and_preview() {
+        use crate::folder_tree::SidebarMode;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let alpha_path = tmp.path().join("alpha.md");
+        let beta_path = tmp.path().join("beta.md");
+        std::fs::write(&alpha_path, "disk_alpha_content\n").unwrap();
+        let mut beta_lines = String::new();
+        for i in 1..=79 {
+            beta_lines.push_str(&format!("Paragraph line {i}\n\n"));
+        }
+        let target_offset = beta_lines.len();
+        beta_lines.push_str("Deep target_needle_token here\n");
+        std::fs::write(&beta_path, &beta_lines).unwrap();
+
+        let mut rt = runtime();
+        rt.state.open_folder(tmp.path());
+        load_file(&mut rt.state, &alpha_path);
+
+        // Edit alpha.md in memory without saving.
+        let doc = rt.state.active_document_mut().unwrap();
+        doc.switch_to_source();
+        doc.edit.text = "unsaved_live_token\n".to_owned();
+        doc.cached_dirty = true;
+
+        rt.state.sidebar_mode = SidebarMode::Search;
+        rt.state.sidebar_open = true;
+        rt.state.workspace_search.query = rune::TextEdit::new("unsaved_live_token");
+        rt.state.dispatch_workspace_search_now();
+        rt.state.workspace_search_worker.flush();
+        rt.state.apply_completed_workspace_search();
+        assert_eq!(rt.state.workspace_search.total_files_matched, 1);
+        assert_eq!(rt.state.workspace_search.groups[0].display_path, "alpha.md");
+
+        // Search for deep token in unopened beta.md and click result via async DocumentIoWorker.
+        rt.state.workspace_search.query = rune::TextEdit::new("target_needle_token");
+        rt.state.dispatch_workspace_search_now();
+        rt.state.workspace_search_worker.flush();
+        rt.state.apply_completed_workspace_search();
+        assert_eq!(rt.state.workspace_search.total_files_matched, 1);
+        assert_eq!(rt.state.workspace_search.groups[0].display_path, "beta.md");
+        let match_byte_offset = rt.state.workspace_search.groups[0].matches[0].byte_offset;
+        assert_eq!(match_byte_offset, target_offset + "Deep ".len());
+
+        rt.state.force_async_doc_io = true;
+        rt.update(|s, tx| {
+            s.open_workspace_search_match(0, 0, tx);
+        });
+        assert!(rt.state.workspace_search.pending_navigation.is_some());
+        rt.state.doc_io_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_document_io(tx));
+        });
+        assert!(rt.state.workspace_search.pending_navigation.is_none());
+        let active_doc = rt.state.active_document().unwrap();
+        assert_eq!(active_doc.path(), Some(beta_path.as_path()));
+        assert_eq!(active_doc.mode, DocumentMode::Preview);
+        assert!(active_doc.find_replace.open);
+        assert_eq!(active_doc.find_replace.matches.len(), 1);
+        assert_eq!(active_doc.find_replace.current, 0);
+
+        // Switch beta.md to Source mode and click the same result again: jumps to exact byte offset.
+        rt.state.active_document_mut().unwrap().switch_to_source();
+        rt.state.active_document_mut().unwrap().edit.set_caret(0);
+        rt.update(|s, tx| {
+            s.open_workspace_search_match(0, 0, tx);
+        });
+        let source_doc = rt.state.active_document().unwrap();
+        assert_eq!(source_doc.mode, DocumentMode::Source);
+        assert_eq!(source_doc.edit.focus, match_byte_offset);
+        assert!(source_doc.find_replace.open);
+        assert_eq!(source_doc.find_replace.matches.len(), 1);
+    }
+
+    #[test]
     fn split_mode_toggle_button_and_shortcut_round_trip() {
         let mut rt = runtime();
         rt.update(|s, _| {
@@ -39007,6 +39442,573 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn failed_image_retry_button_evicts_failure_and_reloads_without_opening_editor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let assets = dir.path().join("assets");
+        std::fs::create_dir_all(&assets).expect("create assets dir");
+        let doc_path = dir.path().join("doc.md");
+        let target_png = assets.join("later.png");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            let mut doc = OpenDocument::file(
+                "![Later image](assets/later.png)\n".to_owned(),
+                doc_path.clone(),
+            );
+            doc.switch_to_preview();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+        rt.state.image_loader.flush();
+        rt.update(|s, tx| {
+            let _ = poll_app(s, tx.clock(), tx);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let img_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        assert!(
+            rt.find(&format!("image-error-{img_id}")).is_some(),
+            "missing local image should render error card"
+        );
+        assert!(
+            rt.find(&format!("image-retry-{img_id}")).is_some(),
+            "failed image card should expose Retry button"
+        );
+
+        // Create the missing file, then click Retry.
+        std::fs::write(&target_png, decode_test_b64(TEST_PNG_64X48_B64)).expect("write later.png");
+
+        click(&mut rt, &format!("image-retry-{img_id}"));
+        rt.frame(1.0 / 60.0);
+        assert!(
+            open_document(&rt.state).image_editor.is_none(),
+            "clicking Retry must not open the inline image editor"
+        );
+
+        rt.state.image_loader.flush();
+        rt.update(|s, tx| {
+            let _ = poll_app(s, tx.clock(), tx);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.find(&format!("image-pixels-{img_id}")).is_some(),
+            "retrying after file becomes available should render the image"
+        );
+    }
+
+    #[test]
+    fn failed_image_card_click_focuses_url_input_and_typing_defers_load_until_enter() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let assets = dir.path().join("assets");
+        std::fs::create_dir_all(&assets).expect("create assets dir");
+        let doc_path = dir.path().join("doc.md");
+        let final_rel = "assets/typed_thirty_chars0.png";
+        assert_eq!(final_rel.len(), 30);
+        std::fs::write(
+            dir.path().join(final_rel),
+            decode_test_b64(TEST_PNG_64X48_B64),
+        )
+        .expect("write final png");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            let mut doc = OpenDocument::file(
+                "![Broken](assets/missing.png)\n".to_owned(),
+                doc_path.clone(),
+            );
+            doc.switch_to_preview();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+        rt.state.image_loader.flush();
+        rt.update(|s, tx| {
+            let _ = poll_app(s, tx.clock(), tx);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let img_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        let jobs_before_edit = rt.state.image_loader.jobs_completed();
+
+        // Clicking a failed image card should focus the URL input instead of Alt.
+        click(&mut rt, &format!("image-error-{img_id}"));
+        rt.frame(1.0 / 60.0);
+        let ed = open_document(&rt.state)
+            .image_editor
+            .as_ref()
+            .expect("clicking failed image card should open inline editor");
+        assert_eq!(ed.active_field, ImageEditorField::Url);
+        assert!(ed.url_edit.focused, "URL field should be focused");
+        assert!(!ed.alt_edit.focused, "Alt field should not be focused");
+
+        // Type the 30-character path character by character; verify zero intermediate loads.
+        for len in 1..=final_rel.len() {
+            let prefix = &final_rel[..len];
+            rt.update(|s, _| {
+                let doc = s.active_document_mut().unwrap();
+                let ed = doc.image_editor.as_mut().unwrap();
+                ed.url_edit.text = prefix.to_owned();
+                doc.sync_image_editor_edits();
+            });
+            rt.frame(1.0 / 60.0);
+        }
+        rt.state.image_loader.flush();
+        assert_eq!(
+            rt.state.image_loader.jobs_completed(),
+            jobs_before_edit,
+            "typing intermediate URL prefixes must not enqueue any image loads"
+        );
+        for len in 1..final_rel.len() {
+            let prefix = &final_rel[..len];
+            assert!(
+                rt.state
+                    .image_loader
+                    .peek(prefix, Some(&doc_path))
+                    .is_none(),
+                "partial prefix `{prefix}` must not be cached in ImageLoader"
+            );
+        }
+
+        // Press Enter to commit the final URL and trigger a single load.
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Enter,
+                mods: Mods::default(),
+            },
+        );
+        rt.frame(1.0 / 60.0);
+        rt.state.image_loader.flush();
+        rt.update(|s, tx| {
+            let _ = poll_app(s, tx.clock(), tx);
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(
+            rt.state.image_loader.jobs_completed(),
+            jobs_before_edit + 1,
+            "committing final URL should trigger exactly one image load"
+        );
+        assert!(
+            rt.find(&format!("image-pixels-{img_id}")).is_some(),
+            "committed valid URL should render the image"
+        );
+    }
+
+    #[test]
+    fn footnote_def_supports_floating_toolbar_shortcuts_copy_paste_and_link_popover() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_document_in_tab(OpenDocument::file(
+                "Body with ref[^1].\n\n[^1]: See citation here.\n".to_owned(),
+                PathBuf::from("footnote-editing.md"),
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let fn_id = {
+            let doc = open_document(&rt.state);
+            (0..doc.blocks.len())
+                .find_map(|i| {
+                    matches!(
+                        doc.blocks.kind_tag_at(i),
+                        Some(crate::rich_md::BlockKindTag::FootnoteDef)
+                    )
+                    .then(|| doc.blocks.id_at(i).unwrap())
+                })
+                .expect("footnote def block")
+        };
+
+        // Verify target_widget_key routes FootnoteDef to footnote-block-{id}.
+        assert_eq!(
+            crate::format::target_widget_key(&open_document(&rt.state).blocks, fn_id, None),
+            format!("footnote-block-{fn_id}")
+        );
+
+        // Focus footnote definition and select "citation".
+        let fn_key = format!("footnote-block-{fn_id}");
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            doc.clear_editor_focus();
+            if let Some(EditorBlock::FootnoteDef { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(fn_id)
+            {
+                let start = edit.text.find("citation").unwrap();
+                let end = start + "citation".len();
+                edit.set_selection(start, end);
+                edit.focused = true;
+            }
+            doc.focused_block = Some(fn_id);
+            doc.bump_block_rev(fn_id);
+            tx.focus(fn_key.clone(), false);
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Floating format toolbar appears, without block-type conversion picker.
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("format-toolbar")),
+            "floating format toolbar should open for selected text in FootnoteDef"
+        );
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("format-block-type")),
+            "FootnoteDef must not expose block-type conversion controls"
+        );
+
+        // Formatting shortcut (Cmd/Ctrl+B) applies Bold inside FootnoteDef.
+        let bold_ev = KeyEvent {
+            key: Key::Command('b'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        };
+        let mut handled = false;
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            handled = crate::format::handle_rich_format_shortcut(doc, fn_id, None, &bold_ev, tx);
+        });
+        assert!(handled, "Cmd/Ctrl+B should be handled in FootnoteDef");
+        rt.frame(1.0 / 60.0);
+
+        // Rich copy exports formatted selection.
+        let copied = crate::format::copy_rich_target(&rt.state, fn_id, None)
+            .expect("rich copy should return clipboard content for FootnoteDef selection");
+        assert!(
+            copied
+                .html()
+                .is_some_and(|h| h.contains("<strong>citation</strong>")),
+            "copied HTML should preserve bold mark, got {:?}",
+            copied.html()
+        );
+
+        // Smart paste URL over selection converts selected text to a link.
+        let url_clip = rune::ClipboardContent::new("https://example.com");
+        let mut pasted = false;
+        rt.update(|s, tx| {
+            pasted = crate::format::handle_rich_target_paste(s, fn_id, None, &url_clip, tx);
+        });
+        assert!(pasted, "URL smart paste should apply inside FootnoteDef");
+        rt.frame(1.0 / 60.0);
+        {
+            let doc = open_document(&rt.state);
+            let active_link = doc
+                .blocks
+                .with_block_by_id(fn_id, doc.focused_block, |b| {
+                    crate::format::rich_target_edit(b, None)
+                        .and_then(|e| e.active_link().map(str::to_owned))
+                })
+                .flatten();
+            assert_eq!(active_link.as_deref(), Some("https://example.com"));
+        }
+
+        // Open link popover via Cmd/Ctrl+K shortcut, apply a link, and verify focus returns to footnote-block-{fn_id}.
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            if let Some(EditorBlock::FootnoteDef { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(fn_id)
+            {
+                let start = edit.text.find("citation").unwrap();
+                let end = start + "citation".len();
+                edit.set_selection(start, end);
+            }
+            doc.open_link_popover(fn_id, None, tx);
+            s.push_overlay_focus(crate::app::OverlayKind::LinkPopover, fn_key.clone(), false);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            open_document(&rt.state).link_popover.is_some(),
+            "link popover should open for FootnoteDef"
+        );
+        rt.update(|s, tx| {
+            assert!(s.dismiss_link_popover(tx));
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).link_popover.is_none());
+        assert_eq!(open_document(&rt.state).focused_block, Some(fn_id));
+        let fn_el = element_info(&rt, &fn_key);
+        assert!(
+            fn_el.focused || fn_el.caret.is_some(),
+            "dismiss_link_popover should return focus to {fn_key}, focused_key={:?}",
+            focused_key(&rt)
+        );
+    }
+
+    #[test]
+    fn footnote_def_deferred_image_paste_inserts_markdown() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc_path = dir.path().join("notes.md");
+        std::fs::write(&doc_path, "Text[^1].\n\n[^1]: Note body.\n").expect("seed");
+
+        let mut s = State::default();
+        s.appearance.language = Language::En;
+        load_file(&mut s, &doc_path);
+
+        let fn_id = {
+            let doc = open_document(&s);
+            (0..doc.blocks.len())
+                .find_map(|i| {
+                    matches!(
+                        doc.blocks.kind_tag_at(i),
+                        Some(crate::rich_md::BlockKindTag::FootnoteDef)
+                    )
+                    .then(|| doc.blocks.id_at(i).unwrap())
+                })
+                .expect("footnote def block")
+        };
+
+        let mut tx = Tx::default();
+        let png = [
+            &b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..],
+            &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0],
+            &[0x1f, 0x15, 0xc4, 0x89],
+        ]
+        .concat();
+        let img = rune::clipboard::ClipboardImage::from_png(png).unwrap();
+        let clip = rune::ClipboardContent::new("").with_image(img);
+        assert!(crate::format::handle_rich_target_paste(
+            &mut s, fn_id, None, &clip, &mut tx
+        ));
+
+        s.image_save_worker.flush();
+        poll_app(&mut s, 0.1, &mut tx);
+
+        let text = open_document(&s)
+            .blocks
+            .with_block_by_id(fn_id, None, |b| match b {
+                EditorBlock::FootnoteDef { edit, .. } => Some(edit.text.clone()),
+                _ => None,
+            })
+            .flatten()
+            .expect("footnote text");
+        assert!(
+            text.contains("](assets/"),
+            "deferred image paste should insert image markdown into FootnoteDef, got {text:?}"
+        );
+    }
+
+    #[test]
+    fn footnote_status_index_tracks_dangling_refs_and_unreferenced_defs_with_notices() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_document_in_tab(OpenDocument::file(
+                "Resolved[^ok], dangling[^missing], and code `[^ignored]`.\n\n[^ok]: Defined note.\n\n[^unused]: Orphan note.\n".to_owned(),
+                PathBuf::from("footnote-status.md"),
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        {
+            let doc = open_document(&rt.state);
+            assert!(doc.blocks.has_footnote_def("ok"));
+            assert!(doc.blocks.has_footnote_ref("ok"));
+            assert!(!doc.blocks.has_footnote_def("missing"));
+            assert!(doc.blocks.has_footnote_ref("missing"));
+            assert!(doc.blocks.has_footnote_def("unused"));
+            assert!(!doc.blocks.has_footnote_ref("unused"));
+            assert!(!doc.blocks.has_footnote_ref("ignored"));
+        }
+
+        // Accessibility tree exposes distinct unresolved labels for dangling ref and unreferenced backref.
+        let tree = rt.accessibility_json();
+        let mut all_nodes = Vec::new();
+        collect_a11y_nodes(&tree, &mut all_nodes);
+        let missing_label = crate::i18n::footnote_missing_def_tooltip(Language::En, "missing");
+        let unused_label = crate::i18n::footnote_unreferenced_label(Language::En, "unused");
+        assert!(
+            all_nodes
+                .iter()
+                .any(|n| n["role"] == "button" && n["name"] == missing_label.as_str()),
+            "dangling footnote badge should expose unresolved tooltip/label"
+        );
+        assert!(
+            all_nodes
+                .iter()
+                .any(|n| n["role"] == "button" && n["name"] == unused_label.as_str()),
+            "unreferenced footnote backref should expose unreferenced tooltip/label"
+        );
+
+        // Clicking/jumping to missing definition sets non-blocking notice and returns false.
+        let mut jumped_missing = true;
+        rt.update(|s, tx| {
+            jumped_missing = s
+                .active_document_mut()
+                .unwrap()
+                .jump_to_footnote_def("missing", tx);
+        });
+        assert!(!jumped_missing);
+        assert_eq!(
+            open_document(&rt.state).notice,
+            Some(DocumentNotice::FootnoteDefNotFound {
+                label: "missing".to_owned()
+            })
+        );
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("document-notice-bar")),
+            "missing footnote def notice should render document-notice-bar"
+        );
+
+        // Jumping to unreferenced footnote's inline ref returns false and sets FootnoteRefNotFound.
+        let mut jumped_unused = true;
+        rt.update(|s, tx| {
+            jumped_unused = s
+                .active_document_mut()
+                .unwrap()
+                .jump_to_footnote_ref("unused", tx);
+        });
+        assert!(!jumped_unused);
+        assert_eq!(
+            open_document(&rt.state).notice,
+            Some(DocumentNotice::FootnoteRefNotFound {
+                label: "unused".to_owned()
+            })
+        );
+
+        // Successful jump clears the footnote notice.
+        let mut jumped_ok = false;
+        rt.update(|s, tx| {
+            jumped_ok = s
+                .active_document_mut()
+                .unwrap()
+                .jump_to_footnote_def("ok", tx);
+        });
+        assert!(jumped_ok);
+        assert_eq!(open_document(&rt.state).notice, None);
+
+        // Removing the paragraph block updates the footnote index revision and membership.
+        let prev_rev = open_document(&rt.state).blocks.footnote_index_rev();
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.blocks.remove_block(0);
+            doc.refresh_block_metadata();
+        });
+        let doc = open_document(&rt.state);
+        assert!(!doc.blocks.has_footnote_ref("ok"));
+        assert!(!doc.blocks.has_footnote_ref("missing"));
+        assert_ne!(doc.blocks.footnote_index_rev(), prev_rev);
+    }
+
+    #[test]
+    fn find_highlights_preserve_inline_math_and_footnote_chips_with_utf8_safety() {
+        // 1. Unit-test UTF-8 safety and single active-key emission across chunks.
+        let k = rune_kit::Kit::neutral(false);
+        let seg = "中文公式测试";
+        let mut active_emitted = false;
+        // Intentionally pass unaligned byte offsets inside multi-byte UTF-8 characters.
+        let hls = crate::ui::preview::slice_segment_highlights(
+            seg,
+            10,
+            None,
+            &[(11, 17, true), (18, 25, false)],
+            &mut active_emitted,
+            &k,
+        );
+        assert_eq!(hls.len(), 2);
+        assert!(active_emitted);
+        let hls2 = crate::ui::preview::slice_segment_highlights(
+            seg,
+            10,
+            None,
+            &[(10, 16, true)],
+            &mut active_emitted,
+            &k,
+        );
+        assert_eq!(hls2.len(), 1);
+
+        assert_eq!(
+            crate::ui::preview::chip_highlight_for_range(5, 12, None, &[(8, 10, true)]),
+            crate::ui::preview::ChipHighlight::FindActive
+        );
+        assert_eq!(
+            crate::ui::preview::chip_highlight_for_range(5, 12, None, &[(8, 10, false)]),
+            crate::ui::preview::ChipHighlight::FindInactive
+        );
+        assert_eq!(
+            crate::ui::preview::chip_highlight_for_range(5, 12, Some((0, 6)), &[]),
+            crate::ui::preview::ChipHighlight::Selection
+        );
+
+        // 2. End-to-end headless UI test: active find preserves inline math & footnote chips
+        // in both rich paragraphs and footnote definitions.
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_document_in_tab(OpenDocument::file(
+                "Match here $a^2 + b^2$ and note[^1] 中文.\n\n[^1]: Footnote match $x + y$ 中文.\n"
+                    .to_owned(),
+                PathBuf::from("find-inline-flow.md"),
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Trigger document find for "match" (matches both paragraph and footnote def).
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            doc.open_find_replace(false, tx);
+            doc.find_replace.query.text = "match".to_owned();
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+
+        let tree = rt.accessibility_json();
+        let mut all_nodes = Vec::new();
+        collect_a11y_nodes(&tree, &mut all_nodes);
+        assert!(
+            all_nodes
+                .iter()
+                .any(|n| n["role"] == "image" && n["name"] == "a^2 + b^2"),
+            "inline math in rich paragraph must stay rendered while find highlights are active"
+        );
+        assert!(
+            all_nodes
+                .iter()
+                .any(|n| n["role"] == "image" && n["name"] == "x + y"),
+            "inline math in footnote definition must stay rendered while find highlights are active"
+        );
+        assert!(
+            all_nodes
+                .iter()
+                .any(|n| n["role"] == "button" && n["name"] == "Footnote 1"),
+            "footnote badge must stay rendered while find highlights are active"
+        );
+
+        // Search overlapping the inline math token itself ("a^2") -> still rendered and highlighted.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.find_replace.query.text = "a^2".to_owned();
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+        let tree_math = rt.accessibility_json();
+        let mut nodes_math = Vec::new();
+        collect_a11y_nodes(&tree_math, &mut nodes_math);
+        assert!(
+            nodes_math
+                .iter()
+                .any(|n| n["role"] == "image" && n["name"] == "a^2 + b^2"),
+            "inline math must stay rendered when active match overlaps the math token"
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("find-active-match")),
+            "overlapping inline math chip should emit find-active-match highlight cue"
+        );
+    }
+
+    #[test]
     fn settings_theme_system_shows_active_indicator_on_matching_card() {
         for system_dark in [true, false] {
             let env = Env {
@@ -39414,6 +40416,105 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn math_and_mermaid_error_banners_and_empty_mermaid_placeholder_are_localized_in_en_and_zh() {
+        let md = "Inline bad math $\\frac{1$ here.\n\n$$\n\\frac{1\n$$\n\n```mermaid\nnot valid mermaid syntax %%%%\n```\n\n```mermaid\n```\n";
+        for (lang, expected_math_cue, expected_mermaid_cue, expected_placeholder) in [
+            (
+                Language::En,
+                "position",
+                "Unable to render Mermaid diagram",
+                "Click to edit Mermaid diagram",
+            ),
+            (
+                Language::Zh,
+                "第",
+                "无法渲染 Mermaid 图表",
+                "点击输入 Mermaid 图表",
+            ),
+        ] {
+            let mut rt = runtime();
+            rt.update(|s, _| {
+                s.appearance.language = lang;
+                let mut doc =
+                    OpenDocument::file(md.to_owned(), std::path::PathBuf::from("errors.md"));
+                doc.switch_to_preview();
+                s.tabs = vec![Tab::document(1, doc)];
+                s.active = 0;
+            });
+            rt.frame(1.0 / 60.0);
+
+            let doc = open_document(&rt.state);
+            let math_id = doc.blocks.id_at(1).unwrap();
+            let bad_mermaid_id = doc.blocks.id_at(2).unwrap();
+            let empty_mermaid_id = doc.blocks.id_at(3).unwrap();
+
+            let tree = rt.accessibility_json();
+            let tree_str = tree.to_string();
+
+            // 1. Block math error banner has localized 1-based offset cue and alert role.
+            let math_err = find_a11y_node(&tree, &format!("math-error-{math_id}"))
+                .expect("invalid math block should render math-error banner");
+            assert_eq!(math_err.get("role").and_then(|v| v.as_str()), Some("alert"));
+            let math_label = math_err.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            assert!(
+                math_label.contains(expected_math_cue),
+                "math error label for {lang:?} should include `{expected_math_cue}`, got `{math_label}`"
+            );
+
+            // 2. Inline math error exposes localized accessible description in accessibility tree.
+            assert!(
+                tree_str.contains(expected_math_cue),
+                "inline math error in tree for {lang:?} should include `{expected_math_cue}`"
+            );
+
+            // 3. Invalid Mermaid error banner has localized header + recovery cue and alert role.
+            let mer_err = find_a11y_node(&tree, &format!("mermaid-error-{bad_mermaid_id}"))
+                .expect("invalid mermaid block should render mermaid-error banner");
+            assert_eq!(mer_err.get("role").and_then(|v| v.as_str()), Some("alert"));
+            let mer_label = mer_err.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            assert!(
+                mer_label.contains(expected_mermaid_cue),
+                "mermaid error label for {lang:?} should include `{expected_mermaid_cue}`, got `{mer_label}`"
+            );
+
+            // 4. Empty Mermaid block shows localized placeholder and opens editor on click.
+            assert!(
+                rt.find(&format!("mermaid-empty-{empty_mermaid_id}"))
+                    .is_some(),
+                "empty mermaid block should render mermaid-empty placeholder"
+            );
+            assert!(
+                tree_str.contains(expected_placeholder),
+                "empty mermaid placeholder for {lang:?} should include `{expected_placeholder}`"
+            );
+
+            click(&mut rt, &format!("mermaid-empty-{empty_mermaid_id}"));
+            rt.frame(1.0 / 60.0);
+            assert_eq!(
+                open_document(&rt.state).active_code_block,
+                Some(empty_mermaid_id),
+                "clicking empty mermaid placeholder should open the mermaid editor"
+            );
+            assert!(
+                rt.find(&format!("code-editor-{empty_mermaid_id}"))
+                    .is_some(),
+                "mermaid code editor should be mounted after clicking placeholder"
+            );
+            let editor_focused = open_document(&rt.state)
+                .blocks
+                .with_block_by_id(empty_mermaid_id, Some(empty_mermaid_id), |b| match b {
+                    EditorBlock::Code { edit, .. } => edit.focused,
+                    _ => false,
+                })
+                .unwrap_or(false);
+            assert!(
+                editor_focused,
+                "clicking empty mermaid placeholder should focus the mermaid editor"
+            );
+        }
+    }
+
+    #[test]
     fn starter_templates_and_new_strings_are_localized_for_all_languages() {
         for &tmpl in crate::templates::StarterTemplate::ALL {
             let en_title = tmpl.title(Language::En);
@@ -39434,6 +40535,264 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         assert_ne!(en.recent_folders, zh.recent_folders);
         assert_ne!(en.switch_folder, zh.switch_folder);
         assert_ne!(en.open_another_folder, zh.open_another_folder);
+    }
+
+    #[test]
+    fn disambiguated_tab_labels_handles_collisions_nesting_and_non_file_tabs() {
+        let make_file_tab = |id: u64, path: &str| {
+            Tab::document(
+                id,
+                OpenDocument::new(
+                    "# Doc\n".to_owned(),
+                    DocumentOrigin::File(PathBuf::from(path)),
+                ),
+            )
+        };
+
+        // 1. Colliding filenames expand to shortest unique parent; non-colliding stays bare.
+        let tabs = vec![
+            make_file_tab(1, "docs/README.md"),
+            make_file_tab(2, "packages/cli/README.md"),
+            make_file_tab(3, "guides/CHANGELOG.md"),
+            Tab::document(
+                4,
+                OpenDocument::new("# Draft\n".to_owned(), DocumentOrigin::Untitled),
+            ),
+            Tab::empty(5),
+        ];
+        assert_eq!(
+            crate::ui::titlebar::disambiguated_tab_labels(&tabs, Language::En),
+            vec![
+                "docs/README.md",
+                "cli/README.md",
+                "CHANGELOG.md",
+                "Untitled.md",
+                "New Tab",
+            ]
+        );
+        assert_eq!(
+            crate::ui::titlebar::disambiguated_tab_labels(&tabs, Language::Zh),
+            vec![
+                "docs/README.md",
+                "cli/README.md",
+                "CHANGELOG.md",
+                "未命名.md",
+                "新标签页",
+            ]
+        );
+
+        // 2. Closing one colliding tab restores the remaining tab to bare filename.
+        let remaining = vec![make_file_tab(2, "packages/cli/README.md")];
+        assert_eq!(
+            crate::ui::titlebar::disambiguated_tab_labels(&remaining, Language::En),
+            vec!["README.md"]
+        );
+
+        // 3. Deeply nested colliding files expand per-tab until unique.
+        let deep_tabs = vec![
+            make_file_tab(1, "a/shared/README.md"),
+            make_file_tab(2, "b/shared/README.md"),
+            make_file_tab(3, "docs/README.md"),
+        ];
+        assert_eq!(
+            crate::ui::titlebar::disambiguated_tab_labels(&deep_tabs, Language::En),
+            vec!["a/shared/README.md", "b/shared/README.md", "docs/README.md",]
+        );
+
+        // 4. Ancestor/shorter path vs deeper path and identical paths terminate cleanly.
+        let edge_tabs = vec![
+            make_file_tab(1, "README.md"),
+            make_file_tab(2, "docs/README.md"),
+            make_file_tab(3, "b/NOTES.md"),
+            make_file_tab(4, "a/b/NOTES.md"),
+            make_file_tab(5, "same/DUP.md"),
+            make_file_tab(6, "same/DUP.md"),
+        ];
+        assert_eq!(
+            crate::ui::titlebar::disambiguated_tab_labels(&edge_tabs, Language::En),
+            vec![
+                "README.md",
+                "docs/README.md",
+                "b/NOTES.md",
+                "a/b/NOTES.md",
+                "same/DUP.md",
+                "same/DUP.md",
+            ]
+        );
+    }
+
+    #[test]
+    fn tab_bar_renders_disambiguated_labels_full_path_tooltips_and_preserves_bare_export_title() {
+        let mut rt = runtime();
+        let path_docs = PathBuf::from("/workspace/docs/README.md");
+        let path_cli = PathBuf::from("/workspace/packages/cli/README.md");
+        let path_other = PathBuf::from("/workspace/notes/GUIDE.md");
+
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![
+                Tab::document(
+                    1,
+                    OpenDocument::new(
+                        "# Docs\n".to_owned(),
+                        DocumentOrigin::File(path_docs.clone()),
+                    ),
+                ),
+                Tab::document(
+                    2,
+                    OpenDocument::new("# CLI\n".to_owned(), DocumentOrigin::File(path_cli.clone())),
+                ),
+                Tab::document(
+                    3,
+                    OpenDocument::new(
+                        "# Guide\n".to_owned(),
+                        DocumentOrigin::File(path_other.clone()),
+                    ),
+                ),
+                Tab::document(
+                    4,
+                    OpenDocument::new("# Untitled\n".to_owned(), DocumentOrigin::Untitled),
+                ),
+                Tab::empty(5),
+            ];
+            s.next_tab_id = 6;
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let t1 = element_info(&rt, "t-1");
+        let t2 = element_info(&rt, "t-2");
+        let t3 = element_info(&rt, "t-3");
+        let t4 = element_info(&rt, "t-4");
+        let t5 = element_info(&rt, "t-5");
+
+        assert_eq!(t1.label.as_deref(), Some("docs/README.md"));
+        assert_eq!(t2.label.as_deref(), Some("cli/README.md"));
+        assert_eq!(t3.label.as_deref(), Some("GUIDE.md"));
+        assert_eq!(t4.label.as_deref(), Some("Untitled.md"));
+        assert_eq!(t5.label.as_deref(), Some("New Tab"));
+
+        // Every file-backed tab has a full filesystem path hover tooltip.
+        assert_eq!(
+            t1.help.as_deref(),
+            Some(path_docs.display().to_string()).as_deref()
+        );
+        assert_eq!(
+            t2.help.as_deref(),
+            Some(path_cli.display().to_string()).as_deref()
+        );
+        assert_eq!(
+            t3.help.as_deref(),
+            Some(path_other.display().to_string()).as_deref()
+        );
+        // Empty and untitled tabs do not attach a path tooltip.
+        assert_eq!(t4.help, None);
+        assert_eq!(t5.help, None);
+
+        // Bare document title is preserved for default export filenames.
+        let doc_title = rt.state.tabs[0].as_document().unwrap().title(Language::En);
+        assert_eq!(doc_title, "README.md");
+        assert_eq!(
+            crate::export::default_export_file_name(&doc_title, crate::export::ExportFormat::Html),
+            "README.html"
+        );
+
+        // Closing one colliding tab restores the remaining tab label to bare README.md.
+        rt.update(|s, _| {
+            s.tabs.remove(0);
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let t2_after = element_info(&rt, "t-2");
+        assert_eq!(t2_after.label.as_deref(), Some("README.md"));
+        assert_eq!(
+            t2_after.help.as_deref(),
+            Some(path_cli.display().to_string()).as_deref()
+        );
+    }
+
+    #[test]
+    fn tab_actions_button_uses_ellipsis_icon_and_localized_active_tab_labels() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let btn_en = element_info(&rt, "tab-actions-button");
+        assert_eq!(btn_en.label.as_deref(), Some("Active Tab Actions"));
+        assert_eq!(
+            btn_en.help.as_deref(),
+            Some("Active Tab Actions (Shift+F10)")
+        );
+
+        // Switch to Chinese and verify localized label and tooltip.
+        rt.update(|s, _| {
+            s.appearance.language = Language::Zh;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let btn_zh = element_info(&rt, "tab-actions-button");
+        assert_eq!(btn_zh.label.as_deref(), Some("当前标签页操作"));
+        assert_eq!(btn_zh.help.as_deref(), Some("当前标签页操作 (Shift+F10)"));
+
+        // Long disambiguated tab labels must not overlap trailing new-tab / tab-actions buttons.
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![
+                Tab::document(
+                    1,
+                    OpenDocument::new(
+                        "# A\n".to_owned(),
+                        DocumentOrigin::File(PathBuf::from(
+                            "/workspace/very-long-organization-segment/alpha-service/shared-docs/README.md",
+                        )),
+                    ),
+                ),
+                Tab::document(
+                    2,
+                    OpenDocument::new(
+                        "# B\n".to_owned(),
+                        DocumentOrigin::File(PathBuf::from(
+                            "/workspace/very-long-organization-segment/beta-service/shared-docs/README.md",
+                        )),
+                    ),
+                ),
+            ];
+            s.next_tab_id = 3;
+            s.active = 0;
+        });
+        for _ in 0..40 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let t1 = element_info(&rt, "t-1");
+        let t2 = element_info(&rt, "t-2");
+        let new_tab = element_info(&rt, "new-tab-button");
+        let tab_actions = element_info(&rt, "tab-actions-button");
+        assert_eq!(
+            t1.label.as_deref(),
+            Some("alpha-service/shared-docs/README.md")
+        );
+        assert_eq!(
+            t2.label.as_deref(),
+            Some("beta-service/shared-docs/README.md")
+        );
+        assert_in_viewport(&new_tab, DEFAULT_WINDOW_SIZE);
+        assert_in_viewport(&tab_actions, DEFAULT_WINDOW_SIZE);
+        assert!(
+            t2.rect[0] + t2.rect[2] <= new_tab.rect[0] + 0.5,
+            "disambiguated tabs must not overlap new-tab-button: t2={:?}, new_tab={:?}",
+            t2.rect,
+            new_tab.rect
+        );
+        assert!(
+            new_tab.rect[0] + new_tab.rect[2] <= tab_actions.rect[0] + 0.5,
+            "new-tab-button must not overlap tab-actions-button: new_tab={:?}, tab_actions={:?}",
+            new_tab.rect,
+            tab_actions.rect
+        );
     }
 
     #[test]

@@ -22,6 +22,7 @@ use crate::folder_tree::{
 use crate::i18n::Language;
 use crate::palette::CommandPaletteState;
 use crate::settings::SettingsDialogState;
+use crate::workspace_search::WorkspaceSearchState;
 
 pub(crate) const PRIMARY_WINDOW_KEY: &str = "main";
 pub(crate) const SINGLE_INSTANCE_ID: &str = "io.github.kurerere.mdx";
@@ -37,6 +38,7 @@ pub(crate) struct WindowSlot {
     pub(crate) file_tree_context_menu: Option<FileTreeContextMenuState>,
     pub(crate) file_tree_inline_edit: Option<FileTreeInlineEditState>,
     pub(crate) file_delete_confirm: Option<FileDeleteConfirmState>,
+    pub(crate) workspace_search: WorkspaceSearchState,
     pub(crate) outline_drag: Option<OutlineDragState>,
     pub(crate) split_drag: Option<SplitDragState>,
     pub(crate) outline_minimap_open: bool,
@@ -75,6 +77,7 @@ impl WindowSlot {
             file_tree_context_menu: None,
             file_tree_inline_edit: None,
             file_delete_confirm: None,
+            workspace_search: WorkspaceSearchState::default(),
             outline_drag: None,
             split_drag: None,
             outline_minimap_open: false,
@@ -172,6 +175,7 @@ impl State {
             file_tree_context_menu: self.file_tree_context_menu.take(),
             file_tree_inline_edit: self.file_tree_inline_edit.take(),
             file_delete_confirm: self.file_delete_confirm.take(),
+            workspace_search: std::mem::take(&mut self.workspace_search),
             outline_drag: self.outline_drag.take(),
             split_drag: self.split_drag.take(),
             outline_minimap_open: self.outline_minimap_open,
@@ -203,6 +207,7 @@ impl State {
         self.file_tree_context_menu = incoming.file_tree_context_menu;
         self.file_tree_inline_edit = incoming.file_tree_inline_edit;
         self.file_delete_confirm = incoming.file_delete_confirm;
+        self.workspace_search = incoming.workspace_search;
         self.outline_drag = incoming.outline_drag;
         self.split_drag = incoming.split_drag;
         self.outline_minimap_open = incoming.outline_minimap_open;
