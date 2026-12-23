@@ -254,7 +254,7 @@ fn push_escaped_attr(out: &mut String, raw: &str) {
     }
 }
 
-fn sanitize_html_link_href(url: &str) -> Option<&str> {
+pub(crate) fn sanitize_html_link_href(url: &str) -> Option<&str> {
     let trimmed = url.trim();
     if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
         return None;

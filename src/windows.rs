@@ -20,6 +20,7 @@ use crate::folder_tree::{
     FileDeleteConfirmState, FileTreeContextMenuState, FileTreeInlineEditState, FolderTreeState,
 };
 use crate::i18n::Language;
+use crate::palette::CommandPaletteState;
 use crate::settings::SettingsDialogState;
 
 pub(crate) const PRIMARY_WINDOW_KEY: &str = "main";
@@ -44,6 +45,7 @@ pub(crate) struct WindowSlot {
     pub(crate) save_conflict: Option<SaveConflictDialogState>,
     pub(crate) pending_after_save: Option<PendingAfterSave>,
     pub(crate) settings: Option<SettingsDialogState>,
+    pub(crate) command_palette: Option<CommandPaletteState>,
     pub(crate) drag_over: bool,
     pub(crate) errors: ErrorQueue,
     pub(crate) export_notice: Option<ExportNotice>,
@@ -79,6 +81,7 @@ impl WindowSlot {
             save_conflict: None,
             pending_after_save: None,
             settings: None,
+            command_palette: None,
             drag_over: false,
             errors: ErrorQueue::default(),
             export_notice: None,
@@ -173,6 +176,7 @@ impl State {
             save_conflict: self.save_conflict.take(),
             pending_after_save: self.pending_after_save.take(),
             settings: self.settings.take(),
+            command_palette: self.command_palette.take(),
             drag_over: self.drag_over,
             errors: std::mem::take(&mut self.errors),
             export_notice: self.export_notice.take(),
@@ -202,6 +206,7 @@ impl State {
         self.save_conflict = incoming.save_conflict;
         self.pending_after_save = incoming.pending_after_save;
         self.settings = incoming.settings;
+        self.command_palette = incoming.command_palette;
         self.drag_over = incoming.drag_over;
         self.errors = incoming.errors;
         self.export_notice = incoming.export_notice;
@@ -808,6 +813,7 @@ pub(crate) fn handle_window_close(s: &mut State, tx: &mut Tx) {
         }
     }
 
+    s.reconcile_file_watcher();
     s.persist_config();
     if s.open_window_count() == 0 {
         tx.quit();

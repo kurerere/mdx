@@ -108,6 +108,36 @@ pub(crate) fn app_scenes() -> &'static [SceneEntry] {
             s.sidebar_mode = crate::folder_tree::SidebarMode::Outline;
             s.sidebar_open = true;
         }),
+        ("command-palette-files", |s| {
+            load_scene_doc(s);
+            s.appearance.language = Language::En;
+            s.appearance.theme = Theme::Light;
+            if let Ok(cwd) = std::env::current_dir() {
+                s.folder_tree.set_root(cwd.clone(), true);
+                let _ = s.folder_tree.apply_recursive_index_result(
+                    cwd.clone(),
+                    s.folder_tree.show_all_files,
+                    s.folder_tree.scan_gen,
+                    crate::folder_tree::scan_recursive_files(
+                        &cwd,
+                        s.folder_tree.show_all_files,
+                        crate::folder_tree::MAX_INDEXED_FILES,
+                    )
+                    .map_err(|e| e.to_string()),
+                );
+            }
+            s.command_palette = Some(crate::palette::CommandPaletteState::new(
+                crate::palette::CommandPaletteMode::Files,
+            ));
+        }),
+        ("command-palette-commands", |s| {
+            load_scene_doc(s);
+            s.appearance.language = Language::En;
+            s.appearance.theme = Theme::Dark;
+            s.command_palette = Some(crate::palette::CommandPaletteState::new(
+                crate::palette::CommandPaletteMode::Commands,
+            ));
+        }),
         ("files-sidebar", |s| {
             load_scene_doc(s);
             if let Ok(cwd) = std::env::current_dir() {
@@ -472,6 +502,117 @@ pub(crate) fn app_scenes() -> &'static [SceneEntry] {
                     "/home/user/.config/mdx/config.corrupt-1734770400.json",
                 )),
             });
+        }),
+        ("save-conflict", |s| {
+            load_scene_doc(s);
+            s.appearance.language = Language::En;
+            let tab_id = s.active_tab().id;
+            let disk = ConflictDiskContent::Utf8 {
+                text: concat!(
+                    "# Project Roadmap\n",
+                    "\n",
+                    "## Milestones\n",
+                    "- [x] Core Markdown parser\n",
+                    "- [ ] Watch open files on disk\n",
+                    "- [ ] Publish v0.3 release notes\n",
+                    "\n",
+                    "Updated externally by git pull.\n",
+                )
+                .to_owned(),
+                truncated: false,
+            };
+            let memory = concat!(
+                "# Project Roadmap\n",
+                "\n",
+                "## Milestones\n",
+                "- [x] Core Markdown parser\n",
+                "- [x] Watch open files on disk with debounce\n",
+                "- [x] Add conflict diff preview modal\n",
+                "- [ ] Publish v0.3 release notes\n",
+                "\n",
+                "Edited locally in mdx.\n",
+            );
+            s.open_save_conflict(SaveConflictDialogState::new(
+                tab_id,
+                PathBuf::from("ROADMAP.md"),
+                Some(&disk),
+                memory,
+            ));
+        }),
+        ("save-conflict-side-by-side", |s| {
+            load_scene_doc(s);
+            s.appearance.language = Language::En;
+            let tab_id = s.active_tab().id;
+            let disk = ConflictDiskContent::Utf8 {
+                text: concat!(
+                    "# Project Roadmap\n",
+                    "\n",
+                    "## Milestones\n",
+                    "- [x] Core Markdown parser\n",
+                    "- [ ] Watch open files on disk\n",
+                    "- [ ] Publish v0.3 release notes\n",
+                    "\n",
+                    "Updated externally by git pull.\n",
+                )
+                .to_owned(),
+                truncated: false,
+            };
+            let memory = concat!(
+                "# Project Roadmap\n",
+                "\n",
+                "## Milestones\n",
+                "- [x] Core Markdown parser\n",
+                "- [x] Watch open files on disk with debounce\n",
+                "- [x] Add conflict diff preview modal\n",
+                "- [ ] Publish v0.3 release notes\n",
+                "\n",
+                "Edited locally in mdx.\n",
+            );
+            let mut dialog = SaveConflictDialogState::new(
+                tab_id,
+                PathBuf::from("ROADMAP.md"),
+                Some(&disk),
+                memory,
+            );
+            dialog.view_mode = SaveConflictDiffView::SideBySide;
+            s.open_save_conflict(dialog);
+        }),
+        ("save-conflict-dark", |s| {
+            load_scene_doc(s);
+            s.appearance.theme = Theme::Dark;
+            s.appearance.language = Language::En;
+            let tab_id = s.active_tab().id;
+            let disk = ConflictDiskContent::Utf8 {
+                text: concat!(
+                    "# Project Roadmap\n",
+                    "\n",
+                    "## Milestones\n",
+                    "- [x] Core Markdown parser\n",
+                    "- [ ] Watch open files on disk\n",
+                    "- [ ] Publish v0.3 release notes\n",
+                    "\n",
+                    "Updated externally by git pull.\n",
+                )
+                .to_owned(),
+                truncated: false,
+            };
+            let memory = concat!(
+                "# Project Roadmap\n",
+                "\n",
+                "## Milestones\n",
+                "- [x] Core Markdown parser\n",
+                "- [x] Watch open files on disk with debounce\n",
+                "- [x] Add conflict diff preview modal\n",
+                "- [ ] Publish v0.3 release notes\n",
+                "\n",
+                "Edited locally in mdx.\n",
+            );
+            s.open_save_conflict(SaveConflictDialogState::new(
+                tab_id,
+                PathBuf::from("ROADMAP.md"),
+                Some(&disk),
+                memory,
+            ));
         }),
     ]
 }
