@@ -21513,7 +21513,7 @@ let c = 3;
         rt.frame(1.0 / 60.0);
 
         let btn = element_info(&rt, "tab-actions-button");
-        assert_eq!(btn.label.as_deref(), Some("Tab Actions"));
+        assert_eq!(btn.label.as_deref(), Some("Active Tab Actions"));
         assert!(btn.rect[2] >= MIN_TARGET_SIZE && btn.rect[3] >= MIN_TARGET_SIZE);
 
         // Single tab: Move Left, Move Right, and Move to New Window are disabled.
@@ -39392,6 +39392,264 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         assert_ne!(en.recent_folders, zh.recent_folders);
         assert_ne!(en.switch_folder, zh.switch_folder);
         assert_ne!(en.open_another_folder, zh.open_another_folder);
+    }
+
+    #[test]
+    fn disambiguated_tab_labels_handles_collisions_nesting_and_non_file_tabs() {
+        let make_file_tab = |id: u64, path: &str| {
+            Tab::document(
+                id,
+                OpenDocument::new(
+                    "# Doc\n".to_owned(),
+                    DocumentOrigin::File(PathBuf::from(path)),
+                ),
+            )
+        };
+
+        // 1. Colliding filenames expand to shortest unique parent; non-colliding stays bare.
+        let tabs = vec![
+            make_file_tab(1, "docs/README.md"),
+            make_file_tab(2, "packages/cli/README.md"),
+            make_file_tab(3, "guides/CHANGELOG.md"),
+            Tab::document(
+                4,
+                OpenDocument::new("# Draft\n".to_owned(), DocumentOrigin::Untitled),
+            ),
+            Tab::empty(5),
+        ];
+        assert_eq!(
+            crate::ui::titlebar::disambiguated_tab_labels(&tabs, Language::En),
+            vec![
+                "docs/README.md",
+                "cli/README.md",
+                "CHANGELOG.md",
+                "Untitled.md",
+                "New Tab",
+            ]
+        );
+        assert_eq!(
+            crate::ui::titlebar::disambiguated_tab_labels(&tabs, Language::Zh),
+            vec![
+                "docs/README.md",
+                "cli/README.md",
+                "CHANGELOG.md",
+                "未命名.md",
+                "新标签页",
+            ]
+        );
+
+        // 2. Closing one colliding tab restores the remaining tab to bare filename.
+        let remaining = vec![make_file_tab(2, "packages/cli/README.md")];
+        assert_eq!(
+            crate::ui::titlebar::disambiguated_tab_labels(&remaining, Language::En),
+            vec!["README.md"]
+        );
+
+        // 3. Deeply nested colliding files expand per-tab until unique.
+        let deep_tabs = vec![
+            make_file_tab(1, "a/shared/README.md"),
+            make_file_tab(2, "b/shared/README.md"),
+            make_file_tab(3, "docs/README.md"),
+        ];
+        assert_eq!(
+            crate::ui::titlebar::disambiguated_tab_labels(&deep_tabs, Language::En),
+            vec!["a/shared/README.md", "b/shared/README.md", "docs/README.md",]
+        );
+
+        // 4. Ancestor/shorter path vs deeper path and identical paths terminate cleanly.
+        let edge_tabs = vec![
+            make_file_tab(1, "README.md"),
+            make_file_tab(2, "docs/README.md"),
+            make_file_tab(3, "b/NOTES.md"),
+            make_file_tab(4, "a/b/NOTES.md"),
+            make_file_tab(5, "same/DUP.md"),
+            make_file_tab(6, "same/DUP.md"),
+        ];
+        assert_eq!(
+            crate::ui::titlebar::disambiguated_tab_labels(&edge_tabs, Language::En),
+            vec![
+                "README.md",
+                "docs/README.md",
+                "b/NOTES.md",
+                "a/b/NOTES.md",
+                "same/DUP.md",
+                "same/DUP.md",
+            ]
+        );
+    }
+
+    #[test]
+    fn tab_bar_renders_disambiguated_labels_full_path_tooltips_and_preserves_bare_export_title() {
+        let mut rt = runtime();
+        let path_docs = PathBuf::from("/workspace/docs/README.md");
+        let path_cli = PathBuf::from("/workspace/packages/cli/README.md");
+        let path_other = PathBuf::from("/workspace/notes/GUIDE.md");
+
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![
+                Tab::document(
+                    1,
+                    OpenDocument::new(
+                        "# Docs\n".to_owned(),
+                        DocumentOrigin::File(path_docs.clone()),
+                    ),
+                ),
+                Tab::document(
+                    2,
+                    OpenDocument::new("# CLI\n".to_owned(), DocumentOrigin::File(path_cli.clone())),
+                ),
+                Tab::document(
+                    3,
+                    OpenDocument::new(
+                        "# Guide\n".to_owned(),
+                        DocumentOrigin::File(path_other.clone()),
+                    ),
+                ),
+                Tab::document(
+                    4,
+                    OpenDocument::new("# Untitled\n".to_owned(), DocumentOrigin::Untitled),
+                ),
+                Tab::empty(5),
+            ];
+            s.next_tab_id = 6;
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let t1 = element_info(&rt, "t-1");
+        let t2 = element_info(&rt, "t-2");
+        let t3 = element_info(&rt, "t-3");
+        let t4 = element_info(&rt, "t-4");
+        let t5 = element_info(&rt, "t-5");
+
+        assert_eq!(t1.label.as_deref(), Some("docs/README.md"));
+        assert_eq!(t2.label.as_deref(), Some("cli/README.md"));
+        assert_eq!(t3.label.as_deref(), Some("GUIDE.md"));
+        assert_eq!(t4.label.as_deref(), Some("Untitled.md"));
+        assert_eq!(t5.label.as_deref(), Some("New Tab"));
+
+        // Every file-backed tab has a full filesystem path hover tooltip.
+        assert_eq!(
+            t1.help.as_deref(),
+            Some(path_docs.display().to_string()).as_deref()
+        );
+        assert_eq!(
+            t2.help.as_deref(),
+            Some(path_cli.display().to_string()).as_deref()
+        );
+        assert_eq!(
+            t3.help.as_deref(),
+            Some(path_other.display().to_string()).as_deref()
+        );
+        // Empty and untitled tabs do not attach a path tooltip.
+        assert_eq!(t4.help, None);
+        assert_eq!(t5.help, None);
+
+        // Bare document title is preserved for default export filenames.
+        let doc_title = rt.state.tabs[0].as_document().unwrap().title(Language::En);
+        assert_eq!(doc_title, "README.md");
+        assert_eq!(
+            crate::export::default_export_file_name(&doc_title, crate::export::ExportFormat::Html),
+            "README.html"
+        );
+
+        // Closing one colliding tab restores the remaining tab label to bare README.md.
+        rt.update(|s, _| {
+            s.tabs.remove(0);
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let t2_after = element_info(&rt, "t-2");
+        assert_eq!(t2_after.label.as_deref(), Some("README.md"));
+        assert_eq!(
+            t2_after.help.as_deref(),
+            Some(path_cli.display().to_string()).as_deref()
+        );
+    }
+
+    #[test]
+    fn tab_actions_button_uses_ellipsis_icon_and_localized_active_tab_labels() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let btn_en = element_info(&rt, "tab-actions-button");
+        assert_eq!(btn_en.label.as_deref(), Some("Active Tab Actions"));
+        assert_eq!(
+            btn_en.help.as_deref(),
+            Some("Active Tab Actions (Shift+F10)")
+        );
+
+        // Switch to Chinese and verify localized label and tooltip.
+        rt.update(|s, _| {
+            s.appearance.language = Language::Zh;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let btn_zh = element_info(&rt, "tab-actions-button");
+        assert_eq!(btn_zh.label.as_deref(), Some("当前标签页操作"));
+        assert_eq!(btn_zh.help.as_deref(), Some("当前标签页操作 (Shift+F10)"));
+
+        // Long disambiguated tab labels must not overlap trailing new-tab / tab-actions buttons.
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![
+                Tab::document(
+                    1,
+                    OpenDocument::new(
+                        "# A\n".to_owned(),
+                        DocumentOrigin::File(PathBuf::from(
+                            "/workspace/very-long-organization-segment/alpha-service/shared-docs/README.md",
+                        )),
+                    ),
+                ),
+                Tab::document(
+                    2,
+                    OpenDocument::new(
+                        "# B\n".to_owned(),
+                        DocumentOrigin::File(PathBuf::from(
+                            "/workspace/very-long-organization-segment/beta-service/shared-docs/README.md",
+                        )),
+                    ),
+                ),
+            ];
+            s.next_tab_id = 3;
+            s.active = 0;
+        });
+        for _ in 0..40 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let t1 = element_info(&rt, "t-1");
+        let t2 = element_info(&rt, "t-2");
+        let new_tab = element_info(&rt, "new-tab-button");
+        let tab_actions = element_info(&rt, "tab-actions-button");
+        assert_eq!(
+            t1.label.as_deref(),
+            Some("alpha-service/shared-docs/README.md")
+        );
+        assert_eq!(
+            t2.label.as_deref(),
+            Some("beta-service/shared-docs/README.md")
+        );
+        assert_in_viewport(&new_tab, DEFAULT_WINDOW_SIZE);
+        assert_in_viewport(&tab_actions, DEFAULT_WINDOW_SIZE);
+        assert!(
+            t2.rect[0] + t2.rect[2] <= new_tab.rect[0] + 0.5,
+            "disambiguated tabs must not overlap new-tab-button: t2={:?}, new_tab={:?}",
+            t2.rect,
+            new_tab.rect
+        );
+        assert!(
+            new_tab.rect[0] + new_tab.rect[2] <= tab_actions.rect[0] + 0.5,
+            "new-tab-button must not overlap tab-actions-button: new_tab={:?}, tab_actions={:?}",
+            new_tab.rect,
+            tab_actions.rect
+        );
     }
 
     #[test]
