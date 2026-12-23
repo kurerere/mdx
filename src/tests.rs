@@ -30994,6 +30994,47 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn copy_active_as_html_sanitizes_raw_html_and_disallowed_url_schemes() {
+        let md = concat!(
+            "# Untrusted Doc\n\n",
+            "Benign **markdown** with [safe-link](https://example.com/safe).\n\n",
+            "<!-- MARKER_RAW_HTML_COMMENT -->\n",
+            "<div data-mdx-marker=\"raw-html-block\">block</div>\n\n",
+            "Inline <span data-mdx-marker=\"raw-inline-html\">text</span>.\n\n",
+            "[bad-scheme](invalid-scheme:mdx-marker)\n\n",
+            "![bad-img](data:text/html,mdx-marker)\n\n",
+            "![safe-img](https://example.com/safe.png)\n",
+        );
+        let path = temp_markdown("copy-html-sanitize", md);
+        let mut rt = runtime();
+        let cb = rune::clipboard::memory();
+        rt.use_clipboard(&cb);
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            load_file(s, &path);
+        });
+        let _ = std::fs::remove_file(&path);
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|s, tx| {
+            assert!(copy_active_as_html(s, tx));
+        });
+
+        let copied_html = cb.text().expect("expected sanitized HTML on clipboard");
+        assert!(copied_html.contains("<h1>Untrusted Doc</h1>"));
+        assert!(copied_html.contains("<strong>markdown</strong>"));
+        assert!(copied_html.contains("<a href=\"https://example.com/safe\">safe-link</a>"));
+        assert!(copied_html.contains("<img src=\"https://example.com/safe.png\" alt=\"safe-img\""));
+        assert!(!copied_html.contains("<!-- MARKER_RAW_HTML_COMMENT -->"));
+        assert!(!copied_html.contains("<div data-mdx-marker=\"raw-html-block\">"));
+        assert!(!copied_html.contains("<span data-mdx-marker=\"raw-inline-html\">"));
+        assert!(!copied_html.contains("href=\"invalid-scheme:mdx-marker\""));
+        assert!(!copied_html.contains("src=\"data:text/html,mdx-marker\""));
+        assert!(copied_html.contains("bad-scheme"));
+        assert!(copied_html.contains("bad-img"));
+    }
+
+    #[test]
     fn export_busy_state_disables_duplicate_triggers_and_shows_progress_banner() {
         let dir = tempfile::tempdir().expect("tempdir");
         let src_path = dir.path().join("busy.md");

@@ -389,9 +389,10 @@ pub(crate) fn temp_print_html_path(doc_title: &str) -> PathBuf {
 }
 
 pub(crate) fn render_markdown_to_html_fragment(markdown: &str) -> String {
-    let parser = Parser::new_ext(markdown, markdown_options());
+    let events: Vec<Event<'_>> = Parser::new_ext(markdown, markdown_options()).collect();
+    let sanitized_events = sanitize_export_events(events, ImageUrlPolicy::HtmlFragment);
     let mut out = String::new();
-    html::push_html(&mut out, parser);
+    html::push_html(&mut out, sanitized_events.into_iter());
     out
 }
 
@@ -549,7 +550,12 @@ pub(crate) fn render_markdown_to_html_document(
         processed_events.extend(active.inner_events);
     }
 
-    let sanitized_events = sanitize_export_events(processed_events, options.base_dir.as_deref());
+    let sanitized_events = sanitize_export_events(
+        processed_events,
+        ImageUrlPolicy::StandaloneExport {
+            base_dir: options.base_dir.as_deref(),
+        },
+    );
     let accessible_events = enhance_export_accessibility(sanitized_events, options.lang);
 
     let mut body_html = String::new();
@@ -764,7 +770,27 @@ fn inline_validated_local_image(raw_url: &str, base_dir: &Path) -> Option<String
     Some(format!("data:{mime};base64,{}", encode_base64(&bytes)))
 }
 
-fn sanitize_image_dest_url(raw_url: &str, base_dir: Option<&Path>) -> Option<String> {
+#[derive(Clone, Copy)]
+enum ImageUrlPolicy<'a> {
+    StandaloneExport { base_dir: Option<&'a Path> },
+    HtmlFragment,
+}
+
+fn is_http_or_https_url(url: &str) -> bool {
+    if let Some(prefix) = url.get(..7)
+        && prefix.eq_ignore_ascii_case("http://")
+    {
+        return url.len() > 7;
+    }
+    if let Some(prefix) = url.get(..8)
+        && prefix.eq_ignore_ascii_case("https://")
+    {
+        return url.len() > 8;
+    }
+    false
+}
+
+fn sanitize_image_dest_url(raw_url: &str, policy: ImageUrlPolicy<'_>) -> Option<String> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
         return None;
@@ -772,13 +798,27 @@ fn sanitize_image_dest_url(raw_url: &str, base_dir: Option<&Path>) -> Option<Str
     if is_safe_raster_data_image_uri(trimmed) {
         return Some(trimmed.to_owned());
     }
-    if has_url_scheme(trimmed) {
-        return None;
+    match policy {
+        ImageUrlPolicy::StandaloneExport { base_dir } => {
+            if has_url_scheme(trimmed) {
+                return None;
+            }
+            base_dir.and_then(|dir| inline_validated_local_image(trimmed, dir))
+        }
+        ImageUrlPolicy::HtmlFragment => {
+            if is_http_or_https_url(trimmed) {
+                Some(trimmed.to_owned())
+            } else {
+                None
+            }
+        }
     }
-    base_dir.and_then(|dir| inline_validated_local_image(trimmed, dir))
 }
 
-fn sanitize_export_events<'a>(events: Vec<Event<'a>>, base_dir: Option<&Path>) -> Vec<Event<'a>> {
+fn sanitize_export_events<'a>(
+    events: Vec<Event<'a>>,
+    image_policy: ImageUrlPolicy<'_>,
+) -> Vec<Event<'a>> {
     let mut out = Vec::with_capacity(events.len());
     let mut link_allowed_stack: Vec<bool> = Vec::new();
     let mut image_allowed_stack: Vec<bool> = Vec::new();
@@ -817,7 +857,7 @@ fn sanitize_export_events<'a>(events: Vec<Event<'a>>, base_dir: Option<&Path>) -
                 title,
                 id,
             }) => {
-                if let Some(safe_url) = sanitize_image_dest_url(&dest_url, base_dir) {
+                if let Some(safe_url) = sanitize_image_dest_url(&dest_url, image_policy) {
                     image_allowed_stack.push(true);
                     out.push(Event::Start(Tag::Image {
                         link_type,
@@ -2818,6 +2858,78 @@ mod tests {
             rendered
                 .html
                 .contains("http-equiv=\"Content-Security-Policy\"")
+        );
+    }
+
+    #[test]
+    fn render_markdown_to_html_fragment_sanitizes_raw_html_and_disallowed_urls() {
+        let md = concat!(
+            "# Heading\n\n",
+            "Paragraph with **bold** and `code`.\n\n",
+            "<!-- MARKER_RAW_HTML_COMMENT -->\n",
+            "<div data-mdx-marker=\"raw-html-block\">block</div>\n\n",
+            "Inline <span data-mdx-marker=\"raw-inline-html\">text</span> and <script>alert(1)</script>.\n\n",
+            "[bad-js](javascript:alert(1))\n\n",
+            "[bad-scheme](invalid-scheme:mdx-marker)\n\n",
+            "[bad-file](file:///etc/passwd)\n\n",
+            "![bad-img](data:text/html,mdx-marker)\n\n",
+            "![bad-svg](data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=)\n\n",
+            "![bad-js-img](javascript:alert(1))\n\n",
+            "![bad-file-img](file:///etc/hosts)\n\n",
+            "![bad-proto-rel](//evil.example/a.png)\n\n",
+            "![bad-rel-img](./local.png)\n\n",
+            "[good-https](https://example.com/docs)\n\n",
+            "[good-http](http://example.com/page)\n\n",
+            "[good-mail](mailto:user@example.com)\n\n",
+            "![good-https-img](https://example.com/logo.png)\n\n",
+            "![good-data-img](data:image/png;base64,iVBORw0KGgo=)\n",
+        );
+
+        let html = render_markdown_to_html_fragment(md);
+
+        // Benign Markdown formatting is preserved.
+        assert!(html.contains("<h1>Heading</h1>"));
+        assert!(
+            html.contains("<p>Paragraph with <strong>bold</strong> and <code>code</code>.</p>")
+        );
+
+        // Raw HTML comments, block tags, inline tags, and scripts are escaped.
+        assert!(!html.contains("<!-- MARKER_RAW_HTML_COMMENT -->"));
+        assert!(!html.contains("<div data-mdx-marker=\"raw-html-block\">"));
+        assert!(!html.contains("<span data-mdx-marker=\"raw-inline-html\">"));
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("&lt;!-- MARKER_RAW_HTML_COMMENT --&gt;"));
+        assert!(html.contains("&lt;div data-mdx-marker=\"raw-html-block\"&gt;"));
+        assert!(html.contains("&lt;span data-mdx-marker=\"raw-inline-html\"&gt;"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+
+        // Disallowed link and image URLs are stripped while preserving inner/alt text.
+        assert!(!html.contains("href=\"javascript:"));
+        assert!(!html.contains("href=\"invalid-scheme:mdx-marker\""));
+        assert!(!html.contains("href=\"file://"));
+        assert!(!html.contains("src=\"data:text/html,mdx-marker\""));
+        assert!(!html.contains("src=\"data:image/svg+xml"));
+        assert!(!html.contains("src=\"javascript:"));
+        assert!(!html.contains("src=\"file://"));
+        assert!(!html.contains("src=\"//evil.example/a.png\""));
+        assert!(!html.contains("src=\"./local.png\""));
+        assert!(html.contains("<p>bad-js</p>"));
+        assert!(html.contains("<p>bad-scheme</p>"));
+        assert!(html.contains("<p>bad-file</p>"));
+        assert!(html.contains("<p>bad-img</p>"));
+        assert!(html.contains("<p>bad-svg</p>"));
+        assert!(html.contains("<p>bad-js-img</p>"));
+        assert!(html.contains("<p>bad-file-img</p>"));
+        assert!(html.contains("<p>bad-proto-rel</p>"));
+        assert!(html.contains("<p>bad-rel-img</p>"));
+
+        // Safe links and safe remote/raster-data images are preserved.
+        assert!(html.contains("<a href=\"https://example.com/docs\">good-https</a>"));
+        assert!(html.contains("<a href=\"http://example.com/page\">good-http</a>"));
+        assert!(html.contains("<a href=\"mailto:user@example.com\">good-mail</a>"));
+        assert!(html.contains("<img src=\"https://example.com/logo.png\" alt=\"good-https-img\""));
+        assert!(
+            html.contains("<img src=\"data:image/png;base64,iVBORw0KGgo=\" alt=\"good-data-img\"")
         );
     }
 
