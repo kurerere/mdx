@@ -108,6 +108,36 @@ pub(crate) fn app_scenes() -> &'static [SceneEntry] {
             s.sidebar_mode = crate::folder_tree::SidebarMode::Outline;
             s.sidebar_open = true;
         }),
+        ("command-palette-files", |s| {
+            load_scene_doc(s);
+            s.appearance.language = Language::En;
+            s.appearance.theme = Theme::Light;
+            if let Ok(cwd) = std::env::current_dir() {
+                s.folder_tree.set_root(cwd.clone(), true);
+                let _ = s.folder_tree.apply_recursive_index_result(
+                    cwd.clone(),
+                    s.folder_tree.show_all_files,
+                    s.folder_tree.scan_gen,
+                    crate::folder_tree::scan_recursive_files(
+                        &cwd,
+                        s.folder_tree.show_all_files,
+                        crate::folder_tree::MAX_INDEXED_FILES,
+                    )
+                    .map_err(|e| e.to_string()),
+                );
+            }
+            s.command_palette = Some(crate::palette::CommandPaletteState::new(
+                crate::palette::CommandPaletteMode::Files,
+            ));
+        }),
+        ("command-palette-commands", |s| {
+            load_scene_doc(s);
+            s.appearance.language = Language::En;
+            s.appearance.theme = Theme::Dark;
+            s.command_palette = Some(crate::palette::CommandPaletteState::new(
+                crate::palette::CommandPaletteMode::Commands,
+            ));
+        }),
         ("files-sidebar", |s| {
             load_scene_doc(s);
             if let Ok(cwd) = std::env::current_dir() {

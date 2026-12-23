@@ -442,6 +442,8 @@ pub struct Strings {
     pub shortcuts_group_search: &'static str,
     pub shortcuts_group_file: &'static str,
     pub shortcuts_group_view: &'static str,
+    pub shortcut_quick_switcher: &'static str,
+    pub shortcut_command_palette: &'static str,
     pub shortcut_find: &'static str,
     pub shortcut_replace: &'static str,
     pub shortcut_reload: &'static str,
@@ -462,6 +464,19 @@ pub struct Strings {
     pub shortcut_reset_all: &'static str,
     pub shortcut_conflict_replace: &'static str,
     pub shortcut_conflict_swap: &'static str,
+
+    pub palette_files_mode: &'static str,
+    pub palette_commands_mode: &'static str,
+    pub palette_files_placeholder: &'static str,
+    pub palette_commands_placeholder: &'static str,
+    pub palette_open_badge: &'static str,
+    pub palette_recent_badge: &'static str,
+    pub palette_folder_badge: &'static str,
+    pub palette_no_files: &'static str,
+    pub palette_no_commands: &'static str,
+    pub palette_indexing: &'static str,
+    pub palette_hint_tab: &'static str,
+    pub palette_hint_nav: &'static str,
 }
 
 pub static ZH: Strings = Strings {
@@ -732,6 +747,8 @@ pub static ZH: Strings = Strings {
     shortcuts_group_search: "查找与刷新",
     shortcuts_group_file: "文件与标签页",
     shortcuts_group_view: "视图与应用",
+    shortcut_quick_switcher: "快速切换文件",
+    shortcut_command_palette: "命令面板",
     shortcut_find: "查找",
     shortcut_replace: "替换",
     shortcut_reload: "刷新文档",
@@ -752,6 +769,19 @@ pub static ZH: Strings = Strings {
     shortcut_reset_all: "恢复默认",
     shortcut_conflict_replace: "替换",
     shortcut_conflict_swap: "交换",
+
+    palette_files_mode: "文件",
+    palette_commands_mode: "命令",
+    palette_files_placeholder: "搜索文件，或输入 > 运行命令…",
+    palette_commands_placeholder: "输入命令名称…",
+    palette_open_badge: "已打开",
+    palette_recent_badge: "最近",
+    palette_folder_badge: "文件夹",
+    palette_no_files: "没有匹配的文件",
+    palette_no_commands: "没有匹配的命令",
+    palette_indexing: "正在索引文件夹…",
+    palette_hint_tab: "Tab 切换模式",
+    palette_hint_nav: "↑↓ 选择 · Enter 打开 · Esc 关闭",
 };
 
 pub static EN: Strings = Strings {
@@ -1022,6 +1052,8 @@ pub static EN: Strings = Strings {
     shortcuts_group_search: "Search & Refresh",
     shortcuts_group_file: "File & Tabs",
     shortcuts_group_view: "View & App",
+    shortcut_quick_switcher: "Quick Switcher",
+    shortcut_command_palette: "Command Palette",
     shortcut_find: "Find",
     shortcut_replace: "Replace",
     shortcut_reload: "Reload from Disk",
@@ -1042,7 +1074,27 @@ pub static EN: Strings = Strings {
     shortcut_reset_all: "Reset All",
     shortcut_conflict_replace: "Replace",
     shortcut_conflict_swap: "Swap",
+
+    palette_files_mode: "Files",
+    palette_commands_mode: "Commands",
+    palette_files_placeholder: "Search files, or type > for commands…",
+    palette_commands_placeholder: "Type a command…",
+    palette_open_badge: "Open",
+    palette_recent_badge: "Recent",
+    palette_folder_badge: "Folder",
+    palette_no_files: "No matching files",
+    palette_no_commands: "No matching commands",
+    palette_indexing: "Indexing folder…",
+    palette_hint_tab: "Tab switch mode",
+    palette_hint_nav: "↑↓ select · Enter open · Esc close",
 };
+
+pub fn palette_truncated_notice(lang: Language, max_files: usize) -> String {
+    match lang {
+        Language::Zh => format!("文件夹文件过多，仅索引前 {max_files} 个文件"),
+        Language::En => format!("Folder index capped at {max_files} files"),
+    }
+}
 
 pub const fn strings(lang: Language) -> &'static Strings {
     match lang {
