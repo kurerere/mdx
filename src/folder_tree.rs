@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -31,9 +32,33 @@ pub(crate) struct DirEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LoadedDirEntries {
+    pub(crate) entries: Vec<DirEntry>,
+    by_name: HashMap<OsString, usize>,
+}
+
+impl LoadedDirEntries {
+    pub(crate) fn new(entries: Vec<DirEntry>) -> Self {
+        let mut by_name = HashMap::with_capacity(entries.len());
+        for (idx, entry) in entries.iter().enumerate() {
+            if let Some(name) = entry.path.file_name() {
+                by_name.entry(name.to_os_string()).or_insert(idx);
+            }
+        }
+        Self { entries, by_name }
+    }
+
+    pub(crate) fn find_by_file_name(&self, name: &OsStr) -> Option<&DirEntry> {
+        self.by_name
+            .get(name)
+            .and_then(|&idx| self.entries.get(idx))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DirScanState {
     Loading,
-    Loaded(Vec<DirEntry>),
+    Loaded(LoadedDirEntries),
     Error(String),
 }
 
@@ -509,6 +534,25 @@ impl FolderTreeState {
         dirs
     }
 
+    pub(crate) fn loaded_dir(&self, dir: &Path) -> Option<&LoadedDirEntries> {
+        match self.entries.get(dir) {
+            Some(DirScanState::Loaded(loaded)) => Some(loaded),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn dir_canonical(&self, dir: &Path) -> Option<&Path> {
+        if self.root.as_deref() == Some(dir) {
+            return self.root_canonical.as_deref();
+        }
+        let parent = dir.parent()?;
+        let file_name = dir.file_name()?;
+        self.loaded_dir(parent)?
+            .find_by_file_name(file_name)?
+            .canonical_path
+            .as_deref()
+    }
+
     pub(crate) fn ancestor_canonicals_for(&self, dir: &Path) -> Vec<PathBuf> {
         let mut out = Vec::new();
         if let Some(root_c) = &self.root_canonical {
@@ -521,9 +565,8 @@ impl FolderTreeState {
             let mut cur = root.clone();
             for comp in rel.components() {
                 cur.push(comp);
-                if let Some(DirScanState::Loaded(list)) =
-                    cur.parent().and_then(|parent| self.entries.get(parent))
-                    && let Some(entry) = list.iter().find(|e| e.path == cur)
+                if let Some(loaded) = cur.parent().and_then(|parent| self.loaded_dir(parent))
+                    && let Some(entry) = cur.file_name().and_then(|n| loaded.find_by_file_name(n))
                     && let Some(canon) = &entry.canonical_path
                     && !out.contains(canon)
                 {
@@ -556,7 +599,8 @@ impl FolderTreeState {
                 if is_root {
                     self.status_error = None;
                 }
-                self.entries.insert(dir, DirScanState::Loaded(entries));
+                self.entries
+                    .insert(dir, DirScanState::Loaded(LoadedDirEntries::new(entries)));
             }
             Err(err) => {
                 if is_root {
@@ -632,8 +676,8 @@ impl FolderTreeState {
                     });
                 }
             }
-            DirScanState::Loaded(entries) => {
-                for entry in entries {
+            DirScanState::Loaded(loaded) => {
+                for entry in &loaded.entries {
                     if !self.show_all_files && entry.is_hidden {
                         continue;
                     }
@@ -1350,5 +1394,43 @@ mod tests {
         let outcome = results[0].outcome.as_ref().unwrap();
         assert_eq!(outcome.files.len(), 1);
         assert_eq!(outcome.files[0].relative_path, "docs/guide.md");
+    }
+
+    #[test]
+    fn loaded_dir_entries_indexes_filenames_and_dir_canonical_in_o1() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let sub = root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(root.join("alpha.md"), "# A\n").unwrap();
+        std::fs::write(root.join("beta.md"), "# B\n").unwrap();
+
+        let mut tree = FolderTreeState::default();
+        tree.set_root(root.to_path_buf(), true);
+        let root_canon = std::fs::canonicalize(root).ok();
+        let root_entries = scan_directory(root, &tree.ancestor_canonicals_for(root)).unwrap();
+        assert!(tree.apply_scan_result(
+            root.to_path_buf(),
+            root_canon.clone(),
+            tree.scan_gen,
+            Ok(root_entries),
+        ));
+
+        let loaded = tree.loaded_dir(root).expect("root should be loaded");
+        let alpha = loaded
+            .find_by_file_name(OsStr::new("alpha.md"))
+            .expect("alpha.md should be indexed");
+        assert!(!alpha.is_dir);
+        let sub_entry = loaded
+            .find_by_file_name(OsStr::new("sub"))
+            .expect("sub dir should be indexed");
+        assert!(sub_entry.is_dir);
+        assert!(loaded.find_by_file_name(OsStr::new("missing.md")).is_none());
+
+        assert_eq!(tree.dir_canonical(root), root_canon.as_deref());
+        assert_eq!(
+            tree.dir_canonical(&sub),
+            std::fs::canonicalize(&sub).ok().as_deref()
+        );
     }
 }
