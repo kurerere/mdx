@@ -4908,6 +4908,14 @@ mod suite {
         );
     }
 
+    fn flush_mermaid(rt: &mut Runtime<State>) {
+        rt.state.mermaid_worker.flush();
+        rt.update(|s, _| {
+            let _ = s.apply_completed_mermaid_renders();
+        });
+        rt.frame(1.0 / 60.0);
+    }
+
     #[test]
     fn mermaid_diagrams_render_edit_live_preview_handle_errors_and_switch_via_slash_and_picker() {
         let md = concat!(
@@ -4923,11 +4931,13 @@ mod suite {
         );
         let path = temp_markdown("mermaid-suite", md);
         let mut rt = runtime();
+        crate::mermaid::reset_mermaid_draw_count();
         rt.update(|s, _| load_file(s, &path));
         std::fs::remove_file(&path).unwrap();
         for _ in 0..8 {
             rt.frame(1.0 / 60.0);
         }
+        flush_mermaid(&mut rt);
 
         let (valid_id, invalid_id) = {
             let doc = open_document(&rt.state);
@@ -4943,11 +4953,14 @@ mod suite {
 
         rt.update(|s, _| s.appearance.theme = Theme::Dark);
         rt.frame(1.0 / 60.0);
+        flush_mermaid(&mut rt);
         assert!(rt.find(&format!("mermaid-diagram-{valid_id}")).is_some());
         rt.update(|s, _| s.appearance.theme = Theme::Light);
         rt.frame(1.0 / 60.0);
+        flush_mermaid(&mut rt);
 
         click(&mut rt, "edit-code-0");
+        flush_mermaid(&mut rt);
         assert!(rt.find(&format!("code-editor-{valid_id}")).is_some());
         assert!(
             rt.find(&format!("mermaid-live-preview-{valid_id}"))
@@ -4968,6 +4981,7 @@ mod suite {
         );
 
         click(&mut rt, "finish-code-edit");
+        flush_mermaid(&mut rt);
         assert!(rt.find(&format!("code-editor-{valid_id}")).is_none());
         assert!(rt.find(&format!("mermaid-diagram-{valid_id}")).is_some());
 
@@ -4991,6 +5005,7 @@ mod suite {
         }
         rt.frame(0.0);
         click(&mut rt, "code-lang-opt-mermaid");
+        flush_mermaid(&mut rt);
         assert!(rt.find(&format!("mermaid-diagram-{valid_id}")).is_some());
 
         click_block_add(&mut rt, 0);
@@ -5007,6 +5022,7 @@ mod suite {
             mods: Mods::default(),
         });
         rt.frame(1.0 / 60.0);
+        flush_mermaid(&mut rt);
 
         let inserted_id = open_document(&rt.state).blocks.id_at(1).unwrap();
         assert!(rt.find(&format!("code-editor-{inserted_id}")).is_some());
@@ -5019,6 +5035,11 @@ mod suite {
             open_document(&rt.state)
                 .markdown_text()
                 .contains("```mermaid\nflowchart LR")
+        );
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            0,
+            "UI thread must perform zero synchronous Mermaid draws"
         );
     }
 
@@ -5040,6 +5061,7 @@ mod suite {
         for _ in 0..8 {
             rt.frame(1.0 / 60.0);
         }
+        flush_mermaid(&mut rt);
 
         let block_id = open_document(&rt.state)
             .blocks
@@ -5048,7 +5070,10 @@ mod suite {
         assert!(rt.find(&format!("mermaid-diagram-{block_id}")).is_some());
 
         crate::mermaid::reset_mermaid_draw_count();
+        let jobs_after_initial = rt.state.mermaid_worker.jobs_completed();
+        assert_eq!(jobs_after_initial, 1);
         click(&mut rt, "edit-code-0");
+        flush_mermaid(&mut rt);
         assert!(rt.find(&format!("code-editor-{block_id}")).is_some());
         assert!(
             rt.find(&format!("mermaid-live-preview-{block_id}"))
@@ -5057,8 +5082,13 @@ mod suite {
         assert!(rt.find(&format!("mermaid-diagram-{block_id}")).is_some());
         assert_eq!(
             crate::mermaid::mermaid_draw_count(),
-            1,
-            "entering edit mode should render the live preview once"
+            0,
+            "entering edit mode must not draw Mermaid synchronously on the UI thread"
+        );
+        assert_eq!(
+            rt.state.mermaid_worker.jobs_completed(),
+            jobs_after_initial,
+            "entering edit mode with unchanged Mermaid source should hit the worker cache"
         );
 
         let (editor_x, editor_y) = rt
@@ -5085,9 +5115,10 @@ mod suite {
             rt.pointer_move(hover_x, hover_y);
             rt.frame(1.0 / 60.0);
         }
+        flush_mermaid(&mut rt);
         assert_eq!(
-            crate::mermaid::mermaid_draw_count(),
-            1,
+            rt.state.mermaid_worker.jobs_completed(),
+            jobs_after_initial,
             "unchanged focused Mermaid block must not re-render during 60 frames of caret moves, selections, and hovers"
         );
 
@@ -5108,9 +5139,10 @@ mod suite {
             mods: Mods::default(),
         });
         rt.frame(1.0 / 60.0);
+        flush_mermaid(&mut rt);
         assert_eq!(
-            crate::mermaid::mermaid_draw_count(),
-            1,
+            rt.state.mermaid_worker.jobs_completed(),
+            jobs_after_initial,
             "text edit must remain debounced during the debounce window"
         );
         rt.frame(MERMAID_PREVIEW_DEBOUNCE_SECS + 0.05);
@@ -5121,37 +5153,44 @@ mod suite {
             );
         });
         rt.frame(1.0 / 60.0);
+        flush_mermaid(&mut rt);
         assert_eq!(
-            crate::mermaid::mermaid_draw_count(),
-            2,
-            "text edit must invalidate live preview memo after debounce window expires"
+            rt.state.mermaid_worker.jobs_completed(),
+            jobs_after_initial + 1,
+            "text edit must trigger one background layout after debounce window expires"
         );
 
         // Width change must invalidate the cached diagram.
         rt.set_viewport((600.0, 800.0), 2.0);
         rt.frame(1.0 / 60.0);
+        flush_mermaid(&mut rt);
         assert_eq!(
-            crate::mermaid::mermaid_draw_count(),
-            3,
-            "viewport width change must invalidate live preview memo"
+            rt.state.mermaid_worker.jobs_completed(),
+            jobs_after_initial + 2,
+            "viewport width change must trigger background layout for the new width bucket"
         );
 
         // Theme switch must invalidate the cached diagram.
         rt.update(|s, _| s.appearance.theme = Theme::Dark);
         rt.frame(1.0 / 60.0);
+        flush_mermaid(&mut rt);
         assert_eq!(
-            crate::mermaid::mermaid_draw_count(),
-            4,
-            "switching to dark theme must invalidate live preview memo"
+            rt.state.mermaid_worker.jobs_completed(),
+            jobs_after_initial + 3,
+            "switching to dark theme must trigger background layout"
         );
 
+        // Switching back to Light hits the LRU cache for the 600px Light layout.
         rt.update(|s, _| s.appearance.theme = Theme::Light);
         rt.frame(1.0 / 60.0);
+        flush_mermaid(&mut rt);
         assert_eq!(
-            crate::mermaid::mermaid_draw_count(),
-            5,
-            "switching back to light theme must invalidate live preview memo"
+            rt.state.mermaid_worker.jobs_completed(),
+            jobs_after_initial + 3,
+            "switching back to cached light theme should hit the LRU cache without recomputing"
         );
+        assert!(rt.find(&format!("mermaid-diagram-{block_id}")).is_some());
+        assert_eq!(crate::mermaid::mermaid_draw_count(), 0);
     }
 
     #[test]
@@ -5171,6 +5210,7 @@ mod suite {
         for _ in 0..8 {
             rt.frame(1.0 / 60.0);
         }
+        flush_mermaid(&mut rt);
 
         let block_id = open_document(&rt.state)
             .blocks
@@ -5179,24 +5219,31 @@ mod suite {
         assert!(rt.find(&format!("mermaid-diagram-{block_id}")).is_some());
         assert_eq!(
             crate::mermaid::mermaid_draw_count(),
+            0,
+            "initial read-only render must not draw Mermaid synchronously on the UI thread"
+        );
+        assert_eq!(
+            rt.state.mermaid_worker.jobs_completed(),
             1,
-            "initial read-only render should draw the diagram once"
+            "initial read-only render should execute one background Mermaid job"
         );
 
         // Toggle Copy button flag.
         click(&mut rt, "copy-code-0");
+        flush_mermaid(&mut rt);
         assert_eq!(open_document(&rt.state).copied_block, Some(block_id));
         assert_eq!(
-            crate::mermaid::mermaid_draw_count(),
+            rt.state.mermaid_worker.jobs_completed(),
             1,
             "toggling copied_here on a read-only Mermaid card must not re-render the diagram"
         );
 
         // Toggle language picker flag open and closed.
         click(&mut rt, &format!("code-lang-{block_id}"));
+        flush_mermaid(&mut rt);
         assert!(open_document(&rt.state).code_lang_picker.is_some());
         assert_eq!(
-            crate::mermaid::mermaid_draw_count(),
+            rt.state.mermaid_worker.jobs_completed(),
             1,
             "opening lang_picker_here on a read-only Mermaid card must not re-render the diagram"
         );
@@ -5205,8 +5252,9 @@ mod suite {
             mods: Mods::default(),
         });
         rt.frame(1.0 / 60.0);
+        flush_mermaid(&mut rt);
         assert_eq!(
-            crate::mermaid::mermaid_draw_count(),
+            rt.state.mermaid_worker.jobs_completed(),
             1,
             "closing lang_picker_here on a read-only Mermaid card must not re-render the diagram"
         );
@@ -5218,8 +5266,9 @@ mod suite {
             }
         });
         rt.frame(1.0 / 60.0);
+        flush_mermaid(&mut rt);
         assert_eq!(
-            crate::mermaid::mermaid_draw_count(),
+            rt.state.mermaid_worker.jobs_completed(),
             1,
             "toggling menu_open_here on a read-only Mermaid card must not re-render the diagram"
         );
@@ -5229,8 +5278,9 @@ mod suite {
             }
         });
         rt.frame(1.0 / 60.0);
+        flush_mermaid(&mut rt);
         assert_eq!(
-            crate::mermaid::mermaid_draw_count(),
+            rt.state.mermaid_worker.jobs_completed(),
             1,
             "closing menu_open_here on a read-only Mermaid card must not re-render the diagram"
         );
@@ -5238,10 +5288,11 @@ mod suite {
         // Theme switch must invalidate the read-only card memo.
         rt.update(|s, _| s.appearance.theme = Theme::Dark);
         rt.frame(1.0 / 60.0);
+        flush_mermaid(&mut rt);
         assert_eq!(
-            crate::mermaid::mermaid_draw_count(),
+            rt.state.mermaid_worker.jobs_completed(),
             2,
-            "theme switch must invalidate read-only Mermaid card memo"
+            "theme switch must trigger one background Mermaid job"
         );
 
         // Editing text must invalidate the read-only card memo.
@@ -5254,11 +5305,13 @@ mod suite {
             }
         });
         rt.frame(1.0 / 60.0);
+        flush_mermaid(&mut rt);
         assert_eq!(
-            crate::mermaid::mermaid_draw_count(),
+            rt.state.mermaid_worker.jobs_completed(),
             3,
-            "text edit must invalidate read-only Mermaid card memo"
+            "text edit must trigger one background Mermaid job"
         );
+        assert_eq!(crate::mermaid::mermaid_draw_count(), 0);
     }
 
     #[test]
@@ -5277,6 +5330,7 @@ mod suite {
         for _ in 0..4 {
             rt.frame(1.0 / 60.0);
         }
+        flush_mermaid(&mut rt);
 
         let block_id = open_document(&rt.state)
             .blocks
@@ -5284,11 +5338,14 @@ mod suite {
             .expect("mermaid block");
 
         crate::mermaid::reset_mermaid_draw_count();
+        let initial_jobs = rt.state.mermaid_worker.jobs_completed();
+        assert_eq!(initial_jobs, 1);
         click(&mut rt, "edit-code-0");
+        flush_mermaid(&mut rt);
         assert_eq!(
-            crate::mermaid::mermaid_draw_count(),
-            1,
-            "entering edit mode should render the live preview once"
+            rt.state.mermaid_worker.jobs_completed(),
+            initial_jobs,
+            "entering edit mode with cached diagram should not re-run layout"
         );
 
         // Move caret to end and type 20 characters across consecutive 16ms frames.
@@ -5312,10 +5369,11 @@ mod suite {
                 poll_app(s, tx.clock(), tx);
             });
         }
+        flush_mermaid(&mut rt);
         assert_eq!(
-            crate::mermaid::mermaid_draw_count(),
-            1,
-            "typing 20 characters across consecutive 16ms frames must keep mermaid_draw_count constant"
+            rt.state.mermaid_worker.jobs_completed(),
+            initial_jobs,
+            "typing 20 characters across consecutive 16ms frames must not enqueue background Mermaid jobs"
         );
         assert!(
             open_document(&rt.state)
@@ -5330,10 +5388,11 @@ mod suite {
             assert!(poll_app(s, tx.clock(), tx));
         });
         rt.frame(1.0 / 60.0);
+        flush_mermaid(&mut rt);
         assert_eq!(
-            crate::mermaid::mermaid_draw_count(),
-            2,
-            "live preview must redraw exactly once after the 200ms debounce window expires"
+            rt.state.mermaid_worker.jobs_completed(),
+            initial_jobs + 1,
+            "live preview must run exactly one background job after the 200ms debounce window expires"
         );
 
         // Theme switch during debounce must bypass edit debounce on the next frame.
@@ -5342,17 +5401,20 @@ mod suite {
             mods: Mods::default(),
         });
         rt.frame(0.016);
-        assert_eq!(crate::mermaid::mermaid_draw_count(), 2);
+        flush_mermaid(&mut rt);
+        assert_eq!(rt.state.mermaid_worker.jobs_completed(), initial_jobs + 1);
         rt.update(|s, _| s.appearance.theme = Theme::Dark);
         rt.frame(1.0 / 60.0);
+        flush_mermaid(&mut rt);
         assert_eq!(
-            crate::mermaid::mermaid_draw_count(),
-            3,
-            "theme switch must bypass edit debounce and update on the next frame"
+            rt.state.mermaid_worker.jobs_completed(),
+            initial_jobs + 2,
+            "theme switch must bypass edit debounce and enqueue background layout on the next frame"
         );
         rt.update(|s, _| s.appearance.theme = Theme::Light);
         rt.frame(1.0 / 60.0);
-        assert_eq!(crate::mermaid::mermaid_draw_count(), 4);
+        flush_mermaid(&mut rt);
+        assert_eq!(rt.state.mermaid_worker.jobs_completed(), initial_jobs + 3);
 
         // Language switch during debounce must also bypass edit debounce on the next frame.
         rt.key(KeyEvent {
@@ -5360,12 +5422,14 @@ mod suite {
             mods: Mods::default(),
         });
         rt.frame(0.016);
-        assert_eq!(crate::mermaid::mermaid_draw_count(), 4);
+        flush_mermaid(&mut rt);
+        assert_eq!(rt.state.mermaid_worker.jobs_completed(), initial_jobs + 3);
         rt.update(|s, _| s.appearance.language = Language::En);
         rt.frame(1.0 / 60.0);
+        flush_mermaid(&mut rt);
         assert_eq!(
-            crate::mermaid::mermaid_draw_count(),
-            5,
+            rt.state.mermaid_worker.jobs_completed(),
+            initial_jobs + 4,
             "UI language switch must bypass edit debounce and update on the next frame"
         );
 
@@ -5381,12 +5445,13 @@ mod suite {
             });
             rt.frame(0.016);
         }
-        let draws_before_esc = crate::mermaid::mermaid_draw_count();
+        let jobs_before_esc = rt.state.mermaid_worker.jobs_completed();
         rt.key(KeyEvent {
             key: Key::Escape,
             mods: Mods::default(),
         });
         rt.frame(1.0 / 60.0);
+        flush_mermaid(&mut rt);
         assert!(
             open_document(&rt.state).active_code_block.is_none(),
             "Escape should exit code editor"
@@ -5396,8 +5461,8 @@ mod suite {
             "Escape must flush pending Mermaid preview debounce immediately"
         );
         assert!(
-            crate::mermaid::mermaid_draw_count() > draws_before_esc,
-            "exiting via Escape must immediately render the updated read-only Mermaid card"
+            rt.state.mermaid_worker.jobs_completed() > jobs_before_esc,
+            "exiting via Escape must immediately schedule the updated read-only Mermaid card"
         );
         assert!(rt.find(&format!("mermaid-diagram-{block_id}")).is_some());
 
@@ -5418,8 +5483,9 @@ mod suite {
             });
             rt.frame(0.016);
         }
-        let draws_before_done = crate::mermaid::mermaid_draw_count();
+        let jobs_before_done = rt.state.mermaid_worker.jobs_completed();
         click(&mut rt, "finish-code-edit");
+        flush_mermaid(&mut rt);
         assert!(
             open_document(&rt.state).active_code_block.is_none(),
             "Done button should exit code editor"
@@ -5429,10 +5495,11 @@ mod suite {
             "Done button must flush pending Mermaid preview debounce immediately"
         );
         assert!(
-            crate::mermaid::mermaid_draw_count() > draws_before_done,
-            "exiting via Done must immediately render the updated read-only Mermaid card"
+            rt.state.mermaid_worker.jobs_completed() > jobs_before_done,
+            "exiting via Done must immediately schedule the updated read-only Mermaid card"
         );
         assert!(rt.find(&format!("mermaid-diagram-{block_id}")).is_some());
+        assert_eq!(crate::mermaid::mermaid_draw_count(), 0);
     }
 
     #[test]
@@ -5698,23 +5765,30 @@ mod suite {
         for _ in 0..4 {
             rt.frame(1.0 / 60.0);
         }
+        flush_mermaid(&mut rt);
         assert_eq!(
             crate::mermaid::mermaid_draw_count(),
-            5,
-            "all 5 Mermaid blocks should be visible and drawn once at 640px"
+            0,
+            "UI thread must perform zero synchronous Mermaid draws"
+        );
+        let jobs_before_resize = rt.state.mermaid_worker.jobs_completed();
+        assert_eq!(
+            jobs_before_resize, 5,
+            "all 5 Mermaid blocks should be visible and rendered once off-thread at 640px"
         );
 
         // Resize viewport in 1px steps from 640px down to 580px.
-        crate::mermaid::reset_mermaid_draw_count();
         for w in (580..640).rev() {
             rt.set_viewport((w as f32, 2600.0), 2.0);
             rt.frame(1.0 / 60.0);
         }
-        let resize_draws = crate::mermaid::mermaid_draw_count();
+        flush_mermaid(&mut rt);
+        let resize_jobs = rt.state.mermaid_worker.jobs_completed() - jobs_before_resize;
         assert!(
-            resize_draws <= 2 * 5,
-            "resizing 640px -> 580px in 1px steps with 5 visible Mermaid blocks must trigger at most 2 layout passes per block (<= 10), got {resize_draws}"
+            resize_jobs <= 2 * 5,
+            "resizing 640px -> 580px in 1px steps with 5 visible Mermaid blocks must trigger at most 2 layout passes per block (<= 10), got {resize_jobs}"
         );
+        assert_eq!(crate::mermaid::mermaid_draw_count(), 0);
     }
 
     #[test]
@@ -5747,6 +5821,7 @@ mod suite {
         for _ in 0..4 {
             rt.frame(1.0 / 60.0);
         }
+        flush_mermaid(&mut rt);
 
         let (valid_1, valid_2, invalid_id) = {
             let doc = open_document(&rt.state);
@@ -5759,10 +5834,11 @@ mod suite {
         assert!(rt.find(&format!("mermaid-diagram-{valid_1}")).is_some());
         assert!(rt.find(&format!("mermaid-diagram-{valid_2}")).is_some());
         assert!(rt.find(&format!("mermaid-error-{invalid_id}")).is_some());
-        assert_eq!(crate::mermaid::mermaid_draw_count(), 3);
+        assert_eq!(crate::mermaid::mermaid_draw_count(), 0);
+        let jobs_before_find = rt.state.mermaid_worker.jobs_completed();
+        assert_eq!(jobs_before_find, 3);
 
         // Open Find-in-page, query "Client", and step across every match.
-        crate::mermaid::reset_mermaid_draw_count();
         rt.update(|s, tx| {
             let doc = open_document_mut(s);
             doc.open_find_replace(false, tx);
@@ -5802,11 +5878,17 @@ mod suite {
             open_document_mut(s).find_next(tx);
         });
         rt.frame(1.0 / 60.0);
+        flush_mermaid(&mut rt);
 
         assert_eq!(
             crate::mermaid::mermaid_draw_count(),
             0,
-            "Find-in-page query updates and next_match steps must trigger 0 mermaid_draw_count increments"
+            "Find-in-page query updates and next_match steps must trigger 0 synchronous UI-thread Mermaid draws"
+        );
+        assert_eq!(
+            rt.state.mermaid_worker.jobs_completed(),
+            jobs_before_find,
+            "Find-in-page query updates and next_match steps must trigger 0 background Mermaid jobs"
         );
         assert!(rt.find(&format!("mermaid-diagram-{valid_1}")).is_some());
         assert!(rt.find(&format!("mermaid-diagram-{valid_2}")).is_some());
@@ -5840,6 +5922,7 @@ mod suite {
         for _ in 0..3 {
             rt_edit.frame(1.0 / 60.0);
         }
+        flush_mermaid(&mut rt_edit);
         click(&mut rt_edit, "edit-code-0");
         rt_edit.key(KeyEvent {
             key: Key::End,
@@ -5851,6 +5934,7 @@ mod suite {
         });
 
         crate::mermaid::reset_mermaid_draw_count();
+        let edit_jobs_before = rt_edit.state.mermaid_worker.jobs_completed();
         let keys = "    G --> H[AnalyticsReplica1]";
         assert_eq!(keys.len(), 30);
         for ch in keys.chars() {
@@ -5868,10 +5952,16 @@ mod suite {
             poll_app(s, tx.clock(), tx);
         });
         rt_edit.frame(1.0 / 60.0);
+        flush_mermaid(&mut rt_edit);
         assert_eq!(
             crate::mermaid::mermaid_draw_count(),
+            0,
+            "30-keystroke burst must perform 0 synchronous UI-thread Mermaid draws"
+        );
+        assert_eq!(
+            rt_edit.state.mermaid_worker.jobs_completed() - edit_jobs_before,
             1,
-            "30-keystroke burst must trigger at most 1 synchronous draw after debounce"
+            "30-keystroke burst must trigger 1 background Mermaid job after debounce"
         );
 
         // 2. 60-frame narrow resize sweep over 6 visible Mermaid blocks.
@@ -5894,22 +5984,32 @@ mod suite {
         for _ in 0..3 {
             rt_resize.frame(1.0 / 60.0);
         }
+        flush_mermaid(&mut rt_resize);
 
         crate::mermaid::reset_mermaid_draw_count();
+        let resize_jobs_before = rt_resize.state.mermaid_worker.jobs_completed();
         for w in (580..640).rev() {
             rt_resize.set_viewport((w as f32, 3200.0), 2.0);
             rt_resize.frame(1.0 / 60.0);
         }
-        let opt_resize_draws = crate::mermaid::mermaid_draw_count();
+        flush_mermaid(&mut rt_resize);
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            0,
+            "60-frame narrow resize must perform 0 synchronous UI-thread Mermaid draws"
+        );
+        let opt_resize_jobs = rt_resize.state.mermaid_worker.jobs_completed() - resize_jobs_before;
         assert!(
-            opt_resize_draws <= 12,
-            "60-frame narrow resize over 6 Mermaid blocks must trigger <= 12 draws, got {opt_resize_draws}"
+            opt_resize_jobs <= 12,
+            "60-frame narrow resize over 6 Mermaid blocks must trigger <= 12 background jobs, got {opt_resize_jobs}"
         );
 
         // 3. 20 Find-in-page match steps across valid Mermaid blocks.
         rt_resize.set_viewport((960.0, 3200.0), 2.0);
         rt_resize.frame(1.0 / 60.0);
+        flush_mermaid(&mut rt_resize);
         crate::mermaid::reset_mermaid_draw_count();
+        let find_jobs_before = rt_resize.state.mermaid_worker.jobs_completed();
         rt_resize.update(|s, tx| {
             let doc = open_document_mut(s);
             doc.open_find_replace(false, tx);
@@ -5923,10 +6023,16 @@ mod suite {
             });
             rt_resize.frame(1.0 / 60.0);
         }
+        flush_mermaid(&mut rt_resize);
         assert_eq!(
             crate::mermaid::mermaid_draw_count(),
             0,
-            "20 Find-in-page steps must trigger 0 Mermaid diagram draws"
+            "20 Find-in-page steps must trigger 0 synchronous UI-thread Mermaid draws"
+        );
+        assert_eq!(
+            rt_resize.state.mermaid_worker.jobs_completed(),
+            find_jobs_before,
+            "20 Find-in-page steps must trigger 0 background Mermaid jobs"
         );
     }
 
@@ -5960,6 +6066,7 @@ mod suite {
         for _ in 0..3 {
             rt_edit.frame(1.0 / 60.0);
         }
+        flush_mermaid(&mut rt_edit);
         click(&mut rt_edit, "edit-code-0");
         rt_edit.key(KeyEvent {
             key: Key::End,
@@ -5970,7 +6077,7 @@ mod suite {
             mods: Mods::default(),
         });
 
-        // Baseline: simulate pre-optimization behavior (same 30 frames + synchronous redraw on every keystroke).
+        // Baseline: simulate pre-optimization synchronous UI-thread rendering.
         let mut large_diagram = String::from("flowchart TD\n");
         for i in 0..24 {
             large_diagram.push_str(&format!(
@@ -5981,7 +6088,7 @@ mod suite {
         }
         let bench_kit = rune_kit::Kit::neutral(false);
         let t_extra_edit = Instant::now();
-        for _ in 0..29 {
+        for _ in 0..30 {
             let _ = crate::mermaid::render_mermaid_drawing(
                 900,
                 &large_diagram,
@@ -5993,6 +6100,7 @@ mod suite {
         let extra_edit_elapsed = t_extra_edit.elapsed();
 
         crate::mermaid::reset_mermaid_draw_count();
+        let edit_jobs_before = rt_edit.state.mermaid_worker.jobs_completed();
         let t_opt_edit = Instant::now();
         let keys = "    G --> H[AnalyticsReplica1]";
         assert_eq!(keys.len(), 30);
@@ -6012,11 +6120,17 @@ mod suite {
         });
         rt_edit.frame(1.0 / 60.0);
         let opt_edit_elapsed = t_opt_edit.elapsed();
+        flush_mermaid(&mut rt_edit);
         let opt_edit_draws = crate::mermaid::mermaid_draw_count();
+        let opt_edit_jobs = rt_edit.state.mermaid_worker.jobs_completed() - edit_jobs_before;
         let base_edit_elapsed = opt_edit_elapsed + extra_edit_elapsed;
         assert_eq!(
-            opt_edit_draws, 1,
-            "30-keystroke burst must trigger at most 1 synchronous draw after debounce"
+            opt_edit_draws, 0,
+            "30-keystroke burst must perform 0 synchronous UI-thread draws"
+        );
+        assert_eq!(
+            opt_edit_jobs, 1,
+            "30-keystroke burst must run 1 off-thread worker job after debounce"
         );
 
         // 2. 60-frame narrow resize sweep over 6 visible Mermaid blocks.
@@ -6039,23 +6153,30 @@ mod suite {
         for _ in 0..3 {
             rt_resize.frame(1.0 / 60.0);
         }
+        flush_mermaid(&mut rt_resize);
 
         crate::mermaid::reset_mermaid_draw_count();
+        let resize_jobs_before = rt_resize.state.mermaid_worker.jobs_completed();
         let t_opt_resize = Instant::now();
         for w in (580..640).rev() {
             rt_resize.set_viewport((w as f32, 3200.0), 2.0);
             rt_resize.frame(1.0 / 60.0);
         }
         let opt_resize_elapsed = t_opt_resize.elapsed();
+        flush_mermaid(&mut rt_resize);
         let opt_resize_draws = crate::mermaid::mermaid_draw_count();
+        let opt_resize_jobs = rt_resize.state.mermaid_worker.jobs_completed() - resize_jobs_before;
+        assert_eq!(
+            opt_resize_draws, 0,
+            "60-frame narrow resize must perform 0 synchronous UI-thread draws"
+        );
         assert!(
-            opt_resize_draws <= 12,
-            "60-frame narrow resize over 6 Mermaid blocks must trigger <= 12 draws, got {opt_resize_draws}"
+            opt_resize_jobs <= 12,
+            "60-frame narrow resize over 6 Mermaid blocks must trigger <= 12 worker jobs, got {opt_resize_jobs}"
         );
 
-        let avoided_resize_draws = 360usize.saturating_sub(opt_resize_draws);
         let t_extra_resize = Instant::now();
-        for step in 0..avoided_resize_draws {
+        for step in 0..360usize {
             let w = (514 - (step % 60)) as f32;
             let _ = crate::mermaid::render_mermaid_drawing(
                 910 + (step % 6) as u64,
@@ -6071,6 +6192,7 @@ mod suite {
         // 3. 20 Find-in-page match steps across valid Mermaid blocks.
         rt_resize.set_viewport((960.0, 3200.0), 2.0);
         rt_resize.frame(1.0 / 60.0);
+        flush_mermaid(&mut rt_resize);
         crate::mermaid::reset_mermaid_draw_count();
         let t_opt_find = Instant::now();
         rt_resize.update(|s, tx| {
@@ -6090,7 +6212,7 @@ mod suite {
         let opt_find_draws = crate::mermaid::mermaid_draw_count();
         assert_eq!(
             opt_find_draws, 0,
-            "20 Find-in-page steps must trigger 0 Mermaid diagram draws"
+            "20 Find-in-page steps must trigger 0 synchronous UI-thread Mermaid draws"
         );
 
         let t_extra_find = Instant::now();
@@ -6107,19 +6229,219 @@ mod suite {
         let base_find_elapsed = opt_find_elapsed + extra_find_elapsed;
 
         eprintln!(
-            "BENCH mermaid_edit_30_keys: before={base_edit_elapsed:?} (30 draws) vs after={opt_edit_elapsed:?} ({opt_edit_draws} draw, saved {extra_edit_elapsed:?})"
+            "BENCH mermaid_edit_30_keys: before={base_edit_elapsed:?} (30 sync draws) vs after={opt_edit_elapsed:?} ({opt_edit_draws} sync draws, {opt_edit_jobs} worker job, saved {extra_edit_elapsed:?})"
         );
         eprintln!(
-            "BENCH mermaid_resize_60x6: before={base_resize_elapsed:?} (360 draws) vs after={opt_resize_elapsed:?} ({opt_resize_draws} draws, saved {extra_resize_elapsed:?})"
+            "BENCH mermaid_resize_60x6: before={base_resize_elapsed:?} (360 sync draws) vs after={opt_resize_elapsed:?} ({opt_resize_draws} sync draws, {opt_resize_jobs} worker jobs, saved {extra_resize_elapsed:?})"
         );
         eprintln!(
-            "BENCH mermaid_find_20_steps: before={base_find_elapsed:?} (20 draws) vs after={opt_find_elapsed:?} ({opt_find_draws} draws, saved {extra_find_elapsed:?})"
+            "BENCH mermaid_find_20_steps: before={base_find_elapsed:?} (20 sync draws) vs after={opt_find_elapsed:?} ({opt_find_draws} sync draws, saved {extra_find_elapsed:?})"
         );
         assert!(
             opt_edit_elapsed < base_edit_elapsed
                 && opt_resize_elapsed < base_resize_elapsed
                 && opt_find_elapsed < base_find_elapsed,
             "optimized paths must save measurable UI-thread time across edit, resize, and Find"
+        );
+    }
+
+    #[test]
+    fn mermaid_background_worker_offloads_layout_with_stale_while_revalidate_and_coalescing() {
+        let ui_thread = std::thread::current().id();
+        let md = concat!(
+            "# Architecture\n\n",
+            "```mermaid\n",
+            "flowchart LR\n",
+            "    A[Ingress] --> B[Gateway] --> C[Service] --> D[Storage]\n",
+            "```\n",
+        );
+        let mut rt = runtime();
+        rt.set_viewport((720.0, 900.0), 2.0);
+        rt.state
+            .mermaid_worker
+            .set_artificial_delay(Some(std::time::Duration::from_millis(40)));
+        crate::mermaid::reset_mermaid_draw_count();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.to_owned(), PathBuf::from("arch.md")),
+            )];
+            s.active = 0;
+        });
+        // First frame enqueues off-thread layout and shows estimated-height placeholder immediately.
+        rt.frame(1.0 / 60.0);
+        let block_id = open_document(&rt.state).blocks.id_at(1).unwrap();
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            0,
+            "initial frame must not run Mermaid layout synchronously on the UI thread"
+        );
+        assert!(
+            rt.find(&format!("mermaid-loading-{block_id}")).is_some(),
+            "first-time miss must render estimated-height placeholder while worker runs"
+        );
+        assert!(rt.state.mermaid_worker.has_worker());
+
+        // Flush worker -> diagram swaps in from off-thread worker.
+        rt.state.mermaid_worker.set_artificial_delay(None);
+        flush_mermaid(&mut rt);
+        assert!(
+            rt.find(&format!("mermaid-diagram-{block_id}")).is_some(),
+            "completed Mermaid diagram should replace placeholder"
+        );
+        assert!(rt.find(&format!("mermaid-loading-{block_id}")).is_none());
+        assert_ne!(
+            rt.state.mermaid_worker.last_worker_thread_id(),
+            Some(ui_thread),
+            "Mermaid layout must execute on a background worker thread, not the UI thread"
+        );
+        assert_eq!(crate::mermaid::mermaid_draw_count(), 0);
+
+        // Stale-while-revalidate during dark-mode toggle with delayed worker:
+        // the previous diagram stays visible instead of flashing a loading placeholder.
+        rt.state
+            .mermaid_worker
+            .set_artificial_delay(Some(std::time::Duration::from_millis(40)));
+        rt.update(|s, _| s.appearance.theme = Theme::Dark);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.find(&format!("mermaid-diagram-{block_id}")).is_some(),
+            "stale-while-revalidate must keep showing the previous diagram during theme switch"
+        );
+        assert!(
+            rt.find(&format!("mermaid-loading-{block_id}")).is_none(),
+            "theme switch must not regress to loading placeholder"
+        );
+        rt.state.mermaid_worker.set_artificial_delay(None);
+        flush_mermaid(&mut rt);
+        assert!(rt.find(&format!("mermaid-diagram-{block_id}")).is_some());
+
+        // Rapid resize across 5 distinct 32px width buckets coalesces pending jobs per block.
+        let jobs_before_burst = rt.state.mermaid_worker.jobs_completed();
+        rt.state
+            .mermaid_worker
+            .set_artificial_delay(Some(std::time::Duration::from_millis(35)));
+        for width in [680.0f32, 640.0, 600.0, 560.0, 520.0, 480.0] {
+            rt.set_viewport((width, 900.0), 2.0);
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.find(&format!("mermaid-diagram-{block_id}")).is_some(),
+                "stale-while-revalidate must keep diagram visible during rapid resize"
+            );
+        }
+        rt.state.mermaid_worker.set_artificial_delay(None);
+        flush_mermaid(&mut rt);
+        let jobs_run = rt.state.mermaid_worker.jobs_completed() - jobs_before_burst;
+        assert!(
+            jobs_run <= 3,
+            "rapid resize across 6 width buckets should coalesce superseded pending jobs (expected <= 3, got {jobs_run})"
+        );
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            0,
+            "UI thread must perform zero synchronous Mermaid draws across resize and theme toggles"
+        );
+    }
+
+    #[test]
+    fn mermaid_worker_completion_only_rebuilds_affected_row_and_bounds_cache_and_fallback() {
+        use crate::ui::preview::{preview_built_block_ids, reset_preview_row_build_counter};
+
+        let md = concat!(
+            "# Row Isolation\n\n",
+            "Unrelated prose paragraph.\n\n",
+            "```mermaid\n",
+            "flowchart LR\n",
+            "    A[One] --> B[Two]\n",
+            "```\n\n",
+            "```mermaid\n",
+            "flowchart LR\n",
+            "    C[Three] --> D[Four]\n",
+            "```\n",
+        );
+        let mut rt = runtime();
+        rt.set_viewport((900.0, 1400.0), 2.0);
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.to_owned(), PathBuf::from("isolation.md")),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+        flush_mermaid(&mut rt);
+
+        let (prose_id, mermaid_a, mermaid_b) = {
+            let doc = open_document(&rt.state);
+            (
+                doc.blocks.id_at(1).unwrap(),
+                doc.blocks.id_at(2).unwrap(),
+                doc.blocks.id_at(3).unwrap(),
+            )
+        };
+
+        // Edit only Mermaid block A -> flush -> verify only block A's row rebuilds when its
+        // background render completes (neither prose_id nor mermaid_b rebuilds).
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                if let Some(edit) = find_code_block_mut(&mut doc.blocks, mermaid_a) {
+                    edit.text.push_str("\n    B --> E[Five]");
+                }
+                doc.bump_block_rev(mermaid_a);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        rt.state.mermaid_worker.flush();
+
+        reset_preview_row_build_counter();
+        rt.update(|s, _| {
+            assert!(s.apply_completed_mermaid_renders());
+        });
+        rt.frame(1.0 / 60.0);
+        let rebuilt = preview_built_block_ids();
+        assert_eq!(
+            rebuilt,
+            vec![mermaid_a],
+            "completing Mermaid block A must rebuild only block A's row, not prose ({prose_id}) or block B ({mermaid_b})"
+        );
+
+        // Bounded LRU cache eviction: capacity=2 keeps at most 2 entries after 3 distinct renders.
+        let k = rune_kit::Kit::neutral(false);
+        let bounded = crate::mermaid::MermaidWorker::with_capacity(2);
+        for i in 0..3 {
+            let src = format!("flowchart LR\n    N{i} --> M{i}");
+            let _ = bounded.get_or_request(100 + i as u64, &src, 640.0, &k, None);
+            bounded.flush();
+            let _ = bounded.apply_completed();
+        }
+        assert!(
+            bounded.cache_len() <= 2,
+            "bounded LRU cache must not exceed max_entries (got {})",
+            bounded.cache_len()
+        );
+
+        // OS thread spawn-failure fallback executes synchronously without spawning a worker thread.
+        let fallback = crate::mermaid::MermaidWorker::new();
+        fallback.set_force_spawn_failure(true);
+        let lookup = fallback.get_or_request(
+            500,
+            "flowchart LR\n    X[Start] --> Y[End]",
+            640.0,
+            &k,
+            None,
+        );
+        assert!(
+            matches!(
+                lookup,
+                crate::mermaid::MermaidLookup::Ready(crate::mermaid::MermaidRenderOutcome::Ready(
+                    _
+                ))
+            ),
+            "spawn failure must fall back to synchronous layout and return Ready"
+        );
+        assert!(
+            !fallback.has_worker(),
+            "forced spawn failure must not leave a worker thread running"
         );
     }
 
@@ -17597,6 +17919,7 @@ let c = 3;
 
         for rt in [&mut rt1, &mut rt2] {
             rt.state.image_loader.flush();
+            rt.state.mermaid_worker.flush();
             rt.update(|s, tx| {
                 poll_app(s, tx.clock(), tx);
             });
@@ -18468,6 +18791,7 @@ let c = 3;
             ));
         });
         rt.frame(1.0 / 60.0);
+        flush_mermaid(&mut rt);
 
         let block_id = open_document(&rt.state).blocks.id_at(0).unwrap();
         let diagram_key = format!("mermaid-diagram-{block_id}");
@@ -34463,6 +34787,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             ));
         });
         rt.frame(1.0 / 60.0);
+        flush_mermaid(&mut rt);
 
         let err_doc = open_document(&rt.state);
         let mut math_err_id = None;
@@ -43204,6 +43529,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                 s.active = 0;
             });
             rt.frame(1.0 / 60.0);
+            flush_mermaid(&mut rt);
 
             let doc = open_document(&rt.state);
             let math_id = doc.blocks.id_at(1).unwrap();
