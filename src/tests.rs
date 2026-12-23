@@ -33450,6 +33450,341 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn find_replace_regex_error_is_concise_single_line_in_en_and_zh() {
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file("Alpha beta\n".to_owned(), PathBuf::from("fr-regex-i18n.md")),
+            )];
+            s.active = 0;
+            let doc = open_document_mut(s);
+            doc.open_find_replace(false, tx);
+            doc.find_replace.use_regex = true;
+            doc.find_replace.query.text = "(unclosed".to_owned();
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+
+        let alert_en = element_info(&rt, "find-regex-error");
+        assert_eq!(alert_en.role, "alert");
+        let label_en = alert_en.label.as_deref().unwrap_or("");
+        assert!(
+            label_en.starts_with("Regex error: unclosed group"),
+            "got: {label_en:?}"
+        );
+        assert!(
+            !label_en.contains('\n') && !label_en.contains('^'),
+            "got: {label_en:?}"
+        );
+
+        rt.update(|s, _| {
+            s.appearance.language = Language::Zh;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let alert_zh = element_info(&rt, "find-regex-error");
+        assert_eq!(alert_zh.role, "alert");
+        let label_zh = alert_zh.label.as_deref().unwrap_or("");
+        assert!(
+            label_zh.starts_with("正则表达式错误：未闭合的分组"),
+            "got: {label_zh:?}"
+        );
+        assert!(
+            !label_zh.contains('\n') && !label_zh.contains('^'),
+            "got: {label_zh:?}"
+        );
+    }
+
+    #[test]
+    fn find_replace_reports_replacement_counts_and_clears_on_interaction() {
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(
+                    "foo bar foo baz foo qux foo\n".to_owned(),
+                    PathBuf::from("fr-replace-feedback.md"),
+                ),
+            )];
+            s.active = 0;
+            let doc = open_document_mut(s);
+            doc.open_find_replace(true, tx);
+            doc.find_replace.query.text = "foo".to_owned();
+            doc.find_replace.replacement.text = "bar".to_owned();
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).find_replace.matches.len(), 4);
+
+        // 1. Clicking find-replace-one reports 1 replacement in role="status".
+        click(&mut rt, "find-replace-one");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state).find_replace.last_replaced_count,
+            Some(1)
+        );
+        let count = element_info(&rt, "find-count");
+        assert_eq!(count.role, "status");
+        assert_eq!(count.label.as_deref(), Some("Replaced 1 match"));
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.path.contains("find-count")
+                    && e.text.as_deref() == Some("Replaced 1 match")),
+            "expected visible replacement feedback in find-count"
+        );
+
+        // 2. Navigating matches clears the replacement feedback.
+        click(&mut rt, "find-next");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state).find_replace.last_replaced_count,
+            None
+        );
+        assert_eq!(
+            element_info(&rt, "find-count").label.as_deref(),
+            Some("2 of 3 matches")
+        );
+
+        // 3. Clicking find-replace-all reports remaining 3 matches and avoids red 0/0.
+        click(&mut rt, "find-replace-all");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state).find_replace.last_replaced_count,
+            Some(3)
+        );
+        let count_all = element_info(&rt, "find-count");
+        assert_eq!(count_all.role, "status");
+        assert_eq!(count_all.label.as_deref(), Some("Replaced 3 matches"));
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|e| e.path.contains("find-count") && e.text.as_deref() == Some("0/0")),
+            "find-count must not show 0/0 immediately after Replace All"
+        );
+
+        // Chinese localization of replacement feedback.
+        rt.update(|s, _| {
+            s.appearance.language = Language::Zh;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            element_info(&rt, "find-count").label.as_deref(),
+            Some("已替换 3 项")
+        );
+
+        // 4. Toggling Aa, Whole Word, and Regex each clear replacement feedback.
+        for toggle_key in ["find-case-toggle", "find-word-toggle", "find-regex-toggle"] {
+            rt.update(|s, _| {
+                s.appearance.language = Language::En;
+                open_document_mut(s).find_replace.set_replace_feedback(2);
+            });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(
+                element_info(&rt, "find-count").label.as_deref(),
+                Some("Replaced 2 matches")
+            );
+
+            click(&mut rt, toggle_key);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(
+                open_document(&rt.state).find_replace.last_replaced_count,
+                None,
+                "toggling {toggle_key} must clear replacement feedback"
+            );
+        }
+
+        // 5. Keyboard Enter and Cmd+Enter in replace-input report replacement counts.
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.find_replace.case_sensitive = false;
+            doc.find_replace.whole_word = false;
+            doc.find_replace.use_regex = false;
+            doc.find_replace.query.text = "bar".to_owned();
+            doc.find_replace.replacement.text = "quux".to_owned();
+            doc.refresh_find_matches();
+            doc.find_replace.query.focused = false;
+            doc.find_replace.replacement.focused = true;
+            tx.focus("replace-input", false);
+        });
+        rt.frame(1.0 / 60.0);
+        let initial_bars = open_document(&rt.state).find_replace.matches.len();
+        assert!(initial_bars >= 3);
+
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state).find_replace.last_replaced_count,
+            Some(1)
+        );
+        assert_eq!(
+            element_info(&rt, "find-count").label.as_deref(),
+            Some("Replaced 1 match")
+        );
+
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        let expected_remaining = initial_bars - 1;
+        assert_eq!(
+            open_document(&rt.state).find_replace.last_replaced_count,
+            Some(expected_remaining)
+        );
+        assert_eq!(
+            element_info(&rt, "find-count").label.as_deref(),
+            Some(format!("Replaced {expected_remaining} matches").as_str())
+        );
+
+        // 6. Editing query in find-input clears replacement feedback.
+        click(&mut rt, "find-input");
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Text("x".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state).find_replace.last_replaced_count,
+            None
+        );
+
+        // 7. Closing the bar clears replacement feedback.
+        rt.update(|s, _| {
+            open_document_mut(s).find_replace.set_replace_feedback(4);
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "find-close");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state).find_replace.last_replaced_count,
+            None
+        );
+    }
+
+    #[test]
+    fn find_replace_bar_compact_reflow_preserves_input_width_and_standard_single_row() {
+        for text_scale in [1.0_f32, 1.25, 1.5] {
+            for replace_open in [false, true] {
+                let mut rt = Runtime::new(
+                    State::default(),
+                    view,
+                    MIN_WINDOW_SIZE,
+                    Env {
+                        system_dark: false,
+                        scale: 1.0,
+                    },
+                );
+                rt.set_system_text_scale(text_scale);
+                rt.update(|s, tx| {
+                    s.appearance.language = Language::En;
+                    s.tabs = vec![Tab::document(
+                        1,
+                        OpenDocument::new(TEST_SAMPLE.to_owned(), DocumentOrigin::Untitled),
+                    )];
+                    s.active = 0;
+                    s.sidebar_open = true;
+                    s.sidebar_mode = crate::folder_tree::SidebarMode::Outline;
+                    if let Some(doc) = s.active_document_mut() {
+                        doc.open_find_replace(replace_open, tx);
+                        doc.find_replace.query.text = "markdown".to_owned();
+                        doc.refresh_find_matches();
+                    }
+                });
+                for _ in 0..15 {
+                    rt.frame(1.0 / 60.0);
+                }
+
+                let panel = element_info(&rt, "outline-panel");
+                let divider = element_info(&rt, "outline-divider");
+                let bar = element_info(&rt, "find-replace-bar");
+                let rail = element_info(&rt, "document-action-rail");
+                let find_input = element_info(&rt, "find-input");
+
+                assert!(
+                    rt.find("find-controls-row").is_some(),
+                    "expected compact reflow at MIN_WINDOW_SIZE (scale={text_scale}, replace={replace_open})"
+                );
+                assert_in_viewport(&bar, MIN_WINDOW_SIZE);
+                assert!(
+                    bar.rect[0] >= panel.rect[0] + panel.rect[2],
+                    "bar overlapped outline-panel (scale={text_scale}, replace={replace_open})"
+                );
+                assert!(
+                    bar.rect[0] >= divider.rect[0] + divider.rect[2] + 11.5,
+                    "bar overlapped outline-divider (scale={text_scale}, replace={replace_open})"
+                );
+                assert!(
+                    bar.rect[0] + bar.rect[2] <= rail.rect[0] - 2.0,
+                    "bar overlapped document-action-rail (scale={text_scale}, replace={replace_open})"
+                );
+                assert!(
+                    find_input.rect[2] >= 120.0 && find_input.rect[3] > 0.0,
+                    "find-input must keep usable minimum width (scale={text_scale}, replace={replace_open}): rect={:?}",
+                    find_input.rect
+                );
+                for key in [
+                    "find-toggle-replace",
+                    "find-input",
+                    "find-close",
+                    "find-case-toggle",
+                    "find-word-toggle",
+                    "find-regex-toggle",
+                    "find-count",
+                    "find-prev",
+                    "find-next",
+                ] {
+                    let info = element_info(&rt, key);
+                    assert_in_viewport(&info, MIN_WINDOW_SIZE);
+                }
+                if replace_open {
+                    let replace_input = element_info(&rt, "replace-input");
+                    assert_in_viewport(&replace_input, MIN_WINDOW_SIZE);
+                    assert!(
+                        replace_input.rect[2] >= 120.0 && replace_input.rect[3] > 0.0,
+                        "replace-input must keep usable minimum width (scale={text_scale}): rect={:?}",
+                        replace_input.rect
+                    );
+                    for key in ["find-replace-one", "find-replace-all"] {
+                        assert_in_viewport(&element_info(&rt, key), MIN_WINDOW_SIZE);
+                    }
+                }
+            }
+        }
+
+        // Standard window width keeps the existing single-row layout unchanged.
+        for replace_open in [false, true] {
+            let mut rt = runtime();
+            rt.update(|s, tx| {
+                s.appearance.language = Language::En;
+                s.tabs = vec![Tab::document(
+                    1,
+                    OpenDocument::new(TEST_SAMPLE.to_owned(), DocumentOrigin::Untitled),
+                )];
+                s.active = 0;
+                if let Some(doc) = s.active_document_mut() {
+                    doc.open_find_replace(replace_open, tx);
+                }
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.find("find-controls-row").is_none(),
+                "standard width must keep single-row layout (replace={replace_open})"
+            );
+        }
+    }
+
+    #[test]
     fn find_replace_close_restores_preview_focus_and_falls_back_cleanly() {
         let md = "# Heading\n\nParagraph text.\n\n```rust\nlet x = 1;\n```\n\n| A | B |\n|---|---|\n| c1 | c2 |\n";
         let mut rt = runtime();

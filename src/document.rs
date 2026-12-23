@@ -5781,6 +5781,7 @@ impl OpenDocument {
     }
 
     pub(crate) fn refresh_find_matches(&mut self) {
+        self.find_replace.clear_replace_feedback();
         #[cfg(test)]
         {
             self.full_find_scan_count += 1;
@@ -5816,6 +5817,7 @@ impl OpenDocument {
         old_len: usize,
         new_len: usize,
     ) {
+        self.find_replace.clear_replace_feedback();
         if self.mode != DocumentMode::Source {
             self.refresh_find_matches();
             return;
@@ -5891,6 +5893,7 @@ impl OpenDocument {
     }
 
     pub(crate) fn refresh_find_matches_for_block(&mut self, block_id: u64) {
+        self.find_replace.clear_replace_feedback();
         if self.mode != DocumentMode::Preview {
             self.refresh_find_matches();
             return;
@@ -5981,6 +5984,7 @@ impl OpenDocument {
     }
 
     pub(crate) fn find_next(&mut self, tx: &mut Tx) {
+        self.find_replace.clear_replace_feedback();
         let len = self.find_replace.matches.len();
         if len == 0 {
             return;
@@ -5991,6 +5995,7 @@ impl OpenDocument {
     }
 
     pub(crate) fn find_prev(&mut self, tx: &mut Tx) {
+        self.find_replace.clear_replace_feedback();
         let len = self.find_replace.matches.len();
         if len == 0 {
             return;

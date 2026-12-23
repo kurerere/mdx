@@ -1887,10 +1887,51 @@ pub fn find_match_status(lang: Language, current: usize, total: usize) -> String
     }
 }
 
-pub fn find_regex_error(lang: Language, error: &str) -> String {
-    match lang {
-        Language::Zh => format!("正则表达式错误：{error}"),
-        Language::En => format!("Regex error: {error}"),
+pub fn find_replace_feedback(lang: Language, count: usize) -> String {
+    match (lang, count) {
+        (Language::Zh, n) => format!("已替换 {n} 项"),
+        (Language::En, 1) => "Replaced 1 match".to_owned(),
+        (Language::En, n) => format!("Replaced {n} matches"),
+    }
+}
+
+pub(crate) fn find_regex_error(lang: Language, error: &crate::find_replace::RegexError) -> String {
+    use crate::find_replace::RegexErrorKind;
+    let detail: &str = match (&error.kind, lang) {
+        (RegexErrorKind::CompiledTooBig, Language::Zh) => "表达式过大",
+        (RegexErrorKind::CompiledTooBig, Language::En) => "pattern is too large",
+        (RegexErrorKind::UnclosedGroup, Language::Zh) => "未闭合的分组",
+        (RegexErrorKind::UnclosedGroup, Language::En) => "unclosed group",
+        (RegexErrorKind::UnopenedGroup, Language::Zh) => "多余的右括号",
+        (RegexErrorKind::UnopenedGroup, Language::En) => "unmatched closing parenthesis",
+        (RegexErrorKind::UnclosedClass, Language::Zh) => "未闭合的字符类",
+        (RegexErrorKind::UnclosedClass, Language::En) => "unclosed character class",
+        (RegexErrorKind::InvalidEscape, Language::Zh) => "无效的转义序列",
+        (RegexErrorKind::InvalidEscape, Language::En) => "invalid escape sequence",
+        (RegexErrorKind::InvalidRepetition, Language::Zh) => "无效的重复量词",
+        (RegexErrorKind::InvalidRepetition, Language::En) => "invalid repetition quantifier",
+        (RegexErrorKind::UnsupportedFeature, Language::Zh) => "不支持的正则语法",
+        (RegexErrorKind::UnsupportedFeature, Language::En) => "unsupported regex feature",
+        (RegexErrorKind::Syntax(msg), Language::Zh) => {
+            if msg.is_empty() {
+                "语法无效"
+            } else {
+                msg.as_str()
+            }
+        }
+        (RegexErrorKind::Syntax(msg), Language::En) => {
+            if msg.is_empty() {
+                "invalid syntax"
+            } else {
+                msg.as_str()
+            }
+        }
+    };
+    match (lang, error.column) {
+        (Language::Zh, Some(col)) => format!("正则表达式错误：{detail}（第 {col} 列）"),
+        (Language::Zh, None) => format!("正则表达式错误：{detail}"),
+        (Language::En, Some(col)) => format!("Regex error: {detail} (col {col})"),
+        (Language::En, None) => format!("Regex error: {detail}"),
     }
 }
 
