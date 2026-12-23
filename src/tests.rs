@@ -17334,6 +17334,7 @@ let c = 3;
                     recovered_contents: "# Recovered\n".to_owned(),
                     disk_fingerprint: crate::doc_store::ContentFingerprint::of_str("# Disk\n"),
                 }],
+                confirming_discard: false,
             });
         });
         rt.frame(1.0 / 60.0);
@@ -32681,6 +32682,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             s.recovery_prompt = Some(RecoveryPromptState {
                 recovered_tabs: vec![],
                 conflicts: vec![],
+                confirming_discard: false,
             });
         });
         rt.frame(1.0 / 60.0);
@@ -32694,16 +32696,25 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         );
         assert_eq!(focused_key(&rt).as_deref(), Some("outline-toggle"));
 
-        // 2. Discard with no recorded trigger restores focus to a valid fallback target.
+        // 2. Two-step discard with no recorded trigger restores focus to a valid fallback target.
         rt.update(|s, tx| {
             tx.focus("recovery-prompt-discard", true);
             s.recovery_prompt = Some(RecoveryPromptState {
                 recovered_tabs: vec![],
                 conflicts: vec![],
+                confirming_discard: false,
             });
         });
         rt.frame(1.0 / 60.0);
         click(&mut rt, "recovery-prompt-discard");
+        assert!(
+            rt.state
+                .recovery_prompt
+                .as_ref()
+                .is_some_and(|p| p.confirming_discard),
+            "first discard click must enter confirmation step"
+        );
+        click(&mut rt, "recovery-prompt-confirm-discard");
         assert!(rt.state.recovery_prompt.is_none());
         assert!(
             !rt.state
@@ -32713,9 +32724,391 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         );
         let restored = focused_key(&rt);
         assert!(
-            restored.is_some() && restored.as_deref() != Some("recovery-prompt-discard"),
+            restored.is_some()
+                && restored.as_deref() != Some("recovery-prompt-discard")
+                && restored.as_deref() != Some("recovery-prompt-confirm-discard"),
             "discarding recovery prompt must restore focus to a valid target, got {restored:?}"
         );
+    }
+
+    #[test]
+    fn recovery_prompt_escape_close_and_backdrop_dismiss_safely_without_deleting_drafts() {
+        let dir = make_temp_test_dir("recovery-safe-dismiss");
+        let cfg_path = dir.join("config.json");
+        let doc_path = dir.join("notes.md");
+        std::fs::write(&doc_path, "# Disk version\n").expect("write initial file");
+
+        {
+            let mut state = State::default();
+            state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            load_file(&mut state, &doc_path);
+            if let Some(doc) = state.active_document_mut() {
+                doc.switch_to_source();
+                doc.insert_source_text("\nRecovered file edit.", true);
+            }
+            open_blank_document(&mut state);
+            if let Some(doc) = state.active_document_mut() {
+                doc.insert_source_text("# Unsaved untitled draft\n", true);
+            }
+            let mut tx = Tx::default();
+            poll_app(&mut state, 1.0, &mut tx);
+            poll_app(&mut state, 4.0, &mut tx);
+            poll_app(&mut state, 5.0, &mut tx);
+            state.session_worker.flush();
+        }
+
+        let recovery_dir = crate::session::recovery_dir_path(&cfg_path);
+
+        for mode in ["escape", "close-button", "backdrop"] {
+            let mut relaunched = State::default();
+            relaunched.apply_loaded_config(
+                cfg_path.clone(),
+                settings::ConfigLoadOutcome::Missing,
+                None,
+            );
+            let mut tx = Tx::default();
+            relaunched.restore_startup_session(&mut tx);
+            relaunched.session_worker.flush();
+
+            let prompt = relaunched
+                .recovery_prompt
+                .as_ref()
+                .expect("recovery prompt should open after crash");
+            let draft_paths: Vec<PathBuf> = prompt
+                .recovered_tabs
+                .iter()
+                .map(|r| crate::session::recovery_draft_path(&recovery_dir, &r.draft_id))
+                .collect();
+            assert_eq!(draft_paths.len(), 2);
+            for path in &draft_paths {
+                assert!(path.exists(), "draft file must exist before {mode} dismiss");
+            }
+
+            let mut rt = Runtime::new(
+                relaunched,
+                view,
+                DEFAULT_WINDOW_SIZE,
+                Env {
+                    system_dark: false,
+                    scale: 1.0,
+                },
+            );
+            rt.frame(1.0 / 60.0);
+
+            match mode {
+                "escape" => {
+                    let captured = dispatch_key(
+                        &mut rt,
+                        KeyEvent {
+                            key: Key::Escape,
+                            mods: Mods::default(),
+                        },
+                    );
+                    assert!(
+                        !captured,
+                        "handle_key must yield Escape to Dialog while recovery_prompt is open"
+                    );
+                }
+                "close-button" => {
+                    click(&mut rt, "close");
+                }
+                "backdrop" => {
+                    rt.pointer_down(4.0, 4.0);
+                    rt.pointer_up(4.0, 4.0);
+                    for _ in 0..10 {
+                        rt.frame(1.0 / 60.0);
+                    }
+                }
+                _ => unreachable!(),
+            }
+            rt.state.session_worker.flush();
+
+            assert!(
+                rt.state.recovery_prompt.is_none(),
+                "{mode} should close recovery_prompt_dialog"
+            );
+            assert_eq!(
+                rt.state.tabs.len(),
+                2,
+                "{mode} must not close recovered untitled tabs"
+            );
+            let file_doc = rt.state.tabs[0]
+                .as_document()
+                .expect("file tab must remain open");
+            assert!(
+                file_doc.markdown_text().contains("Recovered file edit."),
+                "{mode} must not reload file tab from disk"
+            );
+            let untitled_doc = rt.state.tabs[1]
+                .as_document()
+                .expect("untitled tab must remain open");
+            assert!(
+                untitled_doc
+                    .markdown_text()
+                    .contains("Unsaved untitled draft"),
+                "{mode} must keep untitled draft content"
+            );
+            for path in &draft_paths {
+                assert!(
+                    path.exists(),
+                    "{mode} must not delete recovery draft file {}",
+                    path.display()
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_prompt_two_step_discard_confirmation_and_cancel() {
+        let dir = make_temp_test_dir("recovery-two-step-discard");
+        let cfg_path = dir.join("config.json");
+        let doc_path = dir.join("draft.md");
+        std::fs::write(&doc_path, "# Original\n").expect("write original file");
+
+        {
+            let mut state = State::default();
+            state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            load_file(&mut state, &doc_path);
+            if let Some(doc) = state.active_document_mut() {
+                doc.switch_to_source();
+                doc.insert_source_text("\nUnsaved edit.", true);
+            }
+            open_blank_document(&mut state);
+            if let Some(doc) = state.active_document_mut() {
+                doc.insert_source_text("# Scratch\n", true);
+            }
+            let mut tx = Tx::default();
+            poll_app(&mut state, 1.0, &mut tx);
+            poll_app(&mut state, 4.0, &mut tx);
+            poll_app(&mut state, 5.0, &mut tx);
+            state.session_worker.flush();
+        }
+
+        let recovery_dir = crate::session::recovery_dir_path(&cfg_path);
+        let mut relaunched = State::default();
+        relaunched.apply_loaded_config(
+            cfg_path.clone(),
+            settings::ConfigLoadOutcome::Missing,
+            None,
+        );
+        let mut tx = Tx::default();
+        relaunched.restore_startup_session(&mut tx);
+        relaunched.session_worker.flush();
+
+        let draft_paths: Vec<PathBuf> = relaunched
+            .recovery_prompt
+            .as_ref()
+            .expect("recovery prompt open")
+            .recovered_tabs
+            .iter()
+            .map(|r| crate::session::recovery_draft_path(&recovery_dir, &r.draft_id))
+            .collect();
+        assert_eq!(draft_paths.len(), 2);
+
+        let mut rt = Runtime::new(
+            relaunched,
+            view,
+            DEFAULT_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.update(|s, _| {
+            s.push_overlay_focus(OverlayKind::RecoveryPrompt, "outline-toggle", true);
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Step 1: Click Discard -> enters confirmation step, no data deleted yet.
+        click(&mut rt, "recovery-prompt-discard");
+        rt.state.session_worker.flush();
+        assert!(
+            rt.state
+                .recovery_prompt
+                .as_ref()
+                .is_some_and(|p| p.confirming_discard)
+        );
+        assert!(rt.find("recovery-prompt-discard-warning").is_some());
+        assert!(rt.find("recovery-prompt-cancel-discard").is_some());
+        assert!(rt.find("recovery-prompt-confirm-discard").is_some());
+        assert_eq!(rt.state.tabs.len(), 2);
+        for path in &draft_paths {
+            assert!(path.exists(), "first discard click must not delete drafts");
+        }
+
+        // Step 2: Click Cancel -> returns to initial prompt without data loss.
+        click(&mut rt, "recovery-prompt-cancel-discard");
+        rt.state.session_worker.flush();
+        assert!(
+            rt.state
+                .recovery_prompt
+                .as_ref()
+                .is_some_and(|p| !p.confirming_discard)
+        );
+        assert!(rt.find("recovery-prompt-discard").is_some());
+        assert!(rt.find("recovery-prompt-accept").is_some());
+        assert!(rt.find("recovery-prompt-discard-warning").is_none());
+        assert_eq!(rt.state.tabs.len(), 2);
+        for path in &draft_paths {
+            assert!(path.exists(), "cancel must preserve draft files");
+        }
+
+        // Step 3: Click Discard then Confirm -> permanently deletes drafts, closes untitled tab,
+        // reloads file tab from disk, and restores overlay focus.
+        click(&mut rt, "recovery-prompt-discard");
+        click(&mut rt, "recovery-prompt-confirm-discard");
+        rt.state.session_worker.flush();
+
+        assert!(rt.state.recovery_prompt.is_none());
+        assert_eq!(rt.state.tabs.len(), 1, "untitled tab should be closed");
+        let file_doc = rt.state.tabs[0].as_document().expect("file tab remains");
+        assert_eq!(file_doc.markdown_text(), "# Original\n");
+        assert!(!file_doc.is_dirty());
+        for path in &draft_paths {
+            assert!(
+                !path.exists(),
+                "confirmed discard must delete draft file {}",
+                path.display()
+            );
+        }
+        assert_eq!(focused_key(&rt).as_deref(), Some("outline-toggle"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_prompt_lists_conflicts_and_clean_drafts_in_en_and_zh() {
+        let conflicts = vec!["conflict-a.md".to_owned(), "conflict-b.md".to_owned()];
+
+        let en_desc = crate::i18n::recovery_prompt_description(Language::En, 1, 2, &conflicts);
+        assert!(en_desc.contains("conflict-a.md"));
+        assert!(en_desc.contains("conflict-b.md"));
+        assert!(en_desc.contains("1 untitled draft"));
+        assert!(en_desc.contains("2 file drafts"));
+
+        let zh_desc = crate::i18n::recovery_prompt_description(Language::Zh, 1, 2, &conflicts);
+        assert!(zh_desc.contains("conflict-a.md"));
+        assert!(zh_desc.contains("conflict-b.md"));
+        assert!(zh_desc.contains("1 份未命名草稿"));
+        assert!(zh_desc.contains("2 份文件草稿"));
+
+        for (lang, untitled_label) in [(Language::En, "Untitled"), (Language::Zh, "未命名")] {
+            let mut rt = runtime();
+            rt.update(|s, _| {
+                s.appearance.language = lang;
+                s.tabs = vec![
+                    Tab::document(
+                        10,
+                        OpenDocument::file("# Disk\n".to_owned(), PathBuf::from("conflict-doc.md")),
+                    ),
+                    Tab::document(
+                        11,
+                        OpenDocument::file("# Clean\n".to_owned(), PathBuf::from("clean-doc.md")),
+                    ),
+                    Tab::document(
+                        12,
+                        OpenDocument::new("# Scratch\n".to_owned(), DocumentOrigin::Untitled),
+                    ),
+                ];
+                s.active = 0;
+                s.recovery_prompt = Some(RecoveryPromptState {
+                    recovered_tabs: vec![
+                        RecoveredTabRef {
+                            window_key: crate::windows::PRIMARY_WINDOW_KEY.to_owned(),
+                            tab_id: 11,
+                            draft_id: "draft-clean".to_owned(),
+                            is_untitled: false,
+                        },
+                        RecoveredTabRef {
+                            window_key: crate::windows::PRIMARY_WINDOW_KEY.to_owned(),
+                            tab_id: 12,
+                            draft_id: "draft-untitled".to_owned(),
+                            is_untitled: true,
+                        },
+                    ],
+                    conflicts: vec![RecoveryConflict {
+                        window_key: crate::windows::PRIMARY_WINDOW_KEY.to_owned(),
+                        tab_id: 10,
+                        path: PathBuf::from("conflict-doc.md"),
+                        draft_id: "draft-conflict".to_owned(),
+                        recovered_contents: "# Recovered\n".to_owned(),
+                        disk_fingerprint: crate::doc_store::ContentFingerprint::of_str("# Disk\n"),
+                    }],
+                    confirming_discard: false,
+                });
+            });
+            rt.frame(1.0 / 60.0);
+
+            assert!(rt.find("recovery-prompt-draft-list").is_some());
+            assert!(rt.find("recovery-prompt-item-0").is_some());
+            assert!(rt.find("recovery-prompt-item-1").is_some());
+            assert!(rt.find("recovery-prompt-item-2").is_some());
+
+            let all_text: String = rt
+                .elements()
+                .into_iter()
+                .filter_map(|e| e.text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                all_text.contains("conflict-doc.md"),
+                "{lang:?}: missing conflict filename in dialog"
+            );
+            assert!(
+                all_text.contains("clean-doc.md"),
+                "{lang:?}: missing clean filename in dialog"
+            );
+            assert!(
+                all_text.contains(untitled_label),
+                "{lang:?}: missing untitled tab title in dialog"
+            );
+        }
+
+        // Verify a long list stays bounded inside a small viewport.
+        let mut narrow = Runtime::new(
+            State::default(),
+            view,
+            MIN_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        narrow.update(|s, _| {
+            s.tabs.clear();
+            let mut recovered = Vec::new();
+            for i in 0..15u64 {
+                let id = 100 + i;
+                s.tabs.push(Tab::document(
+                    id,
+                    OpenDocument::file(
+                        format!("# Doc {i}\n"),
+                        PathBuf::from(format!("recovered-document-{i:02}.md")),
+                    ),
+                ));
+                recovered.push(RecoveredTabRef {
+                    window_key: crate::windows::PRIMARY_WINDOW_KEY.to_owned(),
+                    tab_id: id,
+                    draft_id: format!("draft-{i}"),
+                    is_untitled: false,
+                });
+            }
+            s.active = 0;
+            s.recovery_prompt = Some(RecoveryPromptState {
+                recovered_tabs: recovered,
+                conflicts: vec![],
+                confirming_discard: false,
+            });
+        });
+        narrow.frame(1.0 / 60.0);
+        let list_info = element_info(&narrow, "recovery-prompt-draft-list");
+        let discard_info = element_info(&narrow, "recovery-prompt-discard");
+        let accept_info = element_info(&narrow, "recovery-prompt-accept");
+        assert_in_viewport(&list_info, MIN_WINDOW_SIZE);
+        assert_in_viewport(&discard_info, MIN_WINDOW_SIZE);
+        assert_in_viewport(&accept_info, MIN_WINDOW_SIZE);
     }
 
     #[test]

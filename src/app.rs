@@ -758,6 +758,7 @@ pub(crate) struct RecoveredTabRef {
 pub(crate) struct RecoveryPromptState {
     pub(crate) recovered_tabs: Vec<RecoveredTabRef>,
     pub(crate) conflicts: Vec<RecoveryConflict>,
+    pub(crate) confirming_discard: bool,
 }
 
 impl RecoveryPromptState {
@@ -6023,6 +6024,7 @@ impl State {
                         self.recovery_prompt = Some(RecoveryPromptState {
                             recovered_tabs,
                             conflicts,
+                            confirming_discard: false,
                         });
                     }
 
@@ -6181,6 +6183,7 @@ impl State {
             self.recovery_prompt = Some(RecoveryPromptState {
                 recovered_tabs,
                 conflicts,
+                confirming_discard: false,
             });
         }
 
@@ -6191,6 +6194,24 @@ impl State {
                 keep_file_names: keep_recovery_files,
             });
         self.persist_session_manifest(false);
+    }
+
+    pub(crate) fn dismiss_recovery_prompt(&mut self, tx: &mut Tx) {
+        if self.recovery_prompt.take().is_some() {
+            self.restore_overlay_focus(OverlayKind::RecoveryPrompt, None, tx);
+        }
+    }
+
+    pub(crate) fn begin_discard_recovery_prompt(&mut self) {
+        if let Some(prompt) = &mut self.recovery_prompt {
+            prompt.confirming_discard = true;
+        }
+    }
+
+    pub(crate) fn cancel_discard_recovery_prompt(&mut self) {
+        if let Some(prompt) = &mut self.recovery_prompt {
+            prompt.confirming_discard = false;
+        }
     }
 
     pub(crate) fn accept_recovery_prompt(&mut self, tx: &mut Tx) {

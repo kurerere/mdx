@@ -414,6 +414,13 @@ pub struct Strings {
     pub recovery_apply_recovered: &'static str,
     pub recovery_keep_disk: &'static str,
     pub recovery_discard_drafts: &'static str,
+    pub recovery_close: &'static str,
+    pub recovery_status_conflict: &'static str,
+    pub recovery_status_recovered: &'static str,
+    pub recovery_confirm_discard_drafts: &'static str,
+    pub recovery_confirm_discard_conflicts: &'static str,
+    pub recovery_confirm_discard_drafts_warning: &'static str,
+    pub recovery_confirm_discard_conflicts_warning: &'static str,
 
     pub find_placeholder: &'static str,
     pub replace_placeholder: &'static str,
@@ -727,6 +734,13 @@ pub static ZH: Strings = Strings {
     recovery_apply_recovered: "应用恢复的修改",
     recovery_keep_disk: "保留磁盘版本",
     recovery_discard_drafts: "丢弃草稿",
+    recovery_close: "关闭",
+    recovery_status_conflict: "冲突",
+    recovery_status_recovered: "已恢复",
+    recovery_confirm_discard_drafts: "永久删除草稿",
+    recovery_confirm_discard_conflicts: "永久删除冲突草稿",
+    recovery_confirm_discard_drafts_warning: "确定要永久删除这些未保存草稿吗？此操作无法撤销。",
+    recovery_confirm_discard_conflicts_warning: "确定要永久删除冲突文件的恢复草稿并保留磁盘版本吗？此操作无法撤销。",
 
     find_placeholder: "查找",
     replace_placeholder: "替换",
@@ -1040,6 +1054,13 @@ pub static EN: Strings = Strings {
     recovery_apply_recovered: "Apply Recovered Edits",
     recovery_keep_disk: "Keep Disk Version",
     recovery_discard_drafts: "Discard Drafts",
+    recovery_close: "Close",
+    recovery_status_conflict: "Conflict",
+    recovery_status_recovered: "Recovered",
+    recovery_confirm_discard_drafts: "Delete Drafts Permanently",
+    recovery_confirm_discard_conflicts: "Delete Conflicted Drafts",
+    recovery_confirm_discard_drafts_warning: "Permanently delete these unsaved drafts? This cannot be undone.",
+    recovery_confirm_discard_conflicts_warning: "Permanently delete the conflicted recovery drafts and keep the disk versions? This cannot be undone.",
 
     find_placeholder: "Find",
     replace_placeholder: "Replace",
@@ -2034,6 +2055,44 @@ pub fn recovery_prompt_description(
             Language::Zh => "、",
             Language::En => ", ",
         });
+        let clean_total = untitled_count + clean_file_count;
+        if clean_total > 0 {
+            return match lang {
+                Language::Zh => {
+                    let clean_summary = match (untitled_count, clean_file_count) {
+                        (u, f) if u > 0 && f > 0 => {
+                            format!("{u} 份未命名草稿和 {f} 份文件草稿")
+                        }
+                        (u, 0) => format!("{u} 份未命名草稿"),
+                        (_, f) => format!("{f} 份文件草稿"),
+                    };
+                    format!(
+                        "检测到上次异常退出留下的未保存草稿。已自动恢复 {clean_summary}，另外以下文件在磁盘上已被外部修改：{joined}。是否将恢复的修改应用到编辑器中？"
+                    )
+                }
+                Language::En => {
+                    let untitled_part = match untitled_count {
+                        0 => None,
+                        1 => Some("1 untitled draft".to_owned()),
+                        u => Some(format!("{u} untitled drafts")),
+                    };
+                    let file_part = match clean_file_count {
+                        0 => None,
+                        1 => Some("1 file draft".to_owned()),
+                        f => Some(format!("{f} file drafts")),
+                    };
+                    let clean_summary = match (untitled_part, file_part) {
+                        (Some(u), Some(f)) => format!("{u} and {f}"),
+                        (Some(u), None) => u,
+                        (None, Some(f)) => f,
+                        (None, None) => unreachable!(),
+                    };
+                    format!(
+                        "Unsaved drafts were found after an unexpected exit. {clean_summary} recovered automatically, and these files changed on disk externally: {joined}. Apply the recovered edits over the disk versions?"
+                    )
+                }
+            };
+        }
         return match lang {
             Language::Zh => format!(
                 "检测到上次异常退出留下的未保存草稿。以下文件在磁盘上已被外部修改：{joined}。是否将恢复的修改应用到编辑器中？"
