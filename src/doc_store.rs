@@ -1330,9 +1330,16 @@ pub(crate) struct MetadataSpliceDelta {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MetadataSparseDelta {
+    pub(crate) indices: Vec<usize>,
+    pub(crate) removed_ids: Vec<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PendingMetadataDelta {
     None,
     Full,
+    Sparse(MetadataSparseDelta),
     Splice(MetadataSpliceDelta),
 }
 
@@ -2613,15 +2620,59 @@ impl BlockStore {
     }
 
     fn record_splice(&mut self, start: usize, old_end: usize, new_end: usize, removed_ids: &[u64]) {
+        let is_single_in_place = old_end == start + 1 && new_end == start + 1;
         match &mut self.pending_metadata_delta {
             PendingMetadataDelta::Full => {}
             PendingMetadataDelta::None => {
-                self.pending_metadata_delta = PendingMetadataDelta::Splice(MetadataSpliceDelta {
-                    start,
-                    old_end,
-                    new_end,
-                    removed_ids: removed_ids.to_vec(),
-                });
+                if is_single_in_place {
+                    self.pending_metadata_delta =
+                        PendingMetadataDelta::Sparse(MetadataSparseDelta {
+                            indices: vec![start],
+                            removed_ids: removed_ids.to_vec(),
+                        });
+                } else {
+                    self.pending_metadata_delta =
+                        PendingMetadataDelta::Splice(MetadataSpliceDelta {
+                            start,
+                            old_end,
+                            new_end,
+                            removed_ids: removed_ids.to_vec(),
+                        });
+                }
+            }
+            PendingMetadataDelta::Sparse(sparse) => {
+                if is_single_in_place {
+                    sparse.indices.push(start);
+                    sparse.removed_ids.extend_from_slice(removed_ids);
+                } else {
+                    let mut combined_removed = std::mem::take(&mut sparse.removed_ids);
+                    combined_removed.extend_from_slice(removed_ids);
+                    if let (Some(&min_idx), Some(&max_idx)) =
+                        (sparse.indices.iter().min(), sparse.indices.iter().max())
+                    {
+                        let prev_start = min_idx;
+                        let prev_end = max_idx + 1;
+                        let c_start = prev_start.min(start);
+                        let l1_end = prev_end.max(old_end);
+                        let c_old_end = l1_end;
+                        let c_new_end = new_end + (l1_end - old_end);
+                        self.pending_metadata_delta =
+                            PendingMetadataDelta::Splice(MetadataSpliceDelta {
+                                start: c_start,
+                                old_end: c_old_end,
+                                new_end: c_new_end,
+                                removed_ids: combined_removed,
+                            });
+                    } else {
+                        self.pending_metadata_delta =
+                            PendingMetadataDelta::Splice(MetadataSpliceDelta {
+                                start,
+                                old_end,
+                                new_end,
+                                removed_ids: combined_removed,
+                            });
+                    }
+                }
             }
             PendingMetadataDelta::Splice(prev) => {
                 let c_start = prev.start.min(start);
@@ -2645,13 +2696,23 @@ impl BlockStore {
     }
 
     pub(crate) fn clear_matching_single_block_delta(&mut self, idx: usize) {
-        if let PendingMetadataDelta::Splice(delta) = &self.pending_metadata_delta
-            && delta.start == idx
-            && delta.old_end == idx + 1
-            && delta.new_end == idx + 1
-            && delta.removed_ids.is_empty()
-        {
-            self.pending_metadata_delta = PendingMetadataDelta::None;
+        match &self.pending_metadata_delta {
+            PendingMetadataDelta::Splice(delta)
+                if delta.start == idx
+                    && delta.old_end == idx + 1
+                    && delta.new_end == idx + 1
+                    && delta.removed_ids.is_empty() =>
+            {
+                self.pending_metadata_delta = PendingMetadataDelta::None;
+            }
+            PendingMetadataDelta::Sparse(delta)
+                if delta.removed_ids.is_empty()
+                    && !delta.indices.is_empty()
+                    && delta.indices.iter().all(|&i| i == idx) =>
+            {
+                self.pending_metadata_delta = PendingMetadataDelta::None;
+            }
+            _ => {}
         }
     }
 
@@ -3240,7 +3301,7 @@ impl BlockStore {
         nums: &mut [Option<usize>],
         start: usize,
         end: usize,
-    ) {
+    ) -> usize {
         let len = self.slots.len().min(nums.len());
         let mut run_start = start.min(len);
         while run_start > 0 && self.is_list_at(run_start - 1) {
@@ -3257,6 +3318,7 @@ impl BlockStore {
         {
             *num = Self::step_ordered_counter(slot, &mut counters);
         }
+        run_end
     }
 
     pub(crate) fn collapsed_gap_at(&self, idx: usize) -> f32 {

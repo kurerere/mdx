@@ -24997,6 +24997,345 @@ Tail paragraph
     }
 
     #[test]
+    fn sparse_preview_replace_all_and_patch_blocks_undo_redo_avoid_full_scans() {
+        let mut md = String::from("# Start\n\nFirst SPARSE_NEEDLE paragraph.\n\n");
+        for i in 0..500 {
+            md.push_str(&format!(
+                "## Section {i}\n\nUntouched body paragraph {i} with regular prose.\n\n"
+            ));
+        }
+        md.push_str("Last SPARSE_NEEDLE paragraph.\n");
+
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            let mut doc = OpenDocument::file(md, PathBuf::from("sparse-replace-all.md"));
+            assert!(doc.blocks.len() >= 1000);
+            assert!(doc.sync_text_scale(1.25));
+            assert_doc_metadata_matches_full_rebuild(&doc, "sparse initial");
+
+            doc.find_replace.open = true;
+            doc.find_replace.query = rune::TextEdit::new("SPARSE_NEEDLE");
+            doc.find_replace.replacement = rune::TextEdit::new("SPARSE_REPLACED");
+            doc.refresh_find_matches();
+            assert_eq!(doc.find_replace.matches.len(), 2);
+
+            // 1. Sparse Preview Replace All
+            doc.reset_find_scan_counts();
+            doc.blocks.reset_searchable_block_visit_count();
+            doc.blocks.reset_raw_height_scan_count();
+
+            let replaced = doc.replace_all_matches(tx);
+            assert_eq!(replaced, 2);
+            assert_eq!(
+                doc.full_find_scan_count(),
+                0,
+                "sparse Preview Replace All must not trigger a full find scan"
+            );
+            assert_eq!(
+                doc.blocks.searchable_block_visit_count(),
+                2,
+                "sparse Preview Replace All must only rescan the 2 modified blocks"
+            );
+            assert!(
+                doc.blocks.raw_height_scan_count() <= 2,
+                "sparse Preview Replace All rescanned {} Raw blocks (expected <= 2)",
+                doc.blocks.raw_height_scan_count()
+            );
+            assert!(doc.find_replace.matches.is_empty());
+            assert_doc_metadata_matches_full_rebuild(&doc, "after sparse replace all");
+            let expected_after_replace =
+                crate::document::compute_block_metadata(&doc.blocks, doc.cached_text_scale);
+            assert_eq!(doc.cached_heading_keys, expected_after_replace.heading_keys);
+
+            // 2. Undo multi-block HistoryOp::PatchBlocks
+            doc.reset_find_scan_counts();
+            doc.blocks.reset_searchable_block_visit_count();
+            doc.blocks.reset_raw_height_scan_count();
+
+            assert!(doc.apply_undo(tx));
+            assert_eq!(
+                doc.full_find_scan_count(),
+                0,
+                "PatchBlocks Undo must not trigger a full find scan"
+            );
+            assert_eq!(
+                doc.blocks.searchable_block_visit_count(),
+                2,
+                "PatchBlocks Undo must only rescan the 2 patched blocks"
+            );
+            assert!(
+                doc.blocks.raw_height_scan_count() <= 2,
+                "PatchBlocks Undo rescanned {} Raw blocks (expected <= 2)",
+                doc.blocks.raw_height_scan_count()
+            );
+            assert_eq!(doc.find_replace.matches.len(), 2);
+            assert_doc_metadata_matches_full_rebuild(&doc, "after sparse replace all undo");
+            let expected_after_undo =
+                crate::document::compute_block_metadata(&doc.blocks, doc.cached_text_scale);
+            assert_eq!(doc.cached_heading_keys, expected_after_undo.heading_keys);
+
+            let matches_after_undo = doc.find_replace.matches.clone();
+            doc.refresh_find_matches();
+            assert_eq!(matches_after_undo, doc.find_replace.matches);
+
+            // 3. Redo multi-block HistoryOp::PatchBlocks
+            doc.reset_find_scan_counts();
+            doc.blocks.reset_searchable_block_visit_count();
+            doc.blocks.reset_raw_height_scan_count();
+
+            assert!(doc.apply_redo(tx));
+            assert_eq!(
+                doc.full_find_scan_count(),
+                0,
+                "PatchBlocks Redo must not trigger a full find scan"
+            );
+            assert_eq!(
+                doc.blocks.searchable_block_visit_count(),
+                2,
+                "PatchBlocks Redo must only rescan the 2 patched blocks"
+            );
+            assert!(
+                doc.blocks.raw_height_scan_count() <= 2,
+                "PatchBlocks Redo rescanned {} Raw blocks (expected <= 2)",
+                doc.blocks.raw_height_scan_count()
+            );
+            assert!(doc.find_replace.matches.is_empty());
+            assert_doc_metadata_matches_full_rebuild(&doc, "after sparse replace all redo");
+            let expected_after_redo =
+                crate::document::compute_block_metadata(&doc.blocks, doc.cached_text_scale);
+            assert_eq!(doc.cached_heading_keys, expected_after_redo.heading_keys);
+
+            let _ = s;
+        });
+    }
+
+    #[test]
+    fn sparse_metadata_delta_promotes_to_splice_on_structural_edit() {
+        let md = "# Heading 0\n\nPara 1\n\n1. Item A\n2. Item B\n\n```rs\nlet x = 1;\n```\n\nPara 5\n\n## Heading 6\n";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("sparse-promote.md"));
+        assert_doc_metadata_matches_full_rebuild(&doc, "promote initial");
+
+        // Two disjoint in-place edits stay Sparse.
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(1) {
+            edit.text.push_str(" edited");
+        }
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(5) {
+            edit.text.push_str(" edited");
+        }
+        let delta = doc.blocks.take_pending_metadata_delta();
+        assert!(
+            matches!(delta, crate::doc_store::PendingMetadataDelta::Sparse(ref s) if s.indices == vec![1, 5]),
+            "expected Sparse([1, 5]), got {delta:?}"
+        );
+
+        // Re-record sparse edits and then mix in a structural insertion -> promotes to Splice.
+        let mut doc2 = OpenDocument::file(md.to_owned(), PathBuf::from("sparse-promote-2.md"));
+        if let Some(EditorBlock::Rich { edit, .. }) = doc2.blocks.materialize_mut(1) {
+            edit.text.push_str(" edited");
+        }
+        if let Some(EditorBlock::Rich { edit, .. }) = doc2.blocks.materialize_mut(5) {
+            edit.text.push_str(" edited");
+        }
+        let new_id = doc2.alloc_block_id();
+        doc2.blocks.insert_block(
+            3,
+            EditorBlock::Rich {
+                id: new_id,
+                kind: RichBlockKind::Numbered {
+                    level: 0,
+                    heading: None,
+                },
+                edit: rune::TextEdit::new("Inserted Item"),
+            },
+        );
+        doc2.refresh_block_metadata();
+        assert_doc_metadata_matches_full_rebuild(&doc2, "after sparse promoted to splice insert");
+        let expected =
+            crate::document::compute_block_metadata(&doc2.blocks, doc2.cached_text_scale);
+        assert_eq!(doc2.cached_heading_keys, expected.heading_keys);
+
+        // Also verify sparse edits followed by structural deletion.
+        if let Some(EditorBlock::Rich { edit, .. }) = doc2.blocks.materialize_mut(0) {
+            edit.text = "Renamed Heading 0".to_owned();
+        }
+        if let Some(EditorBlock::Rich { edit, .. }) = doc2.blocks.materialize_mut(6) {
+            edit.text.push_str(" tail");
+        }
+        doc2.blocks.remove_block(3);
+        doc2.refresh_block_metadata();
+        assert_doc_metadata_matches_full_rebuild(&doc2, "after sparse promoted to splice delete");
+        let expected =
+            crate::document::compute_block_metadata(&doc2.blocks, doc2.cached_text_scale);
+        assert_eq!(doc2.cached_heading_keys, expected.heading_keys);
+    }
+
+    #[test]
+    fn sparse_preview_replace_all_heading_collisions_match_full_rebuild() {
+        let md = "## Topic Old\n\nBody 1\n\n## Topic New\n\nBody 2\n\n## Topic Old\n\nBody 3\n";
+        let mut rt = runtime();
+        rt.update(|_, tx| {
+            let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("heading-collisions.md"));
+            assert_doc_metadata_matches_full_rebuild(&doc, "heading collisions initial");
+            let rev_before = doc.structure_rev;
+
+            doc.find_replace.open = true;
+            doc.find_replace.query = rune::TextEdit::new("Old");
+            doc.find_replace.replacement = rune::TextEdit::new("New");
+            doc.refresh_find_matches();
+            assert_eq!(doc.find_replace.matches.len(), 2);
+            doc.reset_find_scan_counts();
+
+            // Replace All turns both "## Topic Old" into "## Topic New", colliding with the middle heading.
+            assert_eq!(doc.replace_all_matches(tx), 2);
+            assert_eq!(doc.full_find_scan_count(), 0);
+            assert_ne!(
+                doc.structure_rev, rev_before,
+                "heading text edits must bump structure_rev"
+            );
+            assert_doc_metadata_matches_full_rebuild(&doc, "heading collisions after replace all");
+            let expected =
+                crate::document::compute_block_metadata(&doc.blocks, doc.cached_text_scale);
+            assert_eq!(doc.cached_heading_keys, expected.heading_keys);
+            assert_eq!(doc.cached_headings.len(), 3);
+            assert!(doc.cached_headings[0].key.ends_with("-0"));
+            assert!(doc.cached_headings[1].key.ends_with("-1"));
+            assert!(doc.cached_headings[2].key.ends_with("-2"));
+
+            // Undo restores the original collision state.
+            let rev_before_undo = doc.structure_rev;
+            doc.reset_find_scan_counts();
+            assert!(doc.apply_undo(tx));
+            assert_eq!(doc.full_find_scan_count(), 0);
+            assert_ne!(doc.structure_rev, rev_before_undo);
+            assert_doc_metadata_matches_full_rebuild(&doc, "heading collisions after undo");
+            let expected =
+                crate::document::compute_block_metadata(&doc.blocks, doc.cached_text_scale);
+            assert_eq!(doc.cached_heading_keys, expected.heading_keys);
+
+            // Redo re-applies the collision state.
+            let rev_before_redo = doc.structure_rev;
+            doc.reset_find_scan_counts();
+            assert!(doc.apply_redo(tx));
+            assert_eq!(doc.full_find_scan_count(), 0);
+            assert_ne!(doc.structure_rev, rev_before_redo);
+            assert_doc_metadata_matches_full_rebuild(&doc, "heading collisions after redo");
+            let expected =
+                crate::document::compute_block_metadata(&doc.blocks, doc.cached_text_scale);
+            assert_eq!(doc.cached_heading_keys, expected.heading_keys);
+        });
+    }
+
+    #[test]
+    fn batched_find_sync_falls_back_safely_when_cache_invalid_or_non_preview() {
+        let md = "# Title\n\nalpha one\n\nalpha two\n";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("batch-find-fallback.md"));
+        doc.find_replace.open = true;
+        doc.find_replace.query = rune::TextEdit::new("alpha");
+        doc.refresh_find_matches();
+        assert_eq!(doc.find_replace.matches.len(), 2);
+
+        // 1. Query changed without rebuilding cached_query -> falls back to full scan.
+        doc.find_replace.query = rune::TextEdit::new("one");
+        doc.reset_find_scan_counts();
+        doc.refresh_find_matches_for_blocks(&[1]);
+        assert_eq!(doc.full_find_scan_count(), 1);
+        assert_eq!(doc.find_replace.matches.len(), 1);
+
+        // 2. Non-Preview matches in find_replace.matches -> falls back to full scan.
+        doc.find_replace.query = rune::TextEdit::new("alpha");
+        doc.refresh_find_matches();
+        doc.find_replace
+            .set_matches(vec![crate::find_replace::MatchLocation::Source {
+                range: 0..5,
+            }]);
+        doc.reset_find_scan_counts();
+        doc.refresh_find_matches_for_blocks(&[1]);
+        assert_eq!(doc.full_find_scan_count(), 1);
+        assert_eq!(doc.find_replace.matches.len(), 2);
+
+        // 3. Source mode -> falls back to full scan.
+        doc.switch_to_source();
+        doc.reset_find_scan_counts();
+        doc.refresh_find_matches_for_blocks(&[0]);
+        assert_eq!(doc.full_find_scan_count(), 1);
+        assert_eq!(doc.find_replace.matches.len(), 2);
+    }
+
+    #[test]
+    #[ignore = "run in release mode with -- --ignored --nocapture"]
+    fn benchmark_sparse_and_dense_preview_replace_all_and_undo_redo() {
+        let mut sparse_md = String::from("# Start\n\nFirst SPARSE_TOKEN paragraph.\n\n");
+        let mut dense_md = String::from("# Start\n\n");
+        for i in 0..998 {
+            sparse_md.push_str(&format!(
+                "## Section {i}\n\nRegular untouched paragraph {i} with filler prose.\n\n"
+            ));
+            if i % 4 == 0 {
+                dense_md.push_str(&format!(
+                    "## Section {i}\n\nParagraph {i} contains DENSE_TOKEN here.\n\n"
+                ));
+            } else {
+                dense_md.push_str(&format!(
+                    "## Section {i}\n\nRegular untouched paragraph {i} with filler prose.\n\n"
+                ));
+            }
+        }
+        sparse_md.push_str("Last SPARSE_TOKEN paragraph.\n");
+
+        let mut rt = runtime();
+        rt.update(|_, tx| {
+            // Sparse benchmark (2 matches across ~2000 blocks)
+            let mut doc = OpenDocument::file(sparse_md, PathBuf::from("bench-sparse.md"));
+            doc.sync_text_scale(1.25);
+            doc.find_replace.open = true;
+            doc.find_replace.query = rune::TextEdit::new("SPARSE_TOKEN");
+            doc.find_replace.replacement = rune::TextEdit::new("SPARSE_DONE");
+            doc.refresh_find_matches();
+            assert_eq!(doc.find_replace.matches.len(), 2);
+
+            let t0 = std::time::Instant::now();
+            assert_eq!(doc.replace_all_matches(tx), 2);
+            let replace_sparse = t0.elapsed();
+
+            let t1 = std::time::Instant::now();
+            assert!(doc.apply_undo(tx));
+            let undo_sparse = t1.elapsed();
+
+            let t2 = std::time::Instant::now();
+            assert!(doc.apply_redo(tx));
+            let redo_sparse = t2.elapsed();
+
+            // Dense benchmark (~250 matches across ~2000 blocks)
+            let mut dense_doc = OpenDocument::file(dense_md, PathBuf::from("bench-dense.md"));
+            dense_doc.sync_text_scale(1.25);
+            dense_doc.find_replace.open = true;
+            dense_doc.find_replace.query = rune::TextEdit::new("DENSE_TOKEN");
+            dense_doc.find_replace.replacement = rune::TextEdit::new("DENSE_DONE");
+            dense_doc.refresh_find_matches();
+            let dense_count = dense_doc.find_replace.matches.len();
+            assert!(dense_count >= 200);
+
+            let t3 = std::time::Instant::now();
+            assert_eq!(dense_doc.replace_all_matches(tx), dense_count);
+            let replace_dense = t3.elapsed();
+
+            let t4 = std::time::Instant::now();
+            assert!(dense_doc.apply_undo(tx));
+            let undo_dense = t4.elapsed();
+
+            let t5 = std::time::Instant::now();
+            assert!(dense_doc.apply_redo(tx));
+            let redo_dense = t5.elapsed();
+
+            eprintln!(
+                "Preview Replace All benchmark (2000 blocks, scale=1.25):\n\
+                 - Sparse (2 blocks): replace_all={replace_sparse:?}, undo={undo_sparse:?}, redo={redo_sparse:?}\n\
+                 - Dense ({dense_count} blocks): replace_all={replace_dense:?}, undo={undo_dense:?}, redo={redo_dense:?}"
+            );
+        });
+    }
+
+    #[test]
     fn dropping_multiple_markdown_files_opens_all_tabs_in_one_batch() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg_path = dir.path().join("config.json");
